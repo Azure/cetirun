@@ -626,6 +626,12 @@ Portal log shows the result:
 | `Usage report is off` | The database also holds rows of another cluster, or the configuration is incomplete. For example, the workload identity webhook did not set the variables of the Pod. The log names the reason. For rows of another cluster, remove the role with the steps above. |
 | `Usage report: cannot check the logs database yet` | The Portal could not read the database. The error names the cause, for example a missing role or federated credential. |
 
+With the role, the Portal reads the usage from the daily usage view
+`GatewayDailyUsageV2`, and the coverage from `GatewayCoverageGaps()`. Each user
+sees the usage of the user's Agents, and Portal administrators see the usage of
+the cluster. Refer to
+[AI Gateway usage](../../reference/portal-api/#ai-gateway-usage).
+
 To use the Portal chart without `make deploy`, set `usage.enabled`,
 `usage.clusterName`, `usage.adx.endpoint`, `usage.adx.database`, and
 `usage.adx.clientId` under `cetirun-portal` in the platform values. The cluster

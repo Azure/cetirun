@@ -73,6 +73,10 @@ func New(
 	api.HandleFunc("POST /api/v1/instances/{name}/copilot/login", instanceHandler.StartCopilotLogin)
 	api.HandleFunc("GET /api/v1/instances/{name}/copilot/login", instanceHandler.PollCopilotLogin)
 	api.HandleFunc("DELETE /api/v1/instances/{name}/copilot/login", instanceHandler.CancelCopilotLogin)
+	// The AI Gateway usage from Azure Data Explorer.
+	usageHandler := handler.NewUsageHandler(instanceHandler)
+	api.HandleFunc("GET /api/v1/usage", usageHandler.GetUsage)
+	api.HandleFunc("GET /api/v1/instances/{name}/usage", usageHandler.GetInstanceUsage)
 	if len(toolConnectionsHandlers) > 0 && toolConnectionsHandlers[0] != nil {
 		toolConnectionsHandler := toolConnectionsHandlers[0]
 		mux.HandleFunc("GET /api/v1/connections/callback", toolConnectionsHandler.ConnectionCallback)
@@ -128,6 +132,8 @@ func New(
 	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/status", adminInstanceHandler.GetInstanceStatus)
 	adminMux.HandleFunc("PATCH /api/v1/admin/instances/{name}", adminInstanceHandler.UpdateInstance)
 	adminMux.HandleFunc("DELETE /api/v1/admin/instances/{name}", adminInstanceHandler.DeleteInstance)
+	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/usage", usageHandler.GetAdminInstanceUsage)
+	adminMux.HandleFunc("GET /api/v1/admin/usage", usageHandler.GetAdminUsage)
 	api.Handle("/api/v1/admin/", requireAdmin(adminMux))
 
 	mux.Handle("/api/", authMiddleware(api))

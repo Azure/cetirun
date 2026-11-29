@@ -207,6 +207,11 @@ type InstanceHandler struct {
 	VerifyInternalIdentity func(context.Context, string) (auth.VerifiedIdentity, error)
 	// Copilot runs the GitHub Copilot sign-in; nil uses the public GitHub.
 	Copilot *copilot.Client
+	// Usage reads the AI Gateway usage from Azure Data Explorer. It is nil
+	// without the usage report.
+	Usage UsageReport
+	// UsageOff says why a configured usage report cannot read the usage.
+	UsageOff string
 	// Now overrides the clock in tests.
 	Now func() time.Time
 }

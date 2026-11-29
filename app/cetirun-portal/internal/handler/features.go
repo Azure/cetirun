@@ -24,6 +24,10 @@ type FeaturesResponse struct {
 	AllowedAgentTypes       []string `json:"allowedAgentTypes"`
 	AIGatewayEnabled        bool     `json:"aiGatewayEnabled"`
 	SkillMarketplaceEnabled bool     `json:"skillMarketplaceEnabled"`
+	// UsageReportEnabled tells that the Portal is configured to read the AI
+	// Gateway usage from Azure Data Explorer. The usage endpoints say whether
+	// it can read it now.
+	UsageReportEnabled bool `json:"usageReportEnabled"`
 }
 
 // GetFeatures handles GET /api/features.
@@ -37,5 +41,6 @@ func (h *FeaturesHandler) GetFeatures(w http.ResponseWriter, r *http.Request) {
 		AllowedAgentTypes:       h.Config.AllowedAgentTypes,
 		AIGatewayEnabled:        h.Config.AIGatewayEnabled,
 		SkillMarketplaceEnabled: h.Config.SkillMarketplaceEnabled,
+		UsageReportEnabled:      h.Config.UsageEnabled,
 	})
 }
