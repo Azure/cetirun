@@ -77,10 +77,17 @@ metrics:
     - ^kube_job_status_failed$
     # Containers (kubelet cAdvisor and resource metrics). Kata Pods report
     # their containers too. Network metrics are left out: Pods on the host
-    # network report every interface of the node.
+    # network report every interface of the node, and the node reports the
+    # interface of every Pod.
     - ^container_(cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|oom_events_total|spec_memory_limit_bytes|cpu_cfs_throttled_periods_total|cpu_cfs_periods_total)$
     - ^(node|pod)_(cpu_usage_seconds_total|memory_working_set_bytes)$
     - ^kubelet_volume_stats_(used_bytes|capacity_bytes|available_bytes)$
+    # Nodes (kubelet cAdvisor, which reports these for the node only, in the
+    # series of its root cgroup): the size and the use of each file system and
+    # of its inodes, and the busy time and the sectors read and written of each
+    # partition. The kubelet evicts Pods from a node whose file system is
+    # nearly full.
+    - ^container_fs_(limit_bytes|usage_bytes|inodes_total|inodes_free|io_time_seconds_total|sector_reads_total|sector_writes_total)$
     # Every process: CPU, memory, restarts
     - ^process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)$
     # ADX-Mon itself: backlog, drops and upload failures

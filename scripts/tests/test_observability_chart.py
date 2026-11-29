@@ -78,25 +78,39 @@ class ObservabilityChartTests(unittest.TestCase):
         dashboard = json.loads((ROOT / "app/cetirun-observability/dashboards/cetirun.json").read_text())
         metrics = {source["id"] for source in dashboard["dataSources"] if source["database"] == "CetiRunMetrics"}
         reads += [query["text"] for query in dashboard["queries"] if query["dataSource"]["dataSourceId"] in metrics]
-        tables = {table for text in reads for table in re.findall(r"\b((?:Adxmon|Kube|Litellm|Cetirun)[A-Z]\w*)\b", text)}
+        tables = {table for text in reads for table in re.findall(r"\b((?:Adxmon|Kube|Litellm|Cetirun|Container)[A-Z]\w*)\b", text)}
         names = {re.sub(r"(?<!^)(?=[A-Z])", "_", table).lower() for table in tables}
         self.assertLessEqual({"adxmon_table_quota_rejected_records_total", "adxmon_ingestor_upload_failures_total",
-                              "adxmon_ingestor_health_status", "kube_pod_container_status_restarts_total"}, names)
+                              "adxmon_ingestor_health_status", "kube_pod_container_status_restarts_total",
+                              "container_fs_usage_bytes", "container_fs_limit_bytes"}, names)
         for name in sorted(names) + ["kube_pod_status_phase", "kube_node_status_condition",
                                      "adxmon_collector_scrape_duration_seconds_sum",
                                      "adxmon_collector_scrape_duration_seconds_count",
-                                     "litellm_request_total_latency_metric_bucket"]:
+                                     "litellm_request_total_latency_metric_bucket",
+                                     # The file systems and disks of each node, which the kubelet reports only for
+                                     # its root cgroup.
+                                     "container_fs_inodes_free", "container_fs_inodes_total",
+                                     "container_fs_io_time_seconds_total", "container_fs_sector_reads_total",
+                                     "container_fs_sector_writes_total"]:
             self.assertTrue(collected(name), name)
         # Series that repeat each Pod's spec, or each table's backlog, uploads
         # and latency every minute, and ADX-Mon's histogram buckets are not.
+        # Neither are the IO and network series that the kubelet also reports
+        # for each container and Pod.
         for name in ("adxmon_table_backlog_bytes", "adxmon_table_backlog_limit_bytes",
                      "adxmon_table_backlog_rejected_records", "adxmon_table_backlog_oldest_age_seconds",
                      "adxmon_ingestor_wal_segments_uploaded_total", "adxmon_ingestor_sample_latency",
                      "adxmon_collector_scrape_duration_seconds_bucket", "adxmon_collector_transfer_latency_seconds_bucket",
                      "kube_pod_tolerations", "kube_pod_container_info", "kube_pod_status_qos_class",
-                     "container_network_receive_bytes_total"):
+                     "container_network_receive_bytes_total", "container_network_receive_errors_total",
+                     "container_fs_reads_bytes_total", "container_fs_writes_bytes_total", "container_fs_reads_total",
+                     "container_blkio_device_usage_total"):
             self.assertFalse(collected(name), name)
         self.assertFalse([pattern for pattern in scrape["keep-metrics"] if "network" in pattern])
+        # ADX-Mon keeps every series of a metric whose name a keep rule matches, and a label rule keeps every metric
+        # with that label: the chart keeps by name only.
+        self.assertNotIn("keep-metrics-with-label-value", scrape)
+        self.assertNotIn("keep-metrics-with-label-value", config)
         # Each metric names its node, which ADX-Mon lifts into the Host column: the
         # kubelet and the collector report the same labels on every node.
         self.assertEqual(config["add-labels"], {"cluster": "example", "host": "$(HOSTNAME)"})
