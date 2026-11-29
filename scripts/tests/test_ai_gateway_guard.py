@@ -3092,15 +3092,132 @@ class GuardTest(unittest.TestCase):
         self.advance(60)
         self.assertEqual(self.limits(None, registry=serving), {})
         self.assertIsNone(self.stored(redis)[1]["limits"])
-        # A router that replaced the deployment's entry meanwhile keeps what it serves for the new entry, as
-        # LiteLLM's registry does.
+        # A router that replaced the deployment's entry meanwhile, also by an equal one, keeps what it serves for the
+        # new entry, as LiteLLM's registry does, and the guard records nothing of the old entry's refresh.
         replaced = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
         self.assertEqual(self.limits(self.ADVERTISED, registry=replaced), self.LIMITS)
         old = replaced.deployments[self.DEPLOYMENT]
         replaced.deployments[self.DEPLOYMENT] = dict(old)
         replaced._core_cache.in_memory_cache.values.clear()
+        self.advance(300)
+        stored = self.stored(redis)[1]
         asyncio.run(replaced._arefresh_deployment_model_info(old, client=self.module.ExerciseUpstream({"data": []})))
         self.assertEqual(replaced.served(self.DEPLOYMENT), self.LIMITS)
+        self.assertEqual(self.stored(redis)[1], stored)
+
+    def test_a_withdrawal_leaves_the_entry_that_replaced_the_refreshed_one(self):
+        # A registry can replace the entry after the lookup ended, before the refresh ends. The withdrawal then stops
+        # serving the limits only for the entry that the refresh looked up, as LiteLLM stores limits only for it.
+        self.shared_redis()
+        self.install_upstream_info()
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.assertEqual(self.limits(self.ADVERTISED, registry=serving), self.LIMITS)
+        old, new = self.replaced_entry(serving)
+        lookup = sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info
+
+        async def then_replaced(**kwargs):
+            limits = await lookup(**kwargs)
+            serving.deployments[self.DEPLOYMENT] = new
+            return limits
+
+        serving.lookup = then_replaced
+        self.advance(300)
+        self.assertEqual(self.limits({"data": []}, registry=serving), self.LIMITS)
+        self.assertIs(serving.deployments[self.DEPLOYMENT], new)
+
+    def replaced_entry(self, registry):
+        """The deployment's entry in the registry, and an entry that replaces it: the same ID, URL, and model, with
+        another routing header."""
+        old = registry.deployments[self.DEPLOYMENT]
+        return old, {**old, "litellm_params": {**old["litellm_params"], "extra_headers": {"x-route": "synthetic"}}}
+
+    def test_a_refresh_that_ends_after_its_entry_was_replaced_records_nothing(self):
+        # A refresh can end after the router replaced its deployment's entry. LiteLLM keeps nothing of it, and
+        # neither does the guard, which does not even ask Redis: the empty listing of the old entry's headers does
+        # not withdraw the limits of the new entry, so a replica that starts while the upstream does not answer has
+        # them.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.assertEqual(self.limits(self.ADVERTISED, registry=serving), self.LIMITS)
+        self.advance(300)
+        stored, kept = self.stored(redis)[1], dict(self.module.KEPT_UPSTREAM_LIMITS)
+        old, new = self.replaced_entry(serving)
+        upstream, scripts = PausedUpstream({"data": []}), []
+        script = self.module.upstream_limits_script
+
+        async def counted(*args):
+            scripts.append(args[1])
+            return await script(*args)
+
+        async def replaced_meanwhile():
+            serving._core_cache.in_memory_cache.values.clear()
+            refresh = asyncio.ensure_future(serving._arefresh_deployment_model_info(old, client=upstream))
+            while upstream.calls == 0:
+                await asyncio.sleep(0)
+            serving.deployments[self.DEPLOYMENT] = new  # while the old entry's request is in flight
+            await refresh
+
+        self.module.upstream_limits_script = counted
+        try:
+            asyncio.run(replaced_meanwhile())
+        finally:
+            self.module.upstream_limits_script = script
+        self.assertEqual((upstream.calls, scripts), (1, []))
+        self.assertEqual(self.stored(redis)[1], stored)
+        self.assertEqual(self.module.KEPT_UPSTREAM_LIMITS, kept)
+        self.assertEqual(serving.served(self.DEPLOYMENT), self.LIMITS)
+        self.advance(60)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.limits(None, replica=self.replica()), self.LIMITS)
+
+    def test_a_refresh_whose_entry_is_replaced_while_redis_answers_records_nothing(self):
+        # The router can also replace the entry while the guard reads the observation in Redis: then the guard does
+        # not write its own, nor keep it in the replica.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.assertEqual(self.limits(self.ADVERTISED, registry=serving), self.LIMITS)
+        self.advance(300)
+        stored, kept = self.stored(redis)[1], dict(self.module.KEPT_UPSTREAM_LIMITS)
+        old, new = self.replaced_entry(serving)
+        name, script, writes = self.stored(redis)[0], self.module.upstream_limits_script, []
+
+        async def replacing(client, key, clock_name, *args):
+            if key == name and args[0] != "":
+                writes.append(args[0])
+            answer = await script(client, key, clock_name, *args)
+            if key == name and args[0] == "":
+                serving.deployments[self.DEPLOYMENT] = new  # while Redis answers the read
+            return answer
+
+        self.module.upstream_limits_script = replacing
+        try:
+            self.assertEqual(self.limits({"data": []}, registry=serving), self.LIMITS)
+        finally:
+            self.module.upstream_limits_script = script
+        self.assertIs(serving.deployments[self.DEPLOYMENT], new)
+        self.assertEqual(writes, [])
+        self.assertEqual(self.stored(redis)[1], stored)
+        self.assertEqual(self.module.KEPT_UPSTREAM_LIMITS, kept)
+
+    def test_a_refresh_records_nothing_when_the_registry_cannot_tell_its_entry(self):
+        # The guard asks the registry whether it still has the entry, as LiteLLM does. When that lookup fails, the
+        # refresh records nothing, and LiteLLM gets its own answer.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.assertEqual(self.limits(self.ADVERTISED, registry=serving), self.LIMITS)
+        self.advance(300)
+        stored, kept = self.stored(redis)[1], dict(self.module.KEPT_UPSTREAM_LIMITS)
+
+        def unknown(model_id):
+            raise LookupError("synthetic: the registry cannot tell")
+
+        serving._core_get_model_info = unknown
+        self.assertEqual(self.limits({"data": []}, registry=serving), self.LIMITS)
+        self.assertEqual(self.stored(redis)[1], stored)
+        self.assertEqual(self.module.KEPT_UPSTREAM_LIMITS, kept)
 
     def test_a_listing_that_litellm_keeps_counts_from_when_it_read_it(self):
         redis = self.shared_redis()

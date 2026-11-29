@@ -1017,7 +1017,7 @@ async def upstream_limits_script(client, name, clock_name, *args):
     return value, now_ms, verdict, epoch, sent, received
 
 
-async def newest_observation(key, local, fallback=None):
+async def newest_observation(key, local, fallback=None, current=None):
     """The newest observation of a deployment that this replica can know.
 
     The replica dates the read of its own observation once, by Redis's clock, with a round trip: Redis's time
@@ -1032,7 +1032,8 @@ async def newest_observation(key, local, fallback=None):
     that Redis returned, also when it cannot write. Its own observation counts only with times that Redis keeps now
     (current_read), and the replica only uses it otherwise while Redis has none. When Redis does not answer, the
     replica uses what it knows: the result of its last exchange with Redis, or else its own observation, which goes
-    to Redis at the next lookup."""
+    to Redis at the next lookup. With current, the replica writes only while current() is true: while the router
+    still has the deployment that the refresh looked up."""
     redis = shared_redis()
     if redis is None:
         return local
@@ -1052,7 +1053,7 @@ async def newest_observation(key, local, fallback=None):
             newest = combined(shared, own, now_ms, epoch, received, fallback)
             known[0] = local if newest is None else newest
             if (newest is None or (shared is not None and same_observation(newest, shared))
-                    or attempt == UPSTREAM_WRITE_ATTEMPTS):
+                    or attempt == UPSTREAM_WRITE_ATTEMPTS or (current is not None and not current())):
                 return
             value, now_ms, verdict, epoch, sent, received = await upstream_limits_script(
                 client, name, clock_name, stored_value(newest), value or "", newest["observed_ms"][0])
@@ -1066,10 +1067,7 @@ async def newest_observation(key, local, fallback=None):
         await asyncio.wait_for(exchange(), UPSTREAM_REDIS_TIMEOUT)
     except Exception:  # noqa: BLE001  # Redis does not answer: what this replica knows, written again later
         pass
-    newest = known[0]
-    if newest is not None and newest is not local:
-        KEPT_UPSTREAM_LIMITS[key] = newest
-    return newest
+    return known[0]
 
 
 async def kept_upstream_limits(module, state, model, api_base, listing, fresh, limits):
@@ -1081,27 +1079,35 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
     request, its answer, unless another replica read a later one; when the upstream did not answer, the limits that
     it advertised last. An observation without limits withdraws them. LiteLLM looks up the limits only of a
     deployment whose upstream can advertise them, and only then the guard reads the limits that LiteLLM falls back
-    to for it (table_limits)."""
+    to for it (table_limits). A refresh of an entry that the router replaced meanwhile, also by one with the same
+    ID, URL, and model, records nothing, as LiteLLM keeps nothing of it: not the read, not its observation in the
+    replica or in Redis (state["current"])."""
     key = upstream_limits_key(module, state["deployment"], api_base, model)
     record = UPSTREAM_LISTINGS.get(listing)
     answered = record is not None and record.answered
     if not answered and limits:
         return limits  # a listing that LiteLLM read before the guard replaced its lookup
+    current = state["current"]
+    if not current():
+        return limits
     fallback = table_limits(state["entry"])
-    local, read = live_observation(KEPT_UPSTREAM_LIMITS.get(key)), None
+    local, read = live_observation(KEPT_UPSTREAM_LIMITS.get(key)), record.id if answered else None
+    taken = answered and TAKEN_READS.get(key) != read
+    if taken:
+        local = newer_read(local, {"limits": token_limits(dict(limits)) if limits else None, "etag": read,
+                                   "seen": record.seen, "observed_ms": None, "epoch": None, "late": False,
+                                   "reference": record.reference, "read": record}, fallback)
+    newest = await newest_observation(key, local, fallback, current)
+    if not current():
+        return limits  # the router replaced the entry while Redis answered
     if answered:
         FAILED_UPSTREAMS.discard(key)
-        read = record.id
-        if TAKEN_READS.get(key) != read:
-            TAKEN_READS[key] = read
-            local = newer_read(local, {"limits": token_limits(dict(limits)) if limits else None, "etag": read,
-                                       "seen": record.seen, "observed_ms": None, "epoch": None, "late": False,
-                                       "reference": record.reference, "read": record}, fallback)
-    if local is None:
+    if taken:
+        TAKEN_READS[key] = read
+    if newest is None:
         KEPT_UPSTREAM_LIMITS.pop(key, None)
     else:
-        KEPT_UPSTREAM_LIMITS[key] = local
-    newest = await newest_observation(key, local, fallback)
+        KEPT_UPSTREAM_LIMITS[key] = newest
     if newest is None or (fresh and newest["etag"] == read):
         state["withdrawn"] = fresh and not limits
         return limits
@@ -1155,12 +1161,19 @@ def table_limits(raw_deployment):
     return {}
 
 
+def deployment_current(registry, model_id, raw_deployment):
+    """Whether the router still has the entry of its model list that a refresh looks up, as LiteLLM's registry
+    checks before it keeps the limits of the refresh: not one that replaced it meanwhile, also with the same ID,
+    URL, and model. A registry that cannot tell raises, and its callers then record nothing."""
+    return registry._core_get_model_info(model_id) is raw_deployment
+
+
 def withdraw_served_limits(registry, model_id, raw_deployment):
     """Stop the router from serving the limits of a deployment whose newest observation has none. LiteLLM's
     registry keeps the limits that it discovered last for ten minutes after a lookup without limits; this removes
     them as the registry does before it stores new ones, for the deployment that it still has."""
     try:
-        if registry._core_get_model_info(model_id) is raw_deployment:
+        if deployment_current(registry, model_id, raw_deployment):
             registry._discovered_model_info_cache.delete_cache(model_id)
             registry._invalidate_model_group_info_cache()
     except Exception:  # noqa: BLE001  # the image build fails for a registry that keeps them otherwise
@@ -1186,7 +1199,8 @@ def install_kept_upstream_limits():
     and the router keeps them as it keeps an answer. When the newest observation has no limits, the registry's
     refresh stops serving the limits at once. The router imports the function by name at each refresh, so
     replacing the module's function is enough; the registry's refresh of one deployment names the deployment for
-    it.
+    it, and whether the router still has it: a refresh that ends after the router replaced the deployment records
+    nothing.
     """
     try:
         module = importlib.import_module(UPSTREAM_INFO_MODULE)
@@ -1204,8 +1218,9 @@ def install_kept_upstream_limits():
     if not getattr(refresh, "cetirun_kept_limits", False):
         async def refresh_deployment(self, raw_deployment, *args, **kwargs):
             model_id = deployment_id(raw_deployment)
-            state = None if model_id is None else {"deployment": model_id, "entry": raw_deployment,
-                                                   "withdrawn": False}
+            state = None if model_id is None else {
+                "deployment": model_id, "entry": raw_deployment, "withdrawn": False,
+                "current": lambda: deployment_current(self, model_id, raw_deployment)}
             token = REFRESHING_DEPLOYMENT.set(state)
             try:
                 result = await refresh(self, raw_deployment, *args, **kwargs)

@@ -2327,6 +2327,10 @@ these actions:
   one listing take one read.
   The ID of the deployment scopes the limits: two deployments with one upstream
   URL and model keep their own limits, and a changed credential keeps them.
+  A refresh that ends after the router replaced the deployment, also with one
+  of the same ID, URL, and model, records nothing, as LiteLLM keeps nothing of
+  it: so the answer to other headers of the old deployment does not replace
+  the observations of the new one.
   When the upstream answers without limits for the model, also with an empty
   listing, the AI Gateway keeps no limits for it. The router then stops serving
   the earlier limits at once. Limits that you set in the `model_info` of a model
