@@ -48,6 +48,7 @@ admission administrator to use the Admin pages.
 | **Sandboxes** | `/admin/sandboxes` | The isolation type (**Runtime**), the resources of the Agent and its helpers, the HOME StorageClass and size, and the scratch size | `Sandbox` |
 | **Skills** | `/admin/skills` | Nothing. It shows the state of the Skill Marketplace. It appears only when the Skill Marketplace is enabled | None |
 | **Agents** | `/admin/instances` | The display name, image, Web UI, and model of each Agent. It also deletes Agents, and it shows their status, their events, and the spend and budget of their AI Gateway keys. Its page title is **All agents** | `Agent` |
+| **Usage** | `/admin/usage` | Nothing. It shows the AI Gateway usage of the cluster by Team, user, Agent, model, or day. It appears only when the Portal reads the usage report | None |
 
 The navigation also shows **Settings**. This entry is not available.
 

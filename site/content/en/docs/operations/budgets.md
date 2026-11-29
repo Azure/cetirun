@@ -137,7 +137,26 @@ Portal shows **Key recovery required** with the last spend that the operator
 read. Refer to
 [Recover a missing key record](../ai-gateway/#recover-a-missing-key-record).
 The Portal does not calculate a remaining amount. It does not show the history
-of the spend or the budget of an AI Gateway team.
+of the budget or the budget of an AI Gateway team.
+
+With the usage report, the Portal also shows the history of the usage, from
+the request log of the AI Gateway in Azure Data Explorer:
+
+- The **Usage** section of an Agent shows its last 30 days, by model and by
+  day.
+- The **Usage** page shows each user the usage of the user's Agents.
+- **Admin → Usage** shows the usage of the cluster by Team, user, Agent, model,
+  or day. Select a group to see its parts: a Team's users, a user's Agents, an
+  Agent's models, and a model's days.
+
+These numbers can be a minute late. Their sum for a month can differ from the
+spend of the budget. For example, the reset of a budget can come up to ten
+minutes after the month starts, and the collection can miss request lines.
+The Portal shows which days the collection did not cover. To configure the usage
+report, refer to
+[The Portal's usage identity](../observability/#the-portals-usage-identity).
+For the numbers, refer to
+[AI Gateway usage](../../reference/portal-api/#ai-gateway-usage).
 
 The AI Gateway console shows the spend and the budget of each key, user, and
 team. Refer to

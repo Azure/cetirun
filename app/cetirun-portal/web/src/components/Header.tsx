@@ -81,7 +81,7 @@ export function Header() {
           <img src={cetirunLogo} alt="CetiRun" width={30} height={30} />
           CetiRun Portal
         </Link>
-        {(features?.agentToolsEnabled || me?.isAdmin) && (
+        {(features?.agentToolsEnabled || features?.usageReportEnabled || me?.isAdmin) && (
           <nav className="portal-nav" aria-label="Main navigation">
             <Link to="/" className="portal-nav-link" aria-current={onAgents ? "page" : undefined}>
               Agents
@@ -89,6 +89,11 @@ export function Header() {
             {features?.agentToolsEnabled && (
               <NavLink to="/connections" className="portal-nav-link">
                 Connections
+              </NavLink>
+            )}
+            {features?.usageReportEnabled && (
+              <NavLink to="/usage" className="portal-nav-link">
+                Usage
               </NavLink>
             )}
             {me?.isAdmin && (

@@ -46,6 +46,7 @@ import { ToolAuthorizationBlock } from "./ToolAuthorizationBlock";
 import { RegistryAuthBlock } from "./RegistryAuthBlock";
 import { AIGatewayBlock } from "./AIGatewayBlock";
 import { UsageBlock } from "./UsageBlock";
+import { UsageHistory } from "./UsageHistory";
 import { TeamSkillsBlock } from "./TeamSkillsBlock";
 import { RestartAgentButton } from "./RestartAgentButton";
 import { SuspendAgentButton } from "./SuspendAgentButton";
@@ -311,7 +312,11 @@ export function OverviewSection({ instance }: { instance: Instance }) {
             <div className="overview-sections">
               {gatewayRouted && !instance.suspended && instance.phase !== "Suspended" && <AIGatewayBlock instance={instance} />}
 
-              <UsageBlock budget={instance.aiGateway?.budget} copilot={instance.aiGateway?.githubCopilot} />
+              <UsageBlock
+                budget={instance.aiGateway?.budget}
+                copilot={instance.aiGateway?.githubCopilot}
+                history={features?.usageReportEnabled ? <UsageHistory instanceName={instance.instanceName} /> : undefined}
+              />
 
               <TeamSkillsBlock instance={instance} />
 
