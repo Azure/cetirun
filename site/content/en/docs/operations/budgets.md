@@ -147,7 +147,9 @@ the request log of the AI Gateway in Azure Data Explorer:
 - The **Usage** page shows each user the usage of the user's Agents.
 - **Admin → Usage** shows the usage of the cluster by Team, user, Agent, model,
   or day. Select a group to see its parts: a Team's users, a user's Agents, an
-  Agent's models, and a model's days.
+  Agent's models, and a model's days. The report does not merge AI Gateway
+  users. An Agent without a verified owner, or a key alias from before CetiRun
+  v0.2.0, is a user of its own. The page names these users.
 
 These numbers can be a minute late. Their sum for a month can differ from the
 spend of the budget. For example, the reset of a budget can come up to ten
