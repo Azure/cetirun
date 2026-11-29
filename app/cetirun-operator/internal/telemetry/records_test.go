@@ -20,6 +20,7 @@ import (
 
 func synthAgent() *api.Agent {
 	created := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	image := "registry.example.com/agents/hermes-gateway:1.2.3@sha256:" + strings.Repeat("a", 64)
 	return &api.Agent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "example", UID: types.UID("agent-uid"), CreationTimestamp: created,
@@ -29,11 +30,11 @@ func synthAgent() *api.Agent {
 			},
 		},
 		Spec: api.AgentSpec{
-			Agent:      api.HarnessSpec{Type: api.AgentType("hermes")},
+			Agent:      api.HarnessSpec{Type: api.AgentType("hermes"), Image: &image},
 			User:       api.UserSpec{Alias: "owner", DisplayName: "Owner Example", Email: "owner@example.com"},
 			Team:       "team-a",
 			SandboxRef: "kata",
-			Helm: api.HelmSpec{Values: map[string]runtime.RawExtension{
+			Helm: api.HelmSpec{Version: "1.2.3", Values: map[string]runtime.RawExtension{
 				"extraEnv": {Raw: []byte(`[{"name":"SYNTHETIC_SECRET","value":"do-not-record"}]`)},
 			}},
 		},
@@ -48,8 +49,9 @@ func synthAgent() *api.Agent {
 func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 	record := AgentRecordOf(synthAgent())
 	want := AgentRecord{
-		Name: "example", UID: "agent-uid", Namespace: "cetirun-example", Type: "hermes", Team: "team-a",
-		Sandbox: "kata", Policy: "policy-a", Phase: "Ready", Created: "2026-01-02T03:04:05Z",
+		Name: "example", UID: "agent-uid", Namespace: "cetirun-example", Type: "hermes",
+		ChartVersion: "1.2.3", Image: "registry.example.com/agents/hermes-gateway:1.2.3@sha256:" + strings.Repeat("a", 64),
+		Team: "team-a", Sandbox: "kata", Policy: "policy-a", Phase: "Ready", Created: "2026-01-02T03:04:05Z",
 		Owner: Owner{Alias: "owner", DisplayName: "Owner Example", Email: "owner@example.com",
 			TenantID: "tenant-id", ObjectID: "object-id"},
 	}
@@ -64,6 +66,29 @@ func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 		if strings.Contains(string(encoded), leaked) {
 			t.Fatalf("record contains %q: %s", leaked, encoded)
 		}
+	}
+	for _, field := range []string{`"chart_version":"1.2.3"`, `"image":"registry.example.com/agents/hermes-gateway:1.2.3@sha256:`} {
+		if !strings.Contains(string(encoded), field) {
+			t.Fatalf("record lacks %s: %s", field, encoded)
+		}
+	}
+}
+
+func TestAgentRecordLeavesOutTheVersionsThatTheSpecDoesNotPinYet(t *testing.T) {
+	// The operator pins the chart version and the image at its first
+	// reconcile; until then, the record has neither.
+	agent := synthAgent()
+	agent.Spec.Helm.Version, agent.Spec.Agent.Image = "", nil
+	record := AgentRecordOf(agent)
+	if record.ChartVersion != "" || record.Image != "" {
+		t.Fatalf("record = %+v", *record)
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "chart_version") || strings.Contains(string(encoded), `"image"`) {
+		t.Fatalf("record names empty versions: %s", encoded)
 	}
 }
 
@@ -196,5 +221,34 @@ func TestRecorderWritesChangesOnceAndSnapshotsAlways(t *testing.T) {
 	want := []string{"upsert:Ready", "upsert:Suspended", "snapshot:Suspended", "delete:Suspended"}
 	if strings.Join(actions, ",") != strings.Join(want, ",") {
 		t.Fatalf("actions = %v, want %v", actions, want)
+	}
+}
+
+func TestRecorderWritesAnUpgradeOfTheChartOrTheImage(t *testing.T) {
+	var out bytes.Buffer
+	recorder := &Recorder{Writer: NewWriter(&out), Events: EventsNone, Log: logr.Discard()}
+	agent := synthAgent()
+	kind := kinds[0]
+	recorder.inventory(kind, agent, ActionUpsert)
+	upgraded := agent.DeepCopy()
+	upgraded.Spec.Helm.Version = "1.2.4"
+	recorder.inventory(kind, upgraded, ActionUpsert)
+	newImage := "registry.example.com/agents/hermes-gateway:1.2.4@sha256:" + strings.Repeat("b", 64)
+	repinned := upgraded.DeepCopy()
+	repinned.Spec.Agent.Image = &newImage
+	recorder.inventory(kind, repinned, ActionUpsert)
+	recorder.inventory(kind, repinned, ActionUpsert)
+	var got []string
+	for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
+		var record Record
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, record.Agent.ChartVersion+" "+record.Agent.Image)
+	}
+	oldImage := *agent.Spec.Agent.Image
+	want := []string{"1.2.3 " + oldImage, "1.2.4 " + oldImage, "1.2.4 " + newImage}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("records = %v, want %v", got, want)
 	}
 }

@@ -539,6 +539,30 @@ class AdxScriptTests(unittest.TestCase):
         self.assertTrue(METRIC_COLUMNS.endswith("Value:real, " + lifted("lift-labels")))
         self.assertTrue(LOG_COLUMNS.endswith("Attributes:dynamic, " + lifted("lift-resources")))
 
+    def test_agent_inventory_reads_each_field_of_the_agent_record(self):
+        # The function names each field that the telemetry program writes for an Agent, so a field that the program
+        # adds also reaches the queries, the dashboard included.
+        records = (ROOT / "app/cetirun-operator/internal/telemetry/records.go").read_text()
+
+        def fields(struct):
+            body = re.search(rf"^type {struct} struct {{\n(.*?)^}}", records, re.M | re.S)[1]
+            return re.findall(r'json:"(\w+)', body)
+
+        history = next(command for command in kusto_commands("cetirun-logs.kql") if ") AgentInventoryHistory() {" in command)
+        names = fields("AgentRecord")
+        self.assertLessEqual({"name", "uid", "owner", "chart_version", "image"}, set(names))
+        for name in names:
+            if name == "owner":
+                for owner in fields("Owner"):
+                    self.assertIn(f"Agent['owner']['{owner}']", history)
+            else:
+                self.assertIn(f"Agent['{name}']", history)
+        self.assertIn("ChartVersion = tostring(Agent['chart_version']),", history)
+        self.assertIn("Image = tostring(Agent['image']),", history)
+        dashboard = json.loads((ROOT / "app/cetirun-observability/dashboards/cetirun.json").read_text())
+        agents = next(query["text"] for query in dashboard["queries"] if query["text"].startswith("AgentInventory()"))
+        self.assertRegex(agents, r"\| project .*\bChartVersion, Image\b")
+
     def test_gateway_daily_usage_reads_only_its_table_and_follows_it(self):
         create, retention, caching = kusto_commands("cetirun-gateway-usage.kql")
         self.assertTrue(create.startswith(".create ifnotexists materialized-view with (folder = "))

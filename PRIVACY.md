@@ -199,14 +199,14 @@ the `Kubelet` and `Containerd` tables of `CetiRunLogs`. These entries name
 Pods, containers, and images, and the errors of their starts.
 
 The chart's telemetry program writes each Agent's namespace, owner alias,
-display name, email, Entra tenant and object IDs, Team and Agent Policy into
-`CetiRunLogs`. By default, it also writes the warning events and the events
-about CetiRun resources and namespaces. Metrics go to the `CetiRunMetrics`
-database. The AI Gateway's metric labels include key aliases, user IDs, and
-Team names. With an alert receiver, the alerter sends that receiver the
-cluster name and the failed checks of the collection. Retention is a property
-of each database: the cluster template sets 90 days for logs, 30 days for
-metrics, and 14 days for Agent logs. The materialized view
+display name, email, Entra tenant and object IDs, Team, Agent Policy, chart
+version, and image into `CetiRunLogs`. By default, it also writes the warning
+events and the events about CetiRun resources and namespaces. Metrics go to the
+`CetiRunMetrics` database. The AI Gateway's metric labels include key aliases,
+user IDs, and Team names. With an alert receiver, the alerter sends that
+receiver the cluster name and the failed checks of the collection. Retention is
+a property of each database: the cluster template sets 90 days for logs, 30
+days for metrics, and 14 days for Agent logs. The materialized view
 `GatewayDailyUsageV2` in `CetiRunLogs` has its own retention, 400 days by
 default. It keeps the calls, tokens, and spend of each day per Agent, owner
 alias, AI Gateway user ID, Team, and model. Since CetiRun v0.2.0, this user ID
