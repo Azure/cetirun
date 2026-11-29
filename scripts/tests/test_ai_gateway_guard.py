@@ -148,13 +148,16 @@ def upstream_info_module():
 
 
 UPSTREAM_REGISTRY = "litellm.router_rust.surface.registry"
+# The providers whose upstreams LiteLLM 1.110.1 asks for the limits of their models (MODEL_INFO_DISCOVERY_PROVIDERS).
+DISCOVERY_PROVIDERS = frozenset({"hosted_vllm", "openai", "text-completion-openai", "openai_like"})
 
 
 def upstream_registry_module():
     """LiteLLM 1.110.1's router registry module where the upstream token limits are concerned: its registry
     refreshes the limits of one deployment, a model_list entry, with the upstream's lookup, which it looks up
-    by name at each refresh unless it is given one, and with its cache of upstream listings. It serves the
-    limits that it discovered last: a lookup without limits, or for a deployment that it no longer has, leaves
+    by name at each refresh unless it is given one, and with its cache of upstream listings. It asks only for a
+    deployment of a provider of DISCOVERY_PROVIDERS with an api_base, and without a wildcard in its model. It serves
+    the limits that it discovered last: a lookup without limits, or for a deployment that it no longer has, leaves
     them, and new limits replace them."""
     module = types.ModuleType(UPSTREAM_REGISTRY)
 
@@ -175,8 +178,11 @@ def upstream_registry_module():
 
         async def _arefresh_deployment_model_info(self, raw_deployment, *, client):
             params, model_id = raw_deployment["litellm_params"], raw_deployment["model_info"]["id"]
+            provider, _, model = params["model"].partition("/")
+            if provider not in DISCOVERY_PROVIDERS or params.get("api_base") is None or "*" in model:
+                return
             lookup = self.lookup or sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info
-            limits = await lookup(model=params["model"].split("/", 1)[1], api_base=params["api_base"],
+            limits = await lookup(model=model, api_base=params["api_base"],
                                   headers={"authorization": "Bearer " + params["api_key"]}, client=client,
                                   cache=self._core_cache.in_memory_cache)
             if not limits or self._core_get_model_info(model_id) is not raw_deployment:
@@ -187,6 +193,78 @@ def upstream_registry_module():
 
     module.HostRegistry = HostRegistry
     return module
+
+
+CATALOG = "litellm.utils"
+# A synthetic catalog of LiteLLM: rows of its model table by their keys.
+CATALOG_ROWS = {
+    "gpt-5.4": {"max_tokens": 128000, "max_input_tokens": 1050000, "max_output_tokens": 128000,
+                "litellm_provider": "openai", "mode": "chat"},
+    "azure/gpt-5.4": {"max_tokens": 128000, "max_input_tokens": 922000, "max_output_tokens": 128000,
+                      "litellm_provider": "azure", "mode": "chat"},
+}
+
+
+def catalog_module(rows=None, takes_catalog_only=True, honors_catalog_only=True):
+    """LiteLLM 1.110.1's litellm.utils where the limits of a model are concerned. Its lookup finds a row of the
+    catalog by the model, or by the provider's prefix and the model, and raises for a model that the catalog does
+    not have; lookups records each lookup. Without catalog_only, it first asks Hugging Face about a Hugging Face model
+    (_get_max_position_embeddings), as it does unless honors_catalog_only is false; this Hugging Face does not know
+    the model. get_model_info_helper takes catalog_only unless takes_catalog_only is false; get_model_info is the
+    lookup without it."""
+    module = types.ModuleType(CATALOG)
+    rows = CATALOG_ROWS if rows is None else rows
+    lookups = module.lookups = []
+
+    def lookup(model, provider, catalog_only):
+        lookups.append((model, provider, catalog_only))
+        if model.startswith("huggingface/") and not (catalog_only and honors_catalog_only):
+            sys.modules[CATALOG]._get_max_position_embeddings(model_name=model)
+            raise Exception("This model isn't mapped yet.")
+        for name in (model, f"{provider}/{model}"):
+            if name in rows:
+                return {"key": name, **rows[name]}
+        raise Exception("This model isn't mapped yet.")
+
+    if takes_catalog_only:
+        def get_model_info_helper(model, custom_llm_provider=None, api_base=None, api_key=None, *,
+                                  catalog_only=False, preserve_unset_costs=False):
+            return lookup(model, custom_llm_provider, catalog_only)
+    else:
+        def get_model_info_helper(model, custom_llm_provider=None, api_base=None, api_key=None):
+            return lookup(model, custom_llm_provider, False)
+
+    def get_model_info(model, custom_llm_provider=None, api_base=None, api_key=None):
+        return lookup(model, custom_llm_provider, False)
+
+    module.get_model_info_helper, module.get_model_info = get_model_info_helper, get_model_info
+    module._get_max_position_embeddings = lambda model_name: 8192
+    return module
+
+
+def model_info_enrichment(backend=("model", "stripped")):
+    """The proxy's /model/info of LiteLLM 1.110.1 (_enrich_model_info_with_litellm_data) where the limits of a
+    deployment are concerned. The deployment's own model_info comes first; for the kinds that it does not name,
+    LiteLLM's lookup of the base model, or else of the deployment's model, and for an Azure deployment of the base
+    model only. When that lookup fails, the lookups of backend, in that order: of the deployment's model as it is
+    ("model"), and without its provider's prefix ("stripped")."""
+
+    def row(model, provider=None):
+        try:
+            return sys.modules[CATALOG].get_model_info(model, custom_llm_provider=provider)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def enrich(model, debug=False, llm_router=None):
+        info, name = model.get("model_info", {}), model["litellm_params"]["model"]
+        lookup = info.get("base_model") if "azure" in name or info.get("base_model") else name
+        found = row(lookup) if lookup else {}
+        for kind in backend if not found else ():
+            found = found or (row(name) if kind == "model" else row(name.rsplit("/", 1)[-1], name.partition("/")[0]))
+        model["model_info"] = {**info, **{key: value for key, value in found.items() if key not in info}}
+        return model
+
+    return enrich
 
 
 class RedisError(Exception):
@@ -373,6 +451,19 @@ class UpstreamAnswer:
         return self.Response(self.status, self.content)
 
 
+class PausedUpstream(UpstreamAnswer):
+    """An upstream that answers each request with a listing after a short pause, in which the event loop runs other
+    tasks: the requests of lookups that run at once are in flight together."""
+
+    def __init__(self, listing):
+        super().__init__(200, json.dumps(listing).encode("utf-8"))
+
+    async def get(self, *args, **kwargs):
+        self.calls += 1
+        await asyncio.sleep(0.01)
+        return self.Response(self.status, self.content)
+
+
 def load_guard(litellm_attributes=None):
     stubs = {
         "fastapi": types.ModuleType("fastapi"),
@@ -505,7 +596,8 @@ class Cooldowns:
 class CooldownRouter:
     """A router shaped like LiteLLM 1.110.1's where its cooldowns and its upstream token limits are
     concerned: its health has the cooldowns; its registry has the deployments as model_list entries and serves
-    the limits that its host registry discovered. A refresh asks the host registry for each deployment's limits."""
+    the limits that its host registry discovered. A refresh asks the host registry for the limits of all deployments
+    at once, as the workers of LiteLLM's refresh do."""
 
     def __init__(self, model_list):
         self.deployments = {entry["model_info"]["id"]: entry for entry in model_list}
@@ -531,8 +623,8 @@ class CooldownRouter:
     async def aapply(self, changes):
         if not changes.refresh_model_info:
             return
-        for entry in self.deployments.values():
-            await self.host()._arefresh_deployment_model_info(entry, client=changes.refresh_client)
+        await asyncio.gather(*(self.host()._arefresh_deployment_model_info(entry, client=changes.refresh_client)
+                               for entry in self.deployments.values()))
 
 
 class RegistrySurface:
@@ -2178,12 +2270,13 @@ class GuardTest(unittest.TestCase):
         self.install_router_modules()
         self.install_answer_modules()
         self.install_upstream_info()
+        self.install_catalog()
         for install in (self.module.install_mark_form, self.module.install_router_alias_listing,
                         self.module.install_savings_provider_lookup):
             self.assertTrue(install())
         self.assertEqual(self.module.exercise_patches(),
                          {**dict.fromkeys(self.module.PATCHED, True), "credentials_cooldown": True,
-                          "credentials_answer": True})
+                          "credentials_answer": True, "table_limits": True})
 
     def test_items_in_the_gateways_form_are_marked(self):
         self.with_affinity(EncryptedContentAffinityCheck())
@@ -2741,6 +2834,18 @@ class GuardTest(unittest.TestCase):
                 self.warm()
         return sys.modules[UPSTREAM_INFO]
 
+    def install_catalog(self, backend=("model", "stripped"), **catalog):
+        """LiteLLM's catalog (catalog_module) and model table, and the proxy's /model/info, which reads the catalog
+        (model_info_enrichment)."""
+        proxy = dict(vars(sys.modules[PROXY_SERVER])) if PROXY_SERVER in sys.modules else {}
+        litellm = dict(vars(sys.modules["litellm"])) if "litellm" in sys.modules else {}
+        self.install_modules({
+            CATALOG: vars(catalog_module(**catalog)),
+            "litellm": {**litellm, "model_cost": dict(catalog.get("rows") or CATALOG_ROWS)},
+            PROXY_SERVER: {**proxy, "_enrich_model_info_with_litellm_data": model_info_enrichment(backend)},
+        })
+        return sys.modules[CATALOG]
+
     # A deployment whose upstream does not answer, with which a replica runs the guard's script once (warm).
     WARM = {"deployment": "cetirun-shared-synthetic-warm", "api_key": "synthetic-warm-key"}
 
@@ -2815,30 +2920,34 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(now - slack <= first <= last <= now + slack, (observation, now))
 
     def limits(self, listing, model="gpt-5.4", cache=None, guard=None, deployment=DEPLOYMENT,
-               api_key="synthetic-upstream-key", replica=None, client=None, registry=None):
+               api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None):
         """The limits that a router serves for a deployment after a refresh: the upstream answers with listing,
         or does not answer for None, or client answers. A registry is a router's own: it serves what it
         discovered before, and each refresh asks the upstream again. Without one, the refresh is the first of a
         new router; LiteLLM keeps the last listing for minutes in cache. With replica, another replica of the
-        Gateway refreshes them."""
-        return asyncio.run(self.refresh(listing, model, cache, guard, deployment, api_key, replica, client, registry))
+        Gateway refreshes them. A base_model is the one that the deployment names."""
+        return asyncio.run(self.refresh(listing, model, cache, guard, deployment, api_key, replica, client, registry,
+                                        base_model))
 
     async def refresh(self, listing, model="gpt-5.4", cache=None, guard=None, deployment=DEPLOYMENT,
-                      api_key="synthetic-upstream-key", replica=None, client=None, registry=None):
+                      api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None):
         """limits(), in a running event loop."""
         if replica is not None:
             with self.modules_of(replica.modules):
                 return await self.refresh(listing, model, cache, replica.guard, deployment, api_key, client=client,
-                                          registry=registry)
+                                          registry=registry, base_model=base_model)
         guard = guard or self.module
         if registry is None:
             registry = sys.modules[UPSTREAM_REGISTRY].HostRegistry(cache)
         else:
             registry._core_cache.in_memory_cache.values.clear()
         entry = registry.deployments.get(deployment)
-        if entry is None or entry["model_name"] != model or entry["litellm_params"]["api_key"] != api_key:
+        if (entry is None or entry["model_name"] != model or entry["litellm_params"]["api_key"] != api_key
+                or entry["model_info"].get("base_model") != base_model):
             entry = {"model_name": model, "model_info": {"id": deployment},
                      "litellm_params": {"model": f"openai/{model}", "api_base": self.UPSTREAM, "api_key": api_key}}
+            if base_model is not None:
+                entry["model_info"]["base_model"] = base_model
             registry.deployments[deployment] = entry
         await registry._arefresh_deployment_model_info(entry, client=client or guard.ExerciseUpstream(listing))
         return registry.served(deployment)
@@ -3566,21 +3675,20 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.limits(self.ADVERTISED, replica=other), self.LIMITS)
         self.assertEqual(self.limits(None), self.LIMITS)
 
-    def test_the_limits_that_litellm_falls_back_to_are_those_of_its_table(self):
-        # As the proxy's /model/info reads LiteLLM's table: for the deployment's model, or for the base model that
-        # the deployment names, also as an object; only positive whole limits of the three kinds; none for a model
-        # that the table does not have.
+    def test_the_limits_that_litellm_falls_back_to_are_those_of_its_catalog(self):
+        # As the proxy's /model/info reads LiteLLM's catalog: for the base model that the deployment names, also as
+        # an object, or for the deployment's model; for an Azure deployment, the base model only. When the catalog
+        # does not have that model, for the deployment's model, as it is or without its provider's prefix; a row
+        # without limits ends the lookups, as /model/info takes it too. Only positive whole limits of the three
+        # kinds; none of a kind that the deployment's own model_info names; none for a model that the catalog does
+        # not have. Each lookup reads the catalog only.
         rows = {"gpt-5.4": {"max_tokens": 128000, "max_input_tokens": 1050000, "max_output_tokens": 128000,
                             "mode": "chat"},
                 "openai/gpt-5.4": {"max_input_tokens": 1050000, "max_output_tokens": 0, "max_tokens": True},
-                "azure/terra": {"max_input_tokens": 400000}}
-
-        def get_model_info(model):
-            if model not in rows:
-                raise Exception("This model isn't mapped yet.")
-            return dict(rows[model])
-
-        self.install_modules({"litellm": {"get_model_info": get_model_info}})
+                "azure/terra": {"max_input_tokens": 400000},
+                "hosted_vllm/synthetic": {"max_input_tokens": 32768},
+                "synthetic-without-limits": {"mode": "chat"}}
+        catalog = self.install_catalog(rows=rows)
         table = {"max_tokens": 128000, "max_input_tokens": 1050000, "max_output_tokens": 128000}
         for deployment, limits in (
                 ({"litellm_params": {"model": "openai/terra"}, "model_info": {"id": "x", "base_model": "gpt-5.4"}}, table),
@@ -3589,33 +3697,136 @@ class GuardTest(unittest.TestCase):
                                        model_info=types.SimpleNamespace(id="x", base_model="gpt-5.4")), table),
                 ({"litellm_params": {"model": "openai/gpt-5.4"}, "model_info": {"id": "x"}},
                  {"max_input_tokens": 1050000}),
-                ({"litellm_params": {"model": "azure/terra"}, "model_info": {"id": "x"}}, {}),
+                ({"litellm_params": {"model": "openai/gpt-5.4"}, "model_info": {"id": "x", "base_model": "unknown"}},
+                 {"max_input_tokens": 1050000}),
+                ({"litellm_params": {"model": "openai/gpt-5.4"},
+                  "model_info": {"id": "x", "base_model": "synthetic-without-limits"}}, {}),
+                ({"litellm_params": {"model": "azure/terra"}, "model_info": {"id": "x"}}, {"max_input_tokens": 400000}),
+                ({"litellm_params": {"model": "openai/synthetic"}, "model_info": {"id": "x", "base_model": "unknown"}},
+                 {}),
+                ({"litellm_params": {"model": "hosted_vllm/openai/synthetic"}, "model_info": {"id": "x"}},
+                 {"max_input_tokens": 32768}),
+                ({"litellm_params": {"model": "openai/terra"},
+                  "model_info": {"id": "x", "base_model": "gpt-5.4", "max_input_tokens": None, "max_tokens": 1000}},
+                 {"max_output_tokens": 128000}),
                 ({"litellm_params": {"model": "openai/unmapped"}, "model_info": {"id": "x"}}, {})):
             with self.subTest(deployment=deployment):
                 self.assertEqual(self.module.table_limits(deployment), limits)
+        self.assertTrue(catalog.lookups)
+        self.assertTrue(all(catalog_only for _, _, catalog_only in catalog.lookups), catalog.lookups)
+        # A model that the catalog does not have is looked up once as it is, then without its provider's prefix.
+        del catalog.lookups[:]
+        self.module.table_limits({"litellm_params": {"model": "openai/unmapped"}, "model_info": {"id": "x"}})
+        self.assertEqual(catalog.lookups, [("openai/unmapped", None, True), ("unmapped", "openai", True)])
 
-    def test_a_kind_of_limit_that_a_read_left_out_has_the_limit_of_litellm_table(self):
-        # LiteLLM's table has 922,000 input tokens for the model. Another replica read a window without an input
-        # limit, at times that overlap this replica's read of a larger input limit: Redis cannot order them. The
-        # read without the kind has the table's limit, the smaller one, so the result advertises none, and LiteLLM
-        # falls back to its table.
+    def test_the_fallback_is_read_for_a_deployment_whose_limits_litellm_asks_and_only_from_the_catalog(self):
+        # LiteLLM asks an upstream for the limits only of a deployment of an OpenAI-compatible provider with an
+        # api_base. The refresh of another deployment, such as a Copilot route through the Agent's proxy, or a Hugging
+        # Face deployment, reads nothing. For a deployment that it asks, the guard reads LiteLLM's catalog without
+        # asking a provider: LiteLLM's own lookup of a Hugging Face base model would ask Hugging Face, and the
+        # refresh would wait for it.
+        self.install_upstream_info()
+        catalog = self.install_catalog()
+        asked = []
+        catalog._get_max_position_embeddings = lambda model_name: asked.append(model_name)
+        registry = sys.modules[UPSTREAM_REGISTRY].HostRegistry(ListingCache())
+        for model, base in (("litellm_proxy/gpt-5.4", "huggingface/synthetic"), ("huggingface/synthetic", None)):
+            with self.subTest(model=model):
+                entry = {"model_name": "gpt-5.4", "model_info": {"id": "synthetic-other", "base_model": base},
+                         "litellm_params": {"model": model, "api_base": self.UPSTREAM, "api_key": "synthetic"}}
+                registry.deployments["synthetic-other"] = entry
+                asyncio.run(registry._arefresh_deployment_model_info(
+                    entry, client=self.module.ExerciseUpstream(self.ADVERTISED)))
+                self.assertEqual(catalog.lookups, [])
+        self.assertEqual(self.limits(self.ADVERTISED, base_model="huggingface/synthetic"), self.LIMITS)
+        self.assertEqual(catalog.lookups, [("huggingface/synthetic", None, True), ("openai/gpt-5.4", None, True),
+                                           ("gpt-5.4", "openai", True)])
+        self.assertEqual(asked, [])
+
+    def assert_a_left_out_kind_has_the_catalogs_limit(self, base_model=None):
+        """Another replica read a window without an input limit, at times that overlap this replica's read of a
+        larger input limit: Redis cannot order them. LiteLLM's catalog has 922,000 input tokens for the model: the
+        read without the kind has that limit, the smaller one, so the result advertises none, and LiteLLM falls back
+        to its catalog."""
         table = {"max_input_tokens": 922000, "max_output_tokens": 128000}
-
-        def get_model_info(model):
-            if model != "openai/gpt-5.4":
-                raise Exception("This model isn't mapped yet.")
-            return dict(table, mode="chat")
-
-        self.install_modules({"litellm": {"get_model_info": get_model_info}})
+        self.install_catalog(rows={"openai/gpt-5.4": dict(table, mode="chat")})
         redis = self.shared_redis()
         self.install_upstream_info()
-        self.assertEqual(self.limits(None), {})
+        self.assertEqual(self.limits(None, base_model=base_model), {})
         name, now = self.stored(redis)[0], redis.time_ms()
         redis.put(name, json.dumps({"limits": {"max_output_tokens": 16384}, "etag": "synthetic-other",
                                     "epoch": self.epoch(redis), "late": False, "observed_ms": [now - 10000, now + 10000]}))
         larger = {"max_input_tokens": 1050000, "max_output_tokens": 128000}
-        self.assertEqual(self.limits(self.listing(larger)), {"max_output_tokens": 16384})
+        self.assertEqual(self.limits(self.listing(larger), base_model=base_model), {"max_output_tokens": 16384})
         self.assertEqual(self.stored(redis)[1]["limits"], {"max_output_tokens": 16384})
+
+    def test_a_kind_of_limit_that_a_read_left_out_has_the_limit_of_litellm_table(self):
+        self.assert_a_left_out_kind_has_the_catalogs_limit()
+
+    def test_a_left_out_kind_has_the_limit_of_the_model_when_the_catalog_does_not_have_the_base_model(self):
+        # /model/info then falls back to the limits of the deployment's model.
+        self.assert_a_left_out_kind_has_the_catalogs_limit(base_model="synthetic-unknown")
+
+    def test_the_deployments_of_one_listing_take_one_read(self):
+        # LiteLLM's refresh looks up the deployments of a replica at once, and a lookup asks the upstream when LiteLLM
+        # keeps no listing for its URL and headers. A lookup of a listing that another lookup reads waits for that
+        # read, and takes the answer that LiteLLM keeps from it: one request, one read for both deployments.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        cache, client = ListingCache(), PausedUpstream(self.ADVERTISED)
+        sol = "cetirun-shared-synthetic-sol"
+
+        async def both():
+            return await asyncio.gather(self.refresh(None, cache=cache, client=client),
+                                        self.refresh(None, cache=cache, client=client, deployment=sol))
+
+        self.assertEqual(asyncio.run(both()), [self.LIMITS, self.LIMITS])
+        self.assertEqual(client.calls, 1)
+        reads = {self.stored(redis, deployment)[1]["etag"] for deployment in (self.DEPLOYMENT, sol)}
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_the_lock_of_a_listing_belongs_to_the_running_event_loop(self):
+        # The image build runs LiteLLM's router in event loops of its own: a lock that waited in one loop cannot wait
+        # in another.
+        self.install_upstream_info()
+        sol = "cetirun-shared-synthetic-sol"
+        for _ in range(2):
+            cache, client = ListingCache(), PausedUpstream(self.ADVERTISED)
+
+            async def both():
+                return await asyncio.gather(self.refresh(None, cache=cache, client=client),
+                                            self.refresh(None, cache=cache, client=client, deployment=sol))
+
+            self.assertEqual(asyncio.run(both()), [self.LIMITS, self.LIMITS])
+            self.assertEqual(client.calls, 1)
+
+    def test_a_cached_answer_does_not_repeat_another_read_of_the_listing(self):
+        # Two deployments of one listing used to send a request each. At the next refresh, LiteLLM answered both from
+        # the listing of the read that ended last, which was a new observation for the other deployment: one that
+        # overlaps its own read, which Redis's clock then dated late, at the time of that refresh. So it could not be
+        # ordered before a withdrawal that another replica read meanwhile, and the limits came back.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        other = self.replica()
+        cache, client = ListingCache(), PausedUpstream(self.ADVERTISED)
+        sol = "cetirun-shared-synthetic-sol"
+        # The read of another replica at the same time, which Redis cannot order against this replica's read.
+        name, now = self.stored(redis)[0], redis.time_ms()
+        redis.put(name, json.dumps({"limits": self.LIMITS, "etag": "synthetic-other", "epoch": self.epoch(redis),
+                                    "late": False, "observed_ms": [now - 10000, now + 10000]}))
+
+        async def both():
+            return await asyncio.gather(self.refresh(None, cache=cache, client=client),
+                                        self.refresh(None, cache=cache, client=client, deployment=sol))
+
+        self.assertEqual(asyncio.run(both()), [self.LIMITS, self.LIMITS])
+        self.advance(60)
+        self.assertEqual(self.limits(self.listing(self.LIMITS, model="other-model"), replica=other), {})
+        self.assertIsNone(self.stored(redis)[1]["limits"])
+        # This replica's next refresh: LiteLLM answers from the listing that it keeps.
+        self.advance(60)
+        self.assertEqual(self.limits(None, cache=cache), {})
+        self.assertIsNone(self.stored(redis)[1]["limits"])
 
     def test_a_deployment_takes_the_answer_of_a_read_once(self):
         # Redis keeps the window that this replica read. A new replica reads the same window: its first read is
@@ -4225,6 +4436,23 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_kept_upstream_limits(), True)
 
+    def test_lookups_that_do_not_wait_for_a_read_of_their_listing_fail_the_build(self):
+        # The router looks up the deployments of a refresh at once: without the lock, two deployments of one listing
+        # send two requests.
+        self.install_upstream_info()
+        self.install_router_modules()
+
+        class Free:
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *args):
+                return None
+
+        self.module.listing_lock = lambda listing: Free()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_kept_upstream_limits(), False)
+
     def test_limits_that_are_not_kept_for_each_deployment_fail_the_build(self):
         self.install_upstream_info()
         self.install_router_modules()
@@ -4282,6 +4510,31 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(self.module.install_kept_upstream_limits())
         self.install_router_modules(Router)
         self.assertIs(self.module.exercise_kept_upstream_limits(), False)
+
+    def test_the_build_checks_that_the_guard_reads_the_fallback_as_model_info_serves_it(self):
+        self.install_catalog()
+        self.assertIs(self.module.exercise_table_limits(), True)
+
+    def test_a_model_info_that_falls_back_otherwise_fails_the_build(self):
+        # A /model/info that does not read the deployment's model when the catalog does not have its base model, or
+        # that reads it without its provider's prefix first.
+        for backend in ((), ("stripped", "model")):
+            with self.subTest(backend=backend):
+                self.install_catalog(backend=backend)
+                self.assertIs(self.module.exercise_table_limits(), False)
+
+    def test_a_catalog_lookup_that_asks_a_provider_fails_the_build(self):
+        self.install_catalog(honors_catalog_only=False)
+        self.assertIs(self.module.exercise_table_limits(), False)
+
+    def test_a_litellm_that_cannot_read_its_catalog_alone_fails_the_build(self):
+        self.install_catalog(takes_catalog_only=False)
+        self.assertIs(self.module.exercise_table_limits(), False)
+
+    def test_a_catalog_lookup_that_finds_none_of_the_models_fails_the_build(self):
+        # Then the guard and /model/info agree on no limits at all, and the build has checked nothing.
+        self.install_catalog(rows={})
+        self.assertIs(self.module.exercise_table_limits(), False)
 
     # ----- the model listing of keys the operator issued -----
 

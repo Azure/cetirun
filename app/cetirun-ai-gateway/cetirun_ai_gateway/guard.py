@@ -569,6 +569,8 @@ UPSTREAM_INFO_MODULE = "litellm.llms.openai_like.model_info"
 UPSTREAM_LISTING_KEY = "upstream_model_info:"
 UPSTREAM_REGISTRY_MODULE = "litellm.router_rust.surface.registry"
 UPSTREAM_REFRESH = "_arefresh_deployment_model_info"
+# LiteLLM's module whose lookup reads the limits of a model in its catalog (catalog_limits).
+CATALOG_MODULE = "litellm.utils"
 # The key of a deployment's newest observation in the Gateway's Redis: this prefix and a hash of the
 # deployment's ID, the upstream's models URL and the model. An observation is an answer of the upstream: the
 # limits that it advertised for the model, or none, an ID of the read, two times of Redis's clock between which
@@ -639,8 +641,8 @@ UPSTREAM_PROMPT_DATING = 5
 # whole milliseconds.
 UPSTREAM_CLOCK_RATE = 0.001
 UPSTREAM_CLOCK_SLACK_MS = 1
-# The deployment whose limits the router refreshes, in the task that refreshes them, whether the newest
-# observation of it has no limits, and the limits that LiteLLM falls back to for it (table_limits).
+# The deployment whose limits the router refreshes, in the task that refreshes them: its ID, its entry of the
+# router's model list, and whether the newest observation of it has no limits.
 REFRESHING_DEPLOYMENT = contextvars.ContextVar("cetirun_refreshing_deployment", default=None)
 # The kinds of token limits that LiteLLM reads from an upstream's listing.
 UPSTREAM_LIMIT_KINDS = ("max_tokens", "max_input_tokens", "max_output_tokens")
@@ -653,6 +655,8 @@ KEPT_UPSTREAM_LIMITS = {}
 UPSTREAM_LISTINGS = {}
 TAKEN_READS = {}
 FAILED_UPSTREAMS = set()
+# The lock of each listing that this replica reads, with its event loop (listing_lock).
+UPSTREAM_LISTING_LOCKS = {}
 # This replica's clock. It measures time only in this replica: when LiteLLM sent the request for a listing and
 # when it received the listing, and the round trips to Redis, with which Redis's clock dates the reads.
 clock = time.monotonic
@@ -674,6 +678,20 @@ def upstream_listing_key(module, api_base, headers):
     """The key under which LiteLLM keeps an upstream's listing: the models URL and the request's headers."""
     url = module.add_path_to_api_base(api_base, "/v1/models")
     return UPSTREAM_LISTING_KEY + hashlib.sha256(json.dumps((url, sorted(headers.items()))).encode()).hexdigest()
+
+
+def listing_lock(listing):
+    """The lock of a listing in the running event loop. LiteLLM's refresh looks up the deployments of a replica at
+    once, and a lookup asks the upstream when LiteLLM keeps no listing for its URL and headers: so each deployment of
+    one listing sent its own request and took the answer of its own read. A later answer from LiteLLM's cache, which
+    keeps the listing of the read that ended last, was then a new observation for the other deployments, of a read
+    that overlaps their own. A lookup of a listing that another lookup reads waits for that read now, and gets the
+    answer that LiteLLM keeps from it: the deployments of one listing take one read."""
+    loop = asyncio.get_running_loop()
+    held = UPSTREAM_LISTING_LOCKS.get(listing)
+    if held is None or held[0] is not loop:
+        held = UPSTREAM_LISTING_LOCKS[listing] = (loop, asyncio.Lock())
+    return held[1]
 
 
 def read_time():
@@ -811,7 +829,7 @@ def same_observation(one, other):
 def smaller_limits(one, other, fallback=None):
     """The smaller limit of each kind of two observations' limits, or None when the result has none. An observation
     that does not have a kind of limit has the one that LiteLLM falls back to for the deployment (fallback: of its
-    model table, table_limits), or no limit when LiteLLM has none either. When that fallback is the smaller limit
+    catalog, table_limits), or no limit when LiteLLM has none either. When that fallback is the smaller limit
     of a kind, the result does not have the kind either, so LiteLLM falls back to it as it does for the read that
     left the kind out."""
     one, other, fallback = one or {}, other or {}, fallback or {}
@@ -1061,11 +1079,15 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
     LiteLLM answers from the listing that it keeps: the model's limits, or none. A deployment takes the answer of a
     read once (TAKEN_READS). The router gets the newest observation, so the replicas agree: after a successful
     request, its answer, unless another replica read a later one; when the upstream did not answer, the limits that
-    it advertised last. An observation without limits withdraws them."""
+    it advertised last. An observation without limits withdraws them. LiteLLM looks up the limits only of a
+    deployment whose upstream can advertise them, and only then the guard reads the limits that LiteLLM falls back
+    to for it (table_limits)."""
     key = upstream_limits_key(module, state["deployment"], api_base, model)
     record = UPSTREAM_LISTINGS.get(listing)
     answered = record is not None and record.answered
-    fallback = state.get("fallback")
+    if not answered and limits:
+        return limits  # a listing that LiteLLM read before the guard replaced its lookup
+    fallback = table_limits(state["entry"])
     local, read = live_observation(KEPT_UPSTREAM_LIMITS.get(key)), None
     if answered:
         FAILED_UPSTREAMS.discard(key)
@@ -1075,8 +1097,6 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
             local = newer_read(local, {"limits": token_limits(dict(limits)) if limits else None, "etag": read,
                                        "seen": record.seen, "observed_ms": None, "epoch": None, "late": False,
                                        "reference": record.reference, "read": record}, fallback)
-    elif limits:
-        return limits  # a listing that LiteLLM read before the guard replaced its lookup
     if local is None:
         KEPT_UPSTREAM_LIMITS.pop(key, None)
     else:
@@ -1097,21 +1117,42 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
     return MappingProxyType(dict(newest["limits"]))
 
 
+def catalog_limits(model, provider=None):
+    """The token limits of a model, of a provider when one is given, in LiteLLM's catalog, as LiteLLM's lookup of
+    the model reads them: the positive whole limits of each kind; or None when the catalog does not have the model.
+    The lookup reads the catalog only (catalog_only): LiteLLM's own lookup asks Hugging Face about a Hugging Face
+    model, and an Ollama server about its models, and a refresh that waited for them would hold up the requests of
+    this replica."""
+    utils = sys.modules.get(CATALOG_MODULE)
+    if utils is None or not isinstance(model, str):
+        return None
+    try:
+        row = utils.get_model_info_helper(model=model, custom_llm_provider=provider, catalog_only=True)
+    except Exception:  # noqa: BLE001  # a model that the catalog does not have
+        return None
+    return {name: row[name] for name in UPSTREAM_LIMIT_KINDS
+            if isinstance(row.get(name), int) and not isinstance(row.get(name), bool) and row[name] > 0}
+
+
 def table_limits(raw_deployment):
     """The token limits that LiteLLM falls back to for a deployment, of each kind that its upstream does not
-    advertise: those of its model table for the deployment's model, or for the base model that the deployment
-    names, as the proxy's /model/info reads them. None of a kind that the table does not have, and none for a
-    model that it does not have."""
+    advertise, as the proxy's /model/info reads them from LiteLLM's catalog (catalog_limits): those of the base
+    model that the deployment names; when it names none, or the catalog does not have it, those of the deployment's
+    model, as it is or without its provider prefix. None of a kind that the catalog does not have, or that the
+    deployment's own model_info names, also as null: /model/info does not fall back to the catalog for it."""
     try:
         params, info = field_of(raw_deployment, "litellm_params"), field_of(raw_deployment, "model_info")
         model, base = field_of(params, "model"), field_of(info, "base_model")
-        if "azure" in str(model) or base:
-            model = base
-        row = sys.modules["litellm"].get_model_info(model)
-        return {name: row[name] for name in UPSTREAM_LIMIT_KINDS
-                if isinstance(row.get(name), int) and not isinstance(row.get(name), bool) and row[name] > 0}
-    except Exception:  # noqa: BLE001  # a model that LiteLLM's table does not have
-        return {}
+        lookups = [(base, None)] if base else []
+        if isinstance(model, str):
+            lookups += [(model, None), (model.rsplit("/", 1)[-1], model.partition("/")[0])]
+        for name, provider in lookups:
+            limits = catalog_limits(name, provider)
+            if limits is not None:
+                return {kind: limit for kind, limit in limits.items() if not (isinstance(info, dict) and kind in info)}
+    except Exception:  # noqa: BLE001  # a deployment without the fields of one
+        pass
+    return {}
 
 
 def withdraw_served_limits(registry, model_id, raw_deployment):
@@ -1136,7 +1177,8 @@ def install_kept_upstream_limits():
     when the upstream stopped answering, and when it answered again. Each answer of the upstream is an
     observation: the limits that the upstream advertised for the model, or none, between the times when LiteLLM
     sent its request and received the listing. The client that the replacement passes on shows whether LiteLLM
-    asked the upstream, or answered from the listing that it keeps, and whether the upstream answered. The guard
+    asked the upstream, or answered from the listing that it keeps, and whether the upstream answered. The
+    replacement lets one lookup of a listing ask the upstream at a time (listing_lock). The guard
     keeps the newest observation in the replica and in the Gateway's Redis. Each replica dates its reads once by
     Redis's clock, with a round trip, and combines its observation with the one in Redis at each refresh
     (newest_observation): a read replaces another only when it certainly happened later; otherwise the smaller
@@ -1162,8 +1204,8 @@ def install_kept_upstream_limits():
     if not getattr(refresh, "cetirun_kept_limits", False):
         async def refresh_deployment(self, raw_deployment, *args, **kwargs):
             model_id = deployment_id(raw_deployment)
-            state = None if model_id is None else {"deployment": model_id, "withdrawn": False,
-                                                   "fallback": table_limits(raw_deployment)}
+            state = None if model_id is None else {"deployment": model_id, "entry": raw_deployment,
+                                                   "withdrawn": False}
             token = REFRESHING_DEPLOYMENT.set(state)
             try:
                 result = await refresh(self, raw_deployment, *args, **kwargs)
@@ -1182,11 +1224,19 @@ def install_kept_upstream_limits():
 
     async def get_openai_compatible_model_info(*, model, api_base, headers, client, cache):
         observed = ObservedClient(client, module)
-        limits = await original(model=model, api_base=api_base, headers=headers, client=observed, cache=cache)
         try:
             listing = upstream_listing_key(module, api_base, headers)
-            if observed.asked:
-                remember_listing(listing, observed.answered, observed.sent, observed.reference)
+            lock = listing_lock(listing)
+        except Exception:  # noqa: BLE001  # the lookup goes on as LiteLLM's own
+            return await original(model=model, api_base=api_base, headers=headers, client=client, cache=cache)
+        async with lock:
+            limits = await original(model=model, api_base=api_base, headers=headers, client=observed, cache=cache)
+            try:
+                if observed.asked:
+                    remember_listing(listing, observed.answered, observed.sent, observed.reference)
+            except Exception:  # noqa: BLE001  # a refresh never fails on this lookup
+                return limits
+        try:
             state = REFRESHING_DEPLOYMENT.get()
             if state is None:
                 return limits
@@ -1286,7 +1336,8 @@ REQUEST_PROCESSING_MODULE = "litellm.proxy.common_request_processing"
 
 class ExerciseUpstream:
     """The models endpoint of an OpenAI-compatible upstream for the build check: one listing, or a failed
-    request for None."""
+    request for None. It counts the requests, and answers each after a pause in which the event loop runs other
+    tasks, as a network does."""
 
     class Response:
         def __init__(self, listing):
@@ -1296,9 +1347,11 @@ class ExerciseUpstream:
             return None
 
     def __init__(self, listing):
-        self.listing = listing
+        self.listing, self.requests = listing, 0
 
     async def get(self, *args, **kwargs):
+        self.requests += 1
+        await asyncio.sleep(0)
         if self.listing is None:
             raise ConnectionError(EXERCISE_MODEL)
         return self.Response(self.listing)
@@ -1309,8 +1362,8 @@ def exercise_kept_upstream_limits():
     its own: a router keeps the limits that the upstream advertised while it does not answer; a router that starts
     meanwhile has them for the deployment, and none for another deployment of the same upstream and model; and
     the first router stops serving them as soon as the upstream answers with an empty listing, and keeps none
-    when the upstream then does not answer. Each refresh asks the upstream again: the exercise removes the listing
-    that LiteLLM keeps for minutes."""
+    when the upstream then does not answer. Each refresh asks the upstream again, once also for two deployments of
+    its listing: the exercise removes the listing that LiteLLM keeps for minutes."""
     router_class = importlib.import_module(ROUTER_MODULE).Router
     change_set = importlib.import_module(ROUTER_API_MODULE).ChangeSet
     module = importlib.import_module(UPSTREAM_INFO_MODULE)
@@ -1325,9 +1378,11 @@ def exercise_kept_upstream_limits():
             for model_id in ids])
 
     async def refresh(target, answer, *ids):
+        """The limits that the router serves for each deployment after a refresh, and the requests it sent."""
         target.registry()._router._core_cache.in_memory_cache.delete_cache(listing)
-        await target.aapply(change_set(refresh_model_info=True, refresh_client=ExerciseUpstream(answer)))
-        return [dict(target.registry().discovered_model_info(model_id)) for model_id in ids]
+        upstream = ExerciseUpstream(answer)
+        await target.aapply(change_set(refresh_model_info=True, refresh_client=upstream))
+        return [dict(target.registry().discovered_model_info(model_id)) for model_id in ids], upstream.requests
 
     async def run():
         serving, other = router(EXERCISE_MODEL), f"{EXERCISE_MODEL}-other"
@@ -1337,7 +1392,43 @@ def exercise_kept_upstream_limits():
                 await refresh(serving, {"data": []}, EXERCISE_MODEL),
                 await refresh(serving, None, EXERCISE_MODEL)]
 
-    return asyncio.run(run()) == [[advertised], [advertised], [advertised, {}], [{}], [{}]]
+    return asyncio.run(run()) == [([advertised], 1), ([advertised], 1), ([advertised, {}], 1), ([{}], 1), ([{}], 1)]
+
+
+def exercise_table_limits():
+    """Whether the guard reads the limits that LiteLLM falls back to for a deployment from LiteLLM's catalog as the
+    proxy's /model/info serves them: those of a base model in the catalog; those of the deployment's model when the
+    catalog does not have the base model, and for an Azure deployment without one; and none when the catalog has
+    neither. And whether it reads them without asking a provider: LiteLLM's own lookup of a Hugging Face base model
+    asks Hugging Face."""
+    utils = importlib.import_module(CATALOG_MODULE)
+    proxy = importlib.import_module(PROXY_SERVER_MODULE)
+    known = next(name for name, row in importlib.import_module("litellm").model_cost.items()
+                 if "/" not in name and row.get("litellm_provider") == "openai" and row.get("mode") == "chat"
+                 and all(isinstance(row.get(kind), int) and row[kind] > 0 for kind in UPSTREAM_LIMIT_KINDS[1:]))
+    # A model that the catalog does not have: the routers of the other exercises add their models to it.
+    missing = f"{EXERCISE_MODEL}-not-in-catalog"
+
+    def entry(model, base=None):
+        info = {"id": missing} if base is None else {"id": missing, "base_model": base}
+        return {"model_name": missing, "litellm_params": {"model": model}, "model_info": info}
+
+    def served(model, base=None):
+        info = proxy._enrich_model_info_with_litellm_data(entry(model, base))["model_info"]
+        return {kind: info[kind] for kind in UPSTREAM_LIMIT_KINDS
+                if isinstance(info.get(kind), int) and not isinstance(info.get(kind), bool) and info[kind] > 0}
+
+    deployments = [(f"openai/{missing}", known), (f"openai/{known}", missing), (f"azure/{known}", None),
+                   (f"openai/{missing}", None)]
+    expected = [served(model, base) for model, base in deployments]
+    asked, original = [], utils._get_max_position_embeddings
+    utils._get_max_position_embeddings = lambda model_name: asked.append(model_name)
+    try:
+        read = [table_limits(entry(model, base)) for model, base in deployments]
+        hugging_face = table_limits(entry(f"openai/{known}", f"huggingface/{missing}"))
+    finally:
+        utils._get_max_position_embeddings = original
+    return read == expected and all(expected[:2]) and not expected[3] and hugging_face == expected[1] and not asked
 
 
 def exercise_credentials_answer():
@@ -1390,6 +1481,7 @@ def exercise_patches():
         "credentials_cooldown": exercise_credentials_cooldown,
         "credentials_answer": exercise_credentials_answer,
         "kept_upstream_limits": exercise_kept_upstream_limits,
+        "table_limits": exercise_table_limits,
     }
     results = {}
     # The exercises fail requests on purpose; their log lines would read as failures of the build.

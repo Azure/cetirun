@@ -2305,7 +2305,12 @@ these actions:
   observation in Redis with its own: the later read wins, and of two reads that
   the clock of Redis cannot order, the smaller limit of each kind wins until a
   later read. A read that does not advertise a kind of limit has the limit that
-  LiteLLM falls back to, from its table. When that limit is the smaller one,
+  LiteLLM falls back to, as `/model/info` reads it from the catalog of LiteLLM:
+  the limit of the base model, or else the limit of the model of the
+  deployment. A kind that the `model_info` of the deployment sets has no such
+  limit. The AI Gateway reads these limits only for a deployment whose upstream
+  LiteLLM asks, and only from the catalog. It does not ask a provider, as the
+  lookup of LiteLLM asks Hugging Face. When that limit is the smaller one,
   the result does not advertise the kind either, so LiteLLM falls back to it.
   That result counts from the read that began later, which
   advertised no smaller limit, so Redis keeps it 30 days after that read.
@@ -2315,7 +2320,11 @@ these actions:
   value with its result and writes again. A replica uses what it knows when
   Redis does not answer, and writes it at the next refresh. A deployment takes
   the answer of a read once: when LiteLLM answers from the same listing again,
-  the replica does not take that answer as a new observation.
+  the replica does not take that answer as a new observation. LiteLLM looks up
+  the limits of several deployments at once. When it looks up deployments of one
+  listing, the first lookup asks the upstream, and the others wait for its
+  answer and take it from the listing that LiteLLM keeps. So the deployments of
+  one listing take one read.
   The ID of the deployment scopes the limits: two deployments with one upstream
   URL and model keep their own limits, and a changed credential keeps them.
   When the upstream answers without limits for the model, also with an empty
