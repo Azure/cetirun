@@ -56,6 +56,21 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertNotIn("kube-system", {namespace for namespace, _, _ in routes})
         self.assertEqual({tuple(target["parsers"]) for target in targets}, {("json",)})
 
+    def test_kube_system_logs_can_be_added_to_the_platform_routes(self):
+        # As the observability page shows: the list replaces the default one, and an Agent's Pods still come first.
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text())["logs"]["platformNamespaces"]
+        namespaces = [*defaults, "kube-system"]
+        config = self.collector_config(self.render("--set", "logs.platformNamespaces={" + ",".join(namespaces) + "}"))
+        targets = config["host-log"][0]["static-pod-target"]
+        routes = [(target.get("namespace", ""), target.get("label-targets", {}), target["destination"]) for target in targets]
+        for namespace in ["cetirun-system", *namespaces]:
+            self.assertIn((namespace, {}, "CetiRunLogs:Platform"), routes)
+        self.assertEqual([destination for _, _, destination in routes[:3]],
+                         ["CetiRunAgents:AgentLogs", "CetiRunAgents:AgentLogs", "CetiRunAgents:CopilotProxy"])
+        observability = (ROOT / "site/content/en/docs/operations/observability.md").read_text()
+        documented = re.search(r"        platformNamespaces:\n((?:          - [\w-]+\n)+)```", observability)[1]
+        self.assertEqual(re.findall(r"- ([\w-]+)", documented), namespaces)
+
     def test_collector_has_no_write_endpoint_and_keeps_only_listed_metrics(self):
         config = self.collector_config(self.render())
         for section in ("otel-log", "otel-metric", "prometheus-remote-write", "kubelet-discovery"):
