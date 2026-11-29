@@ -165,6 +165,36 @@ export function groupLabel(group: UsageGroup, groupBy: UsageGroupBy): string {
   }
 }
 
+const VERIFIED_USER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The name of a group among the groups of a page. An Agent group whose name
+ * another Agent group of the page has too, for example a deleted Agent and a
+ * new one with its name, also shows the start of its UID: at least 8
+ * characters, and as many as tell it from the others.
+ */
+export function groupName(group: UsageGroup, groupBy: UsageGroupBy, groups: UsageGroup[]): string {
+  const label = groupLabel(group, groupBy);
+  if (groupBy !== "agent" || !group.key || !group.agent) return label;
+  const others = groups.filter((other) => other.key && other.key !== group.key && other.agent === group.agent).map((other) => other.key);
+  if (others.length === 0) return label;
+  let length = 8;
+  while (length < group.key.length && others.some((key) => key.slice(0, length) === group.key.slice(0, length))) length++;
+  return `${label} (${group.key.slice(0, length)})`;
+}
+
+/**
+ * What an AI Gateway user ID other than a verified owner's is. Since CetiRun
+ * v0.2.0 a key's user is the owner's tenant and object IDs, or agent:<Agent UID>
+ * for an Agent without them; earlier keys had the owner's alias. One person can
+ * so have several user groups, which the Portal does not merge.
+ */
+export function userNote(key: string): string | undefined {
+  if (!key || VERIFIED_USER.test(key)) return undefined;
+  if (key.toLowerCase().startsWith("agent:")) return `An Agent without a verified owner (${key})`;
+  return `An alias from before CetiRun v0.2.0 (${key})`;
+}
+
 /** The groupings of each report: a user sees the user's own Agents only. */
 export const USER_GROUPINGS: UsageGroupBy[] = ["agent", "model", "day"];
 export const ADMIN_GROUPINGS: UsageGroupBy[] = ["team", "user", "agent", "model", "day"];

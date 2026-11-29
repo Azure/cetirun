@@ -65,9 +65,16 @@ describe("UsageReport for a Portal administrator", () => {
   afterEach(() => vi.useRealTimers());
 
   it("drills down from a Team to its users and their Agents, and drops a filter", async () => {
+    const alice = "11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222";
     vi.mocked(usageApi.getAdminUsage).mockImplementation(async (query) => {
       if (query.groupBy === "team") return report([group({ key: "sm-team", spendUSD: 0.3 }), group({ key: "", spendUSD: 0.1 })], { groupBy: "team" });
-      if (query.groupBy === "user") return report([group({ key: "tenant-1/object-alice", aliases: ["alice"], displayName: "alice@example.com" })], { groupBy: "user" });
+      if (query.groupBy === "user") {
+        return report([
+          group({ key: alice, aliases: ["alice"], displayName: "alice@example.com" }),
+          group({ key: "agent:33333333-3333-3333-3333-333333333333", aliases: ["bob"], displayName: "bob@example.com" }),
+          group({ key: "bob", aliases: ["bob"] }),
+        ], { groupBy: "user" });
+      }
       return report([
         group({ key: "uid-1", agent: "alice-oc", current: true, displayName: "Alice's agent", spendUSD: 0.2, copilotSpendUSD: 0.05 }),
         group({ key: "uid-2", agent: "gone", current: false }),
@@ -84,11 +91,15 @@ describe("UsageReport for a Portal administrator", () => {
 
     const users = await screen.findByRole("table", { name: "Usage by user" });
     expect(lastCall(usageApi.getAdminUsage)).toMatchObject({ groupBy: "user", team: "sm-team" });
-    expect(within(users).getByText("alice@example.com")).toBeInTheDocument();
+    expect(within(users).getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent)).toEqual([
+      "alicealice@example.com",
+      "bobbob@example.comAn Agent without a verified owner (agent:33333333-3333-3333-3333-333333333333)",
+      "bobAn alias from before CetiRun v0.2.0 (bob)",
+    ]);
     fireEvent.click(within(users).getByRole("button", { name: "alice" }));
 
     const agents = await screen.findByRole("table", { name: "Usage by agent" });
-    expect(lastCall(usageApi.getAdminUsage)).toMatchObject({ groupBy: "agent", team: "sm-team", user: "tenant-1/object-alice" });
+    expect(lastCall(usageApi.getAdminUsage)).toMatchObject({ groupBy: "agent", team: "sm-team", user: alice });
     expect(within(agents).getByText("Alice's agent")).toBeInTheDocument();
     expect(within(agents).getByText("0.05 through GitHub Copilot")).toBeInTheDocument();
     const gone = within(agents).getByRole("button", { name: "gone" }).closest("tr")!;
@@ -100,7 +111,7 @@ describe("UsageReport for a Portal administrator", () => {
     expect(within(filters).getByRole("button", { name: "Remove the filter User: alice" })).toBeInTheDocument();
     fireEvent.click(within(filters).getByRole("button", { name: "Remove the filter Team: sm-team" }));
     await vi.waitFor(() => expect(lastCall(usageApi.getAdminUsage)).toEqual({
-      fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "agent", user: "tenant-1/object-alice", page: 1,
+      fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "agent", user: alice, page: 1,
     }));
   });
 

@@ -14,6 +14,7 @@ import {
   formatTokens,
   gapText,
   groupLabel,
+  groupName,
   incompleteSentence,
   presetPeriod,
   spendSentence,
@@ -21,6 +22,7 @@ import {
   tokensSentence,
   unavailableText,
   USER_GROUPINGS,
+  userNote,
 } from "./usage";
 
 const metrics = { answered: 0, failedAttempts: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, spendUSD: 0, copilotSpendUSD: 0 };
@@ -107,6 +109,34 @@ describe("usage groups", () => {
     expect(groupLabel(group({}), "user")).toBe("Unknown user");
     expect(groupLabel(group({ key: "uid-1", agent: "sm-oc" }), "agent")).toBe("sm-oc");
     expect(groupLabel(group({ key: "tenant/object", aliases: ["al", "zoe"] }), "user")).toBe("al, zoe");
+  });
+
+  it("says which users are not verified owners", () => {
+    expect(userNote("11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222")).toBeUndefined();
+    expect(userNote("")).toBeUndefined();
+    expect(userNote("agent:33333333-3333-3333-3333-333333333333")).toBe("An Agent without a verified owner (agent:33333333-3333-3333-3333-333333333333)");
+    expect(userNote("alice")).toBe("An alias from before CetiRun v0.2.0 (alice)");
+  });
+
+  it("tells Agents of the same name apart by the start of their UID", () => {
+    const old = group({ key: "16f4556a-e42a-4012-ae9a-15df5e2bff1a", agent: "alice-oc", current: false });
+    const renewed = group({ key: "d18171ff-3584-49d2-949a-481484b55e16", agent: "alice-oc", current: true });
+    const other = group({ key: "f1527ad2-726a-4352-a91c-c0a2897f8434", agent: "bob-oc", current: true });
+    const groups = [old, renewed, other, group({})];
+    expect(groupName(old, "agent", groups)).toBe("alice-oc (16f4556a)");
+    expect(groupName(renewed, "agent", groups)).toBe("alice-oc (d18171ff)");
+    expect(groupName(other, "agent", groups)).toBe("bob-oc");
+    expect(groupName(group({}), "agent", groups)).toBe("Other keys");
+    expect(groupName(group({ key: "gpt-6-sol" }), "model", [group({ key: "gpt-6-sol" }), group({ key: "gpt-6-sol", copilot: true })])).toBe("gpt-6-sol");
+    // UIDs with the same start show as many characters as tell them apart.
+    const first = group({ key: "00000000-0000-4000-8000-0000000000c1", agent: "probe" });
+    const second = group({ key: "00000000-0000-4000-8000-0000000000c2", agent: "probe" });
+    const third = group({ key: "00000000-0000-4000-9000-000000000000", agent: "probe" });
+    expect([first, second, third].map((each) => groupName(each, "agent", [first, second, third]))).toEqual([
+      "probe (00000000-0000-4000-8000-0000000000c1)",
+      "probe (00000000-0000-4000-8000-0000000000c2)",
+      "probe (00000000-0000-4000-9)",
+    ]);
   });
 
   it("drills down from a Team to its users, its Agents, their models and the days", () => {

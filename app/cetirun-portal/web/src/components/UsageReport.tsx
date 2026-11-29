@@ -40,12 +40,13 @@ import {
   formatSpend,
   formatTokens,
   GROUPING_LABELS,
-  groupLabel,
+  groupName,
   incompleteSentence,
   presetPeriod,
   todayUTC,
   unavailableText,
   USER_GROUPINGS,
+  userNote,
   type PeriodPreset,
 } from "../utils/usage";
 
@@ -74,14 +75,14 @@ function Metric({ label, value, note }: { label: string; value: string; note?: s
 }
 
 /** The first cell of a group: its name, what it is, and its drill-down. */
-function GroupName({ group, groupBy, incomplete, onDrill, next }: {
+function GroupName({ group, groupBy, label, incomplete, onDrill, next }: {
   group: UsageGroup;
   groupBy: UsageGroupBy;
+  label: string;
   incomplete: boolean;
   onDrill?: () => void;
   next?: UsageGroupBy;
 }) {
-  const label = groupLabel(group, groupBy);
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
       {onDrill && next ? (
@@ -97,6 +98,7 @@ function GroupName({ group, groupBy, incomplete, onDrill, next }: {
       {groupBy === "agent" && !group.key && <Text size={200}>Keys that belong to no Agent</Text>}
       {groupBy === "agent" && group.current === false && <StatusLabel tone="subtle" size="small">Deleted</StatusLabel>}
       {groupBy === "user" && group.displayName && <Text size={200}>{group.displayName}</Text>}
+      {groupBy === "user" && userNote(group.key) && <Text size={200}>{userNote(group.key)}</Text>}
       {groupBy === "model" && group.copilot && <StatusLabel tone="informative" size="small">GitHub Copilot</StatusLabel>}
       {groupBy === "day" && incomplete && <StatusLabel tone="warning" size="small">May be incomplete</StatusLabel>}
     </div>
@@ -252,13 +254,14 @@ export function UsageReport({ admin }: { admin: boolean }) {
                 )}
                 {groups.map((group) => {
                   const drill = drillDown(group, shown, groupings);
-                  const label = groupLabel(group, shown);
+                  const label = groupName(group, shown, groups);
                   return (
                     <TableRow key={`${group.key}:${group.copilot ?? ""}`}>
                       <TableCell>
                         <GroupName
                           group={group}
                           groupBy={shown}
+                          label={label}
                           incomplete={incomplete.has(group.key)}
                           next={drill?.groupBy}
                           onDrill={drill ? () => update({ [drill.filter]: group.key, [`${drill.filter}Label`]: label, groupBy: drill.groupBy }) : undefined}
