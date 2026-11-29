@@ -427,8 +427,7 @@ func (p *TeamPublisher) publishTeam(ctx context.Context, team skillmarketplace.T
 	state.Skills = release.Skills
 	p.Catalog.SetTeam(state)
 	if changed {
-		log.FromContext(ctx).Info("published Team skills", "team", team.Name, "release", release.ID, "skills", len(release.Skills),
-			"retained", len(state.Retained), "missing", len(state.Missing))
+		log.FromContext(ctx).Info("published Team skills", releaseLine(team, release, state, commit)...)
 	}
 	if err := p.Publisher.GC(team.UID, 2, 10*time.Minute); err != nil {
 		log.FromContext(ctx).Error(err, "remove old Team releases", "team", team.Name)
@@ -465,4 +464,49 @@ func releaseVersion(release *api.SkillMarketplaceRelease, name string) string {
 		}
 	}
 	return ""
+}
+
+// releaseLogType marks the line that the worker writes when the current
+// release of a Team changes. The logs keep the history of the releases of each
+// Team in these lines.
+const releaseLogType = "cetirun.skillmarketplace.release"
+
+// releaseLine returns the keys and values of the line that the worker writes
+// when the current release of a Team changes: the Team, the release and its
+// selection digest, the repository commit that the worker had read when it
+// made the release current, the counts, each skill of the release as
+// name@version, and the selected skills that it could not publish. A release
+// that becomes current again, for example after a revert, keeps the commit of
+// its first publication in its manifest; the line names the later commit. A
+// Team selects at most 100 skills, and each published name is a skill name,
+// so the line stays well below the 16 KiB at which the container runtime
+// splits a line. A missing name can be of any length: the line clips it to
+// the length of a skill name.
+func releaseLine(team skillmarketplace.TeamSelection, release api.SkillMarketplaceRelease, state api.SkillMarketplaceTeam, commit string) []any {
+	published := make([]string, 0, len(release.Skills))
+	for _, skill := range release.Skills {
+		published = append(published, skill.Name+"@"+skill.Version)
+	}
+	slices.Sort(published)
+	missing := make([]string, 0, len(state.Missing))
+	for _, name := range state.Missing {
+		missing = append(missing, clipName(name))
+	}
+	slices.Sort(missing)
+	return []any{"log_type", releaseLogType, "team", team.Name, "teamUID", team.UID, "release", release.ID,
+		"selectionDigest", release.SelectionDigest, "commit", commit, "skills", len(release.Skills),
+		"retained", len(state.Retained), "missing", len(state.Missing), "published", published, "missingSkills", missing}
+}
+
+// clipName shortens a name to the length of a skill name, at a character
+// boundary.
+func clipName(name string) string {
+	characters := 0
+	for index := range name {
+		if characters == api.MaxSkillMarketplaceNameLength {
+			return name[:index]
+		}
+		characters++
+	}
+	return name
 }

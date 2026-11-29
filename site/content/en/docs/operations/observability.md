@@ -23,6 +23,7 @@ Treat this collection as a preview.
 | --- | --- | --- |
 | Operator | Metrics on port 8080: `cetirun_sandbox_agents{runtime,status,reason}` and `cetirun_sandbox_metrics_collection_success` | `CetiRunMetrics` |
 | Sandbox admission server | Metrics on port 8080: `cetirun_sandbox_admission_decisions_total`, `cetirun_sandbox_admission_request_duration_seconds`, `cetirun_sandbox_pod_admission_denials_total`, and `cetirun_sandbox_admission_certificate_not_after_seconds` | `CetiRunMetrics` |
+| Skill Marketplace worker | One JSON line each time the current release of the skills of a Team changes, with the `log_type` `cetirun.skillmarketplace.release`. The line has the selection digest, the repository commit, and the version of each skill | The `Platform` table of `CetiRunLogs`. `SkillReleases()` reads it |
 | AI Gateway | LiteLLM metrics on the port named `metrics` | `CetiRunMetrics` |
 | AI Gateway | One JSON line for each model call, with the `log_type` `cetirun.ai_gateway.request`. The line has the model, the tokens, the spend, the timing, the Agent, the Team, and the outcome. It has no prompt or response content | The `Gateway` table of `CetiRunLogs`. `GatewayRequests()` reads it |
 | AI Gateway | A heartbeat line every 5 minutes, with the `log_type` `cetirun.ai_gateway.heartbeat` | The `Gateway` table of `CetiRunLogs`. `GatewayCoverage` counts the heartbeats |
@@ -209,6 +210,19 @@ AgentInventory()
 Treat the content of Agent output as untrusted: an Agent can print any text.
 The columns above come from the collector and the API server.
 
+The telemetry program also writes a record of each Team with its skill
+entries. The Skill Marketplace worker writes a line each time the current
+release of the skills of a Team changes. The line names the repository commit
+and the version of each skill of the release. `TeamInventoryHistory()` and
+`SkillReleases()` read these records and lines. For example, the releases of
+the skills of each Team, newest first:
+
+```kusto
+SkillReleases()
+| project Timestamp, Cluster, TeamName, Release, Commit, Published, MissingSkills
+| order by Cluster asc, TeamName asc, Timestamp desc
+```
+
 ## Query functions
 
 The cluster template creates these functions:
@@ -222,6 +236,8 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
+| `CetiRunLogs` | `TeamInventoryHistory()` | Each record of a Team's Agent Policy, role and skill entries, with the digest of its Skill Marketplace selection |
+| `CetiRunLogs` | `SkillReleases()` | One release of the skills of a Team that became current: its selection digest, the repository commit, each skill as `name@version`, and the selected skills that the worker could not publish. A release that becomes current again, for example after a revert, gets another row |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |
 | `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](../infrastructure/#kubernetes-audit-events) of the cluster template |
@@ -695,6 +711,10 @@ needs workload identity.
 - ADX-Mon does not collect Kubernetes events itself. The telemetry program
   writes them; by default, warnings and events about CetiRun resources and
   namespaces.
+- The log of the Skill Marketplace worker keeps the first 100 lines with the
+  same message in each second, and then one line in 100. When the releases of
+  more than 100 Teams change in one second, `SkillReleases()` can lack some of
+  them.
 
 ## Size Azure Data Explorer
 
