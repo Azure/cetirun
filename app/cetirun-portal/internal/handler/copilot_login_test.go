@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -872,12 +873,15 @@ func TestCopilotLoginCompletionWhoseResponseIsLost(t *testing.T) {
 		wantState          string
 		wantCompleted      bool
 		wantFloor          string
+		// wantAudit is the outcome of the audit line of the completion.
+		wantAudit string
 	}{
-		{name: "applied, read back", applied: true, wantState: copilotLoginSucceeded, wantCompleted: true, wantFloor: "1"},
-		{name: "applied, read back fails", applied: true, readFails: true, wantState: copilotLoginPending, wantCompleted: true, wantFloor: "1"},
+		{name: "applied, read back", applied: true, wantState: copilotLoginSucceeded, wantCompleted: true, wantFloor: "1", wantAudit: auditSucceeded},
+		{name: "applied, read back fails", applied: true, readFails: true, wantState: copilotLoginPending, wantCompleted: true, wantFloor: "1", wantAudit: auditUnknown},
 		{name: "not applied", wantState: copilotLoginFailed, wantFloor: "2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
 			f := newLoginFixture(t)
 			f.call(http.MethodPost, "alice")
 			f.gh.answers = []map[string]any{{"access_token": "gho_alice"}}
@@ -925,6 +929,19 @@ func TestCopilotLoginCompletionWhoseResponseIsLost(t *testing.T) {
 			}
 			if floor := token.Annotations[copilotSignInFloorAnnotation]; floor != tc.wantFloor {
 				t.Fatalf("floor %q, want %q", floor, tc.wantFloor)
+			}
+			// One line for the poll that completed the sign-in, none for a
+			// sign-in that did not complete or for the poll that settled it.
+			var outcomes []string
+			for _, entry := range auditEntries(t, logs) {
+				outcomes = append(outcomes, entry.Action+" "+entry.Outcome)
+			}
+			want := []string(nil)
+			if tc.wantAudit != "" {
+				want = []string{auditCopilotSignInCompleted + " " + tc.wantAudit}
+			}
+			if !reflect.DeepEqual(outcomes, want) {
+				t.Fatalf("audit lines %v, want %v", outcomes, want)
 			}
 		})
 	}

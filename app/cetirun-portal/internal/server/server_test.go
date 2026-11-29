@@ -4,8 +4,15 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -326,6 +333,189 @@ func TestSandboxStorageRouteRequiresAuthenticatedAdministrator(t *testing.T) {
 			if want == http.StatusOK && strings.TrimSpace(w.Body.String()) != `{"storageClasses":[],"homeAccessModes":{},"defaultStorageClassName":""}` {
 				t.Fatalf("wrong options route or configuration: %s", w.Body.String())
 			}
+		}
+	}
+}
+
+// auditActions are the actions of the change routes. Queries of the audit
+// lines select changes by these names, so they stay stable.
+var auditActions = map[string]string{
+	"POST /api/v1/instance":                                    "agent.create",
+	"POST /api/v1/instances":                                   "agent.create",
+	"PATCH /api/v1/instance":                                   "agent.update",
+	"PATCH /api/v1/instances/{name}":                           "agent.update",
+	"DELETE /api/v1/instance":                                  "agent.delete",
+	"DELETE /api/v1/instances/{name}":                          "agent.delete",
+	"POST /api/v1/instance/upgrade":                            "agent.upgrade",
+	"POST /api/v1/instances/{name}/upgrade":                    "agent.upgrade",
+	"POST /api/v1/instance/restart":                            "agent.restart",
+	"POST /api/v1/instances/{name}/restart":                    "agent.restart",
+	"POST /api/v1/instance/suspend":                            "agent.suspend",
+	"POST /api/v1/instances/{name}/suspend":                    "agent.suspend",
+	"POST /api/v1/instance/resume":                             "agent.resume",
+	"POST /api/v1/instances/{name}/resume":                     "agent.resume",
+	"PUT /api/v1/instances/{name}/registry-auth":               "agent.registry_auth.put",
+	"DELETE /api/v1/instances/{name}/registry-auth":            "agent.registry_auth.delete",
+	"POST /api/v1/instances/{name}/copilot/login":              "agent.copilot_signin.start",
+	"DELETE /api/v1/instances/{name}/copilot/login":            "agent.copilot_signin.cancel",
+	"POST /api/v1/instances/{name}/tool-identities":            "agent.tool_identity.create",
+	"POST /api/v1/instances/{name}/connection-bindings":        "agent.connection_binding.create",
+	"PUT /api/v1/instances/{name}/connection-bindings/{id}":    "agent.connection_binding.update",
+	"DELETE /api/v1/instances/{name}/connection-bindings/{id}": "agent.connection_binding.delete",
+	"POST /api/v1/connections/start":                           "connection.start",
+	"POST /api/v1/connections/{id}/github/installation":        "connection.github_installation",
+	"DELETE /api/v1/connections/{id}":                          "connection.delete",
+	"POST /api/v1/connections/{id}/reconnect":                  "connection.reconnect",
+	"POST /api/v1/admin/sandboxes":                             "admin.sandbox.create",
+	"PUT /api/v1/admin/sandboxes/{name}":                       "admin.sandbox.update",
+	"DELETE /api/v1/admin/sandboxes/{name}":                    "admin.sandbox.delete",
+	"POST /api/v1/admin/teams":                                 "admin.team.create",
+	"PUT /api/v1/admin/teams/{name}":                           "admin.team.update",
+	"DELETE /api/v1/admin/teams/{name}":                        "admin.team.delete",
+	"POST /api/v1/admin/policies":                              "admin.policy.create",
+	"PUT /api/v1/admin/policies/{name}":                        "admin.policy.update",
+	"DELETE /api/v1/admin/policies/{name}":                     "admin.policy.delete",
+	"PATCH /api/v1/admin/instances/{name}":                     "admin.agent.update",
+	"DELETE /api/v1/admin/instances/{name}":                    "admin.agent.delete",
+}
+
+type auditLine struct {
+	LogType string `json:"log_type"`
+	Actor   struct {
+		Alias string `json:"alias"`
+		Admin bool   `json:"admin"`
+	} `json:"actor"`
+	Action string `json:"action"`
+	Route  string `json:"route"`
+	Target struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+	} `json:"target"`
+	Status    int    `json:"status"`
+	Outcome   string `json:"outcome"`
+	ErrorCode string `json:"error_code"`
+}
+
+func auditLines(t *testing.T, logs *bytes.Buffer) []auditLine {
+	t.Helper()
+	var lines []auditLine
+	for _, text := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var line auditLine
+		if text == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(text), &line); err != nil {
+			t.Fatalf("decode %q: %v", text, err)
+		}
+		if line.LogType == "cetirun.portal.audit" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func captureServerLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+func auditedServer() *http.ServeMux {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(cetirunv1alpha1.AddToScheme(scheme))
+	kubeClient := kube.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build())
+	return New(fstest.MapFS{}, &handler.InstanceHandler{Kube: kubeClient}, &handler.HealthHandler{},
+		&handler.FeaturesHandler{}, &handler.ConfigHandler{}, &handler.MeHandler{},
+		&handler.AdminTeamHandler{}, &handler.AdminInstanceHandler{}, &handler.AdminPolicyHandler{},
+		auth.Middleware(auth.NewAdminSet([]string{"administrator"})), auth.RequireAdmin(),
+		handler.NewToolConnectionsHandler(nil, "http://broker.example.com", "https://portal.example.com"))
+}
+
+// Every POST, PUT, PATCH and DELETE route of New writes one audit line through
+// the middleware, with the pattern of the route that served it, also when the
+// handler refuses the request.
+func TestEveryChangeRouteWritesOneAuditLine(t *testing.T) {
+	source, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not changes of a signed-in user: a chat message, and the OAuth callback
+	// of a connection, which the provider sends outside the Portal's sign-in.
+	notChanges := []string{"POST /api/v1/instances/{name}/chat/v1/chat/completions", "POST /api/v1/connections/callback"}
+	var changes []string
+	for _, match := range regexp.MustCompile(`HandleFunc\("((?:POST|PUT|PATCH|DELETE) [^"]+)"`).FindAllStringSubmatch(string(source), -1) {
+		if !slices.Contains(notChanges, match[1]) {
+			changes = append(changes, match[1])
+		}
+	}
+	if got, want := slices.Sorted(slices.Values(changes)), slices.Sorted(maps.Keys(auditActions)); !slices.Equal(got, want) {
+		t.Fatalf("change routes of server.go = %v, want %v", got, want)
+	}
+	mux := auditedServer()
+	for _, pattern := range append(changes, notChanges[0]) {
+		logs := captureServerLogs(t)
+		method, path, _ := strings.Cut(pattern, " ")
+		path = strings.NewReplacer("{name}", "alice-research", "{id}", "connection-1").Replace(path)
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("X-Auth-Request-Email", "administrator@example.com")
+		request.Header.Set("Origin", "https://portal.example.com")
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, request)
+		lines := auditLines(t, logs)
+		if pattern == notChanges[0] {
+			if len(lines) != 0 {
+				t.Errorf("%s: a chat request is not a change: %+v", pattern, lines)
+			}
+			continue
+		}
+		if len(lines) != 1 {
+			t.Errorf("%s: want one audit line, got %+v", pattern, lines)
+			continue
+		}
+		line := lines[0]
+		if line.Route != pattern || line.Action != auditActions[pattern] || line.Actor.Alias != "administrator" || !line.Actor.Admin ||
+			line.Status != response.Code || line.Outcome != "rejected" {
+			t.Errorf("%s: status %d, audit line %+v", pattern, response.Code, line)
+		}
+	}
+}
+
+// requireAdmin refuses a user who is not an administrator before an
+// administrator route matches the request. The refusal is recorded as the
+// change that it refused.
+func TestRefusedAdministratorChangeIsAudited(t *testing.T) {
+	mux := auditedServer()
+	logs := captureServerLogs(t)
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/policies/standard", strings.NewReader(`{}`))
+	request.Header.Set("X-Auth-Request-Email", "owner@example.com")
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	lines := auditLines(t, logs)
+	if len(lines) != 1 || lines[0].Action != "admin.policy.update" || lines[0].Route != "PUT /api/v1/admin/policies/{name}" ||
+		lines[0].Target.Kind != "AgentPolicy" || lines[0].Target.Name != "standard" || lines[0].Actor.Alias != "owner" || lines[0].Actor.Admin ||
+		lines[0].Status != http.StatusForbidden || lines[0].Outcome != "rejected" || lines[0].ErrorCode != "forbidden_admin" {
+		t.Fatalf("unexpected audit lines: %+v", lines)
+	}
+	// An administrator route that does not exist, and a request without a
+	// signed-in user, change nothing.
+	for _, request := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/api/v1/admin/unknown", nil),
+		httptest.NewRequest(http.MethodPut, "/api/v1/admin/policies/standard", nil),
+	} {
+		if request.URL.Path == "/api/v1/admin/unknown" {
+			request.Header.Set("X-Auth-Request-Email", "owner@example.com")
+		}
+		logs.Reset()
+		mux.ServeHTTP(httptest.NewRecorder(), request)
+		if lines := auditLines(t, logs); len(lines) != 0 {
+			t.Fatalf("%s %s: unexpected audit lines %+v", request.Method, request.URL.Path, lines)
 		}
 	}
 }

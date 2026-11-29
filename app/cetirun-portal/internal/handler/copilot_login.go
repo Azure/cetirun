@@ -207,6 +207,7 @@ func (h *InstanceHandler) copilotLoginUID(w http.ResponseWriter, r *http.Request
 	if _, ok := decodeManagementRequest(w, r, &req); !ok {
 		return "", false
 	}
+	auditTarget(r, "", req.UID)
 	return req.UID, true
 }
 
@@ -604,7 +605,11 @@ func (h *InstanceHandler) PollCopilotLogin(w http.ResponseWriter, r *http.Reques
 	}
 	switch {
 	case result.AccessToken != "":
-		h.finishCopilotLogin(ctx, w, instance, secret, result.AccessToken)
+		// The only GET that changes something: the audit middleware records
+		// no GET, so the poll writes the line of the sign-in it completed.
+		if outcome := h.finishCopilotLogin(ctx, w, instance, secret, result.AccessToken); outcome != "" {
+			auditCopilotSignIn(r, instance, outcome)
+		}
 	case result.Error == "authorization_pending":
 		writeJSON(w, http.StatusOK, loginResponse(secret.Data))
 	case result.Error == "slow_down":
@@ -651,50 +656,53 @@ func (h *InstanceHandler) PollCopilotLogin(w http.ResponseWriter, r *http.Reques
 // version while the floor admits this sign-in: the operator uses the models
 // of a completed sign-in only, and a sign-in replaced or ended first never
 // completes. The annotations on the Agent are what trigger the operator; it
-// waits for the completion that follows them, and looks again meanwhile.
-func (h *InstanceHandler) finishCopilotLogin(ctx context.Context, w http.ResponseWriter, instance *cetirunv1alpha1.Agent, login *corev1.Secret, token string) {
+// waits for the completion that follows them, and looks again meanwhile. It
+// returns the outcome of the completion for the audit line: succeeded,
+// unknown when it cannot read back whether its completion took effect, or
+// empty when the sign-in did not complete.
+func (h *InstanceHandler) finishCopilotLogin(ctx context.Context, w http.ResponseWriter, instance *cetirunv1alpha1.Agent, login *corev1.Secret, token string) string {
 	models, err := h.copilotClient().ListModels(ctx, token)
 	switch {
 	case errors.Is(err, copilot.ErrNoCopilot):
 		logCopilotLoginNotCompleted(instance, "account_cannot_use_copilot")
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "This GitHub account cannot use GitHub Copilot.")
-		return
+		return ""
 	case err != nil:
 		slog.Error("Failed to list the GitHub Copilot models", "instance", instance.Name, "error", err)
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "Signed in to GitHub, but GitHub Copilot's model list could not be read. Start the sign-in again.")
-		return
+		return ""
 	case len(models) == 0:
 		logCopilotLoginNotCompleted(instance, "no_chat_models")
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "This GitHub Copilot account offers no chat models.")
-		return
+		return ""
 	}
 	generation, err := newCopilotSignInGeneration()
 	if err != nil {
 		slog.Error("Failed to create a GitHub Copilot sign-in generation", "instance", instance.Name, "error", err)
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "Signed in to GitHub, but the token could not be stored for the agent. Start the sign-in again.")
-		return
+		return ""
 	}
 	number := copilotLoginNumberOf(login.Data)
 	secret, err := h.copilotTokenSecret(ctx, instance)
 	if err != nil {
 		slog.Error("Failed to read the GitHub Copilot token Secret", "instance", instance.Name, "error", err)
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "Signed in to GitHub, but the token could not be stored for the agent. Start the sign-in again.")
-		return
+		return ""
 	}
 	if !h.commitCopilotLogin(ctx, instance, login, generation) {
 		slog.Info("GitHub Copilot sign-in was cancelled or replaced while it was polled; its token is dropped", "instance", instance.Name)
 		h.writeCurrentCopilotLogin(ctx, w, instance)
-		return
+		return ""
 	}
 	if err := h.storeCopilotToken(ctx, instance, secret, number, token, generation); err != nil {
 		if errors.Is(err, errCopilotLoginSuperseded) {
 			slog.Info("GitHub Copilot sign-in was replaced or ended before its token was stored; the token is dropped", "instance", instance.Name)
 			h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "The sign-in changed meanwhile. Start it again.")
-			return
+			return ""
 		}
 		slog.Error("Failed to store the GitHub Copilot token", "instance", instance.Name, "error", err)
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "Signed in to GitHub, but the token could not be stored for the agent. Start the sign-in again.")
-		return
+		return ""
 	}
 	stillStored := func(ctx context.Context) error {
 		current, err := h.copilotTokenSecret(ctx, instance)
@@ -710,18 +718,18 @@ func (h *InstanceHandler) finishCopilotLogin(ctx context.Context, w http.Respons
 		if errors.Is(err, errCopilotLoginSuperseded) {
 			slog.Info("GitHub Copilot sign-in was replaced or ended before its models were recorded; they are dropped", "instance", instance.Name)
 			h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "The sign-in changed meanwhile. Start it again.")
-			return
+			return ""
 		}
 		slog.Error("Failed to record the GitHub Copilot models", "instance", instance.Name, "error", err)
 		h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "Signed in, but the model list could not be saved. Start the sign-in again.")
-		return
+		return ""
 	}
 	succeeded := fmt.Sprintf("Signed in to GitHub Copilot: %d models. They appear on the agent once its proxy has started.", len(models))
 	if err := h.completeCopilotSignIn(ctx, instance, number, generation); err != nil {
 		if errors.Is(err, errCopilotLoginSuperseded) {
 			slog.Info("GitHub Copilot sign-in was replaced or ended before it completed; its models are not used", "instance", instance.Name)
 			h.endCopilotLogin(ctx, w, instance, login, copilotLoginFailed, "The sign-in changed meanwhile. Start it again.")
-			return
+			return ""
 		}
 		slog.Error("Failed to complete the GitHub Copilot sign-in", "instance", instance.Name, "error", err)
 		// The write may have been applied with only its response lost, and
@@ -734,16 +742,19 @@ func (h *InstanceHandler) finishCopilotLogin(ctx context.Context, w http.Respons
 		case readErr != nil:
 			slog.Error("Failed to read whether the GitHub Copilot sign-in completed; the end of its lease settles it", "instance", instance.Name, "error", readErr)
 			writeJSON(w, http.StatusOK, loginResponse(login.Data))
+			return auditUnknown
 		case copilotSignInCompleted(token, generation):
 			slog.Info("GitHub Copilot sign-in completed although its write reported an error", "instance", instance.Name, "models", len(models))
 			h.endCopilotLogin(ctx, w, instance, login, copilotLoginSucceeded, succeeded)
+			return auditSucceeded
 		default:
 			h.endUnfinishedCopilotLogin(ctx, w, instance, login, "Signed in, but the sign-in could not be completed. Start it again.")
+			return ""
 		}
-		return
 	}
 	slog.Info("GitHub Copilot sign-in completed", "instance", instance.Name, "models", len(models))
 	h.endCopilotLogin(ctx, w, instance, login, copilotLoginSucceeded, succeeded)
+	return auditSucceeded
 }
 
 // storeCopilotToken writes the token and its generation into the token

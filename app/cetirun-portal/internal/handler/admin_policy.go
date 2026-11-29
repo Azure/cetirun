@@ -653,10 +653,13 @@ func (h *AdminPolicyHandler) CreatePolicy(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
 		return
 	}
+	spec := toAgentPolicySpec(req)
+	auditFields(r, kube.ChangedFields(cetirunv1alpha1.AgentPolicySpec{}, spec)...)
 	if !policyNamePattern.MatchString(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid_name", "name must be a DNS-1123 label (start with letter, lowercase, max 63 chars)")
 		return
 	}
+	auditTarget(r, req.Name, "")
 	if msg := validateAgentPolicyRequest(req); msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_policy", msg)
 		return
@@ -665,7 +668,6 @@ func (h *AdminPolicyHandler) CreatePolicy(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_policy", msg)
 		return
 	}
-	spec := toAgentPolicySpec(req)
 	if msg := validatePortalManagedPolicyFields(spec.Network); msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_policy", msg)
 		return
@@ -693,6 +695,7 @@ func (h *AdminPolicyHandler) CreatePolicy(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to create agent policy")
 		return
 	}
+	auditTarget(r, "", string(created.UID))
 	writeJSON(w, http.StatusCreated, toAgentPolicyDTO(created))
 }
 
@@ -708,6 +711,7 @@ func (h *AdminPolicyHandler) UpdatePolicy(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_body", "Invalid JSON body")
 		return
 	}
+	auditTarget(r, "", req.UID)
 	if req.Name != "" && req.Name != name {
 		writeError(w, http.StatusBadRequest, "name_mismatch", "body.name does not match URL name")
 		return
@@ -754,7 +758,8 @@ func (h *AdminPolicyHandler) UpdatePolicy(w http.ResponseWriter, r *http.Request
 	if h.Config.SkillMarketplaceEnabled && !h.allowSkillRemoval(w, r, name, current.Spec.Skills.Allowed, desired.Skills.Allowed) {
 		return
 	}
-	updated, err := h.Kube.UpdateAgentPolicySpec(r.Context(), name, desired, version)
+	updated, changed, err := h.Kube.UpdateAgentPolicySpecChanges(r.Context(), name, desired, version)
+	auditFields(r, changed...)
 	if err != nil {
 		if writeCompatibilityError(w, err) {
 			return
@@ -806,6 +811,7 @@ func (h *AdminPolicyHandler) DeletePolicy(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current AgentPolicy are required")
 		return
 	}
+	auditTarget(r, "", versionRequest.UID)
 	version := kube.AgentPolicyVersion{UID: types.UID(versionRequest.UID), ResourceVersion: versionRequest.ResourceVersion}
 	if err := h.Kube.DeleteAgentPolicy(r.Context(), name, version); err != nil {
 		if kube.IsConfigurationCoordinationUnavailable(err) {

@@ -26,6 +26,7 @@ Treat this collection as a preview.
 | AI Gateway | LiteLLM metrics on the port named `metrics` | `CetiRunMetrics` |
 | AI Gateway | One JSON line for each model call, with the `log_type` `cetirun.ai_gateway.request`. The line has the model, the tokens, the spend, the timing, the Agent, the Team, and the outcome. It has no prompt or response content | The `Gateway` table of `CetiRunLogs`. `GatewayRequests()` reads it |
 | AI Gateway | A heartbeat line every 5 minutes, with the `log_type` `cetirun.ai_gateway.heartbeat` | The `Gateway` table of `CetiRunLogs`. `GatewayCoverage` counts the heartbeats |
+| Portal | One JSON line for each change made through the Portal, with the `log_type` `cetirun.portal.audit`. The line names the user and the changed fields, not their values | The `Platform` table of `CetiRunLogs`. `PortalChanges()` reads it |
 | Other platform components | Logs on standard output | The `Platform` table of `CetiRunLogs` |
 
 The metrics ports of the Operator, the admission server, and the AI Gateway use
@@ -219,6 +220,7 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `GatewayDailyUsageV2`, a materialized view | The AI Gateway calls, failed calls, tokens and spend of one day per cluster, Agent, AI Gateway user, owner, Team, model, provider and provider model, GitHub Copilot route and call origin, from the creation of the view. It keeps 400 days by default, longer than the request log |
 | `CetiRunLogs` | `GatewayCoverage`, a materialized view | The number of AI Gateway heartbeats, and of request lines at the completion time of their calls, in 5 minutes per cluster and Pod, from the creation of the view, with the time when the first line of each row arrived. Each Pod writes one heartbeat in each interval. It keeps its rows as long as `GatewayDailyUsageV2` |
 | `CetiRunLogs` | `GatewayCoverageGaps(cluster, fromTime, toTime)` | One 5-minute interval of the period whose AI Gateway request lines can be missing, with the reason |
+| `CetiRunLogs` | `PortalChanges()` | One change made through the Portal: the user, the action, the object, the names of the changed fields, and the outcome. No field values |
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
@@ -339,6 +341,30 @@ CollectionHealth() | where Status != "OK"
 A cluster that stops sending stays `Failed` until its newest row is a day
 old. After that, the cluster is not in the result. The chart's alerter can
 send an alert for each failed check. Refer to [Alerts](#alerts).
+
+### Changes made through the Portal
+
+The Portal writes Agents, Teams, Agent Policies, Sandboxes, and Secrets with
+its own service account. So the
+[audit events](../infrastructure/#kubernetes-audit-events) of the AKS API
+server name the Portal, not the user. For each change made through the Portal,
+the Portal writes an audit line that names the user. `PortalChanges()` reads
+these lines and keeps each line once. For example, who changed Agent Policies
+in the last 7 days:
+
+```kusto
+PortalChanges()
+| where Timestamp > ago(7d) and Action startswith "admin.policy."
+    and Outcome in ("succeeded", "unknown")
+| project Timestamp, ActorAlias, ActorObjectId, Action, TargetName, Fields, Outcome
+| order by Timestamp desc
+```
+
+`ActorObjectId` and `ActorTenantId` identify a user also when aliases repeat.
+They are empty when the Portal does not verify the user's token. `Fields` names
+the changed fields, never their values. A refused change has the outcome
+`rejected` and its `ErrorCode`. For the actions and the outcomes, refer to
+[Audit lines](../../reference/portal-api/#audit-lines).
 
 ## Dashboard
 

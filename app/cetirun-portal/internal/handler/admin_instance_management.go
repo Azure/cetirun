@@ -5,9 +5,8 @@ package handler
 
 import (
 	"bytes"
-	"log/slog"
+	"encoding/json"
 	"net/http"
-	"sort"
 	"strings"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -204,9 +203,6 @@ func markNamespaceDiagnosticsUnavailable(resp *AdminInstanceStatus, message stri
 
 // UpdateInstance handles PATCH /api/v1/admin/instances/{name}.
 func (h *AdminInstanceHandler) UpdateInstance(w http.ResponseWriter, r *http.Request) {
-	audit := &adminInstanceAudit{ResponseWriter: w, status: http.StatusOK}
-	w = audit
-	defer audit.log(r, "update")
 	if !adminInstanceAccess(w, r) {
 		return
 	}
@@ -219,14 +215,12 @@ func (h *AdminInstanceHandler) UpdateInstance(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	audit.uid = string(req.UID)
+	auditTarget(r, "", string(req.UID))
+	auditFields(r, adminAgentUpdateFields(fields, req.Agent)...)
 	for field, raw := range fields {
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			writeError(w, http.StatusBadRequest, "invalid_body", field+" must not be null")
 			return
-		}
-		if field != "uid" && field != "resourceVersion" && field != "agent" {
-			audit.fields = append(audit.fields, field)
 		}
 	}
 	if req.UID == "" || req.ResourceVersion == "" {
@@ -236,15 +230,6 @@ func (h *AdminInstanceHandler) UpdateInstance(w http.ResponseWriter, r *http.Req
 	input := agentconfig.Input{}
 	if req.Agent != nil {
 		input.Image, input.Port, input.WebUI = req.Agent.Image, req.Agent.Port, req.Agent.WebUI
-		if input.Image.Set {
-			audit.fields = append(audit.fields, "agent.image")
-		}
-		if input.Port.Set {
-			audit.fields = append(audit.fields, "agent.port")
-		}
-		if input.WebUI.Set {
-			audit.fields = append(audit.fields, "agent.webUI")
-		}
 	}
 	if input.Empty() && req.DisplayName == nil && req.Model == nil {
 		writeError(w, http.StatusBadRequest, "no_fields", "At least one field must be provided for update")
@@ -314,9 +299,6 @@ func (h *AdminInstanceHandler) UpdateInstance(w http.ResponseWriter, r *http.Req
 
 // DeleteInstance delegates cleanup to the Operator, retaining its finalizers.
 func (h *AdminInstanceHandler) DeleteInstance(w http.ResponseWriter, r *http.Request) {
-	audit := &adminInstanceAudit{ResponseWriter: w, status: http.StatusOK}
-	w = audit
-	defer audit.log(r, "delete")
 	if !adminInstanceAccess(w, r) {
 		return
 	}
@@ -325,7 +307,6 @@ func (h *AdminInstanceHandler) DeleteInstance(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	audit.uid = string(version.UID)
 	instance, err := h.Kube.GetInstanceByName(r.Context(), r.PathValue("name"))
 	if err != nil {
 		writeManagementError(w, err)
@@ -342,23 +323,20 @@ func (h *AdminInstanceHandler) DeleteInstance(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// Audit records field names and status only, including rejected mutations.
-type adminInstanceAudit struct {
-	http.ResponseWriter
-	status int
-	uid    string
-	fields []string
-}
-
-func (a *adminInstanceAudit) WriteHeader(status int) {
-	a.status = status
-	a.ResponseWriter.WriteHeader(status)
-}
-
-func (a *adminInstanceAudit) log(r *http.Request, action string) {
-	claims, _ := auth.ClaimsFromContext(r.Context())
-	sort.Strings(a.fields)
-	slog.Info("Admin Agent operation", "actor", claims.Alias, "subject", claims.Subject,
-		"action", action, "name", r.PathValue("name"), "uid", a.uid,
-		"fields", a.fields, "status", a.status)
+// adminAgentUpdateFields names the fields that an administrator's Agent
+// update sets: its top-level fields, and the fields of agent one by one.
+func adminAgentUpdateFields(fields map[string]json.RawMessage, agent *AdminAgentUpdate) []string {
+	changed := requestFields(fields, "uid", "resourceVersion", "agent")
+	if agent != nil {
+		if agent.Image.Set {
+			changed = append(changed, "agent.image")
+		}
+		if agent.Port.Set {
+			changed = append(changed, "agent.port")
+		}
+		if agent.WebUI.Set {
+			changed = append(changed, "agent.webUI")
+		}
+	}
+	return changed
 }

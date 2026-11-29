@@ -362,6 +362,7 @@ func (h *ToolConnectionsHandler) instanceHeaders(w http.ResponseWriter, r *http.
 		}
 		return nil, false, false
 	}
+	auditTarget(r, "", string(instance.UID))
 	headers["X-CetiRun-Instance-UID"] = string(instance.UID)
 	headers["X-CetiRun-Instance-Name"] = instance.Name
 	return headers, readOnly, true
@@ -686,6 +687,7 @@ func (h *ToolConnectionsHandler) forwardWithConnectionAuthorization(w http.Respo
 			writeError(w, http.StatusBadGateway, "dependency_invalid", "Agent Tools service returned an invalid response")
 			return
 		}
+		auditTarget(incoming, authorization.ConnectionID, "")
 		if authorization.BrowserBindingRequired {
 			if !validConnectionBinding(binding) || !h.setConnectionBindingCookie(w, authorization.AuthorizationURL, authorization.ExpiresAt, binding) {
 				writeError(w, http.StatusBadGateway, "dependency_invalid", "Agent Tools service returned an invalid response")

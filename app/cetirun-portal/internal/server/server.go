@@ -130,7 +130,9 @@ func New(
 	adminMux.HandleFunc("DELETE /api/v1/admin/instances/{name}", adminInstanceHandler.DeleteInstance)
 	api.Handle("/api/v1/admin/", requireAdmin(adminMux))
 
-	mux.Handle("/api/", authMiddleware(api))
+	// Inside the authentication: each change writes an audit line that names
+	// the signed-in user.
+	mux.Handle("/api/", authMiddleware(handler.AuditChanges(api)))
 
 	// Internal endpoint for Istio EnvoyFilter ownership check.
 	// Intentionally NOT registered here — served on a separate internal port (:8081)

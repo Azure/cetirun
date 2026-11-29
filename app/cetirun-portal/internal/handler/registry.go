@@ -113,6 +113,7 @@ func (h *InstanceHandler) registryInstance(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusForbidden, "forbidden", "Only the instance owner may manage registry credentials")
 		return nil
 	}
+	auditTarget(r, "", string(instance.UID))
 	if instance.UID == "" || !instance.DeletionTimestamp.IsZero() || r.Header.Get("If-Match") != kube.RegistryETag(instance) {
 		writeError(w, http.StatusConflict, "instance_changed", "Instance changed; refresh before changing registry credentials")
 		return nil
@@ -242,6 +243,7 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusConflict, "instance_exists", "This name is already in use; manage credentials on the existing instance")
 		return true
 	}
+	auditTarget(r, "", string(existing.UID))
 	// A retry resumes the persisted Agent, whose explicit source switches can
 	// differ from today's defaults for the original request's omitted fields.
 	// Revalidate that actual configuration before writing its credentials.

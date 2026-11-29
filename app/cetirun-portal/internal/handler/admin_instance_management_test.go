@@ -4,12 +4,10 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -117,38 +115,42 @@ func TestAdminAgentDetailAndUpdateCrossOwnerDoNotReadSecrets(t *testing.T) {
 }
 
 func TestAdminAgentAuditRecordsFieldsWithoutValues(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := captureLogs(t)
 	instance := adminManagedInstance()
 	instance.Spec.Agent.Type = api.AgentTypeCustom
 	h := adminManagementHandler(newGatewayFakeClient(instance))
 	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
-	w := httptest.NewRecorder()
-	h.UpdateInstance(w, adminManagementRequest(http.MethodPatch,
-		`{"uid":"foreign-agent-uid","resourceVersion":"7","displayName":"Synthetic audit display","agent":{"image":"`+managementImage+`","port":43210}}`))
+	server := audited(auth.Claims{Alias: "administrator", Subject: "admin-subject", IsAdmin: true}, map[string]http.HandlerFunc{
+		"PATCH /api/v1/admin/instances/{name}":  h.UpdateInstance,
+		"DELETE /api/v1/admin/instances/{name}": h.DeleteInstance,
+	})
+	w := serveAudited(server, http.MethodPatch, "/api/v1/admin/instances/alice",
+		`{"uid":"foreign-agent-uid","resourceVersion":"7","displayName":"Synthetic audit display","agent":{"image":"`+managementImage+`","port":43210}}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
-	var record struct {
-		Actor  string   `json:"actor"`
-		Action string   `json:"action"`
-		UID    string   `json:"uid"`
-		Fields []string `json:"fields"`
-		Status int      `json:"status"`
-	}
-	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
-		t.Fatal(err)
-	}
-	if record.Actor != "administrator" || record.Action != "update" || record.UID != "foreign-agent-uid" || record.Status != http.StatusOK ||
+	record := oneAuditEntry(t, logs)
+	if record.Actor.Alias != "administrator" || !record.Actor.Admin || record.Action != "admin.agent.update" ||
+		record.Route != "PATCH /api/v1/admin/instances/{name}" || record.Target.Name != "alice" || record.Target.UID != "foreign-agent-uid" ||
+		record.Status != http.StatusOK || record.Outcome != "succeeded" ||
 		!reflect.DeepEqual(record.Fields, []string{"agent.image", "agent.port", "displayName"}) {
-		t.Fatalf("unexpected audit record: %+v", record)
+		t.Fatalf("unexpected audit record: %s", record.raw)
 	}
-	for _, value := range []string{"Synthetic audit display", managementImage, "43210"} {
+	for _, value := range []string{"Synthetic audit display", managementImage, "43210", "admin-subject"} {
 		if strings.Contains(logs.String(), value) {
 			t.Fatalf("audit log included a configuration value: %s", value)
 		}
+	}
+
+	// A refused deletion is recorded too, with the UID that it names.
+	logs.Reset()
+	w = serveAudited(server, http.MethodDelete, "/api/v1/admin/instances/alice", `{"uid":"previous-agent","resourceVersion":"7"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale delete: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if record := oneAuditEntry(t, logs); record.Action != "admin.agent.delete" || record.Target.UID != "previous-agent" ||
+		record.Outcome != "rejected" || record.ErrorCode != "instance_changed" || len(record.Fields) != 0 {
+		t.Fatalf("unexpected audit record of a refused deletion: %s", record.raw)
 	}
 }
 

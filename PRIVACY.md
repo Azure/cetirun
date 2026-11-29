@@ -106,6 +106,13 @@ of values. But this does not prove that all logs are free of personal data or
 secrets. Agent, terminal, auth-helper, and optional Tailscale processes also
 write stdout/stderr.
 
+For each change made through the Portal, the Portal writes an audit line to its
+log. The line has the user's alias and Portal administrator status. When the
+Portal verifies the user's token, it also has the user's Entra tenant and
+object IDs. It names the changed object and fields, but not their values. The
+ADX-Mon collection copies these lines into the `Platform` table of
+`CetiRunLogs`, where `PortalChanges()` reads them.
+
 Source: [chart defaults](app/cetirun-chart/values.yaml),
 [session logger](app/cetirun-chart/configs/session-logger.mjs),
 [OpenClaw session log plugin](app/cetirun-chart/agents/openclaw/plugins/cetirun-session-log/exporter.mjs),
@@ -113,6 +120,7 @@ Source: [chart defaults](app/cetirun-chart/values.yaml),
 [OpenClaw entrypoint](app/cetirun-chart/agents/openclaw/bootstrap/entrypoint.sh),
 [Hermes entrypoint](app/cetirun-chart/agents/hermes/bootstrap/hermes-entrypoint.sh),
 [Portal handlers](app/cetirun-portal/internal/handler/instance.go),
+[Portal audit lines](app/cetirun-portal/internal/handler/audit.go),
 and [operator reconciliation](app/cetirun-operator/internal/controller/agent_controller.go).
 
 ### AI Gateway request log and metrics

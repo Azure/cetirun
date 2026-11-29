@@ -923,9 +923,17 @@ func validateAgentPolicyVersion(policy *cetirunv1alpha1.AgentPolicy, version Age
 // preserving runtime-owned controls. The handler supplies a spec already
 // merged from the current resource for controls that the Portal does not own.
 func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, error) {
+	policy, _, err := c.UpdateAgentPolicySpecChanges(ctx, name, spec, version)
+	return policy, err
+}
+
+// UpdateAgentPolicySpecChanges is UpdateAgentPolicySpec, and also returns the
+// names of the spec fields that the update changes, as UpdateTeamSpecChanges
+// does.
+func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, []string, error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	before := policy.DeepCopy()
 	managed := spec.DeepCopy()
@@ -939,28 +947,29 @@ func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec ce
 	policy.Spec.Network = managed.Network
 	policy.Spec.KubernetesAccess = managed.KubernetesAccess
 	if err := c.recoverConfigurationUpdate(ctx, before, policy); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if equality.Semantic.DeepEqual(before.Spec, policy.Spec) {
-		return policy, nil
+		return policy, nil, nil
 	}
+	changed := ChangedFields(before.Spec, policy.Spec)
 	if c.configurationCoordination != nil {
 		if err := c.configurationCoordination.Update(ctx, before, policy); err != nil {
-			return nil, fmt.Errorf("update agent policy through configuration coordination: %w", err)
+			return nil, changed, fmt.Errorf("update agent policy through configuration coordination: %w", err)
 		}
 		updated, err := c.GetAgentPolicy(ctx, name)
 		if err != nil {
-			return nil, fmt.Errorf("read coordinated agent policy update: %w", err)
+			return nil, changed, fmt.Errorf("read coordinated agent policy update: %w", err)
 		}
-		return updated, nil
+		return updated, changed, nil
 	}
 	if err := c.client.Patch(ctx, policy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, fmt.Errorf("update agent policy: %w", err)
+		return nil, changed, fmt.Errorf("update agent policy: %w", err)
 	}
-	return policy, nil
+	return policy, changed, nil
 }
 
 // DeleteAgentPolicy deletes the exact AgentPolicy the caller read.

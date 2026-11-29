@@ -584,6 +584,28 @@ class AdxScriptTests(unittest.TestCase):
         self.assertLess(line.index("adx/cetirun-logs.kql"), line.index("adx/cetirun-gateway-usage.kql"))
         self.assertIn("'__RETENTION_DAYS__', string(gatewayUsageRetentionDays)", line)
 
+    def test_portal_changes_reads_each_audit_line_of_the_portal_once(self):
+        commands = kusto_commands("cetirun-logs.kql")
+        query = next(command for command in commands if ") PortalChanges() {" in command).replace("\r\n", "\n")
+        # The audit lines that the Portal's own container writes to the Platform table.
+        deployment = (ROOT / "app/cetirun-portal/chart/templates/deployment.yaml").read_text()
+        self.assertIn("      containers:\n        - name: portal\n", deployment)
+        audit = (ROOT / "app/cetirun-portal/internal/handler/audit.go").read_text()
+        log_type = re.search(r'^\tauditLogType = "([^"]+)"$', audit, re.M)[1]
+        self.assertIn(f"    Platform\n    | where Container == \"portal\" and tostring(Body['log_type']) == \"{log_type}\"\n",
+                      query)
+        # The Entra tenant and object IDs of the user, under the keys that the Portal writes.
+        for key, field in (("tenant_id", "TenantID"), ("object_id", "ObjectID")):
+            self.assertIn(f'"{key}", claims.{field},', audit)
+        self.assertIn("ActorTenantId = tostring(Actor['tenant_id'])", query)
+        self.assertIn("ActorObjectId = tostring(Actor['object_id'])", query)
+        # Delivery is at least once: each line once, by the random ID that the Portal gives it.
+        self.assertIn('"audit_id", rand.Text(),', audit)
+        self.assertIn("AuditId = tostring(Body['audit_id'])", query)
+        self.assertIn("| summarize arg_min(Timestamp, *) by Cluster, AuditId\n", query)
+        # In the script that creates the Platform table, which the function reads.
+        self.assertIn("Platform", created_tables("cetirun-logs.kql"))
+
     def test_gateway_daily_usage_groups_by_identities_and_copilot_routes(self):
         create = kusto_commands("cetirun-gateway-usage.kql")[0]
         aggregations, keys = create.split("\n        by ", 1)

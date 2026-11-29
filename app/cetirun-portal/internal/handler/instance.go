@@ -527,6 +527,7 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	auditFields(r, requestFields(fields)...)
 
 	if req.Agent == nil {
 		writeError(w, http.StatusBadRequest, "invalid_agent", "agent is required; use an object with type, image, username and optional port")
@@ -602,6 +603,7 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "reserved_name", "Instance name is reserved for platform credentials")
 		return
 	}
+	auditTarget(r, instanceName, "")
 	if req.RegistryAuth != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		if !h.registryOriginAllowed(r) || registryCaller(claims) == "" {
@@ -695,6 +697,7 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 		writeManagementError(w, err)
 		return
 	}
+	auditTarget(r, "", string(instance.UID))
 	if req.RegistryAuth != nil {
 		if err := h.Kube.SaveRegistryCredentials(r.Context(), instance, *req.RegistryAuth, true); err != nil {
 			writeRegistryError(w, err, instance)
