@@ -495,6 +495,13 @@ def created_tables(name):
     return tables
 
 
+def record_fields(struct):
+    """The JSON fields of a record type of the telemetry program."""
+    records = (ROOT / "app/cetirun-operator/internal/telemetry/records.go").read_text()
+    body = re.search(rf"^type {struct} struct {{\n(.*?)^}}", records, re.M | re.S)[1]
+    return re.findall(r'json:"(\w+)', body)
+
+
 class AdxScriptTests(unittest.TestCase):
     def test_each_command_is_one_block(self):
         # A blank line ends a command: the module joins the scripts with one.
@@ -542,26 +549,39 @@ class AdxScriptTests(unittest.TestCase):
     def test_agent_inventory_reads_each_field_of_the_agent_record(self):
         # The function names each field that the telemetry program writes for an Agent, so a field that the program
         # adds also reaches the queries, the dashboard included.
-        records = (ROOT / "app/cetirun-operator/internal/telemetry/records.go").read_text()
-
-        def fields(struct):
-            body = re.search(rf"^type {struct} struct {{\n(.*?)^}}", records, re.M | re.S)[1]
-            return re.findall(r'json:"(\w+)', body)
-
         history = next(command for command in kusto_commands("cetirun-logs.kql") if ") AgentInventoryHistory() {" in command)
-        names = fields("AgentRecord")
-        self.assertLessEqual({"name", "uid", "owner", "chart_version", "image"}, set(names))
+        names = record_fields("AgentRecord")
+        self.assertLessEqual({"name", "uid", "owner", "chart_version", "image", "budget_usd", "key_blocked"}, set(names))
         for name in names:
             if name == "owner":
-                for owner in fields("Owner"):
+                for owner in record_fields("Owner"):
                     self.assertIn(f"Agent['owner']['{owner}']", history)
             else:
                 self.assertIn(f"Agent['{name}']", history)
         self.assertIn("ChartVersion = tostring(Agent['chart_version']),", history)
         self.assertIn("Image = tostring(Agent['image']),", history)
+        self.assertIn("BudgetUSD = todecimal(Agent['budget_usd']),", history)
+        self.assertIn("KeyBlocked = tobool(Agent['key_blocked']),", history)
         dashboard = json.loads((ROOT / "app/cetirun-observability/dashboards/cetirun.json").read_text())
         agents = next(query["text"] for query in dashboard["queries"] if query["text"].startswith("AgentInventory()"))
         self.assertRegex(agents, r"\| project .*\bChartVersion, Image\b")
+
+    def test_agent_policy_inventory_reads_each_field_of_the_policy_record(self):
+        # Like the Agents: each field of an Agent Policy's record, and each of its request limits, has a column.
+        commands = kusto_commands("cetirun-logs.kql")
+        history = next(command for command in commands if ") AgentPolicyInventoryHistory() {" in command)
+        self.assertIn('tostring(Body[\'log_type\']) == "cetirun.inventory.agentpolicy"', history)
+        self.assertIn("| extend Policy = Body['agent_policy']", history)
+        names = record_fields("AgentPolicyRecord")
+        self.assertLessEqual({"name", "uid", "default_monthly_budget_usd", "max_monthly_budget_usd", "copilot",
+                              "shared_models", "rate_limits"}, set(names))
+        for name in names:
+            if name == "rate_limits":
+                for limit in record_fields("RateLimitsRecord"):
+                    self.assertIn(f"Policy['rate_limits']['{limit}']", history)
+            else:
+                self.assertIn(f"Policy['{name}']", history)
+        self.assertIn("MaxMonthlyBudgetUSD = todecimal(Policy['max_monthly_budget_usd']),", history)
 
     def test_gateway_daily_usage_reads_only_its_table_and_follows_it(self):
         create, retention, caching = kusto_commands("cetirun-gateway-usage.kql")

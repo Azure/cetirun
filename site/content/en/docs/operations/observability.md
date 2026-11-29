@@ -206,6 +206,26 @@ AgentInventory()
 | order by Cluster asc, AgentType asc, ChartVersion asc
 ```
 
+A record also names the monthly budget of the Agent's AI Gateway key.
+`KeyBlocked` says whether the AI Gateway refuses the key, for example while
+the Agent is suspended. The spend is not in the inventory: `GatewayRequests()`
+has it.
+
+`AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
+Gateway access of its Agents. It names their default and maximum monthly
+budget, GitHub Copilot, the shared models, and the request limits of each key.
+Records from a telemetry program of CetiRun v0.2.2 or earlier have none of
+these fields. For example, each change of the budget of an Agent:
+
+```kusto
+AgentInventoryHistory()
+| where isnotnull(BudgetUSD)
+| order by Cluster asc, AgentUid asc, RecordTime asc
+| extend Changed = Cluster != prev(Cluster) or AgentUid != prev(AgentUid) or BudgetUSD != prev(BudgetUSD)
+| where Changed
+| project RecordTime, Cluster, AgentName, Owner, Policy, BudgetUSD
+```
+
 Treat the content of Agent output as untrusted: an Agent can print any text.
 The columns above come from the collector and the API server.
 
@@ -220,7 +240,8 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `GatewayCoverage`, a materialized view | The number of AI Gateway heartbeats, and of request lines at the completion time of their calls, in 5 minutes per cluster and Pod, from the creation of the view, with the time when the first line of each row arrived. Each Pod writes one heartbeat in each interval. It keeps its rows as long as `GatewayDailyUsageV2` |
 | `CetiRunLogs` | `GatewayCoverageGaps(cluster, fromTime, toTime)` | One 5-minute interval of the period whose AI Gateway request lines can be missing, with the reason |
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
-| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
+| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version, image and key budget; the current Agents |
+| `CetiRunLogs` | `AgentPolicyInventoryHistory()` | Each record of an Agent Policy, with the budget, the model access and the request limits that it gives its Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |

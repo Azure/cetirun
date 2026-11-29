@@ -9,10 +9,12 @@
 // not carry.
 //
 // Records hold only the fields below. An Agent's Helm values, model settings,
-// Secrets and status details stay out.
+// Secrets and other status details stay out. Of the AI Gateway, the records
+// name the budgets and the model access of policies and keys, not the spend.
 package telemetry
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -121,7 +123,10 @@ type Owner struct {
 // AgentRecord maps an Agent to its namespace, owner, Team and policy, and
 // names the chart version and the image of its spec. The operator pins both
 // when it first reconciles the Agent, so they change when the Agent is
-// upgraded.
+// upgraded. BudgetUSD is the monthly budget of the Agent's AI Gateway key, as
+// the operator read it back, and KeyBlocked reports that the AI Gateway
+// refuses the key, for example while the Agent is suspended. The spend is left
+// out: it changes with every call, and the AI Gateway's request log has it.
 type AgentRecord struct {
 	Name         string `json:"name"`
 	UID          string `json:"uid"`
@@ -134,6 +139,8 @@ type AgentRecord struct {
 	Policy       string `json:"policy,omitempty"`
 	Phase        string `json:"phase,omitempty"`
 	Suspended    bool   `json:"suspended,omitempty"`
+	BudgetUSD    string `json:"budget_usd,omitempty"`
+	KeyBlocked   bool   `json:"key_blocked,omitempty"`
 	Owner        Owner  `json:"owner"`
 	Created      string `json:"created,omitempty"`
 	Deleting     bool   `json:"deleting,omitempty"`
@@ -148,13 +155,36 @@ type TeamRecord struct {
 	Created     string `json:"created,omitempty"`
 }
 
-// AgentPolicyRecord identifies an AgentPolicy revision.
+// AgentPolicyRecord identifies an AgentPolicy revision, with the AI Gateway
+// access that it gives its Agents: their default and maximum monthly budget,
+// GitHub Copilot, the shared models, and the request limits of each key.
+// Earlier telemetry programs left the access out.
 type AgentPolicyRecord struct {
-	Name       string `json:"name"`
-	UID        string `json:"uid"`
-	Generation int64  `json:"generation,omitempty"`
-	Accepted   string `json:"accepted,omitempty"`
-	Created    string `json:"created,omitempty"`
+	Name                    string            `json:"name"`
+	UID                     string            `json:"uid"`
+	Generation              int64             `json:"generation,omitempty"`
+	Accepted                string            `json:"accepted,omitempty"`
+	DefaultMonthlyBudgetUSD string            `json:"default_monthly_budget_usd,omitempty"`
+	MaxMonthlyBudgetUSD     string            `json:"max_monthly_budget_usd,omitempty"`
+	Copilot                 bool              `json:"copilot,omitempty"`
+	SharedModels            []string          `json:"shared_models,omitempty"`
+	RateLimits              *RateLimitsRecord `json:"rate_limits,omitempty"`
+	Created                 string            `json:"created,omitempty"`
+}
+
+// RateLimitsRecord holds the request limits that an AgentPolicy sets on the
+// AI Gateway key of each of its Agents. An absent limit is unlimited.
+type RateLimitsRecord struct {
+	MaxParallelRequests *int64                     `json:"max_parallel_requests,omitempty"`
+	RPM                 *int64                     `json:"rpm,omitempty"`
+	TPM                 *int64                     `json:"tpm,omitempty"`
+	PerModel            map[string]ModelRateLimits `json:"per_model,omitempty"`
+}
+
+// ModelRateLimits holds the limits of one model of a key.
+type ModelRateLimits struct {
+	RPM *int64 `json:"rpm,omitempty"`
+	TPM *int64 `json:"tpm,omitempty"`
 }
 
 // SandboxRecord identifies a Sandbox and its runtime.
@@ -201,6 +231,10 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 	if image := agent.Spec.Agent.Image; image != nil {
 		record.Image = *image
 	}
+	if gateway := agent.Status.AIGateway; gateway != nil {
+		record.BudgetUSD = gateway.BudgetUSD
+		record.KeyBlocked = gateway.Blocked
+	}
 	if record.Team == "" {
 		record.Team = agent.Spec.User.Team
 	}
@@ -223,13 +257,37 @@ func TeamRecordOf(team *api.Team) *TeamRecord {
 
 // AgentPolicyRecordOf returns the inventory record of an AgentPolicy.
 func AgentPolicyRecordOf(policy *api.AgentPolicy) *AgentPolicyRecord {
-	return &AgentPolicyRecord{
+	access := policy.Spec.ModelAccess
+	record := &AgentPolicyRecord{
 		Name:       policy.Name,
 		UID:        string(policy.UID),
 		Generation: policy.Generation,
 		Accepted:   conditionStatus(policy.Status.Conditions, "Accepted"),
+		Copilot:    access.Copilot.Allowed,
 		Created:    timestamp(policy.CreationTimestamp),
 	}
+	if budget := access.GatewayBudget; budget != nil {
+		record.DefaultMonthlyBudgetUSD = budget.DefaultMonthlyUSD
+		record.MaxMonthlyBudgetUSD = budget.MaxMonthlyUSD
+	}
+	// The list is a set: sorted, an unchanged policy gives the same record.
+	if models := access.SharedModels.Allowed; len(models) > 0 {
+		record.SharedModels = slices.Sorted(slices.Values(models))
+	}
+	if limits := access.RateLimits; limits != nil {
+		record.RateLimits = &RateLimitsRecord{
+			MaxParallelRequests: limits.MaxParallelRequests,
+			RPM:                 limits.RPM,
+			TPM:                 limits.TPM,
+		}
+		for model, limit := range limits.PerModel {
+			if record.RateLimits.PerModel == nil {
+				record.RateLimits.PerModel = make(map[string]ModelRateLimits, len(limits.PerModel))
+			}
+			record.RateLimits.PerModel[model] = ModelRateLimits{RPM: limit.RPM, TPM: limit.TPM}
+		}
+	}
+	return record
 }
 
 // SandboxRecordOf returns the inventory record of a Sandbox.

@@ -6,6 +6,7 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,7 @@ func synthAgent() *api.Agent {
 			Phase: "Ready", Namespace: "cetirun-example",
 			Policy: &api.PolicyStatus{EffectivePolicyRef: &api.EffectivePolicyReference{
 				PolicyObjectReference: api.PolicyObjectReference{Name: "policy-a"}}},
+			AIGateway: &api.AIGatewayStatus{BudgetUSD: "25", BudgetDuration: "1mo", SpendUSD: "12.345678"},
 		},
 	}
 }
@@ -51,7 +53,8 @@ func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 	want := AgentRecord{
 		Name: "example", UID: "agent-uid", Namespace: "cetirun-example", Type: "hermes",
 		ChartVersion: "1.2.3", Image: "registry.example.com/agents/hermes-gateway:1.2.3@sha256:" + strings.Repeat("a", 64),
-		Team: "team-a", Sandbox: "kata", Policy: "policy-a", Phase: "Ready", Created: "2026-01-02T03:04:05Z",
+		Team: "team-a", Sandbox: "kata", Policy: "policy-a", Phase: "Ready", BudgetUSD: "25",
+		Created: "2026-01-02T03:04:05Z",
 		Owner: Owner{Alias: "owner", DisplayName: "Owner Example", Email: "owner@example.com",
 			TenantID: "tenant-id", ObjectID: "object-id"},
 	}
@@ -62,7 +65,7 @@ func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, leaked := range []string{"do-not-record", "SYNTHETIC_SECRET", "kept out"} {
+	for _, leaked := range []string{"do-not-record", "SYNTHETIC_SECRET", "kept out", "12.345678", "1mo"} {
 		if strings.Contains(string(encoded), leaked) {
 			t.Fatalf("record contains %q: %s", leaked, encoded)
 		}
@@ -248,6 +251,130 @@ func TestRecorderWritesAnUpgradeOfTheChartOrTheImage(t *testing.T) {
 	}
 	oldImage := *agent.Spec.Agent.Image
 	want := []string{"1.2.3 " + oldImage, "1.2.4 " + oldImage, "1.2.4 " + newImage}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("records = %v, want %v", got, want)
+	}
+}
+
+func int64Pointer(value int64) *int64 { return &value }
+
+func synthPolicy() *api.AgentPolicy {
+	created := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	return &api.AgentPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-a", UID: types.UID("policy-uid"), Generation: 4,
+			CreationTimestamp: created},
+		Spec: api.AgentPolicySpec{
+			Harnesses: api.AgentPolicyHarnesses{Allowed: []api.AgentType{"hermes"}},
+			ModelAccess: api.AgentPolicyModelAccess{
+				Copilot:       api.AgentPolicyCopilotAccess{Allowed: true},
+				SharedModels:  api.AgentPolicySharedModelsAccess{Allowed: []string{"router-c", "gpt-b", "gpt-a"}},
+				GatewayBudget: &api.AgentPolicyGatewayBudget{DefaultMonthlyUSD: "10", MaxMonthlyUSD: "50.5"},
+				RateLimits: &api.AgentPolicyRateLimits{
+					MaxParallelRequests: int64Pointer(4), RPM: int64Pointer(60), TPM: int64Pointer(200000),
+					PerModel: map[string]api.AgentPolicyModelRateLimit{
+						"gpt-b": {TPM: int64Pointer(100000)}, "gpt-a": {RPM: int64Pointer(30)}},
+				},
+			},
+			AgentIdentity: api.AgentPolicyAgentIdentity{Allowed: true, CredentialServices: []string{"kept-out-service"}},
+			Network:       api.AgentPolicyNetwork{BlockedFQDNs: []string{"kept-out.example.com"}},
+		},
+		Status: api.AgentPolicyStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}}},
+	}
+}
+
+func TestAgentRecordNamesTheBlockOfTheKey(t *testing.T) {
+	agent := synthAgent()
+	agent.Status.AIGateway.Blocked = true
+	if record := AgentRecordOf(agent); !record.KeyBlocked || record.BudgetUSD != "25" {
+		t.Fatalf("record = %+v", *record)
+	}
+	agent.Status.AIGateway = nil
+	encoded, err := json.Marshal(AgentRecordOf(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "budget_usd") || strings.Contains(string(encoded), "key_blocked") {
+		t.Fatalf("an Agent without an AI Gateway key has a budget: %s", encoded)
+	}
+}
+
+func TestAgentPolicyRecordHoldsTheGatewayAccessAndNothingElse(t *testing.T) {
+	encoded, err := json.Marshal(AgentPolicyRecordOf(synthPolicy()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"name":"policy-a","uid":"policy-uid","generation":4,"accepted":"True",` +
+		`"default_monthly_budget_usd":"10","max_monthly_budget_usd":"50.5","copilot":true,` +
+		`"shared_models":["gpt-a","gpt-b","router-c"],"rate_limits":{"max_parallel_requests":4,"rpm":60,"tpm":200000,` +
+		`"per_model":{"gpt-a":{"rpm":30},"gpt-b":{"tpm":100000}}},"created":"2026-01-02T03:04:05Z"}`
+	if string(encoded) != want {
+		t.Fatalf("record = %s\nwant     %s", encoded, want)
+	}
+}
+
+func TestAgentPolicyRecordLeavesOutTheAccessThatThePolicyDoesNotSet(t *testing.T) {
+	policy := synthPolicy()
+	policy.Spec.ModelAccess = api.AgentPolicyModelAccess{}
+	encoded, err := json.Marshal(AgentPolicyRecordOf(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"name":"policy-a","uid":"policy-uid","generation":4,"accepted":"True","created":"2026-01-02T03:04:05Z"}`
+	if string(encoded) != want {
+		t.Fatalf("record = %s\nwant     %s", encoded, want)
+	}
+}
+
+func kindOf(t *testing.T, logType string) inventory {
+	t.Helper()
+	for _, kind := range kinds {
+		if kind.logType == logType {
+			return kind
+		}
+	}
+	t.Fatalf("no inventory kind %s", logType)
+	return inventory{}
+}
+
+func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
+	var out bytes.Buffer
+	recorder := &Recorder{Writer: NewWriter(&out), Events: EventsNone, Log: logr.Discard()}
+	policies, agents := kindOf(t, LogTypeAgentPolicy), kindOf(t, LogTypeAgent)
+	policy := synthPolicy()
+	recorder.inventory(policies, policy, ActionUpsert)
+	reordered := policy.DeepCopy()
+	reordered.Spec.ModelAccess.SharedModels.Allowed = []string{"gpt-a", "router-c", "gpt-b"}
+	recorder.inventory(policies, reordered, ActionUpsert)
+	raised := reordered.DeepCopy()
+	raised.Spec.ModelAccess.GatewayBudget.MaxMonthlyUSD = "80"
+	recorder.inventory(policies, raised, ActionUpsert)
+	limited := raised.DeepCopy()
+	limited.Spec.ModelAccess.RateLimits.PerModel["gpt-a"] = api.AgentPolicyModelRateLimit{RPM: int64Pointer(10)}
+	recorder.inventory(policies, limited, ActionUpsert)
+	agent := synthAgent()
+	recorder.inventory(agents, agent, ActionUpsert)
+	spent := agent.DeepCopy()
+	spent.Status.AIGateway.SpendUSD = "20"
+	recorder.inventory(agents, spent, ActionUpsert)
+	lowered := spent.DeepCopy()
+	lowered.Status.AIGateway.BudgetUSD = "5"
+	recorder.inventory(agents, lowered, ActionUpsert)
+	blocked := lowered.DeepCopy()
+	blocked.Status.AIGateway.Blocked = true
+	recorder.inventory(agents, blocked, ActionUpsert)
+	var got []string
+	for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
+		var record Record
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if policy := record.AgentPolicy; policy != nil {
+			got = append(got, fmt.Sprintf("policy %s %d", policy.MaxMonthlyBudgetUSD, *policy.RateLimits.PerModel["gpt-a"].RPM))
+		} else {
+			got = append(got, fmt.Sprintf("agent %s %t", record.Agent.BudgetUSD, record.Agent.KeyBlocked))
+		}
+	}
+	want := []string{"policy 50.5 30", "policy 80 30", "policy 80 10", "agent 25 false", "agent 5 false", "agent 5 true"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("records = %v, want %v", got, want)
 	}

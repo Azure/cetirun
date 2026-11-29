@@ -234,8 +234,9 @@ kubeStateMetrics:
 
 telemetry:
   # -- Run the telemetry program: it writes the Agent inventory (namespace,
-  # owner, Team, policy, chart version and image) and Kubernetes events as JSON
-  # lines, which the collector stores in the Telemetry table.
+  # owner, Team, policy, chart version, image and key budget), the AI Gateway
+  # access of each Agent Policy, and Kubernetes events as JSON lines, which the
+  # collector stores in the Telemetry table.
   enabled: true
   # -- The program is part of the operator image.
   image:
