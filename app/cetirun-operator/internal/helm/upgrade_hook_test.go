@@ -466,7 +466,8 @@ func TestUpgradeHookFakeKubectl(t *testing.T) {
 // client-go's jsonpath, which kubectl uses, with a missing key as empty, and a
 // read of a missing object fails unless --ignore-not-found. A read fails with
 // the message of the file fail/<kind>.<name>.<format>, when it exists, for the
-// format name or jsonpath. Any other command fails.
+// format name or jsonpath. It accepts every delete of a StatefulSet, which the
+// test then finds in the calls; any other command fails.
 func fakeKubectl(dir string, args []string, stdout, stderr io.Writer) int {
 	unexpected := func() int {
 		fmt.Fprintf(stderr, "fake kubectl: unexpected command %q\n", args)
@@ -592,7 +593,9 @@ func TestUpgradeHookScript(t *testing.T) {
 		live        map[string]string
 		// claims are the claims that exist; nil means only the one that the Pod
 		// mounts (mountedClaims).
-		claims            map[string]hookClaim
+		claims map[string]hookClaim
+		// deletes is the orphan delete of the StatefulSet, the hook's only call
+		// but reads; without it, the hook only reads.
 		succeeds, deletes bool
 		// output is in the hook's output, and absent is not.
 		output, absent string
@@ -911,9 +914,21 @@ func TestUpgradeHookScript(t *testing.T) {
 			if !strings.Contains(script, `STS_NAME="`+name+`"`) {
 				t.Fatalf("the hook script does not name the StatefulSet %s", name)
 			}
-			deleted := strings.Contains(string(calls), "delete statefulset "+name+" -n cetirun-example --cascade=orphan")
-			if deleted != tc.deletes {
-				t.Fatalf("orphan delete %v, want %v; calls:\n%s", deleted, tc.deletes, calls)
+			// The fake accepts every delete of a StatefulSet, so the calls tell what the hook changed: a case that
+			// stops, or that replaces nothing, makes no call but reads; a case that replaces the StatefulSet makes
+			// exactly its orphan delete.
+			var changes []string
+			for _, call := range strings.Split(strings.TrimRight(string(calls), "\n"), "\n") {
+				if !strings.HasPrefix(call, "get ") {
+					changes = append(changes, call)
+				}
+			}
+			var want []string
+			if tc.deletes {
+				want = []string{"delete statefulset " + name + " -n cetirun-example --cascade=orphan --timeout=90s"}
+			}
+			if !slices.Equal(changes, want) {
+				t.Fatalf("kubectl calls other than reads %q, want %q; calls:\n%s", changes, want, calls)
 			}
 		})
 	}
