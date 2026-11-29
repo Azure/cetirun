@@ -1051,6 +1051,11 @@ procedure, see [Monitoring and logs](../../operations/observability/).
 | `alerter.clientId` | Necessary with an endpoint. The client ID of the alerter's managed identity, with the `Viewer` role on the logs and metrics databases. |
 | `alerter.destination` | Empty. The `Destination` field of every alert. |
 | `alerter.rules.collectionHealth.enabled`, `alerter.rules.collectionHealth.interval` | `true`; `5m`. The `AlertRule` that sends an alert for each failed check of `CollectionHealth()`. The interval is at least `30s`, the shortest interval of an ADX-Mon `AlertRule`. |
+| `alerter.rules.gatewayFailures.enabled`, `alerter.rules.gatewayFailures.interval`, `alerter.rules.gatewayFailures.failedShare`, `alerter.rules.gatewayFailures.minimumCalls` | `true`; `5m`; `0.25`; `20`. The `AlertRule` that sends an alert while more than `failedShare` of the AI Gateway calls of clients failed in 15 minutes, with at least `minimumCalls` calls. |
+| `alerter.rules.failedAgents.enabled`, `alerter.rules.failedAgents.interval` | `true`; `5m`. The `AlertRule` that sends an alert for each Agent in the phase `Failed`. It needs the telemetry program. |
+| `alerter.rules.fullVolumes.enabled`, `alerter.rules.fullVolumes.interval`, `alerter.rules.fullVolumes.usedShare` | `true`; `5m`; `0.9`. The `AlertRule` that sends an alert for each volume claim that is more than `usedShare` full. |
+| `alerter.rules.fullNodeFileSystems.enabled`, `alerter.rules.fullNodeFileSystems.interval`, `alerter.rules.fullNodeFileSystems.usedShare` | `true`; `5m`; `0.85`. The `AlertRule` that sends an alert for each file system of a node, of 1 GiB or more, that is more than `usedShare` full. |
+| `alerter.rules.budgetRefusals.enabled`, `alerter.rules.budgetRefusals.interval` | `false`; `15m`. The `AlertRule` that sends an alert for each AI Gateway key whose calls the AI Gateway refused for a budget in the interval. |
 | `kubeStateMetrics.enabled`, `kubeStateMetrics.objects` | `true`; Pods, nodes, Deployments, StatefulSets, DaemonSets, Jobs, claims and namespaces. The chart refuses other kinds. |
 | `kubeStateMetrics.image` | `mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics`, pinned by tag and digest. |
 | `telemetry.enabled`, `telemetry.events`, `telemetry.snapshotInterval` | `true`; `warnings-and-cetirun`, also `all` or `none`; `1h`. |

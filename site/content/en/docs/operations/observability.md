@@ -379,28 +379,63 @@ observability:
     destination: example-team
 ```
 
-The chart then creates the `AlertRule` `cetirun-collection-health`. Every 5
-minutes, it queries `CollectionHealth()` for this cluster. Each check with the
-status `Failed` becomes one alert. The alerter sends it again on each run while
-the check fails, with the same `CorrelationID`. It sends nothing when the check
-recovers: a receiver can resolve an alert that stops arriving.
+The chart then creates these `AlertRule` objects. Each one queries this
+cluster at its interval, 5 minutes by default, and sends an alert for each row
+that it finds:
+
+| Rule | An alert for each | Values under `alerter.rules` |
+| --- | --- | --- |
+| `cetirun-collection-health` | Check of `CollectionHealth()` with the status `Failed` | `collectionHealth` |
+| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses for a budget, a request limit, or a key do not count | `gatewayFailures`: `failedShare`, `minimumCalls` |
+| `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
+| `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
+| `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |
+| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget in the last 15 minutes. Off by default | `budgetRefusals` |
+
+Each rule also has the values `enabled` and `interval`. The rule on node file
+systems reads `ContainerFsUsageBytes` and `ContainerFsLimitBytes`; without
+these metrics, it finds nothing. The alerter sends an alert again on each run
+while its condition holds, with the same `CorrelationID`. It sends nothing when
+the condition ends: a receiver can resolve an alert that stops arriving.
+
+With `make deploy`, set the values of the rules under
+`platform.values.cetirun-observability.alerter.rules`. For example, to also
+alert on budgets:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      alerter:
+        rules:
+          budgetRefusals:
+            enabled: true
+```
+
+The alerter keeps running a rule as it first read it until the generation of
+the rule changes. Helm creates the rules again at each upgrade, and a new rule
+starts at the same generation. After you change the values of a rule, restart
+the alerter:
+`kubectl rollout restart deployment cetirun-adx-mon-alerter --namespace <platform namespace>`.
 
 The alerter posts each alert as JSON to `<endpoint>/alerts`. It counts only
 `201 Created` as delivered. When you remove the `alerter` block, `make deploy`
-removes the alerter but keeps the `AlertRule`, because Helm does not delete the
-resources of its hooks. Delete the rule with
-`kubectl delete alertrule cetirun-collection-health --namespace <platform namespace>`.
+removes the alerter but keeps the `AlertRule` objects, because Helm does not
+delete the resources of its hooks. A rule that you disable stays too. Delete
+them with
+`kubectl delete alertrules --namespace <platform namespace> --selector app.kubernetes.io/name=cetirun-adx-mon-alerter`,
+or one rule by its name.
 
 | Field | Content |
 | --- | --- |
 | `Destination` | `destination` of the `alerter` block |
-| `Title` | The cluster and the failed check |
-| `Severity` | `3` |
-| `Summary` | The detail of the check, and links that run the query in Azure Data Explorer |
-| `Description` | Where to see every check |
+| `Title` | What is wrong, and where |
+| `Severity` | `3`, and `4` for the budget refusals |
+| `Summary` | The detail, and links that run the query in Azure Data Explorer |
+| `Description` | Where to see more |
 | `Source` | The namespace and the name of the `AlertRule` |
-| `CorrelationID` | `<platform namespace>/cetirun-collection-health://cetirun-collection-health/<cluster>/<check>` |
-| `CustomFields` | `Cluster` and `Check` |
+| `CorrelationID` | `<platform namespace>/<rule>://<rule>/<cluster>`, followed by the check, the Agent UID, the volume claim, the node and the device, or the key |
+| `CustomFields` | The cluster, and what the alert is about: the check, the Agent with its UID, owner alias, and Team, the volume claim, the node and the device, the key alias, or the counts of calls |
 
 When a query fails, the alerter sends an alert with the title
 `Alert <namespace>/<rule> has query errors on <Kusto endpoint>`. The alerter

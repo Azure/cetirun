@@ -198,6 +198,48 @@ alerter:
       # -- How often the query runs, as a Go duration such as 5m; at least
       # 30s, the shortest interval of an ADX-Mon AlertRule.
       interval: 5m
+    gatewayFailures:
+      # -- Alert for this cluster while more than failedShare of the AI Gateway
+      # calls of clients failed in the last 15 minutes, with at least
+      # minimumCalls calls. Calls that the AI Gateway refuses for a budget, a
+      # request limit or a key do not count.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of failed calls, between 0 and 1, above which it alerts.
+      failedShare: 0.25
+      # -- The fewest calls in 15 minutes for an alert.
+      minimumCalls: 20
+    failedAgents:
+      # -- Alert for each Agent in the phase Failed. Needs the telemetry
+      # program, which writes the inventory.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+    fullVolumes:
+      # -- Alert for each volume claim that is more than usedShare full, such as
+      # the HOME volume of an Agent.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of the capacity, between 0 and 1, above which it alerts.
+      usedShare: 0.9
+    fullNodeFileSystems:
+      # -- Alert for each file system of a node, of at least 1 GiB, that is
+      # more than usedShare full. Needs the file system metrics of the nodes.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of the size, between 0 and 1, above which it alerts.
+      usedShare: 0.85
+    budgetRefusals:
+      # -- Alert for each AI Gateway key, such as the key of an Agent, whose
+      # calls the AI Gateway refused for a budget during the interval. Off by
+      # default: a budget that runs out is not a fault of the platform.
+      enabled: false
+      # -- How often the query runs, and the period that each run reads; at
+      # least 30s.
+      interval: 15m
   nodeSelector: {}
   tolerations: []
   resources:

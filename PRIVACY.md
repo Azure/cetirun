@@ -220,6 +220,10 @@ Successful collection still depends on the deployed collectors, permissions,
 and settings. Source configuration alone does not prove that a live cluster
 collects data.
 
+The other alert rules of the chart send the receiver what they find: the names,
+UIDs, owner aliases, and Teams of Agents, and the names of volume claims, nodes,
+and AI Gateway keys.
+
 With the `portal` block of the `observability` input, the Portal reads the AI
 Gateway usage of its cluster from `CetiRunLogs`. It reads with a managed
 identity that has the `Viewer` role on that database. The role covers every

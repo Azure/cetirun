@@ -1,0 +1,144 @@
+{{- if include "cetirun-observability.alerterEnabled" . }}
+{{- include "cetirun-observability.validate" . -}}
+{{- $rules := .Values.alerter.rules -}}
+{{- $databases := .Values.adx.databases -}}
+{{- $cluster := .Values.clusterName | quote -}}
+{{- /*
+The rules on the state of the platform, beside cetirun-collection-health in
+alerter.yaml. Each query reads this cluster only, so that clusters can share a
+Kusto cluster, and returns one row for each thing that is wrong. A metric table
+that does not exist yet reads as empty, as in CollectionHealth(). The lines of
+the AI Gateway reach ADX about a minute after a call, so the windows over them
+end 2 minutes before the run.
+*/}}
+{{- with $rules.gatewayFailures }}
+{{- if .enabled }}
+---
+# One alert for the cluster while the share of failed calls is too high. Calls
+# that the AI Gateway refuses for a budget, a request limit or a key are not
+# failures of the service.
+{{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-gateway-failures" "database" $databases.logs "interval" .interval) }}
+  query: |
+    let end = _endTime - 2m;
+    GatewayRequests()
+    | where Cluster == {{ $cluster }} and Timestamp between ((end - 15m) .. end) and isempty(CallOrigin)
+    | where isempty(BudgetEntityType) and isempty(RateLimitType) and ErrorClass != "ProxyException"
+    | summarize Calls = count(), Failed = countif(Status == "failure"),
+        Errors = make_set_if(trim(" ", strcat(ErrorClass, " ", ErrorCode)), Status == "failure", 5) by Cluster
+    | where Calls >= {{ .minimumCalls }} and Failed > {{ .failedShare }} * Calls
+    | project Title = strcat("CetiRun AI Gateway calls fail on ", Cluster, ": ", Failed, " of ", Calls, " in 15 minutes"),
+        Severity = 3,
+        Summary = strcat("Errors: ", strcat_array(Errors, ", ")),
+        Description = {{ printf "GatewayRequests() in the %s database has each call with its error." $databases.logs | quote }},
+        CorrelationId = strcat("cetirun-gateway-failures/", Cluster),
+        Cluster,
+        Calls,
+        Failed
+{{- end }}
+{{- end }}
+{{- with $rules.failedAgents }}
+{{- if and .enabled $.Values.telemetry.enabled }}
+---
+# One alert for each Agent in the phase Failed. The telemetry program writes
+# each Agent again at every snapshot, so an Agent without a record for two
+# snapshot intervals, as when the program stops, is left out.
+{{- $snapshot := include "cetirun-observability.seconds" (dict "name" "telemetry.snapshotInterval" "value" $.Values.telemetry.snapshotInterval) | int }}
+{{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-failed-agents" "database" $databases.logs "interval" .interval) }}
+  query: |
+    AgentInventory()
+    | where Cluster == {{ $cluster }} and Phase == "Failed" and RecordTime > _endTime - {{ mul 2 $snapshot }}s
+    | project Title = strcat("CetiRun Agent ", AgentName, " failed on ", Cluster),
+        Severity = 3,
+        Summary = strcat("The Agent of ", Owner, iff(isempty(Team), "", strcat(" in the Team ", Team)), " is in the phase Failed. The conditions of its status name the reason."),
+        Description = {{ printf "AgentInventory() in the %s database has the current Agents, and KubeEvents() their events." $databases.logs | quote }},
+        CorrelationId = strcat("cetirun-failed-agents/", Cluster, "/", AgentUid),
+        Cluster,
+        Agent = AgentName,
+        AgentUid,
+        Owner,
+        Team
+{{- end }}
+{{- end }}
+{{- with $rules.fullVolumes }}
+{{- if .enabled }}
+---
+# One alert for each volume claim with too little free space, by the newest
+# values that the kubelet reports for the volumes that Pods mount.
+{{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-full-volumes" "database" $databases.metrics "interval" .interval) }}
+  query: |
+    let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string) [];
+    let newest = (T: (Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string)) {
+        T
+        | where Cluster == {{ $cluster }} and Timestamp > _endTime - 10m
+        | summarize arg_max(Timestamp, Value) by Cluster, ClaimNamespace = tostring(Labels.namespace), Claim = tostring(Labels.persistentvolumeclaim)
+    };
+    let available = union isfuzzy=true none, KubeletVolumeStatsAvailableBytes;
+    let capacity = union isfuzzy=true none, KubeletVolumeStatsCapacityBytes;
+    newest(available)
+    | project Cluster, ClaimNamespace, Claim, Available = Value
+    | join kind=inner (newest(capacity) | project Cluster, ClaimNamespace, Claim, Capacity = Value) on Cluster, ClaimNamespace, Claim
+    | where Capacity > 0 and Available < (1 - {{ .usedShare }}) * Capacity
+    | project Title = strcat("CetiRun volume ", ClaimNamespace, "/", Claim, " is ", toint(round(100 * (1 - Available / Capacity))), "% full on ", Cluster),
+        Severity = 3,
+        Summary = strcat(round(Available / 1073741824, 1), " GiB of ", round(Capacity / 1073741824, 1), " GiB are free."),
+        Description = {{ printf "KubeletVolumeStatsAvailableBytes in the %s database has the free space of each volume that a Pod mounts." $databases.metrics | quote }},
+        CorrelationId = strcat("cetirun-full-volumes/", Cluster, "/", ClaimNamespace, "/", Claim),
+        Cluster,
+        Namespace = ClaimNamespace,
+        Claim
+{{- end }}
+{{- end }}
+{{- with $rules.fullNodeFileSystems }}
+{{- if .enabled }}
+---
+# One alert for each file system of a node that is too full. The kubelet evicts
+# Pods from a node whose file system is nearly full. File systems below 1 GiB,
+# such as boot partitions, are left out.
+{{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-full-node-file-systems" "database" $databases.metrics "interval" .interval) }}
+  query: |
+    let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string) [];
+    let newest = (T: (Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string)) {
+        T
+        | where Cluster == {{ $cluster }} and Timestamp > _endTime - 10m and tostring(Labels.id) == "/"
+        | summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
+    };
+    let usage = union isfuzzy=true none, ContainerFsUsageBytes;
+    let limit = union isfuzzy=true none, ContainerFsLimitBytes;
+    newest(usage)
+    | project Cluster, Host, Device, Used = Value
+    | join kind=inner (newest(limit) | project Cluster, Host, Device, Size = Value) on Cluster, Host, Device
+    | where Size >= 1073741824 and Used > {{ .usedShare }} * Size
+    | project Title = strcat("CetiRun node file system ", Device, " is ", toint(round(100 * Used / Size)), "% full on ", Host),
+        Severity = 3,
+        Summary = strcat(round(Used / 1073741824, 1), " GiB of ", round(Size / 1073741824, 1), " GiB are used. The kubelet evicts Pods from a node whose file system is nearly full."),
+        Description = {{ printf "ContainerFsUsageBytes in the %s database has the use of each file system of the nodes." $databases.metrics | quote }},
+        CorrelationId = strcat("cetirun-full-node-file-systems/", Cluster, "/", Host, "/", Device),
+        Cluster,
+        Node = Host,
+        Device
+{{- end }}
+{{- end }}
+{{- with $rules.budgetRefusals }}
+{{- if .enabled }}
+---
+# One alert for each key whose calls the AI Gateway refused for a budget in the
+# interval: an Agent's key, or another key by its alias.
+{{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-budget-refusals" "database" $databases.logs "interval" .interval) }}
+  query: |
+    GatewayRequests()
+    | where Cluster == {{ $cluster }} and Timestamp between ((_startTime - 2m) .. (_endTime - 2m)) and isempty(CallOrigin) and isnotempty(BudgetEntityType)
+    | summarize Refused = count() by Cluster, Agent, AgentUid, Owner, Team, KeyAlias, BudgetEntityType
+    | project Title = strcat("CetiRun AI Gateway key ", iff(isempty(Agent), KeyAlias, strcat("of the Agent ", Agent)), " reached its budget on ", Cluster),
+        Severity = 4,
+        Summary = strcat("The AI Gateway refused ", Refused, " calls for the ", BudgetEntityType, " budget."),
+        Description = {{ printf "GatewayRequests() in the %s database has each refused call." $databases.logs | quote }},
+        CorrelationId = strcat("cetirun-budget-refusals/", Cluster, "/", iff(isempty(AgentUid), KeyAlias, AgentUid)),
+        Cluster,
+        Agent,
+        AgentUid,
+        Owner,
+        Team,
+        KeyAlias
+{{- end }}
+{{- end }}
+{{- end }}
