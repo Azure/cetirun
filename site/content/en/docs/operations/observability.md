@@ -103,6 +103,31 @@ AgentLogs
 | order by Namespace asc, Time asc
 ```
 
+A Sandbox Agent whose Agent Policy blocks host names, in `network.blockedFQDNs`,
+has an egress proxy in the `ingress-mtls` container of its Pod. When the proxy
+refuses a connection to one of these names, it writes one JSON line with the
+`log_type` `cetirun.sandbox.egress_refused`. Its fields `time`, `server_name`,
+`destination`, and `details` hold the start of the connection, the name, the
+destination address and port, and the reason. The proxy writes a line for each
+refused connection and does not combine repeats. It writes nothing for the
+connections that it allows.
+
+The proxy connects to the destination before it reads the name. When the
+destination does not accept the connection, the connection fails first and has
+no line. Connections that the network policy drops, for example to a blocked
+address or port, have no line either.
+
+`SandboxEgressRefusals()` reads only the lines of the `ingress-mtls` container,
+because an Agent can print lines of the same form in its own containers. For
+example, the refused names of the last day:
+
+```kusto
+SandboxEgressRefusals()
+| where Timestamp > ago(1d)
+| summarize Connections = count(), Last = max(Timestamp) by Cluster, Agent, Owner, ServerName
+| order by Connections desc
+```
+
 When its value `content.enabled` is `true`, the AI Gateway writes the prompt and
 the response of each call to a separate database, by default `CetiRunContent`.
 It uses its own identity, and ADX-Mon has no access to this database. With
@@ -223,6 +248,7 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
+| `CetiRunAgents` | `SandboxEgressRefusals()` | One connection that the egress proxy of a Sandbox Agent refused for a blocked host name, with the Agent, owner, Team, the name and the destination address |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |
 | `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](../infrastructure/#kubernetes-audit-events) of the cluster template |
 

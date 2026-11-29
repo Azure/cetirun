@@ -703,6 +703,31 @@ class AdxScriptTests(unittest.TestCase):
                         "managedIdentityResourceId: cluster.id"):
             self.assertIn(setting, connection)
 
+    def test_sandbox_egress_refusals_read_the_lines_of_the_egress_proxy(self):
+        function = next(command for command in kusto_commands("cetirun-agents.kql")
+                        if " SandboxEgressRefusals() {" in command).replace("\r\n", "\n")
+        operator = ROOT / "app/cetirun-operator/internal"
+        config = (operator / "egresscapture/config.go").read_text()
+        container = re.search(r'^\tContainerName += "([^"]+)"$', (operator / "ingressmtls/contract.go").read_text(), re.M)[1]
+        log_type = re.search(r'^\tRefusalLogType += "([^"]+)"$', config, re.M)[1]
+        # The lines of the managed Envoy's container, with the log type that the proxy writes for a refused
+        # connection: an Agent's own containers can print lines of the same form.
+        self.assertIn(f"| where Container == \"{container}\" and tostring(Body['log_type']) == \"{log_type}\"\n",
+                      function)
+        # The function reads only fields of the proxy's JSON format, among them the name and the address.
+        json_format = re.search(r'"json_format": object\{\n(.*?)\n\t+\}', config, re.S)[1]
+        written = set(re.findall(r'^\t+"(\w+)": +', json_format, re.M))
+        self.assertEqual(written, {"log_type", "time", "server_name", "destination", "details"})
+        read = set(re.findall(r"Body\['(\w+)'\]", function))
+        self.assertEqual(read - written, set())
+        self.assertIn("ServerName = tostring(Body['server_name'])", function)
+        self.assertIn("Destination = tostring(Body['destination'])", function)
+        # With the Agent, owner and Team that had the namespace when the proxy wrote the line.
+        self.assertIn("\n    AgentLogsWithOwner()\n", function)
+        columns = re.findall(r"^ {8}(\w+)(?: = .*)?,?$", function.split("| project\n", 1)[1], re.M)
+        self.assertEqual(columns, ["Timestamp", "Cluster", "Agent", "AgentUid", "Owner", "Team", "Namespace", "Pod",
+                                   "ServerName", "Destination"])
+
 
 @unittest.skipUnless(shutil.which("bicep"), "Bicep CLI is required for compilation regression tests")
 class CompiledObservabilityTests(unittest.TestCase):

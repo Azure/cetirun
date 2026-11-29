@@ -63,6 +63,9 @@ func TestRuntimePlanFamiliesAndScript(t *testing.T) {
 				t.Fatal("unregistered family acquired a listener")
 			}
 		}
+		if strings.Count(string(config.StaticResources), `"log_type":"`+RefusalLogType+`"`) != len(resources.Listeners) {
+			t.Fatal("each registered family must keep its refusal log")
+		}
 		script, err := plan.Script(15440)
 		if err != nil || !strings.Contains(script, "--noproxy '*'") ||
 			!strings.Contains(script, "http://127.0.0.1:15440/ready") ||

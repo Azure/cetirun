@@ -28,3 +28,24 @@
     | where (isnull(From) or Timestamp >= From) and (isnull(Until) or Timestamp < Until)
     | project-away Cluster1, Namespace1, From, Until
 }
+
+.create-or-alter function with (folder = "CetiRun", docstring = "Connections that the egress proxy of a Sandbox Agent refused because its Agent Policy blocks their host name, one row per connection, with the Agent, owner and Team.", skipvalidation = "true") SandboxEgressRefusals() {
+    // An Agent whose Agent Policy blocks host names has a managed egress proxy
+    // in the ingress-mtls container of its Pod. The proxy writes one JSON line
+    // for each connection that it refuses, and nothing for the others.
+    AgentLogsWithOwner()
+    | where Container == "ingress-mtls" and tostring(Body['log_type']) == "cetirun.sandbox.egress_refused"
+    | project
+        Timestamp,
+        Cluster,
+        Agent,
+        AgentUid,
+        Owner,
+        Team,
+        Namespace,
+        Pod,
+        // The host name that the TLS client sent, in lowercase, and the address
+        // and port that the connection was for.
+        ServerName = tostring(Body['server_name']),
+        Destination = tostring(Body['destination'])
+}
