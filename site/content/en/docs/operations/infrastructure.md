@@ -756,9 +756,11 @@ use the databases of `adxMode: create`, for example with `adxMode: existing`.
 Before it does, remove the role of every identity that the Portal used: setting
 `adxPortalUsage` to `false` does not remove it.
 
-When the Portal changes from this identity to another one, also set
+When the Portal moves to another identity or logs database, also set
 `adxPortalUsage` to `false` in the saved parameters. Otherwise, the next
-deployment gives this identity the role again. Refer to
+deployment gives this identity the role on this logs database again. Before
+such a move, record the URI of this Kusto cluster and the name of the logs
+database. The role stays there until you remove it. Refer to
 [The Portal's usage identity](../observability/#the-portals-usage-identity).
 
 The default SKU, `Dev(No SLA)_Standard_E2a_v4`, has one engine node and no SLA.

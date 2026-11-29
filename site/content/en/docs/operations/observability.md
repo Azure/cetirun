@@ -550,28 +550,47 @@ change the identity, do these steps:
    `false` in the saved parameters of the cluster template. Otherwise, its next
    deployment gives the old identity the role again.
 4. Remove the role of the old identity, and make sure that it has no role left.
-   Use the `.drop` and `.show` commands of the next steps, with the old client
-   ID.
+   Use the `.drop` and `.show` commands below, with the old client ID.
 
-Before another CetiRun cluster writes to the logs database, do these steps.
-`<logs-database>` is the database of `observability.adx.databases.logs`, by
-default `CetiRunLogs`.
+A role also stays on its database when the collection moves to another logs
+database or Kusto cluster. To move it, do these steps:
 
-1. Remove the `portal` block from the environment file, and run
-   `make deploy`. The Portal stops reading the usage.
+1. Before you change `observability.adx`, record the endpoint and the logs
+   database that the Portal reads. Its Deployment shows them:
+
+   ```bash
+   kubectl -n <platform-namespace> set env deployment/cetirun-portal --list | grep '^USAGE_ADX_'
+   ```
+
+2. Give the Portal's identity the `Viewer` role on the new logs database. The
+   prerequisite above applies to that database too.
+3. Change the values of `observability.adx`, and run `make deploy`.
+4. The identity keeps its role on the recorded database. Before another
+   CetiRun cluster writes to that database, do the next steps there.
+
+Before another CetiRun cluster writes to a logs database that the Portal read,
+do these steps. `<logs-database>` is that database, and you run the commands on
+its Kusto cluster. Without a move, that is the database of
+`observability.adx.databases.logs`, by default `CetiRunLogs`, at
+`observability.adx.endpoint`. After a move, use the endpoint and the database
+that you recorded. The principals of the new database say nothing about the
+earlier one.
+
+1. If the Portal still reads this database, remove the `portal` block from the
+   environment file, and run `make deploy`. The Portal stops reading the usage.
 2. If the cluster template created the identity, set `adxPortalUsage` to
    `false` in its parameters. Otherwise, its next deployment gives the role
    again.
 3. Remove the role of the identity, and of every identity that the Portal used
-   before. Step 2 does not remove a role. As an admin of the logs database, run
-   this command for each client ID:
+   before. Step 2 does not remove a role. As an admin of this database, on its
+   Kusto cluster, run this command for each client ID:
 
    ```kusto
    .drop database <logs-database> viewers ('aadapp=<portal-usage-client-id>;<tenant-id>')
    ```
 
 4. Make sure that no identity of the Portal, current or earlier, has a role on
-   the logs database. For each client ID, this command returns no rows:
+   this database. For each client ID, this command returns no rows:
 
    ```kusto
    .show database <logs-database> principals
@@ -586,8 +605,8 @@ default `CetiRunLogs`.
    | project Role, PrincipalDisplayName, PrincipalFQN
    ```
 
-You can also delete the identity `<clusterName>-portal-usage` and the earlier
-identities.
+You can also delete the identities that the Portal no longer uses, for example
+`<clusterName>-portal-usage` once the Portal stops reading the usage.
 
 When the Portal starts, it looks for AI Gateway rows of another cluster in the
 logs database. It reads the `Gateway` table, the daily usage views, and
