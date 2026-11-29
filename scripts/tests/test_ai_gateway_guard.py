@@ -33,8 +33,9 @@ import types
 import unittest
 
 PACKAGE = pathlib.Path(__file__).resolve().parents[2] / "app/cetirun-ai-gateway/cetirun_ai_gateway"
-# Stands in for LiteLLM's proxy logger.
+# Stands in for LiteLLM's proxy logger, and for LiteLLM's own logger.
 LOGGER = "cetirun-ai-gateway-guard-test"
+LITELLM_LOGGER = "cetirun-ai-gateway-guard-test-litellm"
 PROXY_SERVER = "litellm.proxy.proxy_server"
 
 
@@ -152,13 +153,37 @@ UPSTREAM_REGISTRY = "litellm.router_rust.surface.registry"
 DISCOVERY_PROVIDERS = frozenset({"hosted_vllm", "openai", "text-completion-openai", "openai_like"})
 
 
+class ServiceUnavailableError(Exception):
+    """Stands in for LiteLLM's error for a credential that it could not resolve."""
+
+
+def credential_resolver():
+    """LiteLLM 1.110.1's resolution of a deployment's credential (aresolve_api_key_secret_reference), with the
+    reference oidc/env/<variable>: the value of the variable, or the error when it is not set. Another key is the key.
+    calls records the references it resolved."""
+
+    async def aresolve_api_key_secret_reference(api_key, model, llm_provider, upstream):
+        aresolve_api_key_secret_reference.calls.append(api_key)
+        if isinstance(api_key, str) and api_key.startswith("oidc/env/"):
+            value = os.environ.get(api_key.removeprefix("oidc/env/"))
+            if not value:
+                raise ServiceUnavailableError("synthetic: the environment variable is not set")
+            return value
+        return api_key
+
+    aresolve_api_key_secret_reference.calls = []
+    return aresolve_api_key_secret_reference
+
+
 def upstream_registry_module():
     """LiteLLM 1.110.1's router registry module where the upstream token limits are concerned: its registry
     refreshes the limits of one deployment, a model_list entry, with the upstream's lookup, which it looks up
     by name at each refresh unless it is given one, and with its cache of upstream listings. It asks only for a
-    deployment of a provider of DISCOVERY_PROVIDERS with an api_base, and without a wildcard in its model. It serves
-    the limits that it discovered last: a lookup without limits, or for a deployment that it no longer has, leaves
-    them, and new limits replace them."""
+    deployment of a provider of DISCOVERY_PROVIDERS with an api_base, and without a wildcard in its model. Before the
+    lookup, it resolves the deployment's credential with LiteLLM's resolution, which it looks up by name too, and it
+    sends the credential and the deployment's extra headers, by their names in lower case. It serves the limits that
+    it discovered last: a lookup without limits, or for a deployment that it no longer has, leaves them, and new
+    limits replace them."""
     module = types.ModuleType(UPSTREAM_REGISTRY)
 
     class HostRegistry:
@@ -177,13 +202,18 @@ def upstream_registry_module():
             return dict(self._discovered_model_info_cache.get_cache(model_id) or {})
 
         async def _arefresh_deployment_model_info(self, raw_deployment, *, client):
+            # As LiteLLM imports them, at the start of the refresh.
+            lookup = self.lookup or sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info
+            resolve = sys.modules[CATALOG].aresolve_api_key_secret_reference
             params, model_id = raw_deployment["litellm_params"], raw_deployment["model_info"]["id"]
             provider, _, model = params["model"].partition("/")
             if provider not in DISCOVERY_PROVIDERS or params.get("api_base") is None or "*" in model:
                 return
-            lookup = self.lookup or sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info
-            limits = await lookup(model=model, api_base=params["api_base"],
-                                  headers={"authorization": "Bearer " + params["api_key"]}, client=client,
+            api_key = await resolve(params.get("api_key"), model=model, llm_provider=provider,
+                                    upstream={"api_base": params["api_base"]})
+            headers = {**({"authorization": "Bearer " + api_key} if api_key else {}),
+                       **{name.lower(): value for name, value in (params.get("extra_headers") or {}).items()}}
+            limits = await lookup(model=model, api_base=params["api_base"], headers=headers, client=client,
                                   cache=self._core_cache.in_memory_cache)
             if not limits or self._core_get_model_info(model_id) is not raw_deployment:
                 return
@@ -239,6 +269,7 @@ def catalog_module(rows=None, takes_catalog_only=True, honors_catalog_only=True)
 
     module.get_model_info_helper, module.get_model_info = get_model_info_helper, get_model_info
     module._get_max_position_embeddings = lambda model_name: 8192
+    module.aresolve_api_key_secret_reference = credential_resolver()
     return module
 
 
@@ -478,6 +509,7 @@ def load_guard(litellm_attributes=None):
         setattr(stubs["litellm"], name, value)
     stubs["fastapi"].HTTPException = HTTPException
     stubs["litellm._logging"].verbose_proxy_logger = logging.getLogger(LOGGER)
+    stubs["litellm._logging"].verbose_logger = logging.getLogger(LITELLM_LOGGER)
     stubs["litellm.integrations.custom_logger"].CustomLogger = CustomLogger
     stubs["litellm.proxy._types"].UserAPIKeyAuth = Key
     stubs["litellm.proxy._types"].ProxyException = ProxyException
@@ -623,8 +655,14 @@ class CooldownRouter:
     async def aapply(self, changes):
         if not changes.refresh_model_info:
             return
-        await asyncio.gather(*(self.host()._arefresh_deployment_model_info(entry, client=changes.refresh_client)
-                               for entry in self.deployments.values()))
+
+        async def refresh(entry):
+            try:
+                await self.host()._arefresh_deployment_model_info(entry, client=changes.refresh_client)
+            except Exception:  # noqa: BLE001  # as LiteLLM's workers: one deployment does not stop the others
+                pass
+
+        await asyncio.gather(*(refresh(entry) for entry in self.deployments.values()))
 
 
 class RegistrySurface:
@@ -2278,6 +2316,22 @@ class GuardTest(unittest.TestCase):
                          {**dict.fromkeys(self.module.PATCHED, True), "credentials_cooldown": True,
                           "credentials_answer": True, "table_limits": True})
 
+    def test_the_build_check_keeps_the_exercises_out_of_the_log(self):
+        # The exercises fail requests and a credential on purpose: neither the guard's log lines nor LiteLLM's show
+        # them as failures of the build, and both logs work again afterwards.
+        loggers = [logging.getLogger(name) for name in (LOGGER, LITELLM_LOGGER)]
+
+        def noisy():
+            for logger in loggers:
+                logger.warning("synthetic: an exercise fails on purpose")
+            return True
+
+        for name in [name for name in vars(self.module) if name.startswith("exercise_") and name != "exercise_patches"]:
+            setattr(self.module, name, noisy)
+        with self.assertNoLogs(LOGGER), self.assertNoLogs(LITELLM_LOGGER):
+            self.assertTrue(all(value is True for value in self.module.exercise_patches().values()))
+        self.assertEqual([logger.disabled for logger in loggers], [False, False])
+
     def test_items_in_the_gateways_form_are_marked(self):
         self.with_affinity(EncryptedContentAffinityCheck())
         item = {"type": "reasoning", "summary": [], "encrypted_content": self.module.mark_encrypted_content("gAAAAraw", "dep-1")}
@@ -2826,7 +2880,9 @@ class GuardTest(unittest.TestCase):
     def install_upstream_info(self, replace=True, warm=True):
         self.clocked(self.module)
         module = upstream_info_module()
-        self.install_modules({UPSTREAM_INFO: vars(module), UPSTREAM_REGISTRY: vars(upstream_registry_module())})
+        utils = dict(vars(sys.modules[CATALOG])) if CATALOG in sys.modules else {}
+        self.install_modules({UPSTREAM_INFO: vars(module), UPSTREAM_REGISTRY: vars(upstream_registry_module()),
+                              CATALOG: {"aresolve_api_key_secret_reference": credential_resolver(), **utils}})
         if replace:
             self.assertTrue(self.module.install_kept_upstream_limits())
             self.assertTrue(self.module.install_kept_upstream_limits())  # once only
@@ -2836,11 +2892,13 @@ class GuardTest(unittest.TestCase):
 
     def install_catalog(self, backend=("model", "stripped"), **catalog):
         """LiteLLM's catalog (catalog_module) and model table, and the proxy's /model/info, which reads the catalog
-        (model_info_enrichment)."""
+        (model_info_enrichment). The catalog's module keeps the resolution of credentials that is installed."""
         proxy = dict(vars(sys.modules[PROXY_SERVER])) if PROXY_SERVER in sys.modules else {}
         litellm = dict(vars(sys.modules["litellm"])) if "litellm" in sys.modules else {}
+        installed = getattr(sys.modules.get(CATALOG), "aresolve_api_key_secret_reference", None)
+        utils = vars(catalog_module(**catalog))
         self.install_modules({
-            CATALOG: vars(catalog_module(**catalog)),
+            CATALOG: utils if installed is None else {**utils, "aresolve_api_key_secret_reference": installed},
             "litellm": {**litellm, "model_cost": dict(catalog.get("rows") or CATALOG_ROWS)},
             PROXY_SERVER: {**proxy, "_enrich_model_info_with_litellm_data": model_info_enrichment(backend)},
         })
@@ -2920,22 +2978,25 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(now - slack <= first <= last <= now + slack, (observation, now))
 
     def limits(self, listing, model="gpt-5.4", cache=None, guard=None, deployment=DEPLOYMENT,
-               api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None):
+               api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None,
+               headers=None):
         """The limits that a router serves for a deployment after a refresh: the upstream answers with listing,
         or does not answer for None, or client answers. A registry is a router's own: it serves what it
         discovered before, and each refresh asks the upstream again. Without one, the refresh is the first of a
         new router; LiteLLM keeps the last listing for minutes in cache. With replica, another replica of the
-        Gateway refreshes them. A base_model is the one that the deployment names."""
+        Gateway refreshes them. A base_model is the one that the deployment names, and headers are its extra
+        headers."""
         return asyncio.run(self.refresh(listing, model, cache, guard, deployment, api_key, replica, client, registry,
-                                        base_model))
+                                        base_model, headers))
 
     async def refresh(self, listing, model="gpt-5.4", cache=None, guard=None, deployment=DEPLOYMENT,
-                      api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None):
+                      api_key="synthetic-upstream-key", replica=None, client=None, registry=None, base_model=None,
+                      headers=None):
         """limits(), in a running event loop."""
         if replica is not None:
             with self.modules_of(replica.modules):
                 return await self.refresh(listing, model, cache, replica.guard, deployment, api_key, client=client,
-                                          registry=registry, base_model=base_model)
+                                          registry=registry, base_model=base_model, headers=headers)
         guard = guard or self.module
         if registry is None:
             registry = sys.modules[UPSTREAM_REGISTRY].HostRegistry(cache)
@@ -2943,11 +3004,14 @@ class GuardTest(unittest.TestCase):
             registry._core_cache.in_memory_cache.values.clear()
         entry = registry.deployments.get(deployment)
         if (entry is None or entry["model_name"] != model or entry["litellm_params"]["api_key"] != api_key
-                or entry["model_info"].get("base_model") != base_model):
+                or entry["model_info"].get("base_model") != base_model
+                or entry["litellm_params"].get("extra_headers") != headers):
             entry = {"model_name": model, "model_info": {"id": deployment},
                      "litellm_params": {"model": f"openai/{model}", "api_base": self.UPSTREAM, "api_key": api_key}}
             if base_model is not None:
                 entry["model_info"]["base_model"] = base_model
+            if headers is not None:
+                entry["litellm_params"]["extra_headers"] = headers
             registry.deployments[deployment] = entry
         await registry._arefresh_deployment_model_info(entry, client=client or guard.ExerciseUpstream(listing))
         return registry.served(deployment)
@@ -2956,10 +3020,11 @@ class GuardTest(unittest.TestCase):
     def listing(limits, model="gpt-5.4"):
         return {"data": [{"id": model, **limits}]}
 
-    def stored(self, redis, deployment=DEPLOYMENT):
-        """The name of a deployment's observation in Redis, and the observation there or None."""
+    def stored(self, redis, deployment=DEPLOYMENT, headers=None):
+        """The name of a deployment's observation in Redis, and the observation there or None. The deployment has the
+        extra headers headers; its credential leaves the name unchanged."""
         name = redis.check_and_fix_namespace(self.module.upstream_limits_key(
-            sys.modules[UPSTREAM_INFO], deployment, self.UPSTREAM, "gpt-5.4"))
+            sys.modules[UPSTREAM_INFO], deployment, self.UPSTREAM, "gpt-5.4", headers or {}))
         value = redis.get(name)
         return name, None if value is None else json.loads(value)
 
@@ -2988,9 +3053,14 @@ class GuardTest(unittest.TestCase):
 
     def replica(self, offset=0.0, warm=True):
         """Another replica of the Gateway: its own guard, LiteLLM modules and clock, offset by seconds, and the
-        same Redis. The guard replaces the lookup of the LiteLLM it is loaded with. Unless warm is false, the
-        replica has run the guard's script once (warm)."""
-        modules = {UPSTREAM_INFO: upstream_info_module(), UPSTREAM_REGISTRY: upstream_registry_module()}
+        same Redis. The guard replaces the lookup and the resolution of credentials of the LiteLLM it is loaded with,
+        whose catalog is this replica's. Unless warm is false, the replica has run the guard's script once (warm)."""
+        utils = {name: value for name, value in vars(sys.modules.get(CATALOG) or types.ModuleType(CATALOG)).items()
+                 if not name.startswith("__")}
+        catalog = types.ModuleType(CATALOG)
+        vars(catalog).update({**utils, "aresolve_api_key_secret_reference": credential_resolver()})
+        modules = {UPSTREAM_INFO: upstream_info_module(), UPSTREAM_REGISTRY: upstream_registry_module(),
+                   CATALOG: catalog}
         with self.modules_of(modules):
             guard = self.clocked(load_guard(), offset)
             self.assertTrue(guard.install_kept_upstream_limits())
@@ -3218,6 +3288,198 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.limits({"data": []}, registry=serving), self.LIMITS)
         self.assertEqual(self.stored(redis)[1], stored)
         self.assertEqual(self.module.KEPT_UPSTREAM_LIMITS, kept)
+
+    def test_the_kept_limits_are_those_of_the_headers_of_the_request_but_its_credential(self):
+        # The limits that a deployment keeps are those of one question to its upstream: its URL, its model, and its
+        # headers. A rotated credential asks the same question, so it keeps them; another routing header does not.
+        module = self.install_upstream_info()
+
+        def key(headers, deployment=self.DEPLOYMENT, model="gpt-5.4"):
+            return self.module.upstream_limits_key(module, deployment, self.UPSTREAM, model, headers)
+
+        plain = key({"authorization": "Bearer synthetic-upstream-key"})
+        self.assertEqual(key({"Authorization": "Bearer synthetic-rotated-key"}), plain)
+        self.assertEqual(key({}), plain)
+        routed = key({"authorization": "Bearer synthetic-upstream-key", "x-route": "synthetic"})
+        self.assertEqual(key({"X-Route": "synthetic"}), routed)
+        self.assertEqual(len({plain, routed, key({"x-route": "other"}), key({}, deployment="other"),
+                              key({}, model="gpt-5.4-nano")}), 5)
+
+    def test_an_answer_to_the_headers_of_a_replaced_entry_leaves_the_limits_of_its_replacement(self):
+        # The router can replace the entry after the guard checked that it still has it, before Redis takes the
+        # write: the answer to the old entry's headers then reaches Redis. So does the answer of a replica that still
+        # runs the old entry during a rollout. Each answers another question than the new entry's, under a key of its
+        # own: the limits that the new entry's replicas read stay, and a replica that starts with the new entry while
+        # the upstream does not answer has them.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        routed = {"x-route": "synthetic"}
+        self.assertEqual(self.limits(self.ADVERTISED, replica=self.replica(), headers=routed), self.LIMITS)
+        new = {name: self.stored(redis, headers=routed)[1][name] for name in ("etag", "limits")}
+
+        def kept():
+            """The read and the limits that Redis keeps for the new entry."""
+            return {name: self.stored(redis, headers=routed)[1][name] for name in ("etag", "limits")}
+
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.advance(60)
+        self.assertEqual(self.limits(self.ADVERTISED, registry=serving), self.LIMITS)
+        old = serving.deployments[self.DEPLOYMENT]
+        replacement = {**old, "litellm_params": {**old["litellm_params"], "extra_headers": routed}}
+
+        async def replaced():
+            serving.deployments[self.DEPLOYMENT] = replacement
+
+        self.advance(300)
+        redis.before_write = replaced
+        self.assertEqual(self.limits({"data": []}, registry=serving), self.LIMITS)
+        self.assertIs(serving.deployments[self.DEPLOYMENT], replacement)
+        self.assertIsNone(self.stored(redis)[1]["limits"])
+        self.assertEqual(kept(), new)
+        self.advance(60)
+        self.assertEqual(self.limits({"data": []}, replica=self.replica()), {})
+        self.assertEqual(kept(), new)
+        self.advance(60)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.limits(None, replica=self.replica(), headers=routed), self.LIMITS)
+
+    # A credential that LiteLLM reads from a variable of the environment, while the variable is set.
+    CREDENTIAL_VARIABLE = "CETIRUN_TEST_UPSTREAM_KEY"
+    CREDENTIAL_REFERENCE = f"oidc/env/{CREDENTIAL_VARIABLE}"
+
+    def set_credential(self, value):
+        """Set the variable of the credential to value, or unset it for None, until the end of the test."""
+        if not hasattr(self, "credential_set"):
+            self.credential_set = True
+            previous = os.environ.get(self.CREDENTIAL_VARIABLE)
+            self.addCleanup(lambda: os.environ.__setitem__(self.CREDENTIAL_VARIABLE, previous) if previous is not None
+                            else os.environ.pop(self.CREDENTIAL_VARIABLE, None))
+        if value is None:
+            os.environ.pop(self.CREDENTIAL_VARIABLE, None)
+        else:
+            os.environ[self.CREDENTIAL_VARIABLE] = value
+
+    def test_a_refresh_without_the_credential_asks_no_upstream_and_has_the_kept_limits(self):
+        # LiteLLM resolves the credential of a deployment before it asks the upstream. When it could not, its refresh
+        # ended there, and a replica that started meanwhile had the limits of LiteLLM's table, also with the
+        # upstream's limits in Redis. Now the lookup asks no upstream and answers with the limits that the guard keeps:
+        # no new observation, so Redis does not change, and an answer that the upstream would give is not taken.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        self.set_credential("synthetic-upstream-key")
+        self.assertEqual(self.limits(self.ADVERTISED, api_key=self.CREDENTIAL_REFERENCE), self.LIMITS)
+        self.set_credential(None)
+        self.advance(300)
+        stored = self.stored(redis)[1]
+        upstream, replica = UpstreamAnswer(200, json.dumps({"data": []}).encode("utf-8")), self.replica()
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            for _ in range(2):
+                self.assertEqual(self.limits(None, api_key=self.CREDENTIAL_REFERENCE, replica=replica, client=upstream),
+                                 self.LIMITS)
+                self.assertEqual(self.limits(None, api_key=self.CREDENTIAL_REFERENCE, client=upstream), self.LIMITS)
+        self.assertEqual((upstream.calls, self.stored(redis)[1]), (0, stored))
+        # One warning in each replica while the credential cannot be resolved; it names the error, not the reference.
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("LiteLLM could not resolve the credential of the deployment cetirun-shared-synthetic-terra "
+                      "(ServiceUnavailableError), so it did not ask the upstream "
+                      "https://upstream.example.com/v1/models for the token limits of the model gpt-5.4; kept the "
+                      "limits it advertised last", logs.output[0])
+        self.assertNotIn(self.CREDENTIAL_VARIABLE, "".join(logs.output))
+        # With the credential back, here rotated, the upstream's answer counts again: it withdraws the limits.
+        self.set_credential("synthetic-rotated-key")
+        self.advance(300)
+        self.assertEqual(self.limits({"data": []}, api_key=self.CREDENTIAL_REFERENCE), {})
+        self.assertIsNone(self.stored(redis)[1]["limits"])
+
+    def test_a_refresh_without_the_credential_keeps_a_withdrawal(self):
+        # The newest observation has no limits: a router that served the earlier ones stops serving them at once,
+        # also while LiteLLM cannot resolve the credential.
+        redis = self.shared_redis()
+        self.install_upstream_info()
+        self.set_credential("synthetic-upstream-key")
+        serving = sys.modules[UPSTREAM_REGISTRY].HostRegistry()
+        self.assertEqual(self.limits(self.ADVERTISED, api_key=self.CREDENTIAL_REFERENCE, registry=serving), self.LIMITS)
+        self.advance(300)
+        self.assertEqual(self.limits({"data": []}, api_key=self.CREDENTIAL_REFERENCE, replica=self.replica()), {})
+        self.set_credential(None)
+        self.advance(60)
+        self.assertEqual(self.limits(None, api_key=self.CREDENTIAL_REFERENCE, registry=serving), {})
+        self.assertIsNone(self.stored(redis)[1]["limits"])
+
+    def test_a_credential_that_litellm_cannot_resolve_fails_as_before_outside_the_guards_lookup(self):
+        # The resolution fails as LiteLLM's outside a refresh. In a refresh whose lookup is not the guard's, it fails
+        # too, so that no lookup asks the upstream without the credential.
+        self.install_upstream_info()
+        self.set_credential(None)
+        resolve = sys.modules[CATALOG].aresolve_api_key_secret_reference
+        with self.assertRaises(ServiceUnavailableError):
+            asyncio.run(resolve(self.CREDENTIAL_REFERENCE, model="gpt-5.4", llm_provider="openai", upstream={}))
+        self.assertEqual(asyncio.run(resolve("synthetic-upstream-key", model="gpt-5.4", llm_provider="openai",
+                                             upstream={})), "synthetic-upstream-key")
+        lookup = sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info
+        sys.modules[UPSTREAM_INFO].get_openai_compatible_model_info = lookup.cetirun_original
+        upstream = UpstreamAnswer(200, json.dumps(self.ADVERTISED).encode("utf-8"))
+        with self.assertRaises(ServiceUnavailableError):
+            self.limits(None, api_key=self.CREDENTIAL_REFERENCE, client=upstream)
+        self.assertEqual(upstream.calls, 0)
+
+    def test_the_lock_of_a_listing_goes_with_the_last_lookup_that_holds_or_waits_for_it(self):
+        # Lookups of one listing share its lock while one reads and the others wait. Then the lock goes: a rotated
+        # credential, or another routing header, gives the deployment another listing, and the lock of the old one,
+        # with its event loop, does not stay.
+        self.install_upstream_info()
+        cache, client, sol = ListingCache(), PausedUpstream(self.ADVERTISED), "cetirun-shared-synthetic-sol"
+        locks, held = self.module.UPSTREAM_LISTING_LOCKS, []
+
+        async def both():
+            first = asyncio.ensure_future(self.refresh(None, cache=cache, client=client))
+            second = asyncio.ensure_future(self.refresh(None, cache=cache, client=client, deployment=sol))
+            while not client.calls:
+                await asyncio.sleep(0)
+            held.append([users for _, _, users in locks.values()])
+            return await asyncio.gather(first, second)
+
+        self.assertEqual(asyncio.run(both()), [self.LIMITS, self.LIMITS])
+        self.assertEqual((client.calls, held, locks), (1, [[2]], {}))
+        for api_key in ("synthetic-rotated-key", "synthetic-other-key"):
+            self.assertEqual(self.limits(self.ADVERTISED, api_key=api_key), self.LIMITS)
+        self.assertEqual(self.limits(self.ADVERTISED, headers={"x-route": "synthetic"}), self.LIMITS)
+        self.assertEqual(locks, {})
+
+    def test_a_lookup_that_is_cancelled_while_it_waits_lets_the_lock_go(self):
+        self.install_upstream_info()
+        cache, client, sol = ListingCache(), PausedUpstream(self.ADVERTISED), "cetirun-shared-synthetic-sol"
+        locks, held = self.module.UPSTREAM_LISTING_LOCKS, []
+
+        async def cancelled():
+            first = asyncio.ensure_future(self.refresh(None, cache=cache, client=client))
+            second = asyncio.ensure_future(self.refresh(None, cache=cache, client=client, deployment=sol))
+            while not client.calls:
+                await asyncio.sleep(0)
+            second.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await second
+            held.append([users for _, _, users in locks.values()])
+            return await first
+
+        self.assertEqual(asyncio.run(cancelled()), self.LIMITS)
+        self.assertEqual((held, locks), ([[1]], {}))
+
+    def test_a_lock_that_a_lookup_of_another_event_loop_left_is_not_waited_for(self):
+        # An event loop can end while a lookup holds a listing's lock, and leave the lock in the table. A lookup in
+        # another event loop takes a lock of its own.
+        self.install_upstream_info()
+        listing = self.module.upstream_listing_key(sys.modules[UPSTREAM_INFO], self.UPSTREAM,
+                                                   {"authorization": "Bearer synthetic-upstream-key"})
+        left = asyncio.Lock()
+        asyncio.run(left.acquire())
+        self.module.UPSTREAM_LISTING_LOCKS[listing] = [object(), left, 1]
+
+        async def bounded():
+            return await asyncio.wait_for(self.refresh(self.ADVERTISED), 2)
+
+        self.assertEqual(asyncio.run(bounded()), self.LIMITS)
+        self.assertNotIn(listing, self.module.UPSTREAM_LISTING_LOCKS)
 
     def test_a_listing_that_litellm_keeps_counts_from_when_it_read_it(self):
         redis = self.shared_redis()
@@ -4478,8 +4740,8 @@ class GuardTest(unittest.TestCase):
         module = self.install_upstream_info()
         for prefix in ("", "litellm:"):
             names = [prefix + self.module.UPSTREAM_CLOCK_KEY] + [
-                prefix + self.module.upstream_limits_key(module, deployment, self.UPSTREAM, model)
-                for deployment, model in (("one", "gpt-5.4"), ("two", "gpt-5.4-nano"))]
+                prefix + self.module.upstream_limits_key(module, deployment, self.UPSTREAM, model, headers)
+                for deployment, model, headers in (("one", "gpt-5.4", {}), ("two", "gpt-5.4-nano", {"x-route": "a"}))]
             with self.subTest(prefix=prefix):
                 self.assertEqual(len({cluster_slot(name) for name in names}), 1, names)
 
@@ -4500,6 +4762,9 @@ class GuardTest(unittest.TestCase):
         self.module.upstream_limits_key = fails
         self.assertEqual(self.limits(None), {})
         self.assertEqual(self.limits(self.listing(self.SMALLER)), self.SMALLER)
+        # Also without the credential: the refresh does not fail on the guard's lookup.
+        self.set_credential(None)
+        self.assertEqual(self.limits(self.ADVERTISED, api_key=self.CREDENTIAL_REFERENCE), {})
 
     def test_limits_that_the_guard_does_not_keep_reach_the_router_as_litellm_returned_them(self):
         self.install_upstream_info()
@@ -4534,9 +4799,11 @@ class GuardTest(unittest.TestCase):
 
     def test_the_replacement_needs_litellms_lookup_and_registry(self):
         self.assertFalse(self.module.install_kept_upstream_limits())
+        resolution = {CATALOG: {"aresolve_api_key_secret_reference": credential_resolver()}}
         module = upstream_info_module()
         del module._ModelList
-        self.install_modules({UPSTREAM_INFO: vars(module), UPSTREAM_REGISTRY: vars(upstream_registry_module())})
+        self.install_modules({UPSTREAM_INFO: vars(module), UPSTREAM_REGISTRY: vars(upstream_registry_module()),
+                              **resolution})
         self.assertFalse(self.module.install_kept_upstream_limits())
         # A registry that refreshes each deployment otherwise, or in more than one class.
         registry = upstream_registry_module()
@@ -4544,8 +4811,21 @@ class GuardTest(unittest.TestCase):
             "_arefresh_deployment_model_info"]})
         for refreshing in ({}, {"HostRegistry": registry.HostRegistry, "Other": registry.Other}):
             with self.subTest(classes=sorted(refreshing)):
-                self.install_modules({UPSTREAM_INFO: vars(upstream_info_module()), UPSTREAM_REGISTRY: refreshing})
+                self.install_modules({UPSTREAM_INFO: vars(upstream_info_module()), UPSTREAM_REGISTRY: refreshing,
+                                      **resolution})
                 self.assertFalse(self.module.install_kept_upstream_limits())
+        # LiteLLM's resolution of credentials, which the registry's refresh imports by name.
+        def lookup_and_registry():
+            return {UPSTREAM_INFO: vars(upstream_info_module()), UPSTREAM_REGISTRY: vars(upstream_registry_module())}
+
+        for utils in ({}, None):
+            with self.subTest(resolution=utils):
+                self.install_modules(lookup_and_registry() if utils is None else {**lookup_and_registry(), CATALOG: utils})
+                if utils is None:
+                    sys.modules.pop(CATALOG, None)
+                self.assertFalse(self.module.install_kept_upstream_limits())
+        self.install_modules({**lookup_and_registry(), **resolution})
+        self.assertTrue(self.module.install_kept_upstream_limits())
 
     def test_the_build_checks_that_the_router_takes_the_kept_limits(self):
         self.install_upstream_info()
@@ -4574,7 +4854,8 @@ class GuardTest(unittest.TestCase):
         self.install_upstream_info()
         self.install_router_modules()
         scoped = self.module.upstream_limits_key
-        self.module.upstream_limits_key = lambda module, deployment, api_base, model: scoped(module, "", api_base, model)
+        self.module.upstream_limits_key = (lambda module, deployment, api_base, model, headers:
+                                           scoped(module, "", api_base, model, headers))
         self.addCleanup(setattr, self.module, "upstream_limits_key", scoped)
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_kept_upstream_limits(), False)

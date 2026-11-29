@@ -2326,11 +2326,28 @@ these actions:
   answer and take it from the listing that LiteLLM keeps. So the deployments of
   one listing take one read.
   The ID of the deployment scopes the limits: two deployments with one upstream
-  URL and model keep their own limits, and a changed credential keeps them.
-  A refresh that ends after the router replaced the deployment, also with one
-  of the same ID, URL, and model, records nothing, as LiteLLM keeps nothing of
-  it: so the answer to other headers of the old deployment does not replace
-  the observations of the new one.
+  URL and model keep their own limits. The headers of the request for the
+  listing scope them too, except the credential (`authorization`). So a
+  deployment that replaced another of the same ID, URL, and model with other
+  routing headers keeps its own limits, and has none until its upstream
+  answers. No answer to the old headers replaces them: neither one that reaches
+  Redis after the router replaced the old deployment, nor one of a replica that
+  still runs the old deployment during a rollout. A changed credential keeps the
+  limits while the ID stays. With
+  `operatorIntegration`, the chart derives the ID from the entry of the model
+  in the values. That entry names the environment variable of the key, not its
+  value. On a standalone Gateway, set `model_info.id` on each such model.
+  Without it, LiteLLM derives the ID from the parameters of the model, with the
+  resolved key. So after a rotated key and a restart, the deployment starts
+  without kept limits.
+  A refresh that ends after the router replaced the deployment records nothing,
+  as LiteLLM keeps nothing of it.
+  LiteLLM resolves the credential of the deployment before it asks the
+  upstream. When it cannot, for example an OIDC token, the AI Gateway does not
+  ask the upstream either. It answers with the limits that it keeps, as when
+  the upstream does not answer, and the refresh makes no new observation.
+  LiteLLM alone stops the refresh there, so a replica that starts meanwhile
+  has only the limits of LiteLLM's table.
   When the upstream answers without limits for the model, also with an empty
   listing, the AI Gateway keeps no limits for it. The router then stops serving
   the earlier limits at once. Limits that you set in the `model_info` of a model

@@ -221,6 +221,7 @@ sight. LiteLLM's own rule decides, read from LiteLLM, and each change is logged.
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import datetime
 import hashlib
@@ -228,6 +229,7 @@ import importlib
 import inspect
 import json
 import math
+import os
 import re
 import secrets
 import sys
@@ -236,7 +238,7 @@ from types import MappingProxyType
 
 import litellm
 from fastapi import HTTPException
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
@@ -571,8 +573,13 @@ UPSTREAM_REGISTRY_MODULE = "litellm.router_rust.surface.registry"
 UPSTREAM_REFRESH = "_arefresh_deployment_model_info"
 # LiteLLM's module whose lookup reads the limits of a model in its catalog (catalog_limits).
 CATALOG_MODULE = "litellm.utils"
+# The function of that module that resolves the credential of a deployment, which the registry's refresh imports by
+# name before its lookup (install_kept_upstream_limits), and the header in which the lookup sends the credential.
+CREDENTIAL_RESOLVER = "aresolve_api_key_secret_reference"
+CREDENTIAL_HEADER = "authorization"
 # The key of a deployment's newest observation in the Gateway's Redis: this prefix and a hash of the
-# deployment's ID, the upstream's models URL and the model. An observation is an answer of the upstream: the
+# deployment's ID, the upstream's models URL, the model, and the headers of the request for the listing but the
+# credential (upstream_limits_key). An observation is an answer of the upstream: the
 # limits that it advertised for the model, or none, an ID of the read, two times of Redis's clock between which
 # the read happened, the epoch of Redis's clock that dated it, and whether it was dated late. Redis keeps it until
 # 30 days after the earlier time. The braces put the guard's keys into one slot of a Redis cluster, so that one
@@ -642,7 +649,8 @@ UPSTREAM_PROMPT_DATING = 5
 UPSTREAM_CLOCK_RATE = 0.001
 UPSTREAM_CLOCK_SLACK_MS = 1
 # The deployment whose limits the router refreshes, in the task that refreshes them: its ID, its entry of the
-# router's model list, and whether the newest observation of it has no limits.
+# router's model list, whether the newest observation of it has no limits, and the error with which LiteLLM could not
+# resolve its credential, if it could not.
 REFRESHING_DEPLOYMENT = contextvars.ContextVar("cetirun_refreshing_deployment", default=None)
 # The kinds of token limits that LiteLLM reads from an upstream's listing.
 UPSTREAM_LIMIT_KINDS = ("max_tokens", "max_input_tokens", "max_output_tokens")
@@ -655,7 +663,8 @@ KEPT_UPSTREAM_LIMITS = {}
 UPSTREAM_LISTINGS = {}
 TAKEN_READS = {}
 FAILED_UPSTREAMS = set()
-# The lock of each listing that this replica reads, with its event loop (listing_lock).
+# The lock of each listing that lookups of this replica hold or wait for, with its event loop and the number of
+# those lookups (listing_lock).
 UPSTREAM_LISTING_LOCKS = {}
 # This replica's clock. It measures time only in this replica: when LiteLLM sent the request for a listing and
 # when it received the listing, and the round trips to Redis, with which Redis's clock dates the reads.
@@ -666,12 +675,20 @@ LAST_READ = [float("-inf")]
 LAST_CALL = [None]
 
 
-def upstream_limits_key(module, deployment, api_base, model):
-    """The key of a deployment's kept limits. The deployment's ID scopes them: two deployments with one
-    upstream URL and model can have other credentials or headers, and so other limits. The ID is the
-    configured one, so a changed credential keeps the key; neither the key nor the value holds a credential."""
+def upstream_limits_key(module, deployment, api_base, model, headers):
+    """The key of a deployment's kept limits. The deployment's ID scopes them: two deployments with one upstream URL
+    and model can have other credentials, and so other limits. The headers of the request for the listing scope them
+    too, but the credential (CREDENTIAL_HEADER): an entry that replaced another of the same ID, URL, and model with
+    other routing headers asks the upstream another question. So an answer to the old headers never reaches its
+    limits: neither one that reaches Redis after the router replaced the old entry, nor one of a replica that still
+    runs the old entry during a rollout. Without the credential, a rotated key keeps the limits while the ID stays:
+    an ID that model_info sets, or that the chart sets with operatorIntegration from the model's entry in the values,
+    which names the key's variable, not its value. An ID that LiteLLM derives hashes the resolved key, so on a
+    standalone Gateway only a model_info.id keeps the limits through a rotation. Neither the key nor the value holds a
+    credential."""
     url = module.add_path_to_api_base(api_base, "/v1/models")
-    return UPSTREAM_LIMITS_KEY + hashlib.sha256(json.dumps([deployment, url, model]).encode("utf-8")).hexdigest()
+    asked = sorted([name.lower(), value] for name, value in headers.items() if name.lower() != CREDENTIAL_HEADER)
+    return UPSTREAM_LIMITS_KEY + hashlib.sha256(json.dumps([deployment, url, model, asked]).encode("utf-8")).hexdigest()
 
 
 def upstream_listing_key(module, api_base, headers):
@@ -680,18 +697,29 @@ def upstream_listing_key(module, api_base, headers):
     return UPSTREAM_LISTING_KEY + hashlib.sha256(json.dumps((url, sorted(headers.items()))).encode()).hexdigest()
 
 
-def listing_lock(listing):
-    """The lock of a listing in the running event loop. LiteLLM's refresh looks up the deployments of a replica at
-    once, and a lookup asks the upstream when LiteLLM keeps no listing for its URL and headers: so each deployment of
-    one listing sent its own request and took the answer of its own read. A later answer from LiteLLM's cache, which
-    keeps the listing of the read that ended last, was then a new observation for the other deployments, of a read
-    that overlaps their own. A lookup of a listing that another lookup reads waits for that read now, and gets the
-    answer that LiteLLM keeps from it: the deployments of one listing take one read."""
+@contextlib.asynccontextmanager
+async def listing_lock(listing):
+    """Hold the lock of a listing in the running event loop. LiteLLM's refresh looks up the deployments of a replica
+    at once, and a lookup asks the upstream when LiteLLM keeps no listing for its URL and headers: so each deployment
+    of one listing sent its own request and took the answer of its own read. A later answer from LiteLLM's cache,
+    which keeps the listing of the read that ended last, was then a new observation for the other deployments, of a
+    read that overlaps their own. A lookup of a listing that another lookup reads waits for that read now, and gets
+    the answer that LiteLLM keeps from it: the deployments of one listing take one read. The table keeps the lock of
+    a listing while lookups hold it or wait for it, and lets it go with the last of them: a rotated credential or
+    another routing header gives a deployment another listing, and the lock of the old listing does not stay, nor
+    does its event loop."""
     loop = asyncio.get_running_loop()
     held = UPSTREAM_LISTING_LOCKS.get(listing)
     if held is None or held[0] is not loop:
-        held = UPSTREAM_LISTING_LOCKS[listing] = (loop, asyncio.Lock())
-    return held[1]
+        held = UPSTREAM_LISTING_LOCKS[listing] = [loop, asyncio.Lock(), 0]
+    held[2] += 1
+    try:
+        async with held[1]:
+            yield
+    finally:
+        held[2] -= 1
+        if not held[2] and UPSTREAM_LISTING_LOCKS.get(listing) is held:
+            del UPSTREAM_LISTING_LOCKS[listing]
 
 
 def read_time():
@@ -1070,7 +1098,7 @@ async def newest_observation(key, local, fallback=None, current=None):
     return known[0]
 
 
-async def kept_upstream_limits(module, state, model, api_base, listing, fresh, limits):
+async def kept_upstream_limits(module, state, model, api_base, headers, listing, fresh, limits):
     """The limits that the router gets for a deployment at a refresh, after LiteLLM's lookup returned limits.
 
     An answer of the upstream is an observation of the times between which LiteLLM read the listing, also when
@@ -1079,10 +1107,11 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
     request, its answer, unless another replica read a later one; when the upstream did not answer, the limits that
     it advertised last. An observation without limits withdraws them. LiteLLM looks up the limits only of a
     deployment whose upstream can advertise them, and only then the guard reads the limits that LiteLLM falls back
-    to for it (table_limits). A refresh of an entry that the router replaced meanwhile, also by one with the same
-    ID, URL, and model, records nothing, as LiteLLM keeps nothing of it: not the read, not its observation in the
-    replica or in Redis (state["current"])."""
-    key = upstream_limits_key(module, state["deployment"], api_base, model)
+    to for it (table_limits). When LiteLLM could not resolve the deployment's credential, no upstream was asked and
+    there is no listing: the router gets the newest observation, as when the upstream does not answer. A refresh of
+    an entry that the router replaced meanwhile, also by one with the same ID, URL, and model, records nothing, as
+    LiteLLM keeps nothing of it: not the read, not its observation in the replica or in Redis (state["current"])."""
+    key = upstream_limits_key(module, state["deployment"], api_base, model, headers)
     record = UPSTREAM_LISTINGS.get(listing)
     answered = record is not None and record.answered
     if not answered and limits:
@@ -1116,10 +1145,17 @@ async def kept_upstream_limits(module, state, model, api_base, listing, fresh, l
         return MappingProxyType({})
     if not answered and key not in FAILED_UPSTREAMS:
         FAILED_UPSTREAMS.add(key)
-        verbose_proxy_logger.warning(
-            "CetiRun guard: the upstream %s did not answer the request for the token limits of the model %s "
-            "of the deployment %s; kept the limits it advertised last: %s",
-            module.add_path_to_api_base(api_base, "/v1/models"), model, state["deployment"], newest["limits"])
+        url = module.add_path_to_api_base(api_base, "/v1/models")
+        if state.get("unresolved"):
+            verbose_proxy_logger.warning(
+                "CetiRun guard: LiteLLM could not resolve the credential of the deployment %s (%s), so it did not "
+                "ask the upstream %s for the token limits of the model %s; kept the limits it advertised last: %s",
+                state["deployment"], state["unresolved"], url, model, newest["limits"])
+        else:
+            verbose_proxy_logger.warning(
+                "CetiRun guard: the upstream %s did not answer the request for the token limits of the model %s "
+                "of the deployment %s; kept the limits it advertised last: %s",
+                url, model, state["deployment"], newest["limits"])
     return MappingProxyType(dict(newest["limits"]))
 
 
@@ -1201,14 +1237,23 @@ def install_kept_upstream_limits():
     replacing the module's function is enough; the registry's refresh of one deployment names the deployment for
     it, and whether the router still has it: a refresh that ends after the router replaced the deployment records
     nothing.
+
+    The refresh resolves the deployment's credential before the lookup. When LiteLLM cannot resolve it, for example
+    an OIDC token, its refresh ended there, and a replica that started meanwhile had only the table's limits, also
+    while Redis kept the upstream's. Within a refresh, the replacement of that resolution, which the refresh imports
+    by name too, answers without a credential then, and the guard's lookup asks no upstream: it answers with the
+    newest observation, as when the upstream does not answer, which is no new observation.
     """
     try:
         module = importlib.import_module(UPSTREAM_INFO_MODULE)
         registry = importlib.import_module(UPSTREAM_REGISTRY_MODULE)
+        utils = importlib.import_module(CATALOG_MODULE)
     except Exception:  # noqa: BLE001
         return False
     current = getattr(module, "get_openai_compatible_model_info", None)
-    if current is None or not hasattr(module, "_ModelList") or not hasattr(module, "add_path_to_api_base"):
+    resolve = getattr(utils, CREDENTIAL_RESOLVER, None)
+    if (current is None or resolve is None or not hasattr(module, "_ModelList")
+            or not hasattr(module, "add_path_to_api_base")):
         return False
     owners = [value for value in vars(registry).values() if isinstance(value, type) and UPSTREAM_REFRESH in vars(value)]
     if len(owners) != 1:
@@ -1219,7 +1264,7 @@ def install_kept_upstream_limits():
         async def refresh_deployment(self, raw_deployment, *args, **kwargs):
             model_id = deployment_id(raw_deployment)
             state = None if model_id is None else {
-                "deployment": model_id, "entry": raw_deployment, "withdrawn": False,
+                "deployment": model_id, "entry": raw_deployment, "withdrawn": False, "unresolved": None,
                 "current": lambda: deployment_current(self, model_id, raw_deployment)}
             token = REFRESHING_DEPLOYMENT.set(state)
             try:
@@ -1233,18 +1278,37 @@ def install_kept_upstream_limits():
         refresh_deployment.cetirun_kept_limits = True
         refresh_deployment.cetirun_original = refresh
         setattr(owner, UPSTREAM_REFRESH, refresh_deployment)
+    if not getattr(resolve, "cetirun_kept_limits", False):
+        async def aresolve_api_key_secret_reference(api_key, *args, **kwargs):
+            state = REFRESHING_DEPLOYMENT.get()
+            try:
+                return await resolve(api_key, *args, **kwargs)
+            except Exception as error:  # noqa: BLE001  # raised again outside a refresh that the guard's lookup answers
+                if state is None or not getattr(module.get_openai_compatible_model_info, "cetirun_kept_limits", False):
+                    raise
+                state["unresolved"] = type(error).__name__
+                return None
+
+        aresolve_api_key_secret_reference.cetirun_kept_limits = True
+        aresolve_api_key_secret_reference.cetirun_original = resolve
+        setattr(utils, CREDENTIAL_RESOLVER, aresolve_api_key_secret_reference)
     if getattr(current, "cetirun_kept_limits", False):
         return True
     original = current
 
     async def get_openai_compatible_model_info(*, model, api_base, headers, client, cache):
+        state = REFRESHING_DEPLOYMENT.get()
+        if state is not None and state["unresolved"]:
+            try:  # LiteLLM could not resolve the deployment's credential: no upstream is asked
+                return await kept_upstream_limits(module, state, model, api_base, headers, None, False, None)
+            except Exception:  # noqa: BLE001  # a refresh never fails on this lookup
+                return None
         observed = ObservedClient(client, module)
         try:
             listing = upstream_listing_key(module, api_base, headers)
-            lock = listing_lock(listing)
         except Exception:  # noqa: BLE001  # the lookup goes on as LiteLLM's own
             return await original(model=model, api_base=api_base, headers=headers, client=client, cache=cache)
-        async with lock:
+        async with listing_lock(listing):
             limits = await original(model=model, api_base=api_base, headers=headers, client=observed, cache=cache)
             try:
                 if observed.asked:
@@ -1252,10 +1316,9 @@ def install_kept_upstream_limits():
             except Exception:  # noqa: BLE001  # a refresh never fails on this lookup
                 return limits
         try:
-            state = REFRESHING_DEPLOYMENT.get()
             if state is None:
                 return limits
-            return await kept_upstream_limits(module, state, model, api_base, listing,
+            return await kept_upstream_limits(module, state, model, api_base, headers, listing,
                                               observed.asked and observed.answered, limits)
         except Exception:  # noqa: BLE001  # a refresh never fails on this lookup
             return limits
@@ -1378,18 +1441,21 @@ def exercise_kept_upstream_limits():
     meanwhile has them for the deployment, and none for another deployment of the same upstream and model; and
     the first router stops serving them as soon as the upstream answers with an empty listing, and keeps none
     when the upstream then does not answer. Each refresh asks the upstream again, once also for two deployments of
-    its listing: the exercise removes the listing that LiteLLM keeps for minutes."""
+    its listing: the exercise removes the listing that LiteLLM keeps for minutes. And whether a router that starts
+    while LiteLLM cannot resolve the credential of a deployment, which it reads from the environment (oidc/env), asks
+    no upstream and has the limits that the upstream advertised last."""
     router_class = importlib.import_module(ROUTER_MODULE).Router
     change_set = importlib.import_module(ROUTER_API_MODULE).ChangeSet
     module = importlib.import_module(UPSTREAM_INFO_MODULE)
     advertised = {"max_input_tokens": 1000, "max_output_tokens": 100}
     api_base = "http://127.0.0.1:9/v1"
     listing = upstream_listing_key(module, api_base, {"authorization": f"Bearer {EXERCISE_MODEL}"})
+    variable = "CETIRUN_EXERCISE_UPSTREAM_KEY"
 
-    def router(*ids):
+    def router(*ids, api_key=EXERCISE_MODEL):
         return router_class(model_list=[{
             "model_name": EXERCISE_MODEL, "model_info": {"id": model_id},
-            "litellm_params": {"model": f"openai/{EXERCISE_MODEL}", "api_base": api_base, "api_key": EXERCISE_MODEL}}
+            "litellm_params": {"model": f"openai/{EXERCISE_MODEL}", "api_base": api_base, "api_key": api_key}}
             for model_id in ids])
 
     async def refresh(target, answer, *ids):
@@ -1401,13 +1467,23 @@ def exercise_kept_upstream_limits():
 
     async def run():
         serving, other = router(EXERCISE_MODEL), f"{EXERCISE_MODEL}-other"
-        return [await refresh(serving, {"data": [{"id": EXERCISE_MODEL, **advertised}]}, EXERCISE_MODEL),
-                await refresh(serving, None, EXERCISE_MODEL),
-                await refresh(router(EXERCISE_MODEL, other), None, EXERCISE_MODEL, other),
-                await refresh(serving, {"data": []}, EXERCISE_MODEL),
-                await refresh(serving, None, EXERCISE_MODEL)]
+        answer = {"data": [{"id": EXERCISE_MODEL, **advertised}]}
+        found = [await refresh(serving, answer, EXERCISE_MODEL),
+                 await refresh(serving, None, EXERCISE_MODEL),
+                 await refresh(router(EXERCISE_MODEL, other), None, EXERCISE_MODEL, other),
+                 await refresh(serving, {"data": []}, EXERCISE_MODEL),
+                 await refresh(serving, None, EXERCISE_MODEL)]
+        read, reference = f"{EXERCISE_MODEL}-oidc", f"oidc/env/{variable}"
+        os.environ[variable] = EXERCISE_MODEL
+        try:
+            found.append(await refresh(router(read, api_key=reference), answer, read))
+        finally:
+            os.environ.pop(variable, None)
+        found.append(await refresh(router(read, api_key=reference), {"data": []}, read))
+        return found
 
-    return asyncio.run(run()) == [([advertised], 1), ([advertised], 1), ([advertised, {}], 1), ([{}], 1), ([{}], 1)]
+    return asyncio.run(run()) == [([advertised], 1), ([advertised], 1), ([advertised, {}], 1), ([{}], 1), ([{}], 1),
+                                  ([advertised], 1), ([advertised], 0)]
 
 
 def exercise_table_limits():
@@ -1499,8 +1575,12 @@ def exercise_patches():
         "table_limits": exercise_table_limits,
     }
     results = {}
-    # The exercises fail requests on purpose; their log lines would read as failures of the build.
-    disabled, verbose_proxy_logger.disabled = verbose_proxy_logger.disabled, True
+    # The exercises fail requests and a credential on purpose; their log lines, and LiteLLM's, would read as failures
+    # of the build.
+    loggers = (verbose_proxy_logger, verbose_logger)
+    disabled = [logger.disabled for logger in loggers]
+    for logger in loggers:
+        logger.disabled = True
     try:
         for name, exercise in exercises.items():
             try:
@@ -1508,7 +1588,8 @@ def exercise_patches():
             except Exception as error:  # noqa: BLE001
                 results[name] = f"{type(error).__name__}: {error}"
     finally:
-        verbose_proxy_logger.disabled = disabled
+        for logger, was in zip(loggers, disabled):
+            logger.disabled = was
     return results
 
 
