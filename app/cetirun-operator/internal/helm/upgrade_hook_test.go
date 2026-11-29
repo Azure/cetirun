@@ -4,7 +4,12 @@
 package helm
 
 import (
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +17,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +24,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/client-go/util/jsonpath"
 	"sigs.k8s.io/yaml"
 )
 
@@ -209,20 +214,21 @@ func TestUpgradeHookMayReadTheClaimsThatCanHoldHome(t *testing.T) {
 	}
 }
 
-// The jsonpath queries of the hook.
+// The fields of the live StatefulSet and of its Pod of ordinal zero that a
+// case of TestUpgradeHookScript sets (liveObjects).
 const (
-	upgradeHookServiceNameQuery  = `{.spec.serviceName}`
-	upgradeHookSelectorNameQuery = `{.spec.selector.matchLabels.app\.kubernetes\.io/name}`
-	upgradeHookInstanceQuery     = `{.spec.selector.matchLabels.app\.kubernetes\.io/instance}`
-	upgradeHookPolicyQuery       = `{.spec.podManagementPolicy}`
-	upgradeHookClaimNamesQuery   = `{.spec.volumeClaimTemplates[*].metadata.name}`
-	upgradeHookClassQuery        = `{.spec.volumeClaimTemplates[0].spec.storageClassName}`
-	upgradeHookAccessModeQuery   = `{.spec.volumeClaimTemplates[0].spec.accessModes[0]}`
-	upgradeHookSizeQuery         = `{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}`
-	upgradeHookPodHomeQuery      = `{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}`
-	upgradeHookDroppedClaimQuery = `{.metadata.name}/{.metadata.deletionTimestamp}/` +
-		`{.metadata.annotations.meta\.helm\.sh/release-name}/{.metadata.annotations.helm\.sh/resource-policy}`
-	upgradeHookMountedClaimQuery = `{.metadata.name}/{.metadata.deletionTimestamp}`
+	liveServiceName  = "serviceName"
+	liveSelectorName = "selector app.kubernetes.io/name"
+	liveInstance     = "selector app.kubernetes.io/instance"
+	livePolicy       = "podManagementPolicy"
+	// liveClaimNames are the names of the claim templates, separated by spaces.
+	liveClaimNames = "claim template names"
+	liveClass      = "claim template storageClassName"
+	liveAccessMode = "claim template accessMode"
+	liveSize       = "claim template size"
+	// livePodHome is the Pod and the claim that it mounts as HOME,
+	// "<pod>/<claim>": "" for no Pod, and "<pod>/" for HOME in an emptyDir.
+	livePodHome = "Pod HOME"
 	// upgradeHookDeleting is the deletionTimestamp of a claim that is being deleted.
 	upgradeHookDeleting = "2026-11-29T06:00:00Z"
 	// upgradeHookDroppedMessage is what the hook says about the claim of the
@@ -234,21 +240,55 @@ const (
 		"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n"
 )
 
-// hookClaim is a PVC as the hook reads it: the release that created it, its
+// hookClaim is a PVC of the namespace: the release that created it, its
 // helm.sh/resource-policy, and its deletionTimestamp, each empty for none.
 type hookClaim struct {
 	release, policy, deleting string
 }
 
-// mountedClaims returns the claim that the StatefulSet's Pod mounts as HOME, as
-// Kubernetes keeps it. Helm created the chart's own claim, <name>-data, so it
-// carries the release; the claim of a claim template or an existing claim does not.
-func mountedClaims(fields map[string]string) map[string]hookClaim {
-	pod, home, _ := strings.Cut(fields[upgradeHookPodHomeQuery], "/")
+// claimObject returns the PVC name as Kubernetes keeps it, with the metadata
+// that Helm writes on the objects of a release.
+func claimObject(name string, claim hookClaim) map[string]any {
+	metadata := map[string]any{"name": name, "namespace": "cetirun-example"}
+	annotations := map[string]any{}
+	if claim.release != "" {
+		annotations["meta.helm.sh/release-name"] = claim.release
+		annotations["meta.helm.sh/release-namespace"] = "cetirun-example"
+		metadata["labels"] = map[string]any{"app.kubernetes.io/managed-by": "Helm"}
+	}
+	if claim.policy != "" {
+		annotations["helm.sh/resource-policy"] = claim.policy
+	}
+	if len(annotations) > 0 {
+		metadata["annotations"] = annotations
+	}
+	if claim.deleting != "" {
+		metadata["deletionTimestamp"] = claim.deleting
+		metadata["finalizers"] = []any{"kubernetes.io/pvc-protection"}
+	}
+	return map[string]any{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": metadata,
+		"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"},
+			"resources": map[string]any{"requests": map[string]any{"storage": "120Gi"}}}}
+}
+
+// podHome returns the claim that a Pod mounts as HOME, or "" for none.
+func podHome(pod map[string]any) string {
+	for _, item := range array(object(pod["spec"])["volumes"]) {
+		if volume := object(item); volume["name"] == "data" {
+			return text(object(volume["persistentVolumeClaim"])["claimName"])
+		}
+	}
+	return ""
+}
+
+// mountedClaims returns the claim that the Pod mounts as HOME, as Kubernetes
+// keeps it. Helm created the chart's own claim, <name>-data, so it carries the
+// release; the claim of a claim template or an existing claim does not.
+func mountedClaims(pod map[string]any) map[string]hookClaim {
 	claims := map[string]hookClaim{}
-	if home != "" {
+	if home := podHome(pod); home != "" {
 		claim := hookClaim{}
-		if home == strings.TrimSuffix(pod, "-0")+"-data" {
+		if home == strings.TrimSuffix(text(object(pod["metadata"])["name"]), "-0")+"-data" {
 			claim.release = "cetirun-example"
 		}
 		claims[home] = claim
@@ -267,138 +307,272 @@ func upgradeStatefulSet(t *testing.T, values map[string]any) map[string]any {
 	return sts
 }
 
-// liveStatefulSetFields answers the hook's jsonpath queries for the StatefulSet
-// that Kubernetes keeps when Helm applies sts: with the API's default
-// podManagementPolicy, and the size in the canonical form of a quantity. It
-// also answers for the StatefulSet's Pod, which mounts the claim of its claim
-// template, or else the volume of its template.
-func liveStatefulSetFields(t *testing.T, sts map[string]any) map[string]string {
+// copyObject returns a deep copy of a decoded object.
+func copyObject(t *testing.T, value map[string]any) map[string]any {
 	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copied map[string]any
+	if err := json.Unmarshal(raw, &copied); err != nil {
+		t.Fatal(err)
+	}
+	return copied
+}
+
+// setVolume puts the volume in place of the Pod's volume of its name, or adds it.
+func setVolume(pod, volume map[string]any) {
+	spec := ensureObject(pod, "spec")
+	volumes := array(spec["volumes"])
+	for i, item := range volumes {
+		if object(item)["name"] == volume["name"] {
+			volumes[i] = volume
+			return
+		}
+	}
+	spec["volumes"] = append(volumes, volume)
+}
+
+// liveObjects returns the StatefulSet that Kubernetes keeps when Helm applies
+// the rendered one, with the API's default podManagementPolicy and the size of
+// each claim template in the canonical form of a quantity, and its Pod of
+// ordinal zero: with the labels of its template, and the claim of its claim
+// template or else the volume of its template. Then it sets the fields that
+// live names; a selector also gives its labels to the template and the Pod,
+// which a StatefulSet with that selector created.
+func liveObjects(t *testing.T, rendered map[string]any, live map[string]string) (map[string]any, map[string]any) {
+	t.Helper()
+	sts := copyObject(t, rendered)
 	spec := object(sts["spec"])
-	labels := object(object(spec["selector"])["matchLabels"])
-	policy := text(spec["podManagementPolicy"])
-	if policy == "" {
-		policy = "OrderedReady"
+	if text(spec["podManagementPolicy"]) == "" {
+		spec["podManagementPolicy"] = "OrderedReady"
 	}
-	fields := map[string]string{
-		upgradeHookServiceNameQuery:  text(spec["serviceName"]),
-		upgradeHookSelectorNameQuery: text(labels["app.kubernetes.io/name"]),
-		upgradeHookInstanceQuery:     text(labels["app.kubernetes.io/instance"]),
-		upgradeHookPolicyQuery:       policy,
-	}
-	var names []string
-	templates := array(spec["volumeClaimTemplates"])
-	for _, item := range templates {
-		names = append(names, text(object(object(item)["metadata"])["name"]))
-	}
-	fields[upgradeHookClaimNamesQuery] = strings.Join(names, " ")
-	if len(templates) > 0 {
-		claim := object(object(templates[0])["spec"])
-		fields[upgradeHookClassQuery] = text(claim["storageClassName"])
-		fields[upgradeHookAccessModeQuery] = text(array(claim["accessModes"])[0])
-		size, err := resource.ParseQuantity(text(object(object(claim["resources"])["requests"])["storage"]))
+	for _, item := range array(spec["volumeClaimTemplates"]) {
+		requests := object(object(object(object(item)["spec"])["resources"])["requests"])
+		size, err := resource.ParseQuantity(text(requests["storage"]))
 		if err != nil {
 			t.Fatal(err)
 		}
-		fields[upgradeHookSizeQuery] = size.String()
+		requests["storage"] = size.String()
 	}
-	pod := text(object(sts["metadata"])["name"]) + "-0"
-	home := ""
-	for _, item := range array(object(object(spec["template"])["spec"])["volumes"]) {
-		if volume := object(item); volume["name"] == "data" {
-			home = text(object(volume["persistentVolumeClaim"])["claimName"])
+	name := text(object(sts["metadata"])["name"])
+	template := object(spec["template"])
+	if name == "" || text(spec["serviceName"]) == "" || len(object(object(spec["selector"])["matchLabels"])) == 0 {
+		t.Fatalf("unexpected rendered StatefulSet: %v", spec)
+	}
+	pod := copyObject(t, map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": template["metadata"],
+		"spec": map[string]any{"volumes": object(template["spec"])["volumes"]}})
+	metadata := ensureObject(pod, "metadata")
+	metadata["name"], metadata["namespace"] = name+"-0", "cetirun-example"
+	for _, item := range array(spec["volumeClaimTemplates"]) {
+		claim := text(object(object(item)["metadata"])["name"])
+		setVolume(pod, map[string]any{"name": claim,
+			"persistentVolumeClaim": map[string]any{"claimName": claim + "-" + name + "-0"}})
+	}
+	known := []string{liveServiceName, liveSelectorName, liveInstance, livePolicy, liveClaimNames, liveClass,
+		liveAccessMode, liveSize, livePodHome}
+	for key := range live {
+		if !slices.Contains(known, key) {
+			t.Fatalf("unknown live field %q", key)
 		}
 	}
-	if slices.Contains(names, "data") {
-		home = "data-" + pod
+	for _, key := range known {
+		value, ok := live[key]
+		if !ok {
+			continue
+		}
+		switch key {
+		case liveServiceName:
+			spec["serviceName"] = value
+		case liveSelectorName, liveInstance:
+			label := "app.kubernetes.io/name"
+			if key == liveInstance {
+				label = "app.kubernetes.io/instance"
+			}
+			ensureObject(ensureObject(spec, "selector"), "matchLabels")[label] = value
+			ensureObject(ensureObject(template, "metadata"), "labels")[label] = value
+			ensureObject(metadata, "labels")[label] = value
+		case livePolicy:
+			spec["podManagementPolicy"] = value
+		case liveClaimNames:
+			var claims []any
+			for _, claimName := range strings.Fields(value) {
+				claim := map[string]any{"metadata": map[string]any{"name": claimName},
+					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"},
+						"resources": map[string]any{"requests": map[string]any{"storage": "120Gi"}}}}
+				for _, item := range array(spec["volumeClaimTemplates"]) {
+					if text(object(object(item)["metadata"])["name"]) == claimName {
+						claim = object(item)
+					}
+				}
+				claims = append(claims, claim)
+			}
+			delete(spec, "volumeClaimTemplates")
+			if len(claims) > 0 {
+				spec["volumeClaimTemplates"] = claims
+			}
+		case liveClass, liveAccessMode, liveSize:
+			claims := array(spec["volumeClaimTemplates"])
+			if len(claims) == 0 {
+				t.Fatalf("%s without a claim template", key)
+			}
+			claim := ensureObject(object(claims[0]), "spec")
+			switch key {
+			case liveClass:
+				claim["storageClassName"] = value
+			case liveAccessMode:
+				claim["accessModes"] = []any{value}
+			default:
+				ensureObject(ensureObject(claim, "resources"), "requests")["storage"] = value
+			}
+		case livePodHome:
+			podName, claim, _ := strings.Cut(value, "/")
+			if podName == "" {
+				pod = nil
+				continue
+			}
+			metadata["name"] = podName
+			volume := map[string]any{"name": "data", "emptyDir": map[string]any{}}
+			if claim != "" {
+				volume = map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": claim}}
+			}
+			setVolume(pod, volume)
+		}
 	}
-	fields[upgradeHookPodHomeQuery] = pod + "/" + home
-	if fields[upgradeHookServiceNameQuery] == "" || fields[upgradeHookSelectorNameQuery] == "" {
-		t.Fatalf("unexpected rendered StatefulSet: %v", fields)
-	}
-	return fields
+	return sts, pod
 }
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
-// writeKubectlStub writes a kubectl that logs its arguments, answers the hook's
-// existence check of the StatefulSet and its jsonpath queries from fields and
-// claims, and fails as requested. It has only the Pod that the answer about the
-// Pod's HOME names, and the claims of claims: a query for another Pod or claim
-// finds none, and fails, as kubectl does, without --ignore-not-found.
-func writeKubectlStub(t *testing.T, dir string, fields map[string]string, claims map[string]hookClaim,
-	getError, missing, failQuery string,
-) {
+// fakeKubectlDir names, in the environment of the hook, the directory of the
+// objects that the fake kubectl answers from.
+const fakeKubectlDir = "CETIRUN_TEST_FAKE_KUBECTL"
+
+// TestUpgradeHookFakeKubectl is the kubectl of TestUpgradeHookScript: the test
+// binary runs it as a helper process, with the arguments of kubectl after "--".
+func TestUpgradeHookFakeKubectl(t *testing.T) {
+	dir := os.Getenv(fakeKubectlDir)
+	if dir == "" {
+		t.Skip("the kubectl of TestUpgradeHookScript")
+	}
+	os.Exit(fakeKubectl(dir, flag.Args(), os.Stdout, os.Stderr))
+}
+
+// fakeKubectl answers the hook's kubectl commands from the objects in dir,
+// <kind>/<name>.json, as kubectl does: it evaluates a jsonpath template with
+// client-go's jsonpath, which kubectl uses, with a missing key as empty, and a
+// read of a missing object fails unless --ignore-not-found. A read fails with
+// the message of the file fail/<kind>.<name>.<format>, when it exists, for the
+// format name or jsonpath. Any other command fails.
+func fakeKubectl(dir string, args []string, stdout, stderr io.Writer) int {
+	unexpected := func() int {
+		fmt.Fprintf(stderr, "fake kubectl: unexpected command %q\n", args)
+		return 3
+	}
+	if len(args) > 1 && args[0] == "delete" && args[1] == "statefulset" {
+		return 0
+	}
+	if len(args) < 3 || args[0] != "get" {
+		return unexpected()
+	}
+	kind, name, output, ignoreNotFound := args[1], args[2], "", false
+	for i := 3; i < len(args); i++ {
+		switch {
+		case args[i] == "--ignore-not-found":
+			ignoreNotFound = true
+		case args[i] == "-n" && i+1 < len(args) && args[i+1] == "cetirun-example":
+			i++
+		case args[i] == "-o" && i+1 < len(args):
+			output = args[i+1]
+			i++
+		default:
+			return unexpected()
+		}
+	}
+	format := "jsonpath"
+	if output == "name" {
+		format = "name"
+	} else if !strings.HasPrefix(output, "jsonpath=") {
+		return unexpected()
+	}
+	if message, err := os.ReadFile(filepath.Join(dir, "fail", kind+"."+name+"."+format)); err == nil {
+		fmt.Fprintln(stderr, string(message))
+		return 1
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, kind, name+".json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		if ignoreNotFound {
+			return 0
+		}
+		fmt.Fprintf(stderr, "Error from server (NotFound): %s %q not found\n", kind, name)
+		return 1
+	}
+	var obj any
+	if err == nil {
+		err = json.Unmarshal(raw, &obj)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "fake kubectl:", err)
+		return 3
+	}
+	if format == "name" {
+		resources := map[string]string{"statefulset": "statefulset.apps", "pod": "pod", "pvc": "persistentvolumeclaim"}
+		fmt.Fprintf(stdout, "%s/%s\n", resources[kind], name)
+		return 0
+	}
+	path := jsonpath.New("fake")
+	path.AllowMissingKeys(true)
+	if err := path.Parse(strings.TrimPrefix(output, "jsonpath=")); err != nil {
+		fmt.Fprintln(stderr, "error: error parsing jsonpath:", err)
+		return 1
+	}
+	if err := path.Execute(stdout, obj); err != nil {
+		fmt.Fprintln(stderr, "error: error executing jsonpath:", err)
+		return 1
+	}
+	return 0
+}
+
+// writeFakeKubectl writes into dir the objects, by "<kind>/<name>", and the
+// reads that fail, by "<kind>/<name>" for a jsonpath read and
+// "<kind>/<name> name" for -o name, and a kubectl that logs its arguments in
+// dir/calls and runs fakeKubectl.
+func writeFakeKubectl(t *testing.T, dir string, objects map[string]map[string]any, fail map[string]string) {
 	t.Helper()
-	failure := "printf 'error: the server was unable to return a response\\n' >&2; exit 1"
-	var arms []string
-	queries := make([]string, 0, len(fields))
-	for query := range fields {
-		queries = append(queries, query)
-	}
-	sort.Strings(queries)
-	for _, query := range queries {
-		answer := "printf '%s' " + shellQuote(fields[query])
-		if query == failQuery {
-			answer = failure
+	write := func(path string, data []byte, mode os.FileMode) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		arms = append(arms, fmt.Sprintf("\t\t%s) %s ;;", shellQuote("jsonpath="+query), answer))
-	}
-	pod, _, _ := strings.Cut(fields[upgradeHookPodHomeQuery], "/")
-	absent := `case "$*" in *--ignore-not-found*) exit 0 ;; esac; ` +
-		`printf 'Error from server (NotFound): %s "%s" not found\n' "$2" "$3" >&2; exit 1`
-	claimArms := []string{`if [ "$1" = get ] && [ "$2" = pvc ]; then`}
-	for _, query := range []string{upgradeHookDroppedClaimQuery, upgradeHookMountedClaimQuery} {
-		if query == failQuery {
-			claimArms = append(claimArms, fmt.Sprintf("\tfor arg in \"$@\"; do [ \"$arg\" = %s ] && { %s; }; done",
-				shellQuote("jsonpath="+query), failure))
+		if err := os.WriteFile(path, data, mode); err != nil {
+			t.Fatal(err)
 		}
 	}
-	claimArms = append(claimArms, `	case "$3" in`)
-	names := make([]string, 0, len(claims))
-	for name := range claims {
-		names = append(names, name)
+	for key, obj := range objects {
+		kind, name, _ := strings.Cut(key, "/")
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(dir, kind, name+".json"), raw, 0o644)
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		claim := claims[name]
-		claimArms = append(claimArms,
-			fmt.Sprintf("\t%s) for arg in \"$@\"; do case \"$arg\" in", shellQuote(name)),
-			fmt.Sprintf("\t\t%s) printf '%%s' %s; exit 0 ;;", shellQuote("jsonpath="+upgradeHookDroppedClaimQuery),
-				shellQuote(name+"/"+claim.deleting+"/"+claim.release+"/"+claim.policy)),
-			fmt.Sprintf("\t\t%s) printf '%%s' %s; exit 0 ;;", shellQuote("jsonpath="+upgradeHookMountedClaimQuery),
-				shellQuote(name+"/"+claim.deleting)),
-			"\t\tjsonpath=*) printf 'unexpected query %s\\n' \"$arg\" >&2; exit 3 ;;",
-			"\t\tesac; done; exit 0 ;;")
+	for key, message := range fail {
+		read, format, _ := strings.Cut(key, " ")
+		if format == "" {
+			format = "jsonpath"
+		}
+		kind, name, _ := strings.Cut(read, "/")
+		write(filepath.Join(dir, "fail", kind+"."+name+"."+format), []byte(message), 0o644)
 	}
-	claimArms = append(claimArms, "\t*) "+absent+" ;;", "\tesac", "fi")
-	stub := strings.Join([]string{
-		"#!/bin/sh",
-		`printf '%s\n' "$*" >> "$STUB_DIR/calls"`,
-		`if [ "$1" = delete ]; then exit 0; fi`,
-		fmt.Sprintf(`if [ "$1" = get ] && [ "$2" = pod ] && [ "$3" != %s ]; then %s; fi`, shellQuote(pod), absent),
-		strings.Join(claimArms, "\n"),
-		`case "$*" in`,
-		`*statefulset*--ignore-not-found*)`,
-		fmt.Sprintf("\tif [ -n %s ]; then printf '%%s\\n' %s >&2; exit 1; fi", shellQuote(getError), shellQuote(getError)),
-		fmt.Sprintf("\tif [ -n %s ]; then exit 0; fi", shellQuote(missing)),
-		`	printf 'statefulset.apps/%s\n' "$3"`,
-		`	exit 0 ;;`,
-		`esac`,
-		`for arg in "$@"; do`,
-		`	case "$arg" in`,
-		strings.Join(arms, "\n"),
-		`	jsonpath=*) printf 'unexpected query %s\n' "$arg" >&2; exit 3 ;;`,
-		`	esac`,
-		`done`,
-		`exit 0`,
-		"",
-	}, "\n")
-	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+	binary, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	stub := "#!/bin/sh\n" + `printf '%s\n' "$*" >> "$STUB_DIR/calls"` + "\n" +
+		"exec " + shellQuote(binary) + ` -test.run='^TestUpgradeHookFakeKubectl$' -- "$@"` + "\n"
+	write(filepath.Join(dir, "kubectl"), []byte(stub), 0o755)
 }
 
 func TestUpgradeHookScript(t *testing.T) {
@@ -409,10 +583,13 @@ func TestUpgradeHookScript(t *testing.T) {
 	for _, tc := range []struct {
 		// persistence is the rendered persistence values, with the size 120Gi
 		// unless it says otherwise. The live StatefulSet is the one that the same
-		// values render, as Kubernetes keeps it; live overrides its fields.
-		name, getError, missing, failQuery string
-		persistence                        map[string]any
-		live                               map[string]string
+		// values render, as Kubernetes keeps it, with its Pod; live sets their
+		// fields (liveObjects). missing removes the StatefulSet.
+		name, getError, missing string
+		// failRead names an object, "<kind>/<name>", whose jsonpath reads fail.
+		failRead    string
+		persistence map[string]any
+		live        map[string]string
 		// claims are the claims that exist; nil means only the one that the Pod
 		// mounts (mountedClaims).
 		claims            map[string]hookClaim
@@ -433,69 +610,69 @@ func TestUpgradeHookScript(t *testing.T) {
 		// Kubernetes keeps 1024Gi as 1Ti.
 		{name: "same size in canonical form", persistence: map[string]any{"size": "1024Gi"}, succeeds: true,
 			output: "No immutable field changes detected"},
-		{name: "grown volume", live: map[string]string{upgradeHookSizeQuery: "100Gi"}, succeeds: true, deletes: true,
+		{name: "grown volume", live: map[string]string{liveSize: "100Gi"}, succeeds: true, deletes: true,
 			output: "volumeClaimTemplate size: '100Gi' -> '120Gi'"},
 		{name: "grown volume to a size in another form", persistence: map[string]any{"size": "1024Gi"},
-			live: map[string]string{upgradeHookSizeQuery: "1000Gi"}, succeeds: true, deletes: true,
+			live: map[string]string{liveSize: "1000Gi"}, succeeds: true, deletes: true,
 			output: "volumeClaimTemplate size: '1000Gi' -> '1024Gi'"},
-		{name: "changed storage class", live: map[string]string{upgradeHookClassQuery: "other"}, succeeds: true,
+		{name: "changed storage class", live: map[string]string{liveClass: "other"}, succeeds: true,
 			deletes: true, output: "volumeClaimTemplate storageClassName: 'other' -> 'default'"},
-		{name: "changed access mode", live: map[string]string{upgradeHookAccessModeQuery: "ReadWriteOncePod"},
+		{name: "changed access mode", live: map[string]string{liveAccessMode: "ReadWriteOncePod"},
 			succeeds: true, deletes: true, output: "volumeClaimTemplate accessMode: 'ReadWriteOncePod' -> 'ReadWriteOnce'"},
 		// A StatefulSet with another selector could take over no orphaned Pod.
-		{name: "changed selector", live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+		{name: "changed selector", live: map[string]string{liveSelectorName: "other"},
 			output: "selector app.kubernetes.io/name: 'other' -> 'cetirun'"},
 		// Its recovery deletes only the StatefulSet object: a normal deletion would take the HOME claim with it
 		// when persistence.retainPolicy is Delete. The whole command is on one line, so that it is copied whole.
-		{name: "changed selector, recovery", live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+		{name: "changed selector, recovery", live: map[string]string{liveSelectorName: "other"},
 			output: "Or keep the new selector: before the upgrade, delete only the StatefulSet object, so that its HOME " +
 				"claim\nstays also with persistence.retainPolicy Delete:\n" +
 				"kubectl delete statefulset cetirun-example -n cetirun-example --cascade=orphan\n" +
 				"When it is gone, delete its Pod cetirun-example-0.\n",
 			absent: "helm.sh/resource-policy"},
 		{name: "changed selector, recovery keeps the claim of the StatefulSet",
-			live:   map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:   map[string]string{liveSelectorName: "other"},
 			output: "then mounts the same HOME claim, data-cetirun-example-0."},
 		{name: "changed selector, recovery keeps an existing claim",
 			persistence: map[string]any{"existingClaim": "home-example"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			output:      "then mounts the same HOME claim, home-example."},
 		{name: "changed selector, recovery keeps the claim of the chart",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			output:      "then mounts the same HOME claim, cetirun-example-data."},
 		// An emptyDir HOME does not outlive the running Pod: only reverting the selector keeps it.
 		{name: "changed selector, HOME in an emptyDir", persistence: map[string]any{"enabled": false},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live: map[string]string{liveSelectorName: "other"},
 			output: "Set nameOverride back.\nHOME of the running Pod is in an emptyDir.\n" +
 				"HOME of a new Pod would be in an emptyDir, without the files of the running one.",
 			absent: "--cascade=orphan"},
 		// The Pod tells where it keeps HOME: a rollout to a claim may not have replaced it yet.
 		{name: "changed selector, the running Pod still has an emptyDir HOME",
-			live: map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: "cetirun-example-0/"},
+			live: map[string]string{liveSelectorName: "other", livePodHome: "cetirun-example-0/"},
 			output: "HOME of the running Pod is in an emptyDir.\n" +
 				"HOME of a new Pod would be in the claim data-cetirun-example-0, without the files of the running one.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, no running Pod",
-			live:   map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: ""},
+			live:   map[string]string{liveSelectorName: "other", livePodHome: ""},
 			output: "Set nameOverride back.\nNo Pod cetirun-example-0 runs, so the hook cannot tell where it kept HOME.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, HOME in another claim than the new one",
 			persistence: map[string]any{"existingClaim": "home-example"},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookClaimNamesQuery: "data",
-				upgradeHookPodHomeQuery: "cetirun-example-0/data-cetirun-example-0"},
+			live: map[string]string{liveSelectorName: "other", liveClaimNames: "data",
+				livePodHome: "cetirun-example-0/data-cetirun-example-0"},
 			output: "HOME of the running Pod is in the claim data-cetirun-example-0.\n" +
 				"HOME of a new Pod would be in the claim home-example, without the files of the running one.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, HOME from a claim to an emptyDir", persistence: map[string]any{"enabled": false},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other",
-				upgradeHookPodHomeQuery: "cetirun-example-0/home-example"},
+			live: map[string]string{liveSelectorName: "other",
+				livePodHome: "cetirun-example-0/home-example"},
 			output: "HOME of the running Pod is in the claim home-example.\n" +
 				"HOME of a new Pod would be in an emptyDir, without the files of the running one.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, HOME from an emptyDir to the claim of the chart",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: "cetirun-example-0/"},
+			live:        map[string]string{liveSelectorName: "other", livePodHome: "cetirun-example-0/"},
 			output: "HOME of the running Pod is in an emptyDir.\n" +
 				"HOME of a new Pod would be in the claim cetirun-example-data, without the files of the running one.",
 			absent: "--cascade=orphan"},
@@ -504,20 +681,20 @@ func TestUpgradeHookScript(t *testing.T) {
 		// or the claim is kept out of the deletions of Helm first.
 		{name: "changed selector, the claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			output:      "Set nameOverride back.\n" + upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
 			absent:      "--cascade=orphan"},
 		// So also at zero replicas: no Pod mounts the claim, and the upgrade still deletes it.
 		{name: "changed selector, no Pod, the claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: ""},
+			live:        map[string]string{liveSelectorName: "other", livePodHome: ""},
 			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}},
 			output:      upgradeHookDroppedMessage + "No Pod cetirun-example-0 runs, so the hook cannot tell where it kept HOME.",
 			absent:      "--cascade=orphan"},
 		// A claim that Helm keeps out of its deletions stays: the new StatefulSet can mount it.
 		{name: "changed selector, the kept claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			output: "kubectl delete statefulset cetirun-example -n cetirun-example --cascade=orphan\n" +
 				"When it is gone, delete its Pod cetirun-example-0.\n" +
@@ -525,21 +702,21 @@ func TestUpgradeHookScript(t *testing.T) {
 			absent: "helm.sh/resource-policy"},
 		{name: "changed selector, the claim of the chart with another resource policy",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "delete"}},
 			output:      upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
 			absent:      "--cascade=orphan"},
 		// Helm deletes only what its release has: a claim of the same name that no release created stays.
 		{name: "changed selector, a claim of the name of the chart's claim from no release",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			claims:      map[string]hookClaim{"cetirun-example-data": {}},
 			output:      "The new StatefulSet of the same name then mounts the same HOME claim, cetirun-example-data.",
 			absent:      "helm.sh/resource-policy"},
 		// Keeping a claim does not stop a deletion already asked for: the claim goes once no Pod mounts it.
 		{name: "changed selector, the kept claim of the chart is being deleted",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
 				deleting: upgradeHookDeleting}},
 			output: "Set nameOverride back.\nThe claim cetirun-example-data, which the chart creates, is being deleted: " +
@@ -547,13 +724,13 @@ func TestUpgradeHookScript(t *testing.T) {
 				"Pod stops.\nHOME of the running Pod is in that claim.\n",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, HOME from the claim of the chart to the claim template",
-			live: map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookClaimNamesQuery: "",
-				upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			live: map[string]string{liveSelectorName: "other", liveClaimNames: "",
+				livePodHome: "cetirun-example-0/cetirun-example-data"},
 			output: "Set nameOverride back.\n" + upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
 			absent: "--cascade=orphan"},
 		// A claim of the chart that does not hold HOME: the upgrade deletes it, and the recovery keeps HOME.
 		{name: "changed selector, a claim of the chart beside HOME",
-			live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live: map[string]string{liveSelectorName: "other"},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"},
 				"data-cetirun-example-0": {}},
 			output: upgradeHookDroppedMessage + "Or keep the new selector",
@@ -561,48 +738,48 @@ func TestUpgradeHookScript(t *testing.T) {
 		// Removing the Pod lets a claim that is being deleted go, whatever its resource policy: the recovery, which
 		// removes the Pod, is only for a claim that stays.
 		{name: "changed selector, recovery withheld while the claim of the StatefulSet is being deleted",
-			live:   map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:   map[string]string{liveSelectorName: "other"},
 			claims: map[string]hookClaim{"data-cetirun-example-0": {deleting: upgradeHookDeleting}},
 			output: "HOME of the running Pod is in the claim data-cetirun-example-0, which is being deleted: it goes, " +
 				"with its\nfiles, once no Pod mounts it. Copy the files of HOME out of the running Pod before it stops.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, recovery withheld while the kept claim of the chart is being deleted",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false},
-			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:        map[string]string{liveSelectorName: "other"},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
 				deleting: upgradeHookDeleting}},
 			output: "HOME of the running Pod is in the claim cetirun-example-data, which is being deleted",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, recovery withheld without the claim",
-			live:   map[string]string{upgradeHookSelectorNameQuery: "other"},
+			live:   map[string]string{liveSelectorName: "other"},
 			claims: map[string]hookClaim{},
 			output: "HOME of the running Pod is in the claim data-cetirun-example-0, which the hook does not find.",
 			absent: "--cascade=orphan"},
 		{name: "changed selector and grown volume",
-			live:   map[string]string{upgradeHookInstanceQuery: "other", upgradeHookSizeQuery: "100Gi"},
+			live:   map[string]string{liveInstance: "other", liveSize: "100Gi"},
 			output: "selector app.kubernetes.io/instance: 'other' -> 'cetirun-example'; volumeClaimTemplate size"},
 		// Without a change of the selector, the hook replaces the StatefulSet, and Helm deletes the claim of the
 		// chart when the new values do not create it. So the hook replaces nothing then.
 		{name: "claim template instead of the claim of the chart",
-			live: map[string]string{upgradeHookClaimNamesQuery: "",
-				upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			live: map[string]string{liveClaimNames: "",
+				livePodHome: "cetirun-example-0/cetirun-example-data"},
 			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
 				upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
 			absent: "Orphan-deleting"},
 		// Also for a suspended Agent: no Pod mounts the claim, and Helm deletes it.
 		{name: "claim template instead of the claim of the chart, no Pod",
-			live:   map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}},
 			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
 				upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
 			absent: "Orphan-deleting"},
 		{name: "claim template instead of the kept claim of the chart",
-			live:     map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			live:     map[string]string{liveClaimNames: "", livePodHome: ""},
 			claims:   map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			succeeds: true, deletes: true,
 			output: "volumeClaimTemplate names: '' -> 'data'; \nOrphan-deleting StatefulSet cetirun-example"},
 		{name: "claim template instead of the claim of the chart that is being deleted",
-			live: map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			live: map[string]string{liveClaimNames: "", livePodHome: ""},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
 				deleting: upgradeHookDeleting}},
 			output: "The claim cetirun-example-data, which the chart creates, is being deleted",
@@ -610,11 +787,11 @@ func TestUpgradeHookScript(t *testing.T) {
 		// An existing claim or an emptyDir instead of the claim of the chart changes no field of the StatefulSet, and
 		// Helm still deletes the claim.
 		{name: "existing claim instead of the claim of the chart", persistence: map[string]any{"existingClaim": "home-example"},
-			live:   map[string]string{upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			live:   map[string]string{livePodHome: "cetirun-example-0/cetirun-example-data"},
 			output: upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
 			absent: "Immutable StatefulSet fields changed"},
 		{name: "an emptyDir instead of the claim of the chart", persistence: map[string]any{"enabled": false},
-			live:   map[string]string{upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			live:   map[string]string{livePodHome: "cetirun-example-0/cetirun-example-data"},
 			output: upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n"},
 		// So also without a StatefulSet.
 		{name: "missing StatefulSet, the claim of the chart", missing: "yes",
@@ -624,21 +801,63 @@ func TestUpgradeHookScript(t *testing.T) {
 		{name: "missing StatefulSet, the kept claim of the chart", missing: "yes",
 			claims:   map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			succeeds: true, output: "not found, nothing to do"},
+		// Helm keeps a claim only when its annotation is exactly "keep": a YAML block scalar can end it with a
+		// newline, which command substitution would drop from the last field that the hook reads.
+		{name: "claim template instead of the claim of the chart kept with a newline",
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep\n"}},
+			output: upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
+		{name: "claim template instead of the claim of the chart kept with a space",
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep "}},
+			output: upgradeHookDroppedMessage, absent: "Orphan-deleting"},
+		// An upgrade that did not finish can leave the Pod of ordinal zero without its StatefulSet. A StatefulSet of
+		// the same name takes it over only when its selector matches the Pod's labels, as in "missing StatefulSet".
+		{name: "missing StatefulSet, no Pod", missing: "yes", live: map[string]string{livePodHome: ""}, succeeds: true,
+			output: "not found, nothing to do", absent: "runs with other labels"},
+		{name: "missing StatefulSet, its Pod with another selector", missing: "yes",
+			live: map[string]string{liveSelectorName: "other"},
+			output: "StatefulSet cetirun-example not found, but its Pod cetirun-example-0 runs with other labels than the " +
+				"new selector:\napp.kubernetes.io/name 'other' -> 'cetirun', app.kubernetes.io/instance 'cetirun-example' -> " +
+				"'cetirun-example'.\nA StatefulSet of this name with the new selector could not take over that Pod, nor " +
+				"create its Pod while\nthat one keeps the name. Set nameOverride back.\n" +
+				"Or keep the new selector: before the upgrade, delete the Pod cetirun-example-0.\n" +
+				"The new StatefulSet of the same name then mounts the same HOME claim, data-cetirun-example-0.\n",
+			absent: "--cascade=orphan"},
+		{name: "missing StatefulSet, its Pod of another instance", missing: "yes",
+			live:   map[string]string{liveInstance: "other"},
+			output: "app.kubernetes.io/name 'cetirun' -> 'cetirun', app.kubernetes.io/instance 'other' -> 'cetirun-example'."},
+		{name: "missing StatefulSet, its Pod with another selector and a claim that is being deleted", missing: "yes",
+			live:   map[string]string{liveSelectorName: "other"},
+			claims: map[string]hookClaim{"data-cetirun-example-0": {deleting: upgradeHookDeleting}},
+			output: "HOME of the running Pod is in the claim data-cetirun-example-0, which is being deleted",
+			absent: "delete the Pod"},
+		{name: "missing StatefulSet, its Pod with another selector and the claim of the chart", missing: "yes",
+			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
+			live:        map[string]string{liveSelectorName: "other"},
+			output:      "Set nameOverride back.\n" + upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
+			absent:      "delete the Pod"},
+		{name: "missing StatefulSet, its Pod with another selector and HOME in an emptyDir", missing: "yes",
+			persistence: map[string]any{"enabled": false}, live: map[string]string{liveSelectorName: "other"},
+			output: "HOME of the running Pod is in an emptyDir.\n", absent: "delete the Pod"},
+		{name: "failed read of the Pod without its StatefulSet", missing: "yes", failRead: "pod/cetirun-example-0",
+			output: "unable to return a response", absent: "not found, nothing to do"},
 		// A size of the claim template changes only the StatefulSet; a claim of the chart's name that this release
 		// did not create stays.
 		{name: "grown volume beside a claim of the name of the chart's claim from no release",
-			live:     map[string]string{upgradeHookSizeQuery: "100Gi"},
+			live:     map[string]string{liveSize: "100Gi"},
 			claims:   map[string]hookClaim{"cetirun-example-data": {}, "data-cetirun-example-0": {}},
 			succeeds: true, deletes: true, output: "volumeClaimTemplate size: '100Gi' -> '120Gi'"},
-		{name: "failed read", live: map[string]string{upgradeHookSizeQuery: "100Gi"}, failQuery: upgradeHookServiceNameQuery,
+		{name: "failed read", live: map[string]string{liveSize: "100Gi"}, failRead: "statefulset/cetirun-example",
 			output: "unable to return a response"},
 		{name: "failed read of the HOME of the Pod", persistence: map[string]any{"existingClaim": "home-example"},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other"}, failQuery: upgradeHookPodHomeQuery,
+			live: map[string]string{liveSelectorName: "other"}, failRead: "pod/cetirun-example-0",
 			output: "unable to return a response", absent: "--cascade=orphan"},
-		{name: "failed read of the claim of the chart", live: map[string]string{upgradeHookSizeQuery: "100Gi"},
-			failQuery: upgradeHookDroppedClaimQuery, output: "unable to return a response"},
-		{name: "failed read of the claim that holds HOME", live: map[string]string{upgradeHookSelectorNameQuery: "other"},
-			failQuery: upgradeHookMountedClaimQuery, output: "unable to return a response", absent: "--cascade=orphan"},
+		{name: "failed read of the claim of the chart", live: map[string]string{liveSize: "100Gi"},
+			failRead: "pvc/cetirun-example-data", output: "unable to return a response"},
+		{name: "failed read of the claim that holds HOME", live: map[string]string{liveSelectorName: "other"},
+			failRead: "pvc/data-cetirun-example-0", output: "unable to return a response", absent: "--cascade=orphan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := upgradeHookInput("hermes")
@@ -647,18 +866,34 @@ func TestUpgradeHookScript(t *testing.T) {
 				persistence[key] = value
 			}
 			script := upgradeHookScript(t, upgradeHookJob(t, input))
-			fields := liveStatefulSetFields(t, upgradeStatefulSet(t, input))
-			for query, value := range tc.live {
-				fields[query] = value
-			}
+			sts, pod := liveObjects(t, upgradeStatefulSet(t, input), tc.live)
 			claims := tc.claims
 			if claims == nil {
-				claims = mountedClaims(fields)
+				claims = mountedClaims(pod)
+			}
+			name := text(object(sts["metadata"])["name"])
+			objects := map[string]map[string]any{}
+			if tc.missing == "" {
+				objects["statefulset/"+name] = sts
+			}
+			if pod != nil {
+				objects["pod/"+text(object(pod["metadata"])["name"])] = pod
+			}
+			for claim, fields := range claims {
+				objects["pvc/"+claim] = claimObject(claim, fields)
+			}
+			fail := map[string]string{}
+			if tc.getError != "" {
+				fail["statefulset/"+name+" name"] = tc.getError
+			}
+			if tc.failRead != "" {
+				fail[tc.failRead] = "error: the server was unable to return a response"
 			}
 			dir := t.TempDir()
-			writeKubectlStub(t, dir, fields, claims, tc.getError, tc.missing, tc.failQuery)
+			writeFakeKubectl(t, dir, objects, fail)
 			cmd := exec.Command(shell, "-c", script)
-			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_DIR="+dir)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_DIR="+dir,
+				fakeKubectlDir+"="+dir)
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != tc.succeeds {
 				t.Fatalf("exit error %v, want success %v; output:\n%s", err, tc.succeeds, out)
@@ -673,11 +908,10 @@ func TestUpgradeHookScript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			name := regexp.MustCompile(`STS_NAME="([^"]+)"`).FindStringSubmatch(script)
-			if name == nil {
-				t.Fatal("the hook script names no StatefulSet")
+			if !strings.Contains(script, `STS_NAME="`+name+`"`) {
+				t.Fatalf("the hook script does not name the StatefulSet %s", name)
 			}
-			deleted := strings.Contains(string(calls), "delete statefulset "+name[1]+" -n cetirun-example --cascade=orphan")
+			deleted := strings.Contains(string(calls), "delete statefulset "+name+" -n cetirun-example --cascade=orphan")
 			if deleted != tc.deletes {
 				t.Fatalf("orphan delete %v, want %v; calls:\n%s", deleted, tc.deletes, calls)
 			}

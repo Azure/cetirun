@@ -351,7 +351,8 @@ When immutable fields differ, the agent chart's
 can orphan-delete and recreate a StatefulSet that keeps its name. A changed
 selector, for example after a change of `nameOverride`, stops the upgrade
 instead: a StatefulSet with another selector cannot take over the running Pod.
-Set `nameOverride` back.
+So does a Pod that an unfinished upgrade left without its StatefulSet, when the
+new selector does not match its labels. Set `nameOverride` back.
 
 The hook also stops an upgrade whose values omit the claim that the chart
 creates, `cetirun-<name>-data`, while this claim exists. If the release of the
@@ -369,16 +370,19 @@ annotate the claim, so that Helm keeps it:
 kubectl annotate pvc cetirun-<name>-data -n cetirun-<name> helm.sh/resource-policy=keep
 ```
 
+Helm compares the value exactly. A value that ends with a newline, as a YAML
+block scalar writes it, does not keep the claim.
+
 Kubernetes deletes a claim that has a `deletionTimestamp`, and its files, when
 no Pod mounts the claim. The annotation does not stop this deletion. When
 `cetirun-<name>-data` has a `deletionTimestamp`, the hook also stops an upgrade
 whose values omit the claim. Copy the files out of the Pod that mounts the
 claim before that Pod stops.
 
-The message can also tell how to replace the StatefulSet by hand and keep
-HOME. It does so when the running Pod keeps HOME in the claim that the new
-StatefulSet mounts. That claim must also stay: the upgrade does not delete it,
-and it has no `deletionTimestamp`. An `emptyDir` HOME ends with its Pod.
+The message can also tell how to replace the StatefulSet or its Pod by hand
+and keep HOME. It does so when the running Pod keeps HOME in the claim that the
+new StatefulSet mounts. That claim must also stay: the upgrade does not delete
+it, and it has no `deletionTimestamp`. An `emptyDir` HOME ends with its Pod.
 
 The hook does not protect a rename. Without `fullnameOverride`, a change of
 `nameOverride` can also change the name of the StatefulSet. The hook then
