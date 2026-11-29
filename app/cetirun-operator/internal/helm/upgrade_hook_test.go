@@ -170,9 +170,9 @@ func TestUpgradeHookCanWaitForTheDeletion(t *testing.T) {
 	claims := object(rules[2])
 	if !reflect.DeepEqual(array(claims["apiGroups"]), []any{""}) ||
 		!reflect.DeepEqual(array(claims["resources"]), []any{"persistentvolumeclaims"}) ||
-		!reflect.DeepEqual(array(claims["resourceNames"]), []any{name[1] + "-data"}) ||
+		!reflect.DeepEqual(array(claims["resourceNames"]), []any{name[1] + "-data", "data-" + name[1] + "-0"}) ||
 		!reflect.DeepEqual(array(claims["verbs"]), []any{"get"}) {
-		t.Fatalf("the hook Role must allow get of the claim %s-data only: %v", name[1], claims)
+		t.Fatalf("the hook Role must allow get of the claims %s-data and data-%s-0 only: %v", name[1], name[1], claims)
 	}
 	deadline, _ := object(job["spec"])["activeDeadlineSeconds"].(float64)
 	wait := regexp.MustCompile(`kubectl delete statefulset .*--timeout=(\d+)s`).FindStringSubmatch(script)
@@ -182,6 +182,30 @@ func TestUpgradeHookCanWaitForTheDeletion(t *testing.T) {
 	seconds, _ := strconv.Atoi(wait[1])
 	if seconds <= 0 || float64(seconds) >= deadline {
 		t.Fatalf("delete timeout %ds must be below the Job deadline %vs", seconds, deadline)
+	}
+}
+
+// The hook may read each claim that can hold HOME: the chart's own claim, the
+// claim of the claim template, and an existing claim, each once.
+func TestUpgradeHookMayReadTheClaimsThatCanHoldHome(t *testing.T) {
+	for _, tc := range []struct {
+		existingClaim string
+		names         []any
+	}{
+		{"", []any{"cetirun-example-data", "data-cetirun-example-0"}},
+		{"home-example", []any{"cetirun-example-data", "data-cetirun-example-0", "home-example"}},
+		{"cetirun-example-data", []any{"cetirun-example-data", "data-cetirun-example-0"}},
+	} {
+		t.Run(tc.existingClaim, func(t *testing.T) {
+			input := upgradeHookInput("hermes")
+			if tc.existingClaim != "" {
+				object(input["persistence"])["existingClaim"] = tc.existingClaim
+			}
+			rules := array(object(upgradeHookObjects(t, input)["Role"])["rules"])
+			if names := array(object(rules[2])["resourceNames"]); !reflect.DeepEqual(names, tc.names) {
+				t.Fatalf("claims the hook may read: %v, want %v", names, tc.names)
+			}
+		})
 	}
 }
 
@@ -196,8 +220,41 @@ const (
 	upgradeHookAccessModeQuery   = `{.spec.volumeClaimTemplates[0].spec.accessModes[0]}`
 	upgradeHookSizeQuery         = `{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}`
 	upgradeHookPodHomeQuery      = `{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}`
-	upgradeHookChartClaimQuery   = `{.metadata.name}/{.metadata.annotations.helm\.sh/resource-policy}`
+	upgradeHookDroppedClaimQuery = `{.metadata.name}/{.metadata.deletionTimestamp}/` +
+		`{.metadata.annotations.meta\.helm\.sh/release-name}/{.metadata.annotations.helm\.sh/resource-policy}`
+	upgradeHookMountedClaimQuery = `{.metadata.name}/{.metadata.deletionTimestamp}`
+	// upgradeHookDeleting is the deletionTimestamp of a claim that is being deleted.
+	upgradeHookDeleting = "2026-11-29T06:00:00Z"
+	// upgradeHookDroppedMessage is what the hook says about the claim of the
+	// chart, cetirun-example-data, when this release created it, the new values
+	// do not create it, and Helm does not keep it.
+	upgradeHookDroppedMessage = "The claim cetirun-example-data, which this release created, exists. The new values " +
+		"do not create it, so an upgrade\nwith them deletes it, with its files. Before the upgrade runs again, set back " +
+		"the persistence values\nthat create it, or first keep the claim out of the deletions of Helm:\n" +
+		"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n"
 )
+
+// hookClaim is a PVC as the hook reads it: the release that created it, its
+// helm.sh/resource-policy, and its deletionTimestamp, each empty for none.
+type hookClaim struct {
+	release, policy, deleting string
+}
+
+// mountedClaims returns the claim that the StatefulSet's Pod mounts as HOME, as
+// Kubernetes keeps it. Helm created the chart's own claim, <name>-data, so it
+// carries the release; the claim of a claim template or an existing claim does not.
+func mountedClaims(fields map[string]string) map[string]hookClaim {
+	pod, home, _ := strings.Cut(fields[upgradeHookPodHomeQuery], "/")
+	claims := map[string]hookClaim{}
+	if home != "" {
+		claim := hookClaim{}
+		if home == strings.TrimSuffix(pod, "-0")+"-data" {
+			claim.release = "cetirun-example"
+		}
+		claims[home] = claim
+	}
+	return claims
+}
 
 // upgradeStatefulSet returns the StatefulSet that the agent chart renders for
 // an upgrade with values.
@@ -214,8 +271,7 @@ func upgradeStatefulSet(t *testing.T, values map[string]any) map[string]any {
 // that Kubernetes keeps when Helm applies sts: with the API's default
 // podManagementPolicy, and the size in the canonical form of a quantity. It
 // also answers for the StatefulSet's Pod, which mounts the claim of its claim
-// template, or else the volume of its template, and for the claim that the
-// chart creates, which exists when the Pod mounts it, without annotations.
+// template, or else the volume of its template.
 func liveStatefulSetFields(t *testing.T, sts map[string]any) map[string]string {
 	t.Helper()
 	spec := object(sts["spec"])
@@ -257,11 +313,6 @@ func liveStatefulSetFields(t *testing.T, sts map[string]any) map[string]string {
 		home = "data-" + pod
 	}
 	fields[upgradeHookPodHomeQuery] = pod + "/" + home
-	chartClaim := text(object(sts["metadata"])["name"]) + "-data"
-	fields[upgradeHookChartClaimQuery] = ""
-	if home == chartClaim {
-		fields[upgradeHookChartClaimQuery] = chartClaim + "/"
-	}
 	if fields[upgradeHookServiceNameQuery] == "" || fields[upgradeHookSelectorNameQuery] == "" {
 		t.Fatalf("unexpected rendered StatefulSet: %v", fields)
 	}
@@ -273,12 +324,15 @@ func shellQuote(value string) string {
 }
 
 // writeKubectlStub writes a kubectl that logs its arguments, answers the hook's
-// existence check of the StatefulSet and its jsonpath queries from fields, and
-// fails as requested. It has only the Pod and the claim that the answers about
-// them name: a query for another Pod or claim finds none, and fails, as kubectl
-// does, without --ignore-not-found.
-func writeKubectlStub(t *testing.T, dir string, fields map[string]string, getError, missing, failQuery string) {
+// existence check of the StatefulSet and its jsonpath queries from fields and
+// claims, and fails as requested. It has only the Pod that the answer about the
+// Pod's HOME names, and the claims of claims: a query for another Pod or claim
+// finds none, and fails, as kubectl does, without --ignore-not-found.
+func writeKubectlStub(t *testing.T, dir string, fields map[string]string, claims map[string]hookClaim,
+	getError, missing, failQuery string,
+) {
 	t.Helper()
+	failure := "printf 'error: the server was unable to return a response\\n' >&2; exit 1"
 	var arms []string
 	queries := make([]string, 0, len(fields))
 	for query := range fields {
@@ -288,20 +342,44 @@ func writeKubectlStub(t *testing.T, dir string, fields map[string]string, getErr
 	for _, query := range queries {
 		answer := "printf '%s' " + shellQuote(fields[query])
 		if query == failQuery {
-			answer = "printf 'error: the server was unable to return a response\\n' >&2; exit 1"
+			answer = failure
 		}
 		arms = append(arms, fmt.Sprintf("\t\t%s) %s ;;", shellQuote("jsonpath="+query), answer))
 	}
 	pod, _, _ := strings.Cut(fields[upgradeHookPodHomeQuery], "/")
-	claim, _, _ := strings.Cut(fields[upgradeHookChartClaimQuery], "/")
 	absent := `case "$*" in *--ignore-not-found*) exit 0 ;; esac; ` +
 		`printf 'Error from server (NotFound): %s "%s" not found\n' "$2" "$3" >&2; exit 1`
+	claimArms := []string{`if [ "$1" = get ] && [ "$2" = pvc ]; then`}
+	for _, query := range []string{upgradeHookDroppedClaimQuery, upgradeHookMountedClaimQuery} {
+		if query == failQuery {
+			claimArms = append(claimArms, fmt.Sprintf("\tfor arg in \"$@\"; do [ \"$arg\" = %s ] && { %s; }; done",
+				shellQuote("jsonpath="+query), failure))
+		}
+	}
+	claimArms = append(claimArms, `	case "$3" in`)
+	names := make([]string, 0, len(claims))
+	for name := range claims {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		claim := claims[name]
+		claimArms = append(claimArms,
+			fmt.Sprintf("\t%s) for arg in \"$@\"; do case \"$arg\" in", shellQuote(name)),
+			fmt.Sprintf("\t\t%s) printf '%%s' %s; exit 0 ;;", shellQuote("jsonpath="+upgradeHookDroppedClaimQuery),
+				shellQuote(name+"/"+claim.deleting+"/"+claim.release+"/"+claim.policy)),
+			fmt.Sprintf("\t\t%s) printf '%%s' %s; exit 0 ;;", shellQuote("jsonpath="+upgradeHookMountedClaimQuery),
+				shellQuote(name+"/"+claim.deleting)),
+			"\t\tjsonpath=*) printf 'unexpected query %s\\n' \"$arg\" >&2; exit 3 ;;",
+			"\t\tesac; done; exit 0 ;;")
+	}
+	claimArms = append(claimArms, "\t*) "+absent+" ;;", "\tesac", "fi")
 	stub := strings.Join([]string{
 		"#!/bin/sh",
 		`printf '%s\n' "$*" >> "$STUB_DIR/calls"`,
 		`if [ "$1" = delete ]; then exit 0; fi`,
 		fmt.Sprintf(`if [ "$1" = get ] && [ "$2" = pod ] && [ "$3" != %s ]; then %s; fi`, shellQuote(pod), absent),
-		fmt.Sprintf(`if [ "$1" = get ] && [ "$2" = pvc ] && [ "$3" != %s ]; then %s; fi`, shellQuote(claim), absent),
+		strings.Join(claimArms, "\n"),
 		`case "$*" in`,
 		`*statefulset*--ignore-not-found*)`,
 		fmt.Sprintf("\tif [ -n %s ]; then printf '%%s\\n' %s >&2; exit 1; fi", shellQuote(getError), shellQuote(getError)),
@@ -335,7 +413,10 @@ func TestUpgradeHookScript(t *testing.T) {
 		name, getError, missing, failQuery string
 		persistence                        map[string]any
 		live                               map[string]string
-		succeeds, deletes                  bool
+		// claims are the claims that exist; nil means only the one that the Pod
+		// mounts (mountedClaims).
+		claims            map[string]hookClaim
+		succeeds, deletes bool
 		// output is in the hook's output, and absent is not.
 		output, absent string
 	}{
@@ -418,67 +499,146 @@ func TestUpgradeHookScript(t *testing.T) {
 			output: "HOME of the running Pod is in an emptyDir.\n" +
 				"HOME of a new Pod would be in the claim cetirun-example-data, without the files of the running one.",
 			absent: "--cascade=orphan"},
-		// Helm deletes a claim that the chart created and the new values no longer create, also when they name it as
-		// an existing claim. Reverting only the selector would not keep it: the values that create it go back too, or
-		// the claim is kept out of the deletions of Helm first.
+		// Helm deletes a claim that this release created and the new values no longer create, also when they name it
+		// as an existing claim. Reverting only the selector would not keep it: the values that create it go back too,
+		// or the claim is kept out of the deletions of Helm first.
 		{name: "changed selector, the claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
 			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
-			output: "Set nameOverride back.\nThe claim cetirun-example-data, which the chart creates, exists. The new " +
-				"values do not create it, so an upgrade\nwith them deletes it, with its files, if this release created it. " +
-				"Before the upgrade runs again, set\nback the persistence values that create it too, or first keep the " +
-				"claim out of the deletions of Helm:\n" +
-				"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n" +
-				"HOME of the running Pod is in that claim.\n",
-			absent: "--cascade=orphan"},
+			output:      "Set nameOverride back.\n" + upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
+			absent:      "--cascade=orphan"},
 		// So also at zero replicas: no Pod mounts the claim, and the upgrade still deletes it.
 		{name: "changed selector, no Pod, the claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: "",
-				upgradeHookChartClaimQuery: "cetirun-example-data/"},
-			output: "kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n" +
-				"No Pod cetirun-example-0 runs, so the hook cannot tell where it kept HOME.",
-			absent: "--cascade=orphan"},
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookPodHomeQuery: ""},
+			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}},
+			output:      upgradeHookDroppedMessage + "No Pod cetirun-example-0 runs, so the hook cannot tell where it kept HOME.",
+			absent:      "--cascade=orphan"},
 		// A claim that Helm keeps out of its deletions stays: the new StatefulSet can mount it.
 		{name: "changed selector, the kept claim of the chart named as an existing claim",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other",
-				upgradeHookChartClaimQuery: "cetirun-example-data/keep"},
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			output: "kubectl delete statefulset cetirun-example -n cetirun-example --cascade=orphan\n" +
 				"When it is gone, delete its Pod cetirun-example-0.\n" +
 				"The new StatefulSet of the same name then mounts the same HOME claim, cetirun-example-data.",
 			absent: "helm.sh/resource-policy"},
 		{name: "changed selector, the claim of the chart with another resource policy",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
-			live: map[string]string{upgradeHookSelectorNameQuery: "other",
-				upgradeHookChartClaimQuery: "cetirun-example-data/delete"},
-			output: "kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n" +
-				"HOME of the running Pod is in that claim.\n",
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "delete"}},
+			output:      upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
+			absent:      "--cascade=orphan"},
+		// Helm deletes only what its release has: a claim of the same name that no release created stays.
+		{name: "changed selector, a claim of the name of the chart's claim from no release",
+			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims:      map[string]hookClaim{"cetirun-example-data": {}},
+			output:      "The new StatefulSet of the same name then mounts the same HOME claim, cetirun-example-data.",
+			absent:      "helm.sh/resource-policy"},
+		// Keeping a claim does not stop a deletion already asked for: the claim goes once no Pod mounts it.
+		{name: "changed selector, the kept claim of the chart is being deleted",
+			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
+				deleting: upgradeHookDeleting}},
+			output: "Set nameOverride back.\nThe claim cetirun-example-data, which the chart creates, is being deleted: " +
+				"it goes, with its files, once no Pod\nmounts it. Copy its files out of the Pod that mounts it before that " +
+				"Pod stops.\nHOME of the running Pod is in that claim.\n",
 			absent: "--cascade=orphan"},
 		{name: "changed selector, HOME from the claim of the chart to the claim template",
 			live: map[string]string{upgradeHookSelectorNameQuery: "other", upgradeHookClaimNamesQuery: "",
-				upgradeHookPodHomeQuery:    "cetirun-example-0/cetirun-example-data",
-				upgradeHookChartClaimQuery: "cetirun-example-data/"},
-			output: "The claim cetirun-example-data, which the chart creates, exists.",
+				upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			output: "Set nameOverride back.\n" + upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
 			absent: "--cascade=orphan"},
 		// A claim of the chart that does not hold HOME: the upgrade deletes it, and the recovery keeps HOME.
 		{name: "changed selector, a claim of the chart beside HOME",
-			live: map[string]string{upgradeHookSelectorNameQuery: "other",
-				upgradeHookChartClaimQuery: "cetirun-example-data/"},
-			output: "kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n" +
-				"Or keep the new selector",
+			live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"},
+				"data-cetirun-example-0": {}},
+			output: upgradeHookDroppedMessage + "Or keep the new selector",
 			absent: "HOME of the running Pod is in that claim."},
+		// Removing the Pod lets a claim that is being deleted go, whatever its resource policy: the recovery, which
+		// removes the Pod, is only for a claim that stays.
+		{name: "changed selector, recovery withheld while the claim of the StatefulSet is being deleted",
+			live:   map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims: map[string]hookClaim{"data-cetirun-example-0": {deleting: upgradeHookDeleting}},
+			output: "HOME of the running Pod is in the claim data-cetirun-example-0, which is being deleted: it goes, " +
+				"with its\nfiles, once no Pod mounts it. Copy the files of HOME out of the running Pod before it stops.",
+			absent: "--cascade=orphan"},
+		{name: "changed selector, recovery withheld while the kept claim of the chart is being deleted",
+			persistence: map[string]any{"useStatefulSetVolumeClaim": false},
+			live:        map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
+				deleting: upgradeHookDeleting}},
+			output: "HOME of the running Pod is in the claim cetirun-example-data, which is being deleted",
+			absent: "--cascade=orphan"},
+		{name: "changed selector, recovery withheld without the claim",
+			live:   map[string]string{upgradeHookSelectorNameQuery: "other"},
+			claims: map[string]hookClaim{},
+			output: "HOME of the running Pod is in the claim data-cetirun-example-0, which the hook does not find.",
+			absent: "--cascade=orphan"},
 		{name: "changed selector and grown volume",
 			live:   map[string]string{upgradeHookInstanceQuery: "other", upgradeHookSizeQuery: "100Gi"},
 			output: "selector app.kubernetes.io/instance: 'other' -> 'cetirun-example'; volumeClaimTemplate size"},
+		// Without a change of the selector, the hook replaces the StatefulSet, and Helm deletes the claim of the
+		// chart when the new values do not create it. So the hook replaces nothing then.
+		{name: "claim template instead of the claim of the chart",
+			live: map[string]string{upgradeHookClaimNamesQuery: "",
+				upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
+				upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
+		// Also for a suspended Agent: no Pod mounts the claim, and Helm deletes it.
+		{name: "claim template instead of the claim of the chart, no Pod",
+			live:   map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}},
+			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
+				upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
+		{name: "claim template instead of the kept claim of the chart",
+			live:     map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			claims:   map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
+			succeeds: true, deletes: true,
+			output: "volumeClaimTemplate names: '' -> 'data'; \nOrphan-deleting StatefulSet cetirun-example"},
+		{name: "claim template instead of the claim of the chart that is being deleted",
+			live: map[string]string{upgradeHookClaimNamesQuery: "", upgradeHookPodHomeQuery: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
+				deleting: upgradeHookDeleting}},
+			output: "The claim cetirun-example-data, which the chart creates, is being deleted",
+			absent: "Orphan-deleting"},
+		// An existing claim or an emptyDir instead of the claim of the chart changes no field of the StatefulSet, and
+		// Helm still deletes the claim.
+		{name: "existing claim instead of the claim of the chart", persistence: map[string]any{"existingClaim": "home-example"},
+			live:   map[string]string{upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			output: upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Immutable StatefulSet fields changed"},
+		{name: "an emptyDir instead of the claim of the chart", persistence: map[string]any{"enabled": false},
+			live:   map[string]string{upgradeHookPodHomeQuery: "cetirun-example-0/cetirun-example-data"},
+			output: upgradeHookDroppedMessage + "So the upgrade stops before the hook or Helm changes anything.\n"},
+		// So also without a StatefulSet.
+		{name: "missing StatefulSet, the claim of the chart", missing: "yes",
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}},
+			output: "StatefulSet cetirun-example not found.\n" + upgradeHookDroppedMessage +
+				"So the upgrade stops before Helm changes anything.\n"},
+		{name: "missing StatefulSet, the kept claim of the chart", missing: "yes",
+			claims:   map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
+			succeeds: true, output: "not found, nothing to do"},
+		// A size of the claim template changes only the StatefulSet; a claim of the chart's name that this release
+		// did not create stays.
+		{name: "grown volume beside a claim of the name of the chart's claim from no release",
+			live:     map[string]string{upgradeHookSizeQuery: "100Gi"},
+			claims:   map[string]hookClaim{"cetirun-example-data": {}, "data-cetirun-example-0": {}},
+			succeeds: true, deletes: true, output: "volumeClaimTemplate size: '100Gi' -> '120Gi'"},
 		{name: "failed read", live: map[string]string{upgradeHookSizeQuery: "100Gi"}, failQuery: upgradeHookServiceNameQuery,
 			output: "unable to return a response"},
 		{name: "failed read of the HOME of the Pod", persistence: map[string]any{"existingClaim": "home-example"},
 			live: map[string]string{upgradeHookSelectorNameQuery: "other"}, failQuery: upgradeHookPodHomeQuery,
 			output: "unable to return a response", absent: "--cascade=orphan"},
-		{name: "failed read of the claim of the chart", live: map[string]string{upgradeHookSelectorNameQuery: "other",
-			upgradeHookChartClaimQuery: "cetirun-example-data/"}, failQuery: upgradeHookChartClaimQuery,
-			output: "unable to return a response", absent: "--cascade=orphan"},
+		{name: "failed read of the claim of the chart", live: map[string]string{upgradeHookSizeQuery: "100Gi"},
+			failQuery: upgradeHookDroppedClaimQuery, output: "unable to return a response"},
+		{name: "failed read of the claim that holds HOME", live: map[string]string{upgradeHookSelectorNameQuery: "other"},
+			failQuery: upgradeHookMountedClaimQuery, output: "unable to return a response", absent: "--cascade=orphan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := upgradeHookInput("hermes")
@@ -491,8 +651,12 @@ func TestUpgradeHookScript(t *testing.T) {
 			for query, value := range tc.live {
 				fields[query] = value
 			}
+			claims := tc.claims
+			if claims == nil {
+				claims = mountedClaims(fields)
+			}
 			dir := t.TempDir()
-			writeKubectlStub(t, dir, fields, tc.getError, tc.missing, tc.failQuery)
+			writeKubectlStub(t, dir, fields, claims, tc.getError, tc.missing, tc.failQuery)
 			cmd := exec.Command(shell, "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_DIR="+dir)
 			out, err := cmd.CombinedOutput()

@@ -353,21 +353,32 @@ selector, for example after a change of `nameOverride`, stops the upgrade
 instead: a StatefulSet with another selector cannot take over the running Pod.
 Set `nameOverride` back.
 
-The message of the hook warns when the claim that the chart creates exists and
-the new values omit it. It does so also when no Pod runs, for example while
-the Agent is suspended. An upgrade with these values deletes a claim that the
-chart created, also after you set `nameOverride` back. To keep such a claim,
-restore the persistence values that create it, together with `nameOverride`.
-Or first annotate the claim, so that Helm keeps it:
+The hook also stops an upgrade whose values omit the claim that the chart
+creates, `cetirun-<name>-data`, while this claim exists. If the release of the
+Agent created the claim and Helm does not keep it, the upgrade deletes the
+claim and its files. The hook stops such an upgrade before it replaces the
+StatefulSet, for example for a change to the claim template. It also stops an
+upgrade that changes only the Pod template, for example a change to
+`persistence.existingClaim`. It does so also when no Pod runs, for example
+while the Agent is suspended, and also without a StatefulSet.
+
+To keep the claim, restore the persistence values that create it. Or first
+annotate the claim, so that Helm keeps it:
 
 ```bash
 kubectl annotate pvc cetirun-<name>-data -n cetirun-<name> helm.sh/resource-policy=keep
 ```
 
+Kubernetes deletes a claim that has a `deletionTimestamp`, and its files, when
+no Pod mounts the claim. The annotation does not stop this deletion. When
+`cetirun-<name>-data` has a `deletionTimestamp`, the hook also stops an upgrade
+whose values omit the claim. Copy the files out of the Pod that mounts the
+claim before that Pod stops.
+
 The message can also tell how to replace the StatefulSet by hand and keep
 HOME. It does so when the running Pod keeps HOME in the claim that the new
-StatefulSet mounts, and the upgrade keeps that claim. An `emptyDir` HOME ends
-with its Pod.
+StatefulSet mounts. That claim must also stay: the upgrade does not delete it,
+and it has no `deletionTimestamp`. An `emptyDir` HOME ends with its Pod.
 
 The hook does not protect a rename. Without `fullnameOverride`, a change of
 `nameOverride` can also change the name of the StatefulSet. The hook then
