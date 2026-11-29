@@ -74,20 +74,30 @@ volume expansion.
      -p '{"spec":{"resources":{"requests":{"storage":"120Gi"}}}}'
    ```
 
-3. Only when the claim is `data-cetirun-<name>-0`, set
-   `spec.helm.values.persistence.size` of the Agent to the same size. The claim
-   template of the StatefulSet then agrees with the claim. Kubernetes cannot
-   change this template in place. The upgrade hook of the agent chart deletes
-   only the StatefulSet object. Helm creates it again with the new size. The
-   Pod keeps running.
+3. Set `spec.helm.values.persistence.size` of the Agent to the same size when
+   the chart creates the claim. Otherwise the next upgrade asks Kubernetes to
+   make the claim smaller again, which Kubernetes refuses, so the upgrade fails:
 
-Agent charts 0.2.2 and earlier cannot apply a larger `persistence.size`. Their
-upgrade hook does not replace the StatefulSet, so each later Helm upgrade of
-the Agent fails with `spec.volumeClaimTemplates: ... field is immutable`, and
-the Agent stays `Provisioning`. For these Agents, do only steps 1 and 2. If
-`persistence.size` was already changed, set it back to the size in the
-StatefulSet template. The claim keeps its larger size. Alternatively, delete
-only the StatefulSet object:
+   - For `data-cetirun-<name>-0`, the claim of the claim template, the claim
+     template of the StatefulSet then agrees with the claim. Kubernetes cannot
+     change this template in place. The upgrade hook of the chart deletes only
+     the StatefulSet object. Helm creates it again with the new size. The Pod
+     keeps running.
+   - For `cetirun-<name>-data`, the claim that the chart creates when
+     `persistence.useStatefulSetVolumeClaim` is `false`, the chart writes
+     `persistence.size` into the request of the claim. With the new size, the
+     next upgrade keeps the request.
+   - An existing claim, `persistence.existingClaim`, does not get its size from
+     the chart. Keep `persistence.size` as it is.
+
+Agent charts 0.2.2 and earlier cannot apply a larger `persistence.size` to the
+claim template. Their upgrade hook does not replace the StatefulSet, so each
+later Helm upgrade of the Agent fails with
+`spec.volumeClaimTemplates: ... field is immutable`, and the Agent stays
+`Provisioning`. For these Agents, when HOME is in `data-cetirun-<name>-0`, do
+only steps 1 and 2. If `persistence.size` was already changed, set it back to
+the size in the StatefulSet template. The claim keeps its larger size.
+Alternatively, delete only the StatefulSet object:
 
 ```bash
 kubectl delete statefulset cetirun-<name> -n cetirun-<name> --cascade=orphan
@@ -343,16 +353,21 @@ selector, for example after a change of `nameOverride`, stops the upgrade
 instead: a StatefulSet with another selector cannot take over the running Pod.
 Set `nameOverride` back.
 
-The message of the hook can also tell how to replace the StatefulSet by hand
-and keep HOME. It does so when the new StatefulSet mounts the same HOME claim
-and the upgrade keeps that claim. An `emptyDir` HOME ends with its Pod. An
-upgrade deletes a claim that the chart created when the new values omit it. To
-keep such a claim, restore the persistence values that create it, together with
-`nameOverride`. Or first annotate the claim, so that Helm keeps it:
+The message of the hook warns when the claim that the chart creates exists and
+the new values omit it. It does so also when no Pod runs, for example while
+the Agent is suspended. An upgrade with these values deletes a claim that the
+chart created, also after you set `nameOverride` back. To keep such a claim,
+restore the persistence values that create it, together with `nameOverride`.
+Or first annotate the claim, so that Helm keeps it:
 
 ```bash
 kubectl annotate pvc cetirun-<name>-data -n cetirun-<name> helm.sh/resource-policy=keep
 ```
+
+The message can also tell how to replace the StatefulSet by hand and keep
+HOME. It does so when the running Pod keeps HOME in the claim that the new
+StatefulSet mounts, and the upgrade keeps that claim. An `emptyDir` HOME ends
+with its Pod.
 
 The hook does not protect a rename. Without `fullnameOverride`, a change of
 `nameOverride` can also change the name of the StatefulSet. The hook then

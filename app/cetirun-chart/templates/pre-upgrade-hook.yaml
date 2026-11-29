@@ -8,10 +8,11 @@ selector, volumeClaimTemplates, podManagementPolicy) and orphan-deletes the Stat
 so Helm can recreate it. Pods keep running as orphans and are re-adopted via label selector.
 A changed selector stops the hook before it deletes anything: a StatefulSet of the same
 name with another selector can adopt no orphaned Pod, and cannot create a Pod whose name
-an orphan still has. Its message tells how to replace the StatefulSet by hand only when
-the new one mounts the claim that holds HOME in the running Pod, as the Pod mounts it: an
-emptyDir HOME does not outlive its Pod, and Helm deletes a claim of the chart that the new
-values no longer create.
+an orphan still has. Its message warns when the claim that the chart creates exists and
+the new values no longer create it: Helm deletes that claim with the upgrade, also when no
+Pod mounts it. It tells how to replace the StatefulSet by hand only when the running Pod
+keeps HOME in the claim that the new one mounts, and the upgrade keeps that claim: an
+emptyDir HOME does not outlive its Pod.
 The hook finds the StatefulSet by its rendered name. It does not protect a rename: when the
 name changes, for example with nameOverride and no fullnameOverride, it finds none, and Helm
 replaces the old StatefulSet with one that has a new HOME claim.
@@ -50,6 +51,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     resourceNames: [{{ printf "%s-0" (include "cetirun.fullname" .) | quote }}]
+    verbs: ["get"]
+  # The claim that the chart creates: whether an upgrade would delete it, for a changed selector.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: [{{ printf "%s-data" (include "cetirun.fullname" .) | quote }}]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -236,23 +242,36 @@ spec:
                 echo "The selector of StatefulSet $STS_NAME cannot change: ${SELECTOR_CHANGED}${CHANGED}"
                 echo "A StatefulSet of this name with another selector could not take over the running Pod, nor create its"
                 echo "Pod while the old one keeps the name, so the StatefulSet stays as it is. Set nameOverride back."
-                # HOME outlives the running Pod only in a claim that the new StatefulSet mounts again. The Pod's own
-                # volume tells where it keeps HOME, also while a rollout to another template is not finished.
+                # Helm deletes the claim of the chart when the new values do not create it, also while no Pod mounts it,
+                # as at zero replicas, and also with the selector set back; but not a claim that it keeps.
+                DROPPED=""
+                if [ -n "$DROPPED_CLAIM" ]; then
+                  DROPPED=$(kubectl get pvc "$DROPPED_CLAIM" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.annotations.helm\.sh/resource-policy}')
+                fi
+                case "$DROPPED" in
+                  ""|"$DROPPED_CLAIM/keep") DROPPED="" ;;
+                  *)
+                    DROPPED=$DROPPED_CLAIM
+                    echo "The claim $DROPPED, which the chart creates, exists. The new values do not create it, so an upgrade"
+                    echo "with them deletes it, with its files, if this release created it. Before the upgrade runs again, set"
+                    echo "back the persistence values that create it too, or first keep the claim out of the deletions of Helm:"
+                    echo "kubectl annotate pvc $DROPPED -n $NS helm.sh/resource-policy=keep"
+                    ;;
+                esac
+                # HOME outlives the running Pod only in a claim that the new StatefulSet mounts again and the upgrade
+                # keeps. The Pod's own volume tells where it keeps HOME, also while a rollout to another template is not
+                # finished.
                 POD_HOME=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
                 CURRENT_CLAIM=${POD_HOME#*/}
                 if [ -z "$POD_HOME" ]; then
                   echo "No Pod ${STS_NAME}-0 runs, so the hook cannot tell where it kept HOME."
-                elif [ -n "$CURRENT_CLAIM" ] && [ "$CURRENT_CLAIM" = "$DROPPED_CLAIM" ]; then
-                  echo "HOME of the running Pod is in the claim $CURRENT_CLAIM, which the chart creates. The new values do not"
-                  echo "create it, so an upgrade with them deletes it, with its files, if this release created it. Before the"
-                  echo "upgrade runs again, set back the persistence values that create it too, or first keep the claim out of"
-                  echo "the deletions of Helm:"
-                  echo "kubectl annotate pvc $CURRENT_CLAIM -n $NS helm.sh/resource-policy=keep"
+                elif [ -n "$CURRENT_CLAIM" ] && [ "$CURRENT_CLAIM" = "$DROPPED" ]; then
+                  echo "HOME of the running Pod is in that claim."
                 elif [ -n "$CURRENT_CLAIM" ] && [ "$CURRENT_CLAIM" = "$EXPECT_CLAIM" ]; then
                   # The command is on a line of its own: without --cascade=orphan, the deletion would also delete the HOME
                   # claim when persistence.retainPolicy is Delete.
-                  echo "Or, before the upgrade, delete only the StatefulSet object, so that its HOME claim stays also with"
-                  echo "persistence.retainPolicy Delete:"
+                  echo "Or keep the new selector: before the upgrade, delete only the StatefulSet object, so that its HOME claim"
+                  echo "stays also with persistence.retainPolicy Delete:"
                   echo "kubectl delete statefulset $STS_NAME -n $NS --cascade=orphan"
                   echo "When it is gone, delete its Pod ${STS_NAME}-0."
                   echo "The new StatefulSet of the same name then mounts the same HOME claim, $CURRENT_CLAIM."
