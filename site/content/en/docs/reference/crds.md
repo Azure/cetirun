@@ -148,9 +148,9 @@ names in the status, not names that you derive from the alias.
 
 Use short DNS-label Agent names. Portal creation reserves `oauth2`, `api`,
 `internal`, `healthz`, `readyz`, `assets`, `portal`, `instances`, `admin`,
-`connections`, and `ui`. Direct CRD admission does not enforce that list. The
-controller rejects `ui`. Do not use the reserved names, and do not rely on
-schema acceptance to make routing safe.
+`connections`, `usage`, and `ui`. Direct CRD admission does not enforce that
+list. The controller rejects `ui`. Do not use the reserved names, and do not
+rely on schema acceptance to make routing safe.
 
 The operator resolves the Hermes and OpenClaw images and ports through the
 Harness interface. Their profiles need the `vibe` username. Custom uses a

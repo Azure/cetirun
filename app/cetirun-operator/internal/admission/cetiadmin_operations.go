@@ -176,7 +176,7 @@ func (h *CetiAdminHandler) cetiAdminCreate(ctx context.Context, request admissio
 	}
 	// Match Portal route reservations, not its owner-alias naming convention.
 	switch agent.Name {
-	case "oauth2", "api", "internal", "healthz", "readyz", "assets", "portal", "instances", "connections", "admin", "ui":
+	case "oauth2", "api", "internal", "healthz", "readyz", "assets", "portal", "instances", "connections", "usage", "admin", "ui":
 		return admission.Denied("instance name is reserved for a platform route")
 	}
 	if agent.Name == config.InstanceName || (config.MigrationSource != nil && agent.Name == config.MigrationSource.Agent.Name) {
