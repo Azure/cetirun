@@ -118,7 +118,12 @@ no line. Connections that the network policy drops, for example to a blocked
 address or port, have no line either.
 
 `SandboxEgressRefusals()` reads only the lines of the `ingress-mtls` container,
-because an Agent can print lines of the same form in its own containers. For
+because an Agent can print lines of the same form in its own containers. It
+names the Agent that had the namespace at the time of the connection, with the
+owner and the Team that the inventory recorded for it then. Each Agent has its
+namespace from its creation until its delete record or the creation of the
+next Agent of the namespace. A connection when no Agent that the inventory
+knows had the namespace keeps the Agent, the owner and the Team empty. For
 example, the refused names of the last day:
 
 ```kusto
@@ -248,7 +253,7 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
-| `CetiRunAgents` | `SandboxEgressRefusals()` | One connection that the egress proxy of a Sandbox Agent refused for a blocked host name, with the Agent, owner, Team, the name and the destination address |
+| `CetiRunAgents` | `SandboxEgressRefusals()` | One connection that the egress proxy of a Sandbox Agent refused for a blocked host name, with the Agent, owner and Team at the time, the name and the destination address |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |
 | `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](../infrastructure/#kubernetes-audit-events) of the cluster template |
 

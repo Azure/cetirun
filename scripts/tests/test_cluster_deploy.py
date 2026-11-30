@@ -722,11 +722,16 @@ class AdxScriptTests(unittest.TestCase):
         self.assertEqual(read - written, set())
         self.assertIn("ServerName = tostring(Body['server_name'])", function)
         self.assertIn("Destination = tostring(Body['destination'])", function)
-        # With the Agent, owner and Team that had the namespace when the proxy wrote the line.
-        self.assertIn("\n    AgentLogsWithOwner()\n", function)
-        columns = re.findall(r"^ {8}(\w+)(?: = .*)?,?$", function.split("| project\n", 1)[1], re.M)
-        self.assertEqual(columns, ["Timestamp", "Cluster", "Agent", "AgentUid", "Owner", "Team", "Namespace", "Pod",
-                                   "ServerName", "Destination"])
+        # With the Agent that had the namespace when the proxy wrote the line, within its lifetime only, and its owner
+        # and Team as the inventory recorded them then: AgentLogsWithOwner() gives every line of an Agent its newest
+        # owner and Team, and the first Agent of a namespace also the lines from before its creation.
+        self.assertIn('database("__LOGS_DATABASE__").AgentInventoryHistory()', function)
+        self.assertNotIn("AgentLogsWithOwner()", function)
+        self.assertIn("Timestamp >= todatetime(Lifetime['from'])", function)
+        self.assertIn("iff(Time <= Timestamp, ", function)
+        self.assertTrue(function.endswith(
+            "\n    | project Timestamp, Cluster, Agent, AgentUid, Owner, Team, Namespace, Pod, ServerName, Destination\n}"),
+            function[-200:])
 
 
 @unittest.skipUnless(shutil.which("bicep"), "Bicep CLI is required for compilation regression tests")
