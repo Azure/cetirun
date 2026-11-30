@@ -390,13 +390,22 @@ that it finds:
 | `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
 | `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
 | `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |
-| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget in the last 15 minutes. Off by default | `budgetRefusals` |
+| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX since the run before. Off by default | `budgetRefusals` |
 
-Each rule also has the values `enabled` and `interval`. The rule on node file
-systems reads `ContainerFsUsageBytes` and `ContainerFsLimitBytes`; without
-these metrics, it finds nothing. The alerter sends an alert again on each run
-while its condition holds, with the same `CorrelationID`. It sends nothing when
-the condition ends: a receiver can resolve an alert that stops arriving.
+Each rule also has the values `enabled` and `interval`. The chart creates the
+rules on volumes and on node file systems only while the collector keeps their
+metrics. These are `kubelet_volume_stats_available_bytes` and
+`kubelet_volume_stats_capacity_bytes`, and `container_fs_usage_bytes` and
+`container_fs_limit_bytes`.
+
+A record or a sample can take a few minutes to reach ADX. The rules on failed
+Agents, volumes, and node file systems use the newest record or sample of each
+object. They skip one that is older than two snapshot or scrape intervals and
+`alerter.ingestionDelay`. The delay is 10 minutes by default.
+
+The alerter sends an alert again on each run while its condition holds, with
+the same `CorrelationID`. It sends nothing when the condition ends: a receiver
+can resolve an alert that stops arriving.
 
 With `make deploy`, set the values of the rules under
 `platform.values.cetirun-observability.alerter.rules`. For example, to also

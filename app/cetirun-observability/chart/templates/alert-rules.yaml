@@ -3,13 +3,18 @@
 {{- $rules := .Values.alerter.rules -}}
 {{- $databases := .Values.adx.databases -}}
 {{- $cluster := .Values.clusterName | quote -}}
+{{- $delay := include "cetirun-observability.seconds" (dict "name" "alerter.ingestionDelay" "value" .Values.alerter.ingestionDelay) | int -}}
+{{- $fresh := add (mul 2 (int .Values.metrics.scrapeInterval)) $delay -}}
 {{- /*
 The rules on the state of the platform, beside cetirun-collection-health in
 alerter.yaml. Each query reads this cluster only, so that clusters can share a
 Kusto cluster, and returns one row for each thing that is wrong. A metric table
-that does not exist yet reads as empty, as in CollectionHealth(). The lines of
-the AI Gateway reach ADX about a minute after a call, so the windows over them
-end 2 minutes before the run.
+that does not exist yet reads as empty, as in CollectionHealth(), and the chart
+creates a metric rule only while the collector keeps its metrics. A rule that
+reads the newest sample of a series counts a sample of the last two scrape
+intervals and alerter.ingestionDelay: a sample can take that long to arrive.
+The lines of the AI Gateway reach ADX about a minute after a call, so the window
+of the rule on failures ends 2 minutes before the run.
 */}}
 {{- with $rules.gatewayFailures }}
 {{- if .enabled }}
@@ -46,13 +51,14 @@ end 2 minutes before the run.
 {{- if and .enabled $.Values.telemetry.enabled }}
 ---
 # One alert for each Agent in the phase Failed. The telemetry program writes
-# each Agent again at every snapshot, so an Agent without a record for two
-# snapshot intervals, as when the program stops, is left out.
+# each Agent again at every snapshot, and a record can take
+# alerter.ingestionDelay to arrive, so an Agent without a record for two
+# snapshot intervals and that delay, as when the program stops, is left out.
 {{- $snapshot := include "cetirun-observability.seconds" (dict "name" "telemetry.snapshotInterval" "value" $.Values.telemetry.snapshotInterval) | int }}
 {{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-failed-agents" "database" $databases.logs "interval" .interval) }}
   query: |
     AgentInventory()
-    | where Cluster == {{ $cluster }} and Phase == "Failed" and RecordTime > _endTime - {{ mul 2 $snapshot }}s
+    | where Cluster == {{ $cluster }} and Phase == "Failed" and RecordTime > _endTime - {{ add (mul 2 $snapshot) $delay }}s
     | project Title = strcat("CetiRun Agent ", AgentName, " failed on ", Cluster),
         Severity = 3,
         Summary = strcat("The Agent of ", Owner, iff(isempty(Team), "", strcat(" in the Team ", Team)), " is in the phase Failed. The conditions of its status name the reason."),
@@ -66,7 +72,7 @@ end 2 minutes before the run.
 {{- end }}
 {{- end }}
 {{- with $rules.fullVolumes }}
-{{- if .enabled }}
+{{- if and .enabled (include "cetirun-observability.keeps" (dict "context" $ "names" (list "kubelet_volume_stats_available_bytes" "kubelet_volume_stats_capacity_bytes"))) }}
 ---
 # One alert for each volume claim with too little free space, by the newest
 # values that the kubelet reports for the volumes that Pods mount.
@@ -75,7 +81,7 @@ end 2 minutes before the run.
     let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string) [];
     let newest = (T: (Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string)) {
         T
-        | where Cluster == {{ $cluster }} and Timestamp > _endTime - 10m
+        | where Cluster == {{ $cluster }} and Timestamp > _endTime - {{ $fresh }}s
         | summarize arg_max(Timestamp, Value) by Cluster, ClaimNamespace = tostring(Labels.namespace), Claim = tostring(Labels.persistentvolumeclaim)
     };
     let available = union isfuzzy=true none, KubeletVolumeStatsAvailableBytes;
@@ -95,7 +101,7 @@ end 2 minutes before the run.
 {{- end }}
 {{- end }}
 {{- with $rules.fullNodeFileSystems }}
-{{- if .enabled }}
+{{- if and .enabled (include "cetirun-observability.keeps" (dict "context" $ "names" (list "container_fs_usage_bytes" "container_fs_limit_bytes"))) }}
 ---
 # One alert for each file system of a node that is too full. The kubelet evicts
 # Pods from a node whose file system is nearly full. File systems below 1 GiB,
@@ -105,7 +111,7 @@ end 2 minutes before the run.
     let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string) [];
     let newest = (T: (Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string)) {
         T
-        | where Cluster == {{ $cluster }} and Timestamp > _endTime - 10m and tostring(Labels.id) == "/"
+        | where Cluster == {{ $cluster }} and Timestamp > _endTime - {{ $fresh }}s and tostring(Labels.id) == "/"
         | summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
     };
     let usage = union isfuzzy=true none, ContainerFsUsageBytes;
@@ -127,12 +133,16 @@ end 2 minutes before the run.
 {{- with $rules.budgetRefusals }}
 {{- if .enabled }}
 ---
-# One alert for each key whose calls the AI Gateway refused for a budget in the
-# interval: an Agent's key, or another key by its alias.
+# One alert for each key whose calls the AI Gateway refused for a budget: an
+# Agent's key, or another key by its alias. Each run reads the refusals that
+# reached ADX since the run before it, whatever the time of their call, so a
+# line that arrives late is read once, by the next run. A line that arrives
+# more than a day after its call is left out.
 {{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-budget-refusals" "database" $databases.logs "interval" .interval) }}
   query: |
     GatewayRequests()
-    | where Cluster == {{ $cluster }} and Timestamp between ((_startTime - 2m) .. (_endTime - 2m)) and isempty(CallOrigin) and isnotempty(BudgetEntityType)
+    | where Cluster == {{ $cluster }} and Timestamp > _startTime - 1d and isempty(CallOrigin) and isnotempty(BudgetEntityType)
+    | where ingestion_time() > _startTime and ingestion_time() <= _endTime
     | summarize Refused = count() by Cluster, Agent, AgentUid, Owner, Team, KeyAlias, BudgetEntityType
     | project Title = strcat("CetiRun AI Gateway key ", iff(isempty(Agent), KeyAlias, strcat("of the Agent ", Agent)), " reached its budget on ", Cluster),
         Severity = 4,

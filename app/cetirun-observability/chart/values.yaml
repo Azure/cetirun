@@ -186,6 +186,11 @@ alerter:
   # workload identity. It needs the Viewer role on the logs and metrics
   # databases, and no role on the others. Required with an endpoint.
   clientId: ""
+  # -- How long a record can take from the cluster to ADX, as a Go duration.
+  # The rules on failed Agents, volumes and node file systems also count a
+  # record or a sample that is this much older than the interval of its source.
+  # ADX-Mon usually ingests within two minutes.
+  ingestionDelay: 10m
   rules:
     collectionHealth:
       # -- Alert for each check of CollectionHealth() whose status is Failed
@@ -213,13 +218,17 @@ alerter:
       minimumCalls: 20
     failedAgents:
       # -- Alert for each Agent in the phase Failed. Needs the telemetry
-      # program, which writes the inventory.
+      # program, which writes the inventory. An Agent without a record for two
+      # snapshot intervals and ingestionDelay, as when the program stops, is
+      # left out.
       enabled: true
       # -- How often the query runs; at least 30s.
       interval: 5m
     fullVolumes:
       # -- Alert for each volume claim that is more than usedShare full, such as
-      # the HOME volume of an Agent.
+      # the HOME volume of an Agent. The chart creates the rule only while the
+      # collector keeps kubelet_volume_stats_available_bytes and
+      # kubelet_volume_stats_capacity_bytes.
       enabled: true
       # -- How often the query runs; at least 30s.
       interval: 5m
@@ -227,7 +236,8 @@ alerter:
       usedShare: 0.9
     fullNodeFileSystems:
       # -- Alert for each file system of a node, of at least 1 GiB, that is
-      # more than usedShare full. Needs the file system metrics of the nodes.
+      # more than usedShare full. The chart creates the rule only while the
+      # collector keeps container_fs_usage_bytes and container_fs_limit_bytes.
       enabled: true
       # -- How often the query runs; at least 30s.
       interval: 5m
@@ -235,11 +245,11 @@ alerter:
       usedShare: 0.85
     budgetRefusals:
       # -- Alert for each AI Gateway key, such as the key of an Agent, whose
-      # calls the AI Gateway refused for a budget during the interval. Off by
-      # default: a budget that runs out is not a fault of the platform.
+      # calls the AI Gateway refused for a budget. Each run reads the refusals
+      # that reached ADX since the run before it. Off by default: a budget
+      # that runs out is not a fault of the platform.
       enabled: false
-      # -- How often the query runs, and the period that each run reads; at
-      # least 30s.
+      # -- How often the query runs; at least 30s.
       interval: 15m
   nodeSelector: {}
   tolerations: []

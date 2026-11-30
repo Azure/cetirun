@@ -104,6 +104,7 @@ names the value to set.
 {{- fail "alerter.clientId must be the client ID of the managed identity that the alerter uses through workload identity" }}
 {{- end }}
 {{- $known := list "collectionHealth" "gatewayFailures" "failedAgents" "fullVolumes" "fullNodeFileSystems" "budgetRefusals" }}
+{{- $_ := include "cetirun-observability.seconds" (dict "name" "alerter.ingestionDelay" "value" .Values.alerter.ingestionDelay) }}
 {{- range $key, $rule := .Values.alerter.rules }}
 {{- if not (has $key $known) }}
 {{- fail (printf "alerter.rules.%s is not a rule of the chart: its rules are %s" $key (join ", " $known)) }}
@@ -145,6 +146,23 @@ Fails with the name of the value for any other duration.
 {{- $seconds = add $seconds (mul (atoi (regexFind "[0-9]+" $part)) (get (dict "s" 1 "m" 60 "h" 3600) (regexFind "[smh]" $part))) -}}
 {{- end -}}
 {{- $seconds -}}
+{{- end }}
+
+{{/*
+"true" when the collector keeps every metric of .names: a keep expression of
+the chart matches the name, and no drop expression does. A rule that reads a
+metric that the collector drops would never find anything.
+*/}}
+{{- define "cetirun-observability.keeps" -}}
+{{- $metrics := .context.Values.metrics -}}
+{{- $all := true -}}
+{{- range $name := .names -}}
+{{- $kept := false -}}
+{{- range $metrics.keep }}{{ if regexMatch . $name }}{{ $kept = true }}{{ end }}{{ end -}}
+{{- range $metrics.drop }}{{ if regexMatch . $name }}{{ $kept = false }}{{ end }}{{ end -}}
+{{- if not $kept }}{{ $all = false }}{{ end -}}
+{{- end -}}
+{{- if $all }}true{{ end -}}
 {{- end }}
 
 {{/*
