@@ -145,8 +145,9 @@
         Phase = tostring(Agent['phase']),
         Suspended = tobool(Agent['suspended']),
         // The monthly budget of the Agent's AI Gateway key, and whether the
-        // AI Gateway refuses the key. Earlier telemetry programs left both
-        // out, and the columns are then empty.
+        // AI Gateway blocks the key, as the operator confirmed it; KeyBlocked
+        // is empty while the operator knows of no key. Earlier telemetry
+        // programs left both out, and the columns are then empty.
         BudgetUSD = todecimal(Agent['budget_usd']),
         KeyBlocked = tobool(Agent['key_blocked']),
         Deleting = tobool(Agent['deleting']),
@@ -210,6 +211,9 @@
         PolicyName = tostring(Policy['name']),
         PolicyUid = tostring(Policy['uid']),
         Generation = tolong(Policy['generation']),
+        // The Accepted condition of this generation, empty until the operator
+        // has assessed it. Earlier telemetry programs wrote the condition as
+        // it was, also when it was of an earlier generation.
         Accepted = tostring(Policy['accepted']),
         // The budget and the access of the policy's Agents. Earlier telemetry
         // programs left them out, and the columns are then empty. An empty

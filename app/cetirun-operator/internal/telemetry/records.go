@@ -124,9 +124,10 @@ type Owner struct {
 // names the chart version and the image of its spec. The operator pins both
 // when it first reconciles the Agent, so they change when the Agent is
 // upgraded. BudgetUSD is the monthly budget of the Agent's AI Gateway key, as
-// the operator read it back, and KeyBlocked reports that the AI Gateway
-// refuses the key, for example while the Agent is suspended. The spend is left
-// out: it changes with every call, and the AI Gateway's request log has it.
+// the operator read it back. KeyBlocked reports whether the AI Gateway blocks
+// the key, as the operator last confirmed it, and is absent while the operator
+// knows of no key. The spend is left out: it changes with every call, and the
+// AI Gateway's request log has it.
 type AgentRecord struct {
 	Name         string `json:"name"`
 	UID          string `json:"uid"`
@@ -140,7 +141,7 @@ type AgentRecord struct {
 	Phase        string `json:"phase,omitempty"`
 	Suspended    bool   `json:"suspended,omitempty"`
 	BudgetUSD    string `json:"budget_usd,omitempty"`
-	KeyBlocked   bool   `json:"key_blocked,omitempty"`
+	KeyBlocked   *bool  `json:"key_blocked,omitempty"`
 	Owner        Owner  `json:"owner"`
 	Created      string `json:"created,omitempty"`
 	Deleting     bool   `json:"deleting,omitempty"`
@@ -158,7 +159,10 @@ type TeamRecord struct {
 // AgentPolicyRecord identifies an AgentPolicy revision, with the AI Gateway
 // access that it gives its Agents: their default and maximum monthly budget,
 // GitHub Copilot, the shared models, and the request limits of each key.
-// Earlier telemetry programs left the access out.
+// Accepted is the status of the Accepted condition of this generation, and is
+// empty until the operator has assessed the generation. Copilot is false when
+// the policy does not allow GitHub Copilot. Earlier telemetry programs left the
+// access out.
 type AgentPolicyRecord struct {
 	Name                    string            `json:"name"`
 	UID                     string            `json:"uid"`
@@ -166,7 +170,7 @@ type AgentPolicyRecord struct {
 	Accepted                string            `json:"accepted,omitempty"`
 	DefaultMonthlyBudgetUSD string            `json:"default_monthly_budget_usd,omitempty"`
 	MaxMonthlyBudgetUSD     string            `json:"max_monthly_budget_usd,omitempty"`
-	Copilot                 bool              `json:"copilot,omitempty"`
+	Copilot                 bool              `json:"copilot"`
 	SharedModels            []string          `json:"shared_models,omitempty"`
 	RateLimits              *RateLimitsRecord `json:"rate_limits,omitempty"`
 	Created                 string            `json:"created,omitempty"`
@@ -233,7 +237,7 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 	}
 	if gateway := agent.Status.AIGateway; gateway != nil {
 		record.BudgetUSD = gateway.BudgetUSD
-		record.KeyBlocked = gateway.Blocked
+		record.KeyBlocked = keyBlocked(gateway)
 	}
 	if record.Team == "" {
 		record.Team = agent.Spec.User.Team
@@ -242,6 +246,22 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 		record.Policy = policy.EffectivePolicyRef.Name
 	}
 	return record
+}
+
+// keyBlockedReason is the operator's AI Gateway reason for a key that it read
+// back blocked outside a CetiRun suspension or policy transition, for example
+// by an administrator. The operator sets it before it sets status.blocked.
+const keyBlockedReason = "KeyBlocked"
+
+// keyBlocked reports whether the AI Gateway blocks the Agent's key, as the
+// operator confirmed it, or nil while the operator knows of no key. A block
+// that the operator recorded and the AI Gateway has not applied yet is not one.
+func keyBlocked(gateway *api.AIGatewayStatus) *bool {
+	blocked := gateway.Blocked || gateway.Reason == keyBlockedReason
+	if !blocked && gateway.KeyID == "" && gateway.LastVerifiedTime == nil {
+		return nil
+	}
+	return &blocked
 }
 
 // TeamRecordOf returns the inventory record of a Team.
@@ -262,7 +282,7 @@ func AgentPolicyRecordOf(policy *api.AgentPolicy) *AgentPolicyRecord {
 		Name:       policy.Name,
 		UID:        string(policy.UID),
 		Generation: policy.Generation,
-		Accepted:   conditionStatus(policy.Status.Conditions, "Accepted"),
+		Accepted:   conditionStatusOf(policy.Status.Conditions, "Accepted", policy.Generation),
 		Copilot:    access.Copilot.Allowed,
 		Created:    timestamp(policy.CreationTimestamp),
 	}
@@ -403,6 +423,15 @@ func timestamp(value metav1.Time) string {
 
 func conditionStatus(conditions []metav1.Condition, kind string) string {
 	if condition := meta.FindStatusCondition(conditions, kind); condition != nil {
+		return string(condition.Status)
+	}
+	return ""
+}
+
+// conditionStatusOf returns the status of a condition for one generation of
+// its object, or empty while the condition is of another generation.
+func conditionStatusOf(conditions []metav1.Condition, kind string, generation int64) string {
+	if condition := meta.FindStatusCondition(conditions, kind); condition != nil && condition.ObservedGeneration == generation {
 		return string(condition.Status)
 	}
 	return ""

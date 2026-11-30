@@ -207,15 +207,18 @@ AgentInventory()
 ```
 
 A record also names the monthly budget of the Agent's AI Gateway key.
-`KeyBlocked` says whether the AI Gateway refuses the key, for example while
-the Agent is suspended. The spend is not in the inventory: `GatewayRequests()`
-has it.
+`KeyBlocked` says whether the AI Gateway blocks the key, as the operator
+confirmed it: for a suspension or a policy without models once the AI Gateway
+applied the block, or a block outside CetiRun. It is empty while the operator
+knows of no key. The spend is not in the inventory: `GatewayRequests()` has it.
 
 `AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
 Gateway access of its Agents. It names their default and maximum monthly
 budget, GitHub Copilot, the shared models, and the request limits of each key.
 Records from a telemetry program of CetiRun v0.2.2 or earlier have none of
-these fields. For example, each change of the budget of an Agent:
+these fields. `Accepted` is the condition of the recorded generation, and is
+empty until the operator has assessed that generation. For example, each change
+of the budget of an Agent:
 
 ```kusto
 AgentInventoryHistory()
