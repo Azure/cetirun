@@ -181,7 +181,7 @@ the series of its root cgroup:
 On Kubernetes 1.37, the kubelet reads the IO time and the sectors only of the
 partitions whose names start with `sd`, `vd`, `xvd` or `dm-`. For an NVMe
 partition, such as `nvme0n1p1`, the three counters stay at 0, also when the
-disk is busy, so a 0 does not mean that the disk is idle. The size and the use
+disk is busy. A 0 does not mean that the disk is idle. The size and the use
 of its file system are correct. The default node sizes of the cluster template,
 such as `Standard_D16s_v6`, attach their disks through NVMe.
 
