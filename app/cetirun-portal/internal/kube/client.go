@@ -191,8 +191,7 @@ func (c *Client) GetInstance(ctx context.Context, alias string) (*cetirunv1alpha
 
 // CreateInstance creates a new Agent CR.
 // instanceName is metadata.name; an empty value uses the caller's alias.
-// If gatewayToken or tailscaleAuthKey are non-empty, it pre-creates the
-// corresponding Secrets in the instance namespace before creating the CR.
+// Supplied credentials are initialized only after the CR reserves the name.
 func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, team, email, instanceName string, agent cetirunv1alpha1.HarnessSpec, gatewayToken, tailscaleAuthKey, model string, optional ...CreateInstanceOptions) (*cetirunv1alpha1.Agent, error) {
 	if instanceName == "" {
 		instanceName = alias
@@ -213,36 +212,6 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 	if len(optional) > 0 {
 		sandboxRef = optional[0].SandboxRef
 	}
-	ns := fmt.Sprintf("cetirun-%s", instanceName)
-	var createdNamespace *corev1.Namespace
-
-	// Pre-create secrets if provided. Once one is written, a failure after it
-	// names it as written.
-	written := []string{}
-	if gatewayToken != "" || tailscaleAuthKey != "" {
-		var err error
-		createdNamespace, err = c.createNamespace(ctx, ns, alias)
-		if err != nil {
-			return nil, fmt.Errorf("ensure namespace %s: %w", ns, err)
-		}
-	}
-	if gatewayToken != "" {
-		if err := c.createOrUpdateSecret(ctx, ns, "gateway-token", map[string][]byte{
-			"OPENCLAW_GATEWAY_TOKEN": []byte(gatewayToken),
-		}); err != nil {
-			return nil, fmt.Errorf("create gateway-token secret: %w", err)
-		}
-		written = append(written, FieldGatewayToken)
-	}
-	if tailscaleAuthKey != "" {
-		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
-			"TAILSCALE_AUTH_KEY": []byte(tailscaleAuthKey),
-		}); err != nil {
-			return nil, appliedIn(fmt.Errorf("create tailscale-auth secret: %w", err), written)
-		}
-		written = append(written, FieldTailscaleAuthKey)
-	}
-
 	instance := &cetirunv1alpha1.Agent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       instanceName,
@@ -285,13 +254,16 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 	if len(optional) > 0 && optional[0].ModelAccess != nil {
 		instance.Spec.ModelAccess = optional[0].ModelAccess.DeepCopy()
 	}
-	if err := c.client.Create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, appliedIn(err, written)
+	initialize := gatewayToken != "" || tailscaleAuthKey != ""
+	if initialize {
+		metav1.SetMetaDataAnnotation(&instance.ObjectMeta, cetirunv1alpha1.AnnotationInitializationPending, "true")
 	}
-	if createdNamespace != nil {
-		if err := c.bindCreatedNamespace(ctx, createdNamespace, instance); err != nil {
-			// The Agent exists: the caller gets it with the error.
-			return instance, &AppliedError{Err: fmt.Errorf("Agent created but namespace ownership could not be recorded; cleanup requires recovery: %w", err)}
+	if err := c.client.Create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
+		return nil, err
+	}
+	if initialize {
+		if err := c.initializeInstance(ctx, instance, gatewayToken, tailscaleAuthKey); err != nil {
+			return instance, &AppliedError{Err: fmt.Errorf("%w: %w", ErrInstanceInitializationFailed, err)}
 		}
 	}
 	return instance, nil
@@ -409,7 +381,15 @@ func (c *Client) createNamespace(ctx context.Context, ns, alias string) (*corev1
 	if !errors.IsNotFound(err) {
 		return nil, fmt.Errorf("get namespace %s: %w", ns, err)
 	}
-	nsObj = &corev1.Namespace{
+	nsObj = newInstanceNamespace(ns, alias)
+	if err := c.client.Create(ctx, nsObj); err != nil {
+		return nil, client.IgnoreAlreadyExists(err)
+	}
+	return nsObj, nil
+}
+
+func newInstanceNamespace(ns, alias string) *corev1.Namespace {
+	return &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: ns,
 			Labels: map[string]string{
@@ -418,10 +398,6 @@ func (c *Client) createNamespace(ctx context.Context, ns, alias string) (*corev1
 			},
 		},
 	}
-	if err := c.client.Create(ctx, nsObj); err != nil {
-		return nil, client.IgnoreAlreadyExists(err)
-	}
-	return nsObj, nil
 }
 
 func (c *Client) bindCreatedNamespace(ctx context.Context, created *corev1.Namespace, agent *cetirunv1alpha1.Agent) error {
@@ -624,10 +600,6 @@ func touchSecretAnnotation(instance *cetirunv1alpha1.Agent) {
 // this field itself because Portal passes the secret in as
 // secrets.existingSecret, which skips the chart's Secret template.
 func (c *Client) createOrUpdateSecret(ctx context.Context, ns, name string, data map[string][]byte) error {
-	labels := map[string]string{
-		"app.kubernetes.io/name":       "cetirun",
-		"app.kubernetes.io/managed-by": "cetirun-portal",
-	}
 	secret := &corev1.Secret{}
 	err := c.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, secret)
 	if err == nil {
@@ -650,11 +622,18 @@ func (c *Client) createOrUpdateSecret(ctx context.Context, ns, name string, data
 	if !errors.IsNotFound(err) {
 		return fmt.Errorf("get secret %s/%s: %w", ns, name, err)
 	}
-	secret = &corev1.Secret{
+	return c.createSecret(ctx, ns, name, data)
+}
+
+func (c *Client) createSecret(ctx context.Context, ns, name string, data map[string][]byte) error {
+	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns,
 			Name:      name,
-			Labels:    labels,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":       "cetirun",
+				"app.kubernetes.io/managed-by": "cetirun-portal",
+			},
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,

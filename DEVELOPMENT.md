@@ -662,6 +662,19 @@ go -C app/cetirun-portal test ./internal/... -count=1
 go -C app/cetirun-portal vet ./internal/...
 ```
 
+When an instance is created with supplied credentials, the Portal first creates
+the Agent with `cetirun.microsoft.com/initialization-pending`. The Operator waits
+until the Portal has created an owned namespace and the requested Secrets, then
+the Portal removes the marker. Creation never updates existing Secrets or adopts
+an existing namespace. Failed initialization leaves a Pending Agent that can be
+deleted before retrying; an unrelated existing namespace requires administrator
+resolution and is not removed by that cleanup.
+
+Deploy the matching Operator and admission handlers before the Portal to avoid
+initialization races during rollout. If an earlier Operator already started
+provisioning, the updated Operator restores the ordinary reconciliation and
+deletion lifecycle instead of using initialization-only cleanup.
+
 The lifecycle and configuration APIs of the Portal have API-server tests.
 Operator CI also runs them:
 

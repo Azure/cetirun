@@ -80,6 +80,16 @@ func TestPortalCreatedNamespaceBelongsToNewAgent(t *testing.T) {
 			}
 			c := newFakeClient(objects...)
 			agent, err := NewClient(c).CreateInstance(context.Background(), "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", "")
+			if existing {
+				if !apierrors.IsAlreadyExists(err) {
+					t.Fatalf("expected namespace conflict, got %v", err)
+				}
+				ns := &corev1.Namespace{}
+				if err := c.Get(context.Background(), client.ObjectKey{Name: "cetirun-example"}, ns); err != nil || len(ns.OwnerReferences) != 0 {
+					t.Fatalf("Portal changed an existing namespace: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,11 +100,7 @@ func TestPortalCreatedNamespaceBelongsToNewAgent(t *testing.T) {
 			if err := c.Get(context.Background(), client.ObjectKey{Name: "cetirun-example"}, ns); err != nil {
 				t.Fatal(err)
 			}
-			if existing {
-				if len(ns.OwnerReferences) != 0 {
-					t.Fatal("Portal adopted a pre-existing namespace")
-				}
-			} else if len(ns.OwnerReferences) != 1 || ns.OwnerReferences[0].UID != agent.UID ||
+			if len(ns.OwnerReferences) != 1 || ns.OwnerReferences[0].UID != agent.UID ||
 				ns.OwnerReferences[0].Name != agent.Name || ns.OwnerReferences[0].Kind != "Agent" || agent.UID == "" {
 				t.Fatal("new namespace is not bound to the actual Agent UID")
 			}

@@ -695,12 +695,16 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 	}
 	instance, err := h.Kube.CreateInstance(r.Context(), claims.Alias, claims.DisplayName, team, claims.Email, instanceName, agent, req.GatewayToken, req.TailscaleAuthKey, strings.TrimSpace(req.Model), options)
 	if err != nil {
-		// The Agent can exist although a step after its creation failed, and
-		// Secrets of the request can be written although the creation failed.
+		// Initialization may fail after the Agent has been created.
 		if instance != nil {
 			auditTarget(r, "", string(instance.UID))
 		}
 		auditWrites(r, err)
+		if errors.Is(err, kube.ErrInstanceInitializationFailed) {
+			slog.Error("Instance initialization failed", "name", instanceName, "error", err)
+			writeError(w, http.StatusInternalServerError, "initialization_failed", kube.ErrInstanceInitializationFailed.Error())
+			return
+		}
 		if kube.IsAlreadyExists(err) {
 			writeError(w, http.StatusConflict, "instance_exists",
 				"Instance already exists for user "+claims.Alias)

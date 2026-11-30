@@ -261,6 +261,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 		return ctrl.Result{}, fmt.Errorf("get Agent: %w", err)
 	}
+	if _, pending := instance.Annotations[cetirunv1alpha1.AnnotationInitializationPending]; pending {
+		return r.reconcileInstanceInitialization(ctx, instance)
+	}
 	// The phase stored when this reconcile started. Lifecycle events report
 	// transitions from it, so that the periodic full reconcile of an Agent
 	// at steady state records no events.

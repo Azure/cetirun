@@ -185,14 +185,27 @@ func (h *Handler) defaultAgent(ctx context.Context, request admission.Request) a
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	agent := object.(*api.Agent)
+	var previous *api.Agent
 	if old != nil {
-		previous := old.(*api.Agent)
+		previous = old.(*api.Agent)
+	}
+	if err := h.validateInitializationMarker(request, agent, previous); err != nil {
+		return admission.Denied(err.Error())
+	}
+	if previous != nil {
 		return h.reauthorizeAgent(ctx, request, agent, previous)
 	}
 	return h.defaultAgentCreation(ctx, request, agent)
 }
 
 func (h *Handler) validateAgent(ctx context.Context, request admission.Request, agent, old *api.Agent) admission.Response {
+	if err := h.validateInitializationMarker(request, agent, old); err != nil {
+		return admission.Denied(err.Error())
+	}
+	if old != nil && !sameAnnotation(agent, old, api.AnnotationInitializationPending) &&
+		rawChangesOnly(request, nil, []string{"managedFields"}, api.AnnotationInitializationPending) {
+		return admission.Allowed("authorized initialization completion metadata only")
+	}
 	// CetiAdmin already assigns this receipt to the Operator. Its exact metadata
 	// update must remain possible while a target's policy is held or unavailable.
 	if h.config.CetiAdmin != nil && request.Operation == admissionv1.Update && old != nil &&

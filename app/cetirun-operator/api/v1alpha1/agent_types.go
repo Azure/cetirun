@@ -821,6 +821,9 @@ const (
 // Finalizer name used by the operator.
 const Finalizer = "cetirun.microsoft.com/finalizer"
 
+// AnnotationInitializationPending holds provisioning until Portal credentials are persisted.
+const AnnotationInitializationPending = "cetirun.microsoft.com/initialization-pending"
+
 // Owner binding annotations are written only by trusted platform code from
 // verified Entra ID-token claims.
 const (
