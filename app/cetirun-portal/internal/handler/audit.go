@@ -8,10 +8,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -55,84 +57,171 @@ const (
 // GET, which the middleware does not record, so its handler writes the line.
 const auditCopilotSignInCompleted = "agent.copilot_signin.complete"
 
-// auditName says where the name of the object that a route changes comes from.
-type auditName int
+// NameSource says where the name of the object that a change route changes
+// comes from.
+type NameSource int
 
 const (
-	// nameFromHandler: the handler names the object once it knows it, for
+	// NameFromHandler: the handler names the object once it knows it, for
 	// example the Agent that a create request makes.
-	nameFromHandler auditName = iota
-	// nameFromPath: the {name} of the route.
-	nameFromPath
-	// nameFromID: the {id} of the route.
-	nameFromID
-	// nameFromAlias: the caller's alias, which names the Agent of the
+	NameFromHandler NameSource = iota
+	// NameFromPath: the {name} of the route.
+	NameFromPath
+	// NameFromID: the {id} of the route.
+	NameFromID
+	// NameFromAlias: the caller's alias, which names the Agent of the
 	// single-Agent routes /api/v1/instance*.
-	nameFromAlias
+	NameFromAlias
 )
 
-// auditRoute is a route that changes something: the action that names the
-// change, the kind of the object that it changes, and where its name comes
-// from.
-type auditRoute struct {
+// Change is what a route changes, for its audit line: the action that names
+// the change, the kind of the object that it changes, and where the name of
+// the object comes from. Queries of the audit lines select changes by their
+// actions, so an action stays stable.
+type Change struct {
 	action string
 	kind   string
-	name   auditName
+	name   NameSource
 }
 
-// auditRoutes are the change routes of internal/server, by their patterns.
-// The chat route POST /api/v1/instances/{name}/chat/v1/chat/completions sends
-// a message to an Agent; it changes nothing and has no line.
-var auditRoutes = map[string]auditRoute{
-	"POST /api/v1/instance":                                    {"agent.create", auditAgent, nameFromHandler},
-	"POST /api/v1/instances":                                   {"agent.create", auditAgent, nameFromHandler},
-	"PATCH /api/v1/instance":                                   {"agent.update", auditAgent, nameFromAlias},
-	"PATCH /api/v1/instances/{name}":                           {"agent.update", auditAgent, nameFromPath},
-	"DELETE /api/v1/instance":                                  {"agent.delete", auditAgent, nameFromAlias},
-	"DELETE /api/v1/instances/{name}":                          {"agent.delete", auditAgent, nameFromPath},
-	"POST /api/v1/instance/upgrade":                            {"agent.upgrade", auditAgent, nameFromAlias},
-	"POST /api/v1/instances/{name}/upgrade":                    {"agent.upgrade", auditAgent, nameFromPath},
-	"POST /api/v1/instance/restart":                            {"agent.restart", auditAgent, nameFromAlias},
-	"POST /api/v1/instances/{name}/restart":                    {"agent.restart", auditAgent, nameFromPath},
-	"POST /api/v1/instance/suspend":                            {"agent.suspend", auditAgent, nameFromAlias},
-	"POST /api/v1/instances/{name}/suspend":                    {"agent.suspend", auditAgent, nameFromPath},
-	"POST /api/v1/instance/resume":                             {"agent.resume", auditAgent, nameFromAlias},
-	"POST /api/v1/instances/{name}/resume":                     {"agent.resume", auditAgent, nameFromPath},
-	"PUT /api/v1/instances/{name}/registry-auth":               {"agent.registry_auth.put", auditAgent, nameFromPath},
-	"DELETE /api/v1/instances/{name}/registry-auth":            {"agent.registry_auth.delete", auditAgent, nameFromPath},
-	"POST /api/v1/instances/{name}/copilot/login":              {"agent.copilot_signin.start", auditAgent, nameFromPath},
-	"DELETE /api/v1/instances/{name}/copilot/login":            {"agent.copilot_signin.cancel", auditAgent, nameFromPath},
-	"POST /api/v1/instances/{name}/tool-identities":            {"agent.tool_identity.create", auditAgent, nameFromPath},
-	"POST /api/v1/instances/{name}/connection-bindings":        {"agent.connection_binding.create", auditAgent, nameFromPath},
-	"PUT /api/v1/instances/{name}/connection-bindings/{id}":    {"agent.connection_binding.update", auditAgent, nameFromPath},
-	"DELETE /api/v1/instances/{name}/connection-bindings/{id}": {"agent.connection_binding.delete", auditAgent, nameFromPath},
-	"POST /api/v1/connections/start":                           {"connection.start", auditConnection, nameFromHandler},
-	"POST /api/v1/connections/{id}/github/installation":        {"connection.github_installation", auditConnection, nameFromID},
-	"DELETE /api/v1/connections/{id}":                          {"connection.delete", auditConnection, nameFromID},
-	"POST /api/v1/connections/{id}/reconnect":                  {"connection.reconnect", auditConnection, nameFromID},
-	"POST /api/v1/admin/sandboxes":                             {"admin.sandbox.create", auditSandbox, nameFromHandler},
-	"PUT /api/v1/admin/sandboxes/{name}":                       {"admin.sandbox.update", auditSandbox, nameFromPath},
-	"DELETE /api/v1/admin/sandboxes/{name}":                    {"admin.sandbox.delete", auditSandbox, nameFromPath},
-	"POST /api/v1/admin/teams":                                 {"admin.team.create", auditTeam, nameFromHandler},
-	"PUT /api/v1/admin/teams/{name}":                           {"admin.team.update", auditTeam, nameFromPath},
-	"DELETE /api/v1/admin/teams/{name}":                        {"admin.team.delete", auditTeam, nameFromPath},
-	"POST /api/v1/admin/policies":                              {"admin.policy.create", auditAgentPolicy, nameFromHandler},
-	"PUT /api/v1/admin/policies/{name}":                        {"admin.policy.update", auditAgentPolicy, nameFromPath},
-	"DELETE /api/v1/admin/policies/{name}":                     {"admin.policy.delete", auditAgentPolicy, nameFromPath},
-	"PATCH /api/v1/admin/instances/{name}":                     {"admin.agent.update", auditAgent, nameFromPath},
-	"DELETE /api/v1/admin/instances/{name}":                    {"admin.agent.delete", auditAgent, nameFromPath},
+// AgentChange is a change of an Agent.
+func AgentChange(action string, name NameSource) Change {
+	return Change{action, auditAgent, name}
 }
 
-// auditRouteMux matches a request against the change routes. The middleware
-// uses it for a request that the Portal refused before it reached its route,
-// for example an administrator route of a user who is not an administrator.
-var auditRouteMux = func() *http.ServeMux {
-	mux := http.NewServeMux()
-	for pattern := range auditRoutes {
-		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
+// TeamChange is a change of a Team.
+func TeamChange(action string, name NameSource) Change {
+	return Change{action, auditTeam, name}
+}
+
+// AgentPolicyChange is a change of an Agent Policy.
+func AgentPolicyChange(action string, name NameSource) Change {
+	return Change{action, auditAgentPolicy, name}
+}
+
+// SandboxChange is a change of a Sandbox.
+func SandboxChange(action string, name NameSource) Change {
+	return Change{action, auditSandbox, name}
+}
+
+// ConnectionChange is a change of a connection of the user.
+func ConnectionChange(action string, name NameSource) Change {
+	return Change{action, auditConnection, name}
+}
+
+// APIMux registers the routes of the Portal API, which AuditChanges serves. A
+// route that can change something, one for POST, PUT, PATCH or DELETE or for
+// every method, is registered with HandleChange, which names its change, or
+// with HandleNoChange when it changes nothing. HandleFunc refuses such a
+// route, so that no change route is registered without its audit line.
+// Register every route before the mux serves requests.
+type APIMux struct {
+	mux    *http.ServeMux
+	routes *apiRoutes
+}
+
+// apiRoutes are the routes of an APIMux and of its subtrees that can change
+// something.
+type apiRoutes struct {
+	// changes are the changes of the change routes, by pattern.
+	changes map[string]Change
+	// noChanges are the patterns of the routes that change nothing.
+	noChanges map[string]bool
+	// matcher matches a request against the change routes. The middleware
+	// uses it for a request that the Portal refused before it reached its
+	// route, for example an administrator route of a user who is not an
+	// administrator.
+	matcher *http.ServeMux
+}
+
+// NewAPIMux returns an APIMux without routes.
+func NewAPIMux() *APIMux {
+	return &APIMux{mux: http.NewServeMux(), routes: &apiRoutes{
+		changes:   map[string]Change{},
+		noChanges: map[string]bool{},
+		matcher:   http.NewServeMux(),
+	}}
+}
+
+// HandleFunc registers a route that cannot change anything, such as a GET.
+func (m *APIMux) HandleFunc(pattern string, handler http.HandlerFunc) {
+	if canChange(pattern) {
+		panic(fmt.Sprintf("audit: %q can change something; register it with HandleChange or HandleNoChange", pattern))
 	}
-	return mux
-}()
+	m.mux.HandleFunc(pattern, handler)
+}
+
+// HandleChange registers a route that changes something, with the change that
+// its audit line names. Its method is POST, PUT, PATCH or DELETE.
+func (m *APIMux) HandleChange(pattern string, change Change, handler http.HandlerFunc) {
+	if !auditedMethod(patternMethod(pattern)) || change.action == "" {
+		panic(fmt.Sprintf("audit: the change route %q needs a POST, PUT, PATCH or DELETE method and an action", pattern))
+	}
+	m.mux.HandleFunc(pattern, handler)
+	m.routes.matcher.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
+	m.routes.changes[pattern] = change
+}
+
+// HandleNoChange registers a route whose method could change something, but
+// that changes nothing, such as the route that sends a chat message to an
+// Agent. It has no audit line.
+func (m *APIMux) HandleNoChange(pattern string, handler http.HandlerFunc) {
+	if !canChange(pattern) {
+		panic(fmt.Sprintf("audit: %q cannot change anything; register it with HandleFunc", pattern))
+	}
+	m.mux.HandleFunc(pattern, handler)
+	m.routes.noChanges[pattern] = true
+}
+
+// Subtree registers the routes under pattern, a path that ends in a slash, on
+// a mux of their own behind wrap, for example a check that only
+// administrators pass. Its change routes have their audit lines too, also
+// for a request that wrap refuses before the request reaches its route.
+func (m *APIMux) Subtree(pattern string, wrap func(http.Handler) http.Handler) *APIMux {
+	subtree := &APIMux{mux: http.NewServeMux(), routes: m.routes}
+	m.mux.Handle(pattern, wrap(subtree.mux))
+	return subtree
+}
+
+// Actions returns the audit action of each route of the mux and its subtrees
+// that can change something, by pattern. A route that HandleNoChange
+// registered has no action.
+func (m *APIMux) Actions() map[string]string {
+	actions := map[string]string{}
+	for pattern, change := range m.routes.changes {
+		actions[pattern] = change.action
+	}
+	for pattern := range m.routes.noChanges {
+		actions[pattern] = ""
+	}
+	return actions
+}
+
+// auditedMethod reports whether a request with the method can change
+// something: a POST, PUT, PATCH or DELETE.
+func auditedMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+// patternMethod returns the method of a ServeMux pattern, empty for a pattern
+// of every method.
+func patternMethod(pattern string) string {
+	if i := strings.IndexAny(pattern, " \t"); i >= 0 {
+		return pattern[:i]
+	}
+	return ""
+}
+
+// canChange reports whether a route can change something: one for POST, PUT,
+// PATCH or DELETE, or for every method.
+func canChange(pattern string) bool {
+	method := patternMethod(pattern)
+	return method == "" || auditedMethod(method)
+}
 
 // auditUncertainCodes are the error codes of the 503 answers that leave the
 // outcome of a coordinated configuration write unknown.
@@ -199,16 +288,16 @@ func requestFields(fields map[string]json.RawMessage, skip ...string) []string {
 	return names
 }
 
-// AuditChanges writes one audit line for each request that can change
-// something through the Portal: a POST, PUT, PATCH or DELETE of a change
-// route, also when the Portal refuses it. It runs inside the authentication
-// middleware, so the line names the signed-in user. A request that matches no
-// route changes nothing and has no line.
-func AuditChanges(next http.Handler) http.Handler {
+// AuditChanges serves the routes of api and writes one audit line for each
+// request that can change something through the Portal: a POST, PUT, PATCH
+// or DELETE of a change route, also when the Portal refuses it. It runs
+// inside the authentication middleware, so the line names the signed-in
+// user. A request that matches no change route changes nothing and has no
+// line.
+func AuditChanges(api *APIMux) http.Handler {
+	next, routes := api.mux, api.routes
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-		default:
+		if !auditedMethod(r.Method) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -217,25 +306,25 @@ func AuditChanges(next http.Handler) http.Handler {
 		response := &auditResponse{ResponseWriter: w}
 		completed := false
 		// Deferred: a handler that panics still gets its line.
-		defer func() { record.write(r, response, completed) }()
+		defer func() { record.write(r, response, completed, routes) }()
 		next.ServeHTTP(response, r)
 		completed = true
 	})
 }
 
-func (record *auditRecord) write(r *http.Request, response *auditResponse, completed bool) {
-	matched, route, ok := auditRouteOf(r)
+func (record *auditRecord) write(r *http.Request, response *auditResponse, completed bool, routes *apiRoutes) {
+	matched, change, ok := routes.match(r)
 	if !ok {
 		return
 	}
 	claims, _ := auth.ClaimsFromContext(r.Context())
-	target := auditObject{kind: route.kind}
-	switch route.name {
-	case nameFromPath:
+	target := auditObject{kind: change.kind}
+	switch change.name {
+	case NameFromPath:
 		target.name = matched.PathValue("name")
-	case nameFromID:
+	case NameFromID:
 		target.name = matched.PathValue("id")
-	case nameFromAlias:
+	case NameFromAlias:
 		target.name = claims.Alias
 	}
 	record.mu.Lock()
@@ -260,26 +349,26 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 		// The handler stopped with a panic, possibly after its write.
 		outcome = auditUnknown
 	}
-	writeAuditLine(r.Context(), auditLine{action: route.action, route: matched.Pattern, target: target,
+	writeAuditLine(r.Context(), auditLine{action: change.action, route: matched.Pattern, target: target,
 		fields: fields, status: status, outcome: outcome, errorCode: code})
 }
 
-// auditRouteOf returns the change route of a request, and the request as that
-// route matched it, with its path values. The innermost ServeMux that served
-// the request set its pattern.
-func auditRouteOf(r *http.Request) (*http.Request, auditRoute, bool) {
-	if route, ok := auditRoutes[r.Pattern]; ok {
-		return r, route, true
+// match returns the change route of a request, and the request as that route
+// matched it, with its path values. The innermost ServeMux that served the
+// request set its pattern.
+func (routes *apiRoutes) match(r *http.Request) (*http.Request, Change, bool) {
+	if change, ok := routes.changes[r.Pattern]; ok {
+		return r, change, true
 	}
 	if r.Pattern == "" {
 		// No route matched the request.
-		return nil, auditRoute{}, false
+		return nil, Change{}, false
 	}
 	// A middleware refused the request before a change route matched it.
 	matched := r.WithContext(r.Context())
-	auditRouteMux.ServeHTTP(&auditDiscard{header: http.Header{}}, matched)
-	route, ok := auditRoutes[matched.Pattern]
-	return matched, route, ok
+	routes.matcher.ServeHTTP(&auditDiscard{header: http.Header{}}, matched)
+	change, ok := routes.changes[matched.Pattern]
+	return matched, change, ok
 }
 
 func auditOutcome(status int, code string) string {

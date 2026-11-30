@@ -10,8 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -435,28 +433,38 @@ func auditedServer() *http.ServeMux {
 		handler.NewToolConnectionsHandler(nil, "http://broker.example.com", "https://portal.example.com"))
 }
 
-// Every POST, PUT, PATCH and DELETE route of New writes one audit line through
-// the middleware, with the pattern of the route that served it, also when the
-// handler refuses the request.
+// Every route of the Portal API that can change something names the action of
+// its audit line, or is registered as changing nothing: the mux of the API
+// refuses it otherwise, so New cannot build it. Each change route writes one
+// line through the middleware, with the pattern of the route that served it,
+// also when the handler refuses the request.
 func TestEveryChangeRouteWritesOneAuditLine(t *testing.T) {
-	source, err := os.ReadFile("server.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Not changes of a signed-in user: a chat message, and the OAuth callback
-	// of a connection, which the provider sends outside the Portal's sign-in.
-	notChanges := []string{"POST /api/v1/instances/{name}/chat/v1/chat/completions", "POST /api/v1/connections/callback"}
-	var changes []string
-	for _, match := range regexp.MustCompile(`HandleFunc\("((?:POST|PUT|PATCH|DELETE) [^"]+)"`).FindAllStringSubmatch(string(source), -1) {
-		if !slices.Contains(notChanges, match[1]) {
-			changes = append(changes, match[1])
+	// A chat message is not a change.
+	const chat = "POST /api/v1/instances/{name}/chat/v1/chat/completions"
+	api := newAPI(&handler.InstanceHandler{}, &handler.MeHandler{}, &handler.AdminTeamHandler{}, &handler.AdminInstanceHandler{},
+		&handler.AdminPolicyHandler{}, auth.RequireAdmin(), handler.NewToolConnectionsHandler(nil, "http://broker.example.com", "https://portal.example.com"))
+	changes, noChanges := map[string]string{}, []string{}
+	for pattern, action := range api.Actions() {
+		if action == "" {
+			noChanges = append(noChanges, pattern)
+			continue
+		}
+		changes[pattern] = action
+		if auditActions[pattern] == "" {
+			t.Errorf("%s: a change route with the action %q, which the test does not expect", pattern, action)
 		}
 	}
-	if got, want := slices.Sorted(slices.Values(changes)), slices.Sorted(maps.Keys(auditActions)); !slices.Equal(got, want) {
-		t.Fatalf("change routes of server.go = %v, want %v", got, want)
+	for pattern, action := range auditActions {
+		if changes[pattern] != action {
+			t.Errorf("%s: action %q, want %q", pattern, changes[pattern], action)
+		}
+	}
+	slices.Sort(noChanges)
+	if !slices.Equal(noChanges, []string{chat}) {
+		t.Errorf("routes that change nothing = %v, want %v", noChanges, []string{chat})
 	}
 	mux := auditedServer()
-	for _, pattern := range append(changes, notChanges[0]) {
+	for _, pattern := range append(slices.Sorted(maps.Keys(changes)), chat) {
 		logs := captureServerLogs(t)
 		method, path, _ := strings.Cut(pattern, " ")
 		path = strings.NewReplacer("{name}", "alice-research", "{id}", "connection-1").Replace(path)
@@ -466,7 +474,7 @@ func TestEveryChangeRouteWritesOneAuditLine(t *testing.T) {
 		response := httptest.NewRecorder()
 		mux.ServeHTTP(response, request)
 		lines := auditLines(t, logs)
-		if pattern == notChanges[0] {
+		if pattern == chat {
 			if len(lines) != 0 {
 				t.Errorf("%s: a chat request is not a change: %+v", pattern, lines)
 			}

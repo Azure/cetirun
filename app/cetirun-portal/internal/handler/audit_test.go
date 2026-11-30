@@ -94,13 +94,11 @@ func oneAuditEntry(t *testing.T, logs *bytes.Buffer) auditEntry {
 
 // audited serves requests the way internal/server does: the authentication
 // middleware, here a stand-in that attaches claims, then AuditChanges, then
-// a ServeMux with the routes.
-func audited(claims auth.Claims, routes map[string]http.HandlerFunc) http.Handler {
-	mux := http.NewServeMux()
-	for pattern, serve := range routes {
-		mux.HandleFunc(pattern, serve)
-	}
-	changes := AuditChanges(mux)
+// the routes that register adds to an APIMux.
+func audited(claims auth.Claims, register func(api *APIMux)) http.Handler {
+	api := NewAPIMux()
+	register(api)
+	changes := AuditChanges(api)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		changes.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), claims)))
 	})
@@ -122,7 +120,9 @@ func ownerClaims() auth.Claims {
 func TestAuditOwnerAgentUpdateRecordsTheNamesOfItsFields(t *testing.T) {
 	logs := captureLogs(t)
 	h := customManagementHandler(customManagementInstance())
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{"PATCH /api/v1/instances/{name}": h.UpdateInstanceByName})
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleChange("PATCH /api/v1/instances/{name}", AgentChange("agent.update", NameFromPath), h.UpdateInstanceByName)
+	})
 	w := serveAudited(server, http.MethodPatch, "/api/v1/instances/alice",
 		`{"uid":"agent-alice","resourceVersion":"1","displayName":"Synthetic display","model":"synthetic-model"}`)
 	if w.Code != http.StatusOK {
@@ -164,7 +164,9 @@ func TestAuditAdminPolicyUpdateRecordsOnlyTheChangedSpecFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := audited(auth.Claims{Alias: "administrator", TenantID: managementTenant, ObjectID: "33333333-3333-3333-3333-333333333333", IsAdmin: true},
-		map[string]http.HandlerFunc{"PUT /api/v1/admin/policies/{name}": h.UpdatePolicy})
+		func(api *APIMux) {
+			api.HandleChange("PUT /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.update", NameFromPath), h.UpdatePolicy)
+		})
 	// The PUT body carries every field; only the agent types change.
 	req := validPolicyRequest()
 	req.Name, req.UID, req.ResourceVersion = "", string(current.UID), current.ResourceVersion
@@ -202,7 +204,9 @@ func TestAuditAdminPolicyUpdateRecordsOnlyTheChangedSpecFields(t *testing.T) {
 func TestAuditRefusedChangeRecordsTheErrorCodeAndNotTheMessage(t *testing.T) {
 	logs := captureLogs(t)
 	h := customManagementHandler(customManagementInstance())
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{"PATCH /api/v1/instances/{name}": h.UpdateInstanceByName})
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleChange("PATCH /api/v1/instances/{name}", AgentChange("agent.update", NameFromPath), h.UpdateInstanceByName)
+	})
 	w := serveAudited(server, http.MethodPatch, "/api/v1/instances/alice", `{"uid":"old-uid","resourceVersion":"1","displayName":"Synthetic display"}`)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale update: %d %s", w.Code, w.Body.String())
@@ -245,8 +249,9 @@ func TestAuditOutcomesFollowTheStatusAndTheUncertainWrites(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			server := audited(auth.Claims{Alias: "administrator", IsAdmin: true},
-				map[string]http.HandlerFunc{"DELETE /api/v1/admin/policies/{name}": tc.serve})
+			server := audited(auth.Claims{Alias: "administrator", IsAdmin: true}, func(api *APIMux) {
+				api.HandleChange("DELETE /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.delete", NameFromPath), tc.serve)
+			})
 			serveAudited(server, http.MethodDelete, "/api/v1/admin/policies/standard", `{}`)
 			entry := oneAuditEntry(t, logs)
 			if entry.Status != tc.status || entry.Outcome != tc.outcome || entry.ErrorCode != tc.code ||
@@ -263,7 +268,9 @@ func TestAuditOutcomesFollowTheStatusAndTheUncertainWrites(t *testing.T) {
 func TestAuditCreateRecordsTheNewAgent(t *testing.T) {
 	logs := captureLogs(t)
 	h := customManagementHandler()
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{"POST /api/v1/instances": h.CreateInstance})
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleChange("POST /api/v1/instances", AgentChange("agent.create", NameFromHandler), h.CreateInstance)
+	})
 	w := serveAudited(server, http.MethodPost, "/api/v1/instances",
 		`{"instanceName":"research","agent":{"type":"custom","image":"`+managementImage+`","username":"assistant"},"displayName":"Research Assistant","team":"aks"}`)
 	if w.Code != http.StatusCreated {
@@ -294,9 +301,9 @@ func TestAuditCreateRecordsTheNewAgent(t *testing.T) {
 func TestAuditLegacyRoutesNameTheCallersAgent(t *testing.T) {
 	logs := captureLogs(t)
 	h := customManagementHandler(customManagementInstance())
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{
-		"PATCH /api/v1/instance":        h.UpdateInstance,
-		"POST /api/v1/instance/restart": h.RestartInstance,
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleChange("PATCH /api/v1/instance", AgentChange("agent.update", NameFromAlias), h.UpdateInstance)
+		api.HandleChange("POST /api/v1/instance/restart", AgentChange("agent.restart", NameFromAlias), h.RestartInstance)
 	})
 	if w := serveAudited(server, http.MethodPatch, "/api/v1/instance", `{"uid":"agent-alice","resourceVersion":"1","displayName":"Renamed"}`); w.Code != http.StatusOK {
 		t.Fatalf("legacy update: %d %s", w.Code, w.Body.String())
@@ -322,9 +329,9 @@ func TestAuditSkipsReadsChatAndUnknownRoutes(t *testing.T) {
 	chat := func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"id": "chat"})
 	}
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{
-		"GET /api/v1/instances/{name}":                           h.GetInstanceByName,
-		"POST /api/v1/instances/{name}/chat/v1/chat/completions": chat,
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleFunc("GET /api/v1/instances/{name}", h.GetInstanceByName)
+		api.HandleNoChange("POST /api/v1/instances/{name}/chat/v1/chat/completions", chat)
 	})
 	for _, request := range []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/instances/alice"},
@@ -352,8 +359,8 @@ func TestAuditResponseKeepsFlushesAndDeadlinesOfAStream(t *testing.T) {
 		<-release
 		_, _ = io.WriteString(w, "data: second\n\n")
 	}
-	server := httptest.NewServer(audited(ownerClaims(), map[string]http.HandlerFunc{
-		"POST /api/v1/instances/{name}/chat/v1/chat/completions": stream,
+	server := httptest.NewServer(audited(ownerClaims(), func(api *APIMux) {
+		api.HandleNoChange("POST /api/v1/instances/{name}/chat/v1/chat/completions", stream)
 	}))
 	defer server.Close()
 	// The handler holds the rest of the stream until the first chunk arrived:
@@ -397,12 +404,12 @@ func TestAuditCopilotSignInCompletionWritesItsOwnLine(t *testing.T) {
 	f.gh.answers = []map[string]any{{"access_token": "gho_alice"}}
 	f.clock = f.clock.Add(6 * time.Second)
 	// The poll as the Portal routes it: a GET, which the middleware skips.
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/instances/{name}/copilot/login", f.h.PollCopilotLogin)
+	api := NewAPIMux()
+	api.HandleFunc("GET /api/v1/instances/{name}/copilot/login", f.h.PollCopilotLogin)
 	poll := func() CopilotLoginResponse {
 		r := withClaims(httptest.NewRequest(http.MethodGet, "/api/v1/instances/alice-gw/copilot/login", nil), "alice", "Alice Example", "alice@example.com")
 		w := httptest.NewRecorder()
-		AuditChanges(mux).ServeHTTP(w, r)
+		AuditChanges(api).ServeHTTP(w, r)
 		var resp CopilotLoginResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("decode %s: %v", w.Body.String(), err)
@@ -434,8 +441,9 @@ func TestAuditCopilotSignInCompletionWritesItsOwnLine(t *testing.T) {
 
 func TestAuditHandlerThatPanicsStillGetsItsLine(t *testing.T) {
 	logs := captureLogs(t)
-	server := audited(ownerClaims(), map[string]http.HandlerFunc{
-		"POST /api/v1/instances/{name}/restart": func(http.ResponseWriter, *http.Request) { panic("synthetic handler failure") },
+	server := audited(ownerClaims(), func(api *APIMux) {
+		api.HandleChange("POST /api/v1/instances/{name}/restart", AgentChange("agent.restart", NameFromPath),
+			func(http.ResponseWriter, *http.Request) { panic("synthetic handler failure") })
 	})
 	func() {
 		defer func() {
@@ -447,6 +455,99 @@ func TestAuditHandlerThatPanicsStillGetsItsLine(t *testing.T) {
 	}()
 	if entry := oneAuditEntry(t, logs); entry.Action != "agent.restart" || entry.Status != 0 || entry.Outcome != "unknown" {
 		t.Fatalf("unexpected audit line of a handler that panicked: %s", entry.raw)
+	}
+}
+
+// A route that can change something, by its method, is registered with the
+// change that its audit line names, or as changing nothing. The APIMux
+// refuses it otherwise, so a change route cannot be registered without its
+// line.
+func TestAPIMuxRefusesAChangeRouteWithoutItsLine(t *testing.T) {
+	serve := func(http.ResponseWriter, *http.Request) {}
+	change := AgentChange("agent.example", NameFromPath)
+	accepted := func(register func(api *APIMux)) (ok bool) {
+		defer func() { ok = recover() == nil }()
+		register(NewAPIMux())
+		return true
+	}
+	for _, tc := range []struct {
+		pattern string
+		// Whether HandleFunc, HandleChange and HandleNoChange accept it.
+		plain, change, noChange bool
+	}{
+		{"GET /api/v1/example", true, false, false},
+		{"HEAD /api/v1/example", true, false, false},
+		{"OPTIONS /api/v1/example", true, false, false},
+		{"POST /api/v1/example", false, true, true},
+		{"PUT /api/v1/example", false, true, true},
+		{"PATCH /api/v1/example", false, true, true},
+		{"DELETE /api/v1/example", false, true, true},
+		{"POST\t/api/v1/example", false, true, true},
+		// A route for every method.
+		{"/api/v1/example", false, false, true},
+	} {
+		if got := accepted(func(api *APIMux) { api.HandleFunc(tc.pattern, serve) }); got != tc.plain {
+			t.Errorf("HandleFunc(%q) accepted %v, want %v", tc.pattern, got, tc.plain)
+		}
+		if got := accepted(func(api *APIMux) { api.HandleChange(tc.pattern, change, serve) }); got != tc.change {
+			t.Errorf("HandleChange(%q) accepted %v, want %v", tc.pattern, got, tc.change)
+		}
+		if got := accepted(func(api *APIMux) { api.HandleNoChange(tc.pattern, serve) }); got != tc.noChange {
+			t.Errorf("HandleNoChange(%q) accepted %v, want %v", tc.pattern, got, tc.noChange)
+		}
+	}
+	if accepted(func(api *APIMux) { api.HandleChange("POST /api/v1/example", Change{}, serve) }) {
+		t.Error("HandleChange accepted a change without an action")
+	}
+	if accepted(func(api *APIMux) {
+		api.Subtree("/api/v1/admin/", func(next http.Handler) http.Handler { return next }).HandleFunc("DELETE /api/v1/admin/example", serve)
+	}) {
+		t.Error("a subtree accepted a change route without its line")
+	}
+}
+
+// The change routes of a subtree have their lines too, also for a request
+// that the middleware of the subtree refuses before the request reaches its
+// route: the audit middleware matches the request against the change routes
+// that the muxes registered.
+func TestAuditSubtreeRecordsAChangeThatItsMiddlewareRefused(t *testing.T) {
+	logs := captureLogs(t)
+	refuse := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusForbidden, "forbidden_admin", "Administrator access required")
+		})
+	}
+	serve := func(http.ResponseWriter, *http.Request) {}
+	var root *APIMux
+	server := audited(ownerClaims(), func(api *APIMux) {
+		root = api
+		api.HandleNoChange("POST /api/v1/instances/{name}/chat/v1/chat/completions", serve)
+		admin := api.Subtree("/api/v1/admin/", refuse)
+		admin.HandleFunc("GET /api/v1/admin/policies/{name}", serve)
+		admin.HandleChange("PUT /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.update", NameFromPath), serve)
+	})
+	if w := serveAudited(server, http.MethodPut, "/api/v1/admin/policies/standard", `{}`); w.Code != http.StatusForbidden {
+		t.Fatalf("refused update: %d %s", w.Code, w.Body.String())
+	}
+	entry := oneAuditEntry(t, logs)
+	if entry.Action != "admin.policy.update" || entry.Route != "PUT /api/v1/admin/policies/{name}" ||
+		entry.Target.Kind != "AgentPolicy" || entry.Target.Name != "standard" ||
+		entry.Status != http.StatusForbidden || entry.Outcome != "rejected" || entry.ErrorCode != "forbidden_admin" {
+		t.Fatalf("unexpected audit line: %s", entry.raw)
+	}
+	// A refused request that matches no change route changes nothing.
+	logs.Reset()
+	serveAudited(server, http.MethodPost, "/api/v1/admin/unknown", `{}`)
+	serveAudited(server, http.MethodGet, "/api/v1/admin/policies/standard", "")
+	if entries := auditEntries(t, logs); len(entries) != 0 {
+		t.Fatalf("unexpected audit lines: %s", logs.String())
+	}
+	// The routes that can change something, of the subtree too.
+	if got, want := root.Actions(), map[string]string{
+		"PUT /api/v1/admin/policies/{name}":                      "admin.policy.update",
+		"POST /api/v1/instances/{name}/chat/v1/chat/completions": "",
+	}; !maps.Equal(got, want) {
+		t.Fatalf("Actions() = %v, want %v", got, want)
 	}
 }
 

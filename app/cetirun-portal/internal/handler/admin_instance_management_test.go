@@ -120,9 +120,9 @@ func TestAdminAgentAuditRecordsFieldsWithoutValues(t *testing.T) {
 	instance.Spec.Agent.Type = api.AgentTypeCustom
 	h := adminManagementHandler(newGatewayFakeClient(instance))
 	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
-	server := audited(auth.Claims{Alias: "administrator", Subject: "admin-subject", IsAdmin: true}, map[string]http.HandlerFunc{
-		"PATCH /api/v1/admin/instances/{name}":  h.UpdateInstance,
-		"DELETE /api/v1/admin/instances/{name}": h.DeleteInstance,
+	server := audited(auth.Claims{Alias: "administrator", Subject: "admin-subject", IsAdmin: true}, func(api *APIMux) {
+		api.HandleChange("PATCH /api/v1/admin/instances/{name}", AgentChange("admin.agent.update", NameFromPath), h.UpdateInstance)
+		api.HandleChange("DELETE /api/v1/admin/instances/{name}", AgentChange("admin.agent.delete", NameFromPath), h.DeleteInstance)
 	})
 	w := serveAudited(server, http.MethodPatch, "/api/v1/admin/instances/alice",
 		`{"uid":"foreign-agent-uid","resourceVersion":"7","displayName":"Synthetic audit display","agent":{"image":"`+managementImage+`","port":43210}}`)
