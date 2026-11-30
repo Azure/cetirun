@@ -51,7 +51,7 @@ var agentUIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 const usageQuery = `declare query_parameters(cluster: string, fromDay: datetime, toDay: datetime, groupBy: string,
     scopeAll: bool = false, scopeUser: string = "", scopeAgents: string = "",
     teamFilter: string = "", userFilter: string = "", agentFilter: string = "", modelFilter: string = "",
-    pageOffset: long = 0, pageSize: long = 100, maxGroups: long = 1000);
+    copilotFilter: string = "", pageOffset: long = 0, pageSize: long = 100, maxGroups: long = 1000);
 let scopeAgentUids = iff(isempty(scopeAgents), dynamic([]), split(scopeAgents, ","));
 let matching = GatewayDailyUsageV2
     | where Cluster == cluster and Day >= fromDay and Day < toDay and CallOrigin != "health_check"
@@ -59,7 +59,8 @@ let matching = GatewayDailyUsageV2
     | where isempty(teamFilter) or Team == teamFilter
     | where isempty(userFilter) or UserId == userFilter
     | where isempty(agentFilter) or AgentUid == agentFilter
-    | where isempty(modelFilter) or Model == modelFilter;
+    | where isempty(modelFilter) or Model == modelFilter
+    | where isempty(copilotFilter) or CopilotRoute == tobool(copilotFilter);
 let groups = materialize(matching
     | extend Key = case(
         groupBy == "agent", AgentUid,
@@ -155,6 +156,9 @@ type Filter struct {
 	User  string `json:"user,omitempty"`
 	Agent string `json:"agent,omitempty"`
 	Model string `json:"model,omitempty"`
+	// Copilot keeps the rows of the owners' GitHub Copilot routes when true,
+	// and the other rows when false. Nil keeps both.
+	Copilot *bool `json:"copilot,omitempty"`
 }
 
 // Request asks for the totals of the rows in a scope and a period that
@@ -256,8 +260,10 @@ type Gap struct {
 	Reasons []string  `json:"reasons"`
 }
 
-// Coverage tells which times of a period the collection covered: zero usage
-// means no calls only for such times.
+// Coverage tells which times of a period the collection covered. In a
+// covered time, zero usage means that no calls were recorded and no
+// heartbeat gap was detected: a line lost between two heartbeats that
+// arrived leaves no gap.
 type Coverage struct {
 	// CoveredUntil ends the covered time of the period. It is null when no
 	// time of the period is covered.
@@ -267,8 +273,9 @@ type Coverage struct {
 	Gaps     []Gap `json:"gaps"`
 	GapCount int64 `json:"gapCount"`
 	// IncompleteDays are the days whose usage may be incomplete: a gap, or a
-	// time after CoveredUntil that has passed. Today is in it only with a
-	// gap, or when it has no covered time.
+	// time after CoveredUntil that has passed. Today is in it with a gap,
+	// without covered time, or when its covered time ends more than
+	// TailGrace before now.
 	IncompleteDays []string `json:"incompleteDays"`
 }
 
@@ -359,21 +366,26 @@ func (r *Report) Usage(ctx context.Context, request Request) (*Result, error) {
 	if cached, ok := r.cache.get(key); ok {
 		return cached.(*Result).clone(), nil
 	}
+	copilotFilter := ""
+	if request.Filter.Copilot != nil {
+		copilotFilter = strconv.FormatBool(*request.Filter.Copilot)
+	}
 	tables, err := r.querier.Query(ctx, usageQuery, map[string]string{
-		"cluster":     r.settings.Cluster,
-		"fromDay":     formatTime(request.Period.From),
-		"toDay":       formatTime(request.Period.To),
-		"groupBy":     string(request.GroupBy),
-		"scopeAll":    strconv.FormatBool(request.Scope.All),
-		"scopeUser":   userID,
-		"scopeAgents": strings.Join(agentUIDs, ","),
-		"teamFilter":  request.Filter.Team,
-		"userFilter":  request.Filter.User,
-		"agentFilter": request.Filter.Agent,
-		"modelFilter": request.Filter.Model,
-		"pageOffset":  strconv.Itoa((page - 1) * pageSize),
-		"pageSize":    strconv.Itoa(pageSize),
-		"maxGroups":   strconv.Itoa(maxGroups),
+		"cluster":       r.settings.Cluster,
+		"fromDay":       formatTime(request.Period.From),
+		"toDay":         formatTime(request.Period.To),
+		"groupBy":       string(request.GroupBy),
+		"scopeAll":      strconv.FormatBool(request.Scope.All),
+		"scopeUser":     userID,
+		"scopeAgents":   strings.Join(agentUIDs, ","),
+		"teamFilter":    request.Filter.Team,
+		"userFilter":    request.Filter.User,
+		"agentFilter":   request.Filter.Agent,
+		"modelFilter":   request.Filter.Model,
+		"copilotFilter": copilotFilter,
+		"pageOffset":    strconv.Itoa((page - 1) * pageSize),
+		"pageSize":      strconv.Itoa(pageSize),
+		"maxGroups":     strconv.Itoa(maxGroups),
 	})
 	if err != nil {
 		return nil, err
@@ -499,23 +511,30 @@ func (r *Report) Coverage(ctx context.Context, period Period, now time.Time) (*C
 	}
 	today := startOfDay(now)
 	for day := period.From; day.Before(period.To); day = day.AddDate(0, 0, 1) {
-		if rows.gapDays[day] || !coveredDay(day, today, coverage.CoveredUntil) {
+		if rows.gapDays[day] || !coveredDay(day, today, now, coverage.CoveredUntil) {
 			coverage.IncompleteDays = append(coverage.IncompleteDays, day.Format(dayLayout))
 		}
 	}
 	return coverage, nil
 }
 
+// TailGrace is how far the covered time can end before now while the
+// collection works: an interval is judged with the heartbeats of the next
+// one, they arrive about a minute later, and the Portal keeps the coverage
+// for up to 5 minutes. A longer unobserved tail makes today incomplete.
+const TailGrace = 20 * time.Minute
+
 // coveredDay reports whether the coverage reaches the end of a day: a day
-// that has passed needs coverage to its end, and today some covered time.
-func coveredDay(day, today time.Time, coveredUntil *time.Time) bool {
+// that has passed needs coverage to its end, and today coverage up to
+// TailGrace before now.
+func coveredDay(day, today, now time.Time, coveredUntil *time.Time) bool {
 	switch {
 	case coveredUntil == nil || !day.Before(*coveredUntil):
 		return false
 	case day.Before(today):
 		return !day.AddDate(0, 0, 1).After(*coveredUntil)
 	default:
-		return true
+		return now.Sub(*coveredUntil) <= TailGrace
 	}
 }
 

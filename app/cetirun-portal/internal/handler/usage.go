@@ -177,7 +177,7 @@ func (h *UsageHandler) listUsage(w http.ResponseWriter, r *http.Request, admin b
 		return
 	}
 	groupings := []usage.GroupBy{usage.GroupByAgent, usage.GroupByModel, usage.GroupByDay}
-	parameters := []string{"fromDay", "toDay", "groupBy", "agent", "model", "page"}
+	parameters := []string{"fromDay", "toDay", "groupBy", "agent", "model", "copilot", "page"}
 	if admin {
 		groupings = append(groupings, usage.GroupByTeam, usage.GroupByUser)
 		parameters = append(parameters, "team", "user")
@@ -197,6 +197,15 @@ func (h *UsageHandler) listUsage(w http.ResponseWriter, r *http.Request, admin b
 			writeError(w, http.StatusBadRequest, "invalid_parameter", "groupBy must be one of "+strings.Join(names, ", "))
 			return
 		}
+	}
+	var copilot *bool
+	if text, ok := values["copilot"]; ok {
+		if text != "true" && text != "false" {
+			writeError(w, http.StatusBadRequest, "invalid_parameter", "copilot must be true or false")
+			return
+		}
+		value := text == "true"
+		copilot = &value
 	}
 	page := 1
 	if text, ok := values["page"]; ok {
@@ -218,11 +227,16 @@ func (h *UsageHandler) listUsage(w http.ResponseWriter, r *http.Request, admin b
 		writeJSON(w, http.StatusOK, UsageResponse{State: state, Reason: reason})
 		return
 	}
-	instances, err := h.instances.Kube.ListAllInstances(r.Context())
-	if err != nil {
-		slog.Error("Usage report: cannot list the Agents", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list the Agents")
-		return
+	// The Agents give the scope of a user, and the names of the Agent and
+	// user groups. An administrator's report by day, model or Team needs
+	// neither, so it does not depend on the Kubernetes API.
+	var instances []cetirunv1alpha1.Agent
+	if !admin || groupBy == usage.GroupByAgent || groupBy == usage.GroupByUser {
+		if instances, err = h.instances.Kube.ListAllInstances(r.Context()); err != nil {
+			slog.Error("Usage report: cannot list the Agents", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list the Agents")
+			return
+		}
 	}
 	scope := usage.Scope{All: admin}
 	if !admin {
@@ -230,7 +244,7 @@ func (h *UsageHandler) listUsage(w http.ResponseWriter, r *http.Request, admin b
 	}
 	request := usage.Request{
 		Scope: scope, Period: period, GroupBy: groupBy, Page: page,
-		Filter: usage.Filter{Team: values["team"], User: values["user"], Agent: values["agent"], Model: values["model"]},
+		Filter: usage.Filter{Team: values["team"], User: values["user"], Agent: values["agent"], Model: values["model"], Copilot: copilot},
 	}
 	var coverage *usage.Coverage
 	var coverageErr error
