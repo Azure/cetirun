@@ -6,13 +6,14 @@
 // records come from the API server through the telemetry program's own
 // read-only access, so a query can trust them more than workload output: they
 // say which namespace belongs to which Agent, owner and Team, which Pods do
-// not carry.
+// not carry, and which skills each Team selects.
 //
 // Records hold only the fields below. An Agent's Helm values, model settings,
 // Secrets and status details stay out.
 package telemetry
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -139,13 +140,21 @@ type AgentRecord struct {
 	Deleting     bool   `json:"deleting,omitempty"`
 }
 
-// TeamRecord maps a Team to its AgentPolicy.
+// TeamRecord maps a Team to its AgentPolicy, and names the skills that the
+// Team selects: its skill entries, npm packages included, and the digest of
+// its Skill Marketplace selection, which each release of the Team's skills
+// carries. A Team without skills has neither, and a Team with npm packages
+// only has no digest.
 type TeamRecord struct {
 	Name        string `json:"name"`
 	UID         string `json:"uid"`
 	AgentPolicy string `json:"agent_policy,omitempty"`
 	Role        string `json:"role,omitempty"`
-	Created     string `json:"created,omitempty"`
+	// Skills are sorted, without repeats, and each has at most 128
+	// characters.
+	Skills               []string `json:"skills,omitempty"`
+	SkillSelectionDigest string   `json:"skill_selection_digest,omitempty"`
+	Created              string   `json:"created,omitempty"`
 }
 
 // AgentPolicyRecord identifies an AgentPolicy revision.
@@ -212,13 +221,23 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 
 // TeamRecordOf returns the inventory record of a Team.
 func TeamRecordOf(team *api.Team) *TeamRecord {
-	return &TeamRecord{
+	record := &TeamRecord{
 		Name:        team.Name,
 		UID:         string(team.UID),
 		AgentPolicy: team.Spec.AgentPolicyRef,
 		Role:        Clip(team.Spec.MemberContext.Role, 256),
 		Created:     timestamp(team.CreationTimestamp),
 	}
+	// The list is a set: sorted, an unchanged selection gives the same record.
+	for _, skill := range team.Spec.Skills {
+		record.Skills = append(record.Skills, Clip(skill, 128))
+	}
+	slices.Sort(record.Skills)
+	record.Skills = slices.Compact(record.Skills)
+	if len(api.SkillMarketplaceSelection(team.Spec.Skills)) > 0 {
+		record.SkillSelectionDigest = api.SkillMarketplaceSelectionDigest(team.Spec.Skills)
+	}
+	return record
 }
 
 // AgentPolicyRecordOf returns the inventory record of an AgentPolicy.
