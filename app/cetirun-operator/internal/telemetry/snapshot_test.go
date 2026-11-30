@@ -176,6 +176,36 @@ func TestAnObjectDeletedDuringASnapshotGetsNoEntryAfterItsDelete(t *testing.T) {
 	}
 }
 
+func TestASnapshotEntryNeverFollowsANewerRecordWithAnOlderObject(t *testing.T) {
+	var out bytes.Buffer
+	r := recorderFor(&out)
+	agentKind := kinds[0]
+	budget := func(value string) *api.Agent {
+		agent := agentNamed("a")
+		agent.Status.AIGateway = &api.AIGatewayStatus{BudgetUSD: value}
+		return &agent
+	}
+	r.inventory(agentKind, budget("10"), ActionUpsert)
+	// The list holds the Agent with a budget of 10, and the watch delivers its
+	// update to 20 before the snapshot writes the entry.
+	c := &listCache{agents: []api.Agent{*budget("10")}}
+	c.during = func() { r.inventory(agentKind, budget("20"), ActionUpsert) }
+	if err := r.Snapshot(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	// A later return to 10 is a change.
+	r.inventory(agentKind, budget("10"), ActionUpsert)
+	var got []string
+	for _, record := range lines(t, &out) {
+		if record.Agent != nil {
+			got = append(got, record.Action+" "+record.Agent.BudgetUSD)
+		}
+	}
+	if want := "upsert 10,upsert 20,snapshot 20,upsert 10"; strings.Join(got, ",") != want {
+		t.Fatalf("records = %v, want %s", got, want)
+	}
+}
+
 func TestSnapshotsStartOnceTheCacheHasSynced(t *testing.T) {
 	var out bytes.Buffer
 	r := recorderFor(&out)

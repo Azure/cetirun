@@ -48,16 +48,26 @@ type Recorder struct {
 type inventory struct {
 	logType string
 	object  client.Object
-	record  func(client.Object) Record
+	// record returns the record of an object. previous is the record written
+	// last for the object, or nil.
+	record func(object client.Object, previous *Record) Record
 }
 
 var kinds = []inventory{
-	{LogTypeAgent, &api.Agent{}, func(o client.Object) Record { return Record{Agent: AgentRecordOf(o.(*api.Agent))} }},
-	{LogTypeTeam, &api.Team{}, func(o client.Object) Record { return Record{Team: TeamRecordOf(o.(*api.Team))} }},
-	{LogTypeAgentPolicy, &api.AgentPolicy{}, func(o client.Object) Record {
+	{LogTypeAgent, &api.Agent{}, func(o client.Object, previous *Record) Record {
+		var before *AgentRecord
+		if previous != nil {
+			before = previous.Agent
+		}
+		return Record{Agent: agentRecordAfter(o.(*api.Agent), before)}
+	}},
+	{LogTypeTeam, &api.Team{}, func(o client.Object, _ *Record) Record { return Record{Team: TeamRecordOf(o.(*api.Team))} }},
+	{LogTypeAgentPolicy, &api.AgentPolicy{}, func(o client.Object, _ *Record) Record {
 		return Record{AgentPolicy: AgentPolicyRecordOf(o.(*api.AgentPolicy))}
 	}},
-	{LogTypeSandbox, &api.Sandbox{}, func(o client.Object) Record { return Record{Sandbox: SandboxRecordOf(o.(*api.Sandbox))} }},
+	{LogTypeSandbox, &api.Sandbox{}, func(o client.Object, _ *Record) Record {
+		return Record{Sandbox: SandboxRecordOf(o.(*api.Sandbox))}
+	}},
 }
 
 // Register adds the recorder's handlers to the informers of the cache.
@@ -179,7 +189,9 @@ func (r *Recorder) RunRegistration(ctx context.Context, c cache.Cache, interval 
 // objects of the latest complete snapshot, and the changes after it started,
 // as the current ones: an object deleted while this program was not running
 // is absent from its next snapshot. A kind whose list or writes fail gets no
-// completion record, and its previous snapshot stays the latest.
+// completion record, and its previous snapshot stays the latest. The entry of
+// an object that already has a record repeats that record rather than the
+// listed object, which an update that arrives after the list can make older.
 func (r *Recorder) Snapshot(ctx context.Context, reader client.Reader) error {
 	r.snapshotMu.Lock()
 	defer r.snapshotMu.Unlock()
@@ -281,18 +293,16 @@ func (r *Recorder) inventory(kind inventory, object any, action string) {
 // writeInventory writes the record of one object and says whether it wrote
 // one. An upsert that changes no recorded field writes nothing. Neither does a
 // snapshot entry of an object deleted since the snapshot started: it would
-// follow the delete record and make the object current again. The lock is
+// follow the delete record and make the object current again. A snapshot entry
+// of an object with a record repeats that record: the watch can deliver an
+// update between the list and the entry, and the listed object would then
+// follow a newer record, and hide a later return to its values. The lock is
 // held while the record is written, so a delete and a snapshot entry of one
 // object are written in the order they are decided.
 func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID string) (bool, error) {
 	value, ok := object.(client.Object)
 	if !ok {
 		return false, nil
-	}
-	record := kind.record(value)
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		return false, fmt.Errorf("encode a %s record: %w", kind.logType, err)
 	}
 	key := string(value.GetUID())
 	r.mu.Lock()
@@ -302,6 +312,21 @@ func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID
 	}
 	if r.last == nil {
 		r.last = map[string]string{}
+	}
+	var previous *Record
+	if last, ok := r.last[key]; ok {
+		previous = &Record{}
+		if err := json.Unmarshal([]byte(last), previous); err != nil {
+			return false, fmt.Errorf("decode the last %s record: %w", kind.logType, err)
+		}
+	}
+	record := kind.record(value, previous)
+	if action == ActionSnapshot && previous != nil {
+		record = *previous
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return false, fmt.Errorf("encode a %s record: %w", kind.logType, err)
 	}
 	unchanged := r.last[key] == string(encoded)
 	if action == ActionDelete {

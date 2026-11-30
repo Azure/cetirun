@@ -232,6 +232,10 @@ snapshot counts. An Agent that was deleted while the program was not running
 drops out with the snapshot it takes when it starts again. An Agent with a
 delete record is never current.
 
+A snapshot entry of an object repeats the record that the program wrote last
+for it. A change that arrives while the snapshot runs is therefore never
+followed by the older state, and a query of changes sees only real changes.
+
 A record also names the chart version and the image of the Agent. They are the
 values of its spec, which the operator pins when it first reconciles the
 Agent, so they change when the Agent is upgraded. Records from a telemetry
@@ -246,11 +250,12 @@ AgentInventory()
 ```
 
 A record also names the monthly budget of the Agent's AI Gateway key.
-`KeyBlocked` says whether the AI Gateway blocks the key, as the operator
-confirmed it. This covers a block for a suspension or for a policy without
-models, once the AI Gateway applied it, and a block outside CetiRun. It is
-empty while the operator knows of no key. The spend is not in the inventory:
-`GatewayRequests()` has it.
+`KeyBlocked` says whether the AI Gateway blocks the key, as the operator last
+read it back. This covers a block for a suspension or for a policy without
+models, and a block outside CetiRun. While a block waits to be applied or
+changes its reason, or a read of the key fails, the record keeps its earlier
+value. It is empty while the operator knows of no key. The spend is not in the
+inventory: `GatewayRequests()` has it.
 
 `AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
 Gateway access of its Agents. It names their default and maximum monthly

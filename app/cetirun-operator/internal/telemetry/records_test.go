@@ -296,26 +296,44 @@ func keyBlockedProperty(encoded []byte) string {
 
 func TestAgentRecordNamesTheBlockOfTheKeyThatTheOperatorConfirmed(t *testing.T) {
 	verified := metav1.NewTime(time.Date(2026, 1, 3, 4, 5, 6, 0, time.UTC))
+	confirmed := func(blocked bool) *AgentRecord { return &AgentRecord{KeyBlocked: &blocked} }
 	cases := []struct {
-		name   string
-		status *api.AIGatewayStatus
-		want   string
+		name     string
+		status   *api.AIGatewayStatus
+		previous *AgentRecord
+		want     string
 	}{
-		{"no AI Gateway status", nil, ""},
-		{"no key yet", &api.AIGatewayStatus{Reason: "NoModelEntitlement"}, ""},
-		{"active key", &api.AIGatewayStatus{KeyID: "key-id", LastVerifiedTime: &verified}, `"key_blocked":false`},
-		{"block read back", &api.AIGatewayStatus{KeyID: "key-id", Reason: "Suspended", Blocked: true}, `"key_blocked":true`},
+		{"no AI Gateway status", nil, confirmed(true), ""},
+		{"no key yet", &api.AIGatewayStatus{Reason: "NoModelEntitlement"}, nil, ""},
+		// The operator's read found the key active.
+		{"active key", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, LastVerifiedTime: &verified},
+			confirmed(true), `"key_blocked":false`},
+		{"block read back", &api.AIGatewayStatus{KeyID: "key-id", Reason: "Suspended", Blocked: true}, nil, `"key_blocked":true`},
 		// The operator found the key blocked outside CetiRun, and set the
 		// reason before status.blocked.
-		{"block outside CetiRun", &api.AIGatewayStatus{KeyID: "key-id", Reason: "KeyBlocked"}, `"key_blocked":true`},
+		{"block outside CetiRun", &api.AIGatewayStatus{KeyID: "key-id", Reason: "KeyBlocked"}, confirmed(false),
+			`"key_blocked":true`},
 		// The operator recorded its block, and the AI Gateway has not
-		// confirmed it yet.
-		{"block not applied yet", &api.AIGatewayStatus{KeyID: "key-id", Reason: "Suspended"}, `"key_blocked":false`},
+		// confirmed it yet: the key stays as it was.
+		{"block not applied yet", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"},
+			confirmed(false), `"key_blocked":false`},
+		{"block not applied yet, without an earlier record",
+			&api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"}, nil, ""},
+		// A key blocked for a policy without models gets the reason Suspended:
+		// the operator clears status.blocked until its next read.
+		{"new reason for a block", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"},
+			confirmed(true), `"key_blocked":true`},
+		// A failed read replaces the reason KeyBlocked of a block outside
+		// CetiRun.
+		{"failed read after a block", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseDegraded,
+			Reason: "GatewayUnavailable"}, confirmed(true), `"key_blocked":true`},
+		{"failed read of an active key", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseDegraded,
+			Reason: "GatewayUnavailable"}, confirmed(false), `"key_blocked":false`},
 	}
 	for _, c := range cases {
 		agent := synthAgent()
 		agent.Status.AIGateway = c.status
-		encoded, err := json.Marshal(AgentRecordOf(agent))
+		encoded, err := json.Marshal(agentRecordAfter(agent, c.previous))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -400,6 +418,7 @@ func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
 	recorder.inventory(policies, limited, ActionUpsert)
 	agent := synthAgent()
 	agent.Status.AIGateway.KeyID = "key-id"
+	agent.Status.AIGateway.Phase = api.AIGatewayPhaseReady
 	recorder.inventory(agents, agent, ActionUpsert)
 	spent := agent.DeepCopy()
 	spent.Status.AIGateway.SpendUSD = "20"
@@ -414,6 +433,18 @@ func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
 	blocked := pending.DeepCopy()
 	blocked.Status.AIGateway.Blocked = true
 	recorder.inventory(agents, blocked, ActionUpsert)
+	// A new reason for the block clears status.blocked until the next read,
+	// and a failed read confirms nothing: the key stays blocked.
+	reason := blocked.DeepCopy()
+	reason.Status.AIGateway.Blocked, reason.Status.AIGateway.Reason = false, "PolicyReprojection"
+	recorder.inventory(agents, reason, ActionUpsert)
+	failed := reason.DeepCopy()
+	failed.Status.AIGateway.Phase = api.AIGatewayPhaseDegraded
+	recorder.inventory(agents, failed, ActionUpsert)
+	// The next read finds the key active.
+	active := failed.DeepCopy()
+	active.Status.AIGateway.Phase, active.Status.AIGateway.Reason = api.AIGatewayPhaseReady, ""
+	recorder.inventory(agents, active, ActionUpsert)
 	var got []string
 	for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
 		var record Record
@@ -423,10 +454,15 @@ func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
 		if policy := record.AgentPolicy; policy != nil {
 			got = append(got, fmt.Sprintf("policy %s %d", policy.MaxMonthlyBudgetUSD, *policy.RateLimits.PerModel["gpt-a"].RPM))
 		} else {
-			got = append(got, fmt.Sprintf("agent %s %t", record.Agent.BudgetUSD, *record.Agent.KeyBlocked))
+			blocked := "unknown"
+			if record.Agent.KeyBlocked != nil {
+				blocked = fmt.Sprint(*record.Agent.KeyBlocked)
+			}
+			got = append(got, fmt.Sprintf("agent %s %s", record.Agent.BudgetUSD, blocked))
 		}
 	}
-	want := []string{"policy 50.5 30", "policy 80 30", "policy 80 10", "agent 25 false", "agent 5 false", "agent 5 true"}
+	want := []string{"policy 50.5 30", "policy 80 30", "policy 80 10", "agent 25 false", "agent 5 false", "agent 5 true",
+		"agent 5 false"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("records = %v, want %v", got, want)
 	}

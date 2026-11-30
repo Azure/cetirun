@@ -125,9 +125,10 @@ type Owner struct {
 // when it first reconciles the Agent, so they change when the Agent is
 // upgraded. BudgetUSD is the monthly budget of the Agent's AI Gateway key, as
 // the operator read it back. KeyBlocked reports whether the AI Gateway blocks
-// the key, as the operator last confirmed it, and is absent while the operator
-// knows of no key. The spend is left out: it changes with every call, and the
-// AI Gateway's request log has it.
+// the key, as the operator last confirmed it, keeps that value while the
+// status confirms nothing, and is absent while the operator knows of no key.
+// The spend is left out: it changes with every call, and the AI Gateway's
+// request log has it.
 type AgentRecord struct {
 	Name         string `json:"name"`
 	UID          string `json:"uid"`
@@ -218,8 +219,15 @@ func AgentNamespace(agent *api.Agent) string {
 	return "cetirun-" + agent.Name
 }
 
-// AgentRecordOf returns the inventory record of an Agent.
+// AgentRecordOf returns the inventory record of an Agent that has no record
+// before it.
 func AgentRecordOf(agent *api.Agent) *AgentRecord {
+	return agentRecordAfter(agent, nil)
+}
+
+// agentRecordAfter returns the inventory record of an Agent. previous is the
+// record written last for the Agent, or nil.
+func agentRecordAfter(agent *api.Agent, previous *AgentRecord) *AgentRecord {
 	record := &AgentRecord{
 		Name:         agent.Name,
 		UID:          string(agent.UID),
@@ -245,7 +253,7 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 	}
 	if gateway := agent.Status.AIGateway; gateway != nil {
 		record.BudgetUSD = gateway.BudgetUSD
-		record.KeyBlocked = keyBlocked(gateway)
+		record.KeyBlocked = keyBlocked(gateway, previous)
 	}
 	if record.Team == "" {
 		record.Team = agent.Spec.User.Team
@@ -262,11 +270,23 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 const keyBlockedReason = "KeyBlocked"
 
 // keyBlocked reports whether the AI Gateway blocks the Agent's key, as the
-// operator confirmed it, or nil while the operator knows of no key. A block
-// that the operator recorded and the AI Gateway has not applied yet is not one.
-func keyBlocked(gateway *api.AIGatewayStatus) *bool {
-	blocked := gateway.Blocked || gateway.Reason == keyBlockedReason
-	if !blocked && gateway.KeyID == "" && gateway.LastVerifiedTime == nil {
+// operator last confirmed it, or nil while the operator knows of no key. The
+// status confirms a block once status.blocked or the reason KeyBlocked says
+// so, and an open key once the operator's read finds the key active: the
+// phase Ready without a reason. Other states confirm nothing, and the record
+// keeps the value of previous: a block that the operator recorded and has not
+// applied yet, a new reason for a block, which clears status.blocked until the
+// next read, and a failed read, which replaces the reason KeyBlocked.
+func keyBlocked(gateway *api.AIGatewayStatus, previous *AgentRecord) *bool {
+	var blocked bool
+	switch {
+	case gateway.Blocked || gateway.Reason == keyBlockedReason:
+		blocked = true
+	case gateway.Phase == api.AIGatewayPhaseReady && gateway.Reason == "" && gateway.KeyID != "":
+		blocked = false
+	case gateway.KeyID != "" && previous != nil:
+		return previous.KeyBlocked
+	default:
 		return nil
 	}
 	return &blocked
