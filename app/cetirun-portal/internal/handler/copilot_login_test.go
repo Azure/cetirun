@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1019,10 +1020,11 @@ func TestCopilotLoginCompletionThatTakesEffectLateIsAudited(t *testing.T) {
 // its replica stops before it reports the outcome, or the step that ended
 // the sign-in stops before it settles the outcome. The poll that settles the
 // outcome finds the sign-in completed, publishes that, and writes the line of
-// the completion. The outcome is published with a versioned write, so only
-// that poll writes the line: not a poll that settles it while another does,
-// nor one whose publication fails, nor a later one. A cancel that settles it
-// answers copilot_login_completed, which the line of the cancel records.
+// the completion. The outcome is published with a versioned write that
+// carries a mark of the poll, so only that poll writes the line: not a poll
+// that settles it while another does, nor one whose publication fails without
+// taking effect, nor a later one. A cancel that settles it answers
+// copilot_login_completed, which the line of the cancel records.
 func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 	const generation = "0a1b2c3d"
 	// setup leaves sign-in 1 in state, committed with generation, past its
@@ -1125,6 +1127,114 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 			t.Fatalf("a poll after the cancel published the outcome has no line: %s", logs.String())
 		}
 	})
+	// failPublication fails the first write that publishes the outcome
+	// succeeded. Applied, the write takes effect before it reports the error.
+	// With readFails, the next read of the sign-in Secret after it fails too.
+	failPublication := func(f *loginFixture, applied, readFails bool) {
+		failed, readFailed := false, false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				secret, ok := obj.(*corev1.Secret)
+				if !ok || failed || secret.Name != copilotLoginSecretName || string(secret.Data[loginState]) != copilotLoginSucceeded {
+					return c.Update(ctx, obj, opts...)
+				}
+				failed = true
+				if applied {
+					if err := c.Update(ctx, obj, opts...); err != nil {
+						return err
+					}
+				}
+				return errors.New("connection reset by peer")
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if readFails && failed && !readFailed && key.Name == copilotLoginSecretName {
+					readFailed = true
+					return errors.New("connection reset by peer")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+	}
+	// A publication that takes effect with only its response lost is the
+	// poll's own: it reads its mark back, and writes the line once.
+	t.Run("a poll whose publication loses its response", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginEnding)
+		failPublication(f, true, false)
+		poll(t, f, copilotLoginSucceeded)
+		poll(t, f, copilotLoginSucceeded)
+		if n := completions(t, logs); n != 1 {
+			t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+		}
+	})
+	// When the poll cannot read back whether its publication took effect, it
+	// writes the line: a later poll that finds the outcome published writes
+	// none. Had the publication not taken effect, the poll that settles the
+	// sign-in later writes a second line.
+	for _, applied := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a poll whose publication cannot be read back, applied %v", applied), func(t *testing.T) {
+			f, logs := setup(t, copilotLoginEnding)
+			failPublication(f, applied, true)
+			poll(t, f, copilotLoginPending)
+			if n := completions(t, logs); n != 1 {
+				t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+			}
+			poll(t, f, copilotLoginSucceeded)
+			want := 1
+			if !applied {
+				want = 2
+			}
+			if n := completions(t, logs); n != want {
+				t.Fatalf("%d lines of the completion, want %d: %s", n, want, logs.String())
+			}
+		})
+	}
+	// A start that replaces the sign-in being ended publishes no outcome of
+	// it: the poll whose publication then conflicts writes the line.
+	t.Run("a poll whose publication a new start replaces", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginEnding)
+		started := false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if secret, ok := obj.(*corev1.Secret); ok && !started && secret.Name == copilotLoginSecretName &&
+					string(secret.Data[loginState]) == copilotLoginSucceeded {
+					started = true
+					if w, resp := f.call(http.MethodPost, "alice"); w.Code != http.StatusOK || resp.State != copilotLoginPending {
+						t.Errorf("setup: the new start: status %d %+v", w.Code, resp)
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		poll(t, f, copilotLoginPending)
+		if !started {
+			t.Fatal("setup: no start replaced the sign-in")
+		}
+		if number := string(f.secret(copilotLoginSecretName).Data[loginNumber]); number != "2" {
+			t.Fatalf("the new start must hold the sign-in Secret, number %q", number)
+		}
+		if n := completions(t, logs); n != 1 {
+			t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+		}
+	})
+	// A cancel whose publication reports an error still finds the sign-in in
+	// effect, whether it reads its mark back or cannot read the Secret.
+	for _, readFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a cancel whose publication loses its response, read fails %v", readFails), func(t *testing.T) {
+			f, logs := setup(t, copilotLoginCompleting)
+			failPublication(f, true, readFails)
+			if w, _ := f.call(http.MethodDelete, "alice"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "copilot_login_completed") {
+				t.Fatalf("a cancel of a completed sign-in: status %d %s", w.Code, w.Body.String())
+			}
+			poll(t, f, copilotLoginSucceeded)
+			if n := completions(t, logs); n != 0 {
+				t.Fatalf("a poll after the cancel published the outcome has no line: %s", logs.String())
+			}
+		})
+	}
 }
 
 // A sign-in being ended keeps its generation, and the browser sees it as

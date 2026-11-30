@@ -50,6 +50,11 @@ const (
 	// cancel, none.
 	loginEndAs      = "end-as"
 	loginEndMessage = "end-message"
+	// loginSettledBy marks the outcome that a step settling a sign-in being
+	// ended published, with a random value of that step. When the write that
+	// publishes it reports an error, the step reads the Secret back: its own
+	// mark shows a write that took effect with only its response lost.
+	loginSettledBy = "settled-by"
 
 	// Sign-in states reported to the browser.
 	copilotLoginNone      = "none"
@@ -931,13 +936,28 @@ func endingCopilotLoginData(data map[string][]byte, endAs, message string) map[s
 // versioned write of the sign-in Secret; errCopilotLoginChanged reports that
 // another step changed the sign-in first. On any error the sign-in stays
 // ending, keeping its generation, for the next poll to settle.
-func (h *InstanceHandler) settleEndingCopilotLogin(ctx context.Context, instance *cetirunv1alpha1.Agent, login *corev1.Secret) (completed bool, err error) {
+//
+// It also reports whether the outcome is this request's, for the audit line
+// of a completion that it found. It is when the write that publishes it is
+// accepted. When the write reports an error, the request reads the sign-in
+// Secret back. Its mark there shows that the write took effect with only its
+// response lost. An outcome that another request published, or the same
+// sign-in still ending, is left to the request that published it or to the
+// step that settles it later. Anything else is this request's too: a start
+// that replaced the sign-in publishes no outcome of it, and when the Secret
+// cannot be read, the line may come twice, but is not lost.
+func (h *InstanceHandler) settleEndingCopilotLogin(ctx context.Context, instance *cetirunv1alpha1.Agent, login *corev1.Secret) (completed, ours bool, err error) {
 	number := copilotLoginNumberOf(login.Data)
-	completed, err = h.raiseCopilotSignInFloor(ctx, instance, number+1, string(login.Data[loginGeneration]))
+	generation := string(login.Data[loginGeneration])
+	completed, err = h.raiseCopilotSignInFloor(ctx, instance, number+1, generation)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	data := map[string][]byte{}
+	mark, err := randomHex()
+	if err != nil {
+		return completed, false, err
+	}
+	data := map[string][]byte{loginSettledBy: []byte(mark)}
 	switch {
 	case completed:
 		data[loginState], data[loginMessage] = []byte(copilotLoginSucceeded), []byte(copilotSignedInMessage)
@@ -946,32 +966,45 @@ func (h *InstanceHandler) settleEndingCopilotLogin(ctx context.Context, instance
 	}
 	published := login.DeepCopy()
 	published.Data = withCopilotLoginNumber(data, number)
-	if err := h.Kube.UpdateSecret(ctx, published); err != nil {
-		if kube.IsConflict(err) || kube.IsNotFound(err) {
-			return completed, errCopilotLoginChanged
-		}
-		return completed, err
+	err = h.Kube.UpdateSecret(ctx, published)
+	if err == nil {
+		*login = *published
+		return completed, true, nil
 	}
-	*login = *published
-	return completed, nil
+	current, readErr := h.Kube.GetSecret(ctx, login.Namespace, login.Name)
+	switch {
+	case readErr == nil && string(current.Data[loginSettledBy]) == mark:
+		*login = *current
+		return completed, true, nil
+	case readErr == nil && copilotLoginNumberOf(current.Data) == number &&
+		(len(current.Data[loginSettledBy]) > 0 ||
+			string(current.Data[loginState]) == copilotLoginEnding && string(current.Data[loginGeneration]) == generation):
+		ours = false
+	default:
+		ours = true
+	}
+	if kube.IsConflict(err) || kube.IsNotFound(err) {
+		return completed, ours, errCopilotLoginChanged
+	}
+	return completed, ours, err
 }
 
 // settleCopilotLogin settles the outcome of a sign-in being ended and reports
 // it. While it cannot be settled, the sign-in stays ending and is reported as
 // pending, and a later poll settles it. It reports whether this request
-// published the outcome succeeded, for the audit line of the completion: the
-// outcome is published with a versioned write, so only one request does.
+// writes the audit line of the completion: the sign-in completed, and the
+// outcome is this request's, as settleEndingCopilotLogin decides.
 func (h *InstanceHandler) settleCopilotLogin(ctx context.Context, w http.ResponseWriter, instance *cetirunv1alpha1.Agent, login *corev1.Secret) bool {
-	completed, err := h.settleEndingCopilotLogin(ctx, instance, login)
+	completed, ours, err := h.settleEndingCopilotLogin(ctx, instance, login)
 	if err != nil {
 		if errors.Is(err, errCopilotLoginChanged) {
 			h.writeCurrentCopilotLogin(ctx, w, instance)
-			return false
+			return completed && ours
 		}
 		slog.Error("Failed to settle the outcome of a GitHub Copilot sign-in; a later poll settles it", "instance", instance.Name, "error", err)
 	}
 	writeJSON(w, http.StatusOK, loginResponse(login.Data))
-	return completed && err == nil
+	return completed && ours
 }
 
 // CancelCopilotLogin handles DELETE /api/v1/instances/{name}/copilot/login
@@ -1067,13 +1100,15 @@ func (h *InstanceHandler) CancelCopilotLogin(w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		completed, err := h.settleEndingCopilotLogin(ctx, instance, secret)
+		completed, ours, err := h.settleEndingCopilotLogin(ctx, instance, secret)
 		switch {
+		case completed && ours:
+			// The sign-in is in effect, and the line of the cancel records
+			// that it came too late.
+			writeCopilotLoginCompleted(w)
 		case err != nil:
 			// The sign-in stays ending, and a poll settles it.
 			writeCopilotFenceError(w, instance, err, "Failed to cancel the sign-in")
-		case completed:
-			writeCopilotLoginCompleted(w)
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
