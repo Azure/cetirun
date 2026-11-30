@@ -445,7 +445,7 @@ that it finds:
 | `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
 | `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
 | `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |
-| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX since the run before. Off by default | `budgetRefusals` |
+| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX in the two intervals before the run. Off by default | `budgetRefusals` |
 
 Each rule also has the values `enabled` and `interval`. The chart creates the
 rules on volumes and on node file systems only while the collector keeps their
@@ -461,6 +461,15 @@ object. They skip one that is older than two snapshot or scrape intervals and
 The alerter sends an alert again on each run while its condition holds, with
 the same `CorrelationID`. It sends nothing when the condition ends: a receiver
 can resolve an alert that stops arriving.
+
+ADX-Mon gives each run of a rule the interval before the time that the run
+starts. It keeps the schedule of the rule while a run starts less than an
+interval late. A run that starts late leaves out what arrived between the
+previous run and the start of its own interval. The rule on budgets therefore
+reads the refusals of two intervals. A refusal can then be in two runs, and
+their alerts for its key have the same `CorrelationID`. A refusal can still be
+missed when no run of the rule succeeds for more than two intervals, for
+example while the alerter is down.
 
 With `make deploy`, set the values of the rules under
 `platform.values.cetirun-observability.alerter.rules`. For example, to also

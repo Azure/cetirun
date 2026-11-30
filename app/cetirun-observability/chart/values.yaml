@@ -253,8 +253,9 @@ alerter:
     budgetRefusals:
       # -- Alert for each AI Gateway key, such as the key of an Agent, whose
       # calls the AI Gateway refused for a budget. Each run reads the refusals
-      # that reached ADX since the run before it. Off by default: a budget
-      # that runs out is not a fault of the platform.
+      # that reached ADX in the two intervals before it, so that a run that
+      # starts late misses none. Off by default: a budget that runs out is not
+      # a fault of the platform.
       enabled: false
       # -- How often the query runs; at least 30s.
       interval: 15m

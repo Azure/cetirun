@@ -134,19 +134,23 @@ of the rule on failures ends 2 minutes before the run.
 {{- if .enabled }}
 ---
 # One alert for each key whose calls the AI Gateway refused for a budget: an
-# Agent's key, or another key by its alias. Each run reads the refusals that
-# reached ADX since the run before it, whatever the time of their call, so a
-# line that arrives late is read once, by the next run. A line that arrives
-# more than a day after its call is left out.
+# Agent's key, or another key by its alias. ADX-Mon gives each run the interval
+# before the time that it starts, and keeps the schedule of a rule while a run
+# starts less than an interval late. So that a late run misses none, each run
+# reads the refusals that reached ADX in the two intervals before it, whatever
+# the time of their call. A refusal can then be in two runs: their alerts for
+# the key have the same CorrelationId, and a receiver takes them as one. A line
+# that arrives more than a day after its call is left out.
 {{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-budget-refusals" "database" $databases.logs "interval" .interval) }}
   query: |
+    let windowStart = _endTime - 2 * (_endTime - _startTime);
     GatewayRequests()
-    | where Cluster == {{ $cluster }} and Timestamp > _startTime - 1d and isempty(CallOrigin) and isnotempty(BudgetEntityType)
-    | where ingestion_time() > _startTime and ingestion_time() <= _endTime
-    | summarize Refused = count() by Cluster, Agent, AgentUid, Owner, Team, KeyAlias, BudgetEntityType
+    | where Cluster == {{ $cluster }} and Timestamp > windowStart - 1d and isempty(CallOrigin) and isnotempty(BudgetEntityType)
+    | where ingestion_time() > windowStart and ingestion_time() <= _endTime
+    | summarize Refused = count(), Last = max(Timestamp) by Cluster, Agent, AgentUid, Owner, Team, KeyAlias, BudgetEntityType
     | project Title = strcat("CetiRun AI Gateway key ", iff(isempty(Agent), KeyAlias, strcat("of the Agent ", Agent)), " reached its budget on ", Cluster),
         Severity = 4,
-        Summary = strcat("The AI Gateway refused ", Refused, " calls for the ", BudgetEntityType, " budget."),
+        Summary = strcat("The AI Gateway refused ", Refused, " calls for the ", BudgetEntityType, " budget, the last at ", format_datetime(Last, "yyyy-MM-dd HH:mm:ss"), " UTC."),
         Description = {{ printf "GatewayRequests() in the %s database has each refused call." $databases.logs | quote }},
         CorrelationId = strcat("cetirun-budget-refusals/", Cluster, "/", iff(isempty(AgentUid), KeyAlias, AgentUid)),
         Cluster,
