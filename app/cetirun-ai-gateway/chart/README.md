@@ -2350,7 +2350,9 @@ these actions:
   has only the limits of LiteLLM's table.
   When the upstream answers without limits for the model, also with an empty
   listing, the AI Gateway keeps no limits for it. The router then stops serving
-  the earlier limits at once. Limits that you set in the `model_info` of a model
+  the earlier limits at once. An answer is a listing with its list of models
+  (`data`), also an empty one. A body without that list, such as `{}`, is no
+  answer, though LiteLLM reads it as an empty listing: the limits stay. Limits that you set in the `model_info` of a model
   (`max_input_tokens`, `max_output_tokens`) take precedence over the upstream's.
 - It shortens the request that a router with a jev classifier sends to its
   decision model. The limit in bytes starts at the number of tokens that the

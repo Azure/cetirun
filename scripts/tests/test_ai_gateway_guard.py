@@ -83,7 +83,8 @@ UPSTREAM_INFO = "litellm.llms.openai_like.model_info"
 
 
 class ModelList:
-    """Stands in for LiteLLM's _ModelList, the listing of an upstream's models endpoint."""
+    """Stands in for LiteLLM's _ModelList, the listing of an upstream's models endpoint: its list of models, data,
+    defaults to none, and each model card has a string id."""
 
     def __init__(self, data=()):
         self.data = tuple(data)
@@ -93,6 +94,8 @@ class ModelList:
         listing = json.loads(content)
         if not isinstance(listing, dict) or not isinstance(listing.get("data", []), list):
             raise ValueError("synthetic: not a listing")
+        if not all(isinstance(card, dict) and isinstance(card.get("id"), str) for card in listing.get("data", [])):
+            raise ValueError("synthetic: a model card without its ID")
         return cls(listing.get("data", []))
 
 
@@ -3107,11 +3110,15 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.limits(None), {})
 
     def test_an_answer_that_litellm_does_not_read_as_a_listing_keeps_the_limits(self):
+        # Nor does a body without the list of models, such as {}, which LiteLLM reads as an empty listing: it does not
+        # say that the upstream has no models.
         self.install_upstream_info()
         self.assertEqual(self.limits(self.ADVERTISED), self.LIMITS)
         with self.assertLogs(LOGGER, "WARNING") as logs:
             for status, content in ((500, b'{"data": []}'), (401, b"{}"), (200, b"<html></html>"),
-                                    (200, b'{"data": "none"}')):
+                                    (200, b'{"data": "none"}'), (200, b"{}"), (200, b'{"object": "list"}'),
+                                    (200, b'{"error": {"message": "synthetic"}}'), (200, b'{"data": null}'),
+                                    (200, b'{"data": ["not a model"]}'), (200, b'{"data": [{"object": "model"}]}')):
                 with self.subTest(status=status, content=content):
                     self.advance(300)
                     upstream = UpstreamAnswer(status, content)
@@ -3121,11 +3128,11 @@ class GuardTest(unittest.TestCase):
 
     def test_a_successful_answer_without_limits_for_the_model_withdraws_them(self):
         # LiteLLM keeps an HTTP 200 with an empty listing as it keeps the listing of a failed request, but it is
-        # an answer. So is a listing without the model or without data, or a model without limits.
+        # an answer. So is a listing without the model, or a model without limits.
         redis = self.shared_redis()
         self.install_upstream_info()
         for answer in ({"data": []}, self.listing({"max_input_tokens": 1}, model="another-model"),
-                       {"object": "list"}, self.listing({})):
+                       {"object": "list", "data": []}, self.listing({})):
             with self.subTest(answer=answer):
                 other = self.replica()
                 self.advance(300)

@@ -735,8 +735,10 @@ def read_time():
 class ObservedClient:
     """The HTTP client of one lookup of an upstream's models. It records whether LiteLLM asked the upstream,
     or answered from the listing it keeps, when it sent the request, this replica's last round trip to Redis before
-    it, and whether the upstream answered with a listing, as LiteLLM reads one: a successful status and a body in
-    the listing's form, also without models."""
+    it, and whether the upstream answered with a listing: a successful status and a body that LiteLLM reads as a
+    listing and that has the list of models, data, also an empty one. LiteLLM also reads a body without that list,
+    such as {}, as an empty listing, but such a body does not say that the upstream has no models: it is no answer,
+    and the limits that the upstream advertised last stay."""
 
     def __init__(self, client, module):
         self.client, self.module = client, module
@@ -749,7 +751,7 @@ class ObservedClient:
         try:
             response.raise_for_status()
             self.module._ModelList.model_validate_json(response.content)
-            self.answered = True
+            self.answered = isinstance(json.loads(response.content).get("data"), list)
         except Exception:  # noqa: BLE001  # LiteLLM keeps an empty listing for this answer
             pass
         return response
@@ -1437,7 +1439,8 @@ class ExerciseUpstream:
 
 def exercise_kept_upstream_limits():
     """Whether LiteLLM's router takes an upstream's token limits through the replacements, for each deployment on
-    its own: a router keeps the limits that the upstream advertised while it does not answer; a router that starts
+    its own: a router keeps the limits that the upstream advertised while it does not answer, also when it answers
+    with a body without the list of models, which LiteLLM reads as an empty listing; a router that starts
     meanwhile has them for the deployment, and none for another deployment of the same upstream and model; and
     the first router stops serving them as soon as the upstream answers with an empty listing, and keeps none
     when the upstream then does not answer. Each refresh asks the upstream again, once also for two deployments of
@@ -1470,6 +1473,7 @@ def exercise_kept_upstream_limits():
         answer = {"data": [{"id": EXERCISE_MODEL, **advertised}]}
         found = [await refresh(serving, answer, EXERCISE_MODEL),
                  await refresh(serving, None, EXERCISE_MODEL),
+                 await refresh(serving, {}, EXERCISE_MODEL),
                  await refresh(router(EXERCISE_MODEL, other), None, EXERCISE_MODEL, other),
                  await refresh(serving, {"data": []}, EXERCISE_MODEL),
                  await refresh(serving, None, EXERCISE_MODEL)]
@@ -1482,8 +1486,8 @@ def exercise_kept_upstream_limits():
         found.append(await refresh(router(read, api_key=reference), {"data": []}, read))
         return found
 
-    return asyncio.run(run()) == [([advertised], 1), ([advertised], 1), ([advertised, {}], 1), ([{}], 1), ([{}], 1),
-                                  ([advertised], 1), ([advertised], 0)]
+    return asyncio.run(run()) == [([advertised], 1), ([advertised], 1), ([advertised], 1), ([advertised, {}], 1),
+                                  ([{}], 1), ([{}], 1), ([advertised], 1), ([advertised], 0)]
 
 
 def exercise_table_limits():
