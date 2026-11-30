@@ -111,9 +111,9 @@ It uses its own identity, and ADX-Mon has no access to this database. With
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
 Agent Pods come first, so an Agent's output never reaches the platform tables.
-The chart does not collect the logs of Pods in `kube-system` and in the
-namespaces that it does not list. The kubelet metrics, kube-state-metrics, and
-Warning events cover all namespaces.
+By default, the chart does not collect the logs of Pods in `kube-system` and in
+the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
+and Warning events cover all namespaces.
 
 The platform namespaces of the chart are its release namespace and, by
 default, `cetirun-credentials`, `cetirun-istio`, and `aks-istio-system`. The
@@ -121,6 +121,31 @@ access log comes from `aks-istio-ingress`. `make deploy` does not pass the
 namespaces of the environment file to the chart. If you use other namespaces,
 set `logs.platformNamespaces` and `logs.ingressNamespace` under
 `platform.values.cetirun-observability`.
+
+The logs of `kube-system` help to find the cause of a cluster problem. They
+include the logs of CoreDNS, the CSI drivers, Cilium, and the konnectivity
+agent. The chart leaves them out, as Container Insights does by default. To
+collect them, add `kube-system` to the platform namespaces. A list replaces the
+default list, so repeat the default namespaces:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      logs:
+        platformNamespaces:
+          - cetirun-credentials
+          - cetirun-istio
+          - aks-istio-system
+          - kube-system
+```
+
+Their logs then go to the `Platform` table. On a test cluster with five nodes,
+`kube-system` wrote about 600,000 lines and 73 MB a day. The konnectivity
+agent wrote most of them. When the route starts, the collector also reads what
+the current log file of each `kube-system` container already holds. On that
+cluster, these were about 470,000 lines and 100 MB from the two days before,
+and they reached ADX within two minutes.
 
 ADX-Mon also reads `adx-mon/` annotations on a Pod. An Agent's values cannot
 set Pod annotations that start with `adx-mon/`. The operator refuses them for

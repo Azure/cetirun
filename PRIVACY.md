@@ -187,7 +187,8 @@ The cluster template turns Container Insights and managed Prometheus off.
 `make deploy` installs the `cetirun-observability` chart, which sends logs,
 Kubernetes events and metrics to Azure Data Explorer with ADX-Mon. Its
 collector reads the container output of the platform namespaces into the
-`CetiRunLogs` database. This database also receives the access log of the
+`CetiRunLogs` database. An administrator can add namespaces to them, such as
+`kube-system`. This database also receives the access log of the
 ingress gateway and the request log of the AI Gateway. The collector reads the
 output of every container of the Agent Pods, Custom terminals, and GitHub
 Copilot proxies into the `CetiRunAgents` database. That output includes the
