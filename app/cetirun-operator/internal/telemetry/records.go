@@ -118,20 +118,25 @@ type Owner struct {
 	ObjectID    string `json:"object_id,omitempty"`
 }
 
-// AgentRecord maps an Agent to its namespace, owner, Team and policy.
+// AgentRecord maps an Agent to its namespace, owner, Team and policy, and
+// names the chart version and the image of its spec. The operator pins both
+// when it first reconciles the Agent, so they change when the Agent is
+// upgraded.
 type AgentRecord struct {
-	Name      string `json:"name"`
-	UID       string `json:"uid"`
-	Namespace string `json:"namespace"`
-	Type      string `json:"type,omitempty"`
-	Team      string `json:"team,omitempty"`
-	Sandbox   string `json:"sandbox,omitempty"`
-	Policy    string `json:"policy,omitempty"`
-	Phase     string `json:"phase,omitempty"`
-	Suspended bool   `json:"suspended,omitempty"`
-	Owner     Owner  `json:"owner"`
-	Created   string `json:"created,omitempty"`
-	Deleting  bool   `json:"deleting,omitempty"`
+	Name         string `json:"name"`
+	UID          string `json:"uid"`
+	Namespace    string `json:"namespace"`
+	Type         string `json:"type,omitempty"`
+	ChartVersion string `json:"chart_version,omitempty"`
+	Image        string `json:"image,omitempty"`
+	Team         string `json:"team,omitempty"`
+	Sandbox      string `json:"sandbox,omitempty"`
+	Policy       string `json:"policy,omitempty"`
+	Phase        string `json:"phase,omitempty"`
+	Suspended    bool   `json:"suspended,omitempty"`
+	Owner        Owner  `json:"owner"`
+	Created      string `json:"created,omitempty"`
+	Deleting     bool   `json:"deleting,omitempty"`
 }
 
 // TeamRecord maps a Team to its AgentPolicy.
@@ -174,14 +179,15 @@ func AgentNamespace(agent *api.Agent) string {
 // AgentRecordOf returns the inventory record of an Agent.
 func AgentRecordOf(agent *api.Agent) *AgentRecord {
 	record := &AgentRecord{
-		Name:      agent.Name,
-		UID:       string(agent.UID),
-		Namespace: AgentNamespace(agent),
-		Type:      string(agent.Spec.Agent.Type),
-		Team:      agent.Spec.Team,
-		Sandbox:   agent.Spec.SandboxRef,
-		Phase:     agent.Status.Phase,
-		Suspended: agent.Spec.Suspended,
+		Name:         agent.Name,
+		UID:          string(agent.UID),
+		Namespace:    AgentNamespace(agent),
+		Type:         string(agent.Spec.Agent.Type),
+		ChartVersion: agent.Spec.Helm.Version,
+		Team:         agent.Spec.Team,
+		Sandbox:      agent.Spec.SandboxRef,
+		Phase:        agent.Status.Phase,
+		Suspended:    agent.Spec.Suspended,
 		Owner: Owner{
 			Alias:       agent.Spec.User.Alias,
 			DisplayName: Clip(agent.Spec.User.DisplayName, 256),
@@ -191,6 +197,9 @@ func AgentRecordOf(agent *api.Agent) *AgentRecord {
 		},
 		Created:  timestamp(agent.CreationTimestamp),
 		Deleting: agent.DeletionTimestamp != nil,
+	}
+	if image := agent.Spec.Agent.Image; image != nil {
+		record.Image = *image
 	}
 	if record.Team == "" {
 		record.Team = agent.Spec.User.Team
