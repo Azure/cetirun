@@ -175,7 +175,7 @@ the series of its root cgroup:
 | --- | --- |
 | `ContainerFsUsageBytes`, `ContainerFsLimitBytes` | The use and the size of each file system, in bytes |
 | `ContainerFsInodesFree`, `ContainerFsInodesTotal` | The free and the total inodes of each file system |
-| `ContainerFsIoTimeSecondsTotal` | A counter of the time that each partition spent on IO. Its rate is the share of busy time |
+| `ContainerFsIoTimeSecondsTotal` | A counter of the IO time of each partition. On Kubernetes 1.37, the kubelet divides its milliseconds by 1,000,000,000, so the counter is 1,000,000 times too low. There, 1,000,000 times its rate is the share of busy time |
 | `ContainerFsSectorReadsTotal`, `ContainerFsSectorWritesTotal` | Counters of the 512-byte sectors that each partition read and wrote |
 
 `Host` names the node, and `Labels.device` the file system or the partition.
