@@ -873,11 +873,12 @@ func TestCopilotLoginCompletionWhoseResponseIsLost(t *testing.T) {
 		wantState          string
 		wantCompleted      bool
 		wantFloor          string
-		// wantAudit is the outcome of the audit line of the completion.
-		wantAudit string
+		// wantAudit are the outcomes of the audit lines of the completion.
+		wantAudit []string
 	}{
-		{name: "applied, read back", applied: true, wantState: copilotLoginSucceeded, wantCompleted: true, wantFloor: "1", wantAudit: auditSucceeded},
-		{name: "applied, read back fails", applied: true, readFails: true, wantState: copilotLoginPending, wantCompleted: true, wantFloor: "1", wantAudit: auditUnknown},
+		{name: "applied, read back", applied: true, wantState: copilotLoginSucceeded, wantCompleted: true, wantFloor: "1", wantAudit: []string{auditSucceeded}},
+		{name: "applied, read back fails", applied: true, readFails: true, wantState: copilotLoginPending, wantCompleted: true, wantFloor: "1",
+			wantAudit: []string{auditUnknown, auditSucceeded}},
 		{name: "not applied", wantState: copilotLoginFailed, wantFloor: "2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -930,21 +931,200 @@ func TestCopilotLoginCompletionWhoseResponseIsLost(t *testing.T) {
 			if floor := token.Annotations[copilotSignInFloorAnnotation]; floor != tc.wantFloor {
 				t.Fatalf("floor %q, want %q", floor, tc.wantFloor)
 			}
-			// One line for the poll that completed the sign-in, none for a
-			// sign-in that did not complete or for the poll that settled it.
-			var outcomes []string
+			// The poll that completed the sign-in writes the line of the
+			// completion: succeeded, or unknown when it could not read the
+			// completion back. Then the poll that settles the sign-in after
+			// the lease finds it completed, and writes the line succeeded. A
+			// sign-in that did not complete has no line.
+			var outcomes, want []string
 			for _, entry := range auditEntries(t, logs) {
 				outcomes = append(outcomes, entry.Action+" "+entry.Outcome)
 			}
-			want := []string(nil)
-			if tc.wantAudit != "" {
-				want = []string{auditCopilotSignInCompleted + " " + tc.wantAudit}
+			for _, outcome := range tc.wantAudit {
+				want = append(want, auditCopilotSignInCompleted+" "+outcome)
 			}
 			if !reflect.DeepEqual(outcomes, want) {
 				t.Fatalf("audit lines %v, want %v", outcomes, want)
 			}
 		})
 	}
+}
+
+// The write that completes a sign-in can report an error and take effect
+// only after the poll read the token Secret back and found it not completed,
+// before the end of the sign-in raised the floor past it. The end finds it
+// completed: the poll reports the sign-in as succeeded, and writes the line
+// of the completion, once.
+func TestCopilotLoginCompletionThatTakesEffectLateIsAudited(t *testing.T) {
+	f := newLoginFixture(t)
+	f.call(http.MethodPost, "alice")
+	f.gh.answers = []map[string]any{{"access_token": "gho_alice"}}
+	logs := captureLogs(t)
+	var late *corev1.Secret
+	applied := false
+	wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			secret, _ := obj.(*corev1.Secret)
+			if late == nil && secret != nil && secret.Name == cetirunv1alpha1.CopilotTokenSecretName &&
+				secret.Annotations[cetirunv1alpha1.AnnotationCopilotSignInCompleted] != "" {
+				// The completion reaches the API server only later.
+				late = secret.DeepCopy()
+				return errors.New("connection reset by peer")
+			}
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if late != nil && !applied && secret != nil && secret.Name == copilotLoginSecretName &&
+				string(secret.Data[loginState]) == copilotLoginEnding {
+				// It takes effect right after the poll recorded the sign-in
+				// as ending.
+				applied = true
+				if err := c.Update(ctx, late); err != nil {
+					t.Errorf("setup: the late completion must take effect: %v", err)
+				}
+			}
+			return nil
+		},
+	})
+	f.fc = wrapped
+	f.h.Kube = kube.NewClient(wrapped)
+	f.clock = f.clock.Add(6 * time.Second)
+	if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginSucceeded {
+		t.Fatalf("a sign-in that completed must be reported as succeeded: %+v", resp)
+	}
+	if !applied {
+		t.Fatal("setup: the completion did not take effect late")
+	}
+	token := f.secret(cetirunv1alpha1.CopilotTokenSecretName)
+	if generation := token.Annotations[cetirunv1alpha1.AnnotationCopilotSignInGeneration]; generation == "" ||
+		token.Annotations[cetirunv1alpha1.AnnotationCopilotSignInCompleted] != generation || token.Annotations[copilotSignInFloorAnnotation] != "1" {
+		t.Fatalf("the completion must stand unfenced: %v", token.Annotations)
+	}
+	entries := auditEntries(t, logs)
+	if len(entries) != 1 || entries[0].Action != auditCopilotSignInCompleted || entries[0].Outcome != auditSucceeded ||
+		entries[0].Target.Name != "alice-gw" || entries[0].Target.UID != "uid-1" || entries[0].Status != http.StatusOK {
+		t.Fatalf("want one line of the completion: %s", logs.String())
+	}
+	// A later poll reads the outcome, and writes no line.
+	logs.Reset()
+	if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginSucceeded {
+		t.Fatalf("after the completion: %+v", resp)
+	}
+	if entries := auditEntries(t, logs); len(entries) != 0 {
+		t.Fatalf("a poll that changes nothing has no line: %s", logs.String())
+	}
+}
+
+// A sign-in can complete without the poll that completed it reporting that:
+// its replica stops before it reports the outcome, or the step that ended
+// the sign-in stops before it settles the outcome. The poll that settles the
+// outcome finds the sign-in completed, publishes that, and writes the line of
+// the completion. The outcome is published with a versioned write, so only
+// that poll writes the line: not a poll that settles it while another does,
+// nor one whose publication fails, nor a later one. A cancel that settles it
+// answers copilot_login_completed, which the line of the cancel records.
+func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
+	const generation = "0a1b2c3d"
+	// setup leaves sign-in 1 in state, committed with generation, past its
+	// lease; the token Secret records the sign-in as completed.
+	setup := func(t *testing.T, state string) (*loginFixture, *bytes.Buffer) {
+		t.Helper()
+		f := newLoginFixture(t)
+		f.call(http.MethodPost, "alice")
+		login := f.secret(copilotLoginSecretName)
+		login.Data[loginState] = []byte(copilotLoginCompleting)
+		login.Data[loginCompletingUntil] = []byte(f.clock.Add(copilotLoginLease).Format(time.RFC3339))
+		login.Data[loginGeneration] = []byte(generation)
+		if state == copilotLoginEnding {
+			login.Data = endingCopilotLoginData(login.Data, copilotLoginFailed, "The sign-in did not finish. Start it again.")
+		}
+		if err := f.fc.Update(context.Background(), login); err != nil {
+			t.Fatal(err)
+		}
+		token := f.secret(cetirunv1alpha1.CopilotTokenSecretName)
+		token.Data = map[string][]byte{cetirunv1alpha1.CopilotTokenSecretKey: []byte("gho_alice")}
+		token.Annotations[cetirunv1alpha1.AnnotationCopilotSignInGeneration] = generation
+		token.Annotations[cetirunv1alpha1.AnnotationCopilotSignInCompleted] = generation
+		if err := f.fc.Update(context.Background(), token); err != nil {
+			t.Fatal(err)
+		}
+		f.clock = f.clock.Add(copilotLoginLease + time.Second)
+		return f, captureLogs(t)
+	}
+	poll := func(t *testing.T, f *loginFixture, want string) {
+		t.Helper()
+		if _, resp := f.call(http.MethodGet, "alice"); resp.State != want {
+			t.Fatalf("poll: %+v, want %q", resp, want)
+		}
+	}
+	// completions counts the lines of the completion.
+	completions := func(t *testing.T, logs *bytes.Buffer) int {
+		t.Helper()
+		entries := auditEntries(t, logs)
+		for _, entry := range entries {
+			if entry.Action != auditCopilotSignInCompleted || entry.Outcome != auditSucceeded || entry.Status != http.StatusOK ||
+				entry.Target.Name != "alice-gw" || entry.Target.UID != "uid-1" {
+				t.Fatalf("unexpected audit line: %s", entry.raw)
+			}
+		}
+		return len(entries)
+	}
+	for _, state := range []string{copilotLoginCompleting, copilotLoginEnding} {
+		t.Run("a poll that settles a sign-in "+state, func(t *testing.T) {
+			f, logs := setup(t, state)
+			poll(t, f, copilotLoginSucceeded)
+			poll(t, f, copilotLoginSucceeded)
+			if n := completions(t, logs); n != 1 {
+				t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+			}
+		})
+	}
+	t.Run("a poll while another settles it", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginCompleting)
+		ending := func(obj client.Object) bool {
+			secret, ok := obj.(*corev1.Secret)
+			return ok && secret.Name == copilotLoginSecretName && string(secret.Data[loginState]) == copilotLoginEnding
+		}
+		f.stallAfter(ending, func() { poll(t, f, copilotLoginSucceeded) })
+		poll(t, f, copilotLoginSucceeded)
+		if n := completions(t, logs); n != 1 {
+			t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+		}
+	})
+	t.Run("a poll whose publication fails", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginEnding)
+		failed := false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if secret, ok := obj.(*corev1.Secret); ok && !failed && secret.Name == copilotLoginSecretName &&
+					string(secret.Data[loginState]) == copilotLoginSucceeded {
+					failed = true
+					return errors.New("connection reset by peer")
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		poll(t, f, copilotLoginPending)
+		if n := completions(t, logs); n != 0 {
+			t.Fatalf("an outcome that was not published has no line: %s", logs.String())
+		}
+		poll(t, f, copilotLoginSucceeded)
+		if n := completions(t, logs); n != 1 {
+			t.Fatalf("%d lines of the completion, want 1: %s", n, logs.String())
+		}
+	})
+	t.Run("a cancel that settles it", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginCompleting)
+		if w, _ := f.call(http.MethodDelete, "alice"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "copilot_login_completed") {
+			t.Fatalf("a cancel of a completed sign-in: status %d %s", w.Code, w.Body.String())
+		}
+		poll(t, f, copilotLoginSucceeded)
+		if n := completions(t, logs); n != 0 {
+			t.Fatalf("a poll after the cancel published the outcome has no line: %s", logs.String())
+		}
+	})
 }
 
 // A sign-in being ended keeps its generation, and the browser sees it as

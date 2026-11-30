@@ -51,8 +51,8 @@ const (
 )
 
 // auditCopilotSignInCompleted is the action of a GitHub Copilot sign-in that
-// a poll completed. The poll is a GET, which the middleware does not record,
-// so its handler writes the line.
+// completed. The poll that completes it, or that settles its outcome, is a
+// GET, which the middleware does not record, so its handler writes the line.
 const auditCopilotSignInCompleted = "agent.copilot_signin.complete"
 
 // auditName says where the name of the object that a route changes comes from.
@@ -438,8 +438,12 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 }
 
 // auditCopilotSignIn writes the audit line of a GitHub Copilot sign-in that a
-// poll completed, with outcome succeeded, or unknown when the poll could not
-// read back whether its completion took effect.
+// poll completed: with outcome succeeded, or unknown when the poll could not
+// read back whether its completion took effect. A poll that settles the
+// outcome of a sign-in whose completion did not report it, and finds that it
+// completed, writes the line with outcome succeeded when its own versioned
+// write publishes that outcome. Only one request can publish it, so the
+// settlement has one line.
 func auditCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, outcome string) {
 	writeAuditLine(r.Context(), auditLine{
 		action: auditCopilotSignInCompleted,
