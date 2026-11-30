@@ -232,6 +232,14 @@ class IstioGatewayIsolationTests(unittest.TestCase):
             "/connections-demo/term/": False,
             "/connectionsdemo": False,
             "/ui/connections/": False,
+            "/usage": True,
+            "/usage/": True,
+            "/usage/term/": False,
+            "/usage/desktop/": False,
+            "/usage/cetirun-auth/status": False,
+            "/usage-demo/term/": False,
+            "/usagedemo": False,
+            "/ui/usage/": False,
             "/admin": True,
             "/admin/users": True,
             "/admin-tools/term/": False,
@@ -258,6 +266,7 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         exemptions = self._lua_string_list("EXEMPT_PATH_PREFIXES") + self._lua_string_list("EXEMPT_EXACT_PATHS")
         routes = set(re.findall(r'path="/([^/":]+)', app))
         self.assertIn("connections", routes)
+        self.assertIn("usage", routes)
         for route in routes:
             with self.subTest(route=route):
                 self.assertIn("/" + route, exemptions)

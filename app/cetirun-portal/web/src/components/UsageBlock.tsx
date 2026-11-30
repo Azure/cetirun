@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Text, tokens } from "@fluentui/react-components";
 import type { AIGatewayBudget } from "../types/instance";
 import { budgetSentence, formatUTC, keyStateText, timeAgo } from "../utils/budget";
@@ -57,16 +57,21 @@ export function BudgetSummary({ budget, copilot }: { budget: AIGatewayBudget; co
   );
 }
 
-/** The Usage section of the Agent page. Renders nothing before the operator has read the key. */
-export function UsageBlock({ budget, copilot }: { budget?: AIGatewayBudget; copilot?: boolean }) {
-  if (!budget) return null;
+/**
+ * The Usage section of the Agent page: the current period of the key's budget,
+ * and the usage history of the Agent when the Portal reads it. Renders nothing
+ * before the operator has read the key and without a history.
+ */
+export function UsageBlock({ budget, copilot, history }: { budget?: AIGatewayBudget; copilot?: boolean; history?: ReactNode }) {
+  if (!budget && !history) return null;
   return (
     <div className="portal-section">
       <div className="portal-inline" style={{ alignItems: "baseline" }}>
         <h2 className="portal-section-title">Usage</h2>
-        <span className="portal-note">budget of the Agent's AI Gateway key</span>
+        {budget && <span className="portal-note">budget of the Agent's AI Gateway key</span>}
       </div>
-      <BudgetSummary budget={budget} copilot={copilot} />
+      {budget && <BudgetSummary budget={budget} copilot={copilot} />}
+      {history}
     </div>
   );
 }

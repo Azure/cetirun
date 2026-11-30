@@ -78,4 +78,12 @@ describe("UsageBlock", () => {
     const { container } = render(<UsageBlock />);
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("shows the usage history also before the operator has read the key", () => {
+    render(<UsageBlock history={<p>The last 30 days</p>} />);
+    expect(screen.getByRole("heading", { name: "Usage" })).toBeInTheDocument();
+    expect(screen.getByText("The last 30 days")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "AI Gateway budget" })).not.toBeInTheDocument();
+    expect(screen.queryByText("budget of the Agent's AI Gateway key")).not.toBeInTheDocument();
+  });
 });

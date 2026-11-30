@@ -274,6 +274,32 @@
         "table__renderLinks": [],
         "colorRules": []
       }
+    },
+    {
+      "id": "fb13bc9e-5fb8-4ae4-9667-13bae4522719",
+      "title": "Node file systems",
+      "visualType": "table",
+      "pageId": "3685b896-5e04-425d-8c9c-856f592d2ce1",
+      "layout": {
+        "x": 0,
+        "y": 32,
+        "width": 24,
+        "height": 8
+      },
+      "queryRef": {
+        "kind": "query",
+        "queryId": "9759aa56-d115-4c62-9bf4-418b4520151e"
+      },
+      "visualOptions": {
+        "table__enableRenderLinks": true,
+        "colorRulesDisabled": true,
+        "crossFilterDisabled": false,
+        "drillthroughDisabled": false,
+        "crossFilter": [],
+        "drillthrough": [],
+        "table__renderLinks": [],
+        "colorRules": []
+      }
     }
   ],
   "baseQueries": [],
@@ -461,6 +487,19 @@
       "id": "8ab4a1ba-cfe5-4154-bcb0-fe6bd231a855",
       "usedVariables": [
         "_cluster"
+      ]
+    },
+    {
+      "dataSource": {
+        "kind": "inline",
+        "dataSourceId": "d74468b0-4dfd-4bc9-8f28-772354ebf950"
+      },
+      "text": "// The kubelet reports the file systems of its node in the series of the root cgroup.\nlet newest = (T: (Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string)) {\n    T\n    | where Timestamp between (_startTime .. _endTime) and Cluster in (_cluster) and tostring(Labels.id) == \"/\"\n    | summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)\n};\nnewest(ContainerFsUsageBytes)\n| join kind=inner (newest(ContainerFsLimitBytes) | project Cluster, Host, Device, Size = Value) on Cluster, Host, Device\n| where Size > 0\n// The fullest first: the kubelet evicts Pods from a node whose file system is nearly full.\n| project Cluster, Node = Host, Device, UsedPercent = round(100 * Value / Size, 1),\n    UsedGiB = round(Value / exp2(30), 1), SizeGiB = round(Size / exp2(30), 1), Time = Timestamp\n| order by UsedPercent desc",
+      "id": "9759aa56-d115-4c62-9bf4-418b4520151e",
+      "usedVariables": [
+        "_cluster",
+        "_endTime",
+        "_startTime"
       ]
     },
     {
