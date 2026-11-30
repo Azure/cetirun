@@ -22,6 +22,9 @@ describe("usage API", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/admin/usage?fromDay=2026-11-01&toDay=2026-11-29&groupBy=user&team=sm+team&page=2");
     await getUsage({ fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "agent", page: 1 });
     expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/usage?fromDay=2026-11-01&toDay=2026-11-29&groupBy=agent");
+    // The route filter of a model's group goes along with the model.
+    await getUsage({ fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "day", model: "gpt-6-astra", copilot: "false" });
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/v1/usage?fromDay=2026-11-01&toDay=2026-11-29&groupBy=day&model=gpt-6-astra&copilot=false");
   });
 
   it("reads an Agent's usage through the owner's or the administrator's route", async () => {

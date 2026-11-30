@@ -315,7 +315,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
               <UsageBlock
                 budget={instance.aiGateway?.budget}
                 copilot={instance.aiGateway?.githubCopilot}
-                history={features?.usageReportEnabled ? <UsageHistory instanceName={instance.instanceName} /> : undefined}
+                history={features?.usageReportEnabled ? <UsageHistory instanceName={instance.instanceName} uid={instance.uid} /> : undefined}
               />
 
               <TeamSkillsBlock instance={instance} />

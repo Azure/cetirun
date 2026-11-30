@@ -136,8 +136,8 @@ shows **Block pending**. When the AI Gateway lost the record of the key, the
 Portal shows **Key recovery required** with the last spend that the operator
 read. Refer to
 [Recover a missing key record](../ai-gateway/#recover-a-missing-key-record).
-The Portal does not calculate a remaining amount. It does not show the history
-of the budget or the budget of an AI Gateway team.
+The Portal does not calculate a remaining amount, and it does not show the
+budget of an AI Gateway team.
 
 With the usage report, the Portal also shows the history of the usage, from
 the request log of the AI Gateway in Azure Data Explorer:
@@ -147,9 +147,13 @@ the request log of the AI Gateway in Azure Data Explorer:
 - The **Usage** page shows each user the usage of the user's Agents.
 - **Admin → Usage** shows the usage of the cluster by Team, user, Agent, model,
   or day. Select a group to see its parts: a Team's users, a user's Agents, an
-  Agent's models, and a model's days. The report does not merge AI Gateway
-  users. An Agent without a verified owner, or a key alias from before CetiRun
-  v0.2.0, is a user of its own. The page names these users.
+  Agent's models, and a model's days.
+
+On the **Usage** page and in **Admin → Usage**, the calls of the owners' GitHub
+Copilot routes have their own group for each model, marked **GitHub Copilot**.
+The days of that group count only these calls. **Admin → Usage** does not
+merge AI Gateway users. An Agent without a verified owner, or a key alias from
+before CetiRun v0.2.0, is a user of its own. The page names these users.
 
 These numbers can be a minute late. Their sum for a month can differ from the
 spend of the budget. For example, the reset of a budget can come up to ten

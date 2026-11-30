@@ -210,12 +210,25 @@ export const GROUPING_LABELS: Record<UsageGroupBy, string> = {
 /**
  * The drill-down of a group: the filter that keeps its rows and the grouping
  * that splits them. Groups without a key have none, because an empty filter
- * keeps every row.
+ * keeps every row. A model's group also keeps its route: the owners' GitHub
+ * Copilot routes, or the other ones.
  */
-export function drillDown(group: UsageGroup, groupBy: UsageGroupBy, groupings: UsageGroupBy[]): { filter: keyof UsageFilters; groupBy: UsageGroupBy } | undefined {
+export function drillDown(group: UsageGroup, groupBy: UsageGroupBy, groupings: UsageGroupBy[]): {
+  filter: keyof UsageFilters;
+  groupBy: UsageGroupBy;
+  copilot?: "true" | "false";
+} | undefined {
   if (!group.key || groupBy === "day") return undefined;
   const filter = groupBy as keyof UsageFilters;
   const order = groupings.indexOf(groupBy);
   const next = groupings[order + 1];
-  return next ? { filter, groupBy: next } : undefined;
+  if (!next) return undefined;
+  return groupBy === "model" && group.copilot !== undefined
+    ? { filter, groupBy: next, copilot: group.copilot ? "true" : "false" }
+    : { filter, groupBy: next };
+}
+
+/** The name of a route filter. */
+export function routeLabel(copilot: "true" | "false"): string {
+  return copilot === "true" ? "GitHub Copilot" : "Shared models";
 }

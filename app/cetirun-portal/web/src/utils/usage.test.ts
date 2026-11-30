@@ -144,6 +144,9 @@ describe("usage groups", () => {
     expect(drillDown(group({ key: "t/o" }), "user", ADMIN_GROUPINGS)).toEqual({ filter: "user", groupBy: "agent" });
     expect(drillDown(group({ key: "uid" }), "agent", ADMIN_GROUPINGS)).toEqual({ filter: "agent", groupBy: "model" });
     expect(drillDown(group({ key: "gpt" }), "model", USER_GROUPINGS)).toEqual({ filter: "model", groupBy: "day" });
+    // A model's group keeps its route: the owners' GitHub Copilot routes, or the others.
+    expect(drillDown(group({ key: "gpt", copilot: true }), "model", ADMIN_GROUPINGS)).toEqual({ filter: "model", groupBy: "day", copilot: "true" });
+    expect(drillDown(group({ key: "gpt", copilot: false }), "model", USER_GROUPINGS)).toEqual({ filter: "model", groupBy: "day", copilot: "false" });
     expect(drillDown(group({ key: "2026-11-03" }), "day", ADMIN_GROUPINGS)).toBeUndefined();
     // An empty filter keeps every row, so a group without a key has no drill-down.
     expect(drillDown(group({}), "team", ADMIN_GROUPINGS)).toBeUndefined();

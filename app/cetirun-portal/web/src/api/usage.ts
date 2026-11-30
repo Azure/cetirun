@@ -105,6 +105,8 @@ export interface UsageFilters {
   user?: string;
   agent?: string;
   model?: string;
+  /** "true" keeps the rows of the owners' GitHub Copilot routes, "false" the other rows. */
+  copilot?: "true" | "false";
 }
 
 export interface UsageQuery extends UsageFilters {
@@ -135,7 +137,7 @@ async function readUsage<T>(path: string, fallback: string): Promise<T> {
  */
 export function usageSearch(query: UsageQuery): string {
   const search = new URLSearchParams({ fromDay: query.fromDay, toDay: query.toDay, groupBy: query.groupBy });
-  for (const name of ["team", "user", "agent", "model"] as const) {
+  for (const name of ["team", "user", "agent", "model", "copilot"] as const) {
     const value = query[name];
     if (value) search.set(name, value);
   }

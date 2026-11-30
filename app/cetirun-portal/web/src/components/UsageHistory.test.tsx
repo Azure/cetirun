@@ -35,9 +35,9 @@ const usage: AgentUsage = {
   },
 };
 
-function renderHistory(admin = false) {
+function renderHistory(admin = false, uid = "uid-alice-oc") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={client}><UsageHistory instanceName="alice-oc" admin={admin} /></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><UsageHistory instanceName="alice-oc" uid={uid} admin={admin} /></QueryClientProvider>);
 }
 
 describe("UsageHistory", () => {
@@ -89,6 +89,21 @@ describe("UsageHistory", () => {
     vi.mocked(usageApi.getAgentUsage).mockResolvedValue({ available: false, state: "off", reason: "the logs database also holds rows of another cluster" });
     renderHistory(true);
     expect(await screen.findByText("The usage report is off. the logs database also holds rows of another cluster")).toBeInTheDocument();
+  });
+
+  it("reads the history again for a new Agent with the name of a deleted one", async () => {
+    vi.mocked(usageApi.getAgentUsage).mockResolvedValueOnce(usage).mockResolvedValueOnce({ ...usage, totals: zero, models: [], days: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (uid: string) => <QueryClientProvider client={client}><UsageHistory instanceName="alice-oc" uid={uid} /></QueryClientProvider>;
+    const { rerender } = render(view("uid-deleted"));
+    expect(await screen.findByText(/^1,281 requests answered/)).toBeInTheDocument();
+    // The same Agent keeps the history that the Portal has read.
+    rerender(view("uid-deleted"));
+    expect(usageApi.getAgentUsage).toHaveBeenCalledTimes(1);
+    rerender(view("uid-new"));
+    expect(await screen.findByText("No calls recorded in the last 30 days.")).toBeInTheDocument();
+    expect(screen.queryByText(/^1,281 requests answered/)).not.toBeInTheDocument();
+    expect(usageApi.getAgentUsage).toHaveBeenCalledTimes(2);
   });
 
   it("renders nothing and reads nothing without the usage report", () => {

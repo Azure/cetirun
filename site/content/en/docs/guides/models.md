@@ -179,14 +179,18 @@ last 30 days of the Agent:
 - The spend of each day, as bars. A lighter bar is a day whose usage may be
   incomplete.
 - The time until which the collection of the request log covered the period,
-  and the times that it did not cover. A zero shows that there were no calls
-  only for the covered time.
+  and the times that it did not cover. In the covered time, a zero means that
+  no calls were recorded and no heartbeat gap was detected.
 
 The **Usage** page of the Portal shows the usage of your Agents. Select this
 month, last month, the last 90 days, or other days of the last 400 days. An
 Agent that you deleted shows **Deleted**. Select an Agent to see its models,
-and a model to see its days. The numbers come from the request log of the AI
-Gateway. They can be a minute late, and they are not an invoice.
+and a model to see its days.
+
+The calls that your GitHub Copilot subscription answered have their own row
+for each model, marked **GitHub Copilot**. The days of that row count only
+these calls. The numbers come from the request log of the AI Gateway. They can
+be a minute late, and they are not an invoice.
 
 ### When the budget runs out
 

@@ -334,7 +334,7 @@ export function InstanceDetailPage() {
       {(detail.aiGatewayBudget || features?.usageReportEnabled) && <section>
         <h2 className="portal-section-title" style={{ marginBottom: 8 }}>Usage</h2>
         {detail.aiGatewayBudget && <BudgetSummary budget={detail.aiGatewayBudget} />}
-        {features?.usageReportEnabled && <UsageHistory instanceName={detail.name} admin />}
+        {features?.usageReportEnabled && <UsageHistory instanceName={detail.name} uid={detail.uid} admin />}
       </section>}
       {detail.conditions.length > 0 && <section><h2 className="portal-section-title" style={{ marginBottom: 12 }}>Current conditions</h2>{detail.conditions.map((condition) => <div key={condition.type} style={{ marginBottom: 8, overflowWrap: "anywhere" }}><Text weight="semibold">{condition.type}: </Text><Text>{condition.status}{condition.reason ? ` — ${condition.reason}` : ""}{condition.message ? `: ${condition.message}` : ""}</Text></div>)}</section>}
     </div>}

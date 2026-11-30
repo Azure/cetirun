@@ -43,6 +43,7 @@ import {
   groupName,
   incompleteSentence,
   presetPeriod,
+  routeLabel,
   todayUTC,
   unavailableText,
   USER_GROUPINGS,
@@ -59,7 +60,7 @@ const PRESETS: Array<{ value: Preset; label: string }> = [
   { value: "custom", label: "Custom dates" },
 ];
 
-const FILTER_LABELS: Record<keyof UsageFilters, string> = { team: "Team", user: "User", agent: "Agent", model: "Model" };
+const FILTER_LABELS: Record<keyof UsageFilters, string> = { team: "Team", user: "User", agent: "Agent", model: "Model", copilot: "Route" };
 
 /** Maximum groups with pages, as the API pages them. */
 const MAX_GROUPS = 1000;
@@ -75,18 +76,18 @@ function Metric({ label, value, note }: { label: string; value: string; note?: s
 }
 
 /** The first cell of a group: its name, what it is, and its drill-down. */
-function GroupName({ group, groupBy, label, incomplete, onDrill, next }: {
+function GroupName({ group, groupBy, label, incomplete, onDrill, drillTitle }: {
   group: UsageGroup;
   groupBy: UsageGroupBy;
   label: string;
   incomplete: boolean;
   onDrill?: () => void;
-  next?: UsageGroupBy;
+  drillTitle?: string;
 }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-      {onDrill && next ? (
-        <Link as="button" onClick={onDrill} title={`Show the usage of ${label} by ${GROUPING_LABELS[next].toLowerCase()}`}>
+      {onDrill ? (
+        <Link as="button" onClick={onDrill} title={drillTitle}>
           {label}
         </Link>
       ) : (
@@ -114,7 +115,7 @@ function GroupName({ group, groupBy, label, incomplete, onDrill, next }: {
 export function UsageReport({ admin }: { admin: boolean }) {
   const [search, setSearch] = useSearchParams();
   const groupings = admin ? ADMIN_GROUPINGS : USER_GROUPINGS;
-  const filterNames: Array<keyof UsageFilters> = admin ? ["team", "user", "agent", "model"] : ["agent", "model"];
+  const filterNames: Array<keyof UsageFilters> = admin ? ["team", "user", "agent", "model", "copilot"] : ["agent", "model", "copilot"];
   const now = new Date();
   const preset = (PRESETS.some((option) => option.value === search.get("period")) ? search.get("period") : "thisMonth") as Preset;
   const range = preset === "custom"
@@ -125,7 +126,11 @@ export function UsageReport({ admin }: { admin: boolean }) {
   const filters: UsageFilters = {};
   for (const name of filterNames) {
     const value = search.get(name);
-    if (value) filters[name] = value;
+    if (name === "copilot") {
+      if (value === "true" || value === "false") filters.copilot = value;
+    } else if (value) {
+      filters[name] = value;
+    }
   }
   const page = Math.max(1, Math.floor(Number(search.get("page"))) || 1);
   const query: UsageQuery = { ...range, groupBy, ...filters, page };
@@ -188,7 +193,7 @@ export function UsageReport({ admin }: { admin: boolean }) {
       {Object.keys(filters).length > 0 && (
         <div className="portal-chips" role="group" aria-label="Filters">
           {filterNames.filter((name) => filters[name]).map((name) => {
-            const value = search.get(`${name}Label`) || filters[name];
+            const value = name === "copilot" && filters.copilot ? routeLabel(filters.copilot) : search.get(`${name}Label`) || filters[name];
             return (
               <Button
                 key={name}
@@ -255,6 +260,7 @@ export function UsageReport({ admin }: { admin: boolean }) {
                 {groups.map((group) => {
                   const drill = drillDown(group, shown, groupings);
                   const label = groupName(group, shown, groups);
+                  const route = drill?.copilot ? ` (${routeLabel(drill.copilot)})` : "";
                   return (
                     <TableRow key={`${group.key}:${group.copilot ?? ""}`}>
                       <TableCell>
@@ -263,8 +269,15 @@ export function UsageReport({ admin }: { admin: boolean }) {
                           groupBy={shown}
                           label={label}
                           incomplete={incomplete.has(group.key)}
-                          next={drill?.groupBy}
-                          onDrill={drill ? () => update({ [drill.filter]: group.key, [`${drill.filter}Label`]: label, groupBy: drill.groupBy }) : undefined}
+                          drillTitle={drill ? `Show the usage of ${label}${route} by ${GROUPING_LABELS[drill.groupBy].toLowerCase()}` : undefined}
+                          onDrill={drill
+                            ? () => update({
+                              [drill.filter]: group.key,
+                              [`${drill.filter}Label`]: label,
+                              groupBy: drill.groupBy,
+                              ...(drill.copilot ? { copilot: drill.copilot } : {}),
+                            })
+                            : undefined}
                         />
                       </TableCell>
                       <TableCell>{formatCount(group.answered)}</TableCell>

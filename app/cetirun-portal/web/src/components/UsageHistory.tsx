@@ -133,13 +133,19 @@ function HistoryBody({ usage, days }: { usage: AgentUsage; days: number }) {
 /**
  * The usage history of an Agent: its last days in the AI Gateway request log,
  * in total, by model and by day. Renders nothing when the Portal does not
- * read the usage report.
+ * read the usage report. The UID keeps the history of a deleted Agent apart
+ * from a new Agent with the same name.
  */
-export function UsageHistory({ instanceName, admin = false, days = HISTORY_DAYS }: { instanceName: string; admin?: boolean; days?: number }) {
+export function UsageHistory({ instanceName, uid, admin = false, days = HISTORY_DAYS }: {
+  instanceName: string;
+  uid: string;
+  admin?: boolean;
+  days?: number;
+}) {
   const { data: features } = useFeatures();
   const enabled = Boolean(features?.usageReportEnabled);
   const { data, isLoading, error } = useQuery<AgentUsage, Error>({
-    queryKey: ["usage", admin ? "admin" : "owner", "agent", instanceName, days],
+    queryKey: ["usage", admin ? "admin" : "owner", "agent", instanceName, uid, days],
     queryFn: () => getAgentUsage(instanceName, days, admin),
     enabled,
     staleTime: 5 * 60_000,

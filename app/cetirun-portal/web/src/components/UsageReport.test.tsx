@@ -172,6 +172,31 @@ describe("UsageReport for a user", () => {
     expect(within(models).getAllByRole("button", { name: "claude-haiku-5.5" })).toHaveLength(2);
     expect(within(models).getByText("GitHub Copilot")).toHaveClass("status-label");
     expect(screen.getByRole("button", { name: "Remove the filter Agent: alice-oc" })).toBeInTheDocument();
+
+    // The days of a model's GitHub Copilot group keep its route.
+    const [viaCopilot, viaShared] = within(models).getAllByRole("button", { name: "claude-haiku-5.5" });
+    expect(viaCopilot).toHaveAttribute("title", "Show the usage of claude-haiku-5.5 (GitHub Copilot) by day");
+    expect(viaShared).toHaveAttribute("title", "Show the usage of claude-haiku-5.5 (Shared models) by day");
+    fireEvent.click(viaCopilot);
+    await vi.waitFor(() => expect(lastCall(usageApi.getUsage)).toEqual({
+      fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "day", agent: "uid-1", model: "claude-haiku-5.5", copilot: "true", page: 1,
+    }));
+    const filters = screen.getByRole("group", { name: "Filters" });
+    expect(within(filters).getByRole("button", { name: "Remove the filter Route: GitHub Copilot" })).toBeInTheDocument();
+    fireEvent.click(within(filters).getByRole("button", { name: "Remove the filter Route: GitHub Copilot" }));
+    await vi.waitFor(() => expect(lastCall(usageApi.getUsage)).toEqual({
+      fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "day", agent: "uid-1", model: "claude-haiku-5.5", page: 1,
+    }));
+  });
+
+  it("drills down into the days of a model's group through the shared models", async () => {
+    vi.mocked(usageApi.getUsage).mockResolvedValue(
+      report([group({ key: "gpt-6-astra", copilot: true }), group({ key: "gpt-6-astra", copilot: false })], { groupBy: "model" }));
+    renderReport(false, "/usage?groupBy=model");
+    const models = await screen.findByRole("table", { name: "Usage by model" });
+    fireEvent.click(within(models).getAllByRole("button", { name: "gpt-6-astra" })[1]);
+    await vi.waitFor(() => expect(lastCall(usageApi.getUsage)).toMatchObject({ groupBy: "day", model: "gpt-6-astra", copilot: "false" }));
+    expect(screen.getByRole("button", { name: "Remove the filter Route: Shared models" })).toBeInTheDocument();
   });
 
   it("reads last month, and dates in UTC", async () => {
@@ -191,8 +216,9 @@ describe("UsageReport for a user", () => {
 
   it("ignores the filters and groupings of the admin report in the address", async () => {
     vi.mocked(usageApi.getUsage).mockResolvedValue(report([]));
-    renderReport(false, "/usage?groupBy=team&team=sm-team&user=tenant-1/object-bob&model=gpt-6-sol");
+    renderReport(false, "/usage?groupBy=team&team=sm-team&user=tenant-1/object-bob&model=gpt-6-sol&copilot=yes");
     await screen.findByText("No calls recorded in this period with these filters.");
+    // A route filter other than true or false is ignored too.
     expect(lastCall(usageApi.getUsage)).toEqual({ fromDay: "2026-11-01", toDay: "2026-11-29", groupBy: "agent", model: "gpt-6-sol", page: 1 });
   });
 });
