@@ -36,4 +36,14 @@ describe("AdminLayout", () => {
     expect(screen.getByRole("link", { name: "Skills" })).toHaveAttribute("href", "/admin/skills");
     expect(screen.getByText("Skills page")).toBeInTheDocument();
   });
+
+  it("links to the Usage page only when the Portal reads the usage report", () => {
+    features.data = { ...base, usageReportEnabled: false };
+    const { unmount } = renderLayout();
+    expect(screen.queryByRole("link", { name: "Usage" })).not.toBeInTheDocument();
+    unmount();
+    features.data = { ...base, usageReportEnabled: true };
+    renderLayout();
+    expect(screen.getByRole("link", { name: "Usage" })).toHaveAttribute("href", "/admin/usage");
+  });
 });

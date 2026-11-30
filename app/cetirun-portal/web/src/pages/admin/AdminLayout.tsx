@@ -5,6 +5,7 @@ import { NavLink, Outlet } from "react-router-dom";
 import {
   Bot20Regular,
   Box20Regular,
+  DataUsage20Regular,
   PeopleTeam20Regular,
   PuzzlePiece20Regular,
   ShieldTask20Regular,
@@ -40,6 +41,12 @@ export function AdminLayout() {
             <Bot20Regular />
             Agents
           </NavLink>
+          {features?.usageReportEnabled && (
+            <NavLink to="/admin/usage" className="portal-side-link">
+              <DataUsage20Regular />
+              Usage
+            </NavLink>
+          )}
         </div>
       </aside>
       <main className="portal-split-main">
