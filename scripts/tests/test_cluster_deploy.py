@@ -477,7 +477,7 @@ LOG_COLUMNS = ("Timestamp:datetime, ObservedTimestamp:datetime, TraceId:string, 
 METRIC_COLUMNS = ("Timestamp:datetime, SeriesId:long, Labels:dynamic, Value:real, Container:string, Namespace:string, "
                   "Pod:string, Cluster:string, Host:string")
 # A metric table: its metric name in PascalCase, from a component that CetiRun collects.
-METRIC_TABLE = r"\b((?:Adxmon|Kube|Litellm|Cetirun)[A-Z]\w*)\b"
+METRIC_TABLE = r"\b((?:Adxmon|Kube|Litellm|Cetirun|Container)[A-Z]\w*)\b"
 LOG_TABLE = r"\b(Platform|Gateway|Ingress|Telemetry|Kubelet|Containerd)\b"
 
 
@@ -549,6 +549,7 @@ class AdxScriptTests(unittest.TestCase):
         # A metric table that does not exist yet fails the whole query, CollectionHealth() included.
         read = {table for text in texts["CetiRunMetrics"] for table in re.findall(METRIC_TABLE, text)}
         self.assertIn("AdxmonCollectorLogsDropped", read)
+        self.assertIn("ContainerFsUsageBytes", read)
         self.assertLessEqual(read, set(metrics))
         # The log tables that the functions, the health check and the dashboard read.
         log_reads = set(re.findall(r'database\("__LOGS_DATABASE__"\)\.(\w+)', health))

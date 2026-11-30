@@ -169,6 +169,44 @@ A containerd line has `key=value` fields, such as `level` and `msg`. The
 `parse-kv` operator of Kusto splits them. Set `logs.node.enabled` to `false`
 to leave both journals out.
 
+The kubelet's metrics include the file systems and the disks of each node, in
+the series of its root cgroup:
+
+| Table | Content |
+| --- | --- |
+| `ContainerFsUsageBytes`, `ContainerFsLimitBytes` | The use and the size of each file system, in bytes |
+| `ContainerFsInodesFree`, `ContainerFsInodesTotal` | The free and the total inodes of each file system |
+| `ContainerFsIoTimeSecondsTotal` | A counter of the IO time of each partition. On Kubernetes 1.37, the kubelet divides its milliseconds by 1,000,000,000, so the counter is 1,000,000 times too low. There, 1,000,000 times its rate is the share of busy time. It stays at 0 for an NVMe partition, as below |
+| `ContainerFsSectorReadsTotal`, `ContainerFsSectorWritesTotal` | Counters of the 512-byte sectors that each partition read and wrote. They stay at 0 for an NVMe partition, as below |
+
+On Kubernetes 1.37, the kubelet reads the IO time and the sectors only of the
+partitions whose names start with `sd`, `vd`, `xvd` or `dm-`. For an NVMe
+partition, such as `nvme0n1p1`, the three counters stay at 0, also when the
+disk is busy. A 0 does not mean that the disk is idle. The size and the use
+of its file system are correct. The default node sizes of the cluster template,
+such as `Standard_D16s_v6`, attach their disks through NVMe.
+
+`Host` names the node, and `Labels.device` the file system or the partition.
+The kubelet evicts Pods from a node when one of its file systems is nearly
+full. For example, the fullest file systems of the last 10 minutes:
+
+```kusto
+ContainerFsUsageBytes
+| where Timestamp > ago(10m)
+| summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
+| join kind=inner (ContainerFsLimitBytes
+    | where Timestamp > ago(10m)
+    | summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
+    | project Cluster, Host, Device, Size = Value) on Cluster, Host, Device
+| where Size > 0
+| project Cluster, Host, Device, UsedPercent = round(100 * Value / Size, 1)
+| order by UsedPercent desc
+```
+
+The chart leaves out the network metrics of the kubelet. They repeat every
+interface of the node for each Pod on the host network, and the node reports
+the interface of every Pod.
+
 ## Attribution
 
 Every row has the columns `Cluster`, `Namespace`, `Pod` and `Container`. A
@@ -365,7 +403,8 @@ dashboard with two pages:
   calls over time; tokens by model; failed calls by error; latency by model.
   LiteLLM's health check probes are left out.
 - **Platform health**: `CollectionHealth()`, container restarts, Warning
-  events with CetiRun's namespaces first, and the current Agents.
+  events with CetiRun's namespaces first, the current Agents, and the node
+  file systems, the fullest first.
 
 To use it:
 
@@ -449,6 +488,7 @@ Also watch these signals of the platform:
 - The expiry of the certificates. Refer to
   [Certificates and credentials](../certificates/).
 - The use of the HOME volumes and of the AI Gateway database.
+- The use of the node file systems.
 - The node counts of the node pools, compared with their maximum counts.
 
 ## Prerequisites
@@ -734,7 +774,8 @@ amounts each day:
 | Agent logs | Some hundreds | Less than 1 MB. It grows with what the Agents print |
 
 Kusto compresses this data about ten times. The metrics grow with the number
-of containers, and the logs with the use of the AI Gateway and the Agents. When
+of containers, and the logs with the use of the AI Gateway and the Agents. The
+file systems of a node add about 42 series, or 60,000 rows a day. When
 the collection starts on a node, it also sends the kubelet and containerd
 journal that the node keeps. On the test cluster, this was about 350,000 rows
 and 125 MB for four nodes.
