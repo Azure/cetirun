@@ -175,8 +175,15 @@ the series of its root cgroup:
 | --- | --- |
 | `ContainerFsUsageBytes`, `ContainerFsLimitBytes` | The use and the size of each file system, in bytes |
 | `ContainerFsInodesFree`, `ContainerFsInodesTotal` | The free and the total inodes of each file system |
-| `ContainerFsIoTimeSecondsTotal` | A counter of the IO time of each partition. On Kubernetes 1.37, the kubelet divides its milliseconds by 1,000,000,000, so the counter is 1,000,000 times too low. There, 1,000,000 times its rate is the share of busy time |
-| `ContainerFsSectorReadsTotal`, `ContainerFsSectorWritesTotal` | Counters of the 512-byte sectors that each partition read and wrote |
+| `ContainerFsIoTimeSecondsTotal` | A counter of the IO time of each partition. On Kubernetes 1.37, the kubelet divides its milliseconds by 1,000,000,000, so the counter is 1,000,000 times too low. There, 1,000,000 times its rate is the share of busy time. It stays at 0 for an NVMe partition, as below |
+| `ContainerFsSectorReadsTotal`, `ContainerFsSectorWritesTotal` | Counters of the 512-byte sectors that each partition read and wrote. They stay at 0 for an NVMe partition, as below |
+
+On Kubernetes 1.37, the kubelet reads the IO time and the sectors only of the
+partitions whose names start with `sd`, `vd`, `xvd` or `dm-`. For an NVMe
+partition, such as `nvme0n1p1`, the three counters stay at 0, also when the
+disk is busy, so a 0 does not mean that the disk is idle. The size and the use
+of its file system are correct. The default node sizes of the cluster template,
+such as `Standard_D16s_v6`, attach their disks through NVMe.
 
 `Host` names the node, and `Labels.device` the file system or the partition.
 The kubelet evicts Pods from a node when one of its file systems is nearly
