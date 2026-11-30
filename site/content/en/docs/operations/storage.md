@@ -354,14 +354,15 @@ instead: a StatefulSet with another selector cannot take over the running Pod.
 So does a Pod that an unfinished upgrade left without its StatefulSet, when the
 new selector does not match its labels. Set `nameOverride` back.
 
-The hook also stops an upgrade whose values omit the claim that the chart
-creates, `cetirun-<name>-data`, while this claim exists. If the release of the
-Agent created the claim and Helm does not keep it, the upgrade deletes the
-claim and its files. The hook stops such an upgrade before it replaces the
-StatefulSet, for example for a change to the claim template. It also stops an
-upgrade that changes only the Pod template, for example a change to
-`persistence.existingClaim`. It does so also when no Pod runs, for example
-while the Agent is suspended, and also without a StatefulSet.
+The hook also stops an upgrade whose values omit the chart's claim,
+`cetirun-<name>-data`, while this claim exists and Helm does not keep it. If
+the Agent's release created the claim, the upgrade deletes it and its files,
+also after a restore that dropped its Helm annotations. So the hook stops for
+any such claim, before it replaces the StatefulSet, for example for a change to
+the claim template. It also stops an upgrade that changes only the Pod
+template, for example a change to `persistence.existingClaim`. It does so also
+when no Pod runs, for example while the Agent is suspended, and also without a
+StatefulSet.
 
 To keep the claim, restore the persistence values that create it. Or first
 annotate the claim, so that Helm keeps it:

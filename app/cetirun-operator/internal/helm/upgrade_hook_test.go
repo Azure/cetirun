@@ -238,6 +238,15 @@ const (
 		"do not create it, so an upgrade\nwith them deletes it, with its files. Before the upgrade runs again, set back " +
 		"the persistence values\nthat create it, or first keep the claim out of the deletions of Helm:\n" +
 		"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n"
+	// upgradeHookUnknownClaimMessage is what the hook says about a claim of the
+	// name of the chart's claim whose annotations do not name this release, when
+	// the new values do not create it and Helm does not keep it: Helm deletes it
+	// if the release's last revision has it, whatever its annotations say now.
+	upgradeHookUnknownClaimMessage = "The claim cetirun-example-data exists, and the new values do not create it. Its " +
+		"annotations do not name this release,\nbut Helm deletes it with the upgrade, with its files, if the release " +
+		"created it, also when the claim lost\nthose annotations, for example in a restore. Before the upgrade runs " +
+		"again, set back the persistence values\nthat create it, or first keep the claim out of the deletions of " +
+		"Helm:\nkubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n"
 )
 
 // hookClaim is a PVC of the namespace: the release that created it, its
@@ -709,13 +718,21 @@ func TestUpgradeHookScript(t *testing.T) {
 			claims:      map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "delete"}},
 			output:      upgradeHookDroppedMessage + "HOME of the running Pod is in that claim.\n",
 			absent:      "--cascade=orphan"},
-		// Helm deletes only what its release has: a claim of the same name that no release created stays.
-		{name: "changed selector, a claim of the name of the chart's claim from no release",
+		// Helm deletes what the release's last revision has, which the hook does not read, also when the claim
+		// lost the annotations that name the release, for example in a restore. So a claim of that name whose
+		// annotations do not name the release stops the upgrade too, unless it is kept.
+		{name: "changed selector, a claim of the name of the chart's claim without the release",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
 			live:        map[string]string{liveSelectorName: "other"},
 			claims:      map[string]hookClaim{"cetirun-example-data": {}},
+			output:      "Set nameOverride back.\n" + upgradeHookUnknownClaimMessage + "HOME of the running Pod is in that claim.\n",
+			absent:      "--cascade=orphan"},
+		{name: "changed selector, a kept claim of the name of the chart's claim without the release",
+			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
+			live:        map[string]string{liveSelectorName: "other"},
+			claims:      map[string]hookClaim{"cetirun-example-data": {policy: "keep"}},
 			output:      "The new StatefulSet of the same name then mounts the same HOME claim, cetirun-example-data.",
-			absent:      "helm.sh/resource-policy"},
+			absent:      "Helm deletes it"},
 		// Keeping a claim does not stop a deletion already asked for: the claim goes once no Pod mounts it.
 		{name: "changed selector, the kept claim of the chart is being deleted",
 			persistence: map[string]any{"useStatefulSetVolumeClaim": false, "existingClaim": "cetirun-example-data"},
@@ -846,12 +863,33 @@ func TestUpgradeHookScript(t *testing.T) {
 			output: "HOME of the running Pod is in an emptyDir.\n", absent: "delete the Pod"},
 		{name: "failed read of the Pod without its StatefulSet", missing: "yes", failRead: "pod/cetirun-example-0",
 			output: "unable to return a response", absent: "not found, nothing to do"},
-		// A size of the claim template changes only the StatefulSet; a claim of the chart's name that this release
-		// did not create stays.
-		{name: "grown volume beside a claim of the name of the chart's claim from no release",
+		// A size of the claim template changes only the StatefulSet, but Helm can still delete a claim of the
+		// chart's name that the new values do not create: unless it is kept, the hook replaces nothing.
+		{name: "grown volume beside a claim of the name of the chart's claim without the release",
+			live:   map[string]string{liveSize: "100Gi"},
+			claims: map[string]hookClaim{"cetirun-example-data": {}, "data-cetirun-example-0": {}},
+			output: "Immutable StatefulSet fields changed: volumeClaimTemplate size: '100Gi' -> '120Gi'; \n" +
+				upgradeHookUnknownClaimMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
+		{name: "grown volume beside a kept claim of the name of the chart's claim without the release",
 			live:     map[string]string{liveSize: "100Gi"},
-			claims:   map[string]hookClaim{"cetirun-example-data": {}, "data-cetirun-example-0": {}},
+			claims:   map[string]hookClaim{"cetirun-example-data": {policy: "keep"}, "data-cetirun-example-0": {}},
 			succeeds: true, deletes: true, output: "volumeClaimTemplate size: '100Gi' -> '120Gi'"},
+		// A suspended Agent, with no Pod, whose HOME claim a restore created again without the annotations of Helm.
+		{name: "claim template instead of a restored claim of the chart, no Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {}},
+			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
+				upgradeHookUnknownClaimMessage + "So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
+		{name: "claim template instead of a claim of the chart's name from another release, no Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "other"}},
+			output: upgradeHookUnknownClaimMessage, absent: "Orphan-deleting"},
+		{name: "missing StatefulSet, a restored claim of the chart", missing: "yes",
+			claims: map[string]hookClaim{"cetirun-example-data": {}},
+			output: "StatefulSet cetirun-example not found.\n" + upgradeHookUnknownClaimMessage +
+				"So the upgrade stops before Helm changes anything.\n"},
 		{name: "failed read", live: map[string]string{liveSize: "100Gi"}, failRead: "statefulset/cetirun-example",
 			output: "unable to return a response"},
 		{name: "failed read of the HOME of the Pod", persistence: map[string]any{"existingClaim": "home-example"},
