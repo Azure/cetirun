@@ -120,12 +120,16 @@ address or port, have no line either.
 
 `SandboxEgressRefusals()` reads only the lines of the `ingress-mtls` container,
 because an Agent can print lines of the same form in its own containers. It
-names the Agent that had the namespace at the time of the connection. The owner
-and the Team are those that the inventory recorded for the Agent then. Each
-Agent has its namespace from its creation until its delete record or the
-creation of the next Agent of the namespace. A connection when no Agent that
-the inventory knows had the namespace keeps the Agent, the owner and the Team
-empty. For example, the refused names of the last day:
+names the Agent that had the namespace at the time of the connection. An Agent
+has the namespace from its creation until its delete record, the first complete
+snapshot without it, or the next Agent of the namespace. A connection when no
+Agent that the inventory knows had the namespace keeps the Agent, the owner and
+the Team empty.
+
+The owner and the Team are those of the latest inventory record of the Agent
+before the connection. Before the first record of the Agent, they stay empty,
+because they can change before that record. For example, the refused names of
+the last day:
 
 ```kusto
 SandboxEgressRefusals()
