@@ -75,7 +75,7 @@ func TestUsageSendsTheScopeAndTheFiltersAsParameters(t *testing.T) {
 	want := map[string]string{
 		"cluster": "sm", "fromDay": "2026-11-01T00:00:00Z", "toDay": "2026-11-30T00:00:00Z", "groupBy": "agent",
 		"scopeAll": "false", "scopeUser": "tenant/object", "scopeAgents": "a-uid,b-uid",
-		"teamFilter": "", "userFilter": "", "agentFilter": "", "modelFilter": "gpt-5.4-nano",
+		"teamFilter": "", "userFilter": "", "agentFilter": "", "modelFilter": "gpt-5.4-nano", "copilotFilter": "",
 		"pageOffset": "100", "pageSize": "100", "maxGroups": "1000",
 	}
 	if !reflect.DeepEqual(querier.parameters[0], want) {
@@ -103,17 +103,28 @@ func TestUsageSendsTheScopeAndTheFiltersAsParameters(t *testing.T) {
 		t.Fatalf("cached result after a change %+v, %v", third, err)
 	}
 	// Another scope, filter or page is another query.
+	copilot, shared := true, false
 	for _, other := range []Request{
 		{Scope: Scope{UserID: "tenant/other", AgentUIDs: request.Scope.AgentUIDs}, Period: november, GroupBy: GroupByAgent, Filter: request.Filter, Page: 2},
 		{Scope: Scope{UserID: "tenant/object"}, Period: november, GroupBy: GroupByAgent, Filter: request.Filter, Page: 2},
 		{Scope: request.Scope, Period: november, GroupBy: GroupByAgent, Page: 2},
 		{Scope: request.Scope, Period: november, GroupBy: GroupByAgent, Filter: request.Filter, Page: 1},
 		{Scope: Scope{All: true}, Period: november, GroupBy: GroupByAgent, Filter: request.Filter, Page: 2},
+		{Scope: request.Scope, Period: november, GroupBy: GroupByAgent, Filter: Filter{Model: "gpt-5.4-nano", Copilot: &copilot}, Page: 2},
+		{Scope: request.Scope, Period: november, GroupBy: GroupByAgent, Filter: Filter{Model: "gpt-5.4-nano", Copilot: &shared}, Page: 2},
 	} {
 		before := len(querier.queries)
 		if _, err := report.Usage(context.Background(), other); err != nil || len(querier.queries) != before+1 {
 			t.Fatalf("request %+v: %v, %d queries", other, err, len(querier.queries))
 		}
+	}
+	// The route filter keeps the rows of the owners' GitHub Copilot routes, or
+	// the other rows.
+	if got := querier.parameters[len(querier.parameters)-2]["copilotFilter"]; got != "true" {
+		t.Fatalf("Copilot routes: copilotFilter %q", got)
+	}
+	if got := querier.parameters[len(querier.parameters)-1]["copilotFilter"]; got != "false" {
+		t.Fatalf("other routes: copilotFilter %q", got)
 	}
 }
 
@@ -331,6 +342,12 @@ func TestCoverageListsTheGapsAndTheIncompleteDays(t *testing.T) {
 	if err != nil || len(querier.queries) != 1 || !reflect.DeepEqual(later.IncompleteDays, []string{"2026-11-26", "2026-11-27", "2026-11-29"}) {
 		t.Fatalf("later coverage %+v, %v, %d queries", later, err, len(querier.queries))
 	}
+	// Half an hour later today, the unobserved tail after 10:00 outlasts the
+	// grace period: today is incomplete although its morning is covered.
+	tail, err := report.Coverage(context.Background(), period, now.Add(30*time.Minute))
+	if err != nil || len(querier.queries) != 1 || !reflect.DeepEqual(tail.IncompleteDays, []string{"2026-11-26", "2026-11-27", "2026-11-29"}) {
+		t.Fatalf("coverage with a long tail %+v, %v, %d queries", tail, err, len(querier.queries))
+	}
 
 	for _, tc := range []struct {
 		name         string
@@ -345,6 +362,11 @@ func TestCoverageListsTheGapsAndTheIncompleteDays(t *testing.T) {
 		{"none", nil, nil, []string{"2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"}},
 		// The last covered interval ends after now.
 		{"clamped", "2026-11-29T10:05:00Z", ptr(now), []string{}},
+		// The collection stopped this morning: the coverage ends 32 minutes
+		// before now, longer than the grace period.
+		{"stopped today", "2026-11-29T09:30:00Z", ptr(at("29", "09:30")), []string{"2026-11-29"}},
+		// The coverage ends 17 minutes before now, within the grace period.
+		{"trailing", "2026-11-29T09:45:00Z", ptr(at("29", "09:45")), []string{}},
 	} {
 		querier := &fakeQuerier{answers: []func() ([]Table, error){coverageAnswer(tc.coveredUntil, 0, nil)}}
 		got, err := New(settings, querier, nil).Coverage(context.Background(), period, now)
@@ -399,10 +421,35 @@ func TestParsePeriodReadsDaysInUTC(t *testing.T) {
 	}
 }
 
+// fakeTimers records the timers of a cache, to fire them by hand.
+type fakeTimers struct {
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	after   time.Duration
+	fire    func()
+	stopped bool
+}
+
+func (t *fakeTimer) Stop() bool {
+	stopped := !t.stopped
+	t.stopped = true
+	return stopped
+}
+
+func (f *fakeTimers) after(d time.Duration, fire func()) cacheTimer {
+	timer := &fakeTimer{after: d, fire: fire}
+	f.timers = append(f.timers, timer)
+	return timer
+}
+
 func TestCacheExpiresAndKeepsItsBound(t *testing.T) {
 	clock := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	c := newCache()
 	c.now = func() time.Time { return clock }
+	timers := &fakeTimers{}
+	c.after = timers.after
 	c.put("a", 1)
 	clock = clock.Add(cacheTTL - time.Second)
 	if value, ok := c.get("a"); !ok || value != 1 {
@@ -411,6 +458,9 @@ func TestCacheExpiresAndKeepsItsBound(t *testing.T) {
 	clock = clock.Add(time.Second)
 	if _, ok := c.get("a"); ok {
 		t.Fatal("kept after its time")
+	}
+	if !timers.timers[0].stopped {
+		t.Fatal("the timer of a removed result still runs")
 	}
 	for i := range cacheEntries + 1 {
 		clock = clock.Add(time.Millisecond)
@@ -421,6 +471,48 @@ func TestCacheExpiresAndKeepsItsBound(t *testing.T) {
 	}
 	if value, ok := c.get(fmt.Sprint(cacheEntries)); !ok || value != cacheEntries {
 		t.Fatalf("last entry %v %v", value, ok)
+	}
+	// The entry that the bound removed stops its timer.
+	if !timers.timers[1].stopped || timers.timers[2].stopped {
+		t.Fatalf("timers of the first entries: %v %v", timers.timers[1].stopped, timers.timers[2].stopped)
+	}
+}
+
+func TestCacheRemovesAResultWhenItExpires(t *testing.T) {
+	clock := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	c := newCache()
+	c.now = func() time.Time { return clock }
+	timers := &fakeTimers{}
+	c.after = timers.after
+
+	// Without a later read, the result goes when it expires.
+	c.put("a", 1)
+	if len(timers.timers) != 1 || timers.timers[0].after != cacheTTL {
+		t.Fatalf("timers %+v", timers.timers)
+	}
+	clock = clock.Add(cacheTTL)
+	timers.timers[0].fire()
+	if _, ok := c.entries["a"]; ok {
+		t.Fatal("an expired result stays in memory")
+	}
+
+	// A new result for the same key stops the timer of the earlier one, and
+	// the earlier timer, if it fires anyway, leaves the new result.
+	c.put("b", 1)
+	clock = clock.Add(time.Minute)
+	c.put("b", 2)
+	first, second := timers.timers[1], timers.timers[2]
+	if !first.stopped || second.stopped {
+		t.Fatalf("timers after the new result: %v %v", first.stopped, second.stopped)
+	}
+	first.fire()
+	if value, ok := c.get("b"); !ok || value != 2 {
+		t.Fatalf("the new result %v %v", value, ok)
+	}
+	clock = clock.Add(cacheTTL)
+	second.fire()
+	if len(c.entries) != 0 {
+		t.Fatalf("%d entries after their time", len(c.entries))
 	}
 }
 
@@ -474,6 +566,10 @@ func TestQueriesDeclareEveryValueAsAParameter(t *testing.T) {
 				t.Errorf("a usage query lacks %q", part)
 			}
 		}
+	}
+	// The route filter keeps either kind of row, or both without a value.
+	if !strings.Contains(usageQuery, "| where isempty(copilotFilter) or CopilotRoute == tobool(copilotFilter)") {
+		t.Error("the usage query lacks the route filter")
 	}
 	// The daily view keeps its totals after the request lines expire, so the
 	// coverage counts only the reasons that concern the collection.

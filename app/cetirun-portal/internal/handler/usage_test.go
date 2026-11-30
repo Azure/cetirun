@@ -6,6 +6,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
@@ -254,17 +256,18 @@ func TestUserUsageReadsTheCallersRowsOnly(t *testing.T) {
 	report := &fakeUsageReport{status: usage.Status{State: usage.StateReady}}
 	handler := newUsageHandler(report)
 	recorder, body := serveUsage(handler.GetUsage, usageAlice,
-		"/api/v1/usage?fromDay=2026-11-01&toDay=2026-11-28&groupBy=model&agent=uid-alice-oc&model=gpt-5.4-nano&page=2", "")
+		"/api/v1/usage?fromDay=2026-11-01&toDay=2026-11-28&groupBy=model&agent=uid-alice-oc&model=gpt-5.4-nano&copilot=true&page=2", "")
 	if recorder.Code != http.StatusOK || body["groupBy"] != "model" || body["available"] != true {
 		t.Fatalf("%d %s", recorder.Code, recorder.Body.String())
 	}
 	november, _ := usage.ParsePeriod("2026-11-01", "2026-11-28", usageNow)
 	// The verified IDs of the caller, and the caller's current Agents, with
 	// the CetiAdmin Agent of the caller.
+	copilot := true
 	want := usage.Request{
 		Scope:  usage.Scope{UserID: "tenant-1/object-alice", AgentUIDs: []string{"uid-alice-hm", "uid-alice-oc", "uid-cetiadmin"}},
 		Period: november, GroupBy: usage.GroupByModel, Page: 2,
-		Filter: usage.Filter{Agent: "uid-alice-oc", Model: "gpt-5.4-nano"},
+		Filter: usage.Filter{Agent: "uid-alice-oc", Model: "gpt-5.4-nano", Copilot: &copilot},
 	}
 	if got := report.requests[0]; !reflect.DeepEqual(got.Filter, want.Filter) || !reflect.DeepEqual(sortedScope(got.Scope), want.Scope) ||
 		got.Period != want.Period || got.GroupBy != want.GroupBy || got.Page != want.Page {
@@ -285,7 +288,7 @@ func TestUserUsageReadsTheCallersRowsOnly(t *testing.T) {
 	// A user cannot widen the scope or group by Team or user.
 	calls := report.calls()
 	for _, target := range []string{"?user=tenant-1/object-bob", "?team=sm-team", "?groupBy=user", "?groupBy=team", "?page=0",
-		"?fromDay=2026-11", "?toDay=2026-11-30", "?model=a&model=b"} {
+		"?fromDay=2026-11", "?toDay=2026-11-30", "?model=a&model=b", "?copilot=yes", "?copilot=1", "?copilot=TRUE", "?copilot=true&copilot=false"} {
 		if recorder, _ := serveUsage(handler.GetUsage, usageAlice, "/api/v1/usage"+target, ""); recorder.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", target, recorder.Code, recorder.Body.String())
 		}
@@ -333,6 +336,53 @@ func TestAdminUsageReadsTheClusterAndNamesTheGroups(t *testing.T) {
 	}
 	if recorder, _ := serveUsage(handler.GetAdminUsage, usageAdmin, "/api/v1/admin/usage?groupBy=owner", ""); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("unknown grouping: %d", recorder.Code)
+	}
+	// The route filter of an administrator's report.
+	if recorder, _ := serveUsage(handler.GetAdminUsage, usageAdmin, "/api/v1/admin/usage?groupBy=day&model=gpt-6-astra&copilot=false", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("route filter: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if got := report.requests[len(report.requests)-1].Filter; got.Model != "gpt-6-astra" || got.Copilot == nil || *got.Copilot {
+		t.Fatalf("route filter %+v", got)
+	}
+}
+
+// newUsageHandlerWithoutAgents serves the usage with a Kubernetes API that
+// cannot list the Agents.
+func newUsageHandlerWithoutAgents(report UsageReport) *UsageHandler {
+	failing := interceptor.NewClient(newFakeClient().(client.WithWatch), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("the API server is unavailable")
+		},
+	})
+	instances := &InstanceHandler{Kube: kube.NewClient(failing), Usage: report, Now: func() time.Time { return usageNow }}
+	return NewUsageHandler(instances)
+}
+
+func TestAdminUsageByDayModelOrTeamDoesNotNeedTheAgents(t *testing.T) {
+	report := &fakeUsageReport{status: usage.Status{State: usage.StateReady}}
+	handler := newUsageHandlerWithoutAgents(report)
+	for _, groupBy := range []string{"day", "model", "team"} {
+		if recorder, _ := serveUsage(handler.GetAdminUsage, usageAdmin, "/api/v1/admin/usage?groupBy="+groupBy, ""); recorder.Code != http.StatusOK {
+			t.Errorf("%s: %d %s", groupBy, recorder.Code, recorder.Body.String())
+		}
+	}
+	// The groups of Agents and users are named from the Agents, and a user's
+	// scope comes from them: without them, these requests fail.
+	for _, tc := range []struct {
+		serve  http.HandlerFunc
+		claims auth.Claims
+		target string
+	}{
+		{handler.GetAdminUsage, usageAdmin, "/api/v1/admin/usage?groupBy=agent"},
+		{handler.GetAdminUsage, usageAdmin, "/api/v1/admin/usage?groupBy=user"},
+		{handler.GetUsage, usageAlice, "/api/v1/usage?groupBy=day"},
+	} {
+		if recorder, _ := serveUsage(tc.serve, tc.claims, tc.target, ""); recorder.Code != http.StatusInternalServerError {
+			t.Errorf("%s: %d %s", tc.target, recorder.Code, recorder.Body.String())
+		}
+	}
+	if len(report.requests) != 3 {
+		t.Fatalf("%d usage requests, want the 3 of the reports by day, model and Team", len(report.requests))
 	}
 }
 

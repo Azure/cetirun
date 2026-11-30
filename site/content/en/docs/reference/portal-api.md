@@ -221,13 +221,15 @@ The endpoints take these query parameters:
 | `fromDay`, `toDay` | The other endpoints | The first and the last day, as `YYYY-MM-DD` in UTC. The default is the current month up to today. The period has at most 400 days, all of them in the last 400 days |
 | `groupBy` | The other endpoints | `agent`, `model`, or `day`, and for administrators also `team` or `user`. The default is `agent` |
 | `agent`, `model` | The other endpoints | Keep the rows of this Agent UID or model |
+| `copilot` | The other endpoints | `true` keeps the rows of the owners' GitHub Copilot routes, and `false` the other rows |
 | `team`, `user` | `GET /api/v1/admin/usage` | Keep the rows of this Team or AI Gateway user ID |
 | `page` | The other endpoints | The page of groups, from 1 |
 
 The filters combine. A drill-down is a filter: for example, the users of a Team
-are `groupBy=user&team=<Team>`. The groups are in order of spend, 100 to a
-page. The groups after the 1,000th have no page, and `truncated` is then
-`true`. A grouping by day has one page with all days, in order of day. An
+are `groupBy=user&team=<Team>`, and the days of a model's GitHub Copilot group
+are `groupBy=day&model=<model>&copilot=true`. The groups are in order of spend,
+100 to a page. The groups after the 1,000th have no page, and `truncated` is
+then `true`. A grouping by day has one page with all days, in order of day. An
 unknown parameter, or a parameter given twice, gets `400` with the code
 `invalid_parameter`.
 
@@ -264,7 +266,9 @@ calls of keys that belong to no Agent. A group can also have these fields:
 
 The numbers come from the AI Gateway request log, without the health check
 calls of the AI Gateway. They can be a minute late, and they are not an invoice.
-The `coverage` tells when a zero means no calls:
+In the covered time, a usage of zero means that no calls were recorded and no
+heartbeat gap was detected. A request line can still be lost between two
+heartbeats that arrived. The `coverage` has these fields:
 
 - `coveredUntil`: the end of the covered time, or `null` when no time of the
   period is covered. The last minutes have no coverage yet.
@@ -272,7 +276,8 @@ The `coverage` tells when a zero means no calls:
   reasons. The list has at most 100 gaps, the earliest, and `gapCount` counts
   all of them.
 - `incompleteDays`: the days whose usage may be incomplete. Today is in the
-  list only with a gap, or without covered time.
+  list with a gap, without covered time, or when its covered time ends more
+  than 20 minutes before the request.
 
 The times before the coverage view started have no coverage. Refer to
 [Query functions](../../operations/observability/#query-functions).
@@ -287,10 +292,10 @@ Without the usage, a response has `available: false`, the status `200`, and a
 | `off` | The logs database also holds AI Gateway rows of another cluster, or the configuration of the usage report is not usable |
 
 A failed query gets `502` with the code `usage_query_failed`. Only a Portal
-administrator gets the error of the query in the message. The Portal keeps a
-result for 5 minutes for each scope, filter, and page, and a query can take at
-most 30 seconds. `GET /api/features` returns `usageReportEnabled`, the
-configuration of the usage report.
+administrator gets the error of the query in the message. For each scope,
+filter, and page, the Portal keeps a result in memory for at most 5 minutes. A
+query can take at most 30 seconds. `GET /api/features` returns
+`usageReportEnabled`, the configuration of the usage report.
 
 ## Skill Marketplace administration
 
