@@ -131,6 +131,28 @@ func TestOwnerSuspensionRoutesRequireAuthenticationAndVersion(t *testing.T) {
 	}
 }
 
+func TestUsageRoutesRequireAuthentication(t *testing.T) {
+	mux := New(fstest.MapFS{}, &handler.InstanceHandler{}, &handler.HealthHandler{},
+		&handler.FeaturesHandler{}, &handler.ConfigHandler{}, &handler.MeHandler{},
+		&handler.AdminTeamHandler{}, &handler.AdminInstanceHandler{}, &handler.AdminPolicyHandler{},
+		auth.Middleware(nil), auth.RequireAdmin())
+	for _, path := range []string{"/api/v1/usage", "/api/v1/instances/alice/usage"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: %d, want %d", path, w.Code, http.StatusUnauthorized)
+		}
+	}
+	// A signed-in user reaches the usage report, which this Portal lacks.
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/usage", nil)
+	r.Header.Set("X-Auth-Request-Email", "alice@example.com")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"disabled"`) {
+		t.Fatalf("signed in: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestRemovedTeamsAppRoutesReturnNotFound(t *testing.T) {
 	mux := New(fstest.MapFS{}, &handler.InstanceHandler{}, &handler.HealthHandler{},
 		&handler.FeaturesHandler{}, &handler.ConfigHandler{}, &handler.MeHandler{},
@@ -227,6 +249,8 @@ func TestAdminAgentManagementRoutesRequireAuthenticatedAdministrator(t *testing.
 	}{
 		{http.MethodGet, "/api/v1/admin/instances/foreign-agent"},
 		{http.MethodGet, "/api/v1/admin/instances/foreign-agent/status"},
+		{http.MethodGet, "/api/v1/admin/instances/foreign-agent/usage"},
+		{http.MethodGet, "/api/v1/admin/usage"},
 		{http.MethodPatch, "/api/v1/admin/instances/foreign-agent"},
 		{http.MethodDelete, "/api/v1/admin/instances/foreign-agent"},
 	} {

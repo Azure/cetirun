@@ -116,6 +116,10 @@ func newAPI(
 	// A poll writes the audit line of a sign-in that it completes or settles.
 	api.HandleFunc("GET /api/v1/instances/{name}/copilot/login", instanceHandler.PollCopilotLogin)
 	api.HandleChange("DELETE /api/v1/instances/{name}/copilot/login", handler.AgentChange("agent.copilot_signin.cancel", handler.NameFromPath), instanceHandler.CancelCopilotLogin)
+	// The AI Gateway usage from Azure Data Explorer.
+	usageHandler := handler.NewUsageHandler(instanceHandler)
+	api.HandleFunc("GET /api/v1/usage", usageHandler.GetUsage)
+	api.HandleFunc("GET /api/v1/instances/{name}/usage", usageHandler.GetInstanceUsage)
 	if toolConnectionsHandler != nil {
 		api.HandleFunc("GET /api/v1/connections", toolConnectionsHandler.ListConnections)
 		api.HandleChange("POST /api/v1/connections/start", handler.ConnectionChange("connection.start", handler.NameFromHandler), toolConnectionsHandler.StartConnection)
@@ -167,6 +171,8 @@ func newAPI(
 	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/status", adminInstanceHandler.GetInstanceStatus)
 	adminMux.HandleChange("PATCH /api/v1/admin/instances/{name}", handler.AgentChange("admin.agent.update", handler.NameFromPath), adminInstanceHandler.UpdateInstance)
 	adminMux.HandleChange("DELETE /api/v1/admin/instances/{name}", handler.AgentChange("admin.agent.delete", handler.NameFromPath), adminInstanceHandler.DeleteInstance)
+	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/usage", usageHandler.GetAdminInstanceUsage)
+	adminMux.HandleFunc("GET /api/v1/admin/usage", usageHandler.GetAdminUsage)
 	return api
 }
 

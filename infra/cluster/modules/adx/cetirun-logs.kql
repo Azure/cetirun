@@ -191,6 +191,52 @@
         Objects = tolong(Snapshot['objects'])
 }
 
+.create-or-alter function with (folder = "CetiRun", docstring = "Every inventory record of the Teams: which Agent Policy, role and skills a Team had, and when.", skipvalidation = "true") TeamInventoryHistory() {
+    Telemetry
+    | where Container == "telemetry" and tostring(Body['log_type']) == "cetirun.inventory.team"
+    | extend Team = Body['team']
+    | project
+        RecordTime = todatetime(Body['time']),
+        Cluster,
+        Action = tostring(Body['action']),
+        SnapshotId = tostring(Body['snapshot_id']),
+        TeamName = tostring(Team['name']),
+        TeamUid = tostring(Team['uid']),
+        AgentPolicy = tostring(Team['agent_policy']),
+        Role = tostring(Team['role']),
+        // The skill entries of the Team, npm packages included, and the digest
+        // of its Skill Marketplace selection, which the releases of its skills
+        // carry. Both are empty for a Team without skills, and in the records
+        // of earlier telemetry programs.
+        Skills = Team['skills'],
+        SkillSelectionDigest = tostring(Team['skill_selection_digest']),
+        Created = todatetime(Team['created'])
+}
+
+.create-or-alter function with (folder = "CetiRun", docstring = "Each release of the skills of a Team that became current, from the Skill Marketplace worker: its selection, the repository commit, and the version of each skill.", skipvalidation = "true") SkillReleases() {
+    Platform
+    | where Container == "skill-marketplace" and tostring(Body['log_type']) == "cetirun.skillmarketplace.release"
+    | extend TeamUid = tostring(Body['teamUID']), Release = tostring(Body['release'])
+    // A line that was delivered twice has the same time. A release that
+    // becomes current again, for example after a revert, is a line of its own.
+    | summarize arg_min(ObservedTimestamp, *) by Cluster, TeamUid, Release, Timestamp
+    | project
+        Timestamp,
+        Cluster,
+        TeamName = tostring(Body['team']),
+        TeamUid,
+        Release,
+        SelectionDigest = tostring(Body['selectionDigest']),
+        Commit = tostring(Body['commit']),
+        // Each skill of the release as name@version, and the selected skills
+        // that the worker could not publish, each clipped to 64 characters.
+        Published = Body['published'],
+        MissingSkills = Body['missingSkills'],
+        Skills = tolong(Body['skills']),
+        Retained = tolong(Body['retained']),
+        Missing = tolong(Body['missing'])
+}
+
 .create-or-alter function with (folder = "CetiRun", docstring = "The current Agents, with their latest record: those of the latest complete snapshot of each cluster whose entries have all arrived, and those created or changed after it started. An Agent with a delete record is never current.", skipvalidation = "true") AgentInventory() {
     let history = AgentInventoryHistory();
     // Kubernetes never reuses a UID: an Agent with a delete record is gone,

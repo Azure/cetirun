@@ -241,6 +241,13 @@ whether the database holds AI Gateway rows of another cluster, also in the
 daily usage views and the coverage view. It reads only the name of such a
 cluster, and turns the usage report off. The check does not remove the role.
 
+The Portal shows the usage that it reads to signed-in users. Each user sees the
+calls, tokens, and spend of the user's own Agents and AI Gateway user. Portal
+administrators see those of every Agent, user, and Team of the cluster, with
+the owner aliases and display names. The Portal reads the daily usage view and
+the coverage, not the request lines. It keeps each result in memory for at most
+5 minutes.
+
 With the cluster template parameter `adxAuditLogs`, the AKS API server sends
 its audit events through an Event Hub, which keeps each message for one day,
 into the database `CetiRunAudit`. These are all requests except `get` and

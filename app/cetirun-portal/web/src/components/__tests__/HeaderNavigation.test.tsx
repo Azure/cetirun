@@ -2,20 +2,25 @@
 // Licensed under the MIT License.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Header } from "../Header";
 import * as MeContext from "../../context/MeContext";
 import * as ThemeContext from "../../context/ThemeContext";
 
-vi.mock("../../hooks/useFeatures", () => ({ useFeatures: () => ({ data: { agentToolsEnabled: true } }) }));
-afterEach(() => vi.restoreAllMocks());
+const features = vi.hoisted(() => ({ agentToolsEnabled: true as boolean | undefined, usageReportEnabled: undefined as boolean | undefined }));
+vi.mock("../../hooks/useFeatures", () => ({ useFeatures: () => ({ data: features }) }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  features.agentToolsEnabled = true;
+  features.usageReportEnabled = undefined;
+});
 
-function renderHeader(path: string, themeMode: ThemeContext.ThemeMode = "system") {
+function renderHeader(path: string, themeMode: ThemeContext.ThemeMode = "system", isAdmin = true) {
   const setThemeMode = vi.fn();
   vi.spyOn(ThemeContext, "useThemeContext").mockReturnValue({ themeMode, setThemeMode });
   vi.spyOn(MeContext, "useMe").mockReturnValue({
-    me: { alias: "alice", displayName: "Alice", email: "alice@example.com", isAdmin: true },
+    me: { alias: "alice", displayName: "Alice", email: "alice@example.com", isAdmin },
     isLoading: false,
     error: null,
   });
@@ -47,6 +52,19 @@ describe("Header navigation", () => {
   it("shows the alias of the account that is signed in", () => {
     renderHeader("/");
     expect(screen.getByText("alice")).toBeInTheDocument();
+  });
+
+  it("links every user to the Usage page when the Portal reads the usage report", () => {
+    renderHeader("/usage");
+    expect(screen.queryByRole("link", { name: "Usage" })).not.toBeInTheDocument();
+    cleanup();
+    features.agentToolsEnabled = false;
+    features.usageReportEnabled = true;
+    renderHeader("/usage", "system", false);
+    const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    expect(navigation.getByRole("link", { name: "Usage" })).toHaveAttribute("aria-current", "page");
+    expect(navigation.getByRole("link", { name: "Usage" })).toHaveAttribute("href", "/usage");
+    expect(navigation.queryByRole("link", { name: "Admin" })).not.toBeInTheDocument();
   });
 });
 

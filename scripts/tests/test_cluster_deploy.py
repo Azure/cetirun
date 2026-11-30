@@ -477,7 +477,7 @@ LOG_COLUMNS = ("Timestamp:datetime, ObservedTimestamp:datetime, TraceId:string, 
 METRIC_COLUMNS = ("Timestamp:datetime, SeriesId:long, Labels:dynamic, Value:real, Container:string, Namespace:string, "
                   "Pod:string, Cluster:string, Host:string")
 # A metric table: its metric name in PascalCase, from a component that CetiRun collects.
-METRIC_TABLE = r"\b((?:Adxmon|Kube|Litellm|Cetirun)[A-Z]\w*)\b"
+METRIC_TABLE = r"\b((?:Adxmon|Kube|Litellm|Cetirun|Container)[A-Z]\w*)\b"
 LOG_TABLE = r"\b(Platform|Gateway|Ingress|Telemetry|Kubelet|Containerd)\b"
 
 
@@ -502,6 +502,36 @@ class AdxScriptTests(unittest.TestCase):
             for command in kusto_commands(path.name):
                 self.assertTrue(command.startswith("."), f"{path.name}: {command[:60]}")
 
+    def test_team_history_and_skill_releases_read_each_field_of_their_lines(self):
+        # TeamInventoryHistory() names each field of the Team record of the telemetry program.
+        records = (ROOT / "app/cetirun-operator/internal/telemetry/records.go").read_text()
+        fields = re.findall(r'json:"(\w+)', re.search(r"^type TeamRecord struct \{\n(.*?)^\}", records, re.M | re.S)[1])
+        self.assertLessEqual({"name", "uid", "agent_policy", "role", "skills", "skill_selection_digest", "created"},
+                             set(fields))
+        team_type = re.search(r'^\s+LogTypeTeam\s+= "([^"]+)"$', records, re.M)[1]
+        commands = kusto_commands("cetirun-logs.kql")
+        history = next(command for command in commands if ") TeamInventoryHistory() {" in command)
+        self.assertIn(f"Container == \"telemetry\" and tostring(Body['log_type']) == \"{team_type}\"", history)
+        self.assertIn("| extend Team = Body['team']", history)
+        for field in fields:
+            self.assertIn(f"Team['{field}']", history)
+        self.assertIn("Skills = Team['skills'],", history)
+        # SkillReleases() reads the release lines of the Skill Marketplace worker: its container in the chart, its
+        # log type, and each key that it writes.
+        chart = (ROOT / "app/cetirun-operator/chart/templates/skill-marketplace.yaml").read_text()
+        container = re.search(r"^ {6}containers:\n {8}- name: (\S+)$", chart, re.M)[1]
+        worker = (ROOT / "app/cetirun-operator/internal/skillmarketplace/worker/teams.go").read_text()
+        release_type = re.search(r'^const releaseLogType = "([^"]+)"$', worker, re.M)[1]
+        keys = re.findall(r'"(\w+)", ', re.search(r"^\treturn \[\]any\{(.*?)\}$", worker, re.M | re.S)[1])
+        self.assertLessEqual({"log_type", "team", "teamUID", "release", "selectionDigest", "commit", "published",
+                              "missingSkills", "skills", "retained", "missing"}, set(keys))
+        releases = next(command for command in commands if ") SkillReleases() {" in command)
+        self.assertIn(f"Container == \"{container}\" and tostring(Body['log_type']) == \"{release_type}\"", releases)
+        for key in set(keys) - {"log_type"}:
+            self.assertIn(f"Body['{key}']", releases)
+        # A line that was delivered twice has the same time; a release that becomes current again keeps its row.
+        self.assertIn("by Cluster, TeamUid, Release, Timestamp\n", releases.replace("\r\n", "\n"))
+
     def test_every_table_that_a_query_reads_exists_before_its_rows(self):
         logs, metrics = created_tables("cetirun-logs.kql"), created_tables("cetirun-metrics.kql")
         agents = created_tables("cetirun-agents.kql")
@@ -519,6 +549,7 @@ class AdxScriptTests(unittest.TestCase):
         # A metric table that does not exist yet fails the whole query, CollectionHealth() included.
         read = {table for text in texts["CetiRunMetrics"] for table in re.findall(METRIC_TABLE, text)}
         self.assertIn("AdxmonCollectorLogsDropped", read)
+        self.assertIn("ContainerFsUsageBytes", read)
         self.assertLessEqual(read, set(metrics))
         # The log tables that the functions, the health check and the dashboard read.
         log_reads = set(re.findall(r'database\("__LOGS_DATABASE__"\)\.(\w+)', health))
