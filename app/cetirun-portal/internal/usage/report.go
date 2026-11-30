@@ -81,6 +81,8 @@ type Report struct {
 	querier  Querier
 	logger   *slog.Logger
 	status   atomic.Pointer[Status]
+	// cache keeps query results for each scope, filter and page.
+	cache *cache
 	// retryDelay is the wait after the failed check with this number.
 	retryDelay func(attempt int) time.Duration
 }
@@ -90,7 +92,7 @@ func New(settings Settings, querier Querier, logger *slog.Logger) *Report {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	report := &Report{settings: settings, querier: querier, logger: logger, retryDelay: retryDelay}
+	report := &Report{settings: settings, querier: querier, logger: logger, cache: newCache(), retryDelay: retryDelay}
 	report.status.Store(&Status{State: StateChecking, Reason: "the Portal has not checked the logs database yet"})
 	return report
 }

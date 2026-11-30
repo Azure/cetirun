@@ -18,6 +18,8 @@ import { PolicyEditPage } from "./pages/admin/PolicyEditPage";
 import { SkillMarketplacePage } from "./pages/admin/SkillMarketplacePage";
 import { InstanceListPage as AdminInstanceListPage } from "./pages/admin/InstanceListPage";
 import { InstanceDetailPage as AdminInstanceDetailPage } from "./pages/admin/InstanceDetailPage";
+import { UsagePage } from "./pages/UsagePage";
+import { UsagePage as AdminUsagePage } from "./pages/admin/UsagePage";
 import "./styles/portal.css";
 
 export default function App() {
@@ -29,6 +31,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<InstanceListPage />} />
           <Route path="/connections" element={<ConnectedServicesPage />} />
+          <Route path="/usage" element={<UsagePage />} />
           <Route
             path="/instances/:instanceName/:section"
             element={<WorkspacePage />}
@@ -49,6 +52,7 @@ export default function App() {
               <Route path="skills" element={<SkillMarketplacePage />} />
               <Route path="instances" element={<AdminInstanceListPage />} />
               <Route path="instances/:name" element={<AdminInstanceDetailPage />} />
+              <Route path="usage" element={<AdminUsagePage />} />
             </Route>
           </Route>
         </Routes>

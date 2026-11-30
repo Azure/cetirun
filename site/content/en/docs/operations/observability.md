@@ -23,6 +23,7 @@ Treat this collection as a preview.
 | --- | --- | --- |
 | Operator | Metrics on port 8080: `cetirun_sandbox_agents{runtime,status,reason}` and `cetirun_sandbox_metrics_collection_success` | `CetiRunMetrics` |
 | Sandbox admission server | Metrics on port 8080: `cetirun_sandbox_admission_decisions_total`, `cetirun_sandbox_admission_request_duration_seconds`, `cetirun_sandbox_pod_admission_denials_total`, and `cetirun_sandbox_admission_certificate_not_after_seconds` | `CetiRunMetrics` |
+| Skill Marketplace worker | One JSON line each time the current release of the skills of a Team changes, with the `log_type` `cetirun.skillmarketplace.release`. The line has the selection digest, the repository commit, and the version of each skill | The `Platform` table of `CetiRunLogs`. `SkillReleases()` reads it |
 | AI Gateway | LiteLLM metrics on the port named `metrics` | `CetiRunMetrics` |
 | AI Gateway | One JSON line for each model call, with the `log_type` `cetirun.ai_gateway.request`. The line has the model, the tokens, the spend, the timing, the Agent, the Team, and the outcome. It has no prompt or response content | The `Gateway` table of `CetiRunLogs`. `GatewayRequests()` reads it |
 | AI Gateway | A heartbeat line every 5 minutes, with the `log_type` `cetirun.ai_gateway.heartbeat` | The `Gateway` table of `CetiRunLogs`. `GatewayCoverage` counts the heartbeats |
@@ -168,6 +169,44 @@ A containerd line has `key=value` fields, such as `level` and `msg`. The
 `parse-kv` operator of Kusto splits them. Set `logs.node.enabled` to `false`
 to leave both journals out.
 
+The kubelet's metrics include the file systems and the disks of each node, in
+the series of its root cgroup:
+
+| Table | Content |
+| --- | --- |
+| `ContainerFsUsageBytes`, `ContainerFsLimitBytes` | The use and the size of each file system, in bytes |
+| `ContainerFsInodesFree`, `ContainerFsInodesTotal` | The free and the total inodes of each file system |
+| `ContainerFsIoTimeSecondsTotal` | A counter of the IO time of each partition. On Kubernetes 1.37, the kubelet divides its milliseconds by 1,000,000,000, so the counter is 1,000,000 times too low. There, 1,000,000 times its rate is the share of busy time. It stays at 0 for an NVMe partition, as below |
+| `ContainerFsSectorReadsTotal`, `ContainerFsSectorWritesTotal` | Counters of the 512-byte sectors that each partition read and wrote. They stay at 0 for an NVMe partition, as below |
+
+On Kubernetes 1.37, the kubelet reads the IO time and the sectors only of the
+partitions whose names start with `sd`, `vd`, `xvd` or `dm-`. For an NVMe
+partition, such as `nvme0n1p1`, the three counters stay at 0, also when the
+disk is busy. A 0 does not mean that the disk is idle. The size and the use
+of its file system are correct. The default node sizes of the cluster template,
+such as `Standard_D16s_v6`, attach their disks through NVMe.
+
+`Host` names the node, and `Labels.device` the file system or the partition.
+The kubelet evicts Pods from a node when one of its file systems is nearly
+full. For example, the fullest file systems of the last 10 minutes:
+
+```kusto
+ContainerFsUsageBytes
+| where Timestamp > ago(10m)
+| summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
+| join kind=inner (ContainerFsLimitBytes
+    | where Timestamp > ago(10m)
+    | summarize arg_max(Timestamp, Value) by Cluster, Host, Device = tostring(Labels.device)
+    | project Cluster, Host, Device, Size = Value) on Cluster, Host, Device
+| where Size > 0
+| project Cluster, Host, Device, UsedPercent = round(100 * Value / Size, 1)
+| order by UsedPercent desc
+```
+
+The chart leaves out the network metrics of the kubelet. They repeat every
+interface of the node for each Pod on the host network, and the node reports
+the interface of every Pod.
+
 ## Attribution
 
 Every row has the columns `Cluster`, `Namespace`, `Pod` and `Container`. A
@@ -233,6 +272,19 @@ AgentInventoryHistory()
 Treat the content of Agent output as untrusted: an Agent can print any text.
 The columns above come from the collector and the API server.
 
+The telemetry program also writes a record of each Team with its skill
+entries. The Skill Marketplace worker writes a line each time the current
+release of the skills of a Team changes. The line names the repository commit
+and the version of each skill of the release. `TeamInventoryHistory()` and
+`SkillReleases()` read these records and lines. For example, the releases of
+the skills of each Team, newest first:
+
+```kusto
+SkillReleases()
+| project Timestamp, Cluster, TeamName, Release, Commit, Published, MissingSkills
+| order by Cluster asc, TeamName asc, Timestamp desc
+```
+
 ## Query functions
 
 The cluster template creates these functions:
@@ -247,6 +299,8 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version, image and key budget; the current Agents |
 | `CetiRunLogs` | `AgentPolicyInventoryHistory()` | Each record of an Agent Policy, with the budget, the model access and the request limits that it gives its Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
+| `CetiRunLogs` | `TeamInventoryHistory()` | Each record of a Team's Agent Policy, role and skill entries, with the digest of its Skill Marketplace selection |
+| `CetiRunLogs` | `SkillReleases()` | One release of the skills of a Team that became current: its selection digest, the repository commit, each skill as `name@version`, and the selected skills that the worker could not publish. A release that becomes current again, for example after a revert, gets another row |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |
 | `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](../infrastructure/#kubernetes-audit-events) of the cluster template |
@@ -374,7 +428,8 @@ dashboard with two pages:
   calls over time; tokens by model; failed calls by error; latency by model.
   LiteLLM's health check probes are left out.
 - **Platform health**: `CollectionHealth()`, container restarts, Warning
-  events with CetiRun's namespaces first, and the current Agents.
+  events with CetiRun's namespaces first, the current Agents, and the node
+  file systems, the fullest first.
 
 To use it:
 
@@ -458,6 +513,7 @@ Also watch these signals of the platform:
 - The expiry of the certificates. Refer to
   [Certificates and credentials](../certificates/).
 - The use of the HOME volumes and of the AI Gateway database.
+- The use of the node file systems.
 - The node counts of the node pools, compared with their maximum counts.
 
 ## Prerequisites
@@ -689,6 +745,12 @@ Portal log shows the result:
 | `Usage report is off` | The database also holds rows of another cluster, or the configuration is incomplete. For example, the workload identity webhook did not set the variables of the Pod. The log names the reason. For rows of another cluster, remove the role with the steps above. |
 | `Usage report: cannot check the logs database yet` | The Portal could not read the database. The error names the cause, for example a missing role or federated credential. |
 
+With the role, the Portal reads the usage from the daily usage view
+`GatewayDailyUsageV2`, and the coverage from `GatewayCoverageGaps()`. Each user
+sees the usage of the user's Agents, and Portal administrators see the usage of
+the cluster. Refer to
+[AI Gateway usage](../../reference/portal-api/#ai-gateway-usage).
+
 To use the Portal chart without `make deploy`, set `usage.enabled`,
 `usage.clusterName`, `usage.adx.endpoint`, `usage.adx.database`, and
 `usage.adx.clientId` under `cetirun-portal` in the platform values. The cluster
@@ -720,6 +782,10 @@ needs workload identity.
 - ADX-Mon does not collect Kubernetes events itself. The telemetry program
   writes them; by default, warnings and events about CetiRun resources and
   namespaces.
+- The log of the Skill Marketplace worker keeps the first 100 lines with the
+  same message in each second, and then one line in 100. When the releases of
+  more than 100 Teams change in one second, `SkillReleases()` can lack some of
+  them.
 
 ## Size Azure Data Explorer
 
@@ -733,7 +799,8 @@ amounts each day:
 | Agent logs | Some hundreds | Less than 1 MB. It grows with what the Agents print |
 
 Kusto compresses this data about ten times. The metrics grow with the number
-of containers, and the logs with the use of the AI Gateway and the Agents. When
+of containers, and the logs with the use of the AI Gateway and the Agents. The
+file systems of a node add about 42 series, or 60,000 rows a day. When
 the collection starts on a node, it also sends the kubelet and containerd
 journal that the node keeps. On the test cluster, this was about 350,000 rows
 and 125 MB for four nodes.

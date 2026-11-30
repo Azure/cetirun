@@ -167,6 +167,31 @@ also set a budget on the AI Gateway team of a Team in the console. When that
 budget runs out, the AI Gateway refuses the calls, and the section shows no
 label.
 
+### Usage history
+
+When the Portal reads the usage report, the **Usage** section also shows the
+last 30 days of the Agent:
+
+- The requests that the AI Gateway answered, the failed attempts, the tokens,
+  and the spend, in total and for each model. The calls that the owner's GitHub
+  Copilot subscription answered have their own row with an asterisk. The budget
+  counts these calls at the list price of the model.
+- The spend of each day, as bars. A lighter bar is a day whose usage may be
+  incomplete.
+- The time until which the collection of the request log covered the period,
+  and the times that it did not cover. In the covered time, a zero means that
+  no calls were recorded and no heartbeat gap was detected.
+
+The **Usage** page of the Portal shows the usage of your Agents. Select this
+month, last month, the last 90 days, or other days of the last 400 days. An
+Agent that you deleted shows **Deleted**. Select an Agent to see its models,
+and a model to see its days.
+
+The calls that your GitHub Copilot subscription answered have their own row
+for each model, marked **GitHub Copilot**. The days of that row count only
+these calls. The numbers come from the request log of the AI Gateway. They can
+be a minute late, and they are not an invoice.
+
 ### When the budget runs out
 
 Each Agent's key has a monthly budget in US dollars. For an Agent of a
