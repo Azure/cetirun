@@ -201,8 +201,9 @@ alerter:
     gatewayFailures:
       # -- Alert for this cluster while more than failedShare of the AI Gateway
       # calls of clients failed in the last 15 minutes, with at least
-      # minimumCalls calls. Calls that the AI Gateway refuses for a budget, a
-      # request limit or a key do not count.
+      # minimumCalls calls. Calls that the AI Gateway refuses itself before it
+      # calls a provider, for a key, a model, a budget or a request limit, do
+      # not count.
       enabled: true
       # -- How often the query runs; at least 30s.
       interval: 5m

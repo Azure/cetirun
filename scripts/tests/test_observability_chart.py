@@ -299,9 +299,13 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertEqual(self.find(documents, "AlertRule", "cetirun-full-node-file-systems")["spec"]["interval"], "1m")
         # Two snapshot intervals: the telemetry program writes each Agent again at every snapshot.
         self.assertIn("RecordTime > _endTime - 10800s", query("cetirun-failed-agents"))
-        # Refusals by the AI Gateway itself are not failures of the service.
-        self.assertIn('| where isempty(BudgetEntityType) and isempty(RateLimitType) and ErrorClass != "ProxyException"',
-                      query("cetirun-gateway-failures"))
+        # Refusals by the AI Gateway itself are not failures of the service: a budget, a request limit, or a status
+        # from 400 to 499 without a provider, as LiteLLM tells an expected client error, but not a 429 without a limit.
+        # A failure without a status counts only with a key. A 5xx of the AI Gateway itself, such as a database
+        # outage, counts.
+        self.assertIn('| where not(Status == "failure" and (isnotempty(BudgetEntityType) or isnotempty(RateLimitType)\n'
+                      '    or (isempty(ErrorProvider) and iff(isnull(Code), isempty(KeyHash), '
+                      'Code between (400 .. 499) and Code != 429))))', query("cetirun-gateway-failures"))
 
     def test_metric_tables_that_rules_read_may_not_exist_yet(self):
         # The cluster template creates no table for these metrics; a missing table would fail the query on every

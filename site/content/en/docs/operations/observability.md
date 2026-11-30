@@ -386,7 +386,7 @@ that it finds:
 | Rule | An alert for each | Values under `alerter.rules` |
 | --- | --- | --- |
 | `cetirun-collection-health` | Check of `CollectionHealth()` with the status `Failed` | `collectionHealth` |
-| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses for a budget, a request limit, or a key do not count | `gatewayFailures`: `failedShare`, `minimumCalls` |
+| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses itself before it calls a provider, for a key, a model, a budget, or a request limit, do not count. An outage of its database counts | `gatewayFailures`: `failedShare`, `minimumCalls` |
 | `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
 | `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
 | `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |

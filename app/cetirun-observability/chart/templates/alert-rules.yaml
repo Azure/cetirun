@@ -15,14 +15,20 @@ end 2 minutes before the run.
 {{- if .enabled }}
 ---
 # One alert for the cluster while the share of failed calls is too high. Calls
-# that the AI Gateway refuses for a budget, a request limit or a key are not
-# failures of the service.
+# that the AI Gateway refuses itself are not failures of the service and do not
+# count: for a budget or a request limit, or with a status from 400 to 499
+# before it calls a provider, such as for a missing or unknown key or a model
+# that the key may not use. This is how LiteLLM tells an expected client error.
+# A 429 without a request limit counts: no deployment could take the call. A
+# failure without a status and without a key is a call without a key.
 {{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-gateway-failures" "database" $databases.logs "interval" .interval) }}
   query: |
     let end = _endTime - 2m;
     GatewayRequests()
     | where Cluster == {{ $cluster }} and Timestamp between ((end - 15m) .. end) and isempty(CallOrigin)
-    | where isempty(BudgetEntityType) and isempty(RateLimitType) and ErrorClass != "ProxyException"
+    | extend Code = toint(ErrorCode)
+    | where not(Status == "failure" and (isnotempty(BudgetEntityType) or isnotempty(RateLimitType)
+        or (isempty(ErrorProvider) and iff(isnull(Code), isempty(KeyHash), Code between (400 .. 499) and Code != 429))))
     | summarize Calls = count(), Failed = countif(Status == "failure"),
         Errors = make_set_if(trim(" ", strcat(ErrorClass, " ", ErrorCode)), Status == "failure", 5) by Cluster
     | where Calls >= {{ .minimumCalls }} and Failed > {{ .failedShare }} * Calls
