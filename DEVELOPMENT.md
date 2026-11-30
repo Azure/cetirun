@@ -670,6 +670,10 @@ an existing namespace. Failed initialization leaves a Pending Agent that can be
 deleted before retrying; an unrelated existing namespace requires administrator
 resolution and is not removed by that cleanup.
 
+Idempotent registry-create retries return HTTP 409 with `initialization_pending`
+while this marker remains set. They do not save registry credentials or report
+successful creation until native initialization has completed.
+
 Deploy the matching Operator and admission handlers before the Portal to avoid
 initialization races during rollout. If an earlier Operator already started
 provisioning, the updated Operator restores the ordinary reconciliation and

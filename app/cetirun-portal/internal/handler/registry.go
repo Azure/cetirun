@@ -253,6 +253,11 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 	auditTarget(r, "", string(existing.UID))
 	// The first request created this Agent; this one saves its credentials.
 	auditAction(r, auditCreateRetried)
+	if _, pending := existing.Annotations[api.AnnotationInitializationPending]; pending {
+		writeError(w, http.StatusConflict, "initialization_pending",
+			"Instance initialization has not completed. Wait for the original creation request; if it failed, delete the Agent before retrying.")
+		return true
+	}
 	// A retry resumes the persisted Agent, whose explicit source switches can
 	// differ from today's defaults for the original request's omitted fields.
 	// Revalidate that actual configuration before writing its credentials.
