@@ -29,7 +29,9 @@ adx:
 
 logs:
   # -- Namespaces of the platform, whose Pods' logs go to the Platform table.
-  # The release namespace is always included.
+  # The release namespace is always included. kube-system is left out, as in
+  # Container Insights by default; add it, with the namespaces below, to
+  # collect the logs of CoreDNS, the CSI drivers and Cilium.
   platformNamespaces:
     - cetirun-credentials
     - cetirun-istio
@@ -239,8 +241,8 @@ kubeStateMetrics:
 
 telemetry:
   # -- Run the telemetry program: it writes the Agent inventory (namespace,
-  # owner, Team, policy) and Kubernetes events as JSON lines, which the
-  # collector stores in the Telemetry table.
+  # owner, Team, policy, chart version and image) and Kubernetes events as JSON
+  # lines, which the collector stores in the Telemetry table.
   enabled: true
   # -- The program is part of the operator image.
   image:

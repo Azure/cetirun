@@ -111,9 +111,9 @@ It uses its own identity, and ADX-Mon has no access to this database. With
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
 Agent Pods come first, so an Agent's output never reaches the platform tables.
-The chart does not collect the logs of Pods in `kube-system` and in the
-namespaces that it does not list. The kubelet metrics, kube-state-metrics, and
-Warning events cover all namespaces.
+By default, the chart does not collect the logs of Pods in `kube-system` and in
+the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
+and Warning events cover all namespaces.
 
 The platform namespaces of the chart are its release namespace and, by
 default, `cetirun-credentials`, `cetirun-istio`, and `aks-istio-system`. The
@@ -121,6 +121,31 @@ access log comes from `aks-istio-ingress`. `make deploy` does not pass the
 namespaces of the environment file to the chart. If you use other namespaces,
 set `logs.platformNamespaces` and `logs.ingressNamespace` under
 `platform.values.cetirun-observability`.
+
+The logs of `kube-system` help to find the cause of a cluster problem. They
+include the logs of CoreDNS, the CSI drivers, Cilium, and the konnectivity
+agent. The chart leaves them out, as Container Insights does by default. To
+collect them, add `kube-system` to the platform namespaces. A list replaces the
+default list, so repeat the default namespaces:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      logs:
+        platformNamespaces:
+          - cetirun-credentials
+          - cetirun-istio
+          - aks-istio-system
+          - kube-system
+```
+
+Their logs then go to the `Platform` table. On a test cluster with five nodes,
+`kube-system` wrote about 600,000 lines and 73 MB a day. The konnectivity
+agent wrote most of them. When the route starts, the collector also reads what
+the current log file of each `kube-system` container already holds. On that
+cluster, these were about 470,000 lines and 100 MB from the two days before,
+and they reached ADX within two minutes.
 
 ADX-Mon also reads `adx-mon/` annotations on a Pod. An Agent's values cannot
 set Pod annotations that start with `adx-mon/`. The operator refuses them for
@@ -199,6 +224,19 @@ snapshot counts. An Agent that was deleted while the program was not running
 drops out with the snapshot it takes when it starts again. An Agent with a
 delete record is never current.
 
+A record also names the chart version and the image of the Agent. They are the
+values of its spec, which the operator pins when it first reconciles the
+Agent, so they change when the Agent is upgraded. Records from a telemetry
+program of CetiRun v0.2.2 or earlier have neither. For example, the versions
+of the current Agents:
+
+```kusto
+AgentInventory()
+| summarize Agents = count(), Names = make_set(AgentName, 10)
+    by Cluster, AgentType, ChartVersion, Image
+| order by Cluster asc, AgentType asc, ChartVersion asc
+```
+
 Treat the content of Agent output as untrusted: an Agent can print any text.
 The columns above come from the collector and the API server.
 
@@ -213,7 +251,7 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `GatewayCoverage`, a materialized view | The number of AI Gateway heartbeats, and of request lines at the completion time of their calls, in 5 minutes per cluster and Pod, from the creation of the view, with the time when the first line of each row arrived. Each Pod writes one heartbeat in each interval. It keeps its rows as long as `GatewayDailyUsageV2` |
 | `CetiRunLogs` | `GatewayCoverageGaps(cluster, fromTime, toTime)` | One 5-minute interval of the period whose AI Gateway request lines can be missing, with the reason |
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
-| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team and Agent Policy; the current Agents |
+| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |

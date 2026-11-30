@@ -483,7 +483,7 @@
         "kind": "inline",
         "dataSourceId": "c8c707fd-0d04-4932-956c-20b4ff09ccf3"
       },
-      "text": "AgentInventory()\n| where Cluster in (_cluster)\n| project Cluster, AgentName, AgentType, Owner, Team, Policy, Sandbox, Phase, Suspended, AgentNamespace, Created\n| order by Cluster asc, AgentName asc",
+      "text": "AgentInventory()\n| where Cluster in (_cluster)\n| project Cluster, AgentName, AgentType, Owner, Team, Policy, Sandbox, Phase, Suspended, ChartVersion, Image, AgentNamespace, Created\n| order by Cluster asc, AgentName asc",
       "id": "8ab4a1ba-cfe5-4154-bcb0-fe6bd231a855",
       "usedVariables": [
         "_cluster"

@@ -116,7 +116,7 @@
     | summarize arg_max(RecordTime, *) by Cluster, EventUid, ResourceVersion
 }
 
-.create-or-alter function with (folder = "CetiRun", docstring = "Every inventory record of the Agents: which namespace, owner, Team and policy an Agent had, and when.", skipvalidation = "true") AgentInventoryHistory() {
+.create-or-alter function with (folder = "CetiRun", docstring = "Every inventory record of the Agents: which namespace, owner, Team, policy, chart version and image an Agent had, and when.", skipvalidation = "true") AgentInventoryHistory() {
     Telemetry
     | where Container == "telemetry" and tostring(Body['log_type']) == "cetirun.inventory.agent"
     | extend Agent = Body['agent']
@@ -129,6 +129,11 @@
         AgentUid = tostring(Agent['uid']),
         AgentNamespace = tostring(Agent['namespace']),
         AgentType = tostring(Agent['type']),
+        // The chart version and the image that the Agent's spec names. The
+        // operator pins both at its first reconcile; earlier telemetry
+        // programs left them out, and the columns are then empty.
+        ChartVersion = tostring(Agent['chart_version']),
+        Image = tostring(Agent['image']),
         Owner = tostring(Agent['owner']['alias']),
         OwnerDisplayName = tostring(Agent['owner']['display_name']),
         OwnerEmail = tostring(Agent['owner']['email']),
