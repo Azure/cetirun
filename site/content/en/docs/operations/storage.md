@@ -357,12 +357,12 @@ new selector does not match its labels. Set `nameOverride` back.
 The hook also stops an upgrade whose values omit the chart's claim,
 `cetirun-<name>-data`, while this claim exists and Helm does not keep it. If
 the Agent's release created the claim, the upgrade deletes it and its files,
-also after a restore that dropped its Helm annotations. So the hook stops for
-any such claim, before it replaces the StatefulSet, for example for a change to
-the claim template. It also stops an upgrade that changes only the Pod
-template, for example a change to `persistence.existingClaim`. It does so also
-when no Pod runs, for example while the Agent is suspended, and also without a
-StatefulSet.
+also after a restore that dropped or changed its Helm annotations. So the hook
+stops for any such claim, before it replaces the StatefulSet, for example for
+a change to the claim template. It also stops an upgrade that changes only the
+Pod template, for example a change to `persistence.existingClaim`. It does so
+also when no Pod runs, for example while the Agent is suspended, and also
+without a StatefulSet.
 
 To keep the claim, restore the persistence values that create it. Or first
 annotate the claim, so that Helm keeps it:
@@ -371,19 +371,19 @@ annotate the claim, so that Helm keeps it:
 kubectl annotate pvc cetirun-<name>-data -n cetirun-<name> helm.sh/resource-policy=keep
 ```
 
-Helm compares the value exactly. A value that ends with a newline, as a YAML
-block scalar writes it, does not keep the claim.
-
-Kubernetes deletes a claim that has a `deletionTimestamp`, and its files, when
-no Pod mounts the claim. The annotation does not stop this deletion. When
-`cetirun-<name>-data` has a `deletionTimestamp`, the hook also stops an upgrade
-whose values omit the claim. Copy the files out of the Pod that mounts the
-claim before that Pod stops.
+Helm compares the value exactly: a value that ends with a newline, as a YAML
+block scalar writes it, does not keep the claim. Kubernetes deletes a claim
+that has a `deletionTimestamp`, and its files, when no Pod mounts the claim.
+The annotation does not stop this deletion. When `cetirun-<name>-data` has a
+`deletionTimestamp`, the hook also stops an upgrade whose values omit the
+claim. Copy the files out of the Pod that mounts the claim before that Pod
+stops.
 
 The message can also tell how to replace the StatefulSet or its Pod by hand
 and keep HOME. It does so when the running Pod keeps HOME in the claim that the
 new StatefulSet mounts. That claim must also stay: the upgrade does not delete
-it, and it has no `deletionTimestamp`. An `emptyDir` HOME ends with its Pod.
+it, and it has no `deletionTimestamp`. And `cetirun-<name>-data` must not stop
+the upgrade, or no upgrade could create the Pod again.
 
 The hook does not protect a rename. Without `fullnameOverride`, a change of
 `nameOverride` can also change the name of the StatefulSet. The hook then

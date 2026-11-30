@@ -115,7 +115,7 @@
     "configmap.yaml": "9e9c575233f53a4f289e1947f67885691f9b0624909734fb21b9474986218d99",
     "deny-exec-policy.yaml": "7dd9900c6cb720cda23eae4abebcdd68e7d868d91be7df00bac133f63acb4267",
     "networkpolicy.yaml": "6c57b76bb0ecee3288edfc78b188519894908e356083989a683c5e9d21c4a47f",
-    "pre-upgrade-hook.yaml": "cc161a523242600352782029e47c569e559f0332572cbb9edddc6c84f5fe632a",
+    "pre-upgrade-hook.yaml": "c0bfb26e5ed26086744cbecd4f57b4b1fecfca9a2b057a7bb4cf5e386556b904",
     "service.yaml": "32f5e1f17661d94fbec319327628e7977d04d6231befc907400dc4f2ae84c0c1",
     "statefulset.yaml": "851e5f59a8a85a2776675510fc52f3e8088bf4ab4e323fd52aef79935ddf1093"
   }
