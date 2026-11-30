@@ -208,9 +208,10 @@ AgentInventory()
 
 A record also names the monthly budget of the Agent's AI Gateway key.
 `KeyBlocked` says whether the AI Gateway blocks the key, as the operator
-confirmed it: for a suspension or a policy without models once the AI Gateway
-applied the block, or a block outside CetiRun. It is empty while the operator
-knows of no key. The spend is not in the inventory: `GatewayRequests()` has it.
+confirmed it. This covers a block for a suspension or for a policy without
+models, once the AI Gateway applied it, and a block outside CetiRun. It is
+empty while the operator knows of no key. The spend is not in the inventory:
+`GatewayRequests()` has it.
 
 `AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
 Gateway access of its Agents. It names their default and maximum monthly
