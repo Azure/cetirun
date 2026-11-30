@@ -1,6 +1,6 @@
 ---
 title: "Portal API"
-description: "The administration pages and HTTP endpoints of the Portal for Teams, Sandboxes, Agents, Agent Policies, the Skill Marketplace, and Agent creation."
+description: "The administration pages and HTTP endpoints of the Portal for Teams, Sandboxes, Agents, Agent Policies, the AI Gateway usage, the Skill Marketplace, and Agent creation."
 weight: 30
 ---
 
@@ -192,6 +192,110 @@ Gateway has not confirmed the block: the key can still be accepted.
 `recoveryRequired` means that the AI Gateway lost the record of the key. The
 other fields keep the last numbers that the operator read, and a budget reset
 does not restore the key.
+
+## AI Gateway usage
+
+With the usage report, the Portal reads the AI Gateway usage of its cluster
+from the logs database in Azure Data Explorer. Refer to
+[The Portal's usage identity](../../operations/observability/#the-portals-usage-identity).
+These endpoints return the usage. The responses use `Cache-Control: no-store`.
+
+| Endpoint | Caller | Rows |
+| --- | --- | --- |
+| `GET /api/v1/instances/{name}/usage` | The owner of the Agent | The rows of the Agent |
+| `GET /api/v1/admin/instances/{name}/usage` | A Portal administrator | The rows of the Agent |
+| `GET /api/v1/usage` | A signed-in user | The rows of the caller's AI Gateway user and of the caller's current Agents |
+| `GET /api/v1/admin/usage` | A Portal administrator | The rows of the cluster |
+
+The Portal gets the rows of a user from the verified sign-in, and a request
+cannot name another user. The AI Gateway user of a caller has the caller's
+verified tenant and object IDs. A Portal without a token verifier has no
+verified IDs, so a user then sees the rows of the user's current Agents only.
+The rows of the current Agents include their rows from before CetiRun v0.2.0.
+
+The endpoints take these query parameters:
+
+| Parameter | Endpoints | Value |
+| --- | --- | --- |
+| `days` | The Agent endpoints | The last days, today included, from 1 to 400. The default is 30 |
+| `fromDay`, `toDay` | The other endpoints | The first and the last day, as `YYYY-MM-DD` in UTC. The default is the current month up to today. The period has at most 400 days, all of them in the last 400 days |
+| `groupBy` | The other endpoints | `agent`, `model`, or `day`, and for administrators also `team` or `user`. The default is `agent` |
+| `agent`, `model` | The other endpoints | Keep the rows of this Agent UID or model |
+| `copilot` | The other endpoints | `true` keeps the rows of the owners' GitHub Copilot routes, and `false` the other rows |
+| `team`, `user` | `GET /api/v1/admin/usage` | Keep the rows of this Team or AI Gateway user ID |
+| `page` | The other endpoints | The page of groups, from 1 |
+
+The filters combine. A drill-down is a filter: for example, the users of a Team
+are `groupBy=user&team=<Team>`, and the days of a model's GitHub Copilot group
+are `groupBy=day&model=<model>&copilot=true`. The groups are in order of spend,
+100 to a page. The groups after the 1,000th have no page, and `truncated` is
+then `true`. A grouping by day has one page with all days, in order of day. An
+unknown parameter, or a parameter given twice, gets `400` with the code
+`invalid_parameter`.
+
+A response with the usage has `available: true`, the `period` with `fromDay`
+and `toDay`, and these fields:
+
+- `totals`: the usage of all matching rows, also of the groups after the last
+  page.
+- `groupBy`, `groupCount`, `page`, `pageSize`, `truncated`, and `groups`: in
+  the responses of `GET /api/v1/usage` and `GET /api/v1/admin/usage`.
+- `models` and `days`: in the Agent responses, the usage of each model and of
+  each day with rows.
+- `coverage`: the covered time of the period. It is absent when the Portal
+  cannot read it, for example from a logs database without the coverage view.
+  Then no zero is confirmed.
+
+The usage of a group, of a model, of a day, and the totals have these fields:
+`answered`, `failedAttempts`, `inputTokens`, `outputTokens`, `cachedTokens`,
+`spendUSD`, and `copilotSpendUSD`. The request log writes a line for each
+attempt of a call. So `answered` is the number of attempts minus the failed
+attempts. `spendUSD` is the spend that the AI Gateway counted for the budgets.
+`copilotSpendUSD` is the part of it on the owners' GitHub Copilot routes: the
+budget counts the list price, and the owner's Copilot subscription pays.
+
+Each group has a `key`: the Agent UID, the model, the day, the Team, or the AI
+Gateway user ID. An empty key groups the rows without one, for example the
+calls of keys that belong to no Agent. A group can also have these fields:
+
+| Grouping | Fields |
+| --- | --- |
+| `agent` | `agent`, the name of the Agent in its rows, and `current`: whether the Agent exists. A current Agent also has its `displayName` |
+| `model` | `copilot`: whether the calls used the owners' GitHub Copilot routes. A model has a group for each value, with the same key |
+| `user` | `aliases`, at most three owner aliases from the rows, and the `displayName` of the owner of a current Agent |
+
+The numbers come from the AI Gateway request log, without the health check
+calls of the AI Gateway. They can be a minute late, and they are not an invoice.
+In the covered time, a usage of zero means that no calls were recorded and no
+heartbeat gap was detected. A request line can still be lost between two
+heartbeats that arrived. The `coverage` has these fields:
+
+- `coveredUntil`: the end of the covered time, or `null` when no time of the
+  period is covered. The last minutes have no coverage yet.
+- `gaps`: the times before `coveredUntil` without coverage, with their
+  reasons. The list has at most 100 gaps, the earliest, and `gapCount` counts
+  all of them.
+- `incompleteDays`: the days whose usage may be incomplete. Today is in the
+  list with a gap, without covered time, or when its covered time ends more
+  than 20 minutes before the request.
+
+The times before the coverage view started have no coverage. Refer to
+[Query functions](../../operations/observability/#query-functions).
+
+Without the usage, a response has `available: false`, the status `200`, and a
+`state`. A Portal administrator also gets the `reason`:
+
+| State | Meaning |
+| --- | --- |
+| `disabled` | The Portal does not read the usage |
+| `checking` | The Portal cannot read the logs database yet, so it has not made sure that the database holds the rows of this cluster alone |
+| `off` | The logs database also holds AI Gateway rows of another cluster, or the configuration of the usage report is not usable |
+
+A failed query gets `502` with the code `usage_query_failed`. Only a Portal
+administrator gets the error of the query in the message. For each scope,
+filter, and page, the Portal keeps a result in memory for at most 5 minutes. A
+query can take at most 30 seconds. `GET /api/features` returns
+`usageReportEnabled`, the configuration of the usage report.
 
 ## Skill Marketplace administration
 
