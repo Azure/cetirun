@@ -70,7 +70,7 @@ if ! grep -Fq 'name: portal_auth_mtls_cluster' <<< "${output}"; then
   echo "FAIL: default ownership mode did not render the token transport cluster" >&2
   exit 1
 fi
-grep -Fq 'local EXEMPT_EXACT_PATHS = {"/healthz", "/readyz", "/favicon.ico", "/connections", "/connections/"}' <<< "${output}" || {
+grep -Fq 'local EXEMPT_EXACT_PATHS = {"/healthz", "/readyz", "/favicon.ico", "/connections", "/connections/", "/usage", "/usage/"}' <<< "${output}" || {
   echo "FAIL: health and readiness exemptions must be exact paths" >&2
   exit 1
 }

@@ -82,7 +82,7 @@ func TestCetiAdminCreatesAgentInNewTeam(t *testing.T) {
 	if response := f.guard.Validate(ctx, request); !response.Allowed {
 		t.Fatalf("new Team with confirmed owner denied: %v", response.Result)
 	}
-	for _, name := range []string{"oauth2", "api", "internal", "healthz", "readyz", "assets", "portal", "instances", "connections", "admin", "ui", strings.Repeat("a", 36), "admin-tools"} {
+	for _, name := range []string{"oauth2", "api", "internal", "healthz", "readyz", "assets", "portal", "instances", "connections", "usage", "admin", "ui", strings.Repeat("a", 36), "admin-tools"} {
 		t.Run(name, func(t *testing.T) {
 			next := agent.DeepCopy()
 			next.Name = name

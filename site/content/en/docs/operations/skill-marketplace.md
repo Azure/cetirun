@@ -818,6 +818,10 @@ jq '.teams[] | {name, release, selectionDigest, releaseSelectionDigest, retained
 | `teams` | Each policy-bound Team, with `release`, `skills`, `retained`, `missing`, `error`, and two selection digests. The release serves the current selection of the Team when `releaseSelectionDigest` equals `selectionDigest` |
 | `truncated` | `true` when the worker shortened the document to fit the ConfigMap. It shortens long descriptions to 160 characters, and then the list of rejected directories |
 
+The catalog has only the current release of each Team. With the ADX-Mon
+collection, `SkillReleases()` keeps the history of the releases, as
+[Query functions](../observability/#query-functions) describes.
+
 ### The repository is not synchronized
 
 When a check fails, `error` in the catalog gives the reason. The log of the

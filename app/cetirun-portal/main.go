@@ -122,6 +122,22 @@ func main() {
 		// internal gateway ownership check.
 		instanceHandler.VerifyInternalIdentity = oidcVerifier.Verify
 	}
+	// The usage report reads the AI Gateway usage from Azure Data Explorer.
+	// An unusable configuration turns the report off, not the Portal.
+	var usageReport *usage.Report
+	if cfg.UsageEnabled {
+		usageReport, err = usage.FromEnvironment(usage.Settings{
+			Endpoint: cfg.UsageADXEndpoint,
+			Database: cfg.UsageADXDatabase,
+			Cluster:  cfg.UsageClusterName,
+		}, os.Getenv, slog.Default())
+		if err != nil {
+			slog.Error("Usage report is off", "error", err)
+			instanceHandler.UsageOff = err.Error()
+		} else {
+			instanceHandler.Usage = usageReport
+		}
+	}
 	healthHandler := &handler.HealthHandler{KubeClient: k8sClient}
 	featuresHandler := &handler.FeaturesHandler{Config: cfg}
 	configHandler := &handler.ConfigHandler{NoticeBanner: cfg.NoticeBanner}
@@ -161,19 +177,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	// The usage report reads the AI Gateway usage from Azure Data Explorer.
-	// An unusable configuration turns the report off, not the Portal.
-	if cfg.UsageEnabled {
-		report, err := usage.FromEnvironment(usage.Settings{
-			Endpoint: cfg.UsageADXEndpoint,
-			Database: cfg.UsageADXDatabase,
-			Cluster:  cfg.UsageClusterName,
-		}, os.Getenv, slog.Default())
-		if err != nil {
-			slog.Error("Usage report is off", "error", err)
-		} else {
-			report.Start(ctx)
-		}
+	// Check the logs database of the usage report in the background.
+	if usageReport != nil {
+		usageReport.Start(ctx)
 	}
 
 	go func() {
