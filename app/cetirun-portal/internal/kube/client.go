@@ -151,9 +151,11 @@ type Client struct {
 }
 
 // ConfigurationCoordination serializes writes protected by the optional
-// UID-pinned Sandbox configuration authority.
+// UID-pinned Sandbox configuration authority. UpdateWithResult tells whether
+// the call submitted the write, or confirmed the identical write of another
+// request.
 type ConfigurationCoordination interface {
-	Update(context.Context, client.Object, client.Object) error
+	UpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.UpdateResult, error)
 	RecoverUpdate(context.Context, client.Object, client.Object) error
 	Delete(context.Context, client.Object) error
 }
@@ -936,13 +938,14 @@ func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec ce
 	return policy, err
 }
 
-// UpdateAgentPolicySpecChanges is UpdateAgentPolicySpec, and also returns the
-// names of the spec fields that the update changes, as UpdateTeamSpecChanges
-// does.
-func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, []string, error) {
+// UpdateAgentPolicySpecChanges is UpdateAgentPolicySpec, and also returns what
+// the update changes, as UpdateTeamSpecChanges does. It writes as the Team
+// and Sandbox updates do; the merge of the Portal-managed fields, the version
+// check and the save without a change are its own.
+func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, SpecChanges, error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	before := policy.DeepCopy()
 	managed := spec.DeepCopy()
@@ -956,30 +959,20 @@ func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, 
 	policy.Spec.Network = managed.Network
 	policy.Spec.KubernetesAccess = managed.KubernetesAccess
 	if err := c.recoverConfigurationUpdate(ctx, before, policy); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if equality.Semantic.DeepEqual(before.Spec, policy.Spec) {
-		return policy, nil, nil
+		return policy, SpecChanges{}, nil
 	}
-	changed := ChangedFields(before.Spec, policy.Spec)
-	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.Update(ctx, before, policy); err != nil {
-			return nil, changed, fmt.Errorf("update agent policy through configuration coordination: %w", err)
-		}
-		updated, err := c.GetAgentPolicy(ctx, name)
-		if err != nil {
-			// The coordinator confirmed the update; only the read failed.
-			return nil, changed, &AppliedError{Err: fmt.Errorf("read coordinated agent policy update: %w", err)}
-		}
-		return updated, changed, nil
+	changes := SpecChanges{Fields: ChangedFields(before.Spec, policy.Spec)}
+	changes.Observed, err = c.updateConfiguration(ctx, before, policy)
+	if err != nil {
+		return nil, changes, err
 	}
-	if err := c.client.Patch(ctx, policy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, changed, fmt.Errorf("update agent policy: %w", err)
-	}
-	return policy, changed, nil
+	return policy, changes, nil
 }
 
 // DeleteAgentPolicy deletes the exact AgentPolicy the caller read.

@@ -56,18 +56,26 @@ func (c *Client) recoverConfigurationUpdate(ctx context.Context, before, after c
 	return nil
 }
 
-func (c *Client) updateConfiguration(ctx context.Context, before, after client.Object) error {
+// updateConfiguration writes after over before, through the configuration
+// coordination when the Portal has one, and reads the result back into after.
+// It is the one place that decides what a write of a Team, a Sandbox or an
+// Agent Policy did. observed reports that the coordination found the same
+// update of another request, whose write was submitted already, and only
+// confirmed that it took effect. Once the coordination has confirmed the
+// write, a failed read of the result is an AppliedError.
+func (c *Client) updateConfiguration(ctx context.Context, before, after client.Object) (observed bool, err error) {
 	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.Update(ctx, before, after); err != nil {
-			return fmt.Errorf("coordinate configuration update: %w", err)
+		result, err := c.configurationCoordination.UpdateWithResult(ctx, before, after)
+		if err != nil {
+			return false, fmt.Errorf("coordinate configuration update: %w", err)
 		}
 		if err := c.client.Get(ctx, client.ObjectKeyFromObject(after), after); err != nil {
 			// The coordinator confirmed the update; only the read failed.
-			return &AppliedError{Err: fmt.Errorf("read coordinated configuration update: %w", err)}
+			return !result.Submitted, &AppliedError{Err: fmt.Errorf("read coordinated configuration update: %w", err)}
 		}
-		return nil
+		return !result.Submitted, nil
 	}
-	return c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
+	return false, c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
 }
 
 func (c *Client) deleteConfiguration(ctx context.Context, object client.Object) error {
@@ -111,6 +119,18 @@ func jsonFields(value any) (map[string]json.RawMessage, error) {
 	return fields, json.Unmarshal(data, &fields)
 }
 
+// SpecChanges is what an update of a Team, a Sandbox or an Agent Policy
+// changes.
+type SpecChanges struct {
+	// Fields are the top-level spec fields whose values the update changes.
+	// A save without a change has none.
+	Fields []string
+	// Observed reports that the configuration coordination found the same
+	// update of another request, whose write was submitted already: this
+	// request only confirmed that the write took effect.
+	Observed bool
+}
+
 // UpdateTeamSpec replaces the complete editable Team configuration using the
 // caller's version. A conflict is returned to the administrator, never retried.
 func (c *Client) UpdateTeamSpec(ctx context.Context, name string, spec api.TeamSpec, version ConfigurationVersion) (*api.Team, error) {
@@ -118,30 +138,31 @@ func (c *Client) UpdateTeamSpec(ctx context.Context, name string, spec api.TeamS
 	return team, err
 }
 
-// UpdateTeamSpecChanges is UpdateTeamSpec, and also returns the names of the
-// spec fields that the update changes. A save without changes has none. Once
-// the version check passed, a failed write returns them with its error.
-func (c *Client) UpdateTeamSpecChanges(ctx context.Context, name string, spec api.TeamSpec, version ConfigurationVersion) (*api.Team, []string, error) {
+// UpdateTeamSpecChanges is UpdateTeamSpec, and also returns what the update
+// changes. A save without changes has no fields. Once the version check
+// passed, a failed write returns the fields with its error.
+func (c *Client) UpdateTeamSpecChanges(ctx context.Context, name string, spec api.TeamSpec, version ConfigurationVersion) (*api.Team, SpecChanges, error) {
 	team, err := c.GetTeam(ctx, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	before := team.DeepCopy()
 	team.Spec = *spec.DeepCopy()
 	if err := c.recoverConfigurationUpdate(ctx, before, team); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if err := checkTeamConfigurationVersion(team, version); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if equality.Semantic.DeepEqual(before.Spec, team.Spec) {
-		return team, nil, nil
+		return team, SpecChanges{}, nil
 	}
-	changed := ChangedFields(before.Spec, team.Spec)
-	if err := c.updateConfiguration(ctx, before, team); err != nil {
-		return nil, changed, err
+	changes := SpecChanges{Fields: ChangedFields(before.Spec, team.Spec)}
+	changes.Observed, err = c.updateConfiguration(ctx, before, team)
+	if err != nil {
+		return nil, changes, err
 	}
-	return team, changed, nil
+	return team, changes, nil
 }
 
 func (c *Client) DeleteTeam(ctx context.Context, name string, version ConfigurationVersion) error {
@@ -183,29 +204,30 @@ func (c *Client) UpdateSandboxSpec(ctx context.Context, name string, spec api.Sa
 	return box, err
 }
 
-// UpdateSandboxSpecChanges is UpdateSandboxSpec, and also returns the names of
-// the spec fields that the update changes, as UpdateTeamSpecChanges does.
-func (c *Client) UpdateSandboxSpecChanges(ctx context.Context, name string, spec api.SandboxSpec, version ConfigurationVersion) (*api.Sandbox, []string, error) {
+// UpdateSandboxSpecChanges is UpdateSandboxSpec, and also returns what the
+// update changes, as UpdateTeamSpecChanges does.
+func (c *Client) UpdateSandboxSpecChanges(ctx context.Context, name string, spec api.SandboxSpec, version ConfigurationVersion) (*api.Sandbox, SpecChanges, error) {
 	box, err := c.GetSandbox(ctx, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	before := box.DeepCopy()
 	box.Spec = *spec.DeepCopy()
 	if err := c.recoverConfigurationUpdate(ctx, before, box); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if err := checkConfigurationVersion(box, version); err != nil {
-		return nil, nil, err
+		return nil, SpecChanges{}, err
 	}
 	if equality.Semantic.DeepEqual(before.Spec, box.Spec) {
-		return box, nil, nil
+		return box, SpecChanges{}, nil
 	}
-	changed := ChangedFields(before.Spec, box.Spec)
-	if err := c.updateConfiguration(ctx, before, box); err != nil {
-		return nil, changed, err
+	changes := SpecChanges{Fields: ChangedFields(before.Spec, box.Spec)}
+	changes.Observed, err = c.updateConfiguration(ctx, before, box)
+	if err != nil {
+		return nil, changes, err
 	}
-	return box, changed, nil
+	return box, changes, nil
 }
 
 func (c *Client) DeleteSandbox(ctx context.Context, name string, version ConfigurationVersion) error {

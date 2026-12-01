@@ -62,27 +62,45 @@ func New(writer client.Client, reader client.Reader, authority Authority) (*Clie
 	}, nil
 }
 
+// UpdateResult tells how an update that returned without an error took
+// effect.
+type UpdateResult struct {
+	// Submitted reports that this call submitted the write. It is false when
+	// the call found the same update recorded by another caller, which had
+	// already submitted its write: the call only confirmed that the write
+	// took effect and released the reservation.
+	Submitted bool
+}
+
 // Update reserves and submits one exact resource-version-conditional Update,
 // then releases the reservation only after a definitive applied or superseded
 // outcome. A superseded operation returns a conflict rather than claiming the
 // desired content committed; an uncertain outcome retains its reservation.
 func (c *Client) Update(ctx context.Context, before, after client.Object) error {
+	_, err := c.UpdateWithResult(ctx, before, after)
+	return err
+}
+
+// UpdateWithResult is Update, and also tells whether this call submitted the
+// write that took effect, or confirmed the write of another caller that had
+// recorded the same update first.
+func (c *Client) UpdateWithResult(ctx context.Context, before, after client.Object) (UpdateResult, error) {
 	adapter, err := sandboxcoordination.NewKubernetesChangeAdapter(c.writer, c.reader, before, after)
 	if err != nil {
-		return err
+		return UpdateResult{}, err
 	}
 	ticket, err := c.store.AcquireConfigurationChange(ctx, before, after)
 	if err != nil {
-		return err
+		return UpdateResult{}, err
 	}
 	observed := &observedChangeAdapter{ChangeAdapter: adapter}
 	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
-		return err
+		return UpdateResult{}, err
 	}
 	if observed.outcome != nil && observed.outcome.Superseded {
-		return fmt.Errorf("%w: configuration update was superseded before it committed", sandboxcoordination.ErrConflict)
+		return UpdateResult{}, fmt.Errorf("%w: configuration update was superseded before it committed", sandboxcoordination.ErrConflict)
 	}
-	return nil
+	return UpdateResult{Submitted: observed.submitted}, nil
 }
 
 // RecoverUpdate permits an exact Reserved retry to proceed through Update. A
@@ -164,6 +182,16 @@ func (coordinator *Client) reconcileChange(ctx context.Context, ticket sandboxco
 type observedChangeAdapter struct {
 	sandboxcoordination.ChangeAdapter
 	outcome *sandboxcoordination.ChangeOutcome
+	// submitted: this call's write was accepted. ReconcileChange submits
+	// only a reserved operation whose submission intent this call recorded,
+	// never one that another caller already began.
+	submitted bool
+}
+
+func (a *observedChangeAdapter) Submit(ctx context.Context, ticket sandboxcoordination.ChangeTicket, guard func(context.Context) error) error {
+	err := a.ChangeAdapter.Submit(ctx, ticket, guard)
+	a.submitted = err == nil
+	return err
 }
 
 func (a *observedChangeAdapter) ObserveChange(ctx context.Context, ticket sandboxcoordination.ChangeTicket) (*sandboxcoordination.ChangeOutcome, error) {

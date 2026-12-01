@@ -37,12 +37,15 @@ const (
 )
 
 // The outcomes of a change. unknown: the Portal cannot tell whether the
-// change took effect.
+// change took effect. observed: the change took effect, but another request
+// wrote it; this request found the same update in the configuration
+// coordination and only confirmed it.
 const (
 	auditSucceeded = "succeeded"
 	auditRejected  = "rejected"
 	auditFailed    = "failed"
 	auditUnknown   = "unknown"
+	auditObserved  = "observed"
 )
 
 // The kinds of the objects that changes are for.
@@ -259,6 +262,9 @@ type auditRecord struct {
 	// appliedFields are the fields whose writes took effect before the
 	// request failed, when only part of its change did.
 	appliedFields []string
+	// observed: another request wrote the change, and this one only
+	// confirmed it.
+	observed bool
 }
 
 func auditRecordOf(r *http.Request) *auditRecord {
@@ -313,6 +319,21 @@ func auditAction(r *http.Request, action string) {
 		record.mu.Lock()
 		defer record.mu.Unlock()
 		record.action = action
+	}
+}
+
+// auditSpecChanges records what an update of a Team, a Sandbox or an Agent
+// Policy changes: its spec fields, and whether another request wrote them.
+// When the configuration coordination found the same update of another
+// request, whose write was submitted already, this request only confirmed
+// it, and its line has the outcome observed: the change counts for the
+// request that wrote it. Outside the audit middleware, it does nothing.
+func auditSpecChanges(r *http.Request, changes kube.SpecChanges) {
+	auditFields(r, changes.Fields...)
+	if record := auditRecordOf(r); record != nil && changes.Observed {
+		record.mu.Lock()
+		defer record.mu.Unlock()
+		record.observed = true
 	}
 }
 
@@ -400,6 +421,7 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 	}
 	applied := record.applied
 	appliedFields := record.appliedFields
+	observed := record.observed
 	record.mu.Unlock()
 
 	status := response.status
@@ -418,6 +440,11 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 	}
 	if applied {
 		outcome = auditSucceeded
+	}
+	// Also when a later step failed: the change is in effect, but this
+	// request did not write it.
+	if observed {
+		outcome = auditObserved
 	}
 	writeAuditLine(r.Context(), auditLine{action: action, route: matched.Pattern, target: target,
 		fields: fields, appliedFields: appliedFields, status: status, outcome: outcome, errorCode: code})

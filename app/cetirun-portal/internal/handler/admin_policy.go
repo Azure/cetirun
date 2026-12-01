@@ -758,8 +758,8 @@ func (h *AdminPolicyHandler) UpdatePolicy(w http.ResponseWriter, r *http.Request
 	if h.Config.SkillMarketplaceEnabled && !h.allowSkillRemoval(w, r, name, current.Spec.Skills.Allowed, desired.Skills.Allowed) {
 		return
 	}
-	updated, changed, err := h.Kube.UpdateAgentPolicySpecChanges(r.Context(), name, desired, version)
-	auditFields(r, changed...)
+	updated, changes, err := h.Kube.UpdateAgentPolicySpecChanges(r.Context(), name, desired, version)
+	auditSpecChanges(r, changes)
 	if err != nil {
 		// A confirmed coordinated update whose read failed took effect.
 		auditWrites(r, err)

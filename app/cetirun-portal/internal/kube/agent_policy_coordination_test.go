@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/configurationcoordination"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,10 +26,10 @@ func (r *recordingPolicyCoordination) RecoverUpdate(context.Context, client.Obje
 	return nil
 }
 
-func (r *recordingPolicyCoordination) Update(ctx context.Context, before, after client.Object) error {
+func (r *recordingPolicyCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.UpdateResult, error) {
 	r.before = before.DeepCopyObject().(client.Object)
 	r.after = after.DeepCopyObject().(client.Object)
-	return r.storage.Update(ctx, after)
+	return configurationcoordination.UpdateResult{Submitted: true}, r.storage.Update(ctx, after)
 }
 
 func (r *recordingPolicyCoordination) Delete(ctx context.Context, before client.Object) error {

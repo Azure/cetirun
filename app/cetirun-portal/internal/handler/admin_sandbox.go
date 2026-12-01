@@ -216,8 +216,8 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
 		return
 	}
-	box, changed, err := h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
-	auditFields(r, changed...)
+	box, changes, err := h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
+	auditSpecChanges(r, changes)
 	if err != nil {
 		// A confirmed coordinated update whose read failed took effect.
 		auditWrites(r, err)

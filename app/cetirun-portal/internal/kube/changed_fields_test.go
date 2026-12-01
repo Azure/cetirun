@@ -55,16 +55,17 @@ func TestUpdateSpecChangesReportsTheFieldsOfTheWrite(t *testing.T) {
 	desired.MemberContext.Role = "Reviewer"
 	desired.Skills = []string{"npm:@scope/skill"}
 	// A stale version writes nothing and names no field.
-	if _, changed, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: current.UID, ResourceVersion: "stale"}); !errors.Is(err, ErrConfigurationChanged) || changed != nil {
-		t.Fatalf("stale update: changed=%v err=%v", changed, err)
+	if _, changes, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: current.UID, ResourceVersion: "stale"}); !errors.Is(err, ErrConfigurationChanged) || changes.Fields != nil {
+		t.Fatalf("stale update: changes=%+v err=%v", changes, err)
 	}
-	updated, changed, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
-	if err != nil || !reflect.DeepEqual(changed, []string{"memberContext", "skills"}) || updated.Spec.MemberContext.Role != "Reviewer" {
-		t.Fatalf("update: changed=%v err=%v", changed, err)
+	// Without a coordination, the request writes its change itself.
+	updated, changes, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
+	if err != nil || !reflect.DeepEqual(changes, SpecChanges{Fields: []string{"memberContext", "skills"}}) || updated.Spec.MemberContext.Role != "Reviewer" {
+		t.Fatalf("update: changes=%+v err=%v", changes, err)
 	}
 	// Saved again without a change: no field.
-	if _, changed, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil || changed != nil {
-		t.Fatalf("unchanged update: changed=%v err=%v", changed, err)
+	if _, changes, err := c.UpdateTeamSpecChanges(ctx, team.Name, desired, ConfigurationVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil || changes.Fields != nil {
+		t.Fatalf("unchanged update: changes=%+v err=%v", changes, err)
 	}
 
 	// A write that fails after the version check still names its fields.
@@ -80,7 +81,7 @@ func TestUpdateSpecChangesReportsTheFieldsOfTheWrite(t *testing.T) {
 	}
 	spec := *stored.Spec.DeepCopy()
 	spec.Type = api.SandboxGVisor
-	if _, changed, err := failing.UpdateSandboxSpecChanges(ctx, box.Name, spec, ConfigurationVersion{UID: stored.UID, ResourceVersion: stored.ResourceVersion}); err == nil || !reflect.DeepEqual(changed, []string{"type"}) {
-		t.Fatalf("failed write: changed=%v err=%v", changed, err)
+	if _, changes, err := failing.UpdateSandboxSpecChanges(ctx, box.Name, spec, ConfigurationVersion{UID: stored.UID, ResourceVersion: stored.ResourceVersion}); err == nil || !reflect.DeepEqual(changes.Fields, []string{"type"}) {
+		t.Fatalf("failed write: changes=%+v err=%v", changes, err)
 	}
 }

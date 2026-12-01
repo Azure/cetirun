@@ -358,8 +358,8 @@ func (h *AdminTeamHandler) UpdateTeam(w http.ResponseWriter, r *http.Request) {
 	if !h.validateTeamBindings(w, r, req, previous) {
 		return
 	}
-	updated, changed, err := h.Kube.UpdateTeamSpecChanges(r.Context(), name, toTeamSpec(req), version)
-	auditFields(r, changed...)
+	updated, changes, err := h.Kube.UpdateTeamSpecChanges(r.Context(), name, toTeamSpec(req), version)
+	auditSpecChanges(r, changes)
 	if err != nil {
 		// A confirmed coordinated update whose read failed took effect.
 		auditWrites(r, err)

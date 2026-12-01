@@ -6,11 +6,11 @@ package kube
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/configurationcoordination"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,11 +19,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-// confirmingCoordination writes the update to storage and confirms it, or
-// fails without writing.
+// confirmingCoordination writes the update to storage and confirms it: as
+// the submission of this request, or as the submission of another request
+// with the same update. Or it fails without writing.
 type confirmingCoordination struct {
 	storage   client.Client
 	confirmed bool
+	observe   bool
 	fail      error
 }
 
@@ -31,29 +33,42 @@ func (c *confirmingCoordination) RecoverUpdate(context.Context, client.Object, c
 	return nil
 }
 
-func (c *confirmingCoordination) Update(ctx context.Context, _, after client.Object) error {
+func (c *confirmingCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.UpdateResult, error) {
 	if c.fail != nil {
-		return c.fail
+		return configurationcoordination.UpdateResult{}, c.fail
 	}
 	if err := c.storage.Update(ctx, after); err != nil {
-		return err
+		return configurationcoordination.UpdateResult{}, err
 	}
 	c.confirmed = true
-	return nil
+	return configurationcoordination.UpdateResult{Submitted: !c.observe}, nil
 }
 
 func (c *confirmingCoordination) Delete(ctx context.Context, before client.Object) error {
 	return c.storage.Delete(ctx, before)
 }
 
-// A coordinated update that the coordinator confirmed took effect, also when
-// the read of the updated object fails afterwards: the error says so, without
-// fields. A coordinator that fails leaves the outcome as it was.
-func TestConfirmedCoordinatedUpdateWhoseReadFailsTookEffect(t *testing.T) {
+// Team, Sandbox and Agent Policy updates share one decision of what a
+// coordinated write did. A write that the coordinator confirmed took effect,
+// also when the read of the updated object fails afterwards: the error says
+// so, without fields. A write that the coordinator confirmed for another
+// request, which had submitted the same update, is observed. A coordinator
+// that fails leaves the outcome as it was.
+func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []string{"AgentPolicy", "Team", "Sandbox"} {
-		for _, confirm := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s, confirmed %v", kind, confirm), func(t *testing.T) {
+		for _, tc := range []struct {
+			name                     string
+			observe, readFails, fail bool
+			applied                  bool
+		}{
+			{name: "submitted"},
+			{name: "observed", observe: true},
+			{name: "submitted, the read fails", readFails: true, applied: true},
+			{name: "observed, the read fails", observe: true, readFails: true, applied: true},
+			{name: "the coordination fails", fail: true},
+		} {
+			t.Run(kind+", "+tc.name, func(t *testing.T) {
 				var object client.Object
 				switch kind {
 				case "AgentPolicy":
@@ -67,19 +82,20 @@ func TestConfirmedCoordinatedUpdateWhoseReadFailsTookEffect(t *testing.T) {
 						Spec: api.SandboxSpec{Type: api.SandboxKata}}
 				}
 				storage := newFakeClient(object)
-				coordination := &confirmingCoordination{storage: storage}
-				if !confirm {
+				coordination := &confirmingCoordination{storage: storage, observe: tc.observe}
+				if tc.fail {
 					coordination.fail = errors.New("synthetic coordination failure")
 				}
 				portal := NewClient(interceptor.NewClient(storage.(client.WithWatch), interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						if coordination.confirmed && key.Name == "example" {
+						if tc.readFails && coordination.confirmed && key.Name == "example" {
 							return errors.New("synthetic read failure")
 						}
 						return c.Get(ctx, key, obj, opts...)
 					},
 				}))
 				portal.SetConfigurationCoordination(coordination)
+				var changes SpecChanges
 				var err error
 				switch kind {
 				case "AgentPolicy":
@@ -89,7 +105,7 @@ func TestConfirmedCoordinatedUpdateWhoseReadFailsTookEffect(t *testing.T) {
 					}
 					desired := *current.Spec.DeepCopy()
 					desired.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-					_, _, err = portal.UpdateAgentPolicySpecChanges(ctx, "example", desired,
+					_, changes, err = portal.UpdateAgentPolicySpecChanges(ctx, "example", desired,
 						AgentPolicyVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
 				case "Team":
 					current, getErr := portal.GetTeam(ctx, "example")
@@ -98,7 +114,7 @@ func TestConfirmedCoordinatedUpdateWhoseReadFailsTookEffect(t *testing.T) {
 					}
 					desired := *current.Spec.DeepCopy()
 					desired.MemberContext.Role = "Reviewer"
-					_, _, err = portal.UpdateTeamSpecChanges(ctx, "example", desired,
+					_, changes, err = portal.UpdateTeamSpecChanges(ctx, "example", desired,
 						ConfigurationVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
 				default:
 					current, getErr := portal.GetSandbox(ctx, "example")
@@ -107,12 +123,13 @@ func TestConfirmedCoordinatedUpdateWhoseReadFailsTookEffect(t *testing.T) {
 					}
 					desired := *current.Spec.DeepCopy()
 					desired.Type = api.SandboxGVisor
-					_, _, err = portal.UpdateSandboxSpecChanges(ctx, "example", desired,
+					_, changes, err = portal.UpdateSandboxSpecChanges(ctx, "example", desired,
 						ConfigurationVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
 				}
 				fields, applied := Applied(err)
-				if err == nil || applied != confirm || len(fields) != 0 {
-					t.Fatalf("err %v, applied %v, fields %v", err, applied, fields)
+				if (err != nil) != (tc.readFails || tc.fail) || applied != tc.applied || len(fields) != 0 ||
+					changes.Observed != tc.observe || len(changes.Fields) != 1 {
+					t.Fatalf("changes %+v, err %v, applied %v, fields %v", changes, err, applied, fields)
 				}
 			})
 		}

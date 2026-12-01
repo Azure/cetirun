@@ -508,6 +508,78 @@ func TestClientRequiresRecoveryWhenReleaseFails(testContext *testing.T) {
 	}
 }
 
+// An update that submits its write reports it. A second caller that records
+// the same update while the first caller's write is in effect, but before the
+// first caller released the reservation, only confirms that write: it reports
+// that it did not submit it. The first caller then finds its reservation
+// released, and requires recovery, as for any release that fails.
+func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	storage, store, authority, before := coordinationFixture(t)
+	written, resume := make(chan struct{}), make(chan struct{})
+	var writes atomic.Int32
+	writer := interceptor.NewClient(storage, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			if _, ok := object.(*api.AgentPolicy); !ok {
+				return c.Update(ctx, object, opts...)
+			}
+			if err := c.Update(ctx, object, opts...); err != nil {
+				return err
+			}
+			// The first write takes effect, and its caller stalls before it
+			// observes and releases it.
+			if writes.Add(1) == 1 {
+				close(written)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	})
+	coordinator, err := New(writer, storage, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := before.DeepCopy()
+	after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+	first := make(chan error, 1)
+	go func() {
+		_, err := coordinator.UpdateWithResult(ctx, before, after)
+		first <- err
+	}()
+	select {
+	case <-written:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if result, err := coordinator.UpdateWithResult(ctx, before, after); err != nil || result.Submitted {
+		t.Fatalf("the second caller: %+v %v, want a confirmed write that it did not submit", result, err)
+	}
+	close(resume)
+	if err := <-first; !IsUnavailable(err) {
+		t.Fatalf("the first caller, whose reservation the second one released: %v", err)
+	}
+	if writes.Load() != 1 {
+		t.Fatalf("%d writes of the policy, want 1", writes.Load())
+	}
+	assertNoChanges(t, store)
+
+	current := &api.AgentPolicy{}
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(before), current); err != nil {
+		t.Fatal(err)
+	}
+	next := current.DeepCopy()
+	next.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeOpenClaw}
+	if result, err := coordinator.UpdateWithResult(ctx, current, next); err != nil || !result.Submitted {
+		t.Fatalf("an update that submits its write: %+v %v", result, err)
+	}
+	assertNoChanges(t, store)
+}
+
 func coordinationFixture(t *testing.T) (client.WithWatch, sandboxcoordination.Store, Authority, *api.AgentPolicy) {
 	t.Helper()
 	scheme := runtime.NewScheme()

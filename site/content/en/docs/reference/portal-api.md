@@ -87,7 +87,7 @@ its line, with the same `audit_id`.
 | `fields` | The names of the fields that the request sets or changes |
 | `applied_fields` | The names of the fields whose writes took effect before the request failed, when only part of its change took effect. Empty otherwise |
 | `status` | The HTTP status of the response |
-| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A change that took effect before a later step failed has `succeeded`, with the status and the error code of that step |
+| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A change that took effect before a later step failed has `succeeded`, with the status and the error code of that step. `observed` when another request wrote the same change, and this request only confirmed it |
 | `error_code` | The `error.code` of an error response. The line never has the message |
 
 These are the actions:
@@ -133,6 +133,13 @@ request. The administrator update names `agent.image`, `agent.port`, and
 `agent.webUI` separately. For a Team, Sandbox, or Agent Policy create, it names
 the spec fields that the create sets. For their update, it names the spec
 fields whose values change. Other changes have no fields.
+
+Two administrators can save the same edit of a Team, a Sandbox, or an Agent
+Policy at the same time. When one request finds that the other one already
+wrote the same update, it only confirms it. Its answer is a success, and its
+line has the outcome `observed`, so the change does not count for it. The
+request that wrote the change has `succeeded`. It has `unknown` when the other
+request completed the coordinated update before it could.
 
 The outcome is `unknown` for a `503` answer with the code
 `configuration_change_unavailable` or `policy_change_unavailable`. It is also
