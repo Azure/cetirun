@@ -27,17 +27,26 @@ of the rule on failures ends 2 minutes before the run.
 # A 429 without a request limit counts: no deployment could take the call. A
 # failure without a status and without a key is a call without a key. When an
 # attempt of a call fails and LiteLLM sends the call on to another deployment or
-# model, each attempt writes a line, with the call ID of the call. A call counts
-# once, with the outcome of its last attempt, in the window of that attempt.
+# model, each attempt writes a line. The lines of a call's attempts share the AI
+# Gateway's ID of the request, which a client cannot choose, and LiteLLM's call
+# ID, which tells apart the calls that LiteLLM makes for one request, such as the
+# turns of a WebSocket connection. A call counts once, with the outcome of its
+# last attempt, in the window of that attempt. A line without the Gateway's ID,
+# from an earlier AI Gateway or for a request that failed before the Gateway gave
+# it one, counts on its own. Until GatewayRequests() has the column, as before
+# the ADX scripts of this version run, the rule tells the calls apart by
+# LiteLLM's call ID alone.
 {{ include "cetirun-observability.alertRule" (dict "context" $ "name" "cetirun-gateway-failures" "database" $databases.logs "interval" .interval) }}
   query: |
     let end = _endTime - 2m;
+    let gatewayIds = toscalar(GatewayRequests() | getschema | where ColumnName == "GatewayRequestId" | count) > 0;
     GatewayRequests()
     | where Cluster == {{ $cluster }} and Timestamp > end - 20m and isempty(CallOrigin)
-    | extend Code = toint(ErrorCode)
+    | extend Code = toint(ErrorCode), Request = column_ifexists("GatewayRequestId", "")
     | where not(Status == "failure" and (isnotempty(BudgetEntityType) or isnotempty(RateLimitType)
         or (isempty(ErrorProvider) and iff(isnull(Code), isempty(KeyHash), Code between (400 .. 499) and Code != 429))))
-    | summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = coalesce(CallId, RequestId)
+    | summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = case(isnotempty(Request),
+        strcat(Request, "/", CallId), gatewayIds, tostring(new_guid()), coalesce(CallId, RequestId))
     | where Timestamp between ((end - 15m) .. end)
     | summarize Calls = count(), Failed = countif(Status == "failure"),
         Errors = make_set_if(trim(" ", strcat(ErrorClass, " ", ErrorCode)), Status == "failure", 5) by Cluster

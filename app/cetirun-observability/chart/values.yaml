@@ -216,7 +216,8 @@ alerter:
       # minimumCalls calls. Calls that the AI Gateway refuses itself before it
       # calls a provider, for a key, a model, a budget or a request limit, do
       # not count. A call that LiteLLM sent on after a failed attempt counts
-      # once, with the outcome of its last attempt.
+      # once, with the outcome of its last attempt: its attempts share the AI
+      # Gateway's ID of the request, which a client cannot choose.
       enabled: true
       # -- How often the query runs; at least 30s.
       interval: 5m

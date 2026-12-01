@@ -326,10 +326,17 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertIn('by Cluster, AgentUid, KeyHash = iff(isempty(AgentUid), KeyHash, "")\n', budget)
         self.assertIn('CorrelationId = strcat("cetirun-budget-refusals/", Cluster, "/", iff(isempty(AgentUid), KeyHash, AgentUid))',
                       budget)
-        # Each attempt of a call that LiteLLM sent on writes a line with the call ID: a call counts once, with the
-        # outcome of its last attempt, in the window of that attempt.
+        # Each attempt of a call that LiteLLM sent on writes a line: a call counts once, with the outcome of its last
+        # attempt, in the window of that attempt. Its lines share the Gateway's ID of the request, which a client
+        # cannot choose, and LiteLLM's call ID, which tells apart the calls for one request. A line without the
+        # Gateway's ID counts on its own. While GatewayRequests() has no such column yet, the rule runs, and tells
+        # the calls apart by LiteLLM's call ID.
         failures = self.find(defaults, "AlertRule", "cetirun-gateway-failures")["spec"]["query"]
-        self.assertIn("| summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = coalesce(CallId, RequestId)\n"
+        self.assertIn('let gatewayIds = toscalar(GatewayRequests() | getschema | where ColumnName == "GatewayRequestId" '
+                      "| count) > 0;\n", failures)
+        self.assertIn('| extend Code = toint(ErrorCode), Request = column_ifexists("GatewayRequestId", "")\n', failures)
+        self.assertIn("| summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = case(isnotempty(Request),\n"
+                      '    strcat(Request, "/", CallId), gatewayIds, tostring(new_guid()), coalesce(CallId, RequestId))\n'
                       "| where Timestamp between ((end - 15m) .. end)\n", failures)
         documents = self.render(*ALERTER, "--set", "alerter.rules.gatewayFailures.failedShare=0.4",
                                 "--set", "alerter.rules.gatewayFailures.minimumCalls=50",
