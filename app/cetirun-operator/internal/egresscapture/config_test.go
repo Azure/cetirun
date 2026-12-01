@@ -84,6 +84,7 @@ func TestObservedSNIResourcesAndSelfDestinationGuard(t *testing.T) {
 			Address         json.RawMessage `json:"address"`
 			Timeout         string          `json:"listener_filters_timeout"`
 			Continue        bool            `json:"continue_on_listener_filters_timeout"`
+			AccessLog       []object        `json:"access_log"`
 			ListenerFilters []object        `json:"listener_filters"`
 			FilterChains    []struct {
 				Match   object   `json:"filter_chain_match"`
@@ -132,20 +133,51 @@ func TestObservedSNIResourcesAndSelfDestinationGuard(t *testing.T) {
 		})
 		assertObject(t, guard.Filters[0], filter("envoy.filters.network.direct_response",
 			"envoy.extensions.filters.network.direct_response.v3.Config", object{"response": object{"inline_string": ""}}))
-		if len(listener.Default.Filters) != 2 || listener.Default.Filters[1]["name"] != "envoy.filters.network.tcp_proxy" {
-			t.Fatal("default chain must retain the original-destination TCP proxy")
+		if len(listener.Default.Filters) != 2 || len(listener.AccessLog) != 0 {
+			t.Fatal("default chain must retain the original-destination TCP proxy, and only it logs")
 		}
-		rbac := listener.Default.Filters[0]["typed_config"].(map[string]any)
-		assertObject(t, rbac["rules"], object{
-			"action": "DENY",
-			"policies": object{"blocked_observed_sni": object{
-				"permissions": []object{
-					{"requested_server_name": object{"exact": "blocked.example.com"}},
-					{"requested_server_name": object{"exact": "other.example.com"}},
+		assertObject(t, listener.Default.Filters[0], filter("envoy.filters.network.rbac",
+			"envoy.extensions.filters.network.rbac.v3.RBAC", object{
+				"stat_prefix": "cetirun_observed_sni",
+				"rules": object{
+					"action": "DENY",
+					"policies": object{"blocked_observed_sni": object{
+						"permissions": []object{
+							{"requested_server_name": object{"exact": "blocked.example.com"}},
+							{"requested_server_name": object{"exact": "other.example.com"}},
+						},
+						"principals": []object{{"any": true}},
+					}},
 				},
-				"principals": []object{{"any": true}},
-			}},
-		})
+			}))
+		// The TCP proxy logs when a connection ends. Its filter passes only the
+		// termination details that RBAC sets when this policy denies, so an
+		// allowed or uninspected connection writes nothing.
+		assertObject(t, listener.Default.Filters[1], filter("envoy.filters.network.tcp_proxy",
+			"envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy", object{
+				"stat_prefix": "cetirun_original_destination", "cluster": "cetirun_original_destination",
+				"access_log": []object{{
+					"name": "envoy.access_loggers.file",
+					"filter": object{"extension_filter": object{
+						"name": "envoy.access_loggers.extension_filters.cel",
+						"typed_config": object{
+							"@type":      "type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter",
+							"expression": "connection.termination_details == 'rbac_access_denied_matched_policy[blocked_observed_sni]'",
+						},
+					}},
+					"typed_config": object{
+						"@type": "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog",
+						"path":  "/dev/stdout",
+						"log_format": object{"json_format": object{
+							"log_type":    "cetirun.sandbox.egress_refused",
+							"time":        "%START_TIME(%Y-%m-%dT%H:%M:%E3SZ)%",
+							"server_name": "%REQUESTED_SERVER_NAME%",
+							"destination": "%DOWNSTREAM_LOCAL_ADDRESS%",
+							"details":     "%CONNECTION_TERMINATION_DETAILS%",
+						}},
+					},
+				}},
+			}))
 	}
 	assertObject(t, resources.Clusters[0], object{
 		"name": "cetirun_original_destination", "type": "ORIGINAL_DST",
