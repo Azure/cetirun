@@ -317,6 +317,7 @@ class Ingress:
             cm_values_path = self.support / "cert-manager-values.yaml"
             cm_values = load_yaml(cm_values_path)
             client_id = config["instanceAzureDNS"]["managedIdentityClientID"]
+            cm_values.setdefault("serviceAccount", {})["name"] = "cert-manager"
             cm_values.setdefault("serviceAccount", {}).setdefault("annotations", {})[
                 "azure.workload.identity/client-id"] = client_id
             cm_values.setdefault("podLabels", {})["azure.workload.identity/use"] = "true"
@@ -901,6 +902,16 @@ class Ingress:
                     if container["image"].split("@")[-1] == self.lock[role]["digest"]:
                         found.add(role)
                         if role == "controller":
+                            if self.config.get("instanceDomainSuffix"):
+                                template = dep["spec"]["template"]
+                                require(template["spec"].get("serviceAccountName") == "cert-manager",
+                                        "cert-manager controller must use the federated cert-manager ServiceAccount")
+                                require(template.get("metadata", {}).get("labels", {}).get("azure.workload.identity/use") == "true",
+                                        "cert-manager controller must enable Azure Workload Identity on its Pod template")
+                                account = self.get("serviceaccount", "cert-manager", cm["namespace"], metadata_only=True)
+                                annotations = (account or {}).get("metadata", {}).get("annotations", {})
+                                require(annotations.get("azure.workload.identity/client-id") == self.config["instanceAzureDNS"]["managedIdentityClientID"],
+                                        "cert-manager ServiceAccount must bind the configured Azure DNS managed identity")
                             args = container.get("args", [])
                             require(option(args, "--acme-http01-solver-image") == self.lock["acmesolver"]["image"],
                                     "cert-manager HTTP-01 solver must use the supported pinned image")

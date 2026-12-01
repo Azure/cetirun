@@ -256,6 +256,8 @@ class SyntheticAPIIngress(INGRESS.Ingress):
                 ] + self.controller_extra_args, volumeMounts=[{"name": "controller-config", "mountPath": "/etc/cert-manager"}])
             spec = {"replicas": 1, "template": {"spec": {"containers": [container]}}}
             if role == "controller":
+                spec["template"]["spec"]["serviceAccountName"] = self.cert_manager_values.get("serviceAccount", {}).get("name", "cert-manager")
+                spec["template"]["metadata"] = {"labels": self.cert_manager_values.get("podLabels", {})}
                 spec["template"]["spec"]["volumes"] = [{"name": "controller-config", "configMap": {
                     "name": "controller-config", "items": [{"key": "config.yaml", "path": "config.yaml"}],
                 }}]
@@ -282,6 +284,8 @@ class SyntheticAPIIngress(INGRESS.Ingress):
             }]}}
         elif kind == "configmap" and name == "controller-config":
             result = {"data": {"config.yaml": yaml.safe_dump(self.controller_config)}}
+        elif kind == "serviceaccount" and name == "cert-manager":
+            result = {"metadata": {"annotations": self.cert_manager_values.get("serviceAccount", {}).get("annotations", {})}}
         elif kind == "secret" and name == self.account_secret_name:
             result = {"metadata": {"name": name}}
         elif kind == "secret" and name in INGRESS.CERTIFICATES.values():
@@ -1095,6 +1099,39 @@ class PublicIngressTests(unittest.TestCase):
             ingress.controller_config = {"gatewayAPI": {"enabled": False}}
             with self.assertRaisesRegex(INGRESS.IngressError, "Gateway API"):
                 ingress.check_controller()
+
+    def test_existing_cert_manager_requires_the_dns_workload_identity_binding(self):
+        value = self.normalized()
+        value["instanceDomainSuffix"] = "apps.example.invalid"
+        value["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid", "managedIdentityClientID": "33333333-3333-3333-3333-333333333333",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        self.assertEqual(value["certManager"]["mode"], "existing")
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            ingress.api_groups = set(INGRESS.CERT_CRDS)
+            ingress.check_controller()
+            installed = copy.deepcopy(ingress.cert_manager_values)
+            for path, replacement, error in (
+                (("podLabels", "azure.workload.identity/use"), "false", "Pod template"),
+                (("podLabels", "azure.workload.identity/use"), None, "Pod template"),
+                (("serviceAccount", "name"), "different-account", "federated"),
+                (("serviceAccount", "annotations", "azure.workload.identity/client-id"), "wrong-client", "managed identity"),
+                (("serviceAccount", "annotations", "azure.workload.identity/client-id"), None, "managed identity"),
+            ):
+                with self.subTest(path=path, replacement=replacement):
+                    ingress.cert_manager_values = copy.deepcopy(installed)
+                    parent = ingress.cert_manager_values
+                    for field in path[:-1]:
+                        parent = parent[field]
+                    parent[path[-1]] = replacement
+                    with self.assertRaisesRegex(INGRESS.IngressError, error):
+                        ingress.check_controller()
+            self.assertFalse(any(call[0] == "az" or call[0] == "helm" and call[1][0] == "upgrade"
+                                 for call in ingress.api_calls))
 
     def test_existing_cert_manager_gateway_api_config_compatibility(self):
         cases = (

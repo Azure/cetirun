@@ -22,8 +22,10 @@ Contributor` role scoped to the named Azure DNS zone. Preparation verifies both
 bindings before it writes the wildcard record; it does not create identities,
 federated credentials, or role assignments.
 
-The cert-manager ServiceAccount is annotated with the supplied client ID and
-the controller Pods receive `azure.workload.identity/use: "true"`. The helper
+Install mode names the ServiceAccount `cert-manager`, annotates it with the
+supplied client ID, and labels the controller Pod template with
+`azure.workload.identity/use: "true"`. In existing mode, these settings must
+already match; preparation checks them without modifying that release. The helper
 creates the wildcard A record only when it is absent and refuses to replace an
 existing record that points elsewhere.
 
