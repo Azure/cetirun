@@ -193,6 +193,11 @@ alerter:
   # workload identity. It needs the Viewer role on the logs and metrics
   # databases, and no role on the others. Required with an endpoint.
   clientId: ""
+  # -- How long a record can take from the cluster to ADX, as a Go duration.
+  # The rules on failed Agents, volumes and node file systems also count a
+  # record or a sample that is this much older than the interval of its source.
+  # ADX-Mon usually ingests within two minutes.
+  ingestionDelay: 10m
   rules:
     collectionHealth:
       # -- Alert for each check of CollectionHealth() whose status is Failed
@@ -205,6 +210,57 @@ alerter:
       # -- How often the query runs, as a Go duration such as 5m; at least
       # 30s, the shortest interval of an ADX-Mon AlertRule.
       interval: 5m
+    gatewayFailures:
+      # -- Alert for this cluster while more than failedShare of the AI Gateway
+      # calls of clients failed in the last 15 minutes, with at least
+      # minimumCalls calls. Calls that the AI Gateway refuses itself before it
+      # calls a provider, for a key, a model, a budget or a request limit, do
+      # not count. A call that LiteLLM sent on after a failed attempt counts
+      # once, with the outcome of its last attempt: its attempts share the AI
+      # Gateway's ID of the request, which a client cannot choose.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of failed calls, between 0 and 1, above which it alerts.
+      failedShare: 0.25
+      # -- The fewest calls in 15 minutes for an alert.
+      minimumCalls: 20
+    failedAgents:
+      # -- Alert for each Agent in the phase Failed. Needs the telemetry
+      # program, which writes the inventory. An Agent without a record for two
+      # snapshot intervals and ingestionDelay, as when the program stops, is
+      # left out.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+    fullVolumes:
+      # -- Alert for each volume claim that is more than usedShare full, such as
+      # the HOME volume of an Agent. The chart creates the rule only while the
+      # collector keeps kubelet_volume_stats_available_bytes and
+      # kubelet_volume_stats_capacity_bytes.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of the capacity, between 0 and 1, above which it alerts.
+      usedShare: 0.9
+    fullNodeFileSystems:
+      # -- Alert for each file system of a node, of at least 1 GiB, that is
+      # more than usedShare full. The chart creates the rule only while the
+      # collector keeps container_fs_usage_bytes and container_fs_limit_bytes.
+      enabled: true
+      # -- How often the query runs; at least 30s.
+      interval: 5m
+      # -- The share of the size, between 0 and 1, above which it alerts.
+      usedShare: 0.85
+    budgetRefusals:
+      # -- Alert for each AI Gateway key, such as the key of an Agent, whose
+      # calls the AI Gateway refused for a budget. Each run reads the refusals
+      # that reached ADX in the two intervals before it, so that a run that
+      # starts late misses none. A key without an Agent goes by its hash. Off
+      # by default: a budget that runs out is not a fault of the platform.
+      enabled: false
+      # -- How often the query runs; at least 30s.
+      interval: 15m
   nodeSelector: {}
   tolerations: []
   resources:

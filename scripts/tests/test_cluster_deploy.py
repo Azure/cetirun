@@ -662,6 +662,15 @@ class AdxScriptTests(unittest.TestCase):
             self.assertIn(f"CopilotRoute = tostring(Body['deployment_id']) startswith \"{prefix}\"",
                           (ADX_SCRIPTS / name).read_text())
 
+    def test_gateway_requests_carry_the_gateways_id_of_the_request(self):
+        # The request log writes the AI Gateway's ID of the request of each call, which the calls for one request
+        # share and a client cannot choose, and GatewayRequests() reads it: the rule on failed calls tells the
+        # calls apart by it.
+        request_log = (ROOT / "app/cetirun-ai-gateway/cetirun_ai_gateway/request_log.py").read_text()
+        self.assertIn('"gateway_request_id": clip(request),', request_log)
+        self.assertIn("GatewayRequestId = tostring(Body['gateway_request_id']),",
+                      (ADX_SCRIPTS / "cetirun-logs.kql").read_text())
+
     def test_gateway_coverage_counts_the_heartbeats_and_follows_the_usage_view(self):
         create, retention, caching, gaps = kusto_commands("cetirun-gateway-coverage.kql")
         self.assertTrue(create.startswith(".create ifnotexists materialized-view with (folder = "))
