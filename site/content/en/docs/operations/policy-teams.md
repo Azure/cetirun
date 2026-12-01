@@ -612,7 +612,8 @@ raw webhook details, and admission and RBAC enforcement do not change.
   exceptions. `network.blockedCIDRs` and `network.blockedPorts` remove
   addresses and ports from the allowed traffic. `network.blockedFQDNs` needs a
   separately registered observed-SNI capture, and it is not complete hostname
-  enforcement.
+  enforcement. Its proxy logs each connection that it refuses, as
+  [Monitoring and logs](../observability/#where-the-data-goes) describes.
 - Tailscale is not available to Sandbox Agents.
 - Custom Agents and Entra projection must have the separate approved-image
   and identity setup in the

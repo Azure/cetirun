@@ -46,6 +46,7 @@ func TestEgressSNICompilerModes(t *testing.T) {
 				data := plan.Resources[1].Object["data"].(map[string]any)
 				bootstrap := data["envoy.json"].(string)
 				if !strings.Contains(bootstrap, "cetirun_egress_") || !strings.Contains(bootstrap, "cetirun_proxy_health") ||
+					!strings.Contains(bootstrap, `"log_type":"`+egresscapture.RefusalLogType+`"`) ||
 					!strings.Contains(data["capture.sh"].(string), "--uid-owner 1337") {
 					t.Fatal("compiled resource lacks actual capture/Envoy wiring")
 				}
