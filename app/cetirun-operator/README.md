@@ -3636,6 +3636,17 @@ separate observations, but they can be process-aggregate in a shared Envoy.
 RBAC `allowed` means only “not denied,” never “hostname inspected and allowed.”
 These counters must stay observable through the read-only stats endpoint.
 
+Each connection that the DENY policy refuses also writes one JSON line to the
+proxy's standard output, with the `log_type` of the exported `RefusalLogType`.
+The TCP proxy writes it when the connection ends, and a CEL filter passes only
+the termination details `RefusalDetails` that RBAC sets. The line has `time`,
+`server_name`, `destination` (the original destination), and `details`.
+Allowed and uninspected connections write nothing, and repeats are not
+combined. RBAC reads the ClientHello only after the TCP proxy has connected to
+the destination, so a destination that does not accept gives no line. The
+approved Envoy image must include the file access logger and the CEL
+access-log filter, as the stock 1.36.3 image does.
+
 Changes use the current source UID/version, desired-control, final-apply, and
 configuration-coordination guards. Capture contents and images change the
 execution revision and Pod checksum. Removal replaces the Pod's network

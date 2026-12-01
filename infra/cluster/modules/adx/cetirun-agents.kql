@@ -28,3 +28,84 @@
     | where (isnull(From) or Timestamp >= From) and (isnull(Until) or Timestamp < Until)
     | project-away Cluster1, Namespace1, From, Until
 }
+
+.create-or-alter function with (folder = "CetiRun", docstring = "Connections that the egress proxy of a Sandbox Agent refused because its Agent Policy blocks their host name, one row per connection, with the Agent that had the namespace at the time, and its owner and Team from its latest record before the connection; empty where the inventory does not know them.", skipvalidation = "true") SandboxEgressRefusals() {
+    let inventory = database("__LOGS_DATABASE__").AgentInventoryHistory()
+        | where isnotempty(AgentUid)
+        | project Cluster, Namespace = AgentNamespace, AgentUid, RecordTime, Action, SnapshotId, AgentName, Owner, Team, Created;
+    // The complete Agent snapshots, whose entries have all arrived, as in
+    // AgentInventory(). Each entry of a snapshot comes after its start, so the
+    // first complete snapshot that started after an Agent's last record does
+    // not list the Agent: the Agent was gone then, also when its delete record
+    // is missing.
+    let received = inventory
+        | where Action == "snapshot" and isnotempty(SnapshotId)
+        | summarize Received = count_distinct(AgentUid) by Cluster, SnapshotId;
+    let snapshots = database("__LOGS_DATABASE__").InventorySnapshots()
+        | where Kind == "cetirun.inventory.agent"
+        | join kind=leftouter received on Cluster, SnapshotId
+        | where coalesce(Received, long(0)) == Objects
+        | project Cluster, Time = Started, AgentUid = ""
+        | distinct Cluster, Time, AgentUid;
+    // The last record of each Agent among the snapshots, in time order, a
+    // snapshot first at the same time. Index counts the snapshots up to each
+    // row, so the next snapshot of an Agent has the index after its own.
+    let ordered = materialize(union snapshots, (inventory | summarize Time = max(RecordTime) by Cluster, AgentUid)
+        | order by Cluster asc, Time asc, AgentUid asc
+        | extend Index = row_cumsum(iff(isempty(AgentUid), 1, 0), Cluster != prev(Cluster)));
+    let gone = ordered
+        | where isnotempty(AgentUid)
+        | project Cluster, AgentUid, Index = Index + 1
+        | join kind=inner (ordered | where isempty(AgentUid) | project Cluster, Index, Gone = Time) on Cluster, Index
+        | project Cluster, AgentUid, Gone;
+    // Each Agent had its namespace from its creation until its delete record,
+    // the first complete snapshot without it, or the creation of the next
+    // Agent of the namespace, whichever came first.
+    let lifetimes = inventory
+        | summarize From = min(Created), Deleted = minif(RecordTime, Action == "delete") by Cluster, Namespace, AgentUid
+        | join kind=leftouter gone on Cluster, AgentUid
+        | order by Cluster asc, Namespace asc, From asc
+        | extend Next = iff(next(Cluster) == Cluster and next(Namespace) == Namespace, next(From), datetime(null))
+        | extend Until = min_of(coalesce(Deleted, datetime(2999-01-01)), coalesce(Gone, datetime(2999-01-01)),
+            coalesce(Next, datetime(2999-01-01)))
+        | summarize Lifetimes = make_list(bag_pack("uid", AgentUid, "from", From,
+            "until", iff(Until == datetime(2999-01-01), datetime(null), Until))) by Cluster, Namespace;
+    // The name, owner and Team of each Agent, each time they changed.
+    let changes = inventory
+        | order by Cluster asc, AgentUid asc, RecordTime asc
+        | extend Changed = Cluster != prev(Cluster) or AgentUid != prev(AgentUid) or AgentName != prev(AgentName)
+            or Owner != prev(Owner) or Team != prev(Team)
+        | where Changed
+        | summarize Changes = make_list(bag_pack("time", RecordTime, "name", AgentName, "owner", Owner, "team", Team))
+            by Cluster, AgentUid;
+    // An Agent whose Agent Policy blocks host names has a managed egress proxy
+    // in the ingress-mtls container of its Pod. The proxy writes one JSON line
+    // for each connection that it refuses, and nothing for the others.
+    AgentLogs
+    | where Container == "ingress-mtls" and tostring(Body['log_type']) == "cetirun.sandbox.egress_refused"
+    | project
+        Timestamp,
+        Cluster,
+        Namespace,
+        Pod,
+        // The host name that the TLS client sent, in lowercase, and the address
+        // and port that the connection was for.
+        ServerName = tostring(Body['server_name']),
+        Destination = tostring(Body['destination'])
+    // The Agent that had the namespace at the time of the connection, if one
+    // that the inventory knows had it then.
+    | join kind=leftouter lifetimes on Cluster, Namespace
+    | mv-apply Lifetime = Lifetimes to typeof(dynamic) on (
+        summarize AgentUid = take_anyif(tostring(Lifetime['uid']), Timestamp >= todatetime(Lifetime['from'])
+            and (isnull(todatetime(Lifetime['until'])) or Timestamp < todatetime(Lifetime['until']))))
+    // Its name, which never changes, and its owner and Team from its latest
+    // record before the connection. Before its first record, they stay empty:
+    // they can change between the creation and the first record.
+    | join kind=leftouter changes on Cluster, AgentUid
+    | mv-apply Change = Changes to typeof(dynamic) on (
+        extend Time = todatetime(Change['time'])
+        | summarize Agent = take_any(tostring(Change['name'])), Known = countif(Time <= Timestamp),
+            arg_max(iff(Time <= Timestamp, Time, datetime(1900-01-01)), Change)
+        | project Agent, Owner = iff(Known > 0, tostring(Change['owner']), ""), Team = iff(Known > 0, tostring(Change['team']), ""))
+    | project Timestamp, Cluster, Agent, AgentUid, Owner, Team, Namespace, Pod, ServerName, Destination
+}
