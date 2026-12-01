@@ -630,8 +630,12 @@ class AdxScriptTests(unittest.TestCase):
             self.assertIn(f'"{key}", claims.{field},', audit)
         self.assertIn("ActorTenantId = tostring(Actor['tenant_id'])", query)
         self.assertIn("ActorObjectId = tostring(Actor['object_id'])", query)
-        # Delivery is at least once: each line once, by the random ID that the Portal gives it.
-        self.assertIn('"audit_id", rand.Text(),', audit)
+        # Delivery is at least once, and more than one request can record the same
+        # GitHub Copilot completion: each line once, by the ID that the Portal gives
+        # it, random unless the line is one of a completion, whose ID names it.
+        self.assertIn('\tid := line.id\n\tif id == "" {\n\t\tid = rand.Text()\n\t}\n', audit)
+        self.assertIn('"audit_id", id,', audit)
+        self.assertIn("\t\tid = copilotCompletionAuditID(string(instance.UID), generation, outcome)\n", audit)
         self.assertIn("AuditId = tostring(Body['audit_id'])", query)
         self.assertIn("| summarize arg_min(Timestamp, *) by Cluster, AuditId\n", query)
         # In the script that creates the Platform table, which the function reads.
