@@ -239,7 +239,7 @@ const (
 		"release created the claim, the upgrade\ndeletes it with its files, also when a restore dropped or changed its " +
 		"Helm annotations. Before the upgrade runs\nagain, set back the persistence values that create it, or first " +
 		"keep the claim out of the deletions of Helm:\n" +
-		"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep\n"
+		"kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep --overwrite\n"
 	// upgradeHookHeldBackMessage is what the hook says, for a changed selector,
 	// about the running Pod whose HOME claim the new StatefulSet mounts, while the
 	// claim of the chart stops the upgrade: it holds back how to replace the Pod.
@@ -248,6 +248,18 @@ const (
 		"upgrade could create it again, and the Agent would stay\nstopped. When that claim no longer stops the upgrade, " +
 		"run the upgrade again for the next step.\n"
 )
+
+// upgradeHookTakeoverMessage is what the hook says when the new values keep
+// HOME in the claim template, while the running Pod keeps it in home: "the claim
+// <name>" or "an emptyDir". The new StatefulSet could not take that Pod over.
+func upgradeHookTakeoverMessage(home string) string {
+	return "The running Pod cetirun-example-0 keeps HOME in " + home + ", and the claim template of the new\n" +
+		"StatefulSet would give it the claim data-cetirun-example-0. Kubernetes does not change the volumes of a " +
+		"running Pod,\nso the new StatefulSet could not take the Pod over, and its rollout would stop. Set back the " +
+		"persistence\nvalues that keep HOME in " + home + ". Or upgrade while no Pod runs, for example while the\n" +
+		"Agent is suspended: its next Pod has HOME in the claim data-cetirun-example-0, without the files of the " +
+		"running one.\nSo the upgrade stops before the hook or Helm changes anything.\n"
+}
 
 // hookClaim is a PVC of the namespace: the release that created it, its
 // helm.sh/resource-policy, and its deletionTimestamp, each empty for none.
@@ -816,6 +828,30 @@ func TestUpgradeHookScript(t *testing.T) {
 			claims:   map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			succeeds: true, deletes: true,
 			output: "volumeClaimTemplate names: '' -> 'data'; \nOrphan-deleting StatefulSet cetirun-example"},
+		// The new StatefulSet takes the running Pod over only when the Pod already mounts the claim of its claim
+		// template: Kubernetes does not change the volumes of a Pod, so the controller would fail to bring the Pod in
+		// line, and its rollout would not replace the Pod. Without a Pod, or with the Pod on that claim, it goes on.
+		{name: "claim template instead of the kept claim of the chart, with its Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/cetirun-example-data"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
+			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
+				upgradeHookTakeoverMessage("the claim cetirun-example-data"),
+			absent: "Orphan-deleting"},
+		{name: "claim template instead of an existing claim, with its Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/home-example"},
+			output: upgradeHookTakeoverMessage("the claim home-example"), absent: "Orphan-deleting"},
+		{name: "claim template instead of an emptyDir, with its Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/"},
+			output: upgradeHookTakeoverMessage("an emptyDir"), absent: "Orphan-deleting"},
+		{name: "failed read of the Pod before the replacement", live: map[string]string{liveSize: "100Gi"},
+			failRead: "pod/cetirun-example-0", output: "unable to return a response", absent: "Orphan-deleting"},
+		// kubectl replaces an annotation that has another value only with --overwrite.
+		{name: "claim template instead of the claim of the chart with another resource policy, no Pod",
+			live:   map[string]string{liveClaimNames: "", livePodHome: ""},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "delete"}},
+			output: "kubectl annotate pvc cetirun-example-data -n cetirun-example helm.sh/resource-policy=keep --overwrite\n" +
+				"So the upgrade stops before the hook or Helm changes anything.\n",
+			absent: "Orphan-deleting"},
 		{name: "claim template instead of the claim of the chart that is being deleted",
 			live: map[string]string{liveClaimNames: "", livePodHome: ""},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep",
