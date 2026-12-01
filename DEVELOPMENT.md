@@ -1364,8 +1364,11 @@ Missing installed storage required by the candidate also blocks recreation.
 Newly planned PVCs retain their first observed UID and storage contract through
 all remaining upgrades, acceptance, and failure reporting; only their initial
 volume binding is allowed to change. Each published Helm upgrade requires an
-explicit expected revision. The final Operator receipt wrapper uses the shared
-Buildx provenance/SBOM policy, including the configured SBOM generator.
+explicit expected revision. Helm 3 executes the revision guard directly; Helm 4
+uses the same guard through a temporary plugin directory scoped to that command.
+The deployment does not install plugins globally. The final Operator receipt
+wrapper uses the shared Buildx provenance/SBOM policy, including the configured
+SBOM generator.
 
 Offline release and deployment tests use synthetic APIs and local Helm:
 

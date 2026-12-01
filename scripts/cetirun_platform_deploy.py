@@ -1524,7 +1524,37 @@ class Deployment:
         return self.run(["kubectl", "--context", self.config["target"]["context"], "--request-timeout=15s", *args], input_text=input_text)
 
     def helm(self, *args):
-        return self.run(["helm", "--kube-context", self.config["target"]["context"], *args])
+        command = ["helm", "--kube-context", self.config["target"]["context"], *args]
+        guard = ROOT / "scripts" / "helm_revision_guard.py"
+        if "--post-renderer" not in command or command[command.index("--post-renderer") + 1] != str(guard):
+            return self.run(command)
+        version = self.run(["helm", "version", "--template", "{{ .Version }}"]).strip()
+        if re.fullmatch(r"v?3\.[0-9]+\.[0-9]+(?:[-+].*)?", version):
+            return self.run(command)
+        if not re.fullmatch(r"v?4\.[0-9]+\.[0-9]+(?:[-+].*)?", version):
+            raise ValueError("Helm revision guard requires Helm 3 or 4")
+        # Helm 4 selects a postrenderer plugin by name instead of executing a
+        # path. Register the same guard only for this invocation; never install
+        # into the user's plugin directory or change its registry credentials.
+        with tempfile.TemporaryDirectory(prefix="helm-revision-guard-", dir=self.scratch) as temporary:
+            plugins = Path(temporary)
+            plugin = plugins / "cetirun-revision-guard"
+            plugin.mkdir()
+            executable = plugin / guard.name
+            shutil.copyfile(guard, executable)
+            executable.chmod(0o700)
+            (plugin / "plugin.yaml").write_text(yaml.safe_dump({
+                "apiVersion": "v1", "name": plugin.name, "version": "1.0.0",
+                "type": "postrenderer/v1", "runtime": "subprocess",
+                "runtimeConfig": {"platformCommand": [{"command": "${HELM_PLUGIN_DIR}/" + guard.name}]},
+            }))
+            command[command.index("--post-renderer") + 1] = plugin.name
+            env = {**os.environ, "HELM_PLUGINS": str(plugins)}
+            if self.config["target"].get("kubeconfig"):
+                env["KUBECONFIG"] = self.config["target"]["kubeconfig"]
+            if self.config.get("publicTLS", {}).get("enabled"):
+                env["HELM_DRIVER"] = "secret"
+            return self.run(command, env=env)
 
     def resource(self, kind, name, namespace=""):
         args = ["get", kind, name, "--ignore-not-found", "-o", "jsonpath={.metadata}"]
