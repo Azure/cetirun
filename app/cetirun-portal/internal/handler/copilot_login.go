@@ -415,7 +415,7 @@ func (h *InstanceHandler) StartCopilotLogin(w http.ResponseWriter, r *http.Reque
 		loginInterval:        []byte(strconv.Itoa(code.Interval)),
 		loginNextPollAt:      []byte(now.Add(time.Duration(code.Interval) * time.Second).Format(time.RFC3339)),
 	}
-	number, err := h.saveCopilotLogin(ctx, instance, data)
+	number, replaced, err := h.saveCopilotLogin(ctx, instance, data)
 	if err != nil {
 		switch {
 		case errors.Is(err, errCopilotLoginCompleting):
@@ -437,10 +437,15 @@ func (h *InstanceHandler) StartCopilotLogin(w http.ResponseWriter, r *http.Reque
 	// now. Fencing before the replacement was accepted would fence a
 	// completion that holds its lease, and the start is then refused too.
 	// An earlier sign-in that completed stays in effect until this one
-	// stores its token, so the start has nothing to report of it.
+	// stores its token, so the start has nothing to report of it to the
+	// browser. Once it is fenced, the start writes the line of its
+	// completion, which no request may have written yet.
 	if _, err := h.raiseCopilotSignInFloor(ctx, instance, number, ""); err != nil {
 		writeCopilotFenceError(w, instance, err, "Failed to start the sign-in")
 		return
+	}
+	if replaced != "" {
+		h.auditReplacedCopilotSignIn(r, instance, replaced)
 	}
 	slog.Info("GitHub Copilot sign-in started", "instance", instance.Name)
 	writeJSON(w, http.StatusOK, loginResponse(data))
@@ -472,8 +477,9 @@ func (h *InstanceHandler) copilotAgentCurrent(ctx context.Context, instance *cet
 // replaced changes nothing. A Secret labelled for another UID is then left
 // over from an Agent that no longer exists, and is replaced. The new sign-in
 // takes the number after both the replaced one's and the token Secret's
-// floor, which it returns.
-func (h *InstanceHandler) saveCopilotLogin(ctx context.Context, instance *cetirunv1alpha1.Agent, data map[string][]byte) (int64, error) {
+// floor, which it returns, with the generation of the sign-in it replaced
+// when that one committed and no request settled its outcome.
+func (h *InstanceHandler) saveCopilotLogin(ctx context.Context, instance *cetirunv1alpha1.Agent, data map[string][]byte) (int64, string, error) {
 	namespace := kube.InstanceNamespace(instance.Name)
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "cetirun",
@@ -483,19 +489,23 @@ func (h *InstanceHandler) saveCopilotLogin(ctx context.Context, instance *cetiru
 	for attempt := 0; attempt < 3; attempt++ {
 		secret, err := h.Kube.GetSecret(ctx, namespace, copilotLoginSecretName)
 		if err != nil && !kube.IsNotFound(err) {
-			return 0, err
+			return 0, "", err
 		}
 		missing := err != nil
 		if err := h.copilotAgentCurrent(ctx, instance); err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		token, err := h.copilotTokenSecret(ctx, instance)
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		number := copilotSignInFloor(token)
+		// Only a committed sign-in whose outcome is not settled yet keeps
+		// its generation in the Secret.
+		replaced := ""
 		if !missing && secret.Labels[kube.AgentUIDLabel] == string(instance.UID) {
 			number = max(number, copilotLoginNumberOf(secret.Data))
+			replaced = string(secret.Data[loginGeneration])
 		}
 		number++
 		withCopilotLoginNumber(data, number)
@@ -508,10 +518,10 @@ func (h *InstanceHandler) saveCopilotLogin(ctx context.Context, instance *cetiru
 			if kube.IsAlreadyExists(err) {
 				continue
 			}
-			return number, err
+			return number, "", err
 		}
 		if copilotLoginBeingCompleted(secret, instance, h.now()) {
-			return 0, errCopilotLoginCompleting
+			return 0, "", errCopilotLoginCompleting
 		}
 		if secret.Labels == nil {
 			secret.Labels = map[string]string{}
@@ -524,9 +534,28 @@ func (h *InstanceHandler) saveCopilotLogin(ctx context.Context, instance *cetiru
 		if kube.IsConflict(err) {
 			continue
 		}
-		return number, err
+		return number, replaced, err
 	}
-	return 0, errCopilotLoginChanged
+	return 0, "", errCopilotLoginChanged
+}
+
+// auditReplacedCopilotSignIn writes the line of the completion of a committed
+// sign-in that a start replaced before any request settled its outcome: its
+// replica stopped before it reported the outcome, or the step that ended it
+// did not settle it. The start has fenced that sign-in, so the token Secret
+// now records for good whether it completed. The line has the audit ID of the
+// completion, as the line of a request that settles the sign-in has.
+func (h *InstanceHandler) auditReplacedCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, generation string) {
+	token, err := h.copilotTokenSecret(r.Context(), instance)
+	if err != nil {
+		if !errors.Is(err, errCopilotProxyNotReady) {
+			slog.Error("Failed to read whether a replaced GitHub Copilot sign-in completed", "instance", instance.Name, "error", err)
+		}
+		return
+	}
+	if copilotSignInCompleted(token, generation) {
+		auditCopilotSignIn(r, instance, generation, auditSucceeded)
+	}
 }
 
 // PollCopilotLogin handles GET /api/v1/instances/{name}/copilot/login. While
@@ -964,9 +993,9 @@ func (h *InstanceHandler) settleEndingCopilotLogin(ctx context.Context, instance
 // it. While it cannot be settled, the sign-in stays ending and is reported as
 // pending, and a later poll settles it. It reports whether it found the
 // sign-in completed, for the audit line of the completion. The caller writes
-// the line also when the outcome could not be published: a new start can
-// replace the sign-in before a later poll settles it. Each request that finds
-// the completion writes a line with the same audit ID, so it counts once.
+// the line also when the outcome could not be published, as each request
+// that finds the completion does: the lines have the audit ID of the
+// completion, so it counts once.
 func (h *InstanceHandler) settleCopilotLogin(ctx context.Context, w http.ResponseWriter, instance *cetirunv1alpha1.Agent, login *corev1.Secret) bool {
 	completed, err := h.settleEndingCopilotLogin(ctx, instance, login)
 	if err != nil {

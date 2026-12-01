@@ -1020,11 +1020,11 @@ func TestCopilotLoginCompletionThatTakesEffectLateIsAudited(t *testing.T) {
 // its replica stops before it reports the outcome, or the step that ended
 // the sign-in stops before it settles the outcome. A request that settles the
 // outcome and finds the sign-in completed writes the line of the completion,
-// also when it cannot publish that outcome: a new start can replace the
-// sign-in before another request settles it. A poll and a cancel can each
-// find the same completion. Their lines have the audit ID of the completion,
-// so the completion counts once; a later poll that reads the published
-// outcome writes none.
+// also when it cannot publish that outcome, and so does a start that replaces
+// the sign-in before any request settled it. A poll, a cancel and a start can
+// each find the same completion. Their lines have the audit ID of the
+// completion, so the completion counts once; a later poll that reads the
+// published outcome writes none.
 func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 	const generation = "0a1b2c3d"
 	// setup leaves sign-in 1 in state, committed with generation, past its
@@ -1136,8 +1136,9 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		})
 	}
 	// A new start can replace the sign-in after a publication that did not
-	// take effect, before any other request settles it. The completion keeps
-	// the line of the poll that found it.
+	// take effect, before any other request settles it. The poll that found
+	// the completion wrote its line, and the start, which finds it too,
+	// writes one with the same ID.
 	t.Run("a poll whose publication fails, then a new start", func(t *testing.T) {
 		f, logs := setup(t, copilotLoginEnding)
 		failPublication(f, false)
@@ -1148,13 +1149,13 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		if number := string(f.secret(copilotLoginSecretName).Data[loginNumber]); number != "2" {
 			t.Fatalf("the new start must hold the sign-in Secret, number %q", number)
 		}
-		if n := completions(t, logs); n != 1 {
-			t.Fatalf("%d completions, want 1: %s", n, logs.String())
+		if n, lines := completions(t, logs), len(auditEntries(t, logs)); n != 1 || lines != 2 {
+			t.Fatalf("%d completions in %d lines, want one in two: %s", n, lines, logs.String())
 		}
 	})
 	// A start that replaces the sign-in while a poll settles it makes the
-	// publication conflict; the poll that found the completion writes the
-	// line.
+	// publication conflict. The poll and the start each found the
+	// completion, and each writes its line.
 	t.Run("a poll whose publication a new start replaces", func(t *testing.T) {
 		f, logs := setup(t, copilotLoginEnding)
 		started := false
@@ -1175,6 +1176,73 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		poll(t, f, copilotLoginPending)
 		if !started {
 			t.Fatal("setup: no start replaced the sign-in")
+		}
+		if n, lines := completions(t, logs), len(auditEntries(t, logs)); n != 1 || lines != 2 {
+			t.Fatalf("%d completions in %d lines, want one in two: %s", n, lines, logs.String())
+		}
+	})
+	// A start can replace a committed sign-in whose outcome no request
+	// settled: past its lease, or being ended. Once it has fenced that
+	// sign-in, it writes the line of its completion, and none for a sign-in
+	// that did not complete.
+	uncomplete := func(t *testing.T, f *loginFixture) {
+		t.Helper()
+		token := f.secret(cetirunv1alpha1.CopilotTokenSecretName)
+		delete(token.Annotations, cetirunv1alpha1.AnnotationCopilotSignInCompleted)
+		if err := f.fc.Update(context.Background(), token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(t *testing.T, f *loginFixture) {
+		t.Helper()
+		if w, resp := f.call(http.MethodPost, "alice"); w.Code != http.StatusOK || resp.State != copilotLoginPending {
+			t.Fatalf("the new start: status %d %+v", w.Code, resp)
+		}
+	}
+	for _, state := range []string{copilotLoginCompleting, copilotLoginEnding} {
+		for _, done := range []bool{true, false} {
+			t.Run(fmt.Sprintf("a start that replaces a sign-in %s, completed %v", state, done), func(t *testing.T) {
+				f, logs := setup(t, state)
+				want := 1
+				if !done {
+					uncomplete(t, f)
+					want = 0
+				}
+				start(t, f)
+				if n, lines := completions(t, logs), len(auditEntries(t, logs)); n != want || lines != want {
+					t.Fatalf("%d completions in %d lines, want %d: %s", n, lines, want, logs.String())
+				}
+			})
+		}
+	}
+	// The replica of the replaced sign-in completes it just before the start
+	// fences it: the start reads the token Secret only after the fence, and
+	// finds the completion.
+	t.Run("a start during which the replaced sign-in completes", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginCompleting)
+		uncomplete(t, f)
+		completed := false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if secret, ok := obj.(*corev1.Secret); ok && !completed && secret.Name == cetirunv1alpha1.CopilotTokenSecretName {
+					completed = true
+					current := &corev1.Secret{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(secret), current); err != nil {
+						return err
+					}
+					current.Annotations[cetirunv1alpha1.AnnotationCopilotSignInCompleted] = generation
+					if err := c.Update(ctx, current); err != nil {
+						return err
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		start(t, f)
+		if !completed {
+			t.Fatal("setup: the start did not fence the sign-in")
 		}
 		if n := completions(t, logs); n != 1 {
 			t.Fatalf("%d completions, want 1: %s", n, logs.String())

@@ -582,11 +582,12 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 // completed: with outcome succeeded, or unknown when the poll that completed
 // it could not read back whether its completion took effect. A request that
 // settles a sign-in and finds it completed writes the line with outcome
-// succeeded, also when it cannot publish that outcome: a new start can
-// replace the sign-in before another request settles it. More than one
-// request can therefore find the same completion. Their lines have the same
-// audit ID, from the Agent, the sign-in's generation and the outcome, and the
-// log store keeps a line of an ID once.
+// succeeded, also when it cannot publish that outcome, and so does a start
+// that replaces a sign-in whose outcome no request settled: no later request
+// would find the completion. More than one request can therefore find the
+// same completion. Their lines have the same audit ID, from the Agent, the
+// sign-in's generation and the outcome, and PortalChanges() keeps a line of
+// an ID once.
 func auditCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, generation, outcome string) {
 	id := ""
 	if generation != "" {

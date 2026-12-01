@@ -67,11 +67,13 @@ the values of the fields.
 
 The changes are the `POST`, `PUT`, `PATCH`, and `DELETE` requests of the Portal
 API. They include the private registry credentials, the GitHub Copilot sign-in,
-and the connections. A chat message is not a change. A GitHub Copilot sign-in
-completes in the `GET` request that polls it, and that request writes the line
-of the completion. Another poll or a cancel can find the same completion and
-write its line again, with the same `audit_id`. Requests without a signed-in
-user get no line.
+and the connections. A chat message is not a change. Requests without a
+signed-in user get no line.
+
+A GitHub Copilot sign-in completes in the `GET` request that polls it, and that
+request writes the line of the completion. Another poll, a cancel, or a new
+start that replaces the sign-in can find the same completion. Each then writes
+its line, with the same `audit_id`.
 
 | Key | Content |
 | --- | --- |
