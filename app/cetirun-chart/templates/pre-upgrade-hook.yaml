@@ -9,7 +9,9 @@ so Helm can recreate it. Pods keep running as orphans and are re-adopted via lab
 A StatefulSet with a claim template re-adopts a Pod only when the Pod already mounts the claim
 that the template gives it, since Kubernetes does not change the volumes of a running Pod. So
 when the new values keep HOME in the claim template, the hook stops before it replaces the
-StatefulSet while the running Pod keeps HOME in another claim or in an emptyDir.
+StatefulSet while the running Pod keeps HOME in another claim or in an emptyDir, and so it does
+when an unfinished upgrade left that Pod without its StatefulSet. Its message tells to copy the
+files out, and to check the claim, before an upgrade without the Pod.
 A changed selector stops the hook before it deletes anything: a StatefulSet of the same
 name with another selector can adopt no orphaned Pod, and cannot create a Pod whose name
 an orphan still has. Its message tells how to replace the StatefulSet by hand only when the
@@ -286,14 +288,54 @@ spec:
                 fi
               }
 
+              # A StatefulSet with a claim template takes over the running Pod only when that Pod already mounts the
+              # claim that the template gives it. Kubernetes does not change the volumes of a Pod, so the controller of
+              # the new StatefulSet would fail to bring the Pod in line, before its rollout replaces the Pod; also when
+              # an unfinished upgrade left the Pod without its StatefulSet. A change of the size or the class of the
+              # template, with the Pod on the claim of the template, goes on. Before the message suggests an upgrade
+              # without the Pod, it tells to copy the files out while the Pod still mounts its claim, and how to check
+              # that claim: once no Pod mounts a claim that is being deleted, it goes, with its disk under the reclaim
+              # policy Delete. The hook may not read a claim that only earlier values named. $1, unless empty, is the
+              # line before the message. Under set -e, a failed read of the Pod ends the hook with kubectl's message.
+              template_takeover() {
+                [ -n "$EXPECT_VCT_NAMES" ] || return 0
+                POD_HOME=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
+                CURRENT_CLAIM=${POD_HOME#*/}
+                if [ -z "$POD_HOME" ] || [ "$CURRENT_CLAIM" = "$EXPECT_CLAIM" ]; then
+                  return 0
+                fi
+                [ -z "$1" ] || echo "$1"
+                echo "The running Pod ${STS_NAME}-0 keeps HOME in $(home_of "$CURRENT_CLAIM"), and the claim template of the new"
+                echo "StatefulSet would give it the claim $EXPECT_CLAIM. Kubernetes does not change the volumes of a running Pod,"
+                echo "so the new StatefulSet could not take the Pod over, and its rollout would stop. Set back the persistence"
+                echo "values that keep HOME in $(home_of "$CURRENT_CLAIM")."
+                if [ -n "$CURRENT_CLAIM" ]; then
+                  echo "Or move HOME to the claim template. First, while the Pod still mounts the claim $CURRENT_CLAIM, copy the"
+                  echo "files that you need out of the Pod, and check that the claim has no deletionTimestamp: a claim that is"
+                  echo "being deleted goes once no Pod mounts it, and with the reclaim policy Delete, so does its disk:"
+                  echo "kubectl get pvc $CURRENT_CLAIM -n $NS -o jsonpath='{.metadata.deletionTimestamp}'"
+                else
+                  echo "Or move HOME to the claim template. First copy the files that you need out of the Pod: an emptyDir ends"
+                  echo "with its Pod."
+                fi
+                echo "Then upgrade while no Pod runs, for example while the Agent is suspended: the next Pod has HOME in the"
+                echo "claim $EXPECT_CLAIM, without the files of the running one."
+                if [ -n "$FOUND" ]; then
+                  echo "So the upgrade stops before the hook or Helm changes anything."
+                else
+                  echo "So the upgrade stops before Helm changes anything."
+                fi
+                exit 1
+              }
+
               # Check if StatefulSet exists. Under set -e, any error other than
               # NotFound ends the hook with kubectl's message.
               FOUND=$(kubectl get statefulset "$STS_NAME" -n "$NS" --ignore-not-found -o name)
               if [ -z "$FOUND" ]; then
                 # Its Pod of ordinal zero can outlive it: after an upgrade whose hook deleted only the StatefulSet
                 # object, and that did not finish. A StatefulSet of the same name takes that Pod over only when its
-                # selector matches the Pod's labels; otherwise it can neither adopt the Pod nor create its own Pod of
-                # that name.
+                # selector matches the Pod's labels, otherwise it can neither adopt the Pod nor create its own Pod of
+                # that name, and, with a claim template, only when the Pod already mounts its claim.
                 ORPHAN=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/name}/{.metadata.labels.app\.kubernetes\.io/instance}/')
                 REST=${ORPHAN#*/}
                 ORPHAN_NAME=${REST%%/*}
@@ -320,6 +362,7 @@ spec:
                   echo "So the upgrade stops before Helm changes anything."
                   exit 1
                 fi
+                template_takeover "StatefulSet $STS_NAME not found, but its Pod ${STS_NAME}-0 runs."
                 echo "StatefulSet $STS_NAME not found, nothing to do"
                 exit 0
               fi
@@ -392,24 +435,7 @@ spec:
               fi
               if [ -n "$CHANGED" ]; then
                 echo "Immutable StatefulSet fields changed: ${CHANGED}"
-                # A StatefulSet with a claim template takes over the running Pod only when that Pod already mounts the
-                # claim that the template gives it. Kubernetes does not change the volumes of a Pod, so the controller
-                # of the new StatefulSet would fail to bring the Pod in line, before its rollout replaces the Pod. A
-                # change of the size or the class of the template, with the Pod on the claim of the template, goes on.
-                # Under set -e, a failed read of the Pod ends the hook with kubectl's message.
-                if [ -n "$EXPECT_VCT_NAMES" ]; then
-                  POD_HOME=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
-                  CURRENT_CLAIM=${POD_HOME#*/}
-                  if [ -n "$POD_HOME" ] && [ "$CURRENT_CLAIM" != "$EXPECT_CLAIM" ]; then
-                    echo "The running Pod ${STS_NAME}-0 keeps HOME in $(home_of "$CURRENT_CLAIM"), and the claim template of the new"
-                    echo "StatefulSet would give it the claim $EXPECT_CLAIM. Kubernetes does not change the volumes of a running Pod,"
-                    echo "so the new StatefulSet could not take the Pod over, and its rollout would stop. Set back the persistence"
-                    echo "values that keep HOME in $(home_of "$CURRENT_CLAIM"). Or upgrade while no Pod runs, for example while the"
-                    echo "Agent is suspended: its next Pod has HOME in the claim $EXPECT_CLAIM, without the files of the running one."
-                    echo "So the upgrade stops before the hook or Helm changes anything."
-                    exit 1
-                  fi
-                fi
+                template_takeover ""
                 echo "Orphan-deleting StatefulSet $STS_NAME (pods will keep running)"
                 # Wait until it is gone, so that Helm creates it again instead of
                 # patching it; stay below the Job deadline.

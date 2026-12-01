@@ -250,15 +250,30 @@ const (
 )
 
 // upgradeHookTakeoverMessage is what the hook says when the new values keep
-// HOME in the claim template, while the running Pod keeps it in home: "the claim
-// <name>" or "an emptyDir". The new StatefulSet could not take that Pod over.
-func upgradeHookTakeoverMessage(home string) string {
+// HOME in the claim template, while the running Pod keeps it in claim, or in an
+// emptyDir for "": the new StatefulSet could not take that Pod over. found tells
+// whether the StatefulSet exists.
+func upgradeHookTakeoverMessage(claim string, found bool) string {
+	home := "an emptyDir"
+	move := "Or move HOME to the claim template. First copy the files that you need out of the Pod: an emptyDir ends\n" +
+		"with its Pod.\n"
+	if claim != "" {
+		home = "the claim " + claim
+		move = "Or move HOME to the claim template. First, while the Pod still mounts the claim " + claim + ", copy the\n" +
+			"files that you need out of the Pod, and check that the claim has no deletionTimestamp: a claim that is\n" +
+			"being deleted goes once no Pod mounts it, and with the reclaim policy Delete, so does its disk:\n" +
+			"kubectl get pvc " + claim + " -n cetirun-example -o jsonpath='{.metadata.deletionTimestamp}'\n"
+	}
+	stop := "So the upgrade stops before Helm changes anything.\n"
+	if found {
+		stop = "So the upgrade stops before the hook or Helm changes anything.\n"
+	}
 	return "The running Pod cetirun-example-0 keeps HOME in " + home + ", and the claim template of the new\n" +
 		"StatefulSet would give it the claim data-cetirun-example-0. Kubernetes does not change the volumes of a " +
 		"running Pod,\nso the new StatefulSet could not take the Pod over, and its rollout would stop. Set back the " +
-		"persistence\nvalues that keep HOME in " + home + ". Or upgrade while no Pod runs, for example while the\n" +
-		"Agent is suspended: its next Pod has HOME in the claim data-cetirun-example-0, without the files of the " +
-		"running one.\nSo the upgrade stops before the hook or Helm changes anything.\n"
+		"persistence\nvalues that keep HOME in " + home + ".\n" + move +
+		"Then upgrade while no Pod runs, for example while the Agent is suspended: the next Pod has HOME in the\n" +
+		"claim data-cetirun-example-0, without the files of the running one.\n" + stop
 }
 
 // hookClaim is a PVC of the namespace: the release that created it, its
@@ -835,14 +850,14 @@ func TestUpgradeHookScript(t *testing.T) {
 			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/cetirun-example-data"},
 			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
 			output: "Immutable StatefulSet fields changed: volumeClaimTemplate names: '' -> 'data'; \n" +
-				upgradeHookTakeoverMessage("the claim cetirun-example-data"),
+				upgradeHookTakeoverMessage("cetirun-example-data", true),
 			absent: "Orphan-deleting"},
 		{name: "claim template instead of an existing claim, with its Pod",
 			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/home-example"},
-			output: upgradeHookTakeoverMessage("the claim home-example"), absent: "Orphan-deleting"},
+			output: upgradeHookTakeoverMessage("home-example", true), absent: "Orphan-deleting"},
 		{name: "claim template instead of an emptyDir, with its Pod",
 			live:   map[string]string{liveClaimNames: "", livePodHome: "cetirun-example-0/"},
-			output: upgradeHookTakeoverMessage("an emptyDir"), absent: "Orphan-deleting"},
+			output: upgradeHookTakeoverMessage("", true), absent: "Orphan-deleting"},
 		{name: "failed read of the Pod before the replacement", live: map[string]string{liveSize: "100Gi"},
 			failRead: "pod/cetirun-example-0", output: "unable to return a response", absent: "Orphan-deleting"},
 		// kubectl replaces an annotation that has another value only with --overwrite.
@@ -933,6 +948,29 @@ func TestUpgradeHookScript(t *testing.T) {
 		{name: "missing StatefulSet, its Pod with another selector and HOME in an emptyDir", missing: "yes",
 			persistence: map[string]any{"enabled": false}, live: map[string]string{liveSelectorName: "other"},
 			output: "HOME of the running Pod is in an emptyDir.\n", absent: "delete the Pod"},
+		// With the new labels, a StatefulSet of that name adopts the Pod, but with a claim template only a Pod that
+		// already mounts the claim of the template: the controller cannot change the volumes of the Pod.
+		{name: "missing StatefulSet, its Pod with the new labels and HOME in the kept claim of the chart", missing: "yes",
+			live:   map[string]string{livePodHome: "cetirun-example-0/cetirun-example-data"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example", policy: "keep"}},
+			output: "StatefulSet cetirun-example not found, but its Pod cetirun-example-0 runs.\n" +
+				upgradeHookTakeoverMessage("cetirun-example-data", false),
+			absent: "nothing to do"},
+		{name: "missing StatefulSet, its Pod with the new labels and HOME in an existing claim", missing: "yes",
+			live: map[string]string{livePodHome: "cetirun-example-0/home-example"},
+			output: "StatefulSet cetirun-example not found, but its Pod cetirun-example-0 runs.\n" +
+				upgradeHookTakeoverMessage("home-example", false),
+			absent: "nothing to do"},
+		{name: "missing StatefulSet, its Pod with the new labels and HOME in an emptyDir", missing: "yes",
+			live: map[string]string{livePodHome: "cetirun-example-0/"},
+			output: "StatefulSet cetirun-example not found, but its Pod cetirun-example-0 runs.\n" +
+				upgradeHookTakeoverMessage("", false),
+			absent: "nothing to do"},
+		// Without a claim template, the new StatefulSet adopts the Pod, and its rollout replaces it.
+		{name: "missing StatefulSet, its Pod with HOME elsewhere, without a claim template", missing: "yes",
+			persistence: map[string]any{"existingClaim": "home-example"},
+			live:        map[string]string{livePodHome: "cetirun-example-0/data-cetirun-example-0"},
+			succeeds:    true, output: "not found, nothing to do", absent: "The running Pod"},
 		{name: "failed read of the Pod without its StatefulSet", missing: "yes", failRead: "pod/cetirun-example-0",
 			output: "unable to return a response", absent: "not found, nothing to do"},
 		// A size of the claim template changes only the StatefulSet, but Helm can still delete a claim of the
