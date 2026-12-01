@@ -225,6 +225,42 @@ func TestMaintenanceDoesNotChangeNormalHookOrHistoryPolicy(t *testing.T) {
 	})
 }
 
+// The hooks of an ordinary upgrade run again after a revision that failed,
+// also for values that restore the deployed revision: Helm patches from the
+// failed one, and its pre-upgrade hook may have replaced the StatefulSet.
+func TestOrdinaryUpgradeRunsHooksAfterAFailedRevision(t *testing.T) {
+	deployedValues := func() map[string]any { return map[string]any{"replicaCount": 1, "message": "original"} }
+	upgrade := func(p *PreparedRelease, cfg *action.Configuration) error {
+		return (&Client{}).installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p,
+			func(string) (*action.Configuration, error) { return cfg, nil })
+	}
+	t.Run("identical retry of the latest revision", func(t *testing.T) {
+		p, cfg, kube, _ := maintenanceFixture(t, true)
+		p.Values = deployedValues()
+		if err := upgrade(p, cfg); err != nil || kube.hooks != 0 {
+			t.Fatalf("an identical retry ran hooks: hooks=%d, error=%v", kube.hooks, err)
+		}
+	})
+	t.Run("deployed values after a failed revision", func(t *testing.T) {
+		p, cfg, kube, _ := maintenanceFixture(t, true)
+		deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := sandboxReleaseCopy(deployed)
+		failed.Version, failed.Info.Status = deployed.Version+1, release.StatusFailed
+		failed.Config = map[string]any{"replicaCount": 1, "message": "resized"}
+		if err := cfg.Releases.Create(failed); err != nil {
+			t.Fatal(err)
+		}
+		p.Values = deployedValues()
+		_ = upgrade(p, cfg)
+		if kube.hooks == 0 {
+			t.Fatal("values that restore the deployed revision after a failed one skipped the hooks")
+		}
+	})
+}
+
 func TestMaintenanceRejectsArgumentsBeforeConfiguration(t *testing.T) {
 	for _, scenario := range []string{"nil context", "nil guard", "revision zero", "namespace", "release", "unbound release", "running", "missing replicas", "string replicas", "sandbox"} {
 		t.Run(scenario, func(t *testing.T) {

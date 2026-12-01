@@ -87,6 +87,40 @@ func TestNativeNoopUpgradeSkipsHooksOnlyForAppliedIdenticalPlan(t *testing.T) {
 	}
 }
 
+// Helm patches from the latest revision. After an upgrade that failed, for
+// example after its pre-upgrade hook replaced the StatefulSet, values that restore
+// the deployed revision are no no-op: the hooks run again.
+func TestHooklessUpgradeOnlyFromTheLatestRevision(t *testing.T) {
+	chrt := testChart(t)
+	input := sampleInput("hermes", "github_copilot", false)
+	first, err := PrepareChart(chrt, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["agentRequest"].(map[string]any)["pullSecretName"] = "registry-pull-exampleuid"
+	second, err := PrepareChart(chrt, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployed := &release.Release{Version: 3, Chart: chrt, Config: first.Values, Info: &release.Info{Status: release.StatusDeployed}}
+	if pullOnly, noHooks := hooklessUpgrade(deployed, deployed, testChart(t), first.Values, false); pullOnly || !noHooks {
+		t.Fatal("an identical retry of the latest revision would run the hooks")
+	}
+	if pullOnly, noHooks := hooklessUpgrade(deployed, deployed, testChart(t), second.Values, false); !pullOnly || !noHooks {
+		t.Fatal("a change of only the pull binding would run the hooks")
+	}
+	if pullOnly, noHooks := hooklessUpgrade(deployed, deployed, testChart(t), second.Values, true); pullOnly || noHooks {
+		t.Fatal("a maintenance apply was classified as a change of only the pull binding")
+	}
+	failed := &release.Release{Version: 4, Chart: chrt, Config: map[string]any{"resized": true},
+		Info: &release.Info{Status: release.StatusFailed}}
+	for _, values := range []map[string]any{first.Values, second.Values} {
+		if pullOnly, noHooks := hooklessUpgrade(deployed, failed, testChart(t), values, false); pullOnly || noHooks {
+			t.Fatal("an upgrade after a newer failed revision would skip the hooks")
+		}
+	}
+}
+
 func TestRegistryNormalRolloutClearsLiveOnDeleteOverride(t *testing.T) {
 	prepared, err := PrepareChart(testChart(t), sampleInput("hermes", "github_copilot", false))
 	if err != nil {
