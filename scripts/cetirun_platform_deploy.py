@@ -685,6 +685,7 @@ def public_tls_config(config):
         raise ValueError("Instance origins require includeWildcardHost=true")
     result = {key: tls[key] for key in ("dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds",
                                         "instanceDomainSuffix", "instanceAzureDNS") if key in tls}
+    result["legacyDomain"] = config.get("legacyPortalDomain", "")
     if tls.get("instanceDomainSuffix"):
         if not isinstance(tls["instanceDomainSuffix"], str) or not re.fullmatch(DNS_SUBDOMAIN, tls["instanceDomainSuffix"]):
             raise ValueError("publicTLS.instanceDomainSuffix must be a DNS hostname")
@@ -897,6 +898,22 @@ def infrastructure_configuration(path, artifacts, scratch):
         block["image"].update(repository=identity[0], tag=release["version"], digest=identity[1])
     if "portal" in values and platform["cetirun-portal"]["enabled"] is not False:
         raise ValueError("Standalone Portal requires cetirun-portal.enabled=false in the umbrella release")
+    legacy = config.get("legacyPortalDomain", "")
+    PUBLIC_TLS.validate_legacy_domain(legacy, config["domain"], values["istio"].get("instanceDomainSuffix", ""))
+    active_portal = values["portal"] if "portal" in values else platform["cetirun-portal"]
+    portal_source = config["portal"].get("values", {}) if "portal" in values else config["platform"].get("values", {}).get("cetirun-portal", {})
+    for supplied, expected, field in (
+            (get_value(config["istio"].get("values", {}), "legacyPortalDomain"), legacy, "istio.values.legacyPortalDomain"),
+            (get_value(portal_source, "istio.legacyHost"), legacy, "Portal istio.legacyHost")):
+        if supplied is not None and supplied != expected:
+            raise ValueError(field + " conflicts with legacyPortalDomain")
+    values["istio"]["legacyPortalDomain"] = legacy
+    active_portal.setdefault("istio", {})["legacyHost"] = legacy
+    if platform.get("publicTLS", {}).get("enabled"):
+        supplied = get_value(config["platform"].get("values", {}), "publicTLS.legacyDomain")
+        if supplied is not None and supplied != legacy:
+            raise ValueError("platform.values.publicTLS.legacyDomain conflicts with legacyPortalDomain")
+        platform["publicTLS"]["legacyDomain"] = legacy
     if not operator["enabled"]:
         raise ValueError("Infrastructure deployment requires the existing Operator; removal is a separate operation")
     if config.get("modelRouting", {"mode": "preserve"}) != {"mode": "preserve"}:
@@ -1170,6 +1187,8 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
             or not re.fullmatch(DNS_SUBDOMAIN, instance_domain_suffix)
             or domain == instance_domain_suffix or domain.endswith("." + instance_domain_suffix)):
         raise ValueError("instanceDomainSuffix must be an explicit DNS suffix separate from the Portal hostname")
+    legacy_domain = config.get("legacyPortalDomain", "")
+    PUBLIC_TLS.validate_legacy_domain(legacy_domain, domain, instance_domain_suffix)
     if get_value(config, "istio.values.gateway.includeWildcardHost") is False:
         raise ValueError("Instance origins require includeWildcardHost=true")
     ingress_service = config["istio"].get("ingressServiceHostname")
@@ -1182,7 +1201,7 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
     instance_gateway_address = ingress_service + ("" if ingress_service.endswith(":443") else ":443")
     broker_http = f"http://cetirun-agent-broker.{bns}.svc.cluster.local:8080"
     assignments = {
-        "istio": {"domain": domain, "instanceDomainSuffix": instance_domain_suffix,
+        "istio": {"domain": domain, "legacyPortalDomain": legacy_domain, "instanceDomainSuffix": instance_domain_suffix,
                   "clientId": identity["portalClientId"], "tenantId": identity["tenantId"],
                   "gateway.namespace": config["istio"]["ingressNamespace"],
                   "egress.namespace": config["istio"]["controlPlaneNamespace"],
@@ -1212,7 +1231,8 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
                      "cetirun-operator.agentIdentity.enabled": True, "cetirun-operator.agentIdentity.brokerURL": broker_http,
                      "cetirun-operator.agentIdentity.tenantId": identity["tenantId"],
                      "cetirun-operator.agentIdentity.blueprintClientId": identity["blueprintClientId"],
-                     "cetirun-portal.istio.host": domain, "cetirun-portal.instanceDomainSuffix": instance_domain_suffix,
+                     "cetirun-portal.istio.host": domain, "cetirun-portal.istio.legacyHost": legacy_domain,
+                     "cetirun-portal.instanceDomainSuffix": instance_domain_suffix,
                      "cetirun-portal.oauth2ProxyURL": f"http://oauth2-proxy.{ins}.svc.cluster.local:4180",
                      "cetirun-portal.instanceGatewayAddress": instance_gateway_address,
                      "cetirun-portal.istio.gateway": gateway,
@@ -1982,6 +2002,8 @@ class Deployment:
             ("ingress-instances", self.values["istio"]["instanceTLS"]["secretName"],
              "probe." + self.values["istio"]["instanceDomainSuffix"]),
         ]
+        if c.get("legacyPortalDomain"):
+            certificates.append(("ingress-legacy", "cetirun-tls", c["legacyPortalDomain"]))
         for label, secret_name, hostname in certificates:
             ingress = self.scratch / (label + ".pem")
             ingress.write_text(self.public_certificate(c["istio"]["ingressNamespace"], secret_name, "tls.crt"))
@@ -2870,6 +2892,8 @@ class Deployment:
     def upgrade(self, name, values=None, *, expected_revision=None):
         if self.published_artifacts and (type(expected_revision) is not int or expected_revision < 1):
             raise ValueError("published upgrade requires an explicit expected release revision")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            raise ValueError("expected release revision must be a positive integer")
         section = self.config[name]
         if self.published_artifacts:
             package_name = chart_package(name)
@@ -2891,11 +2915,12 @@ class Deployment:
         if name == "platform":
             timeout = str(max(600, self.values["platform"]["cetirun-operator"]["cetiadmin"]["hookTimeoutSeconds"] + 60)) + "s"
         args = ["upgrade"]
-        # Published deployments only target the three pre-existing releases.
+        # Published deployments and explicitly pinned source upgrades only
+        # target pre-existing releases.
         # Omitting --install prevents a missing release from becoming an
-        # unexpected bootstrap during an upgrade. Source-based make deploy
-        # retains its existing bootstrap behavior.
-        if not self.published_artifacts:
+        # unexpected bootstrap during an upgrade. Unpinned source-based
+        # make deploy retains its existing bootstrap behavior.
+        if not self.published_artifacts and expected_revision is None:
             args.append("--install")
         args += [section["release"], str(self.charts[name]), "--namespace", section["namespace"],
                 "--values", str(self.files[values or name]), "--timeout", timeout]
@@ -2910,8 +2935,11 @@ class Deployment:
                 if (not isinstance(history, list) or len(history) != 1 or history[0].get("status") != "deployed" or
                         not str(history[0].get("revision", "")).isdigit() or int(history[0]["revision"]) < 1):
                     raise ValueError("retained TLS requires a deployed release revision")
-                expected_revision = int(history[0]["revision"])
-        if self.published_artifacts or retained:
+                observed_revision = int(history[0]["revision"])
+                if expected_revision is not None and observed_revision != expected_revision:
+                    raise ValueError("retained TLS release revision changed before upgrade")
+                expected_revision = observed_revision if expected_revision is None else expected_revision
+        if self.published_artifacts or retained or expected_revision is not None:
             guard = ROOT / "scripts" / "helm_revision_guard.py"
             args += ["--post-renderer", str(guard)]
             guard_args = ["--expected-revision", str(expected_revision), "--release", section["release"],
@@ -2987,7 +3015,7 @@ class Deployment:
             arguments = (name,) if values is None else (name, values)
             # The caller supplies observations, never the actual writer. Every
             # published write passes through the required revision guard.
-            if self.published_artifacts:
+            if self.published_artifacts or revision is not None:
                 self.upgrade(*arguments, expected_revision=revision)
             else:
                 self.upgrade(*arguments)

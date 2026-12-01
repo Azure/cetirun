@@ -33,6 +33,18 @@ Lua-safe domain pattern (dots escaped as %.).
 {{- if not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` (lower .Values.instanceDomainSuffix)) -}}
 {{- fail "instanceDomainSuffix must be a valid DNS hostname" -}}
 {{- end -}}
+{{- $legacy := .Values.legacyPortalDomain -}}
+{{- if not (kindIs "string" $legacy) -}}
+{{- fail "legacyPortalDomain must be a hostname string or empty" -}}
+{{- end -}}
+{{- if $legacy -}}
+{{- if or (gt (len $legacy) 253) (not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` $legacy)) (regexMatch `^[0-9.]+$` $legacy) -}}
+{{- fail "legacyPortalDomain must be one lowercase DNS hostname without a wildcard or IP address" -}}
+{{- end -}}
+{{- if or (eq $legacy (lower .Values.domain)) (eq $legacy (lower .Values.instanceDomainSuffix)) (hasSuffix (printf ".%s" (lower .Values.instanceDomainSuffix)) $legacy) -}}
+{{- fail "legacyPortalDomain must differ from domain and be outside instanceDomainSuffix" -}}
+{{- end -}}
+{{- end -}}
 {{- if hasKey .Values.gateway "includeWildcardHost" -}}
 {{- $value := .Values.gateway.includeWildcardHost -}}
 {{- if not (kindIs "bool" $value) -}}

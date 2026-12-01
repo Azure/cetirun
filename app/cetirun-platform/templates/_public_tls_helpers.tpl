@@ -10,6 +10,18 @@ Licensed under the MIT License.
 {{- fail "publicTLS.domain must be one lowercase DNS hostname without a wildcard" -}}
 {{- end -}}
 {{- $instanceSuffix := $settings.instanceDomainSuffix | default "" -}}
+{{- $legacy := $settings.legacyDomain -}}
+{{- if not (kindIs "string" $legacy) -}}
+{{- fail "publicTLS.legacyDomain must be a hostname string or empty" -}}
+{{- end -}}
+{{- if $legacy -}}
+{{- if or (gt (len $legacy) 253) (not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` $legacy)) (regexMatch `^[0-9.]+$` $legacy) -}}
+{{- fail "publicTLS.legacyDomain must be one lowercase DNS hostname without a wildcard or IP address" -}}
+{{- end -}}
+{{- if or (eq $legacy $domain) (and $instanceSuffix (or (eq $legacy $instanceSuffix) (hasSuffix (printf ".%s" $instanceSuffix) $legacy))) -}}
+{{- fail "publicTLS.legacyDomain must differ from domain and be outside instanceDomainSuffix" -}}
+{{- end -}}
+{{- end -}}
 {{- if $instanceSuffix -}}
 {{- if or (gt (len $instanceSuffix) 253) (not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` $instanceSuffix)) -}}
 {{- fail "publicTLS.instanceDomainSuffix must be one lowercase DNS hostname without a wildcard" -}}

@@ -11,7 +11,11 @@ metadata:
     {{- include "cetirun-platform.publicTLS.labels" . | nindent 4 }}
 spec:
   secretName: {{ .Values.publicTLS.acme.stagingSecretName }}
-  dnsNames: [{{ .Values.publicTLS.domain | quote }}]
+  dnsNames:
+    - {{ .Values.publicTLS.domain | quote }}
+    {{- with .Values.publicTLS.legacyDomain }}
+    - {{ . | quote }}
+    {{- end }}
   issuerRef:
     group: cert-manager.io
     kind: Issuer
@@ -32,7 +36,11 @@ metadata:
     {{- include "cetirun-platform.publicTLS.labels" . | nindent 4 }}
 spec:
   secretName: {{ .Values.publicTLS.acme.productionSecretName }}
-  dnsNames: [{{ .Values.publicTLS.domain | quote }}]
+  dnsNames:
+    - {{ .Values.publicTLS.domain | quote }}
+    {{- with .Values.publicTLS.legacyDomain }}
+    - {{ . | quote }}
+    {{- end }}
   issuerRef:
     group: cert-manager.io
     kind: Issuer

@@ -325,6 +325,7 @@ Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values
 | `publicTLS.bootstrapOnly` | `false` | Render only the public TLS resources. This is intended for a certificate-first bootstrap before the rest of the platform is deployed. |
 | `publicTLS.bootstrapRevision` | `1` | Reserved for the deployment helper: expected next Helm revision. Bootstrap upgrades refuse a stale revision after a concurrent deployment. |
 | `publicTLS.domain` | `""` |  |
+| `publicTLS.legacyDomain` | `""` | Optional previous Portal hostname sharing the same Certificate and Secret. Prepare both HTTP-01 listeners and verify both SANs before a domain cutover. |
 | `publicTLS.instanceDomainSuffix` | `""` |  |
 | `publicTLS.ingressNamespace` | `"aks-istio-ingress"` |  |
 | `publicTLS.ingressServiceHostname` | `"aks-istio-ingressgateway-external.aks-istio-ingress.svc.cluster.local"` |  |

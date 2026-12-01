@@ -77,6 +77,17 @@ def dns_name(value):
             and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in value.split(".")))
 
 
+def validate_legacy_domain(legacy, domain, instance_suffix=""):
+    require(isinstance(legacy, str), "legacyDomain must be a hostname string or empty")
+    if not legacy:
+        return
+    require(dns_name(legacy) and not re.fullmatch(r"[0-9.]+", legacy),
+            "legacyDomain must be one lowercase DNS hostname without a wildcard or IP address")
+    require(legacy != domain and (not instance_suffix or
+            (legacy != instance_suffix and not legacy.endswith("." + instance_suffix))),
+            "legacyDomain must differ from domain and be outside instanceDomainSuffix")
+
+
 def label(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value))
 
@@ -89,7 +100,7 @@ def absolute_path(value, name):
 
 def normalize(data):
     keys(data, {"target", "ingress", "dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds",
-                "instanceDomainSuffix", "instanceAzureDNS"}, "configuration")
+                "instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"}, "configuration")
     c = copy.deepcopy(data)
     target = c.setdefault("target", {})
     keys(target, {"kubeconfig", "context", "cluster", "server", "clusterUID"}, "target")
@@ -160,6 +171,8 @@ def normalize(data):
         zone = dns_config["hostedZoneName"].lower().rstrip(".")
         require(suffix == zone or suffix.endswith("." + zone),
                 "instanceDomainSuffix must be within instanceAzureDNS.hostedZoneName")
+    c.setdefault("legacyDomain", "")
+    validate_legacy_domain(c["legacyDomain"], dns.get("domain", ""), c.get("instanceDomainSuffix", ""))
     absolute_path(c.get("stateDirectory"), "stateDirectory")
     state = Path(c["stateDirectory"]).resolve()
     require(state != ROOT and ROOT not in state.parents, "stateDirectory must be outside the repository")
@@ -168,8 +181,9 @@ def normalize(data):
 
 def chart_values(c, domain, production=False, bootstrap=True):
     i = c["ingress"]
+    validate_legacy_domain(c.get("legacyDomain", ""), domain, c.get("instanceDomainSuffix", ""))
     values = {"publicTLS": {"enabled": True, "bootstrapOnly": bootstrap,
-              "domain": domain, "ingressNamespace": i["namespace"],
+              "domain": domain, "legacyDomain": c.get("legacyDomain", ""), "ingressNamespace": i["namespace"],
               "ingressServiceHostname": f"{i['service']}.{i['namespace']}.svc.cluster.local",
               "gateway": {"name": i["gatewayName"]},
               "acme": {"email": c["acme"]["email"], "stagingCertificateEnabled": True,
@@ -1074,6 +1088,8 @@ class Ingress:
             require(not self.state.get("domain") or self.state["domain"] == self.domain, "Public hostname changed since preparation")
         if self.config["dns"]["mode"] == "custom":
             check_dns(self.domain, self.service["ip"])
+        if self.config.get("legacyDomain"):
+            check_dns(self.config["legacyDomain"], self.service["ip"])
 
     def assign_dns(self):
         if not self.public_ip:
@@ -1187,15 +1203,19 @@ class Ingress:
     def route_ready(self):
         i = self.config["ingress"]
         route = self.get("httproute.gateway.networking.k8s.io", "cetirun-http-redirect", i["namespace"]) or {}
+        sections = {"acme-http"}
+        if self.config.get("legacyDomain"):
+            sections.add("acme-http-legacy")
+        ready = set()
         for parent in route.get("status", {}).get("parents", []):
             ref = parent.get("parentRef", {})
             if (ref.get("name") == i["gatewayName"] and ref.get("namespace", i["namespace"]) == i["namespace"]
                     and ref.get("group", "gateway.networking.k8s.io") == "gateway.networking.k8s.io"
-                    and ref.get("kind", "Gateway") == "Gateway" and ref.get("sectionName") == "acme-http" and parent.get("controllerName") == "istio.io/gateway-controller"):
+                    and ref.get("kind", "Gateway") == "Gateway" and ref.get("sectionName") in sections and parent.get("controllerName") == "istio.io/gateway-controller"):
                 observed = {"metadata": route.get("metadata", {}), "status": parent}
                 if condition(observed, "Accepted") and condition(observed, "ResolvedRefs"):
-                    return True
-        return False
+                    ready.add(ref["sectionName"])
+        return ready == sections
 
     def preserve_service(self):
         i = self.config["ingress"]
@@ -1251,10 +1271,13 @@ class Ingress:
         leaf.write_text(chain[0] + "\n")
         intermediates.write_text("\n".join(chain[1:]) + "\n")
         self.run(["openssl", "x509", "-in", str(leaf), "-noout", "-checkend", "0"])
-        command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", self.domain]
-        if len(chain) > 1:
-            command += ["-untrusted", str(intermediates)]
-        self.run([*command, str(leaf)])
+        for hostname in (self.domain, self.config.get("legacyDomain", "")):
+            if not hostname:
+                continue
+            command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", hostname]
+            if len(chain) > 1:
+                command += ["-untrusted", str(intermediates)]
+            self.run([*command, str(leaf)])
         return hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0])).hexdigest()
 
     def instance_certificate(self, *, check_served=True):
@@ -1351,9 +1374,10 @@ class Ingress:
                 "oauthCallback": f"https://{self.domain}/oauth2/callback",
                 "brokerCallback": f"https://{self.domain}/api/v1/connections/callback"}
 
-    def http(self, path, secure=True):
-        connection = (http.client.HTTPSConnection(self.domain, timeout=15, context=tls_context())
-                      if secure else http.client.HTTPConnection(self.domain, timeout=15))
+    def http(self, path, secure=True, *, domain=None):
+        hostname = domain or self.domain
+        connection = (http.client.HTTPSConnection(hostname, timeout=15, context=tls_context())
+                      if secure else http.client.HTTPConnection(hostname, timeout=15))
         try:
             connection.request("GET", path)
             response = connection.getresponse()
@@ -1367,6 +1391,8 @@ class Ingress:
         self.preflight()
         require(self.domain, "Azure Public IP does not have its configured DNS label")
         check_dns(self.domain, self.service["ip"])
+        if self.config.get("legacyDomain"):
+            check_dns(self.config["legacyDomain"], self.service["ip"])
         if self.config.get("instanceDomainSuffix"):
             check_instance_dns(self.config["instanceDomainSuffix"], self.service["ip"])
         i = self.config["ingress"]
@@ -1377,9 +1403,20 @@ class Ingress:
             require(self.issuer_ready(stage), "ACME Issuer is not Ready: " + stage)
         expected = self.public_certificate()
         instance_expected = self.instance_certificate(check_served=True)
-        with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
-            with tls_context().wrap_socket(raw, server_hostname=self.domain) as tls:
-                require(hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() == expected, "Ingress is not serving the current cert-manager certificate")
+        for hostname in (self.domain, self.config.get("legacyDomain", "")):
+            if not hostname:
+                continue
+            with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
+                with tls_context().wrap_socket(raw, server_hostname=hostname) as tls:
+                    require(hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() == expected, "Ingress is not serving the current cert-manager certificate")
+        legacy = self.config.get("legacyDomain")
+        if legacy:
+            status, location, _ = self.http("/", secure=False, domain=legacy)
+            require(status == 301 and location == f"https://{legacy}/",
+                    "Legacy HTTP listener must redirect to its HTTPS hostname")
+            status, location, _ = self.http("/oauth2/callback?code=synthetic", domain=legacy)
+            require(status == 301 and location == f"https://{self.domain}/",
+                    "Legacy Portal must redirect to the current root without forwarding callback data")
         status, location, _ = self.http("/", secure=False)
         require(status == 301 and location == f"https://{self.domain}/", "Ordinary HTTP must redirect to HTTPS")
         if instance_expected:

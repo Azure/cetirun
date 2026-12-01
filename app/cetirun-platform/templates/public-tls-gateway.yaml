@@ -22,4 +22,13 @@ spec:
       allowedRoutes:
         namespaces:
           from: Same
+    {{- with .Values.publicTLS.legacyDomain }}
+    - name: acme-http-legacy
+      hostname: {{ . | quote }}
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
 {{- end }}

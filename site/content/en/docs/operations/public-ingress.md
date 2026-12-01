@@ -131,6 +131,49 @@ helm pull oci://quay.io/jetstack/charts/cert-manager \
 The expected archive and image digests are recorded in
 [`infra/cert-manager/images.lock.json`]({{< repo "infra/cert-manager/images.lock.json" >}}).
 
+## Move an existing Portal hostname
+
+Set the environment's optional `legacyPortalDomain` to the previous exact
+hostname while `domain` and `publicTLS.dns.domain` select the new hostname.
+The deployment uses this one setting for the Istio Gateway, the Portal redirect,
+and `publicTLS.legacyDomain` in the platform chart. The legacy name must be
+outside the instance suffix and different from the new Portal name.
+
+The same Portal Certificate and Secret cover both names. The HTTP-01 Gateway
+uses separate listeners and exact solver selectors for each hostname. HTTPS
+requests on the legacy name return a fixed redirect to the new Portal root;
+paths, OAuth callback query parameters, and request bodies are not forwarded.
+This does not restore the retired instance path routes.
+
+The helper intentionally refuses to migrate an existing Certificate or Gateway
+specification automatically. For an authorized cutover, prepare the final
+rendered resources separately:
+
+1. Retain the current releases, values, object UIDs, DNS targets, and certificate
+   receipts. Point the new hostname to the same ingress and add its Entra
+   callbacks while retaining the old callbacks.
+2. With UID and resource-version preconditions, update the existing HTTP-01
+   Gateway, redirect Route, and both Issuers to the final two-host configuration.
+   Wait for both listeners and both Route parents to become ready.
+3. Update the existing staging Certificate, verify its current generation and
+   both SANs, then do the same for production. Keep each Certificate UID and its
+   single output Secret writer. Verify the trusted production chain and expiry
+   before changing the HTTPS Gateway.
+4. Temporarily add the new host to the existing Portal VirtualService while
+   retaining its backend and old host. Istio upgrades before the platform; this
+   route prepares the new hostname before the legacy redirect becomes active.
+5. Use a new private `stateDirectory`, preserving the old receipt. Deploy the
+   final values, verify normal TLS for both hostnames, the legacy redirect, the
+   new sign-in callback, and instance access. The final Portal routes replace
+   the temporary two-host route.
+
+Keep the legacy DNS, certificate SAN, and redirect through the relevant cache
+window and new-path acceptance. Removing them is a separate configuration
+change. A Helm rollback does not restore separately changed DNS, callbacks, or
+certificate specifications.
+
+## Recover a failed cert-manager installation
+
 If the first installation of cert-manager fails, correct the cause. Then run
 `make deploy` again with the same archive and configuration. The deployment
 finds its own failed attempt in its receipt in `stateDirectory`, and it

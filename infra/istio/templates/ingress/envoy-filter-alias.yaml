@@ -138,6 +138,7 @@ spec:
               }
               local OAUTH_CALLBACK_PATH = {{ .Values.authPolicy.oauthCallbackPath | default "" | toJson }}
               local PORTAL_DOMAIN = "{{ .Values.domain | lower }}"
+              local LEGACY_PORTAL_DOMAIN = {{ .Values.legacyPortalDomain | toJson }}
               local INSTANCE_DOMAIN_SUFFIX = "{{ .Values.instanceDomainSuffix | lower }}"
               local PORTAL_COOKIE_NAME = "__Host-cetirun_oauth2"
               local AGENT_API_KEY_HEADER = "x-cetirun-agent-api-key"
@@ -294,6 +295,18 @@ spec:
                 local authority = request_handle:headers():get(":authority") or ""
                 -- Strip query string for path matching
                 local path_only = path:match("^([^?]+)") or "/"
+
+                -- A retained Portal hostname only redirects. Never forward its
+                -- cookies, callback codes, query parameters, or request body.
+                if LEGACY_PORTAL_DOMAIN ~= "" and request_host(authority) == LEGACY_PORTAL_DOMAIN then
+                  request_handle:respond({
+                    [":status"] = "301",
+                    ["location"] = "https://" .. PORTAL_DOMAIN .. "/",
+                    ["cache-control"] = "no-store",
+                    ["strict-transport-security"] = "max-age=31536000"
+                  }, "")
+                  return
+                end
 
                 -- This filter runs after ext-auth (the X-Auth-Request-* headers
                 -- above are ext-auth response headers). Never trust a client-

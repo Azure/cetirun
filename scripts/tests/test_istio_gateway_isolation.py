@@ -161,6 +161,48 @@ end
         self.assertIn('host ~= PORTAL_DOMAIN and not instance_host(authority)', ALIAS)
         self.assertIn('Forbidden: invalid instance host', ALIAS)
 
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_legacy_portal_redirect_is_exact_and_drops_callback_data(self):
+        rendered = self.render("--set-string", "legacyPortalDomain=old.example.com")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        objects = [o for o in yaml.safe_load_all(rendered.stdout) if o]
+        gateway = next(o for o in objects if o["kind"] == "Gateway")
+        self.assertEqual(gateway["spec"]["servers"][0]["hosts"], ["example.com", "old.example.com"])
+        policy = next(o for o in objects if o["metadata"]["name"] == "cetirun-auth-portal")
+        self.assertEqual(policy["spec"]["rules"][0]["to"][0]["operation"]["hosts"], ["example.com"])
+        script = self._inline_lua(rendered.stdout, "cetirun-ownership-check")
+        script += '''
+function redirect_fixture(authority)
+  local values = {[":authority"] = authority, [":method"] = "POST",
+    [":path"] = "/oauth2/callback?code=secret&rd=https://attacker.example",
+    ["authorization"] = "Bearer synthetic", ["cookie"] = "synthetic=session"}
+  local headers, handle, response = {}, {}, {}
+  function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  function handle:headers() return headers end
+  function handle:respond(h, body) response = h; response.body = body end
+  envoy_on_request(handle)
+  return table.concat({response[":status"] or "", response.location or "",
+    response["cache-control"] or "", response.body or ""}, "\\t")
+end
+'''
+        for authority in ("old.example.com", "OLD.EXAMPLE.COM:443", "old.example.com."):
+            with self.subTest(authority=authority):
+                result = self._call_rendered_lua(script, "redirect_fixture", authority).split("\t")
+                self.assertEqual(result, ["301", "https://example.com/", "no-store", ""])
+        for authority in ("old.example.com.attacker.example", "other.example.com", "old@example.com"):
+            with self.subTest(authority=authority):
+                self.assertTrue(self._call_rendered_lua(script, "redirect_fixture", authority).startswith("403\t"))
+
+    def test_legacy_portal_cannot_claim_instance_or_malformed_hosts(self):
+        for value in ("example.com", "apps.example.com", "demo.apps.example.com",
+                      "*.example.com", "Old.example.com", "192.0.2.1", "old.example.com:443"):
+            with self.subTest(value=value):
+                result = self.render("--set-string", "legacyPortalDomain=" + value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("legacyPortalDomain", result.stderr)
+
     def test_only_exact_get_auth_paths_bypass_instance_auth(self):
         self.assertIn('path == "/_cetirun/auth/start"', ALIAS)
         self.assertIn('path == "/_cetirun/auth/callback"', ALIAS)

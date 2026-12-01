@@ -32,6 +32,25 @@ spec:
               metadata:
                 annotations:
                   sidecar.istio.io/inject: "false"
+        {{- if $.Values.publicTLS.legacyDomain }}
+        selector:
+          dnsNames: [{{ $.Values.publicTLS.domain | quote }}]
+      - selector:
+          dnsNames: [{{ $.Values.publicTLS.legacyDomain | quote }}]
+        http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: {{ $.Values.publicTLS.gateway.name }}
+                namespace: {{ $.Values.publicTLS.ingressNamespace }}
+                group: gateway.networking.k8s.io
+                sectionName: acme-http-legacy
+                kind: Gateway
+                port: 80
+            podTemplate:
+              metadata:
+                annotations:
+                  sidecar.istio.io/inject: "false"
+        {{- end }}
 {{- end }}
 {{- end }}
 {{- if .Values.publicTLS.instanceDomainSuffix }}

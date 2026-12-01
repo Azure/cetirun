@@ -540,6 +540,37 @@ class PublishedInfrastructureRenderTests(unittest.TestCase):
             source.pop(key, None)
         return source
 
+    def test_legacy_portal_derives_retained_tls_and_active_portal_for_each_topology(self):
+        for standalone in (False, True):
+            with self.subTest(standalone=standalone), tempfile.TemporaryDirectory() as temporary:
+                scratch = Path(temporary)
+                source = self.source_fixture(scratch)
+                legacy = source["legacyPortalDomain"] = "old.example.invalid"
+                source["istio"]["values"].pop("legacyPortalDomain", None)
+                if not standalone:
+                    source.pop("portal")
+                    source["platform"]["values"]["cetirun-portal"]["enabled"] = True
+                    source["broker"]["values"]["portal"]["namespace"] = source["platform"]["namespace"]
+                portal = (source["portal"]["values"] if standalone
+                          else source["platform"]["values"]["cetirun-portal"])
+                portal["istio"].pop("legacyHost", None)
+                tls = source["platform"]["values"]["publicTLS"]
+                tls.pop("legacyDomain", None)
+                for enabled in (False, True):
+                    tls["enabled"] = enabled
+                    _, values, _ = DEPLOY.infrastructure_configuration(source, self.lock, scratch / f"tls-{enabled}")
+                    active = values["portal"] if standalone else values["platform"]["cetirun-portal"]
+                    self.assertEqual(values["istio"]["legacyPortalDomain"], legacy)
+                    self.assertEqual(active["istio"]["legacyHost"], legacy)
+                    self.assertIs(values["platform"]["publicTLS"]["enabled"], enabled)
+                    self.assertEqual(values["platform"]["publicTLS"]["legacyDomain"], legacy if enabled else "")
+                for index, (block, field) in enumerate(((source["istio"]["values"], "legacyPortalDomain"),
+                                                       (portal["istio"], "legacyHost"), (tls, "legacyDomain"))):
+                    block[field] = "conflicting.example.invalid"
+                    with self.assertRaisesRegex(ValueError, "conflicts with legacyPortalDomain"):
+                        DEPLOY.infrastructure_configuration(source, self.lock, scratch / f"conflict-{index}")
+                    block.pop(field)
+
     def test_compiler_preserves_runtime_contract_and_pins_control_plane(self):
         with tempfile.TemporaryDirectory() as temporary:
             scratch = Path(temporary)

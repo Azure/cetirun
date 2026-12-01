@@ -213,14 +213,13 @@ class SyntheticAPIIngress(INGRESS.Ingress):
             result["status"] = {"conditions": [{"type": "Programmed", "status": "True", "observedGeneration": 1}]}
         elif result["kind"] == "HTTPRoute":
             result["status"] = {"parents": [{
-                "parentRef": {"name": self.config["ingress"]["gatewayName"],
-                              "namespace": self.config["ingress"]["namespace"], "sectionName": "acme-http"},
+                "parentRef": copy.deepcopy(parent),
                 "controllerName": "istio.io/gateway-controller",
                 "conditions": [
                     {"type": "Accepted", "status": "True", "observedGeneration": 1},
                     {"type": "ResolvedRefs", "status": "True", "observedGeneration": 1},
                 ],
-            }]}
+            } for parent in result["spec"]["parentRefs"]]}
         elif result["kind"] == "Certificate":
             result["status"] = {
                 "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}],
@@ -402,8 +401,10 @@ class SyntheticAPIIngress(INGRESS.Ingress):
     def public_certificate(self):
         return hashlib.sha256(b"synthetic-public-certificate").hexdigest()
 
-    def http(self, path, secure=True):
-        self.http_calls.append((path, secure))
+    def http(self, path, secure=True, *, domain=None):
+        self.http_calls.append((path, secure, domain) if domain else (path, secure))
+        if domain == self.config.get("legacyDomain") and domain:
+            return 301, "https://" + (self.domain if secure else domain) + "/", ""
         answers = {
             ("/", False): (301, "https://" + self.domain + "/", ""),
             ("/", True): (302, "https://login.microsoftonline.com/synthetic?redirect_uri=https%3A%2F%2F" + self.domain
@@ -997,6 +998,7 @@ class PublicIngressTests(unittest.TestCase):
 
     def test_public_certificate_uses_only_public_tls_data_and_checks_hostname(self):
         value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
         certificate = owned("cetirun-tls", value["ingress"]["namespace"], uid="certificate-uid")
         certificate["spec"] = {"secretName": "cetirun-tls"}
         certificate["status"] = {"observedGeneration": 1, "conditions": [
@@ -1018,7 +1020,49 @@ class PublicIngressTests(unittest.TestCase):
                 fingerprint = ingress.public_certificate()
         self.assertEqual(fingerprint, hashlib.sha256(b"public-certificate").hexdigest())
         self.assertIn("portal.example.invalid", commands[1])
+        self.assertIn("old.example.invalid", commands[2])
         self.assertNotIn("tls.key", " ".join(map(str, commands)))
+
+    def test_legacy_portal_requires_both_routes_and_exact_solver_selection(self):
+        value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            ingress.render()
+            ingress._deploy_ingress(True)
+            namespace = value["ingress"]["namespace"]
+            documents = {doc["metadata"]["name"]: doc for doc in ingress.documents}
+            gateway = documents[value["ingress"]["gatewayName"]]
+            self.assertEqual([(x["name"], x["hostname"]) for x in gateway["spec"]["listeners"]],
+                             [("acme-http", ingress.domain), ("acme-http-legacy", value["legacyDomain"])])
+            for stage in ("staging", "production"):
+                name = "cetirun-tls" + ("-staging" if stage == "staging" else "")
+                self.assertEqual(documents[name]["spec"]["dnsNames"], [ingress.domain, value["legacyDomain"]])
+                solvers = documents["cetirun-letsencrypt-" + stage]["spec"]["acme"]["solvers"]
+                self.assertEqual([(solver["selector"]["dnsNames"],
+                                   solver["http01"]["gatewayHTTPRoute"]["parentRefs"][0]["sectionName"])
+                                  for solver in solvers],
+                                 [([ingress.domain], "acme-http"), ([value["legacyDomain"]], "acme-http-legacy")])
+            self.assertTrue(ingress.route_ready())
+            route = ingress.live[ingress._key("httproute.gateway.networking.k8s.io", "cetirun-http-redirect", namespace)]
+            original = copy.deepcopy(route["status"]["parents"])
+            route["status"]["parents"].pop()
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = copy.deepcopy(original)
+            route["status"]["parents"][1]["conditions"][1]["status"] = "False"
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = copy.deepcopy(original)
+            route["status"]["parents"][1]["conditions"][0]["observedGeneration"] = 0
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = original
+            self.assertTrue(ingress.route_ready())
+
+    def test_legacy_portal_rejects_overlapping_or_malformed_names(self):
+        for legacy in ("portal.example.invalid", "apps.example.invalid", "demo.apps.example.invalid",
+                       "*.example.invalid", "OLD.example.invalid", "192.0.2.1", "old.example.invalid:443", True):
+            with self.subTest(legacy=legacy), self.assertRaises(INGRESS.IngressError):
+                INGRESS.validate_legacy_domain(legacy, "portal.example.invalid", "apps.example.invalid")
+        INGRESS.validate_legacy_domain("old.example.invalid", "portal.example.invalid", "apps.example.invalid")
 
     def test_tool_error_does_not_expose_subprocess_output(self):
         value = self.normalized()
@@ -1642,6 +1686,41 @@ class PublicIngressTests(unittest.TestCase):
         self.assertEqual(verified["portalReadiness"], "verified")
         self.assertEqual(len(ingress.helm_values), writes_before)
         self.assertEqual(ingress.http_calls, [("/", False), ("/", True), ("/api/v1/me", True), ("/healthz", True), ("/readyz", True)])
+
+    def test_verify_checks_both_portal_sni_and_legacy_redirects(self):
+        value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            with patch.object(INGRESS, "check_dns"):
+                ingress.prepare()
+            writes_before = len(ingress.helm_values)
+            raw, tls, context = MagicMock(), MagicMock(), MagicMock()
+            raw.__enter__.return_value = raw
+            tls.__enter__.return_value = tls
+            tls.getpeercert.return_value = b"synthetic-public-certificate"
+            context.wrap_socket.return_value = tls
+            with patch.object(INGRESS, "check_dns"), \
+                 patch.object(INGRESS.socket, "create_connection", return_value=raw), \
+                 patch.object(INGRESS.ssl, "create_default_context", return_value=context):
+                ingress.verify()
+                self.assertEqual([call.kwargs["server_hostname"] for call in context.wrap_socket.call_args_list],
+                                 [ingress.domain, value["legacyDomain"]])
+                self.assertEqual(ingress.http_calls[:2], [("/", False, value["legacyDomain"]),
+                                 ("/oauth2/callback?code=synthetic", True, value["legacyDomain"])])
+                http = ingress.http
+                for secure, error in ((False, "Legacy HTTP listener"), (True, "without forwarding callback data")):
+                    def broken(path, secure=True, *, domain=None, broken_secure=secure):
+                        if domain == value["legacyDomain"] and secure == broken_secure:
+                            return 301, "https://" + ingress.domain + "/oauth2/callback?code=synthetic", ""
+                        return http(path, secure, domain=domain)
+                    with self.subTest(secure=secure), patch.object(ingress, "http", side_effect=broken):
+                        with self.assertRaisesRegex(INGRESS.IngressError, error):
+                            ingress.verify()
+                tls.getpeercert.side_effect = [b"synthetic-public-certificate", b"wrong-legacy-certificate"]
+                with self.assertRaisesRegex(INGRESS.IngressError, "current cert-manager certificate"):
+                    ingress.verify()
+            self.assertEqual(len(ingress.helm_values), writes_before)
 
 
 if __name__ == "__main__":

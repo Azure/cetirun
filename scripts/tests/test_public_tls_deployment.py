@@ -63,8 +63,26 @@ class PublicTLSDeploymentTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def deployment(self, *, mode="custom", registry=None, version=None):
+    def test_legacy_portal_is_one_authority_for_ingress_tls_and_portal(self):
+        cluster, ingress, _ = self.deployment(legacy="old.example.invalid")
+        self.assertEqual(ingress.config["legacyDomain"], "old.example.invalid")
+        self.assertEqual(cluster.values["platform"]["publicTLS"]["legacyDomain"], "old.example.invalid")
+        with patch.object(ingress_tests.INGRESS, "check_dns"):
+            cluster.execute()
+        self.assertTrue(ingress.route_ready())
         source = yaml.safe_load(full.FIXTURE.read_text())
+        source["legacyPortalDomain"] = "old.example.invalid"
+        config, values = full.DEPLOY.configuration(source)
+        self.assertEqual(values["istio"]["legacyPortalDomain"], source["legacyPortalDomain"])
+        self.assertEqual(values["platform"]["cetirun-portal"]["istio"]["legacyHost"], source["legacyPortalDomain"])
+        source["platform"]["values"].setdefault("cetirun-portal", {}).setdefault("istio", {})["legacyHost"] = "different.example.invalid"
+        with self.assertRaisesRegex(ValueError, "legacyHost conflicts"):
+            full.DEPLOY.configuration(source)
+
+    def deployment(self, *, mode="custom", registry=None, version=None, legacy=None):
+        source = yaml.safe_load(full.FIXTURE.read_text())
+        if legacy is not None:
+            source["legacyPortalDomain"] = legacy
         source["platform"]["values"]["cetirun-operator"]["cetiadmin"] = {"enabled": False}
         kubeconfig = self.root / "admin.kubeconfig"
         kubeconfig.write_text("synthetic")

@@ -19,6 +19,9 @@ spec:
         credentialName: cetirun-tls
       hosts:
         - "{{ .Values.domain }}"
+        {{- with .Values.legacyPortalDomain }}
+        - {{ . | quote }}
+        {{- end }}
     {{- if $settings.includeWildcardHost }}
     - port:
         number: 443

@@ -20,6 +20,9 @@ cookieSecretLegacyNamespace: istio-system
 # Portal hostname. Instances are served from exact hosts below
 # `instanceDomainSuffix` and never from paths on this host.
 domain: example.com
+# -- Optional previous Portal hostname. Its certificate must cover both names.
+# Requests redirect to the current Portal root without forwarding query data.
+legacyPortalDomain: ""
 
 # Dedicated origin suffix for instance hosts (for example, apps.example.com).
 # The suffix must be a DNS hostname and must not equal `domain`.
