@@ -209,7 +209,8 @@ Pods, containers, and images, and the errors of their starts.
 
 The chart's telemetry program writes each Agent's namespace, owner alias,
 display name, email, Entra tenant and object IDs, Team, Agent Policy, chart
-version, and image into `CetiRunLogs`. By default, it also writes the warning
+version, image, and key budget into `CetiRunLogs`, with the budgets, models,
+and request limits of each Agent Policy. By default, it also writes the warning
 events and the events about CetiRun resources and namespaces. Metrics go to the
 `CetiRunMetrics` database. The AI Gateway's metric labels include key aliases,
 user IDs, and Team names. With an alert receiver, the alerter sends that
@@ -227,6 +228,10 @@ when the first of these lines arrived. It has no user data.
 Successful collection still depends on the deployed collectors, permissions,
 and settings. Source configuration alone does not prove that a live cluster
 collects data.
+
+The other alert rules of the chart send the receiver what they find: the names,
+UIDs, owner aliases, and Teams of Agents, the names of volume claims, nodes,
+and AI Gateway keys, and the hash of an AI Gateway key that has no Agent.
 
 With the `portal` block of the `observability` input, the Portal reads the AI
 Gateway usage of its cluster from `CetiRunLogs`. It reads with a managed

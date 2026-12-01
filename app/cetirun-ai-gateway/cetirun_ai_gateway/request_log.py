@@ -24,6 +24,15 @@ LiteLLM made after an attempt of the request failed, to another model or to
 another deployment of the same model, records the model the request was for,
 how many times LiteLLM sent it on and the class of the first failure.
 
+LiteLLM's call ID can come from the client, in the x-litellm-call-id header, so
+it does not tell the requests apart. The request log gives each request the
+Gateway receives an ID of its own in its pre-call hook, which runs once for each
+request: gateway_request_id. The ID goes in the metadata that the proxy keeps
+for the request, and LiteLLM carries that metadata to every call it makes for
+the request, so the lines of those calls share it. The value there carries a
+tag that only this process makes: a line whose value has no valid tag, such as
+one that a client sent in its own metadata, has no gateway_request_id.
+
 A client can ask LiteLLM for per-request debug output with
 litellm_request_debug, which makes LiteLLM print that request's prompt and the
 provider's raw response to the log. The image's guard callback (guard.py),
@@ -45,8 +54,11 @@ lines can be missing.
 """
 
 import datetime
+import hashlib
+import hmac
 import json
 import math
+import secrets
 import sys
 import threading
 import time
@@ -91,6 +103,56 @@ CALL_ORIGIN_KEY = "internal_call_origin"
 # alias and Team. Clients can choose request tags, not these.
 HEALTH_CHECK_ACCOUNT = "litellm-internal-health-check"
 HEALTH_CHECK_ORIGIN = "health_check"
+# Where the request log puts the Gateway's ID of a request: in the metadata that
+# holds the calling key, which the proxy keeps for itself. Chat completions use
+# metadata, the Responses and Anthropic Messages APIs litellm_metadata, whose
+# metadata goes to the provider.
+GATEWAY_REQUEST_KEY = "cetirun_gateway_request"
+CALLER_KEY = "user_api_key_auth"
+METADATA_BUCKETS = ("litellm_metadata", "metadata")
+# The key of the tags on the Gateway's request IDs, made when the module loads:
+# a request is logged by the process that received it.
+GATEWAY_REQUEST_SECRET = secrets.token_bytes(32)
+GATEWAY_REQUEST_ID_CHARS = 32
+
+
+def gateway_request_tag(value):
+    return hmac.new(GATEWAY_REQUEST_SECRET, value.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def new_gateway_request():
+    """A new ID for a request, with its tag."""
+    value = secrets.token_hex(GATEWAY_REQUEST_ID_CHARS // 2)
+    return f"{value}.{gateway_request_tag(value)}"
+
+
+def mark_request(data):
+    """Give a request the Gateway's ID, in place, in the metadata that holds the calling key, and return it, or
+    None for a request without that metadata. It replaces any value there, such as one a client sent."""
+    if not isinstance(data, dict):
+        return None
+    for name in METADATA_BUCKETS:
+        bucket = data.get(name)
+        if isinstance(bucket, dict) and bucket.get(CALLER_KEY) is not None:
+            bucket[GATEWAY_REQUEST_KEY] = new_gateway_request()
+            return bucket[GATEWAY_REQUEST_KEY]
+    return None
+
+
+def gateway_request(kwargs):
+    """The Gateway's ID of the request a call was made for, or None: for a request that failed before the request
+    log gave it one, and for a value this process did not make, such as one a client sent in its metadata."""
+    params = as_dict(kwargs.get("litellm_params"))
+    for name in METADATA_BUCKETS:
+        value = as_dict(params.get(name)).get(GATEWAY_REQUEST_KEY)
+        if not isinstance(value, str):
+            continue
+        ident, _, tag = value.partition(".")
+        if len(ident) == GATEWAY_REQUEST_ID_CHARS and hmac.compare_digest(
+            tag.encode("utf-8"), gateway_request_tag(ident).encode("utf-8")
+        ):
+            return ident
+    return None
 
 
 def call_origin(kwargs):
@@ -236,14 +298,15 @@ def shortened(record):
     while (over := excess()) > 0:
         strings = [(place, name) for place in places for name, value in place.items() if isinstance(value, str) and value]
         if not strings:
-            return {
+            return without_empty({
                 "log_type": LOG_TYPE,
                 "schema_version": SCHEMA_VERSION,
                 "time": clip(record.get("time"), 64),
                 "status": clip(record.get("status"), 64),
                 "call_id": clip(record.get("call_id"), 64),
+                "gateway_request_id": clip(record.get("gateway_request_id"), 64),
                 "truncated": True,
-            }
+            })
         place, name = max(strings, key=lambda found: len(dump(found[0][found[1]]).encode("utf-8")))
         place[name] = place[name][: max(0, len(place[name]) - over)]
     return without_empty(cut)
@@ -262,13 +325,18 @@ class RequestLog(CustomLogger):
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         self.write(kwargs)
 
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        mark_request(data)
+        return None
+
     def write(self, kwargs):
         payload = kwargs.get("standard_logging_object")
         if not isinstance(payload, dict):
             return
-        write_line(self.stream or sys.stdout, self.line(payload, call_origin(kwargs), fallback(kwargs)))
+        write_line(self.stream or sys.stdout,
+                   self.line(payload, call_origin(kwargs), fallback(kwargs), gateway_request(kwargs)))
 
-    def record(self, payload, origin=None, fallback_details=None):
+    def record(self, payload, origin=None, fallback_details=None, request=None):
         metadata = as_dict(payload.get("metadata"))
         hidden = as_dict(payload.get("hidden_params"))
         usage = as_dict(metadata.get("usage_object")) or as_dict(hidden.get("usage_object"))
@@ -302,6 +370,7 @@ class RequestLog(CustomLogger):
             "status": clip(status),
             "request_id": clip(payload.get("id"), REQUEST_ID_MAX_CHARS),
             "call_id": clip(payload.get("litellm_call_id")),
+            "gateway_request_id": clip(request),
             "trace_id": clip(payload.get("trace_id")),
             "route": clip(metadata.get("user_api_key_request_route")),
             "call_type": clip(payload.get("call_type")),
@@ -366,9 +435,9 @@ class RequestLog(CustomLogger):
             )
         return without_empty(record)
 
-    def line(self, payload, origin=None, fallback_details=None):
+    def line(self, payload, origin=None, fallback_details=None, request=None):
         """The record as one line of JSON, never longer than MAX_LINE_BYTES."""
-        record = self.record(payload, origin, fallback_details)
+        record = self.record(payload, origin, fallback_details, request)
         text = dump(record)
         if len(text.encode("utf-8")) <= MAX_LINE_BYTES:
             return text

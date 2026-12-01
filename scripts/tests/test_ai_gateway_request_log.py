@@ -312,16 +312,20 @@ class RequestLogTest(unittest.TestCase):
         huge = 10 ** 4000
         payload = success_payload(prompt_tokens=huge, completion_tokens=huge, total_tokens=huge, response_cost=huge)
         payload["metadata"]["usage_object"] = {"cache_read_input_tokens": huge, "cache_creation_input_tokens": huge}
-        line = self.handler().line(payload)
-        self.assertLessEqual(len(line.encode("utf-8")), self.module.MAX_LINE_BYTES)
-        self.assertEqual(json.loads(line), {
+        expected = {
             "log_type": "cetirun.ai_gateway.request",
             "schema_version": 1,
             "time": "2026-10-08T12:00:02.500Z",
             "status": "success",
             "call_id": "call-1",
             "truncated": True,
-        })
+        }
+        line = self.handler().line(payload)
+        self.assertLessEqual(len(line.encode("utf-8")), self.module.MAX_LINE_BYTES)
+        self.assertEqual(json.loads(line), expected)
+        # The Gateway's ID of the request also identifies the call.
+        line = self.handler().line(payload, request="f" * 32)
+        self.assertEqual(json.loads(line), {**expected, "gateway_request_id": "f" * 32})
 
     def test_events_write_one_line_each(self):
         handler = self.handler()
@@ -372,8 +376,13 @@ class RequestLogTest(unittest.TestCase):
 
     def test_requests_are_left_to_the_guard(self):
         # The guard, registered whether or not the request log is, drops the
-        # fields that would add content to the log or change the retries.
-        self.assertNotIn("async_pre_call_hook", vars(self.module.RequestLog))
+        # fields that would add content to the log or change the retries. The
+        # request log's pre-call hook only gives the request its ID.
+        data = {"metadata": {"user_api_key_auth": object()}, "litellm_request_debug": True, "num_retries": 9}
+        asyncio.run(self.handler().async_pre_call_hook(None, None, data, "acompletion"))
+        self.assertEqual((data["litellm_request_debug"], data["num_retries"]), (True, 9))
+        self.assertEqual(set(data), {"metadata", "litellm_request_debug", "num_retries"})
+        self.assertEqual(set(data["metadata"]), {"user_api_key_auth", "cetirun_gateway_request"})
 
     def test_an_auto_router_decision_is_recorded_without_the_prompt(self):
         payload = success_payload(model_group="auto", model="gpt-4o-mini")
@@ -462,6 +471,83 @@ class RequestLogTest(unittest.TestCase):
             record = json.loads(line)
             for name in ("fallback_from", "attempted_fallbacks", "fallback_cause"):
                 self.assertNotIn(name, record)
+
+    def test_a_request_gets_the_gateways_id_in_the_metadata_that_holds_the_calling_key(self):
+        handler = self.handler()
+        # LiteLLM calls the pre-call hook of a callback whose class defines one.
+        self.assertIn("async_pre_call_hook", vars(self.module.RequestLog))
+        caller = object()
+        # Chat completions keep the calling key in metadata. A value that a client sent there is replaced.
+        chat = {"metadata": {"user_api_key_auth": caller, "cetirun_gateway_request": "a" * 32 + "." + "b" * 32}}
+        self.assertIsNone(asyncio.run(handler.async_pre_call_hook(None, None, chat, "acompletion")))
+        marked = chat["metadata"]["cetirun_gateway_request"]
+        self.assertRegex(marked, r"^[0-9a-f]{32}\.[0-9a-f]{32}$")
+        self.assertNotEqual(marked, "a" * 32 + "." + "b" * 32)
+        # The Responses and Messages APIs keep it in litellm_metadata. Their metadata is the client's, which goes
+        # to the provider, and stays as it was.
+        responses = {"litellm_metadata": {"user_api_key_auth": caller}, "metadata": {"user_api_key_auth": "client"}}
+        asyncio.run(handler.async_pre_call_hook(None, None, responses, "aresponses"))
+        self.assertRegex(responses["litellm_metadata"]["cetirun_gateway_request"], r"^[0-9a-f]{32}\.[0-9a-f]{32}$")
+        self.assertEqual(responses["metadata"], {"user_api_key_auth": "client"})
+        # Each request gets an ID of its own.
+        again = {"metadata": {"user_api_key_auth": caller}}
+        asyncio.run(handler.async_pre_call_hook(None, None, again, "acompletion"))
+        self.assertNotEqual(again["metadata"]["cetirun_gateway_request"].split(".")[0], marked.split(".")[0])
+        # A request without the calling key gets none.
+        for bare in ({"metadata": {"session_id": "s"}}, {}, None):
+            before = json.dumps(bare)
+            asyncio.run(handler.async_pre_call_hook(None, None, bare, "acompletion"))
+            self.assertEqual(json.dumps(bare), before)
+
+    def test_the_calls_for_one_request_share_its_id_which_a_client_cannot_choose(self):
+        handler = self.handler()
+        first = {"metadata": {"user_api_key_auth": object()}}
+        asyncio.run(handler.async_pre_call_hook(None, None, first, "acompletion"))
+        # LiteLLM carries the request's metadata to every call that it makes for the request: a failed attempt,
+        # then a fallback.
+        asyncio.run(handler.async_log_failure_event(
+            {"standard_logging_object": failure_payload(), "litellm_params": {"metadata": first["metadata"]}},
+            None, None, None))
+        fallback = {**first["metadata"], "original_model_group": "auto", "attempted_fallbacks": 1}
+        asyncio.run(handler.async_log_success_event(
+            {"standard_logging_object": success_payload(), "litellm_params": {"metadata": fallback}}, None, None, None))
+        # Another request with the same call ID, which a client can choose with a header.
+        second = {"litellm_metadata": {"user_api_key_auth": object()}}
+        asyncio.run(handler.async_pre_call_hook(None, None, second, "aresponses"))
+        asyncio.run(handler.async_log_success_event(
+            {"standard_logging_object": success_payload(), "litellm_params": {"litellm_metadata": second["litellm_metadata"]}},
+            None, None, None))
+        lines = handler.stream.getvalue().splitlines()
+        records = [json.loads(line) for line in lines]
+        self.assertEqual([record["call_id"] for record in records], ["call-1"] * 3)
+        ids = [record["gateway_request_id"] for record in records]
+        self.assertEqual(ids[0], first["metadata"]["cetirun_gateway_request"].split(".")[0])
+        self.assertEqual(ids[1], ids[0])
+        self.assertEqual(ids[2], second["litellm_metadata"]["cetirun_gateway_request"].split(".")[0])
+        self.assertNotEqual(ids[2], ids[0])
+        # The tag stays out of the line.
+        for marked in (first["metadata"], second["litellm_metadata"]):
+            self.assertNotIn(marked["cetirun_gateway_request"].split(".")[1], handler.stream.getvalue())
+
+    def test_a_value_that_this_process_did_not_make_is_not_logged(self):
+        # A client can send the key in its metadata, and a request that fails before the pre-call hook keeps it.
+        made = self.module.new_gateway_request()
+        ident, tag = made.split(".")
+        elsewhere = load_request_log().new_gateway_request()
+        for value in (None, 123, "", "a" * 32, ident, f"{ident}.", f"{ident}.{'0' * 32}", f"{ident[:-1]}x.{tag}",
+                      f"{ident}.{tag}0", f"{ident}.{tag[:-1]}\u00e9", f"{ident}0.{tag}", elsewhere):
+            handler = self.handler()
+            for bucket in ("metadata", "litellm_metadata"):
+                asyncio.run(handler.async_log_failure_event(
+                    {"standard_logging_object": failure_payload(),
+                     "litellm_params": {bucket: {"cetirun_gateway_request": value}}}, None, None, None))
+            for line in handler.stream.getvalue().splitlines():
+                self.assertNotIn("gateway_request_id", json.loads(line), value)
+        handler = self.handler()
+        asyncio.run(handler.async_log_failure_event(
+            {"standard_logging_object": failure_payload(), "litellm_params": {"metadata": {"cetirun_gateway_request": made}}},
+            None, None, None))
+        self.assertEqual(json.loads(handler.stream.getvalue())["gateway_request_id"], ident)
 
     def test_no_content_setting_remains(self):
         source = (PACKAGE / "request_log.py").read_text(encoding="utf-8")

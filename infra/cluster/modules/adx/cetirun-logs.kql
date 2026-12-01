@@ -81,6 +81,11 @@
         RequestTags = Body['request_tags'],
         RequestId = tostring(Body['request_id']),
         CallId = tostring(Body['call_id']),
+        // The AI Gateway's ID of the request that the call was made for: the
+        // calls for one request share it, and a client cannot choose it, while
+        // a client can choose CallId. Empty for a request that failed before
+        // the Gateway gave it one.
+        GatewayRequestId = tostring(Body['gateway_request_id']),
         TraceId = tostring(Body['trace_id']),
         ErrorClass = tostring(Body['error_class']),
         ErrorCode = tostring(Body['error_code']),
@@ -177,6 +182,12 @@
         Sandbox = tostring(Agent['sandbox']),
         Phase = tostring(Agent['phase']),
         Suspended = tobool(Agent['suspended']),
+        // The monthly budget of the Agent's AI Gateway key, and whether the
+        // AI Gateway blocks the key, as the operator confirmed it; KeyBlocked
+        // is empty while the operator knows of no key. Earlier telemetry
+        // programs left both out, and the columns are then empty.
+        BudgetUSD = todecimal(Agent['budget_usd']),
+        KeyBlocked = tobool(Agent['key_blocked']),
         Deleting = tobool(Agent['deleting']),
         Created = todatetime(Agent['created'])
 }
@@ -270,4 +281,34 @@
     union reconciled, unreconciled
     | summarize arg_max(RecordTime, *) by Cluster, AgentUid
     | join kind=leftanti deleted on Cluster, AgentUid
+}
+
+.create-or-alter function with (folder = "CetiRun", docstring = "Every inventory record of the Agent Policies: their generation and acceptance, the AI Gateway budget and model access that they give their Agents, and when.", skipvalidation = "true") AgentPolicyInventoryHistory() {
+    Telemetry
+    | where Container == "telemetry" and tostring(Body['log_type']) == "cetirun.inventory.agentpolicy"
+    | extend Policy = Body['agent_policy']
+    | project
+        RecordTime = todatetime(Body['time']),
+        Cluster,
+        Action = tostring(Body['action']),
+        SnapshotId = tostring(Body['snapshot_id']),
+        PolicyName = tostring(Policy['name']),
+        PolicyUid = tostring(Policy['uid']),
+        Generation = tolong(Policy['generation']),
+        // The Accepted condition of this generation, empty until the operator
+        // has assessed it. Earlier telemetry programs wrote the condition as
+        // it was, also when it was of an earlier generation.
+        Accepted = tostring(Policy['accepted']),
+        // The budget and the access of the policy's Agents. Earlier telemetry
+        // programs left them out, and the columns are then empty. An empty
+        // limit is unlimited.
+        DefaultMonthlyBudgetUSD = todecimal(Policy['default_monthly_budget_usd']),
+        MaxMonthlyBudgetUSD = todecimal(Policy['max_monthly_budget_usd']),
+        Copilot = tobool(Policy['copilot']),
+        SharedModels = Policy['shared_models'],
+        MaxParallelRequests = tolong(Policy['rate_limits']['max_parallel_requests']),
+        RPM = tolong(Policy['rate_limits']['rpm']),
+        TPM = tolong(Policy['rate_limits']['tpm']),
+        PerModelLimits = Policy['rate_limits']['per_model'],
+        Created = todatetime(Policy['created'])
 }

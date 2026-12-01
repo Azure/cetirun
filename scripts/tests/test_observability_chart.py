@@ -23,6 +23,9 @@ BASE = ["--namespace", "cetirun-system", "--set-string", "clusterName=example",
 ALERTER = ["--set-string", "alerter.endpoint=https://alerts.example.com",
            "--set-string", "alerter.clientId=77777777-7777-7777-7777-777777777777",
            "--set-string", "alerter.destination=example-team"]
+# A collector that keeps the metrics of the rule on volumes, and not those of the rule on node file systems. The
+# chart's collector keeps both.
+VOLUME_METRICS = ["--set-json", 'metrics.keep=["^kubelet_volume_stats_(available_bytes|capacity_bytes)$"]']
 
 
 @unittest.skipUnless(shutil.which("helm"), "requires Helm")
@@ -264,7 +267,139 @@ class ObservabilityChartTests(unittest.TestCase):
         for column in ("Title =", "Severity = 3", "Summary =", "CorrelationId ="):
             self.assertIn(column, query)
         documents = self.render(*ALERTER, "--set", "alerter.rules.collectionHealth.enabled=false")
-        self.assertFalse([doc for doc in documents if doc["kind"] == "AlertRule"])
+        names = [doc["metadata"]["name"] for doc in documents if doc["kind"] == "AlertRule"]
+        self.assertNotIn("cetirun-collection-health", names)
+        self.assertTrue(names)
+
+    def test_rules_are_hooks_of_this_release_that_read_this_cluster(self):
+        documents = self.render(*ALERTER, "--set", "alerter.rules.budgetRefusals.enabled=true")
+        rules = {doc["metadata"]["name"]: doc for doc in documents if doc["kind"] == "AlertRule"}
+        databases = {"cetirun-collection-health": "CetiRunMetrics", "cetirun-gateway-failures": "CetiRunLogs",
+                     "cetirun-failed-agents": "CetiRunLogs", "cetirun-full-volumes": "CetiRunMetrics",
+                     "cetirun-full-node-file-systems": "CetiRunMetrics", "cetirun-budget-refusals": "CetiRunLogs"}
+        self.assertEqual(set(rules), set(databases))
+        for name, rule in rules.items():
+            metadata = rule["metadata"]
+            self.assertEqual(metadata["annotations"]["helm.sh/hook"], "post-install,post-upgrade", name)
+            self.assertEqual(metadata["annotations"]["helm.sh/hook-delete-policy"], "before-hook-creation", name)
+            # make deploy refuses a retained hook that does not name its release.
+            self.assertEqual((metadata["annotations"]["meta.helm.sh/release-name"],
+                              metadata["annotations"]["meta.helm.sh/release-namespace"]), ("observability", "cetirun-system"))
+            self.assertEqual(metadata["labels"]["app.kubernetes.io/name"], "cetirun-adx-mon-alerter", name)
+            spec = rule["spec"]
+            self.assertEqual((spec["database"], spec["destination"]), (databases[name], "example-team"), name)
+            # Several clusters can share a Kusto cluster: each rule reads its own.
+            self.assertIn('Cluster == "example"', spec["query"], name)
+            for column in ("| project Title = strcat(", "Severity = ", f'CorrelationId = strcat("{name}/", Cluster'):
+                self.assertIn(column, spec["query"], name)
+
+    def test_rules_follow_their_values(self):
+        names = lambda documents: {doc["metadata"]["name"] for doc in documents if doc["kind"] == "AlertRule"}
+        # The rule on budgets is off by default; the one on failed Agents needs the inventory. The chart's collector
+        # keeps the metrics of the rules on volumes and on node file systems.
+        stock = {"cetirun-collection-health", "cetirun-gateway-failures", "cetirun-failed-agents", "cetirun-full-volumes",
+                 "cetirun-full-node-file-systems"}
+        self.assertEqual(names(self.render(*ALERTER)), stock)
+        # A metric rule exists only while the collector keeps its metrics: a rule over a dropped metric finds nothing.
+        self.assertEqual(names(self.render(*ALERTER, *VOLUME_METRICS)), stock - {"cetirun-full-node-file-systems"})
+        self.assertNotIn("cetirun-full-volumes", names(self.render(
+            *ALERTER, "--set-json", 'metrics.keep=["^container_fs_(usage_bytes|limit_bytes)$"]')))
+        self.assertNotIn("cetirun-full-node-file-systems", names(self.render(
+            *ALERTER, "--set-json", 'metrics.drop=["^container_fs_usage_bytes$"]')))
+        self.assertNotIn("cetirun-failed-agents", names(self.render(*ALERTER, "--set", "telemetry.enabled=false")))
+        for key, name in (("gatewayFailures", "cetirun-gateway-failures"), ("failedAgents", "cetirun-failed-agents"),
+                          ("fullVolumes", "cetirun-full-volumes"), ("fullNodeFileSystems", "cetirun-full-node-file-systems")):
+            self.assertNotIn(name, names(self.render(*ALERTER, "--set", f"alerter.rules.{key}.enabled=false")))
+        # A sample or a record can take alerter.ingestionDelay to arrive: by default, two scrape intervals of 60
+        # seconds and 10 minutes.
+        defaults = self.render(*ALERTER, "--set", "alerter.rules.budgetRefusals.enabled=true")
+        for name in ("cetirun-full-volumes", "cetirun-full-node-file-systems"):
+            self.assertIn("Timestamp > _endTime - 720s", self.find(defaults, "AlertRule", name)["spec"]["query"])
+        self.assertIn("RecordTime > _endTime - 7800s", self.find(defaults, "AlertRule", "cetirun-failed-agents")["spec"]["query"])
+        # The refusals that reached ADX in the two intervals before the run, whatever the time of their call: ADX-Mon
+        # gives a run the interval before its start, and a run can start late by less than an interval.
+        budget = self.find(defaults, "AlertRule", "cetirun-budget-refusals")["spec"]["query"]
+        self.assertIn("let windowStart = _endTime - 2 * (_endTime - _startTime);\n", budget)
+        self.assertIn("| where ingestion_time() > windowStart and ingestion_time() <= _endTime\n", budget)
+        self.assertNotIn("_endTime - 2m", budget)
+        # One alert for each key: an Agent's key by the Agent's UID, another by its hash, as a key can have no alias.
+        self.assertIn('by Cluster, AgentUid, KeyHash = iff(isempty(AgentUid), KeyHash, "")\n', budget)
+        self.assertIn('CorrelationId = strcat("cetirun-budget-refusals/", Cluster, "/", iff(isempty(AgentUid), KeyHash, AgentUid))',
+                      budget)
+        # Each attempt of a call that LiteLLM sent on writes a line: a call counts once, with the outcome of its last
+        # attempt, in the window of that attempt. Its lines share the Gateway's ID of the request, which a client
+        # cannot choose, and LiteLLM's call ID, which tells apart the calls for one request. A line without the
+        # Gateway's ID counts on its own. While GatewayRequests() has no such column yet, the rule runs, and tells
+        # the calls apart by LiteLLM's call ID.
+        failures = self.find(defaults, "AlertRule", "cetirun-gateway-failures")["spec"]["query"]
+        self.assertIn('let gatewayIds = toscalar(GatewayRequests() | getschema | where ColumnName == "GatewayRequestId" '
+                      "| count) > 0;\n", failures)
+        self.assertIn('| extend Code = toint(ErrorCode), Request = column_ifexists("GatewayRequestId", "")\n', failures)
+        self.assertIn("| summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = case(isnotempty(Request),\n"
+                      '    strcat(Request, "/", CallId), gatewayIds, tostring(new_guid()), coalesce(CallId, RequestId))\n'
+                      "| where Timestamp between ((end - 15m) .. end)\n", failures)
+        documents = self.render(*ALERTER, "--set", "alerter.rules.gatewayFailures.failedShare=0.4",
+                                "--set", "alerter.rules.gatewayFailures.minimumCalls=50",
+                                "--set", "alerter.rules.fullVolumes.usedShare=0.8",
+                                "--set", "alerter.rules.fullNodeFileSystems.usedShare=0.75",
+                                "--set-string", "alerter.rules.fullNodeFileSystems.interval=1m",
+                                "--set-string", "telemetry.snapshotInterval=1h30m",
+                                "--set", "metrics.scrapeInterval=1200",
+                                "--set-string", "alerter.ingestionDelay=5m")
+        query = lambda name: self.find(documents, "AlertRule", name)["spec"]["query"]
+        self.assertIn("| where Calls >= 50 and Failed > 0.4 * Calls", query("cetirun-gateway-failures"))
+        self.assertIn("Available < (1 - 0.8) * Capacity", query("cetirun-full-volumes"))
+        self.assertIn("Used > 0.75 * Size", query("cetirun-full-node-file-systems"))
+        self.assertEqual(self.find(documents, "AlertRule", "cetirun-full-node-file-systems")["spec"]["interval"], "1m")
+        # Two scrape intervals of 20 minutes and 5 minutes.
+        for name in ("cetirun-full-volumes", "cetirun-full-node-file-systems"):
+            self.assertIn("Timestamp > _endTime - 2700s", query(name))
+        # Two snapshot intervals and the delay: the telemetry program writes each Agent again at every snapshot.
+        self.assertIn("RecordTime > _endTime - 11100s", query("cetirun-failed-agents"))
+        # Refusals by the AI Gateway itself are not failures of the service: a budget, a request limit, or a status
+        # from 400 to 499 without a provider, as LiteLLM tells an expected client error, but not a 429 without a limit.
+        # A failure without a status counts only with a key. A 5xx of the AI Gateway itself, such as a database
+        # outage, counts.
+        self.assertIn('| where not(Status == "failure" and (isnotempty(BudgetEntityType) or isnotempty(RateLimitType)\n'
+                      '    or (isempty(ErrorProvider) and iff(isnull(Code), isempty(KeyHash), '
+                      'Code between (400 .. 499) and Code != 429))))', query("cetirun-gateway-failures"))
+
+    def test_metric_tables_that_rules_read_may_not_exist_yet(self):
+        # The cluster template creates no table for these metrics; a missing table would fail the query on every
+        # run, and the alerter would send its query errors instead.
+        documents = self.render(*ALERTER)
+        for rule in (doc for doc in documents if doc["kind"] == "AlertRule" and doc["spec"]["database"] == "CetiRunMetrics"):
+            query = re.sub(r'"[^"]*"', '""', rule["spec"]["query"])
+            for table in set(re.findall(r"\b((?:Kubelet|Container|Litellm|Kube)[A-Z]\w*)\b", query)):
+                self.assertEqual(query.count(table), query.count(f"union isfuzzy=true none, {table}"), table)
+
+    def test_rule_values_are_checked(self):
+        cases = [
+            (["--set-string", "alerter.rules.gatewayFailures.interval=10s"],
+             "alerter.rules.gatewayFailures.interval must be at least 30s"),
+            (["--set-string", "alerter.rules.fullVolumes.interval=5"],
+             "alerter.rules.fullVolumes.interval must be a Go duration"),
+            (["--set", "alerter.rules.gatewayFailures.failedShare=1"],
+             "alerter.rules.gatewayFailures.failedShare must be a share between 0 and 1"),
+            (["--set", "alerter.rules.fullVolumes.usedShare=0"], "alerter.rules.fullVolumes.usedShare must be a share"),
+            (["--set", "alerter.rules.fullNodeFileSystems.usedShare=1.5"],
+             "alerter.rules.fullNodeFileSystems.usedShare must be a share"),
+            (["--set-string", "alerter.rules.fullVolumes.usedShare=most"], "alerter.rules.fullVolumes.usedShare must be a share"),
+            (["--set", "alerter.rules.gatewayFailures.minimumCalls=0"],
+             "alerter.rules.gatewayFailures.minimumCalls must be a whole number"),
+            (["--set", "alerter.rules.gatewayFailure.enabled=true"], "alerter.rules.gatewayFailure is not a rule of the chart"),
+            (["--set-string", "telemetry.snapshotInterval=1.5h"], "telemetry.snapshotInterval must be a Go duration"),
+            (["--set-string", "alerter.ingestionDelay=10"], "alerter.ingestionDelay must be a Go duration"),
+        ]
+        for extra, message in cases:
+            result = subprocess.run(["helm", "template", "observability", str(CHART), *BASE, *ALERTER, *extra],
+                                    env=OFFLINE, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, extra)
+            self.assertIn(message, result.stderr, extra)
+        # A rule that is off needs no valid interval, and the chart's other values stay as they were without an alerter.
+        self.find(self.render(*ALERTER, "--set", "alerter.rules.budgetRefusals.enabled=false",
+                              "--set-string", "alerter.rules.budgetRefusals.interval=1s"), "AlertRule", "cetirun-full-volumes")
+        self.render("--set-string", "telemetry.snapshotInterval=1.5h")
 
     def test_collection_health_interval_is_at_least_30_seconds(self):
         # The AlertRule resource of ADX-Mon refuses a shorter interval; as a hook,

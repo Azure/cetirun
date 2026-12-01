@@ -267,6 +267,14 @@ snapshot counts. An Agent that was deleted while the program was not running
 drops out with the snapshot it takes when it starts again. An Agent with a
 delete record is never current.
 
+A snapshot entry of an object repeats the record that the program wrote last
+for it. An object that the program has not recorded yet, such as one created
+just before the snapshot, gets no entry. Its own record comes after the
+snapshot started, and counts as a change after it. A snapshot also waits until
+the program has recorded the objects that it found when it started. So the
+records of an object never go back to an older state, and a query of changes
+sees only real changes.
+
 A record also names the chart version and the image of the Agent. They are the
 values of its spec, which the operator pins when it first reconciles the
 Agent, so they change when the Agent is upgraded. Records from a telemetry
@@ -278,6 +286,31 @@ AgentInventory()
 | summarize Agents = count(), Names = make_set(AgentName, 10)
     by Cluster, AgentType, ChartVersion, Image
 | order by Cluster asc, AgentType asc, ChartVersion asc
+```
+
+A record also names the monthly budget of the Agent's AI Gateway key.
+`KeyBlocked` says whether the AI Gateway blocks the key, as the operator last
+read it back. This covers a block for a suspension or for a policy without
+models, and a block outside CetiRun. While a block waits to be applied or
+changes its reason, or a read of the key fails, the record keeps its earlier
+value. It is empty while the operator knows of no key. The spend is not in the
+inventory: `GatewayRequests()` has it.
+
+`AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
+Gateway access of its Agents. It names their default and maximum monthly
+budget, GitHub Copilot, the shared models, and the request limits of each key.
+Records from a telemetry program of CetiRun v0.2.2 or earlier have none of
+these fields. `Accepted` is the condition of the recorded generation, and is
+empty until the operator has assessed that generation. For example, each change
+of the budget of an Agent:
+
+```kusto
+AgentInventoryHistory()
+| where isnotnull(BudgetUSD)
+| order by Cluster asc, AgentUid asc, RecordTime asc
+| extend Changed = Cluster != prev(Cluster) or AgentUid != prev(AgentUid) or BudgetUSD != prev(BudgetUSD)
+| where Changed
+| project RecordTime, Cluster, AgentName, Owner, Policy, BudgetUSD
 ```
 
 Treat the content of Agent output as untrusted: an Agent can print any text.
@@ -308,7 +341,8 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `GatewayCoverageGaps(cluster, fromTime, toTime)` | One 5-minute interval of the period whose AI Gateway request lines can be missing, with the reason |
 | `CetiRunLogs` | `PortalChanges()` | One change made through the Portal: the user, the action, the object, the names of the changed fields, and the outcome. No field values |
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
-| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
+| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version, image and key budget; the current Agents |
+| `CetiRunLogs` | `AgentPolicyInventoryHistory()` | Each record of an Agent Policy, with the budget, the model access and the request limits that it gives its Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunLogs` | `TeamInventoryHistory()` | Each record of a Team's Agent Policy, role and skill entries, with the digest of its Skill Marketplace selection |
 | `CetiRunLogs` | `SkillReleases()` | One release of the skills of a Team that became current: its selection digest, the repository commit, each skill as `name@version`, and the selected skills that the worker could not publish. A release that becomes current again, for example after a revert, gets another row |
@@ -496,28 +530,81 @@ observability:
     destination: example-team
 ```
 
-The chart then creates the `AlertRule` `cetirun-collection-health`. Every 5
-minutes, it queries `CollectionHealth()` for this cluster. Each check with the
-status `Failed` becomes one alert. The alerter sends it again on each run while
-the check fails, with the same `CorrelationID`. It sends nothing when the check
-recovers: a receiver can resolve an alert that stops arriving.
+The chart then creates these `AlertRule` objects. Each one queries this
+cluster at its interval, 5 minutes by default, and sends an alert for each row
+that it finds:
+
+| Rule | An alert for each | Values under `alerter.rules` |
+| --- | --- | --- |
+| `cetirun-collection-health` | Check of `CollectionHealth()` with the status `Failed` | `collectionHealth` |
+| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses itself before it calls a provider, for a key, a model, a budget, or a request limit, do not count. An outage of its database counts. A call that LiteLLM sent on after a failed attempt counts once, with the outcome of its last attempt. Its attempts share the AI Gateway's ID of the request, which a client cannot choose | `gatewayFailures`: `failedShare`, `minimumCalls` |
+| `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
+| `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
+| `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |
+| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX in the two intervals before the run. The key of an Agent goes by the Agent, another key by its hash. Off by default | `budgetRefusals` |
+
+Each rule also has the values `enabled` and `interval`. The chart creates the
+rules on volumes and on node file systems only while the collector keeps their
+metrics. These are `kubelet_volume_stats_available_bytes` and
+`kubelet_volume_stats_capacity_bytes`, and `container_fs_usage_bytes` and
+`container_fs_limit_bytes`.
+
+A record or a sample can take a few minutes to reach ADX. The rules on failed
+Agents, volumes, and node file systems use the newest record or sample of each
+object. They skip one that is older than two snapshot or scrape intervals and
+`alerter.ingestionDelay`. The delay is 10 minutes by default.
+
+The alerter sends an alert again on each run while its condition holds, with
+the same `CorrelationID`. It sends nothing when the condition ends: a receiver
+can resolve an alert that stops arriving.
+
+ADX-Mon gives each run of a rule the interval before the time that the run
+starts. It keeps the schedule of the rule while a run starts less than an
+interval late. A run that starts late leaves out what arrived between the
+previous run and the start of its own interval. The rule on budgets therefore
+reads the refusals of two intervals. A refusal can then be in two runs, and
+their alerts for its key have the same `CorrelationID`. A refusal can still be
+missed when no run of the rule succeeds for more than two intervals, for
+example while the alerter is down.
+
+With `make deploy`, set the values of the rules under
+`platform.values.cetirun-observability.alerter.rules`. For example, to also
+alert on budgets:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      alerter:
+        rules:
+          budgetRefusals:
+            enabled: true
+```
+
+The alerter keeps running a rule as it first read it until the generation of
+the rule changes. Helm creates the rules again at each upgrade, and a new rule
+starts at the same generation. After you change the values of a rule, restart
+the alerter:
+`kubectl rollout restart deployment cetirun-adx-mon-alerter --namespace <platform namespace>`.
 
 The alerter posts each alert as JSON to `<endpoint>/alerts`. It counts only
 `201 Created` as delivered. When you remove the `alerter` block, `make deploy`
-removes the alerter but keeps the `AlertRule`, because Helm does not delete the
-resources of its hooks. Delete the rule with
-`kubectl delete alertrule cetirun-collection-health --namespace <platform namespace>`.
+removes the alerter but keeps the `AlertRule` objects, because Helm does not
+delete the resources of its hooks. A rule that you disable stays too. Delete
+them with
+`kubectl delete alertrules --namespace <platform namespace> --selector app.kubernetes.io/name=cetirun-adx-mon-alerter`,
+or one rule by its name.
 
 | Field | Content |
 | --- | --- |
 | `Destination` | `destination` of the `alerter` block |
-| `Title` | The cluster and the failed check |
-| `Severity` | `3` |
-| `Summary` | The detail of the check, and links that run the query in Azure Data Explorer |
-| `Description` | Where to see every check |
+| `Title` | What is wrong, and where |
+| `Severity` | `3`, and `4` for the budget refusals |
+| `Summary` | The detail, and links that run the query in Azure Data Explorer |
+| `Description` | Where to see more |
 | `Source` | The namespace and the name of the `AlertRule` |
-| `CorrelationID` | `<platform namespace>/cetirun-collection-health://cetirun-collection-health/<cluster>/<check>` |
-| `CustomFields` | `Cluster` and `Check` |
+| `CorrelationID` | `<platform namespace>/<rule>://<rule>/<cluster>`, followed by the check, the Agent UID, the volume claim, the node and the device, or the hash of a key without an Agent |
+| `CustomFields` | The cluster, and what the alert is about: the check, the Agent with its UID, owner alias, and Team, the volume claim, the node and the device, the key alias and the hash of a key without an Agent, or the counts of calls |
 
 When a query fails, the alerter sends an alert with the title
 `Alert <namespace>/<rule> has query errors on <Kusto endpoint>`. The alerter
