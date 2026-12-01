@@ -70,7 +70,7 @@ func withIngressMTLSPins(t *testing.T, kind string, uidOnly bool, desktop ...boo
 		gateway := &istio.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "ingress", Namespace: "platform"}, Spec: istioapi.Gateway{
 			Selector: map[string]string{"app": "managed-ingress"},
 			Servers: []*istioapi.Server{{Port: &istioapi.Port{Number: 443, Protocol: "HTTPS", Name: "https"},
-				Hosts: []string{r.DomainSuffix}, Tls: &istioapi.ServerTLSSettings{Mode: istioapi.ServerTLSSettings_SIMPLE, CredentialName: "browser-tls"}}},
+				Hosts: []string{"*." + r.DomainSuffix}, Tls: &istioapi.ServerTLSSettings{Mode: istioapi.ServerTLSSettings_SIMPLE, CredentialName: "browser-tls"}}},
 		}}
 		for _, object := range []client.Object{server, clientSecret, gateway} {
 			if err := kube.Create(ctx, object); err != nil {
