@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/wait"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +36,9 @@ type Recorder struct {
 	last map[string]string
 	// registered holds the inventory kinds whose handlers are added.
 	registered map[string]bool
+	// synced reports, for each inventory handler added, whether it has
+	// handled the objects of its informer's initial list.
+	synced []func() bool
 	// deleted holds the UIDs deleted while a snapshot runs, nil otherwise.
 	deleted map[string]bool
 
@@ -115,7 +119,7 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 		if err != nil {
 			return added, missing, fmt.Errorf("%s informer: %w", kind.logType, err)
 		}
-		if _, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		registration, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 			AddFunc:    func(object any) { r.inventory(kind, object, ActionUpsert) },
 			UpdateFunc: func(_, object any) { r.inventory(kind, object, ActionUpsert) },
 			DeleteFunc: func(object any) {
@@ -124,7 +128,8 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 				}
 				r.inventory(kind, object, ActionDelete)
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			return added, missing, fmt.Errorf("%s handler: %w", kind.logType, err)
 		}
 		r.mu.Lock()
@@ -132,6 +137,7 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 			r.registered = map[string]bool{}
 		}
 		r.registered[kind.logType] = true
+		r.synced = append(r.synced, registration.HasSynced)
 		r.mu.Unlock()
 		added++
 	}
@@ -142,6 +148,22 @@ func (r *Recorder) isRegistered(logType string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.registered[logType]
+}
+
+// waitForHandlers waits until each inventory handler added has handled the
+// objects of its informer's initial list, or until ctx ends.
+func (r *Recorder) waitForHandlers(ctx context.Context) error {
+	r.mu.Lock()
+	synced := append([]func() bool(nil), r.synced...)
+	r.mu.Unlock()
+	return wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		for _, done := range synced {
+			if !done() {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 }
 
 // RunRegistration registers the inventory kinds that were missing at start
@@ -189,10 +211,21 @@ func (r *Recorder) RunRegistration(ctx context.Context, c cache.Cache, interval 
 // objects of the latest complete snapshot, and the changes after it started,
 // as the current ones: an object deleted while this program was not running
 // is absent from its next snapshot. A kind whose list or writes fail gets no
-// completion record, and its previous snapshot stays the latest. The entry of
-// an object that already has a record repeats that record rather than the
-// listed object, which an update that arrives after the list can make older.
+// completion record, and its previous snapshot stays the latest.
+//
+// The entry of an object repeats the object's record rather than the listed
+// object. The informer updates the listed objects before it hands their
+// events to the handlers, so a listed object can be newer or, once an update
+// arrives after the list, older than the record. An object without a record
+// gets no entry: its events are still queued, and the record that they write
+// comes after the snapshot started, which a query counts as a change. The
+// snapshot first waits until the handlers have recorded the objects of their
+// informers' initial lists, so that the objects present at the start of this
+// program have their entries.
 func (r *Recorder) Snapshot(ctx context.Context, reader client.Reader) error {
+	if err := r.waitForHandlers(ctx); err != nil {
+		return fmt.Errorf("wait for the inventory handlers: %w", err)
+	}
 	r.snapshotMu.Lock()
 	defer r.snapshotMu.Unlock()
 	r.mu.Lock()
@@ -294,9 +327,9 @@ func (r *Recorder) inventory(kind inventory, object any, action string) {
 // one. An upsert that changes no recorded field writes nothing. Neither does a
 // snapshot entry of an object deleted since the snapshot started: it would
 // follow the delete record and make the object current again. A snapshot entry
-// of an object with a record repeats that record: the watch can deliver an
-// update between the list and the entry, and the listed object would then
-// follow a newer record, and hide a later return to its values. The lock is
+// repeats the object's record, and an object without one gets no entry: the
+// handlers record the objects in the order of their events, and the listed
+// object can be newer or older than the events handled so far. The lock is
 // held while the record is written, so a delete and a snapshot entry of one
 // object are written in the order they are decided.
 func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID string) (bool, error) {
@@ -320,9 +353,14 @@ func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID
 			return false, fmt.Errorf("decode the last %s record: %w", kind.logType, err)
 		}
 	}
-	record := kind.record(value, previous)
-	if action == ActionSnapshot && previous != nil {
+	var record Record
+	if action == ActionSnapshot {
+		if previous == nil {
+			return false, nil
+		}
 		record = *previous
+	} else {
+		record = kind.record(value, previous)
 	}
 	encoded, err := json.Marshal(record)
 	if err != nil {

@@ -233,8 +233,12 @@ drops out with the snapshot it takes when it starts again. An Agent with a
 delete record is never current.
 
 A snapshot entry of an object repeats the record that the program wrote last
-for it. A change that arrives while the snapshot runs is therefore never
-followed by the older state, and a query of changes sees only real changes.
+for it. An object that the program has not recorded yet, such as one created
+just before the snapshot, gets no entry. Its own record comes after the
+snapshot started, and counts as a change after it. A snapshot also waits until
+the program has recorded the objects that it found when it started. So the
+records of an object never go back to an older state, and a query of changes
+sees only real changes.
 
 A record also names the chart version and the image of the Agent. They are the
 values of its spec, which the operator pins when it first reconciles the

@@ -46,10 +46,10 @@ const (
 	ActionUpsert = "upsert"
 	// ActionDelete records an object that was deleted.
 	ActionDelete = "delete"
-	// ActionSnapshot repeats every object periodically, so the latest state
-	// stays within the retention of the logs. Each snapshot entry carries the
-	// snapshot's ID, and a LogTypeSnapshot record with that ID follows once
-	// every object of the kind is written.
+	// ActionSnapshot repeats the record of every object periodically, so the
+	// latest state stays within the retention of the logs. Each snapshot entry
+	// carries the snapshot's ID, and a LogTypeSnapshot record with that ID
+	// follows once every object of the kind is written.
 	ActionSnapshot = "snapshot"
 )
 
