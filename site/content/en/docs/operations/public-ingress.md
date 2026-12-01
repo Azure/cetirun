@@ -33,6 +33,9 @@ runtimes. Prepare those prerequisites separately.
   Contributor on the instance DNS zone, and federation for the exact AKS OIDC
   issuer, `system:serviceaccount:<namespace>:cert-manager` subject and
   `api://AzureADTokenExchange` audience. The helper validates these bindings.
+  An existing cert-manager controller must also set
+  `--issuer-ambient-credentials=true` to allow the namespace-scoped DNS-01
+  Issuers to use Workload Identity. Install mode supplies this flag.
 - An Entra Web application callback for the final hostname:
   `https://<domain>/oauth2/callback`. Configure it after Azure reports the
   actual FQDN and before public Portal sign-in.

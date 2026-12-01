@@ -253,7 +253,8 @@ class SyntheticAPIIngress(INGRESS.Ingress):
                 container.update(args=[
                     "--acme-http01-solver-image=" + self.controller_solver_image,
                     "--config=/etc/cert-manager/config.yaml",
-                ] + self.controller_extra_args, volumeMounts=[{"name": "controller-config", "mountPath": "/etc/cert-manager"}])
+                ] + self.cert_manager_values.get("extraArgs", []) + self.controller_extra_args,
+                    volumeMounts=[{"name": "controller-config", "mountPath": "/etc/cert-manager"}])
             spec = {"replicas": 1, "template": {"spec": {"containers": [container]}}}
             if role == "controller":
                 spec["template"]["spec"]["serviceAccountName"] = self.cert_manager_values.get("serviceAccount", {}).get("name", "cert-manager")
@@ -1091,6 +1092,7 @@ class PublicIngressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
             ingress = SyntheticAPIIngress(value, scratch)
             ingress.api_groups = set(INGRESS.CERT_CRDS)
+            self.assertNotIn("--issuer-ambient-credentials=true", ingress.cert_manager_values.get("extraArgs", []))
             ingress.check_controller()
             ingress.controller_solver_image = "quay.io/jetstack/cert-manager-acmesolver:v1.21.3"
             with self.assertRaisesRegex(INGRESS.IngressError, "solver"):
@@ -1113,6 +1115,7 @@ class PublicIngressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
             ingress = SyntheticAPIIngress(value, scratch)
             ingress.api_groups = set(INGRESS.CERT_CRDS)
+            self.assertIn("--issuer-ambient-credentials=true", ingress.cert_manager_values["extraArgs"])
             ingress.check_controller()
             installed = copy.deepcopy(ingress.cert_manager_values)
             for path, replacement, error in (
@@ -1121,6 +1124,8 @@ class PublicIngressTests(unittest.TestCase):
                 (("serviceAccount", "name"), "different-account", "federated"),
                 (("serviceAccount", "annotations", "azure.workload.identity/client-id"), "wrong-client", "managed identity"),
                 (("serviceAccount", "annotations", "azure.workload.identity/client-id"), None, "managed identity"),
+                (("extraArgs",), [], "issuer-ambient-credentials"),
+                (("extraArgs",), ["--issuer-ambient-credentials=false"], "issuer-ambient-credentials"),
             ):
                 with self.subTest(path=path, replacement=replacement):
                     ingress.cert_manager_values = copy.deepcopy(installed)

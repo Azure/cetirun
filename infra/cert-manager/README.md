@@ -24,7 +24,9 @@ federated credentials, or role assignments.
 
 Install mode names the ServiceAccount `cert-manager`, annotates it with the
 supplied client ID, and labels the controller Pod template with
-`azure.workload.identity/use: "true"`. In existing mode, these settings must
+`azure.workload.identity/use: "true"`. It also sets
+`--issuer-ambient-credentials=true`, which permits the namespace-scoped DNS-01
+Issuer to use that identity. In existing mode, these settings must
 already match; preparation checks them without modifying that release. The helper
 creates the wildcard A record only when it is absent and refuses to replace an
 existing record that points elsewhere.

@@ -321,6 +321,9 @@ class Ingress:
             cm_values.setdefault("serviceAccount", {}).setdefault("annotations", {})[
                 "azure.workload.identity/client-id"] = client_id
             cm_values.setdefault("podLabels", {})["azure.workload.identity/use"] = "true"
+            # The wildcard solver is a namespace-scoped Issuer. cert-manager
+            # disables ambient credentials for Issuers unless explicitly enabled.
+            cm_values.setdefault("extraArgs", []).append("--issuer-ambient-credentials=true")
             cm_values_path.write_text(yaml.safe_dump(cm_values, sort_keys=False))
         digest = hashlib.sha256()
         for path in sorted([*self.chart.rglob("*"), *self.support.rglob("*")]):
@@ -913,6 +916,9 @@ class Ingress:
                                 require(annotations.get("azure.workload.identity/client-id") == self.config["instanceAzureDNS"]["managedIdentityClientID"],
                                         "cert-manager ServiceAccount must bind the configured Azure DNS managed identity")
                             args = container.get("args", [])
+                            if self.config.get("instanceDomainSuffix"):
+                                require(option(args, "--issuer-ambient-credentials") == "true",
+                                        "cert-manager must enable --issuer-ambient-credentials=true for the Azure DNS Issuer")
                             require(option(args, "--acme-http01-solver-image") == self.lock["acmesolver"]["image"],
                                     "cert-manager HTTP-01 solver must use the supported pinned image")
                             enabled = False
