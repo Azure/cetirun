@@ -444,6 +444,25 @@ func (r *AgentReconciler) suspendRegistryBuiltinWithReason(ctx context.Context, 
 	if err := r.removeRegistryCredentials(ctx, agent); err != nil {
 		return r.registryWaiting(ctx, agent, err.Error())
 	}
+	// The suspension is complete only once the Pod of ordinal zero is gone: it
+	// keeps writing HOME until it stops.
+	remaining, retry, err := r.registryBuiltinPodRemaining(ctx, agent)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if remaining != "" {
+		agent.Status.Phase, agent.Status.AccessURL = api.PhasePending, ""
+		agent.Status.ObservedGeneration = 0
+		for _, condition := range []string{api.ConditionReady, api.ConditionPodReady, api.ConditionIngressReady} {
+			setCondition(&agent.Status.Conditions, condition, metav1.ConditionFalse, "SuspensionPending", remaining)
+		}
+		if !reflect.DeepEqual(beforeStatus, agent.Status) {
+			if err := r.updateStatus(ctx, agent); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{RequeueAfter: retry}, keyErr
+	}
 	agent.Status.Phase, agent.Status.AccessURL = api.PhaseSuspended, ""
 	// Invalidate the deployment skip-cache so resume restores one replica even
 	// when the suspend/resume spec round trip left other inputs unchanged.
@@ -460,6 +479,40 @@ func (r *AgentReconciler) suspendRegistryBuiltinWithReason(ctx context.Context, 
 		r.EventRecorder.Event(agent, corev1.EventTypeNormal, "InstanceSuspended", "Instance suspended — scaled to zero and ingress removed")
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, keyErr
+}
+
+// registryBuiltinPodRemaining tells why the Pod of ordinal zero of a suspended
+// built-in Agent is not stopped yet, and when to look again; "" when no Pod runs.
+// A StatefulSet with no replicas stops its own Pod. A Pod without that
+// StatefulSet, as after an upgrade that ended after the pre-upgrade hook deleted
+// only the StatefulSet object, keeps running, and nothing stops it; the operator
+// does not delete it, since its HOME may still need to be copied out of it.
+func (r *AgentReconciler) registryBuiltinPodRemaining(ctx context.Context, agent *api.Agent) (string, time.Duration, error) {
+	key := client.ObjectKey{Namespace: instanceNamespace(agent.Name), Name: instanceServiceName(agent.Name) + "-0"}
+	pod := &corev1.Pod{}
+	if err := r.customReader().Get(ctx, key, pod); apierrors.IsNotFound(err) {
+		return "", 0, nil
+	} else if err != nil {
+		return "", 0, fmt.Errorf("inspect the Pod for suspension")
+	}
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return "", 0, nil
+	}
+	stopping := fmt.Sprintf("Waiting for Pod %s to stop", key.Name)
+	if !pod.DeletionTimestamp.IsZero() {
+		return stopping, 5 * time.Second, nil
+	}
+	sts := &appsv1.StatefulSet{}
+	err := r.customReader().Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: instanceServiceName(agent.Name)}, sts)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", 0, fmt.Errorf("inspect workload for suspension")
+	}
+	if owner := metav1.GetControllerOf(pod); err == nil && owner != nil && owner.UID == sts.UID {
+		return stopping, 5 * time.Second, nil
+	}
+	return fmt.Sprintf("Pod %s runs without the StatefulSet that would stop it, for example after an upgrade that did "+
+		"not finish, and keeps writing HOME. Copy the files that you need out of it, then delete it: kubectl delete pod %s -n %s",
+		key.Name, key.Name, key.Namespace), 30 * time.Second, nil
 }
 
 func (r *AgentReconciler) stopRegistryBuiltinWorkload(ctx context.Context, agent *api.Agent) error {
