@@ -323,14 +323,21 @@ func auditAction(r *http.Request, action string) {
 }
 
 // auditSpecChanges records what an update of a Team, a Sandbox or an Agent
-// Policy changes: its spec fields, and whether another request wrote them.
-// When the configuration coordination found the same update of another
-// request, whose write was submitted already, this request only confirmed
-// it, and its line has the outcome observed: the change counts for the
-// request that wrote it. Outside the audit middleware, it does nothing.
+// Policy changes: its spec fields, and whether another request wrote them, as
+// auditObservedChange does. Outside the audit middleware, it does nothing.
 func auditSpecChanges(r *http.Request, changes kube.SpecChanges) {
 	auditFields(r, changes.Fields...)
-	if record := auditRecordOf(r); record != nil && changes.Observed {
+	auditObservedChange(r, changes.Observed)
+}
+
+// auditObservedChange records an update or a deletion of a Team, a Sandbox
+// or an Agent Policy that the configuration coordination found submitted by
+// another request with the same change: this request only confirmed its
+// outcome. Its line has the outcome observed, so that the change counts for
+// the request that made it. When observed is false, or outside the audit
+// middleware, it does nothing.
+func auditObservedChange(r *http.Request, observed bool) {
+	if record := auditRecordOf(r); record != nil && observed {
 		record.mu.Lock()
 		defer record.mu.Unlock()
 		record.observed = true
@@ -350,10 +357,30 @@ func auditWrites(r *http.Request, err error) {
 		auditApplied(r)
 		return
 	}
+	auditAppliedParts(r, fields...)
+}
+
+// The parts of a change, besides the fields of a request, that applied_fields
+// names when their writes took effect before the request failed.
+const (
+	// auditPartSignIn: a start ended the GitHub Copilot sign-in that it
+	// replaces, or saved its own, which a poll can then complete; or a cancel
+	// cleared or ended the sign-in.
+	auditPartSignIn = "signIn"
+	// auditPartRegistryOperation: a PUT of registry credentials recorded its
+	// operation on the Agent, which the earlier credentials no longer match.
+	auditPartRegistryOperation = "registryOperation"
+)
+
+// auditAppliedParts records parts of the change of the request whose writes
+// took effect before it failed: fields of the request, or the parts above.
+// The line names them in applied_fields and keeps the outcome of the answer.
+// Outside the audit middleware, it does nothing.
+func auditAppliedParts(r *http.Request, parts ...string) {
 	if record := auditRecordOf(r); record != nil {
 		record.mu.Lock()
 		defer record.mu.Unlock()
-		record.appliedFields = append(record.appliedFields, fields...)
+		record.appliedFields = append(record.appliedFields, parts...)
 	}
 }
 

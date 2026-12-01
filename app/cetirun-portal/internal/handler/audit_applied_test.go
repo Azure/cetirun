@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -187,15 +188,17 @@ func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 // A PUT of registry credentials saves them, and then reads the Agent's
 // registry intent once more. When another operation changed it meanwhile,
 // the answer is 409. The line records saved credentials as a change that took
-// effect, but not a save that reported an error.
+// effect. A save that reported an error is not recorded as saved: the line
+// names only the operation that the request recorded on the Agent.
 func TestAuditRegistryPutWhoseAgentChangedAfterTheSave(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		saved   bool
 		outcome string
+		applied []string
 	}{
-		{"the save took effect", true, auditSucceeded},
-		{"the save reported an error", false, "rejected"},
+		{"the save took effect", true, auditSucceeded, []string{}},
+		{"the save reported an error", false, "rejected", []string{auditPartRegistryOperation}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			failing := false
@@ -235,10 +238,59 @@ func TestAuditRegistryPutWhoseAgentChangedAfterTheSave(t *testing.T) {
 			}
 			entry := oneAuditEntry(t, logs)
 			if entry.Action != "agent.registry_auth.put" || entry.Outcome != tc.outcome || entry.Status != http.StatusConflict ||
-				entry.ErrorCode != "instance_changed" || len(entry.AppliedFields) != 0 {
+				entry.ErrorCode != "instance_changed" || !reflect.DeepEqual(entry.AppliedFields, tc.applied) {
 				t.Fatalf("unexpected audit line: %s", entry.raw)
 			}
 		})
+	}
+}
+
+// A PUT of registry credentials first records its operation on the Agent,
+// then saves them. When the save fails before its write, the earlier
+// credentials no longer match the Agent, and the line names the operation as
+// the part of the change that took effect, without the credentials as saved.
+// A PUT refused before it records its operation names nothing.
+func TestAuditRegistryPutRecordsItsOperationWhenTheSaveFails(t *testing.T) {
+	failing := false
+	h, c := registryHandler(t, &failing)
+	agent := createdRegistryInstance(t, h)
+	readFails := true
+	h.Kube = kube.NewClient(interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Secret); ok && readFails && key.Name == agent.Spec.Agent.RegistrySecretRef.Name {
+				return errors.New("connection reset by peer")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}))
+	routes := NewAPIMux()
+	routes.HandleChange("PUT /api/v1/instances/{name}/registry-auth", AgentChange("agent.registry_auth.put", NameFromPath), h.PutRegistryAuth)
+	put := func(agent *api.Agent) (*httptest.ResponseRecorder, auditEntry) {
+		logs := captureLogs(t)
+		r := registryRequest(http.MethodPut, `{"username":"next-user","password":"next-synthetic-token"}`, agent)
+		r.URL.Path = "/api/v1/instances/" + agent.Name + "/registry-auth"
+		w := httptest.NewRecorder()
+		AuditChanges(routes).ServeHTTP(w, r)
+		return w, oneAuditEntry(t, logs)
+	}
+	w, entry := put(agent)
+	if w.Code != http.StatusServiceUnavailable || entry.Outcome != "failed" || entry.ErrorCode != "registry_save_pending" ||
+		!reflect.DeepEqual(entry.AppliedFields, []string{auditPartRegistryOperation}) {
+		t.Fatalf("put: %d %s; line %s", w.Code, w.Body.String(), entry.raw)
+	}
+	readFails = false
+	current, err := h.Kube.GetInstanceByName(context.Background(), agent.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Annotations[registryauth.Operation] == agent.Annotations[registryauth.Operation] ||
+		h.Kube.RegistryAuthConfigured(context.Background(), current) {
+		t.Fatal("the PUT did not record its operation, or the earlier credentials still match it")
+	}
+	// A stale If-Match: refused before the operation is recorded.
+	w, entry = put(agent)
+	if w.Code != http.StatusConflict || entry.Outcome != "rejected" || len(entry.AppliedFields) != 0 {
+		t.Fatalf("stale put: %d %s; line %s", w.Code, w.Body.String(), entry.raw)
 	}
 }
 
@@ -311,16 +363,20 @@ func (c *appliedCoordination) RecoverUpdate(context.Context, client.Object, clie
 	return nil
 }
 
-func (c *appliedCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.UpdateResult, error) {
+func (c *appliedCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.Result, error) {
 	if err := c.storage.Update(ctx, after); err != nil {
-		return configurationcoordination.UpdateResult{}, err
+		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
-	return configurationcoordination.UpdateResult{Submitted: !c.observe}, nil
+	return configurationcoordination.Result{Submitted: !c.observe}, nil
 }
 
-func (c *appliedCoordination) Delete(ctx context.Context, object client.Object) error {
-	return c.storage.Delete(ctx, object)
+func (c *appliedCoordination) DeleteWithResult(ctx context.Context, object client.Object) (configurationcoordination.Result, error) {
+	if err := c.storage.Delete(ctx, object); err != nil {
+		return configurationcoordination.Result{}, err
+	}
+	c.confirmed = true
+	return configurationcoordination.Result{Submitted: !c.observe}, nil
 }
 
 // A coordinated update of a Team, a Sandbox, or an Agent Policy that the
@@ -427,16 +483,81 @@ func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 	}
 }
 
-// observingCoordination is the configuration coordination of the Portal, with
-// a hook before each update.
-type observingCoordination struct {
-	*configurationcoordination.Client
-	beforeUpdate func(context.Context)
+// A coordinated deletion of a Team, a Sandbox, or an Agent Policy answers 204.
+// Its line has the outcome succeeded, or observed when the coordinator
+// confirmed the same deletion of another request, which had submitted it.
+func TestAuditCoordinatedConfigurationDeletions(t *testing.T) {
+	kinds := []struct {
+		kind, route, path string
+		object            client.Object
+		change            Change
+		serve             func(portal *kube.Client) http.HandlerFunc
+	}{
+		{"Team", "DELETE /api/v1/admin/teams/{name}", "/api/v1/admin/teams/aks",
+			&api.Team{ObjectMeta: metav1.ObjectMeta{Name: "aks", UID: "uid-aks"}},
+			TeamChange("admin.team.delete", NameFromPath),
+			func(portal *kube.Client) http.HandlerFunc { return (&AdminTeamHandler{Kube: portal}).DeleteTeam }},
+		{"Sandbox", "DELETE /api/v1/admin/sandboxes/{name}", "/api/v1/admin/sandboxes/example",
+			&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "uid-example"}, Spec: adminSandboxFixture()},
+			SandboxChange("admin.sandbox.delete", NameFromPath),
+			func(portal *kube.Client) http.HandlerFunc { return (&AdminSandboxHandler{Kube: portal}).DeleteSandbox }},
+		{"AgentPolicy", "DELETE /api/v1/admin/policies/{name}", "/api/v1/admin/policies/standard",
+			&api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "uid-standard"}, Spec: toAgentPolicySpec(validPolicyRequest())},
+			AgentPolicyChange("admin.policy.delete", NameFromPath),
+			func(portal *kube.Client) http.HandlerFunc { return (&AdminPolicyHandler{Kube: portal}).DeletePolicy }},
+	}
+	for _, kind := range kinds {
+		for _, tc := range []struct {
+			name    string
+			observe bool
+			outcome string
+		}{
+			{"submitted", false, auditSucceeded},
+			{"observed", true, auditObserved},
+		} {
+			t.Run(kind.kind+", "+tc.name, func(t *testing.T) {
+				object := kind.object.DeepCopyObject().(client.Object)
+				storage := newFakeClient(object)
+				if err := storage.Get(context.Background(), client.ObjectKeyFromObject(object), object); err != nil {
+					t.Fatal(err)
+				}
+				coordination := &appliedCoordination{storage: storage, observe: tc.observe}
+				portal := kube.NewClient(storage)
+				portal.SetConfigurationCoordination(coordination)
+				server := audited(auth.Claims{Alias: "administrator", IsAdmin: true}, func(routes *APIMux) {
+					routes.HandleChange(kind.route, kind.change, kind.serve(portal))
+				})
+				logs := captureLogs(t)
+				body := `{"uid":"` + string(object.GetUID()) + `","resourceVersion":"` + object.GetResourceVersion() + `"}`
+				w := serveAudited(server, http.MethodDelete, kind.path, body)
+				if w.Code != http.StatusNoContent || !coordination.confirmed {
+					t.Fatalf("delete: %d %s", w.Code, w.Body.String())
+				}
+				entry := oneAuditEntry(t, logs)
+				if entry.Outcome != tc.outcome || entry.Status != http.StatusNoContent || entry.Target.Kind != kind.kind ||
+					entry.Target.UID != string(object.GetUID()) {
+					t.Fatalf("unexpected audit line: %s", entry.raw)
+				}
+			})
+		}
+	}
 }
 
-func (c observingCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.UpdateResult, error) {
-	c.beforeUpdate(ctx)
+// observingCoordination is the configuration coordination of the Portal, with
+// a hook before each update and each deletion.
+type observingCoordination struct {
+	*configurationcoordination.Client
+	before func(context.Context)
+}
+
+func (c observingCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.Result, error) {
+	c.before(ctx)
 	return c.Client.UpdateWithResult(ctx, before, after)
+}
+
+func (c observingCoordination) DeleteWithResult(ctx context.Context, object client.Object) (configurationcoordination.Result, error) {
+	c.before(ctx)
+	return c.Client.DeleteWithResult(ctx, object)
 }
 
 type administratorKey struct{}
@@ -488,7 +609,7 @@ func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
 		t.Fatal(err)
 	}
 	portal := kube.NewClient(writer)
-	portal.SetConfigurationCoordination(observingCoordination{Client: coordinator, beforeUpdate: func(ctx context.Context) {
+	portal.SetConfigurationCoordination(observingCoordination{Client: coordinator, before: func(ctx context.Context) {
 		// The second request read the policy and checked its version before
 		// the first one wrote; it records its update once that write took
 		// effect.
@@ -550,5 +671,106 @@ func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
 	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), updated); err != nil || len(updated.Spec.Harnesses.Allowed) != 1 ||
 		updated.Spec.Harnesses.Allowed[0] != api.AgentTypeHermes {
 		t.Fatalf("the policy: %+v %v", updated.Spec.Harnesses, err)
+	}
+}
+
+// Two administrators delete the same Agent Policy, at the same version. The
+// first one's coordinated deletion takes effect. Before it releases its
+// reservation, the second request finds the deletion recorded, confirms it
+// and releases the reservation. The second request answers 204, and its line
+// has the outcome observed. The first request answers that its outcome is
+// uncertain, and its line has the outcome unknown.
+func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	authority := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
+			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
+		Data: map[string]string{"coordination.json": `{"version":1,"executions":[],"changes":[]}`},
+	}
+	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
+	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
+	current := &api.AgentPolicy{}
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
+		t.Fatal(err)
+	}
+	secondWaits, firstDeleted, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	writer := interceptor.NewClient(storage, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if err := c.Delete(ctx, obj, opts...); err != nil {
+				return err
+			}
+			// The first request's deletion took effect; it stalls before it
+			// observes and releases it.
+			if _, ok := obj.(*api.AgentPolicy); ok && ctx.Value(administratorKey{}) == "first" {
+				close(firstDeleted)
+				select {
+				case <-secondDone:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	})
+	coordinator, err := configurationcoordination.New(writer, writer, configurationcoordination.Authority{
+		Namespace: authority.Namespace, Name: authority.Name, UID: authority.UID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal := kube.NewClient(writer)
+	portal.SetConfigurationCoordination(observingCoordination{Client: coordinator, before: func(ctx context.Context) {
+		// The second request read the policy and checked its version before
+		// the first one deleted it; it deletes once that deletion took effect.
+		if ctx.Value(administratorKey{}) == "second" {
+			close(secondWaits)
+			select {
+			case <-firstDeleted:
+			case <-ctx.Done():
+			}
+		}
+	}})
+	h := &AdminPolicyHandler{Kube: portal}
+	body := `{"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"}`
+	logs := captureLogs(t)
+	send := func(administrator string) *httptest.ResponseRecorder {
+		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
+			routes.HandleChange("DELETE /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
+		})
+		r := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/policies/standard", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		return w
+	}
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := send("second")
+		close(secondDone)
+		second <- w
+	}()
+	select {
+	case <-secondWaits:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	first := send("first")
+	observer := <-second
+	if observer.Code != http.StatusNoContent || first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
+		t.Fatalf("second request: %d %s; first request: %d %s", observer.Code, observer.Body.String(), first.Code, first.Body.String())
+	}
+	outcomes := map[string]string{}
+	for _, entry := range auditEntries(t, logs) {
+		if entry.Action != "admin.policy.delete" || entry.Target.UID != string(current.UID) {
+			t.Fatalf("unexpected audit line: %s", entry.raw)
+		}
+		outcomes[entry.Actor.Alias] = entry.Outcome
+	}
+	if want := map[string]string{"second-admin": auditObserved, "first-admin": auditUnknown}; !reflect.DeepEqual(outcomes, want) {
+		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
+	}
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), &api.AgentPolicy{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the policy is not deleted: %v", err)
 	}
 }

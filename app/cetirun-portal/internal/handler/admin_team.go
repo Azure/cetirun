@@ -393,7 +393,9 @@ func (h *AdminTeamHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
 	if version.Generation, valid = readTeamGeneration(w, r, req.Generation); !valid {
 		return
 	}
-	if err := h.Kube.DeleteTeam(r.Context(), name, version); err != nil {
+	observed, err := h.Kube.DeleteTeam(r.Context(), name, version)
+	auditObservedChange(r, observed)
+	if err != nil {
 		writeConfigurationError(w, "delete", "Team", name, err)
 		return
 	}

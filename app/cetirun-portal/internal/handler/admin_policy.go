@@ -815,7 +815,9 @@ func (h *AdminPolicyHandler) DeletePolicy(w http.ResponseWriter, r *http.Request
 	}
 	auditTarget(r, "", versionRequest.UID)
 	version := kube.AgentPolicyVersion{UID: types.UID(versionRequest.UID), ResourceVersion: versionRequest.ResourceVersion}
-	if err := h.Kube.DeleteAgentPolicy(r.Context(), name, version); err != nil {
+	observed, err := h.Kube.DeleteAgentPolicy(r.Context(), name, version)
+	auditObservedChange(r, observed)
+	if err != nil {
 		if kube.IsConfigurationCoordinationUnavailable(err) {
 			writeError(w, http.StatusServiceUnavailable, "policy_change_unavailable", "Policy coordination is unavailable or the delete outcome is uncertain; do not resubmit until an administrator recovers the recorded operation")
 			return

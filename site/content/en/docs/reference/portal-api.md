@@ -85,7 +85,7 @@ its line, with the same `audit_id`.
 | `route` | The route of the request, for example `PATCH /api/v1/instances/{name}` |
 | `target` | `kind`, `name`, `namespace`, and `uid` of the object, when the request names them. For an Agent, `namespace` is the namespace of its workload, `cetirun-<name>` |
 | `fields` | The names of the fields that the request sets or changes |
-| `applied_fields` | The names of the fields whose writes took effect before the request failed, when only part of its change took effect. Empty otherwise |
+| `applied_fields` | The names of the fields, or of the parts of the change, whose writes took effect before the request failed, when only part of its change took effect. Empty otherwise |
 | `status` | The HTTP status of the response |
 | `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A change that took effect before a later step failed has `succeeded`, with the status and the error code of that step. `observed` when another request wrote the same change, and this request only confirmed it |
 | `error_code` | The `error.code` of an error response. The line never has the message |
@@ -128,6 +128,20 @@ Secrets before it writes the Agent. When the Agent write fails after them,
 the line keeps the outcome of the answer, and `applied_fields` names the
 fields whose Secrets were written.
 
+Registry credentials and GitHub Copilot sign-ins have parts that can take
+effect alone too. The answer is then the error, and the line keeps its
+outcome:
+
+- A `PUT` of registry credentials first records a new registry operation on
+  the Agent. The earlier credentials do not match that operation. When the save
+  of the new credentials fails after it, `applied_fields` names
+  `registryOperation`.
+- A start of a GitHub Copilot sign-in ends the sign-in that it replaces, and
+  saves the new one. Then it fences the completions of earlier sign-ins. A
+  cancel clears or ends the sign-in, and then fences its completion. When a
+  later step fails after such a write, `applied_fields` names `signIn`. A poll
+  can then complete a saved sign-in.
+
 For an Agent create or update, `fields` names the top-level fields of the
 request. The administrator update names `agent.image`, `agent.port`, and
 `agent.webUI` separately. For a Team, Sandbox, or Agent Policy create, it names
@@ -135,11 +149,12 @@ the spec fields that the create sets. For their update, it names the spec
 fields whose values change. Other changes have no fields.
 
 Two administrators can save the same edit of a Team, a Sandbox, or an Agent
-Policy at the same time. When one request finds that the other one already
-wrote the same update, it only confirms it. Its answer is a success, and its
-line has the outcome `observed`, so the change does not count for it. The
-request that wrote the change has `succeeded`. It has `unknown` when the other
-request completed the coordinated update before it could.
+Policy at the same time, or delete the same one. When one request finds that
+the other one already wrote the same update or deletion, it only confirms it.
+Its answer is a success, and its line has the outcome `observed`, so the
+change does not count for it. The request that wrote the change has
+`succeeded`. It has `unknown` when the other request completed the
+coordinated change before it could.
 
 The outcome is `unknown` for a `503` answer with the code
 `configuration_change_unavailable` or `policy_change_unavailable`. It is also

@@ -246,7 +246,9 @@ func (h *AdminSandboxHandler) DeleteSandbox(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
 		return
 	}
-	if err := h.Kube.DeleteSandbox(r.Context(), name, version); err != nil {
+	observed, err := h.Kube.DeleteSandbox(r.Context(), name, version)
+	auditObservedChange(r, observed)
+	if err != nil {
 		writeConfigurationError(w, "delete", "Sandbox", name, err)
 		return
 	}

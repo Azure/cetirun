@@ -152,6 +152,11 @@ func (h *InstanceHandler) PutRegistryAuth(w http.ResponseWriter, r *http.Request
 	updated, err := h.Kube.BeginRegistryUpdate(r.Context(), instance, false)
 	if err == nil {
 		err = h.Kube.SaveRegistryCredentials(r.Context(), updated, credentials, false)
+		if _, saved := kube.Applied(err); err != nil && !saved {
+			// The Agent records the new registry operation, which the earlier
+			// credentials no longer match, but the new ones are not saved.
+			auditAppliedParts(r, auditPartRegistryOperation)
+		}
 	}
 	if err != nil {
 		// Saved credentials whose intent changed afterwards took effect.

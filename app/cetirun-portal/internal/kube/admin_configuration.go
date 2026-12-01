@@ -78,12 +78,22 @@ func (c *Client) updateConfiguration(ctx context.Context, before, after client.O
 	return false, c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
 }
 
-func (c *Client) deleteConfiguration(ctx context.Context, object client.Object) error {
+// deleteConfiguration deletes object, through the configuration coordination
+// when the Portal has one. It is the one place that decides what a deletion of
+// a Team, a Sandbox or an Agent Policy did, as updateConfiguration is for
+// their updates. observed reports that the coordination found the same
+// deletion of another request, which had submitted it, and only confirmed its
+// outcome.
+func (c *Client) deleteConfiguration(ctx context.Context, object client.Object) (observed bool, err error) {
 	if c.configurationCoordination != nil {
-		return c.configurationCoordination.Delete(ctx, object)
+		result, err := c.configurationCoordination.DeleteWithResult(ctx, object)
+		if err != nil {
+			return false, err
+		}
+		return !result.Submitted, nil
 	}
 	uid, version := object.GetUID(), object.GetResourceVersion()
-	return c.client.Delete(ctx, object, client.Preconditions{UID: &uid, ResourceVersion: &version}, client.PropagationPolicy(metav1.DeletePropagationBackground))
+	return false, c.client.Delete(ctx, object, client.Preconditions{UID: &uid, ResourceVersion: &version}, client.PropagationPolicy(metav1.DeletePropagationBackground))
 }
 
 // ChangedFields returns the sorted names of the top-level JSON fields whose
@@ -165,13 +175,16 @@ func (c *Client) UpdateTeamSpecChanges(ctx context.Context, name string, spec ap
 	return team, changes, nil
 }
 
-func (c *Client) DeleteTeam(ctx context.Context, name string, version ConfigurationVersion) error {
+// DeleteTeam deletes the Team that the caller read. observed reports that
+// another request had submitted the same deletion, and this one only confirmed
+// it.
+func (c *Client) DeleteTeam(ctx context.Context, name string, version ConfigurationVersion) (observed bool, err error) {
 	team, err := c.GetTeam(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := checkTeamConfigurationVersion(team, version); err != nil {
-		return err
+		return false, err
 	}
 	return c.deleteConfiguration(ctx, team)
 }
@@ -230,13 +243,15 @@ func (c *Client) UpdateSandboxSpecChanges(ctx context.Context, name string, spec
 	return box, changes, nil
 }
 
-func (c *Client) DeleteSandbox(ctx context.Context, name string, version ConfigurationVersion) error {
+// DeleteSandbox deletes the Sandbox that the caller read, and reports an
+// observed deletion as DeleteTeam does.
+func (c *Client) DeleteSandbox(ctx context.Context, name string, version ConfigurationVersion) (observed bool, err error) {
 	box, err := c.GetSandbox(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := checkConfigurationVersion(box, version); err != nil {
-		return err
+		return false, err
 	}
 	return c.deleteConfiguration(ctx, box)
 }

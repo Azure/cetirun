@@ -62,13 +62,13 @@ func New(writer client.Client, reader client.Reader, authority Authority) (*Clie
 	}, nil
 }
 
-// UpdateResult tells how an update that returned without an error took
-// effect.
-type UpdateResult struct {
+// Result tells how an update or a deletion that returned without an error
+// took effect.
+type Result struct {
 	// Submitted reports that this call submitted the write. It is false when
-	// the call found the same update recorded by another caller, which had
-	// already submitted its write: the call only confirmed that the write
-	// took effect and released the reservation.
+	// the call found the same operation recorded by another caller, which had
+	// already submitted it: the call only confirmed its outcome and released
+	// the reservation.
 	Submitted bool
 }
 
@@ -84,23 +84,23 @@ func (c *Client) Update(ctx context.Context, before, after client.Object) error 
 // UpdateWithResult is Update, and also tells whether this call submitted the
 // write that took effect, or confirmed the write of another caller that had
 // recorded the same update first.
-func (c *Client) UpdateWithResult(ctx context.Context, before, after client.Object) (UpdateResult, error) {
+func (c *Client) UpdateWithResult(ctx context.Context, before, after client.Object) (Result, error) {
 	adapter, err := sandboxcoordination.NewKubernetesChangeAdapter(c.writer, c.reader, before, after)
 	if err != nil {
-		return UpdateResult{}, err
+		return Result{}, err
 	}
 	ticket, err := c.store.AcquireConfigurationChange(ctx, before, after)
 	if err != nil {
-		return UpdateResult{}, err
+		return Result{}, err
 	}
 	observed := &observedChangeAdapter{ChangeAdapter: adapter}
 	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
-		return UpdateResult{}, err
+		return Result{}, err
 	}
 	if observed.outcome != nil && observed.outcome.Superseded {
-		return UpdateResult{}, fmt.Errorf("%w: configuration update was superseded before it committed", sandboxcoordination.ErrConflict)
+		return Result{}, fmt.Errorf("%w: configuration update was superseded before it committed", sandboxcoordination.ErrConflict)
 	}
-	return UpdateResult{Submitted: observed.submitted}, nil
+	return Result{Submitted: observed.submitted}, nil
 }
 
 // RecoverUpdate permits an exact Reserved retry to proceed through Update. A
@@ -156,19 +156,32 @@ func (c *Client) RecoverUpdate(ctx context.Context, before, after client.Object)
 // Delete reserves and submits one exact UID/resourceVersion-conditional
 // background Delete. An uncertain outcome deliberately retains the reservation.
 func (c *Client) Delete(ctx context.Context, before client.Object) error {
+	_, err := c.DeleteWithResult(ctx, before)
+	return err
+}
+
+// DeleteWithResult is Delete, and also tells whether this call submitted the
+// deletion, or confirmed the deletion of another caller that had recorded it
+// first: when it recovers that deletion before it reserves its own, or when it
+// finds the deletion recorded and submitted.
+func (c *Client) DeleteWithResult(ctx context.Context, before client.Object) (Result, error) {
 	completed, err := c.store.RecoverConfigurationDeletion(ctx, before)
 	if err != nil || completed {
-		return err
+		return Result{}, err
 	}
 	adapter, err := sandboxcoordination.NewKubernetesDeleteAdapter(c.writer, c.reader, before)
 	if err != nil {
-		return err
+		return Result{}, err
 	}
 	ticket, err := c.store.AcquireConfigurationDeletion(ctx, before)
 	if err != nil {
-		return err
+		return Result{}, err
 	}
-	return c.reconcileChange(ctx, ticket, adapter)
+	observed := &observedChangeAdapter{ChangeAdapter: adapter}
+	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
+		return Result{}, err
+	}
+	return Result{Submitted: observed.submitted}, nil
 }
 
 func (coordinator *Client) reconcileChange(ctx context.Context, ticket sandboxcoordination.ChangeTicket, adapter sandboxcoordination.ChangeAdapter) error {

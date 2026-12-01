@@ -151,13 +151,13 @@ type Client struct {
 }
 
 // ConfigurationCoordination serializes writes protected by the optional
-// UID-pinned Sandbox configuration authority. UpdateWithResult tells whether
-// the call submitted the write, or confirmed the identical write of another
-// request.
+// UID-pinned Sandbox configuration authority. UpdateWithResult and
+// DeleteWithResult tell whether the call submitted the write, or confirmed the
+// identical write of another request.
 type ConfigurationCoordination interface {
-	UpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.UpdateResult, error)
+	UpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error)
 	RecoverUpdate(context.Context, client.Object, client.Object) error
-	Delete(context.Context, client.Object) error
+	DeleteWithResult(context.Context, client.Object) (configurationcoordination.Result, error)
 }
 
 // NewClient creates a new kube Client.
@@ -975,22 +975,16 @@ func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, 
 	return policy, changes, nil
 }
 
-// DeleteAgentPolicy deletes the exact AgentPolicy the caller read.
-func (c *Client) DeleteAgentPolicy(ctx context.Context, name string, version AgentPolicyVersion) error {
+// DeleteAgentPolicy deletes the exact AgentPolicy the caller read, as Teams
+// and Sandboxes are deleted, and reports an observed deletion as DeleteTeam
+// does.
+func (c *Client) DeleteAgentPolicy(ctx context.Context, name string, version AgentPolicyVersion) (observed bool, err error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return err
+		return false, err
 	}
-	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.Delete(ctx, policy); err != nil {
-			return fmt.Errorf("delete agent policy through configuration coordination: %w", err)
-		}
-		return nil
-	}
-	return c.client.Delete(ctx, policy,
-		client.Preconditions{UID: &policy.UID, ResourceVersion: &policy.ResourceVersion},
-		client.PropagationPolicy(metav1.DeletePropagationBackground))
+	return c.deleteConfiguration(ctx, policy)
 }

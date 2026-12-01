@@ -67,10 +67,13 @@ func TestTeamAndSandboxChangesUseExactVersionsAndCoordination(t *testing.T) {
 				t.Fatal("unchanged spec should not reserve a configuration operation")
 			}
 			remove := func(version ConfigurationVersion) error {
+				var err error
 				if kind == "Team" {
-					return portal.DeleteTeam(ctx, object.GetName(), version)
+					_, err = portal.DeleteTeam(ctx, object.GetName(), version)
+				} else {
+					_, err = portal.DeleteSandbox(ctx, object.GetName(), version)
 				}
-				return portal.DeleteSandbox(ctx, object.GetName(), version)
+				return err
 			}
 			if err := remove(original); !errors.Is(err, ErrConfigurationChanged) {
 				t.Fatalf("stale deletion accepted: %v", err)

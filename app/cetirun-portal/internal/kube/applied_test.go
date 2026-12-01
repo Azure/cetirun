@@ -33,19 +33,26 @@ func (c *confirmingCoordination) RecoverUpdate(context.Context, client.Object, c
 	return nil
 }
 
-func (c *confirmingCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.UpdateResult, error) {
+func (c *confirmingCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.Result, error) {
 	if c.fail != nil {
-		return configurationcoordination.UpdateResult{}, c.fail
+		return configurationcoordination.Result{}, c.fail
 	}
 	if err := c.storage.Update(ctx, after); err != nil {
-		return configurationcoordination.UpdateResult{}, err
+		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
-	return configurationcoordination.UpdateResult{Submitted: !c.observe}, nil
+	return configurationcoordination.Result{Submitted: !c.observe}, nil
 }
 
-func (c *confirmingCoordination) Delete(ctx context.Context, before client.Object) error {
-	return c.storage.Delete(ctx, before)
+func (c *confirmingCoordination) DeleteWithResult(ctx context.Context, before client.Object) (configurationcoordination.Result, error) {
+	if c.fail != nil {
+		return configurationcoordination.Result{}, c.fail
+	}
+	if err := c.storage.Delete(ctx, before); err != nil {
+		return configurationcoordination.Result{}, err
+	}
+	c.confirmed = true
+	return configurationcoordination.Result{Submitted: !c.observe}, nil
 }
 
 // Team, Sandbox and Agent Policy updates share one decision of what a
@@ -130,6 +137,58 @@ func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 				if (err != nil) != (tc.readFails || tc.fail) || applied != tc.applied || len(fields) != 0 ||
 					changes.Observed != tc.observe || len(changes.Fields) != 1 {
 					t.Fatalf("changes %+v, err %v, applied %v, fields %v", changes, err, applied, fields)
+				}
+			})
+		}
+	}
+}
+
+// Team, Sandbox and Agent Policy deletions share one decision of what a
+// coordinated deletion did: a deletion that the coordinator confirmed for
+// another request, which had submitted the same deletion, is observed.
+func TestCoordinatedDeletionsShareWhatTheDeletionDid(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"AgentPolicy", "Team", "Sandbox"} {
+		for _, tc := range []struct {
+			name          string
+			observe, fail bool
+		}{
+			{name: "submitted"},
+			{name: "observed", observe: true},
+			{name: "the coordination fails", fail: true},
+		} {
+			t.Run(kind+", "+tc.name, func(t *testing.T) {
+				var object client.Object
+				switch kind {
+				case "AgentPolicy":
+					object = &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "uid-example"}}
+				case "Team":
+					object = &api.Team{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "uid-example"}}
+				default:
+					object = &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "uid-example"}, Spec: api.SandboxSpec{Type: api.SandboxKata}}
+				}
+				storage := newFakeClient(object)
+				if err := storage.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+					t.Fatal(err)
+				}
+				coordination := &confirmingCoordination{storage: storage, observe: tc.observe}
+				if tc.fail {
+					coordination.fail = errors.New("synthetic coordination failure")
+				}
+				portal := NewClient(storage)
+				portal.SetConfigurationCoordination(coordination)
+				var observed bool
+				var err error
+				switch kind {
+				case "AgentPolicy":
+					observed, err = portal.DeleteAgentPolicy(ctx, "example", AgentPolicyVersion{UID: object.GetUID(), ResourceVersion: object.GetResourceVersion()})
+				case "Team":
+					observed, err = portal.DeleteTeam(ctx, "example", ConfigurationVersion{UID: object.GetUID(), ResourceVersion: object.GetResourceVersion()})
+				default:
+					observed, err = portal.DeleteSandbox(ctx, "example", ConfigurationVersion{UID: object.GetUID(), ResourceVersion: object.GetResourceVersion()})
+				}
+				if (err != nil) != tc.fail || observed != tc.observe {
+					t.Fatalf("observed %v, err %v", observed, err)
 				}
 			})
 		}

@@ -26,15 +26,15 @@ func (r *recordingPolicyCoordination) RecoverUpdate(context.Context, client.Obje
 	return nil
 }
 
-func (r *recordingPolicyCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.UpdateResult, error) {
+func (r *recordingPolicyCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.Result, error) {
 	r.before = before.DeepCopyObject().(client.Object)
 	r.after = after.DeepCopyObject().(client.Object)
-	return configurationcoordination.UpdateResult{Submitted: true}, r.storage.Update(ctx, after)
+	return configurationcoordination.Result{Submitted: true}, r.storage.Update(ctx, after)
 }
 
-func (r *recordingPolicyCoordination) Delete(ctx context.Context, before client.Object) error {
+func (r *recordingPolicyCoordination) DeleteWithResult(ctx context.Context, before client.Object) (configurationcoordination.Result, error) {
 	r.deleted = before.DeepCopyObject().(client.Object)
-	return r.storage.Delete(ctx, before)
+	return configurationcoordination.Result{Submitted: true}, r.storage.Delete(ctx, before)
 }
 
 func TestAgentPolicyMutationsUseConfiguredCoordination(t *testing.T) {
@@ -81,7 +81,7 @@ func TestAgentPolicyMutationsUseConfiguredCoordination(t *testing.T) {
 	if updated.Spec.AgentIdentity.Allowed || updated.Spec.AgentIdentity.Required || len(updated.Spec.AgentIdentity.CredentialServices) != 0 || updated.Spec.EntraID.Enabled {
 		t.Fatalf("coordinated update did not apply identity fields: %+v", updated.Spec)
 	}
-	if err := portal.DeleteAgentPolicy(ctx, updated.Name, AgentPolicyVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil {
+	if _, err := portal.DeleteAgentPolicy(ctx, updated.Name, AgentPolicyVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil {
 		t.Fatal(err)
 	}
 	if coordination.deleted == nil || coordination.deleted.GetUID() != updated.UID ||
@@ -107,7 +107,7 @@ func TestDirectAgentPolicyDeleteUsesBackgroundPropagation(t *testing.T) {
 		},
 	})
 	portal := NewClient(wrapped)
-	if err := portal.DeleteAgentPolicy(ctx, current.Name, AgentPolicyVersion{UID: current.UID, ResourceVersion: current.ResourceVersion}); err != nil {
+	if _, err := portal.DeleteAgentPolicy(ctx, current.Name, AgentPolicyVersion{UID: current.UID, ResourceVersion: current.ResourceVersion}); err != nil {
 		t.Fatal(err)
 	}
 	if !background {

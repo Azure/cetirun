@@ -486,7 +486,8 @@ PortalChanges()
 `ActorObjectId` and `ActorTenantId` identify a user also when aliases repeat.
 They are empty when the Portal does not verify the user's token. `Fields` names
 the changed fields, never their values. When a request failed after part of its
-change took effect, `AppliedFields` names the fields whose writes took effect.
+change took effect, `AppliedFields` names the fields, or the parts of the
+change, whose writes took effect.
 
 A refused change has the outcome `rejected` and its `ErrorCode`. A request that
 only confirmed the same change of another administrator has the outcome

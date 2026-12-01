@@ -1330,6 +1330,195 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 	}
 }
 
+// A start ends the sign-in that it replaces and saves its own, and a cancel
+// clears or ends the sign-in, before it fences earlier completions. When a
+// step fails after such a write, the answer is an error, and the line keeps
+// the outcome of the answer and names the sign-in as the part of the change
+// that took effect. No line records a completion.
+func TestCopilotLoginPartialEffectsAreAudited(t *testing.T) {
+	const generation = "0a1b2c3d"
+	// send sends a start or a cancel through the audit middleware, and
+	// returns its answer and its line.
+	send := func(t *testing.T, f *loginFixture, method string) (*httptest.ResponseRecorder, auditEntry) {
+		t.Helper()
+		routes := NewAPIMux()
+		routes.HandleChange("POST /api/v1/instances/{name}/copilot/login", AgentChange("agent.copilot_signin.start", NameFromPath), f.h.StartCopilotLogin)
+		routes.HandleChange("DELETE /api/v1/instances/{name}/copilot/login", AgentChange("agent.copilot_signin.cancel", NameFromPath), f.h.CancelCopilotLogin)
+		logs := captureLogs(t)
+		r := httptest.NewRequest(method, "/api/v1/instances/alice-gw/copilot/login", strings.NewReader(`{"uid":"uid-1"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		AuditChanges(routes).ServeHTTP(w, withClaims(r, "alice", "alice", "alice@example.com"))
+		return w, oneAuditEntry(t, logs)
+	}
+	// failFence fails the first read of the token Secret after a write of the
+	// sign-in Secret that written accepts.
+	failFence := func(f *loginFixture, written func(*corev1.Secret) bool) *bool {
+		wrote, failed := false, false
+		note := func(obj client.Object) {
+			if secret, ok := obj.(*corev1.Secret); ok && secret.Name == copilotLoginSecretName && written(secret) {
+				wrote = true
+			}
+		}
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if err := c.Create(ctx, obj, opts...); err != nil {
+					return err
+				}
+				note(obj)
+				return nil
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if err := c.Update(ctx, obj, opts...); err != nil {
+					return err
+				}
+				note(obj)
+				return nil
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if wrote && !failed && key.Name == cetirunv1alpha1.CopilotTokenSecretName {
+					failed = true
+					return errors.New("connection reset by peer")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		return &failed
+	}
+	// failSave fails the first write of the sign-in Secret that saves a new
+	// sign-in.
+	failSave := func(f *loginFixture) *bool {
+		failed := false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if secret, ok := obj.(*corev1.Secret); ok && !failed && secret.Name == copilotLoginSecretName &&
+					string(secret.Data[loginState]) == copilotLoginPending {
+					failed = true
+					return errors.New("connection reset by peer")
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		return &failed
+	}
+	state := func(want string) func(*corev1.Secret) bool {
+		return func(secret *corev1.Secret) bool { return string(secret.Data[loginState]) == want }
+	}
+	check := func(t *testing.T, w *httptest.ResponseRecorder, entry auditEntry, failed bool, action string) {
+		t.Helper()
+		if !failed || w.Code != http.StatusInternalServerError {
+			t.Fatalf("status %d %s, the failure injected %v", w.Code, w.Body.String(), failed)
+		}
+		if entry.Action != action || entry.Outcome != auditFailed || entry.ErrorCode != "internal_error" ||
+			!reflect.DeepEqual(entry.AppliedFields, []string{auditPartSignIn}) {
+			t.Fatalf("unexpected audit line: %s", entry.raw)
+		}
+	}
+	t.Run("a start whose fence fails after it saved the sign-in", func(t *testing.T) {
+		f := newLoginFixture(t)
+		failed := failFence(f, state(copilotLoginPending))
+		w, entry := send(t, f, http.MethodPost)
+		check(t, w, entry, *failed, "agent.copilot_signin.start")
+		// The saved sign-in is pending, and a poll can complete it.
+		if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginPending {
+			t.Fatalf("the sign-in after the start: %+v", resp)
+		}
+	})
+	t.Run("a cancel whose fence fails after it cleared the sign-in", func(t *testing.T) {
+		f := newLoginFixture(t)
+		f.call(http.MethodPost, "alice")
+		failed := failFence(f, state(""))
+		w, entry := send(t, f, http.MethodDelete)
+		check(t, w, entry, *failed, "agent.copilot_signin.cancel")
+		if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginNone {
+			t.Fatalf("the sign-in after the cancel: %+v", resp)
+		}
+	})
+	// committed leaves sign-in 1 committed with generation, past its lease,
+	// and not completed.
+	committed := func(t *testing.T) *loginFixture {
+		t.Helper()
+		f := newLoginFixture(t)
+		f.call(http.MethodPost, "alice")
+		login := f.secret(copilotLoginSecretName)
+		login.Data[loginState] = []byte(copilotLoginCompleting)
+		login.Data[loginCompletingUntil] = []byte(f.clock.Add(copilotLoginLease).Format(time.RFC3339))
+		login.Data[loginGeneration] = []byte(generation)
+		if err := f.fc.Update(context.Background(), login); err != nil {
+			t.Fatal(err)
+		}
+		f.clock = f.clock.Add(copilotLoginLease + time.Second)
+		return f
+	}
+	t.Run("a cancel whose fence fails after it ended a committed sign-in", func(t *testing.T) {
+		f := committed(t)
+		failed := failFence(f, state(copilotLoginEnding))
+		w, entry := send(t, f, http.MethodDelete)
+		check(t, w, entry, *failed, "agent.copilot_signin.cancel")
+		// The sign-in stays ending, with its generation, for a poll to settle.
+		if login := f.secret(copilotLoginSecretName); string(login.Data[loginState]) != copilotLoginEnding ||
+			string(login.Data[loginGeneration]) != generation {
+			t.Fatalf("the sign-in after the cancel: %q %q", login.Data[loginState], login.Data[loginGeneration])
+		}
+	})
+	t.Run("a start whose settlement fails after it ended the sign-in that it replaces", func(t *testing.T) {
+		f := committed(t)
+		failed := failFence(f, state(copilotLoginEnding))
+		w, entry := send(t, f, http.MethodPost)
+		check(t, w, entry, *failed, "agent.copilot_signin.start")
+		// The replaced sign-in stays ending, with its generation, for a poll
+		// to settle; the new one is not saved.
+		if login := f.secret(copilotLoginSecretName); string(login.Data[loginState]) != copilotLoginEnding ||
+			string(login.Data[loginGeneration]) != generation || string(login.Data[loginNumber]) != "1" {
+			t.Fatalf("the sign-in after the start: %q %q %q", login.Data[loginState], login.Data[loginGeneration], login.Data[loginNumber])
+		}
+	})
+	t.Run("a start whose save fails after it ended the sign-in that it replaces", func(t *testing.T) {
+		f := committed(t)
+		failed := failSave(f)
+		w, entry := send(t, f, http.MethodPost)
+		check(t, w, entry, *failed, "agent.copilot_signin.start")
+		// The replaced sign-in ended: its outcome is published, and the new
+		// one is not saved.
+		if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginNone {
+			t.Fatalf("the sign-in after the start: %+v", resp)
+		}
+	})
+	// A start that replaces a sign-in that another step ended, and fails
+	// before it saves its own, changed nothing of its own: its line names
+	// nothing as applied.
+	t.Run("a start whose save fails after it settled a sign-in that another step ended", func(t *testing.T) {
+		f := committed(t)
+		login := f.secret(copilotLoginSecretName)
+		login.Data = endingCopilotLoginData(login.Data, copilotLoginFailed, "The sign-in did not finish. Start it again.")
+		if err := f.fc.Update(context.Background(), login); err != nil {
+			t.Fatal(err)
+		}
+		failed := failSave(f)
+		w, entry := send(t, f, http.MethodPost)
+		if !*failed || w.Code != http.StatusInternalServerError || entry.Outcome != auditFailed || len(entry.AppliedFields) != 0 {
+			t.Fatalf("status %d %s, save failed %v; line %s", w.Code, w.Body.String(), *failed, entry.raw)
+		}
+		// The settlement published the outcome that the other step ended
+		// the sign-in with.
+		if _, resp := f.call(http.MethodGet, "alice"); resp.State != copilotLoginFailed {
+			t.Fatalf("the sign-in after the start: %+v", resp)
+		}
+	})
+	// A start whose fence succeeds names no part as applied.
+	t.Run("a start whose fence succeeds", func(t *testing.T) {
+		f := newLoginFixture(t)
+		w, entry := send(t, f, http.MethodPost)
+		if w.Code != http.StatusOK || entry.Outcome != auditSucceeded || len(entry.AppliedFields) != 0 {
+			t.Fatalf("status %d; line %s", w.Code, entry.raw)
+		}
+	})
+}
+
 // A sign-in being ended keeps its generation, and the browser sees it as
 // pending, until whether it completed is known; only then is the outcome
 // published. Here the sign-in completed, but its replica stopped before

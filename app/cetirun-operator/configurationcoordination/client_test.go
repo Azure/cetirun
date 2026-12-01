@@ -580,6 +580,157 @@ func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
 	assertNoChanges(t, store)
 }
 
+// A deletion that submits its Delete reports it. A second caller that comes
+// while the first caller's deletion is in effect, but before the first caller
+// released its reservation, recovers that deletion: it reports that it did
+// not submit it. The first caller then finds its reservation released, and
+// requires recovery, as for any release that fails.
+func TestClientDeleteReportsWhetherItSubmittedTheDeletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	storage, store, authority, before := coordinationFixture(t)
+	deleted, resume := make(chan struct{}), make(chan struct{})
+	var deletes atomic.Int32
+	writer := interceptor.NewClient(storage, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			if err := c.Delete(ctx, object, opts...); err != nil {
+				return err
+			}
+			// The first deletion takes effect, and its caller stalls before
+			// it observes and releases it.
+			if deletes.Add(1) == 1 {
+				close(deleted)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	})
+	coordinator, err := New(writer, storage, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := coordinator.DeleteWithResult(ctx, before)
+		first <- err
+	}()
+	select {
+	case <-deleted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || result.Submitted {
+		t.Fatalf("the second caller: %+v %v, want a confirmed deletion that it did not submit", result, err)
+	}
+	close(resume)
+	if err := <-first; !IsUnavailable(err) {
+		t.Fatalf("the first caller, whose reservation the second one released: %v", err)
+	}
+	if deletes.Load() != 1 {
+		t.Fatalf("%d deletions of the policy, want 1", deletes.Load())
+	}
+	assertNoChanges(t, store)
+
+	storage, store, authority, before = coordinationFixture(t)
+	coordinator, err = New(storage, storage, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || !result.Submitted {
+		t.Fatalf("a deletion that submits its Delete: %+v %v", result, err)
+	}
+	assertNoChanges(t, store)
+}
+
+// A second caller can also come before the first caller reserved the same
+// deletion: it finds no deletion to recover, and then finds the first
+// caller's reservation when it reserves its own. Once the first caller's
+// Delete is in effect, the second caller only confirms it: it reports that it
+// did not submit the deletion.
+func TestClientDeleteReportsADeletionWhoseReservationItFound(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	storage, store, authority, before := coordinationFixture(t)
+	type callerKey struct{}
+	recovered, deleted, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var deletes, secondReads atomic.Int32
+	coordinated := interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+			if _, ok := object.(*corev1.ConfigMap); !ok || key.Name != authority.Name || ctx.Value(callerKey{}) != "second" {
+				return c.Get(ctx, key, object, opts...)
+			}
+			switch secondReads.Add(1) {
+			case 1:
+				// The read that finds no deletion to recover.
+				defer close(recovered)
+			case 2:
+				// The read that reserves the deletion waits until the first
+				// caller's Delete is in effect.
+				select {
+				case <-deleted:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return c.Get(ctx, key, object, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			if err := c.Delete(ctx, object, opts...); err != nil {
+				return err
+			}
+			// The first caller's deletion takes effect, and it stalls before
+			// it observes and releases it.
+			if deletes.Add(1) == 1 {
+				close(deleted)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	})
+	coordinator, err := New(coordinated, coordinated, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		result Result
+		err    error
+	}
+	second := make(chan outcome, 1)
+	go func() {
+		result, err := coordinator.DeleteWithResult(context.WithValue(ctx, callerKey{}, "second"), before)
+		second <- outcome{result, err}
+	}()
+	select {
+	case <-recovered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := coordinator.DeleteWithResult(context.WithValue(ctx, callerKey{}, "first"), before)
+		first <- err
+	}()
+	if got := <-second; got.err != nil || got.result.Submitted {
+		t.Fatalf("the second caller: %+v %v, want a confirmed deletion that it did not submit", got.result, got.err)
+	}
+	close(resume)
+	if err := <-first; !IsUnavailable(err) {
+		t.Fatalf("the first caller, whose reservation the second one released: %v", err)
+	}
+	if deletes.Load() != 1 || secondReads.Load() < 2 {
+		t.Fatalf("%d deletions of the policy, %d reads of the second caller", deletes.Load(), secondReads.Load())
+	}
+	assertNoChanges(t, store)
+}
+
 func coordinationFixture(t *testing.T) (client.WithWatch, sandboxcoordination.Store, Authority, *api.AgentPolicy) {
 	t.Helper()
 	scheme := runtime.NewScheme()
