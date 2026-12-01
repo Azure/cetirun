@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,16 +30,29 @@ type stubCache struct {
 	installed map[string]bool
 	failure   error
 	informers map[string]*stubInformer
+	// unsynced is handed to the informers that the cache creates.
+	unsynced *atomic.Bool
 }
 
 type stubInformer struct {
 	cache.Informer
 	handlers int
+	// unsynced keeps the registrations of its handlers from reporting that
+	// they have handled the initial list.
+	unsynced *atomic.Bool
 }
+
+// stubRegistration reports a handler as synced unless unsynced is set.
+type stubRegistration struct {
+	toolscache.ResourceEventHandlerRegistration
+	unsynced *atomic.Bool
+}
+
+func (s stubRegistration) HasSynced() bool { return s.unsynced == nil || !s.unsynced.Load() }
 
 func (i *stubInformer) AddEventHandler(toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
 	i.handlers++
-	return nil, nil
+	return stubRegistration{unsynced: i.unsynced}, nil
 }
 
 func (c *stubCache) GetInformer(_ context.Context, object client.Object, _ ...cache.InformerGetOption) (cache.Informer, error) {
@@ -55,7 +69,7 @@ func (c *stubCache) GetInformer(_ context.Context, object client.Object, _ ...ca
 		c.informers = map[string]*stubInformer{}
 	}
 	if c.informers[name] == nil {
-		c.informers[name] = &stubInformer{}
+		c.informers[name] = &stubInformer{unsynced: c.unsynced}
 	}
 	return c.informers[name], nil
 }
@@ -196,5 +210,51 @@ func TestKindsRegisteredAtStartGetNoSnapshotFromTheRetry(t *testing.T) {
 	// The snapshot at start covers them; the retry adds none of its own.
 	if strings.Contains(out.String(), LogTypeSnapshot) {
 		t.Fatalf("the retry wrote a snapshot for kinds registered at start: %s", out.String())
+	}
+}
+
+// The informer hands the objects of its initial list to the handlers after
+// its cache has synced. A snapshot that ran before they were handled would
+// find no records and write no entries, so it waits for the handlers.
+func TestASnapshotWaitsUntilTheHandlersHaveHandledTheInitialList(t *testing.T) {
+	unsynced := &atomic.Bool{}
+	unsynced.Store(true)
+	c := &stubCache{installed: map[string]bool{}, unsynced: unsynced}
+	c.install(LogTypeAgent, LogTypeTeam, LogTypeAgentPolicy, LogTypeSandbox)
+	var out bytes.Buffer
+	r := &Recorder{Writer: NewWriter(&out), Events: EventsNone, Log: logr.Discard()}
+	if err := r.Register(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.Snapshot(context.Background(), c) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the snapshot did not wait for the handlers: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if strings.Contains(syncedOutput(r, &out), LogTypeSnapshot) {
+		t.Fatal("a snapshot before the handlers handled the initial list")
+	}
+	unsynced.Store(false)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no snapshot once the handlers had handled the initial list")
+	}
+	for _, kind := range kinds {
+		if !strings.Contains(syncedOutput(r, &out), `"kind":"`+kind.logType+`"`) {
+			t.Fatalf("no completed %s snapshot", kind.logType)
+		}
+	}
+	// A snapshot whose context ends while it waits stops.
+	unsynced.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.Snapshot(ctx, c); err == nil {
+		t.Fatal("a snapshot whose context ended did not stop")
 	}
 }

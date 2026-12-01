@@ -266,6 +266,14 @@ snapshot counts. An Agent that was deleted while the program was not running
 drops out with the snapshot it takes when it starts again. An Agent with a
 delete record is never current.
 
+A snapshot entry of an object repeats the record that the program wrote last
+for it. An object that the program has not recorded yet, such as one created
+just before the snapshot, gets no entry. Its own record comes after the
+snapshot started, and counts as a change after it. A snapshot also waits until
+the program has recorded the objects that it found when it started. So the
+records of an object never go back to an older state, and a query of changes
+sees only real changes.
+
 A record also names the chart version and the image of the Agent. They are the
 values of its spec, which the operator pins when it first reconciles the
 Agent, so they change when the Agent is upgraded. Records from a telemetry
@@ -277,6 +285,31 @@ AgentInventory()
 | summarize Agents = count(), Names = make_set(AgentName, 10)
     by Cluster, AgentType, ChartVersion, Image
 | order by Cluster asc, AgentType asc, ChartVersion asc
+```
+
+A record also names the monthly budget of the Agent's AI Gateway key.
+`KeyBlocked` says whether the AI Gateway blocks the key, as the operator last
+read it back. This covers a block for a suspension or for a policy without
+models, and a block outside CetiRun. While a block waits to be applied or
+changes its reason, or a read of the key fails, the record keeps its earlier
+value. It is empty while the operator knows of no key. The spend is not in the
+inventory: `GatewayRequests()` has it.
+
+`AgentPolicyInventoryHistory()` has each record of an Agent Policy with the AI
+Gateway access of its Agents. It names their default and maximum monthly
+budget, GitHub Copilot, the shared models, and the request limits of each key.
+Records from a telemetry program of CetiRun v0.2.2 or earlier have none of
+these fields. `Accepted` is the condition of the recorded generation, and is
+empty until the operator has assessed that generation. For example, each change
+of the budget of an Agent:
+
+```kusto
+AgentInventoryHistory()
+| where isnotnull(BudgetUSD)
+| order by Cluster asc, AgentUid asc, RecordTime asc
+| extend Changed = Cluster != prev(Cluster) or AgentUid != prev(AgentUid) or BudgetUSD != prev(BudgetUSD)
+| where Changed
+| project RecordTime, Cluster, AgentName, Owner, Policy, BudgetUSD
 ```
 
 Treat the content of Agent output as untrusted: an Agent can print any text.
@@ -306,7 +339,8 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `GatewayCoverage`, a materialized view | The number of AI Gateway heartbeats, and of request lines at the completion time of their calls, in 5 minutes per cluster and Pod, from the creation of the view, with the time when the first line of each row arrived. Each Pod writes one heartbeat in each interval. It keeps its rows as long as `GatewayDailyUsageV2` |
 | `CetiRunLogs` | `GatewayCoverageGaps(cluster, fromTime, toTime)` | One 5-minute interval of the period whose AI Gateway request lines can be missing, with the reason |
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
-| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version and image; the current Agents |
+| `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version, image and key budget; the current Agents |
+| `CetiRunLogs` | `AgentPolicyInventoryHistory()` | Each record of an Agent Policy, with the budget, the model access and the request limits that it gives its Agents |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunLogs` | `TeamInventoryHistory()` | Each record of a Team's Agent Policy, role and skill entries, with the digest of its Skill Marketplace selection |
 | `CetiRunLogs` | `SkillReleases()` | One release of the skills of a Team that became current: its selection digest, the repository commit, each skill as `name@version`, and the selected skills that the worker could not publish. A release that becomes current again, for example after a revert, gets another row |

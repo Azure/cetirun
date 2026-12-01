@@ -90,7 +90,13 @@ func lines(t *testing.T, out *bytes.Buffer) []Record {
 func TestSnapshotMarksEachCompleteKind(t *testing.T) {
 	var out bytes.Buffer
 	r := recorderFor(&out)
-	c := &listCache{agents: []api.Agent{agentNamed("a"), agentNamed("b")}}
+	a, b := agentNamed("a"), agentNamed("b")
+	// The handlers recorded a and b. The event of c, created just before the
+	// snapshot, is still queued: c gets no entry, and its record follows.
+	r.inventory(kinds[0], &a, ActionUpsert)
+	r.inventory(kinds[0], &b, ActionUpsert)
+	out.Reset()
+	c := &listCache{agents: []api.Agent{a, b, agentNamed("c")}}
 	if err := r.Snapshot(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +104,9 @@ func TestSnapshotMarksEachCompleteKind(t *testing.T) {
 	if len(records) != 4 {
 		t.Fatalf("want 2 Agent entries and 2 completion records, got %d: %s", len(records), out.String())
 	}
-	for _, entry := range records[:2] {
-		if entry.LogType != LogTypeAgent || entry.Action != ActionSnapshot || entry.SnapshotID != "snapshot-1" {
+	for i, entry := range records[:2] {
+		if entry.LogType != LogTypeAgent || entry.Action != ActionSnapshot || entry.SnapshotID != "snapshot-1" ||
+			entry.Agent == nil || entry.Agent.UID != []string{"uid-a", "uid-b"}[i] {
 			t.Fatalf("entry %+v", entry)
 		}
 	}
@@ -147,8 +154,11 @@ func TestAnObjectDeletedDuringASnapshotGetsNoEntryAfterItsDelete(t *testing.T) {
 	var out bytes.Buffer
 	r := recorderFor(&out)
 	agentKind := kinds[0]
-	deleted := agentNamed("gone")
-	c := &listCache{agents: []api.Agent{agentNamed("kept"), deleted}}
+	kept, deleted := agentNamed("kept"), agentNamed("gone")
+	r.inventory(agentKind, &kept, ActionUpsert)
+	r.inventory(agentKind, &deleted, ActionUpsert)
+	out.Reset()
+	c := &listCache{agents: []api.Agent{kept, deleted}}
 	// The list holds the Agent, but its delete arrives before the entries are written.
 	c.during = func() { r.inventory(agentKind, &deleted, ActionDelete) }
 	if err := r.Snapshot(context.Background(), c); err != nil {
@@ -173,6 +183,97 @@ func TestAnObjectDeletedDuringASnapshotGetsNoEntryAfterItsDelete(t *testing.T) {
 	// After the snapshot, deletes are no longer collected.
 	if r.deleted != nil {
 		t.Fatal("deleted UIDs kept after the snapshot")
+	}
+}
+
+func TestASnapshotEntryNeverFollowsANewerRecordWithAnOlderObject(t *testing.T) {
+	var out bytes.Buffer
+	r := recorderFor(&out)
+	agentKind := kinds[0]
+	budget := func(value string) *api.Agent {
+		agent := agentNamed("a")
+		agent.Status.AIGateway = &api.AIGatewayStatus{BudgetUSD: value}
+		return &agent
+	}
+	r.inventory(agentKind, budget("10"), ActionUpsert)
+	// The list holds the Agent with a budget of 10, and the watch delivers its
+	// update to 20 before the snapshot writes the entry.
+	c := &listCache{agents: []api.Agent{*budget("10")}}
+	c.during = func() { r.inventory(agentKind, budget("20"), ActionUpsert) }
+	if err := r.Snapshot(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	// A later return to 10 is a change.
+	r.inventory(agentKind, budget("10"), ActionUpsert)
+	var got []string
+	for _, record := range lines(t, &out) {
+		if record.Agent != nil {
+			got = append(got, record.Action+" "+record.Agent.BudgetUSD)
+		}
+	}
+	if want := "upsert 10,upsert 20,snapshot 20,upsert 10"; strings.Join(got, ",") != want {
+		t.Fatalf("records = %v, want %s", got, want)
+	}
+}
+
+// The informer updates its cache before it hands the events to the handlers.
+// When this program starts, or for an Agent created just before a snapshot,
+// the list can hold a newer state than any record, while the events of the
+// older states are still queued. An object without a record gets no entry, so
+// the queued events write its history in order. An event handled during the
+// list gives the object a record, which its entry repeats.
+func TestASnapshotWritesNoEntryForAnObjectWhoseEventsAreQueued(t *testing.T) {
+	agentKind := kinds[0]
+	budget := func(value string) *api.Agent {
+		agent := agentNamed("a")
+		agent.Status.AIGateway = &api.AIGatewayStatus{BudgetUSD: value}
+		return &agent
+	}
+	for _, tc := range []struct {
+		name          string
+		handledDuring bool
+		want          string
+		objects       int
+	}{
+		{name: "no event handled before the entry", want: "upsert 10,upsert 20"},
+		{name: "the first event handled during the list", handledDuring: true, want: "upsert 10,snapshot 10,upsert 20", objects: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := recorderFor(&out)
+			queued := []*api.Agent{budget("10"), budget("20")}
+			c := &listCache{agents: []api.Agent{*budget("20")}}
+			if tc.handledDuring {
+				c.during = func() {
+					if len(queued) == 2 {
+						r.inventory(agentKind, queued[0], ActionUpsert)
+						queued = queued[1:]
+					}
+				}
+			}
+			if err := r.Snapshot(context.Background(), c); err != nil {
+				t.Fatal(err)
+			}
+			for _, agent := range queued {
+				r.inventory(agentKind, agent, ActionUpsert)
+			}
+			var got []string
+			objects := -1
+			for _, record := range lines(t, &out) {
+				if record.Agent != nil {
+					got = append(got, record.Action+" "+record.Agent.BudgetUSD)
+				}
+				if record.Snapshot != nil && record.Snapshot.Kind == LogTypeAgent {
+					objects = record.Snapshot.Objects
+				}
+			}
+			if strings.Join(got, ",") != tc.want {
+				t.Fatalf("records = %v, want %s", got, tc.want)
+			}
+			if objects != tc.objects {
+				t.Fatalf("the completion record counts %d Agents, want %d", objects, tc.objects)
+			}
+		})
 	}
 }
 
