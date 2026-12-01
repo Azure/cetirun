@@ -1,0 +1,409 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
+	"github.com/Azure/CetiRun/app/internal/registryauth"
+	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+// A step can fail after writes of the request took effect. The line keeps the
+// status and the error code of the answer. When the whole change took effect,
+// its outcome is succeeded. When only part of it did, the line keeps the
+// outcome of the answer and names the fields whose writes took effect. An
+// error that says nothing took effect adds nothing.
+func TestAuditWritesRecordWhatTookEffectBeforeAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		outcome string
+		applied []string
+	}{
+		{"the whole change", &kube.AppliedError{Err: kube.ErrInstanceChanged}, auditSucceeded, []string{}},
+		{"part of the change", &kube.AppliedError{Err: kube.ErrInstanceChanged, Fields: []string{kube.FieldTailscaleAuthKey, kube.FieldGatewayToken}},
+			"rejected", []string{kube.FieldGatewayToken, kube.FieldTailscaleAuthKey}},
+		{"nothing", kube.ErrInstanceChanged, "rejected", []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			server := audited(ownerClaims(), func(routes *APIMux) {
+				routes.HandleChange("PATCH /api/v1/instances/{name}", AgentChange("agent.update", NameFromPath), func(w http.ResponseWriter, r *http.Request) {
+					auditWrites(r, tc.err)
+					writeManagementError(w, tc.err)
+				})
+			})
+			if w := serveAudited(server, http.MethodPatch, "/api/v1/instances/alice", `{}`); w.Code != http.StatusConflict {
+				t.Fatalf("status %d", w.Code)
+			}
+			entry := oneAuditEntry(t, logs)
+			if entry.Status != http.StatusConflict || entry.ErrorCode != "instance_changed" || entry.Outcome != tc.outcome ||
+				!reflect.DeepEqual(entry.AppliedFields, tc.applied) {
+				t.Fatalf("unexpected audit line: %s", entry.raw)
+			}
+		})
+	}
+}
+
+// An owner update writes the gateway token to its Secret before it writes the
+// Agent. When the Agent changed meanwhile, the answer is 409, and the line
+// names the field whose Secret was written, but not its value.
+func TestAuditOwnerUpdateNamesTheSecretWrittenBeforeAConflict(t *testing.T) {
+	instance := sampleInstance()
+	instance.Annotations = map[string]string{api.AnnotationOwnerTenantID: managementTenant, api.AnnotationOwnerObjectID: managementOwner}
+	storage := newGatewayFakeClient(instance).(client.WithWatch)
+	current := &api.Agent{}
+	if err := storage.Get(context.Background(), client.ObjectKeyFromObject(instance), current); err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	h := customManagementHandler()
+	h.Kube = kube.NewClient(interceptor.NewClient(storage, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := c.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			// Another writer changes the Agent once the Secret is written.
+			if secret, ok := obj.(*corev1.Secret); ok && secret.Name == "gateway-token" && !changed {
+				changed = true
+				agent := &api.Agent{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(instance), agent); err != nil {
+					return err
+				}
+				agent.Labels = map[string]string{"example.com/writer": "other"}
+				return c.Update(ctx, agent)
+			}
+			return nil
+		},
+	}))
+	logs := captureLogs(t)
+	server := audited(ownerClaims(), func(routes *APIMux) {
+		routes.HandleChange("PATCH /api/v1/instances/{name}", AgentChange("agent.update", NameFromPath), h.UpdateInstanceByName)
+	})
+	w := serveAudited(server, http.MethodPatch, "/api/v1/instances/alice",
+		`{"uid":"agent-alice","resourceVersion":"`+current.ResourceVersion+`","gatewayToken":"synthetic-gateway-token"}`)
+	if w.Code != http.StatusConflict || !changed {
+		t.Fatalf("update: %d %s", w.Code, w.Body.String())
+	}
+	entry := oneAuditEntry(t, logs)
+	if entry.Action != "agent.update" || entry.Outcome != "rejected" || entry.ErrorCode != "instance_changed" ||
+		!reflect.DeepEqual(entry.Fields, []string{kube.FieldGatewayToken}) ||
+		!reflect.DeepEqual(entry.AppliedFields, []string{kube.FieldGatewayToken}) {
+		t.Fatalf("unexpected audit line: %s", entry.raw)
+	}
+	if strings.Contains(entry.raw, "synthetic-gateway-token") {
+		t.Fatalf("the audit line holds the token: %s", entry.raw)
+	}
+}
+
+// A create with a gateway token writes its Secret before the Agent. When the
+// namespace cannot be bound to the Agent that was created, the line records
+// the creation, with the error of the answer. When the Agent create fails,
+// the line keeps the outcome of the answer and names the written Secret.
+func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
+	const body = `{"instanceName":"research","agent":{"type":"hermes"},"team":"aks","gatewayToken":"synthetic-gateway-token"}`
+	for _, tc := range []struct {
+		name    string
+		funcs   interceptor.Funcs
+		outcome string
+		uid     string
+		applied []string
+	}{
+		{"the namespace cannot be bound", interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok {
+					return errors.New("synthetic bind failure")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, auditSucceeded, "uid-alice-research", []string{}},
+		{"the Agent create fails", interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*api.Agent); ok {
+					return errors.New("synthetic create failure")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}, "failed", "", []string{kube.FieldGatewayToken}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := fake.NewClientBuilder().WithScheme(newScheme()).WithStatusSubresource(&api.Agent{}).
+				WithObjects(gatewayTeam("aks"), catalogConfigMap("gpt-6", "gpt-6-astra")).
+				WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if review, ok := obj.(*authorizationv1.SubjectAccessReview); ok {
+						review.Status.Denied = true
+						return nil
+					}
+					if obj.GetUID() == "" {
+						obj.SetUID(types.UID("uid-" + obj.GetName()))
+					}
+					return c.Create(ctx, obj, opts...)
+				}}).Build()
+			h := &InstanceHandler{Kube: kube.NewClient(interceptor.NewClient(storage, tc.funcs)), Config: config.Config{MaxInstancesPerUser: 1,
+				PortalOrigin: "https://portal.example.com", AIGatewayEnabled: true, AIGatewayCatalogNamespace: "cetirun-system"}}
+			routes := NewAPIMux()
+			routes.HandleChange("POST /api/v1/instances", AgentChange("agent.create", NameFromHandler), h.CreateInstance)
+			logs := captureLogs(t)
+			w := httptest.NewRecorder()
+			AuditChanges(routes).ServeHTTP(w, registryRequest(http.MethodPost, body, nil))
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("create: %d %s", w.Code, w.Body.String())
+			}
+			entry := oneAuditEntry(t, logs)
+			if entry.Action != "agent.create" || entry.Outcome != tc.outcome || entry.Status != http.StatusInternalServerError ||
+				entry.ErrorCode != "internal_error" || entry.Target.UID != tc.uid || !reflect.DeepEqual(entry.AppliedFields, tc.applied) {
+				t.Fatalf("unexpected audit line: %s", entry.raw)
+			}
+			if strings.Contains(entry.raw, "synthetic-gateway-token") {
+				t.Fatalf("the audit line holds the token: %s", entry.raw)
+			}
+		})
+	}
+}
+
+// A PUT of registry credentials saves them, and then reads the Agent's
+// registry intent once more. When another operation changed it meanwhile,
+// the answer is 409. The line records saved credentials as a change that took
+// effect, but not a save that reported an error.
+func TestAuditRegistryPutWhoseAgentChangedAfterTheSave(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		saved   bool
+		outcome string
+	}{
+		{"the save took effect", true, auditSucceeded},
+		{"the save reported an error", false, "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failing := false
+			h, c := registryHandler(t, &failing)
+			agent := createdRegistryInstance(t, h)
+			changed := false
+			h.Kube = kube.NewClient(interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					secret, ok := obj.(*corev1.Secret)
+					if !ok || secret.Type != corev1.SecretTypeDockerConfigJson || changed {
+						return c.Update(ctx, obj, opts...)
+					}
+					if tc.saved {
+						if err := c.Update(ctx, obj, opts...); err != nil {
+							return err
+						}
+					}
+					changed = true
+					if err := changeRegistryOperation(ctx, c, agent); err != nil {
+						return err
+					}
+					if !tc.saved {
+						return errors.New("connection reset by peer")
+					}
+					return nil
+				},
+			}))
+			routes := NewAPIMux()
+			routes.HandleChange("PUT /api/v1/instances/{name}/registry-auth", AgentChange("agent.registry_auth.put", NameFromPath), h.PutRegistryAuth)
+			logs := captureLogs(t)
+			r := registryRequest(http.MethodPut, `{"username":"next-user","password":"next-synthetic-token"}`, agent)
+			r.URL.Path = "/api/v1/instances/" + agent.Name + "/registry-auth"
+			w := httptest.NewRecorder()
+			AuditChanges(routes).ServeHTTP(w, r)
+			if w.Code != http.StatusConflict || !changed {
+				t.Fatalf("put: %d %s", w.Code, w.Body.String())
+			}
+			entry := oneAuditEntry(t, logs)
+			if entry.Action != "agent.registry_auth.put" || entry.Outcome != tc.outcome || entry.Status != http.StatusConflict ||
+				entry.ErrorCode != "instance_changed" || len(entry.AppliedFields) != 0 {
+				t.Fatalf("unexpected audit line: %s", entry.raw)
+			}
+		})
+	}
+}
+
+// changeRegistryOperation makes another registry operation the Agent's
+// current one, as a newer request does.
+func changeRegistryOperation(ctx context.Context, c client.Client, agent *api.Agent) error {
+	current := &api.Agent{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(agent), current); err != nil {
+		return err
+	}
+	current.Annotations[registryauth.Operation] = "synthetic-other-operation"
+	return c.Update(ctx, current)
+}
+
+// A create retry saves the credentials of the Agent that the first request
+// created. When the Agent's registry intent changes after the save, the
+// answer is 409, and the retry's line records the saved credentials as a
+// change that took effect.
+func TestAuditCreateRetryWhoseAgentChangedAfterTheSave(t *testing.T) {
+	failing := true
+	h, c := registryHandler(t, &failing)
+	w := httptest.NewRecorder()
+	h.CreateInstance(w, registryRequest(http.MethodPost, registryCreateBody, nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	agent, err := h.Kube.GetInstanceByName(context.Background(), "alice-research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing = false
+	changed := false
+	h.Kube = kube.NewClient(interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := c.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if secret, ok := obj.(*corev1.Secret); ok && secret.Type == corev1.SecretTypeDockerConfigJson && !changed {
+				changed = true
+				return changeRegistryOperation(ctx, c, agent)
+			}
+			return nil
+		},
+	}))
+	routes := NewAPIMux()
+	routes.HandleChange("POST /api/v1/instances", AgentChange("agent.create", NameFromHandler), h.CreateInstance)
+	logs := captureLogs(t)
+	w = httptest.NewRecorder()
+	AuditChanges(routes).ServeHTTP(w, registryRequest(http.MethodPost, registryCreateBody, nil))
+	if w.Code != http.StatusConflict || !changed {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	entry := oneAuditEntry(t, logs)
+	if entry.Action != auditCreateRetried || entry.Outcome != auditSucceeded || entry.Status != http.StatusConflict ||
+		entry.ErrorCode != "instance_changed" || entry.Target.UID != string(agent.UID) {
+		t.Fatalf("unexpected audit line: %s", entry.raw)
+	}
+}
+
+// appliedCoordination confirms an update once it has written it.
+type appliedCoordination struct {
+	storage   client.Client
+	confirmed bool
+}
+
+func (c *appliedCoordination) RecoverUpdate(context.Context, client.Object, client.Object) error {
+	return nil
+}
+
+func (c *appliedCoordination) Update(ctx context.Context, _, after client.Object) error {
+	if err := c.storage.Update(ctx, after); err != nil {
+		return err
+	}
+	c.confirmed = true
+	return nil
+}
+
+func (c *appliedCoordination) Delete(ctx context.Context, object client.Object) error {
+	return c.storage.Delete(ctx, object)
+}
+
+// A coordinated update of a Team, a Sandbox, or an Agent Policy that the
+// coordinator confirmed took effect, also when the read of the updated object
+// fails afterwards. The line has the outcome succeeded, with the status and
+// the error code of the answer.
+func TestAuditConfirmedConfigurationUpdateWhoseReadFails(t *testing.T) {
+	scratch := adminSandboxFixture()
+	scratch.Storage.Scratch.SizeLimit = resource.MustParse("2Gi")
+	policy := validPolicyRequest()
+	policy.Name = ""
+	policy.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+	for _, tc := range []struct {
+		kind, route, path string
+		target            client.Object
+		change            func(storage client.Client, portal *kube.Client) (http.HandlerFunc, Change, any)
+	}{
+		{"Team", "PUT /api/v1/admin/teams/{name}", "/api/v1/admin/teams/aks", &api.Team{},
+			func(storage client.Client, portal *kube.Client) (http.HandlerFunc, Change, any) {
+				team := &api.Team{}
+				if err := storage.Get(context.Background(), client.ObjectKey{Name: "aks"}, team); err != nil {
+					t.Fatal(err)
+				}
+				return (&AdminTeamHandler{Kube: portal}).UpdateTeam, TeamChange("admin.team.update", NameFromPath),
+					TeamUpsertRequest{Role: "new", UID: string(team.UID), ResourceVersion: team.ResourceVersion,
+						AgentPolicyRef: "standard-policy", SandboxRefs: []string{"standard"}, DefaultSandboxRef: "standard"}
+			}},
+		{"Sandbox", "PUT /api/v1/admin/sandboxes/{name}", "/api/v1/admin/sandboxes/example", &api.Sandbox{},
+			func(storage client.Client, portal *kube.Client) (http.HandlerFunc, Change, any) {
+				box := &api.Sandbox{}
+				if err := storage.Get(context.Background(), client.ObjectKey{Name: "example"}, box); err != nil {
+					t.Fatal(err)
+				}
+				return (&AdminSandboxHandler{Kube: portal}).UpdateSandbox, SandboxChange("admin.sandbox.update", NameFromPath),
+					SandboxUpsertRequest{Name: box.Name, UID: string(box.UID), ResourceVersion: box.ResourceVersion, SandboxSpec: scratch}
+			}},
+		{"AgentPolicy", "PUT /api/v1/admin/policies/{name}", "/api/v1/admin/policies/standard", &api.AgentPolicy{},
+			func(storage client.Client, portal *kube.Client) (http.HandlerFunc, Change, any) {
+				current := &api.AgentPolicy{}
+				if err := storage.Get(context.Background(), client.ObjectKey{Name: "standard"}, current); err != nil {
+					t.Fatal(err)
+				}
+				req := policy
+				req.UID, req.ResourceVersion = string(current.UID), current.ResourceVersion
+				return (&AdminPolicyHandler{Kube: portal}).UpdatePolicy, AgentPolicyChange("admin.policy.update", NameFromPath), req
+			}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			storage := newFakeClient(
+				&api.Team{ObjectMeta: metav1.ObjectMeta{Name: "aks", UID: "uid-aks"}, Spec: api.TeamSpec{MemberContext: api.TeamContextSpec{Role: "old"}}},
+				&api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard-policy", UID: "uid-standard-policy"},
+					Spec: api.AgentPolicySpec{Skills: api.AgentPolicySkills{Allowed: []string{"npm:@scope/skill"}}}},
+				&api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "uid-standard"}, Spec: toAgentPolicySpec(validPolicyRequest())},
+				&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "uid-standard-sandbox"}},
+				&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "uid-example"}, Spec: adminSandboxFixture()},
+			).(client.WithWatch)
+			coordination := &appliedCoordination{storage: storage}
+			targetType := reflect.TypeOf(tc.target)
+			portal := kube.NewClient(interceptor.NewClient(storage, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if coordination.confirmed && reflect.TypeOf(obj) == targetType {
+						return errors.New("synthetic read failure")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}))
+			portal.SetConfigurationCoordination(coordination)
+			serve, change, req := tc.change(storage, portal)
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := audited(auth.Claims{Alias: "administrator", IsAdmin: true}, func(routes *APIMux) {
+				routes.HandleChange(tc.route, change, serve)
+			})
+			logs := captureLogs(t)
+			r := httptest.NewRequest(http.MethodPut, tc.path, bytes.NewReader(raw))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, r)
+			if !coordination.confirmed || w.Code < http.StatusInternalServerError {
+				t.Fatalf("update: confirmed %v, %d %s", coordination.confirmed, w.Code, w.Body.String())
+			}
+			entry := oneAuditEntry(t, logs)
+			if entry.Outcome != auditSucceeded || entry.Status != w.Code || entry.ErrorCode == "" || len(entry.Fields) == 0 ||
+				len(entry.AppliedFields) != 0 || entry.Target.Kind != tc.kind {
+				t.Fatalf("unexpected audit line: %s", entry.raw)
+			}
+		})
+	}
+}

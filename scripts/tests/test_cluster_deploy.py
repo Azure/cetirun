@@ -638,6 +638,11 @@ class AdxScriptTests(unittest.TestCase):
         self.assertIn("\t\tid = copilotCompletionAuditID(string(instance.UID), generation, outcome)\n", audit)
         self.assertIn("AuditId = tostring(Body['audit_id'])", query)
         self.assertIn("| summarize arg_min(Timestamp, *) by Cluster, AuditId\n", query)
+        # The fields whose writes took effect before a request failed, under the key
+        # that the Portal writes.
+        self.assertIn('"applied_fields", auditNames(line.appliedFields),', audit)
+        self.assertIn("AppliedFields = Body['applied_fields']", query)
+        self.assertRegex(query, r"\| project Timestamp, [^|]*\bFields, AppliedFields, Status, Outcome, ErrorCode\s*\}")
         # In the script that creates the Platform table, which the function reads.
         self.assertIn("Platform", created_tables("cetirun-logs.kql"))
 

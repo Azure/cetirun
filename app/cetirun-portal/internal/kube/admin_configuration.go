@@ -61,7 +61,11 @@ func (c *Client) updateConfiguration(ctx context.Context, before, after client.O
 		if err := c.configurationCoordination.Update(ctx, before, after); err != nil {
 			return fmt.Errorf("coordinate configuration update: %w", err)
 		}
-		return c.client.Get(ctx, client.ObjectKeyFromObject(after), after)
+		if err := c.client.Get(ctx, client.ObjectKeyFromObject(after), after); err != nil {
+			// The coordinator confirmed the update; only the read failed.
+			return &AppliedError{Err: fmt.Errorf("read coordinated configuration update: %w", err)}
+		}
+		return nil
 	}
 	return c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
 }

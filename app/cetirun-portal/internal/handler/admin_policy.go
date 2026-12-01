@@ -761,6 +761,8 @@ func (h *AdminPolicyHandler) UpdatePolicy(w http.ResponseWriter, r *http.Request
 	updated, changed, err := h.Kube.UpdateAgentPolicySpecChanges(r.Context(), name, desired, version)
 	auditFields(r, changed...)
 	if err != nil {
+		// A confirmed coordinated update whose read failed took effect.
+		auditWrites(r, err)
 		if writeCompatibilityError(w, err) {
 			return
 		}

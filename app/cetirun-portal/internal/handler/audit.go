@@ -256,6 +256,9 @@ type auditRecord struct {
 	// applied: the change took effect before a later step of the request
 	// failed.
 	applied bool
+	// appliedFields are the fields whose writes took effect before the
+	// request failed, when only part of its change did.
+	appliedFields []string
 }
 
 func auditRecordOf(r *http.Request) *auditRecord {
@@ -310,6 +313,26 @@ func auditAction(r *http.Request, action string) {
 		record.mu.Lock()
 		defer record.mu.Unlock()
 		record.action = action
+	}
+}
+
+// auditWrites records what err says took effect before the request failed,
+// as kube.AppliedError reports it: the fields whose writes took effect, or
+// else the change of the request. The line keeps the status and the error
+// code of the answer. An error that says nothing took effect records nothing.
+func auditWrites(r *http.Request, err error) {
+	fields, ok := kube.Applied(err)
+	if !ok {
+		return
+	}
+	if len(fields) == 0 {
+		auditApplied(r)
+		return
+	}
+	if record := auditRecordOf(r); record != nil {
+		record.mu.Lock()
+		defer record.mu.Unlock()
+		record.appliedFields = append(record.appliedFields, fields...)
 	}
 }
 
@@ -376,6 +399,7 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 		action = record.action
 	}
 	applied := record.applied
+	appliedFields := record.appliedFields
 	record.mu.Unlock()
 
 	status := response.status
@@ -396,7 +420,7 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 		outcome = auditSucceeded
 	}
 	writeAuditLine(r.Context(), auditLine{action: action, route: matched.Pattern, target: target,
-		fields: fields, status: status, outcome: outcome, errorCode: code})
+		fields: fields, appliedFields: appliedFields, status: status, outcome: outcome, errorCode: code})
 }
 
 // match returns the change route of a request, and the request as that route
@@ -531,9 +555,24 @@ type auditLine struct {
 	action, route string
 	target        auditObject
 	fields        []string
+	// appliedFields are the fields whose writes took effect before the
+	// request failed, when only part of its change did.
+	appliedFields []string
 	status        int
 	outcome       string
 	errorCode     string
+}
+
+// auditNames returns names sorted, once each, cut to the length and the
+// number that a line keeps.
+func auditNames(names []string) []string {
+	kept := []string{}
+	for _, name := range slices.Compact(slices.Sorted(slices.Values(names))) {
+		if len(kept) < 64 {
+			kept = append(kept, agenttools.AuditText(name, 128))
+		}
+	}
+	return kept
 }
 
 // writeAuditLine writes the audit line of a change. The actor is the
@@ -546,12 +585,6 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 	if line.target.kind == auditAgent && line.target.name != "" {
 		// An Agent is cluster-scoped; its workload runs in this namespace.
 		namespace = kube.InstanceNamespace(line.target.name)
-	}
-	fields := []string{}
-	for _, field := range slices.Compact(slices.Sorted(slices.Values(line.fields))) {
-		if len(fields) < 64 {
-			fields = append(fields, agenttools.AuditText(field, 128))
-		}
 	}
 	id := line.id
 	if id == "" {
@@ -572,7 +605,8 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 			"name", agenttools.AuditText(line.target.name, 253),
 			"namespace", agenttools.AuditText(namespace, 253),
 			"uid", agenttools.AuditText(line.target.uid, 128)),
-		"fields", fields,
+		"fields", auditNames(line.fields),
+		"applied_fields", auditNames(line.appliedFields),
 		"status", line.status,
 		"outcome", line.outcome,
 		"error_code", line.errorCode)
@@ -582,12 +616,11 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 // completed: with outcome succeeded, or unknown when the poll that completed
 // it could not read back whether its completion took effect. A request that
 // settles a sign-in and finds it completed writes the line with outcome
-// succeeded, also when it cannot publish that outcome, and so does a start
-// that replaces a sign-in whose outcome no request settled: no later request
-// would find the completion. More than one request can therefore find the
-// same completion. Their lines have the same audit ID, from the Agent, the
-// sign-in's generation and the outcome, and PortalChanges() keeps a line of
-// an ID once.
+// succeeded, also when it cannot publish that outcome: a poll, a cancel, or a
+// start that replaces a sign-in whose outcome no request settled. More than
+// one request can therefore find the same completion. Their lines have the
+// same audit ID, from the Agent, the sign-in's generation and the outcome, and
+// PortalChanges() keeps a line of an ID once.
 func auditCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, generation, outcome string) {
 	id := ""
 	if generation != "" {

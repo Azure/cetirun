@@ -213,7 +213,9 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 	ns := fmt.Sprintf("cetirun-%s", instanceName)
 	var createdNamespace *corev1.Namespace
 
-	// Pre-create secrets if provided.
+	// Pre-create secrets if provided. Once one is written, a failure after it
+	// names it as written.
+	written := []string{}
 	if gatewayToken != "" || tailscaleAuthKey != "" {
 		var err error
 		createdNamespace, err = c.createNamespace(ctx, ns, alias)
@@ -227,13 +229,15 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 		}); err != nil {
 			return nil, fmt.Errorf("create gateway-token secret: %w", err)
 		}
+		written = append(written, FieldGatewayToken)
 	}
 	if tailscaleAuthKey != "" {
 		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
 			"TAILSCALE_AUTH_KEY": []byte(tailscaleAuthKey),
 		}); err != nil {
-			return nil, fmt.Errorf("create tailscale-auth secret: %w", err)
+			return nil, appliedIn(fmt.Errorf("create tailscale-auth secret: %w", err), written)
 		}
+		written = append(written, FieldTailscaleAuthKey)
 	}
 
 	instance := &cetirunv1alpha1.Agent{
@@ -279,11 +283,12 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 		instance.Spec.ModelAccess = optional[0].ModelAccess.DeepCopy()
 	}
 	if err := c.client.Create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, err
+		return nil, appliedIn(err, written)
 	}
 	if createdNamespace != nil {
 		if err := c.bindCreatedNamespace(ctx, createdNamespace, instance); err != nil {
-			return nil, fmt.Errorf("Agent created but namespace ownership could not be recorded; cleanup requires recovery: %w", err)
+			// The Agent exists: the caller gets it with the error.
+			return instance, &AppliedError{Err: fmt.Errorf("Agent created but namespace ownership could not be recorded; cleanup requires recovery: %w", err)}
 		}
 	}
 	return instance, nil
@@ -466,6 +471,8 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 	alias := existing.Spec.User.Alias
 	ns := fmt.Sprintf("cetirun-%s", instanceName)
 	secretsUpdated := false
+	// Once a Secret is written, a failure after it names it as written.
+	written := []string{}
 
 	if opts.GatewayToken != nil && *opts.GatewayToken != "" {
 		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
@@ -477,17 +484,19 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 			return nil, fmt.Errorf("update gateway-token secret: %w", err)
 		}
 		secretsUpdated = true
+		written = append(written, FieldGatewayToken)
 	}
 	if opts.TailscaleAuthKey != nil && *opts.TailscaleAuthKey != "" {
 		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
-			return nil, fmt.Errorf("ensure namespace %s: %w", ns, err)
+			return nil, appliedIn(fmt.Errorf("ensure namespace %s: %w", ns, err), written)
 		}
 		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
 			"TAILSCALE_AUTH_KEY": []byte(*opts.TailscaleAuthKey),
 		}); err != nil {
-			return nil, fmt.Errorf("update tailscale-auth secret: %w", err)
+			return nil, appliedIn(fmt.Errorf("update tailscale-auth secret: %w", err), written)
 		}
 		secretsUpdated = true
+		written = append(written, FieldTailscaleAuthKey)
 	}
 
 	var result *cetirunv1alpha1.Agent
@@ -558,7 +567,7 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, appliedIn(err, written)
 	}
 	return result, nil
 }
@@ -962,7 +971,8 @@ func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, 
 		}
 		updated, err := c.GetAgentPolicy(ctx, name)
 		if err != nil {
-			return nil, changed, fmt.Errorf("read coordinated agent policy update: %w", err)
+			// The coordinator confirmed the update; only the read failed.
+			return nil, changed, &AppliedError{Err: fmt.Errorf("read coordinated agent policy update: %w", err)}
 		}
 		return updated, changed, nil
 	}

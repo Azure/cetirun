@@ -1182,8 +1182,8 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		}
 	})
 	// A start can replace a committed sign-in whose outcome no request
-	// settled: past its lease, or being ended. Once it has fenced that
-	// sign-in, it writes the line of its completion, and none for a sign-in
+	// settled: past its lease, or being ended. It settles that sign-in
+	// first, and writes the line of its completion, but none for a sign-in
 	// that did not complete.
 	uncomplete := func(t *testing.T, f *loginFixture) {
 		t.Helper()
@@ -1216,8 +1216,8 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		}
 	}
 	// The replica of the replaced sign-in completes it just before the start
-	// fences it: the start reads the token Secret only after the fence, and
-	// finds the completion.
+	// fences it: the fence conflicts with the completion, and its retry finds
+	// it.
 	t.Run("a start during which the replaced sign-in completes", func(t *testing.T) {
 		f, logs := setup(t, copilotLoginCompleting)
 		uncomplete(t, f)
@@ -1246,6 +1246,65 @@ func TestCopilotLoginCompletionFoundWhenSettledIsAuditedOnce(t *testing.T) {
 		}
 		if n := completions(t, logs); n != 1 {
 			t.Fatalf("%d completions, want 1: %s", n, logs.String())
+		}
+	})
+	// failTokenRead fails the first read of the token Secret after a write
+	// of the sign-in Secret in state, as a transient error does.
+	failTokenRead := func(f *loginFixture, state string) *bool {
+		written, failed := false, false
+		wrapped := interceptor.NewClient(f.fc.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if err := c.Update(ctx, obj, opts...); err != nil {
+					return err
+				}
+				if secret, ok := obj.(*corev1.Secret); ok && secret.Name == copilotLoginSecretName && string(secret.Data[loginState]) == state {
+					written = true
+				}
+				return nil
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if written && !failed && key.Name == cetirunv1alpha1.CopilotTokenSecretName {
+					failed = true
+					return errors.New("connection reset by peer")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		f.fc = wrapped
+		f.h.Kube = kube.NewClient(wrapped)
+		return &failed
+	}
+	// The start cannot read whether the sign-in it replaces completed: it
+	// answers an error, and the sign-in stays ending, with its generation,
+	// until a poll settles it and writes the line of the completion.
+	t.Run("a start that cannot settle the sign-in it replaces", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginCompleting)
+		failed := failTokenRead(f, copilotLoginEnding)
+		if w, _ := f.call(http.MethodPost, "alice"); w.Code != http.StatusInternalServerError || !*failed {
+			t.Fatalf("the new start: status %d %s", w.Code, w.Body.String())
+		}
+		login := f.secret(copilotLoginSecretName)
+		if string(login.Data[loginState]) != copilotLoginEnding || string(login.Data[loginGeneration]) != generation {
+			t.Fatalf("the replaced sign-in must stay ending with its generation: %q %q", login.Data[loginState], login.Data[loginGeneration])
+		}
+		if n := completions(t, logs); n != 0 {
+			t.Fatalf("%d completions before the poll, want 0: %s", n, logs.String())
+		}
+		poll(t, f, copilotLoginSucceeded)
+		if n := completions(t, logs); n != 1 {
+			t.Fatalf("%d completions after the poll, want 1: %s", n, logs.String())
+		}
+	})
+	// The start settles the sign-in it replaces before it replaces it, so a
+	// failure of its own fence afterwards loses no completion.
+	t.Run("a start whose fence fails after it settled the sign-in it replaces", func(t *testing.T) {
+		f, logs := setup(t, copilotLoginCompleting)
+		failed := failTokenRead(f, copilotLoginPending)
+		if w, _ := f.call(http.MethodPost, "alice"); w.Code != http.StatusInternalServerError || !*failed {
+			t.Fatalf("the new start: status %d %s", w.Code, w.Body.String())
+		}
+		if n, lines := completions(t, logs), len(auditEntries(t, logs)); n != 1 || lines != 1 {
+			t.Fatalf("%d completions in %d lines, want one: %s", n, lines, logs.String())
 		}
 	})
 	// A cancel that settles a completed sign-in answers

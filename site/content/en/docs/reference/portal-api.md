@@ -85,8 +85,9 @@ its line, with the same `audit_id`.
 | `route` | The route of the request, for example `PATCH /api/v1/instances/{name}` |
 | `target` | `kind`, `name`, `namespace`, and `uid` of the object, when the request names them. For an Agent, `namespace` is the namespace of its workload, `cetirun-<name>` |
 | `fields` | The names of the fields that the request sets or changes |
+| `applied_fields` | The names of the fields whose writes took effect before the request failed, when only part of its change took effect. Empty otherwise |
 | `status` | The HTTP status of the response |
-| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A create whose Agent exists before a later step fails has `succeeded`, with the status and the error code of that step |
+| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A change that took effect before a later step failed has `succeeded`, with the status and the error code of that step |
 | `error_code` | The `error.code` of an error response. The line never has the message |
 
 These are the actions:
@@ -106,12 +107,26 @@ These are the actions:
   `admin.team.create`, `admin.team.update`, `admin.team.delete`,
   `admin.policy.create`, `admin.policy.update`, and `admin.policy.delete`.
 
-An Agent create with private registry credentials creates the Agent, then
-saves the credentials. When the save fails, the answer is an error, and the
-line has the outcome `succeeded` with that status and error code: the Agent
-exists. A retry with the same `Idempotency-Key` finds that Agent and saves its
-credentials. Its line has the action `agent.create.retry`, so it does not
-count as another creation.
+A step can fail after the change of a request took effect. The answer is then
+an error, and the line has the outcome `succeeded` with the status and the
+error code of that answer. These are the cases:
+
+- An Agent create made the Agent, and then could not bind the namespace to it
+  or save its private registry credentials.
+- An update of a Team, a Sandbox, or an Agent Policy was confirmed, and the
+  read of the updated object failed.
+- A `PUT` of registry credentials or a create retry saved the credentials, and
+  then found that the Agent changed meanwhile.
+
+A create with private registry credentials can be sent again with the same
+`Idempotency-Key`. The retry finds the Agent that the first request made and
+saves its credentials. Its line has the action `agent.create.retry`, so it
+does not count as another creation.
+
+An Agent create or update writes the gateway token and the Tailscale key to
+Secrets before it writes the Agent. When the Agent write fails after them,
+the line keeps the outcome of the answer, and `applied_fields` names the
+fields whose Secrets were written.
 
 For an Agent create or update, `fields` names the top-level fields of the
 request. The administrator update names `agent.image`, `agent.port`, and

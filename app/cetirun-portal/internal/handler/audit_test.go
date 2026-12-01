@@ -44,10 +44,11 @@ type auditEntry struct {
 		Namespace string `json:"namespace"`
 		UID       string `json:"uid"`
 	} `json:"target"`
-	Fields    []string `json:"fields"`
-	Status    int      `json:"status"`
-	Outcome   string   `json:"outcome"`
-	ErrorCode string   `json:"error_code"`
+	Fields        []string `json:"fields"`
+	AppliedFields []string `json:"applied_fields"`
+	Status        int      `json:"status"`
+	Outcome       string   `json:"outcome"`
+	ErrorCode     string   `json:"error_code"`
 	// raw is the line as written.
 	raw string
 }
@@ -132,7 +133,7 @@ func TestAuditOwnerAgentUpdateRecordsTheNamesOfItsFields(t *testing.T) {
 	if entry.Msg != "Portal change" || entry.Action != "agent.update" || entry.Route != "PATCH /api/v1/instances/{name}" ||
 		entry.Actor.Alias != "alice" || entry.Actor.TenantID != managementTenant || entry.Actor.ObjectID != managementOwner || entry.Actor.Admin ||
 		entry.Target.Kind != "Agent" || entry.Target.Name != "alice" || entry.Target.Namespace != "cetirun-alice" || entry.Target.UID != "agent-alice" ||
-		!reflect.DeepEqual(entry.Fields, []string{"displayName", "model"}) ||
+		!reflect.DeepEqual(entry.Fields, []string{"displayName", "model"}) || entry.AppliedFields == nil || len(entry.AppliedFields) != 0 ||
 		entry.Status != http.StatusOK || entry.Outcome != "succeeded" || entry.ErrorCode != "" || len(entry.AuditID) < 16 {
 		t.Fatalf("unexpected audit line: %s", entry.raw)
 	}
@@ -142,7 +143,7 @@ func TestAuditOwnerAgentUpdateRecordsTheNamesOfItsFields(t *testing.T) {
 	if err := json.Unmarshal([]byte(entry.raw), &keys); err != nil {
 		t.Fatal(err)
 	}
-	if names, want := slices.Sorted(maps.Keys(keys)), []string{"action", "actor", "audit_id", "error_code", "fields", "level", "log_type", "msg", "outcome", "route", "status", "target", "time"}; !reflect.DeepEqual(names, want) {
+	if names, want := slices.Sorted(maps.Keys(keys)), []string{"action", "actor", "applied_fields", "audit_id", "error_code", "fields", "level", "log_type", "msg", "outcome", "route", "status", "target", "time"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("audit line keys = %v, want %v", names, want)
 	}
 	for _, value := range []string{"Synthetic display", "synthetic-model", "alice@example.com", "Alice Example", "alice-subject", "alice-hint"} {

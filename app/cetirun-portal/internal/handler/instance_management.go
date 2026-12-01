@@ -210,6 +210,8 @@ func (h *InstanceHandler) updateInstance(w http.ResponseWriter, r *http.Request,
 	}
 	updated, err := h.Kube.UpdateInstanceByName(r.Context(), name, opts)
 	if err != nil {
+		// Secrets of the request can be written before the Agent update fails.
+		auditWrites(r, err)
 		writeManagementError(w, err)
 		return
 	}

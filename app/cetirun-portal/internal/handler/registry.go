@@ -154,6 +154,8 @@ func (h *InstanceHandler) PutRegistryAuth(w http.ResponseWriter, r *http.Request
 		err = h.Kube.SaveRegistryCredentials(r.Context(), updated, credentials, false)
 	}
 	if err != nil {
+		// Saved credentials whose intent changed afterwards took effect.
+		auditWrites(r, err)
 		writeRegistryError(w, err, instance)
 		return
 	}
@@ -257,6 +259,7 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	if err := h.Kube.SaveRegistryCredentials(r.Context(), existing, *req.RegistryAuth, true); err != nil {
+		auditWrites(r, err)
 		writeRegistryError(w, err, existing)
 		return true
 	}

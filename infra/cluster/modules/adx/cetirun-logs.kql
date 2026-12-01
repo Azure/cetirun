@@ -112,13 +112,16 @@
         TargetNamespace = tostring(Target['namespace']),
         TargetUid = tostring(Target['uid']),
         Fields = Body['fields'],
+        // The fields whose writes took effect before the request failed, when
+        // only part of its change did. Lines of earlier Portals have none.
+        AppliedFields = Body['applied_fields'],
         Status = toint(Body['status']),
         Outcome = tostring(Body['outcome']),
         ErrorCode = tostring(Body['error_code'])
     // Delivery is at least once: a line can arrive twice. Keep each once.
     | summarize arg_min(Timestamp, *) by Cluster, AuditId
     | project Timestamp, Cluster, AuditId, ActorAlias, ActorTenantId, ActorObjectId, Admin, Action, Route,
-        TargetKind, TargetName, TargetNamespace, TargetUid, Fields, Status, Outcome, ErrorCode
+        TargetKind, TargetName, TargetNamespace, TargetUid, Fields, AppliedFields, Status, Outcome, ErrorCode
 }
 
 .create-or-alter function with (folder = "CetiRun", docstring = "Kubernetes events from the telemetry program, one row per event version.", skipvalidation = "true") KubeEvents() {
