@@ -280,6 +280,12 @@ TLS server names. URL paths can contain identifying or sensitive information.
 These access logs are not a transcript of encrypted application bodies, but
 the separate session logger can expose agent content in plaintext.
 
+The egress proxy of a Sandbox Agent whose Agent Policy blocks host names
+writes one line to its standard output for each connection that it refuses.
+The line has the blocked name, the destination address and port, and the time.
+The collector reads it into `CetiRunAgents` with the other output of the Agent
+Pod. The proxy writes nothing for the connections that it allows.
+
 By default, the operator configures a controller-runtime metrics listener at
 `:8080`. To expose an endpoint is not the same as to scrape or export it. The
 collection of those metrics in a deployment depends on the monitoring
@@ -290,6 +296,7 @@ Source: [cluster defaults](infra/cluster/main.bicep),
 [Container Insights agent settings](infra/cluster/container-azm-ms-agentconfig.yaml),
 [Istio defaults](infra/istio/values.yaml),
 [Envoy access-log fields](infra/istio/templates/egress/accesslog.yaml),
+[Sandbox egress proxy refusal log](app/cetirun-operator/internal/egresscapture/config.go),
 [operator metrics configuration](app/cetirun-operator/cmd/main.go),
 [ADX-Mon collection](app/cetirun-observability/chart/templates/_helpers.tpl),
 [Azure Data Explorer databases and retention](infra/cluster/modules/adx.bicep),

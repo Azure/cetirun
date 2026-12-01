@@ -27,7 +27,15 @@ const (
 	IPv4TimeoutCounter = "listener.cetirun_egress_ipv4.downstream_pre_cx_timeout"
 	IPv6TimeoutCounter = "listener.cetirun_egress_ipv6.downstream_pre_cx_timeout"
 
-	captureChain = "CETIRUN_FQDN_OUT"
+	// RefusalLogType marks the JSON line that the proxy writes to its standard
+	// output for each connection that it refuses for a blocked name.
+	RefusalLogType = "cetirun.sandbox.egress_refused"
+	// RefusalDetails are the connection termination details that Envoy's
+	// network RBAC filter sets when the blocked-name policy denies.
+	RefusalDetails = "rbac_access_denied_matched_policy[" + blockedPolicy + "]"
+
+	captureChain  = "CETIRUN_FQDN_OUT"
+	blockedPolicy = "blocked_observed_sni"
 )
 
 // Config contains egress-only static_resources and argv for a controlled init.
@@ -79,13 +87,14 @@ func Build(blockedFQDNs []string) (*Config, error) {
 		filter("envoy.filters.network.rbac", "envoy.extensions.filters.network.rbac.v3.RBAC", object{
 			"stat_prefix": "cetirun_observed_sni",
 			"rules": object{"action": "DENY", "policies": object{
-				"blocked_observed_sni": object{
+				blockedPolicy: object{
 					"permissions": permissions, "principals": []object{{"any": true}},
 				},
 			}},
 		}),
 		filter("envoy.filters.network.tcp_proxy", "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy", object{
 			"stat_prefix": "cetirun_original_destination", "cluster": "cetirun_original_destination",
+			"access_log": []object{refusalLog()},
 		}),
 	}
 	listeners := make([]object, 0, 2)
@@ -147,6 +156,28 @@ func Build(blockedFQDNs []string) (*Config, error) {
 func filter(name, typeName string, config object) object {
 	config["@type"] = "type.googleapis.com/" + typeName
 	return object{"name": name, "typed_config": config}
+}
+
+// refusalLog is the TCP proxy's access log: one JSON line on the proxy's
+// standard output for each connection that the blocked-name policy refuses,
+// and nothing for other connections. The TCP proxy logs when the connection
+// ends, after RBAC has set the termination details. Lines are not deduplicated
+// or rate limited.
+func refusalLog() object {
+	accessLog := filter("envoy.access_loggers.file", "envoy.extensions.access_loggers.file.v3.FileAccessLog", object{
+		"path": "/dev/stdout",
+		"log_format": object{"json_format": object{
+			"log_type":    RefusalLogType,
+			"time":        "%START_TIME(%Y-%m-%dT%H:%M:%E3SZ)%",
+			"server_name": "%REQUESTED_SERVER_NAME%",
+			"destination": "%DOWNSTREAM_LOCAL_ADDRESS%",
+			"details":     "%CONNECTION_TERMINATION_DETAILS%",
+		}},
+	})
+	accessLog["filter"] = object{"extension_filter": filter("envoy.access_loggers.extension_filters.cel",
+		"envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter",
+		object{"expression": "connection.termination_details == '" + RefusalDetails + "'"})}
+	return accessLog
 }
 
 func commands(loopback string) [][]string {
