@@ -18,7 +18,7 @@ import (
 
 type Harness struct{}
 
-var webBasePathPattern = regexp.MustCompile(`^/ui/[a-z0-9][a-z0-9-]*/$`)
+var webBasePathPattern = regexp.MustCompile(`^/$`)
 
 const (
 	// GatewayModelLimitsEnvironment carries only platform-projected limits.

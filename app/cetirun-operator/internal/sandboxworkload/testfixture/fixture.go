@@ -68,7 +68,7 @@ func New(agentType string) Fixture {
 		Spec:       api.TeamSpec{SandboxRefs: []string{box.Name}, DefaultSandboxRef: box.Name, AgentPolicyRef: policy.Name},
 	}
 	agent := &api.Agent{
-		ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "agent-uid", ResourceVersion: "1", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "00000000-0000-4000-8000-000000000001", ResourceVersion: "1", Generation: 1},
 		Spec: api.AgentSpec{
 			Team: team.Name, SandboxRef: box.Name,
 			Agent: api.HarnessSpec{Type: api.AgentType(agentType)}, GatewayTokenSecretRef: "runtime-secret",

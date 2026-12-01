@@ -321,6 +321,13 @@ func testScheme() *runtime.Scheme {
 	return s
 }
 
+// fixtureAgentUID mirrors the canonical UUID shape assigned by Kubernetes.
+func fixtureAgentUID(name string) types.UID {
+	hash := sha256.Sum256([]byte(name))
+	value := hex.EncodeToString(hash[:16])
+	return types.UID(value[:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:])
+}
+
 // newCR builds a minimal Agent for tests. The finalizer is pre-set
 // so the reconciler does not spend a loop adding it. Runtime pins describe a
 // previously prepared Agent; pinning itself is tested separately.
@@ -330,7 +337,7 @@ func newCR(alias string, phase string, conditions []metav1.Condition, generation
 	cr := &cetirunv1alpha1.Agent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       alias,
-			UID:        types.UID("agent-" + alias),
+			UID:        fixtureAgentUID(alias),
 			Generation: generation,
 			Finalizers: []string{cetirunv1alpha1.Finalizer},
 		},
@@ -379,7 +386,7 @@ func instanceNamespace(alias string) *corev1.Namespace {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "cetirun-" + alias,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: types.UID("agent-" + alias),
+				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: fixtureAgentUID(alias),
 			}},
 		},
 	}
@@ -397,7 +404,7 @@ func statefulSetFull(alias string, readyReplicas, updatedReplicas int32, generat
 			Namespace:  "cetirun-" + alias,
 			Generation: generation,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: types.UID("agent-" + alias),
+				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: fixtureAgentUID(alias),
 			}},
 		},
 		Spec: appsv1.StatefulSetSpec{

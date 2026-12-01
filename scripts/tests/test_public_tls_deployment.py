@@ -69,7 +69,13 @@ class PublicTLSDeploymentTests(unittest.TestCase):
         kubeconfig.write_text("synthetic")
         source["target"]["kubeconfig"] = str(kubeconfig)
         tls = {"enabled": True, "certManager": {"mode": "existing"},
-               "stateDirectory": str(self.root / "state")}
+               "stateDirectory": str(self.root / "state"),
+               "instanceDomainSuffix": "apps.example.com",
+               "instanceAzureDNS": {"subscriptionID": ingress_tests.SUBSCRIPTION,
+                                     "resourceGroupName": "dns-rg", "hostedZoneName": "example.com",
+                                     "managedIdentityClientID": "33333333-3333-3333-3333-333333333333",
+                                     "managedIdentityResourceID": "/subscriptions/" + ingress_tests.SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                     "oidcIssuer": "https://oidc.example.invalid/cluster/"}}
         if mode == "custom":
             tls["dns"] = {"mode": "custom", "domain": source["domain"]}
         else:

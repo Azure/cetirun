@@ -73,7 +73,7 @@ export async function main() {
   }
   if (process.argv.length > 2) throw new Error("Unknown arguments; use --help");
   process.umask(0o077);
-  const config = { port: Number(process.env.PORT), basePath: process.env.CETIRUN_WEB_BASE_PATH ?? "",
+    const config = { port: Number(process.env.PORT), basePath: process.env.CETIRUN_WEB_BASE_PATH ?? "/",
     instance: process.env.CETIRUN_WEB_INSTANCE ?? "" };
   validateConfig(config);
   if (process.env.VSCODE_SERVER_LICENSE_ACCEPTED !== "true") throw new Error("VS Code Server license acceptance is required");

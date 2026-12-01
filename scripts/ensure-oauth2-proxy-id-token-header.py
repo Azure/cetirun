@@ -75,6 +75,34 @@ def _oauth2_proxy_provider(service="oauth2-proxy.cetirun-istio.svc.cluster.local
     }
 
 
+def _instance_auth_provider(service="cetirun-portal.cetirun-system.svc.cluster.local") -> dict:
+    """The per-instance origin authorizer runs beside the Portal.
+
+    It receives canonical gateway metadata and the host-only instance cookie;
+    it never receives a parent-domain Portal session.
+    """
+    return {
+        "name": "cetirun-instance-auth",
+        "envoyExtAuthzHttp": {
+            "service": service,
+            "port": 8081,
+            "pathPrefix": "/internal/instance-auth",
+            "includeRequestHeadersInCheck": [
+                "cookie", "origin", "sec-fetch-site", "sec-fetch-mode",
+                "sec-fetch-dest", "authorization", "x-cetirun-request-host",
+                "x-cetirun-request-path", "x-cetirun-request-method", "upgrade",
+            ],
+            "headersToUpstreamOnAllow": [
+                "x-cetirun-owner-tenant-id", "x-cetirun-owner-object-id",
+                "x-cetirun-instance-name", "x-cetirun-instance-uid",
+            ],
+            "headersToDownstreamOnAllow": ["set-cookie", "location"],
+            "headersToDownstreamOnDeny": ["set-cookie", "location"],
+            "statusOnError": "403",
+        },
+    }
+
+
 def _load_mesh(mesh_text: str) -> dict:
     if not isinstance(mesh_text, str):
         raise RuntimeError("Istio mesh configuration is invalid")
@@ -98,7 +126,7 @@ def _dump_mesh(mesh: dict) -> str:
     return yaml.safe_dump(mesh, default_flow_style=False, sort_keys=False)
 
 
-def _ensure_provider(mesh_text: str, add_missing: bool, service=None) -> tuple[str, bool]:
+def _ensure_provider(mesh_text: str, add_missing: bool, service=None, instance_auth_service=None) -> tuple[str, bool]:
     mesh = _load_mesh(mesh_text)
     providers = mesh.get("extensionProviders")
     if providers is None:
@@ -116,7 +144,10 @@ def _ensure_provider(mesh_text: str, add_missing: bool, service=None) -> tuple[s
         raise RuntimeError("oauth2-proxy extension provider was not resolved exactly")
     if not matches:
         providers.append(_oauth2_proxy_provider(service) if service else _oauth2_proxy_provider())
-        return _dump_mesh(mesh), True
+        changed = True
+        matches = [providers[-1]]
+    else:
+        changed = False
 
     ext_authz = matches[0].get("envoyExtAuthzHttp")
     if not isinstance(ext_authz, dict):
@@ -129,7 +160,24 @@ def _ensure_provider(mesh_text: str, add_missing: bool, service=None) -> tuple[s
         ext_authz["headersToUpstreamOnAllow"] = headers
     if not isinstance(headers, list) or not all(isinstance(item, str) for item in headers):
         raise RuntimeError("oauth2-proxy upstream header configuration is invalid")
-    changed = False
+    # Keep the instance provider colocated with the Portal auth endpoint. This
+    # is intentionally reconciled here so a mesh installed before instance
+    # origins are enabled receives the provider during the same update.
+    instance_matches = [
+        provider for provider in providers if provider.get("name") == "cetirun-instance-auth"
+    ]
+    if instance_auth_service:
+        if len(instance_matches) > 1:
+            raise RuntimeError("cetirun-instance-auth extension provider was not resolved exactly")
+        if not instance_matches:
+            if not add_missing:
+                raise RuntimeError("cetirun-instance-auth extension provider was not resolved exactly")
+            providers.append(_instance_auth_provider(instance_auth_service))
+            changed = True
+        else:
+            instance_http = instance_matches[0].get("envoyExtAuthzHttp")
+            if not isinstance(instance_http, dict) or instance_http.get("service") != instance_auth_service:
+                raise RuntimeError("cetirun-instance-auth extension provider points to another service")
     if "authorization" not in headers:
         headers.append("authorization")
         changed = True
@@ -147,22 +195,22 @@ def ensure_header(mesh_text: str) -> tuple[str, bool]:
     return _ensure_provider(mesh_text, add_missing=False)
 
 
-def ensure_provider(mesh_text: str, service=None) -> tuple[str, bool]:
-    return _ensure_provider(mesh_text, add_missing=True, service=service)
+def ensure_provider(mesh_text: str, service=None, instance_auth_service=None) -> tuple[str, bool]:
+    return _ensure_provider(mesh_text, add_missing=True, service=service, instance_auth_service=instance_auth_service)
 
 
-def configmap_patch(configmap: dict, service=None) -> tuple[dict, bool]:
+def configmap_patch(configmap: dict, service=None, instance_auth_service=None) -> tuple[dict, bool]:
     resource_version = configmap.get("metadata", {}).get("resourceVersion")
     if not isinstance(resource_version, str) or not resource_version:
         raise RuntimeError("Istio ConfigMap resourceVersion is unavailable")
-    mesh, changed = ensure_provider(configmap.get("data", {}).get("mesh", ""), service)
+    mesh, changed = ensure_provider(configmap.get("data", {}).get("mesh", ""), service, instance_auth_service)
     return {
         "metadata": {"resourceVersion": resource_version},
         "data": {"mesh": mesh},
     }, changed
 
 
-def reconcile_configmap(namespace: str, name: str, runner=subprocess.run, service=None, uid=None) -> None:
+def reconcile_configmap(namespace: str, name: str, runner=subprocess.run, service=None, uid=None, instance_auth_service=None) -> None:
     for attempt in range(MAX_PATCH_ATTEMPTS):
         raw = runner(
             [
@@ -179,7 +227,7 @@ def reconcile_configmap(namespace: str, name: str, runner=subprocess.run, servic
         if not raw.stdout.strip():
             if uid:
                 raise RuntimeError("The pinned Istio ConfigMap was deleted; refusing recreation")
-            mesh, _ = ensure_provider("", service)
+            mesh, _ = ensure_provider("", service, instance_auth_service)
             document = {
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
@@ -213,7 +261,7 @@ def reconcile_configmap(namespace: str, name: str, runner=subprocess.run, servic
         configmap = json.loads(raw.stdout)
         if uid and configmap.get("metadata", {}).get("uid") != uid:
             raise RuntimeError("The pinned Istio ConfigMap was replaced; refusing to modify it")
-        patch, changed = configmap_patch(configmap, service)
+        patch, changed = configmap_patch(configmap, service, instance_auth_service)
         if uid:
             patch["metadata"]["uid"] = uid
         if not changed:
@@ -251,13 +299,14 @@ def main() -> int:
     parser.add_argument("--name", required=True)
     parser.add_argument("--context", help="explicit Kubernetes context; never changes current-context")
     parser.add_argument("--service", help="expected oauth2-proxy service FQDN")
+    parser.add_argument("--instance-auth-service", help="Portal service FQDN for per-instance authorization")
     parser.add_argument("--uid", help="pin an existing ConfigMap UID; reject deletion or replacement")
     args = parser.parse_args()
     def runner(command, **kwargs):
         if args.context:
             command = [command[0], "--context", args.context, "--request-timeout=15s", *command[1:]]
         return subprocess.run(command, **kwargs)
-    reconcile_configmap(args.namespace, args.name, runner=runner, service=args.service, uid=args.uid)
+    reconcile_configmap(args.namespace, args.name, runner=runner, service=args.service, uid=args.uid, instance_auth_service=args.instance_auth_service)
     return 0
 
 

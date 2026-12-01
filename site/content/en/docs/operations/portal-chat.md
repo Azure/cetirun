@@ -120,16 +120,14 @@ delete the private route merely to make a count of all VirtualServices zero.
 
 ## Browser storage boundary
 
-The Portal and the Agent UIs can use paths on the same hostname. In normal Chat
-operations, account and Agent UID partitions keep records separate. But paths
-and database names do not isolate same-origin scripts. A Custom Web UI on that
-origin can access the browser storage that holds these records.
+The Portal keeps local history on its own origin. Agent UIs use independent
+UID-bound origins below the configured instance domain suffix. Account and
+Agent UID partitions also separate normal Chat records within Portal storage.
+A recreated Agent gets a new origin even if its display name is reused.
 
-A deployment that uses local history accepts this shared browser trust
-boundary. To protect against untrusted same-origin applications, a separate
-origin is necessary. This feature does not supply that protection. Keep the
-restrictions that allow access to the Portal only through the ingress gateway.
-Before you open access, validate the actual NetworkPolicy and mesh path.
+Keep the restrictions that allow Portal access only through the ingress gateway.
+Before opening access, validate the actual NetworkPolicy, mesh path, browser
+origin checks and host-only cookies in the target environment.
 
 The platform cannot remotely remove the copies of the history that browsers
 already saved.

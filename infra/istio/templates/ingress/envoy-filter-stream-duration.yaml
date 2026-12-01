@@ -1,0 +1,28 @@
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: cetirun-instance-stream-duration
+  namespace: {{ .Values.gateway.namespace }}
+  labels:
+    {{- include "cetirun-istio.labels" . | nindent 4 }}
+spec:
+  workloadSelector:
+    labels:
+      {{- toYaml .Values.gateway.selector | nindent 6 }}
+  configPatches:
+    # Instance VirtualServices use stable route names. Match those names so
+    # long-lived instance streams do not require a global HCM timeout change.
+    {{- range $route := list "cetirun-instance-openclaw-ws" "cetirun-instance-terminal" "cetirun-instance-desktop" "cetirun-instance-hermes-api" "cetirun-instance-root" }}
+    - applyTo: HTTP_ROUTE
+      match:
+        context: GATEWAY
+        routeConfiguration:
+          vhost:
+            route:
+              name: {{ $route | quote }}
+      patch:
+        operation: MERGE
+        value:
+          max_stream_duration:
+            max_stream_duration: 300s
+    {{- end }}

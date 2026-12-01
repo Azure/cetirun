@@ -19,6 +19,14 @@ spec:
         credentialName: cetirun-tls
       hosts:
         - "{{ .Values.domain }}"
-        {{- if $settings.includeWildcardHost }}
-        - "*.{{ .Values.domain }}"
-        {{- end }}
+    {{- if $settings.includeWildcardHost }}
+    - port:
+        number: 443
+        name: https-instances
+        protocol: HTTPS
+      tls:
+        mode: SIMPLE
+        credentialName: {{ .Values.instanceTLS.secretName }}
+      hosts:
+        - "*.{{ .Values.instanceDomainSuffix }}"
+    {{- end }}

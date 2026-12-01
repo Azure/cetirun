@@ -97,6 +97,21 @@ spec:
           env:
             - name: AZURE_CLOUD
               value: {{ $cloud | quote }}
+            - name: INSTANCE_DOMAIN_SUFFIX
+              value: {{ required "instanceDomainSuffix is required" .Values.instanceDomainSuffix | quote }}
+            - name: OAUTH2_PROXY_URL
+              value: {{ .Values.oauth2ProxyURL | quote }}
+            - name: INSTANCE_GATEWAY_ADDRESS
+              value: {{ .Values.instanceGatewayAddress | quote }}
+            - name: INSTANCE_SESSION_REDIS_URL
+              value: {{ default (printf "redis://%s-instance-sessions.%s.svc.cluster.local:6379/0" (include "cetirun-portal.fullname" .) .Release.Namespace) .Values.instanceSessions.redisURL | quote }}
+            - name: INSTANCE_SESSION_REDIS_USERNAME
+              value: {{ .Values.instanceSessions.username | quote }}
+            - name: INSTANCE_SESSION_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-instance-sessions" (include "cetirun-portal.fullname" .)) .Values.instanceSessions.existingSecret }}
+                  key: {{ .Values.instanceSessions.passwordKey }}
             - name: FEATURE_CUSTOM_CHAT_ENABLED
               value: {{ $chatEnabled | quote }}
             - name: CHAT_IDENTITY_REALM

@@ -53,7 +53,7 @@ func sampleInput(typ, provider string, integrations bool) map[string]any {
 		"networkPolicy": map[string]any{"gatewayNamespace": "cetirun-system", "gatewayPort": 4000},
 	}
 	if typ == "hermes" {
-		v["hermes"] = map[string]any{"env": map[string]any{"HERMES_WEBAPP_PUBLIC_URL": "https://agents.example.com/ui/example"}}
+		v["hermes"] = map[string]any{"env": map[string]any{"HERMES_WEBAPP_PUBLIC_URL": "https://example-00000000-0000-4000-8000-000000000001.apps.example.com/"}}
 	}
 	if integrations {
 		v["skills"] = map[string]any{

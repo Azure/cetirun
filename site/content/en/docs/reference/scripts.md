@@ -334,7 +334,7 @@ These run-lifecycle checks do not establish governed execution, runtime
 fencing, or model/tool acceptance. The live E2E workflow stays disabled. It
 must not be enabled as part of routine local validation.
 
-The routing check of the runner uses the canonical `/ui/<agent>/` path over
+The routing check of the runner uses the canonical root URL on the UID-bound instance host over
 verified HTTPS. Its credential-free `e2e-ingress-check.py` helper examines the
 exact public Entra sign-in endpoint, the expected application ID, and the
 callback. It does not follow redirects or print response data. When necessary,

@@ -137,22 +137,19 @@ spec:
               {{- end }}
               }
               local OAUTH_CALLBACK_PATH = {{ .Values.authPolicy.oauthCallbackPath | default "" | toJson }}
-              local SHARED_HOST_PREFIXES = {
-              {{- range .Values.authPolicy.aliasExemptPrefixes }}
-                "{{ . }}",
-              {{- end }}
-              }
               local PORTAL_DOMAIN = "{{ .Values.domain | lower }}"
-              local PORTAL_COOKIE_NAME = "_cetirun_oauth2"
+              local INSTANCE_DOMAIN_SUFFIX = "{{ .Values.instanceDomainSuffix | lower }}"
+              local PORTAL_COOKIE_NAME = "__Host-cetirun_oauth2"
               local AGENT_API_KEY_HEADER = "x-cetirun-agent-api-key"
-              local PORTAL_AUTH_MTLS_ENABLED = {{ $portalAuthMTLSEnabled }}
-              local PORTAL_AUTH_CLUSTER = {{ if $portalAuthMTLSEnabled }}"portal_auth_mtls_cluster"{{ else }}"portal_auth_cluster"{{ end }}
 
               -- The Portal session cookie, its chunks, and OAuth2 Proxy's
               -- sign-in (CSRF) cookies, one per sign-in in progress.
               function is_portal_cookie_name(name)
                 if not name then return false end
-                return name == PORTAL_COOKIE_NAME or
+                return name:match("^__Host%-cetirun_") ~= nil or
+                  name == "_cetirun_oauth2" or
+                  name:match("^_cetirun_oauth2[_%-]") ~= nil or
+                  name == PORTAL_COOKIE_NAME or
                   name:match("^" .. PORTAL_COOKIE_NAME .. "_%d+$") ~= nil or
                   name:match("^" .. PORTAL_COOKIE_NAME .. "_[%w_%-]*csrf$") ~= nil
               end
@@ -182,16 +179,12 @@ spec:
               end
 
               function is_native_agent_api_path(path, authority)
-                if request_host(authority) == PORTAL_DOMAIN then
-                  return path:match("^/ui/[^/]+/v1/models$") ~= nil or
-                    path:match("^/ui/[^/]+/v1/chat/completions$") ~= nil
-                end
-                return path == "/v1/models" or path == "/v1/chat/completions"
+                return instance_host(authority) and
+                  (path == "/v1/models" or path == "/v1/chat/completions")
               end
 
               function is_native_ui_path(path, authority)
-                return request_host(authority) == PORTAL_DOMAIN and
-                  path:match("^/ui/[^/]+/") ~= nil
+                return instance_host(authority) and not is_instance_auth_path(path, "GET")
               end
 
               -- The Authorization header the client sent, before ext-auth
@@ -215,15 +208,6 @@ spec:
                 return token ~= nil and token == bearer_token(b)
               end
 
-              -- OAuth2 Proxy replaces Authorization with the validated ID
-              -- token after ext-auth. The internal Portal endpoint accepts it
-              -- only on its dedicated header, not as workload credentials.
-              function trusted_portal_identity_token(value)
-                if not value then return nil end
-                if value:match("^Bearer%s+%S+$") then return value end
-                return nil
-              end
-
               function request_host(authority)
                 local value = (authority or ""):lower()
                 local host = value:match("^([^:]+)$")
@@ -233,24 +217,15 @@ spec:
                 return host
               end
 
-              function legacy_instance_name(authority)
+              function instance_host(authority)
                 local host = request_host(authority)
-                local suffix = "." .. PORTAL_DOMAIN
-                if host == PORTAL_DOMAIN or host:sub(-#suffix) ~= suffix then return nil end
+                local suffix = "." .. INSTANCE_DOMAIN_SUFFIX
+                if host == INSTANCE_DOMAIN_SUFFIX or host:sub(-#suffix) ~= suffix then return false end
                 local instance = host:sub(1, #host - #suffix)
-                if instance:find("%.") or not (
-                  instance:match("^[a-z0-9]$") or
-                  instance:match("^[a-z0-9][a-z0-9-]*[a-z0-9]$")
-                ) then return nil end
-                return instance
-              end
-
-              function is_shared_host(authority)
-                local host = request_host(authority)
-                for _, prefix in ipairs(SHARED_HOST_PREFIXES) do
-                  if host == prefix .. "." .. PORTAL_DOMAIN then return true end
-                end
-                return false
+                -- Names are generated as <name>-<canonical UUID>; keep this
+                -- check deliberately strict so arbitrary subdomains cannot
+                -- reach the Portal auth endpoint.
+                return instance:match("^[a-z0-9][a-z0-9-]*-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$") ~= nil
               end
 
               function has_path_segment_prefix(path, prefix)
@@ -264,27 +239,21 @@ spec:
               function forward_native_agent_api_key(request_handle, path, authority)
                 local headers = request_handle:headers()
                 local api_key = headers:get(AGENT_API_KEY_HEADER)
-                -- After ext-auth, Authorization carries the user's ID token.
-                local identity_token = headers:get("authorization")
                 headers:remove(AGENT_API_KEY_HEADER)
                 headers:remove("authorization")
                 if is_native_agent_api_path(path, authority) and valid_instance_key(api_key) then
                   headers:replace("authorization", "Bearer " .. api_key)
                 elseif is_native_ui_path(path, authority) and not is_native_agent_api_path(path, authority) then
-                  -- Native Agent UIs, such as the OpenClaw Control UI,
-                  -- authenticate their own HTTP requests with Authorization.
-                  -- Restore the value the browser sent, unless OAuth2 Proxy
-                  -- accepted that credential as the user's identity. The
-                  -- native Agent API keeps its dedicated header only.
+                  -- Instance origins do not carry the Portal identity token.
+                  -- Restore the native UI credential captured before ext_authz.
                   local client = client_authorization(request_handle)
-                  if client and not same_credential(client, identity_token) then
+                  if client then
                     headers:replace("authorization", client)
                   end
                 end
               end
 
               function is_exempt(path, authority)
-                if is_shared_host(authority) then return true end
                 if request_host(authority) ~= PORTAL_DOMAIN then
                   return false
                 end
@@ -299,6 +268,11 @@ spec:
                   if has_path_segment_prefix(path, prefix) then return true end
                 end
                 return false
+              end
+
+              function is_instance_auth_path(path, method)
+                return ((path == "/_cetirun/auth/start" or
+                  path == "/_cetirun/auth/callback") and method == "GET")
               end
 
               function is_anonymous_apex_bypass(path, method, authority)
@@ -327,8 +301,6 @@ spec:
                 -- oauth2-proxy ID token out of Authorization; for Agent routes,
                 -- remove it before the router selects an instance workload.
                 request_handle:headers():remove("x-cetirun-portal-id-token")
-                request_handle:headers():remove("x-cetirun-owner-tenant-id")
-                request_handle:headers():remove("x-cetirun-owner-object-id")
                 if is_exempt(path_only, authority) then
                   if request_host(authority) == PORTAL_DOMAIN then
                     if not is_anonymous_apex_bypass(path_only, method, authority) then
@@ -348,95 +320,29 @@ spec:
                   return
                 end
 
-                -- Native agent UIs are namespaced below /ui/<instance>/.
-                -- All other instance services (terminal and desktop)
-                -- retain the instance name as their first path segment.
                 local host = request_host(authority)
-                local instance_name = nil
-                if host == PORTAL_DOMAIN then
-                  instance_name = path_only:match("^/ui/([^/]+)")
-                  if not instance_name then
-                    instance_name = path_only:match("^/([^/]+)")
-                  end
-                else
-                  instance_name = legacy_instance_name(authority)
-                  if not instance_name then
-                    request_handle:respond({[":status"] = "403"}, "Forbidden: invalid instance host")
-                    return
-                  end
+                if host ~= PORTAL_DOMAIN and not instance_host(authority) then
+                  request_handle:respond({[":status"] = "403"}, "Forbidden: invalid instance host")
+                  return
                 end
-                if not instance_name or instance_name == "" then
-                  -- Do not let credentials reach a fallback route when a
-                  -- non-exempt request has no valid instance path segment.
+                if host == PORTAL_DOMAIN then
                   request_handle:headers():remove("authorization")
                   request_handle:headers():remove(AGENT_API_KEY_HEADER)
                   return
                 end
 
-                -- Extract both alias (email local part) and full email for ownership check.
-                -- Directory aliases do not always equal the email local part, so the
-                -- Portal accepts either verified representation.
-                local email = request_handle:headers():get("x-auth-request-email") or ""
-                if email == "" then
-                  email = request_handle:headers():get("x-auth-request-preferred-username") or ""
-                end
-                if email == "" then
-                  request_handle:respond({[":status"] = "403"}, "Forbidden: no identity")
+                -- These exact platform paths are routed to Portal on the
+                -- instance host. They must retain their host-only platform
+                -- cookies and never fall through to an Agent workload.
+                if is_instance_auth_path(path_only, method) then
+                  request_handle:headers():remove(AGENT_API_KEY_HEADER)
+                  request_handle:headers():remove("authorization")
                   return
                 end
-                local alias = email:match("^([^@]+)") or ""
 
-                -- Call Portal ownership check.  The Authorization header at
-                -- this point was set by ext-auth to its validated ID token;
-                -- send it only to Portal's purpose-specific internal header.
-                -- It is never forwarded to an Agent workload.
-                local internal_auth_headers = {
-                  [":method"] = "GET",
-                  [":path"] = "{{ .Values.portalAuth.path }}",
-                  [":authority"] = "{{ .Values.portalAuth.clusterHost }}",
-                  ["x-internal-instance"] = instance_name,
-                  ["x-internal-alias"] = alias,
-                  ["x-internal-email"] = email,
-                }
-                if PORTAL_AUTH_MTLS_ENABLED then
-                  local identity_token = trusted_portal_identity_token(
-                    request_handle:headers():get("authorization"))
-                  if identity_token then
-                    internal_auth_headers["x-cetirun-portal-id-token"] = identity_token
-                  end
-                end
-                local headers, body = request_handle:httpCall(
-                  PORTAL_AUTH_CLUSTER,
-                  internal_auth_headers,
-                  "",
-                  5000
-                )
-                local status = headers and headers[":status"] or "500"
-                if status ~= "200" then
-                  if status == "401" or status == "403" or status == "404" then
-                    request_handle:respond({[":status"] = "403"}, "Forbidden: access denied")
-                  else
-                    request_handle:respond({[":status"] = "503"}, "Agent access verification is temporarily unavailable")
-                  end
-                  return
-                end
-                -- Forward only the owner identity returned by Portal over
-                -- the authenticated channel, never a client-supplied value.
-                if PORTAL_AUTH_MTLS_ENABLED then
-                  for _, name in ipairs({"x-cetirun-owner-tenant-id", "x-cetirun-owner-object-id"}) do
-                    if headers[name] and headers[name] ~= "" then
-                      request_handle:headers():replace(name, headers[name])
-                    end
-                  end
-                end
-                -- Portal authentication is complete and ownership has been
-                -- verified. Remove only the Portal session and sign-in cookies
-                -- before routing to the instance; preserve cookies owned by the
-                -- Agent UI.
+                -- Instance ext_authz has already authenticated the host-bound
+                -- session and supplied trusted owner headers. Only remove the
+                -- platform cookies and platform Authorization before routing.
                 strip_portal_session_cookie(request_handle)
-                -- OAuth2 Proxy owns Authorization. Restore a workload bearer
-                -- from its purpose-specific transport header, or the browser's
-                -- own Authorization on a native Agent UI route, only after the
-                -- ownership check succeeds and only on its exact route family.
                 forward_native_agent_api_key(request_handle, path_only, authority)
               end

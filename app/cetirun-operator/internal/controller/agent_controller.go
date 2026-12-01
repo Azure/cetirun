@@ -89,6 +89,7 @@ type AgentReconciler struct {
 	IstioRevision               string // explicit override; if empty, auto-detected from aks-istio-system
 	IstioGateway                string // namespace/name of the Gateway used by instance VirtualServices
 	DomainSuffix                string
+	PortalServiceHost           string // in-cluster Portal service used for per-instance auth callbacks
 	SkillsStorageAccount        string
 	CetiRunHelmValues           map[string]interface{} // Operator-level Helm value overrides for all instances
 	MemoryImage                 string
@@ -696,7 +697,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 						metav1.ConditionFalse, "VirtualServiceFailed", err.Error())
 					statusChanged = statusChanged || prevIngressReady
 				} else {
-					canonicalAccessURL := accessURLPathBased(instance.Name, r.DomainSuffix)
+					canonicalAccessURL := accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix)
 					if instance.Status.AccessURL != canonicalAccessURL {
 						instance.Status.AccessURL = canonicalAccessURL
 						statusChanged = true
@@ -1331,13 +1332,13 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			logger.V(1).Info("VirtualService ensured", "alias", alias, "result", result)
 			ingress := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionIngressReady)
 			if !reconciledSandbox || ingress == nil || ingress.Reason != "IngressDisabled" {
-				instance.Status.AccessURL = accessURLPathBased(instance.Name, r.DomainSuffix)
+				instance.Status.AccessURL = accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix)
 				setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionIngressReady,
 					metav1.ConditionTrue, "VirtualServiceCreated", "Istio ingress configured")
 			}
 			if result != controllerutil.OperationResultNone {
 				r.EventRecorder.Eventf(instance, corev1.EventTypeNormal, "IngressConfigured",
-					"Istio VirtualService %s, instance accessible at %s", result, accessURLPathBased(instance.Name, r.DomainSuffix))
+					"Istio VirtualService %s, instance accessible at %s", result, accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix))
 			}
 		}
 
@@ -1370,7 +1371,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	if startPhase != cetirunv1alpha1.PhaseReady {
 		r.EventRecorder.Event(instance, corev1.EventTypeNormal, "InstanceReady", "Agent fully operational")
 	}
-	logger.Info("Reconciliation complete", "alias", alias, "accessURL", accessURLPathBased(instance.Name, r.DomainSuffix))
+	logger.Info("Reconciliation complete", "alias", alias, "accessURL", accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix))
 	requeueAfter := 10 * time.Minute
 	if controls, ok := prepared.Values["sandboxWorkload"].(map[string]any); ok && controls["ingressMTLS"] == true {
 		requeueAfter = 5 * time.Second
@@ -1871,7 +1872,7 @@ func (r *AgentReconciler) newGatewayTokenSecret(instance *cetirunv1alpha1.Agent)
 			return nil, err
 		}
 		secret.Data[descriptor.NativeSecretKey] = []byte(apiKey)
-		secret.Data[descriptor.EnvironmentFile] = []byte(renderHermesEnv(secret.Data, apiKey, hermesCORSOrigins(r.DomainSuffix)))
+		secret.Data[descriptor.EnvironmentFile] = []byte(renderHermesEnv(secret.Data, apiKey, instanceOrigin(instance.Name, instance.UID, r.DomainSuffix)))
 	}
 	return secret, nil
 }
@@ -1929,7 +1930,7 @@ func (r *AgentReconciler) ensureHermesSecretKeys(ctx context.Context, logger log
 		secret.Data[descriptor.NativeSecretKey] = []byte(apiKey)
 		needsUpdate = true
 	}
-	hermesEnv := renderHermesEnv(secret.Data, apiKey, hermesCORSOrigins(r.DomainSuffix))
+	hermesEnv := renderHermesEnv(secret.Data, apiKey, instanceOrigin(instance.Name, instance.UID, r.DomainSuffix))
 	if string(secret.Data[descriptor.EnvironmentFile]) != hermesEnv {
 		secret.Data[descriptor.EnvironmentFile] = []byte(hermesEnv)
 		needsUpdate = true
@@ -2006,7 +2007,7 @@ func (r *AgentReconciler) ensureVirtualService(ctx context.Context, instance *ce
 		requireMTLS = resolution.policy.Spec.Network.Ingress.RequireMTLS
 	}
 	logger := log.FromContext(ctx)
-	desired := buildVirtualService(instance, r.DomainSuffix, r.IstioGateway, access...)
+	desired := buildVirtualServiceWithPortal(instance, r.DomainSuffix, r.IstioGateway, r.PortalServiceHost, access...)
 	if desired == nil {
 		return controllerutil.OperationResultNone, fmt.Errorf("unsupported Agent native access")
 	}

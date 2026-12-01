@@ -29,6 +29,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/buildinfo"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/handler"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/instanceauth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/server"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/usage"
@@ -117,6 +118,20 @@ func main() {
 	}
 	kubeClient.SetRegistryCredentialNamespace(cfg.RegistryCredentialNamespace)
 	instanceHandler := &handler.InstanceHandler{Kube: kubeClient, Config: cfg}
+	sessionStore, err := instanceauth.NewRedisStore(cfg.InstanceSessionRedisURL, cfg.InstanceSessionRedisUser, cfg.InstanceSessionRedisPassword)
+	if err != nil {
+		slog.Error("Invalid instance session store configuration")
+		os.Exit(1)
+	}
+	defer sessionStore.Close()
+	if err := sessionStore.Ping(context.Background()); err != nil {
+		slog.Error("Instance session store is unavailable")
+		os.Exit(1)
+	}
+	if err := instanceHandler.ConfigureInstanceAuth(sessionStore); err != nil {
+		slog.Error("Invalid instance authentication configuration", "error", err)
+		os.Exit(1)
+	}
 	if oidcVerifier != nil {
 		// Reuse the public middleware verifier and its JWKS cache for the
 		// internal gateway ownership check.
@@ -138,7 +153,7 @@ func main() {
 			instanceHandler.Usage = usageReport
 		}
 	}
-	healthHandler := &handler.HealthHandler{KubeClient: k8sClient}
+	healthHandler := &handler.HealthHandler{KubeClient: k8sClient, SessionStorePing: sessionStore.Ping}
 	featuresHandler := &handler.FeaturesHandler{Config: cfg}
 	configHandler := &handler.ConfigHandler{NoticeBanner: cfg.NoticeBanner}
 	meHandler := &handler.MeHandler{ChatIdentityRealm: cfg.ChatIdentityRealm}

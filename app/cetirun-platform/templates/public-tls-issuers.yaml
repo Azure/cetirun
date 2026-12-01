@@ -34,3 +34,34 @@ spec:
                   sidecar.istio.io/inject: "false"
 {{- end }}
 {{- end }}
+{{- if .Values.publicTLS.instanceDomainSuffix }}
+{{- $dns := .Values.publicTLS.acme.azureDNS -}}
+{{- range $name, $server := dict .Values.publicTLS.acme.instanceStagingIssuerName "https://acme-staging-v02.api.letsencrypt.org/directory" .Values.publicTLS.acme.instanceProductionIssuerName "https://acme-v02.api.letsencrypt.org/directory" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Values.publicTLS.ingressNamespace }}
+  annotations:
+    {{- include "cetirun-platform.publicTLS.keep" $ | nindent 4 }}
+  labels:
+    {{- include "cetirun-platform.publicTLS.labels" $ | nindent 4 }}
+spec:
+  acme:
+    {{- with $.Values.publicTLS.acme.email }}
+    email: {{ . | quote }}
+    {{- end }}
+    server: {{ $server | quote }}
+    privateKeySecretRef:
+      name: {{ printf "%s-account" $name | quote }}
+    solvers:
+      - dns01:
+          azureDNS:
+            subscriptionID: {{ $dns.subscriptionID | quote }}
+            resourceGroupName: {{ $dns.resourceGroupName | quote }}
+            hostedZoneName: {{ $dns.hostedZoneName | quote }}
+            managedIdentity:
+              clientID: {{ $dns.managedIdentityClientID | quote }}
+{{- end }}
+{{- end }}

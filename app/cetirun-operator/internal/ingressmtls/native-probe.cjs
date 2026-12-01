@@ -69,7 +69,7 @@ async function run(input) {
   fs.writeFileSync("home/.openclaw/openclaw.json", JSON.stringify({
     gateway: { bind: "loopback", mode: "local", port: 18789,
       auth: { mode: "token", token: "synthetic-native-probe-token" },
-      controlUi: { basePath: "/ui/example" }, trustedProxies: ["127.0.0.1"] },
+      controlUi: { basePath: "/" }, trustedProxies: ["127.0.0.1"] },
     browser: { enabled: false }, update: { checkOnStart: false }
   }));
   start("openclaw", ["gateway", "--bind", "loopback", "--port", "18789", "--allow-unconfigured"]);
@@ -87,7 +87,7 @@ async function run(input) {
     await new Promise((resolve) => setTimeout(resolve, 750));
   }
   if (!ready) throw new Error("native API/terminal did not become ready behind mTLS");
-  if (await request(15443, "/ui/example/", tls) !== 200) throw new Error("native Control UI did not traverse mTLS");
+  if (await request(15443, "/", tls) !== 200) throw new Error("native Control UI did not traverse mTLS");
   for (const port of [18789, 7681]) await refuses("127.0.0.2", port);
   for (const port of [15443, 15445]) {
     let failed = false;

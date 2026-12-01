@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/handler"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/instanceauth"
 )
 
 // New creates and configures the HTTP server mux.
@@ -39,6 +40,13 @@ func New(
 
 	// API endpoints (auth headers validated by middleware).
 	api := http.NewServeMux()
+	if instanceHandler.InstanceAuth != nil {
+		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"start", instanceHandler.InstanceAuth.Start)
+		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"callback", instanceHandler.InstanceAuth.Callback)
+		mux.HandleFunc("GET /oauth2/sign_out", instanceHandler.InstanceAuth.SignOutPage)
+		mux.HandleFunc("POST "+instanceauth.LogoutPath, instanceHandler.InstanceAuth.Logout)
+		api.HandleFunc("GET "+instanceauth.AuthorizePath, instanceHandler.InstanceAuth.Authorize)
+	}
 	chatHandler := handler.NewChatHandler(instanceHandler)
 	api.HandleFunc("GET /api/v1/instances/{name}/chat", chatHandler.Describe)
 	api.HandleFunc("GET /api/v1/instances/{name}/chat/v1/models", chatHandler.Models)
@@ -136,7 +144,11 @@ func New(
 	adminMux.HandleFunc("GET /api/v1/admin/usage", usageHandler.GetAdminUsage)
 	api.Handle("/api/v1/admin/", requireAdmin(adminMux))
 
-	mux.Handle("/api/", authMiddleware(api))
+	var apiHandler http.Handler = api
+	if instanceHandler.InstanceAuth != nil {
+		apiHandler = instanceHandler.InstanceAuth.ObservePortal(apiHandler)
+	}
+	mux.Handle("/api/", authMiddleware(portalBrowserBoundary(instanceHandler.Config.PortalOrigin, apiHandler)))
 
 	// Internal endpoint for Istio EnvoyFilter ownership check.
 	// Intentionally NOT registered here — served on a separate internal port (:8081)
@@ -174,5 +186,9 @@ func spaHandler(fileServer http.Handler, fsys fs.FS) http.Handler {
 func NewInternalMux(instanceHandler *handler.InstanceHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/auth", instanceHandler.InternalAuth)
+	if instanceHandler.InstanceAuth != nil {
+		mux.HandleFunc("/internal/instance-auth", instanceHandler.InstanceAuth.Check)
+		mux.HandleFunc("/internal/instance-auth/", instanceHandler.InstanceAuth.Check)
+	}
 	return mux
 }

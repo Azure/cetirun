@@ -51,7 +51,7 @@ func (b *Bundle) validateHermesTemplate(spec corev1.PodSpec, apiPort *int32) err
 		}
 	}
 	publicURL, err := url.Parse(env["HERMES_WEBAPP_PUBLIC_URL"].Value)
-	if err != nil || publicURL.Scheme != "https" || publicURL.Host == "" || publicURL.Path != "/ui/"+b.input.AgentName || publicURL.User != nil || publicURL.RawQuery != "" || publicURL.Fragment != "" || env["HERMES_WEBAPP_PUBLIC_URL"].ValueFrom != nil {
+	if err != nil || (publicURL.Scheme != "https" || publicURL.Host == "" || (publicURL.Path != "" && publicURL.Path != "/") || publicURL.User != nil || publicURL.RawQuery != "" || publicURL.Fragment != "") || env["HERMES_WEBAPP_PUBLIC_URL"].ValueFrom != nil {
 		return fmt.Errorf("Hermes Webapp requires its full platform HTTPS URL")
 	}
 	var credentialSecret string

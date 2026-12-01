@@ -77,10 +77,10 @@ each Agent. When a Team changes, the operator updates the Agents of the Team.
 The request path carries the traffic of users and Agents.
 
 ```text
-Browser ─▶ ingress gateway ─▶ OAuth2 Proxy (Microsoft Entra ID)
-             ├─ Portal paths ─────────────────────────────▶ Portal
-             └─ /ui/<name>/, /<name>/term/, /<name>/desktop/
-                  ─▶ ownership check (asks the Portal) ──────▶ Agent Pod
+Browser ─▶ ingress gateway
+             ├─ Portal host ─▶ OAuth2 Proxy (Entra ID) ──────▶ Portal
+             └─ instance host: /, /term/, /desktop/
+                  ─▶ instance-session and ownership check ─▶ Agent Pod
 
 Agent Pod ─▶ AI Gateway ─▶ model providers
                       └──▶ GitHub Copilot proxy of the Agent ─▶ GitHub Copilot
@@ -90,34 +90,23 @@ Agent Pod ─▶ Connections MCP ─▶ GitHub, Google, Azure
 Tailnet device ─▶ Agent Pod   (optional Tailscale path, without the ingress gateway)
 ```
 
-The apex domain is the `domain` value of the Istio chart, for example
-`example.com`. The Portal and the Agent routes share this host. OAuth2 Proxy
-uses `https://<domain>/oauth2/callback`. A platform administrator prepares the
-Istio authentication chart, the Microsoft Entra ID application, DNS, and TLS
-before users create Agents.
+The Portal uses the Istio `domain` value and the callback
+`https://<domain>/oauth2/callback`. Every Agent uses a separate hostname below
+`instanceDomainSuffix`, including its full UID. The Portal hostname must sit
+outside that suffix. A platform administrator prepares both DNS names and TLS
+certificates before users create Agents.
 
-After OAuth2 Proxy signs a user in, a filter on the ingress gateway checks
-ownership for each Agent route. On the apex domain, the filter reads the Agent
-name from `/ui/<name>/` or from the first path segment. On a host of the form
-`<name>.<domain>`, it reads the name from the host. The operator binds the
-route of each Agent only to the apex domain. Portal paths, for example `/api`,
-`/admin`, `/instances`, and `/assets`, skip this check.
+A first visit to an instance uses a single-use, browser-bound handoff through
+the authenticated Portal. Subsequent requests carry a host-only instance
+session. The gateway asks `/internal/instance-auth` on Portal port 8081 to
+check the session, exact hostname, current Agent UID, owner and readiness.
+Requests then go directly to the Agent Service. Portal APIs independently
+check ownership and browser origin.
 
-The filter asks the Portal's internal `/internal/auth` listener on port 8081 if
-the signed-in user owns the Agent. It rejects the request with HTTP 403 unless
-the Portal confirms. The Portal API also checks ownership for each Agent
-request. The route goes from the ingress gateway directly to the Agent's
-Service, not through the Portal or the operator.
-
-Keep the internal listener and backend Services private.
-
-The filter does not use `authPolicy.adminAliases`. For each prefix in
-`authPolicy.aliasExemptPrefixes`, it skips the ownership check on the host
-`<prefix>.<domain>`. Refer to [Exemptions](../../operations/istio/#exemptions).
-
-Sources: [OAuth2 deployment]({{< repo "infra/istio/templates/ingress/oauth2-proxy-deployment.yaml" >}}),
-[ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter-alias.yaml" >}}),
-and [portal handlers]({{< repo "app/cetirun-portal/internal/handler/instance.go" >}}).
+Keep the internal listener and backend Services private. mTLS, NetworkPolicy,
+credential stripping and exact-origin checks remain required. See
+[Istio authentication](../../operations/istio/#authentication-and-ownership)
+for session lifetimes, logout and shared-store operations.
 
 ## Resource model
 
@@ -178,28 +167,24 @@ characters. Kubernetes adds a revision hash to the StatefulSet name in a label,
 and a label can have at most 63 characters. Do not use a reserved name. For the
 list, read [Custom resources](../../reference/crds/).
 
-For OpenClaw and Hermes, and for a Custom Agent with a Web UI,
-`status.accessUrl` is `https://<domain>/ui/<name>/`. It is the configured URL.
-It does not show that ingress works.
+`status.accessUrl` is the configured root URL on the Agent's UID-bound host.
+For example, `https://demo-<uid>.apps.example.com/`.
+It does not show that ingress works. The label uses the first 26 characters
+of the Agent name (trimming trailing hyphens), a hyphen, and the full UID.
 
-| External path | Destination at the default ports |
+| Path on the instance origin | Destination at the default ports |
 | --- | --- |
-| `/ui/<name>/` | OpenClaw Control UI on 18789, Hermes Webapp on 9120, or the Web UI of a Custom Agent |
-| `/ui/<name>/v1...` and `/ui/<name>/health...` for Hermes | Hermes API on 8642, with the UI prefix removed |
-| `/<name>/term/` | ttyd on 7681, or the Custom terminal |
-| `/<name>/desktop/` | noVNC on 6080 |
+| `/` | OpenClaw Control UI on 18789, Hermes Webapp on 9120, or a Custom Web UI |
+| `/v1...` and `/health...` for Hermes | Hermes API on 8642 |
+| `/term/` | ttyd on 7681, or the Custom terminal |
+| `/desktop/` | noVNC on 6080 |
+| `/_cetirun/auth/start` and `/_cetirun/auth/callback` | Portal browser handoff endpoints |
 
-OpenClaw serves its Control UI under the full `/ui/<name>/` prefix, so the
-route keeps the path. A WebSocket upgrade on the exact `/ui/<name>` path goes
-to OpenClaw without an HTTP redirect, because a browser cannot follow a
-redirect during an upgrade.
-
-Hermes serves its Webapp at `/`. The route removes the prefix and sends the
-header `x-forwarded-prefix: /ui/<name>`. Hermes has its own login after the
-platform sign-in. **Agent UI** in the Portal completes it with the username
-`cetirun` and the Hermes API key of the Agent. Refer to
-[Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
-These routes do not carry model calls.
+Native applications serve their UI from `/`. Hermes login is completed by the
+Portal backend through the verified instance ingress; the native password is
+not carried in browser navigation. Old shared-host paths and name-only hosts
+have no compatibility route. The Portal API supplies the UI, Terminal and
+Desktop URLs instead of requiring clients to synthesize paths.
 
 The VirtualService of an Agent is in the Agent's namespace. It refers to the
 operator's `istioGateway`, which is `aks-istio-ingress/cetirun-gateway` by

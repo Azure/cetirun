@@ -344,7 +344,7 @@ test("the demo bundles the workspace configuration extension without replacing C
 
 test("the entrypoint rejects a partial Gateway binding before loading VS Code", () => {
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("../start.mjs", import.meta.url))], {
-    env: { PORT: "8080", CETIRUN_WEB_BASE_PATH: "/ui/example/", CETIRUN_WEB_INSTANCE: "uid-example",
+    env: { PORT: "8080", CETIRUN_WEB_BASE_PATH: "/", CETIRUN_WEB_INSTANCE: "uid-example",
       HOME: "/tmp/cetirun-synthetic-home", VSCODE_SERVER_LICENSE_ACCEPTED: "true", OPENAI_BASE_URL: env.OPENAI_BASE_URL },
     encoding: "utf8", timeout: 5000,
   });

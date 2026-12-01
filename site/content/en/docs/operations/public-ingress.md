@@ -1,22 +1,20 @@
 ---
 title: "Public DNS and TLS"
-description: "Use the platform deployment to prepare Azure Public IP DNS or custom DNS and cert-manager HTTP-01 TLS."
+description: "Use the platform deployment to prepare Azure Public IP DNS or custom DNS, Portal HTTP-01 TLS and instance wildcard DNS-01 TLS."
 weight: 25
 ---
 
-Use the optional `publicTLS` section of the normal CetiRun environment file for
-one public hostname with a certificate that renews automatically. This section
-works with the ingress of AKS managed Istio. The platform deployment configures DNS, checks or installs
-the separately managed cert-manager controller, and renders the HTTP-01
-resources from the `cetirun-platform` umbrella chart. There is no separate
-public-ingress chart or release.
+Use `publicTLS` in the normal environment file to manage certificates for the
+Portal hostname and the independent instance origins. The deployment configures
+DNS, checks or installs cert-manager and renders certificate resources from the
+platform chart. The Portal uses HTTP-01; `*.apps.example.com` uses Azure DNS
+DNS-01 with cert-manager Workload Identity. The two certificates have separate
+Secrets (`cetirun-tls` and `cetirun-apps-tls`) and HTTPS Gateway servers.
 
-This path supports one exact hostname and HTTP-01 only. It does not create
-wildcard names or certificates, DNS-01 records, a CDN/proxy configuration,
-Entra applications, Agent Identity Broker/MCP trust, admission certificates,
-models, or runtimes. The CetiRun Istio chart still owns the HTTPS port-443
-Gateway and authentication. The umbrella chart adds the separate port-80
-Gateway API listener, redirect, ACME Issuers, and Certificates.
+This path requires a controlled Azure DNS zone for the instance suffix, even
+when the Portal uses an Azure Public IP DNS label. It does not create Entra
+applications, workload identities, role grants, internal trust, models or
+runtimes. Prepare those prerequisites separately.
 
 ## Prerequisites
 
@@ -31,6 +29,10 @@ Gateway API listener, redirect, ACME Issuers, and Certificates.
   separately; deployment never downloads a floating chart.
 - Helm's default Secret storage driver. With `publicTLS`, `make deploy`
   refuses every other `HELM_DRIVER` value, in all `certManager` modes.
+- A pre-created user-assigned managed identity for cert-manager with DNS Zone
+  Contributor on the instance DNS zone, and federation for the exact AKS OIDC
+  issuer, `system:serviceaccount:<namespace>:cert-manager` subject and
+  `api://AzureADTokenExchange` audience. The helper validates these bindings.
 - An Entra Web application callback for the final hostname:
   `https://<domain>/oauth2/callback`. Configure it after Azure reports the
   actual FQDN and before public Portal sign-in.
@@ -79,6 +81,14 @@ publicTLS:
   dns:
     mode: custom
     domain: portal.example.com
+  instanceDomainSuffix: apps.example.com
+  instanceAzureDNS:
+    subscriptionID: <subscription-id>
+    resourceGroupName: dns-example
+    hostedZoneName: example.com
+    managedIdentityClientID: <managed-identity-client-id>
+    managedIdentityResourceID: /subscriptions/<subscription-id>/resourceGroups/dns-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cert-manager
+    oidcIssuer: https://oidc.example.invalid/cluster/
   ingressService: aks-istio-ingressgateway-external
   gatewayName: cetirun-acme-http
   certManager:
@@ -159,11 +169,13 @@ make deploy DEPLOY_CONFIG=/absolute/path/environment.yaml
 For a new deployment, the command validates the normal platform prerequisites,
 assigns or checks DNS, checks or installs cert-manager, and creates a
 certificate-only `cetirun-platform` revision. That revision contains only the
-ACME Gateway, HTTPRoute, two Issuers, and staging/production Certificates. It
-waits for both certificates, then reruns the full preflight before installing
+ACME Gateway, HTTPRoute, Portal and wildcard Issuers, and staging/production
+Certificates. It waits for their Secrets, then reruns the full preflight before installing
 Istio, Broker, and the complete platform. The production certificate writes
 `cetirun-tls` in `istio.ingressNamespace`; cert-manager owns its private key
-and renews it.
+and renews it. The instance wildcard certificate writes `cetirun-apps-tls`
+in the same namespace. The helper creates a missing wildcard A record, but
+refuses an existing record pointing elsewhere.
 
 The deployment keeps a private receipt in `stateDirectory`. The receipt
 records the target, the ingress Service, the Public IP, and the controller
@@ -199,9 +211,10 @@ make deploy-verify DEPLOY_CONFIG=/absolute/path/environment.yaml
 
 It checks these items:
 
-- Public DNS
+- Portal and instance wildcard DNS (using a concrete probe hostname)
 - The readiness of the ACME Gateway, the HTTPRoute, and the Issuers
-- The renewal of the certificate, and the certificate that the ingress serves
+- The renewal, SANs, validity and fingerprint of both certificates, including
+  the wildcard certificate served with instance SNI
 - The redirect from HTTP to HTTPS
 - The exact OAuth callback with S256 PKCE, and the redirect to Microsoft
   sign-in at `login.microsoftonline.com`
@@ -214,7 +227,8 @@ or an internal mTLS test.
 ## Existing certificates and retirement
 
 When `publicTLS` is absent, CetiRun keeps the existing external-certificate
-path. Supply `cetirun-tls` out of band and keep `istio.tlsMode: external`; an
+path. Supply both `cetirun-tls` and `cetirun-apps-tls` out of band, set the top-level
+`instanceDomainSuffix`, and keep `istio.tlsMode: external`; an
 existing Istio chart-owned certificate uses the documented `retain` mode.
 There is no automatic ownership migration.
 

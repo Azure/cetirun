@@ -14,5 +14,14 @@ publicTLS:
     release: cert-manager
   acme:
     email: ""
+  # Required per-instance wildcard. The identity and DNS zone are synthetic.
+  instanceDomainSuffix: apps.example.com
+  instanceAzureDNS:
+    subscriptionID: 00000000-0000-0000-0000-000000000000
+    resourceGroupName: dns-example
+    hostedZoneName: example.com
+    managedIdentityClientID: 00000000-0000-0000-0000-000000000000
+    managedIdentityResourceID: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/dns-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager
+    oidcIssuer: "https://oidc.example.invalid/00000000-0000-0000-0000-000000000000/"
   stateDirectory: /absolute/private/cetirun-public-tls
   timeoutSeconds: 600

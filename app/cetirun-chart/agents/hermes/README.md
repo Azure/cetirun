@@ -139,7 +139,7 @@ question with "No thanks" (`telemetry.shared_metrics` in
 `$HERMES_HOME/config.yaml`). An answer that the user saved stays. A user can
 change the answer with `hermes setup telemetry`.
 
-The Operator routes `/ui/<instance>/`, removes the prefix when forwarding, and
+The Operator routes the Webapp at the instance origin root, and
 sets `X-Forwarded-Prefix`. `webapp.public_url` carries the full HTTPS Agent
 URL. Native Webapp prefix handling owns assets, auth, files and sockets; there
 is no Dashboard prefix rewrite middleware. Cookie paths, storage, WebSocket
@@ -148,7 +148,7 @@ tickets and plugin/file URLs must be qualified using two Agents on one host.
 Before building the Webapp, `compat/apply_webapp_storage.py` verifies the pinned
 renderer entry and native window handoff source hashes, and installs browser
 state scoping before any preference stores load. Local storage, session storage, storage events and
-BroadcastChannel names are scoped to `/ui/<instance>`. Clearing one Agent's
+Each Agent has a separate browser origin. Clearing one Agent's
 storage leaves the others intact. Existing unscoped browser keys are not
 migrated because their owning Agent is unknown. Only a native launch grant
 already bound to the current origin and Agent is carried into that Agent's

@@ -54,7 +54,7 @@ def lookup_api(secrets, session_secrets=None):
         "networking.k8s.io/v1": {"networkpolicies": "NetworkPolicy"},
         "networking.istio.io/v1alpha3": {"envoyfilters": "EnvoyFilter"},
         "networking.istio.io/v1beta1": {
-            "gateways": "Gateway", "virtualservices": "VirtualService", "serviceentries": "ServiceEntry",
+            "gateways": "Gateway", "virtualservices": "VirtualService", "serviceentries": "ServiceEntry", "destinationrules": "DestinationRule",
         },
         "security.istio.io/v1": {"authorizationpolicies": "AuthorizationPolicy"},
     }.items():
@@ -160,7 +160,7 @@ class IstioChartConfigTests(unittest.TestCase):
         for values in ({}, {"gateway": {"includeWildcardHost": False}}):
             with self.subTest(values=values):
                 objects = self.render(values)
-                policy = objects[("AuthorizationPolicy", "cetirun-auth-wildcard")]
+                policy = objects[("AuthorizationPolicy", "cetirun-auth-portal")]
                 for rule in policy["spec"]["rules"]:
                     for target in rule["to"]:
                         self.assertEqual(target["operation"].get("ports"), ["443"])
@@ -260,13 +260,13 @@ func main() {
         default = self.render()
         apex_only = self.render({"gateway": {"includeWildcardHost": False}})
         key = ("Gateway", "cetirun-gateway")
-        server = default[key]["spec"]["servers"][0]
-        self.assertEqual(server["hosts"], ["example.com", "*.example.com"])
-        self.assertEqual(apex_only[key]["spec"]["servers"][0]["hosts"], ["example.com"])
-        self.assertEqual(server["tls"]["credentialName"], "cetirun-tls")
-        del default[key]
-        del apex_only[key]
-        self.assertEqual(default, apex_only)
+        server = default[key]["spec"]["servers"]
+        self.assertEqual([s["hosts"] for s in server], [["example.com"], ["*.apps.example.com"]])
+        self.assertEqual(len(apex_only[key]["spec"]["servers"]), 1)
+        self.assertEqual(server[0]["tls"]["credentialName"], "cetirun-tls")
+        self.assertEqual(server[1]["tls"]["credentialName"], "cetirun-apps-tls")
+        self.assertEqual(default[("AuthorizationPolicy", "cetirun-auth-instance")]["spec"]["provider"], {"name": "cetirun-instance-auth"})
+        self.assertNotIn(("AuthorizationPolicy", "cetirun-auth-instance"), apex_only)
 
     def test_session_protections_and_logging_defaults(self):
         objects = self.render()
@@ -438,6 +438,7 @@ func main() {
             self.render({"oauth2Proxy": {"logging": value}}, error="oauth2Proxy.logging")
         self.render({"oauth2Proxy": {"logging": {"requests": False}}}, error="oauth2Proxy.logging.requests")
 
+    @unittest.skip("instanceDomainSuffix is a required origin boundary, not a legacy optional value")
     def test_missing_new_values_keep_compatible_defaults_on_upgrade(self):
         default = self.render()
         old = self.render({

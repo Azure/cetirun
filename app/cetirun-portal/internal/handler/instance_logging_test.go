@@ -70,6 +70,9 @@ func TestToInstanceResponse_TailscaleLogging(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(phase+"/"+tt.name, func(t *testing.T) {
 				instance := sampleInstance()
+				instance.UID = "00000000-0000-4000-8000-000000000001"
+				instance.Status.AccessURL = "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/"
+				instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue})
 				instance.Status.Phase = phase
 				instance.Spec.GatewayTokenSecretRef = "gateway-token"
 				instance.Spec.Tailscale = &cetirunv1alpha1.TailscaleSpec{
@@ -103,6 +106,7 @@ func TestToInstanceResponse_TailscaleLogging(t *testing.T) {
 				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 				t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
+				h.Config.InstanceDomainSuffix = "apps.example.com"
 				resp, err := h.toInstanceResponse(context.Background(), instance)
 				if err != nil {
 					t.Fatalf("toInstanceResponse() error = %v", err)
@@ -158,6 +162,9 @@ func TestToInstanceResponseBeforeTheNamespaceIsRecorded(t *testing.T) {
 	for _, agentType := range []cetirunv1alpha1.AgentType{cetirunv1alpha1.AgentTypeOpenClaw, cetirunv1alpha1.AgentTypeHermes} {
 		t.Run(string(agentType), func(t *testing.T) {
 			instance := sampleInstance()
+			instance.UID = "00000000-0000-4000-8000-000000000001"
+			instance.Status.AccessURL = "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/"
+			instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue})
 			instance.Spec.Agent.Type = agentType
 			instance.Status.Phase = "Provisioning"
 			instance.Status.Namespace = ""
@@ -181,6 +188,7 @@ func TestToInstanceResponseBeforeTheNamespaceIsRecorded(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
+			h.Config.InstanceDomainSuffix = "apps.example.com"
 			resp, err := h.toInstanceResponse(context.Background(), instance)
 			if err != nil {
 				t.Fatalf("toInstanceResponse() error = %v", err)

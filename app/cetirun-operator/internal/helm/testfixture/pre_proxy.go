@@ -1007,8 +1007,8 @@ func restoreHermesWebappSchema(schema []byte) ([]byte, error) {
 
 		{`                        "HERMES_WEBAPP_PUBLIC_URL": {
                             "type": "string",
-                            "description": "Operator-owned external Webapp URL including its instance prefix",
-                            "pattern": "^$|^https://[A-Za-z0-9.-]+(?::[0-9]+)?/ui/[a-z0-9][a-z0-9-]*$",
+                            "description": "Operator-owned external Webapp URL for the instance origin",
+                            "pattern": "^$|^https://[A-Za-z0-9.-]+(?::[0-9]+)?/?$",
                             "default": ""
                         }
 `, `                        "HERMES_DASHBOARD_PUBLIC_URL": {

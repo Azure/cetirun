@@ -77,7 +77,7 @@ def contract() -> dict:
     parsed = urlsplit(public_url)
     require(parsed.scheme == "https" and bool(parsed.hostname) and parsed.port != 0 and not parsed.username
             and not parsed.password and not parsed.query and not parsed.fragment
-            and bool(re.fullmatch(r"/ui/[a-z0-9][a-z0-9-]*", parsed.path)), "WebappPublicURLInvalid")
+            and parsed.path in ("", "/"), "WebappPublicURLInvalid")
     expected = {"enabled": True, "host": host, "port": 9120, "public_url": public_url}
     expected_managed = {"webapp": expected}
     if host == "0.0.0.0":

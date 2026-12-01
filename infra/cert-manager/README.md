@@ -13,6 +13,20 @@ cert-manager remains a separately installable Helm release, either managed by
 another approved workflow (`certManager.mode: existing`) or installed from the
 explicit archive in the deployment configuration (`certManager.mode: install`).
 
+When per-instance origins are enabled, set `publicTLS.instanceDomainSuffix`
+and the `publicTLS.instanceAzureDNS` block. The deployment renders a separate
+staging and production DNS-01 Issuer for `*.instanceDomainSuffix`. The supplied
+user-assigned managed identity must already have a federated credential for
+`system:serviceaccount:<certManager.namespace>:cert-manager` and the `DNS Zone
+Contributor` role scoped to the named Azure DNS zone. Preparation verifies both
+bindings before it writes the wildcard record; it does not create identities,
+federated credentials, or role assignments.
+
+The cert-manager ServiceAccount is annotated with the supplied client ID and
+the controller Pods receive `azure.workload.identity/use: "true"`. The helper
+creates the wildcard A record only when it is absent and refuses to replace an
+existing record that points elsewhere.
+
 For install mode, download the exact public archive outside the repository and
 set `publicTLS.certManager.chartArchive` to its absolute path. The deployment
 checks its checksum, chart version, controller image digests, Gateway API

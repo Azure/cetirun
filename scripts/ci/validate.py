@@ -48,7 +48,7 @@ CHARTS = (
     ),
     ("app/cetirun-chart", ("agentType=hermes", "secrets.model=lint-model",
         "aiGateway.keySecretName=lint-model-key", "secrets.apiBase=http://gateway.example.com/v1",
-        "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://agents.example.com/ui/validation")),
+        "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://validation.apps.example.com/")),
     ("app/cetirun-operator/chart", ("cetiadmin.enabled=false",)),
     ("app/cetirun-portal/chart", ("istio.host=portal.example.invalid",
         "agentIdentity.tenantId=11111111-1111-1111-1111-111111111111",

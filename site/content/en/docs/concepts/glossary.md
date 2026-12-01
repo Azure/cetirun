@@ -69,7 +69,7 @@ shows only for a Custom Agent that serves chat.
 
 ### Agent UI
 
-The native browser interface of an Agent at `/ui/<name>/`: the OpenClaw Control
+The native browser interface of an Agent at `/` on its UID-bound instance origin: the OpenClaw Control
 UI, the Hermes Webapp, or the Web UI of a Custom Agent.
 
 ### Portal Chat

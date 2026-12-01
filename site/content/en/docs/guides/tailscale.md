@@ -71,7 +71,7 @@ in the tailnet. Ask your tailnet administrator to revoke it.
 
 | Agent type | Address | Sign-in |
 | --- | --- | --- |
-| OpenClaw | `https://<node-name>.<tailnet>.ts.net/ui/<agent-name>/` | Enter the gateway token. Then pair the browser, as in [Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent). |
+| OpenClaw | `https://<node-name>.<tailnet>.ts.net/` | Enter the gateway token. Then pair the browser, as in [Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent). |
 | Hermes | `https://<node-name>.<tailnet>.ts.net` | This address serves the Hermes API, not the Webapp. Use it with an API client, and authenticate with the **Hermes API / Webapp Key**. |
 
 To use the Hermes Webapp, open it through the portal.
@@ -156,7 +156,7 @@ the persistent home.
 
 | Agent type | Default Serve target | Access boundary |
 | --- | --- | --- |
-| OpenClaw | `http://localhost:18789` | Gateway. Its configured `/ui/<agent-name>` base path still applies. |
+| OpenClaw | `http://localhost:18789` | Gateway. Its configured base path is `/`. |
 | Hermes | `http://localhost:8642` | API server that uses `API_SERVER_KEY`, not the Webapp on 9120 |
 
 Tailscale Serve publishes only the target in this table. The other listeners

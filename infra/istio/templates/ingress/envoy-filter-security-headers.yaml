@@ -42,6 +42,11 @@ spec:
                 "x-forwarded-groups",
                 "x-internal-instance",
                 "x-internal-alias",
+                "x-cetirun-owner-tenant-id",
+                "x-cetirun-owner-object-id",
+                "x-cetirun-instance-name",
+                "x-cetirun-instance-uid",
+                "x-cetirun-portal-id-token",
               }
 
               -- Store request path and host in dynamic metadata so the response
@@ -56,6 +61,11 @@ spec:
                 end
                 local path = handle:headers():get(":path") or ""
                 local host = handle:headers():get(":authority") or ""
+                -- Canonical request metadata for the instance authorizer. Any
+                -- client-supplied copies are overwritten before ext_authz.
+                handle:headers():replace("x-cetirun-request-host", host)
+                handle:headers():replace("x-cetirun-request-path", path)
+                handle:headers():replace("x-cetirun-request-method", handle:headers():get(":method") or "")
                 handle:streamInfo():dynamicMetadata():set("cetirun", "path", path)
                 handle:streamInfo():dynamicMetadata():set("cetirun", "host", host)
                 local authorization = handle:headers():get("authorization")
@@ -65,13 +75,49 @@ spec:
               end
 
               function envoy_on_response(handle)
+                -- Platform authentication cookies are host-only and must never
+                -- be replayed by an instance workload. Drop any accidental
+                -- platform cookie emitted downstream (including parent-domain
+                -- variants) before the response reaches the browser.
+                local meta = handle:streamInfo():dynamicMetadata():get("cetirun")
+                local response_path = ((meta and meta["path"]) or ""):match("^([^?]*)") or "/"
+                local response_host = (meta and meta["host"] or ""):lower()
+                local instance_suffix = ".{{ .Values.instanceDomainSuffix | lower }}"
+                local instance_label = response_host:sub(-#instance_suffix) == instance_suffix and
+                  response_host:sub(1, #response_host - #instance_suffix) or ""
+                local instance_response = instance_label ~= "" and not instance_label:find("%.")
+                if instance_response and not response_path:match("^/_cetirun/auth/") then
+                  local retained_cookies = {}
+                  local cookie_count = handle:headers():getNumValues("set-cookie")
+                  for index = 0, cookie_count - 1 do
+                    local value = handle:headers():getAtIndex("set-cookie", index) or ""
+                    local lower = value:lower()
+                    local name = value:match("^%s*([^=;]+)") or ""
+                    if not name:match("^__Host%-cetirun_") and name ~= "_cetirun_oauth2" and
+                        not name:match("^_cetirun_oauth2[_%-]") and not lower:match(";%s*domain%s*=") then
+                      table.insert(retained_cookies, value)
+                    end
+                  end
+                  handle:headers():remove("set-cookie")
+                  for _, value in ipairs(retained_cookies) do
+                    handle:headers():add("set-cookie", value)
+                  end
+                end
                 handle:headers():replace("strict-transport-security", "{{ .Values.securityHeaders.strictTransportSecurity }}")
                 handle:headers():replace("x-content-type-options", "{{ .Values.securityHeaders.xContentTypeOptions }}")
                 handle:headers():replace("referrer-policy", "{{ .Values.securityHeaders.referrerPolicy }}")
-                local meta = handle:streamInfo():dynamicMetadata():get("cetirun")
                 local path = (meta and meta["path"]) or ""
+                local host = (meta and meta["host"]) or ""
                 path = path:match("^([^?]*)") or ""
-                local is_ui_path = path:match("^/ui/[^/]+/") ~= nil
+                if path:match("^/_cetirun/auth/") or path == "/oauth2/sign_out" then
+                  handle:headers():replace("cache-control", "no-store")
+                  handle:headers():replace("referrer-policy", "no-referrer")
+                end
+                local host_suffix = ".{{ .Values.instanceDomainSuffix | lower }}"
+                local host_label = host:lower():sub(-#host_suffix) == host_suffix and
+                  host:lower():sub(1, #host - #host_suffix) or ""
+                local is_instance_host = host_label ~= "" and not host_label:find("%.")
+                local is_ui_path = is_instance_host or path:match("^/ui/[^/]+/") ~= nil
                 -- For iframe-embedded paths, allow same-origin framing
                 local is_iframe_path = path:find("/term") ~= nil or path:find("/desktop") ~= nil or path:find("/chat") ~= nil
 
@@ -79,6 +125,12 @@ spec:
                   -- Applications own their CSP, including per-response nonces and hashes.
                   -- Authentication and ownership checks still run on every UI request.
                   handle:headers():replace("x-frame-options", "{{ .Values.securityHeaders.xFrameOptions }}")
+                  if is_instance_host then
+                    -- Keep application CSP (including nonces/hashes) intact;
+                    -- a second policy intersects with it and independently
+                    -- forbids framing by untrusted origins.
+                    handle:headers():add("content-security-policy", "frame-ancestors 'none'")
+                  end
                 elseif is_iframe_path then
                   handle:headers():replace("content-security-policy",
                     "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss:; img-src 'self' data:; font-src 'self'; frame-ancestors 'self'")

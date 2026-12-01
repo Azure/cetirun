@@ -200,3 +200,24 @@ agentIdentity:
 agentTools:
   runtimeTypes: [hermes, openclaw]
   brokerURL: "http://cetirun-agent-broker.cetirun-credentials.svc.cluster.local:8080"
+instanceDomainSuffix: apps.example.com
+oauth2ProxyURL: http://oauth2-proxy.cetirun-istio.svc.cluster.local:4180
+# In-cluster ingress Service used for native application sign-in, preserving the
+# instance hostname for SNI, certificate verification and HTTP Host.
+instanceGatewayAddress: aks-istio-ingressgateway-external.aks-istio-ingress.svc.cluster.local:443
+instanceSessions:
+  # A separate store from OAuth2 Proxy; never reuse its credentials or key format.
+  redisURL: ""
+  username: ""
+  existingSecret: ""
+  passwordKey: password
+  bundled:
+    enabled: true
+    image: mcr.microsoft.com/azurelinux/base/valkey:8@sha256:1f9457e9e325de0301c85d0c18765777820e06290c03849545868b4d22781496
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 384Mi

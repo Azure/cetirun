@@ -65,6 +65,7 @@ func main() {
 	var chartDigest string
 	var domainSuffix string
 	var istioGateway string
+	var portalServiceHost string
 	var defaultModel string
 	var memoryImage string
 	var memoryEnabled bool
@@ -103,6 +104,7 @@ func main() {
 	flag.StringVar(&domainSuffix, "domain-suffix", "", "Base domain suffix for instance access URLs.")
 	flag.StringVar(&istioGateway, "istio-gateway", controller.DefaultIstioGateway,
 		"Istio Gateway namespace/name used by instance VirtualServices.")
+	flag.StringVar(&portalServiceHost, "portal-service-host", "cetirun-portal.cetirun-system.svc.cluster.local", "In-cluster Portal service host for instance authentication callbacks.")
 	flag.StringVar(&defaultModel, "default-model", "gpt-6-astra", "Default GitHub Copilot model for instances without spec.model.")
 	flag.BoolVar(&memoryEnabled, "memory-context-enabled", true, "Install Memory Context for Agents.")
 	flag.StringVar(&memoryImage, "memory-context-image", "", "Memory Context image override; empty uses each selected runtime chart's registry and appVersion.")
@@ -338,6 +340,7 @@ func main() {
 		IstioRevision:                      istioRevision,
 		IstioGateway:                       istioGateway,
 		DomainSuffix:                       domainSuffix,
+		PortalServiceHost:                  portalServiceHost,
 		SkillsStorageAccount:               skillsStorageAccount,
 		SkillMarketplace:                   skillMarketplaceConfig.Enabled,
 		CetiRunHelmValues:                  cetirunHelmValues,

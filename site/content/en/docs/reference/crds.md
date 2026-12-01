@@ -238,7 +238,7 @@ does not prove that an override reconciles successfully.
 
 | Field | Type | Default | Validation | Description |
 | --- | --- | --- | --- | --- |
-| `accessUrl` | string |  |  | Configured native UI URL, `https://<domain>/ui/<instance>/`. It is not a live reachability test. |
+| `accessUrl` | string |  |  | Configured instance root URL, `https://<name>-<uid>.<instance-domain-suffix>/`. It is not a live reachability test. |
 | `agentIdentity` | object |  |  | Lifecycle of the Entra Agent Identity of the Agent. It never contains user tokens, authorization caches, or credentials. |
 | `agentIdentity.clientId` | string |  |  | Public application ID of the Agent Identity. |
 | `agentIdentity.creationAttempted` | boolean |  |  | Create checkpoint. It prevents a second identity when the outcome of a create request is unknown. |

@@ -13,6 +13,7 @@ release:
   version: 0.1.1
   gitSHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 domain: portal.example.invalid
+instanceDomainSuffix: apps.example.com
 identityRealm: example-realm
 ownerAlias: example-owner
 identity:
@@ -36,10 +37,11 @@ istio:
   meshConfigMap: istio-shared-configmap-asm-example
   values:
     allowedGroups: 66666666-6666-6666-6666-666666666666
-    # Gateway certificate cetirun-tls is externally provisioned in ingressNamespace.
+    # Certificates cetirun-tls (Portal) and cetirun-apps-tls (instances)
+    # are externally provisioned in ingressNamespace.
     # No cookieSecret or TLS private key is copied into these values.
     gateway:
-      includeWildcardHost: false
+      includeWildcardHost: true
     cookieSecretLegacyNamespace: ""
     oauth2Proxy:
       skipJwtBearerTokens: false

@@ -149,7 +149,7 @@ func TestSandboxAgentStatusCommitsAtomicallyAndRetainsAppliedHistory(t *testing.
 	}
 	expected := &api.SandboxStatus{
 		TeamUID: input.Expected.Binding.TeamUID, SandboxUID: input.Expected.Binding.SandboxUID,
-		AgentPolicyUID: input.Expected.Binding.AgentPolicyUID,
+		AgentPolicyUID:  input.Expected.Binding.AgentPolicyUID,
 		AppliedRevision: input.Plan.Revision,
 	}
 	if !reflect.DeepEqual(agent.Status.Sandbox, expected) || agent.Status.ObservedGeneration != agent.Generation {

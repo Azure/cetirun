@@ -85,6 +85,12 @@ class PublicTLSInputTests(DeploymentFixture, unittest.TestCase):
         self.config["target"]["kubeconfig"] = str(self.root / "kubeconfig")
         self.config["publicTLS"] = {
             "enabled": True, "dns": {"mode": "azure-public-ip", "label": "example-cetirun"},
+            "instanceDomainSuffix": "apps.example.com",
+            "instanceAzureDNS": {"subscriptionID": "11111111-1111-1111-1111-111111111111",
+                                  "resourceGroupName": "dns-rg", "hostedZoneName": "example.com",
+                                  "managedIdentityClientID": "33333333-3333-3333-3333-333333333333",
+                                  "managedIdentityResourceID": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                  "oidcIssuer": "https://oidc.example.invalid/cluster/"},
             "azure": {"subscriptionId": "11111111-1111-1111-1111-111111111111",
                       "tenantId": "22222222-2222-2222-2222-222222222222",
                       "resourceGroup": "example-rg", "clusterName": "example-aks"},
@@ -98,12 +104,14 @@ class PublicTLSInputTests(DeploymentFixture, unittest.TestCase):
             actual = "example-cetirun.hash.swedencentral.cloudapp.azure.com"
             resolved, values = DEPLOY.configuration(config["_source"], domain=actual)
             self.assertEqual(resolved["domain"], actual)
-            self.assertEqual(values["platform"]["cetirun-operator"]["domainSuffix"], actual)
+            self.assertEqual(values["platform"]["cetirun-operator"]["domainSuffix"], "apps.example.com")
             self.assertEqual(values["platform"]["cetirun-portal"]["istio"]["host"], actual)
             self.assertEqual(values["platform"]["cetirun-connections-mcp"]["portal"]["baseURL"], "https://" + actual)
+            self.assertEqual(values["platform"]["cetirun-operator"]["portalServiceHost"], "cetirun-portal.cetirun-system.svc.cluster.local")
             self.assertEqual(values["broker"]["agentIdentity"]["redirectUri"], "https://" + actual + "/api/v1/connections/callback")
             self.assertEqual(values["istio"]["domain"], actual)
-            self.assertFalse(values["istio"]["gateway"]["includeWildcardHost"])
+            self.assertEqual(values["istio"]["instanceDomainSuffix"], "apps.example.com")
+            self.assertTrue(values["istio"]["gateway"]["includeWildcardHost"])
             self.assertFalse(values["platform"]["publicTLS"]["bootstrapOnly"])
             self.assertTrue(values["platform"]["publicTLS"]["acme"]["productionCertificateEnabled"])
             self.assertNotIn("domain", resolved["_source"])
@@ -119,7 +127,7 @@ class PublicTLSInputTests(DeploymentFixture, unittest.TestCase):
             ("target.kubeconfig", "relative", "absolute path"),
             ("platform.values.publicTLS", {"bootstrapOnly": True}, "reserved"),
             ("publicTLS.bootstrapOnly", True, "unsupported fields"),
-            ("istio.values.gateway.includeWildcardHost", True, "exact hostname"),
+            ("istio.values.gateway.includeWildcardHost", False, "includeWildcardHost=true"),
             ("istio.tlsMode", "retain", "tlsMode=external"),
             ("publicTLS.certManager.namespace", self.config["platform"]["namespace"], "separate namespace"),
         ]

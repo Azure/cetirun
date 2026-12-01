@@ -36,6 +36,7 @@
 #   PORTAL_AUTH_NAMESPACE  — Namespace of the portal auth service (default: cetirun-portal)
 #   PORTAL_AUTH_SERVICE    — Name of the portal auth service (default: cetirun-portal)
 #   PORTAL_AUTH_CLUSTER_HOST — Explicit portal auth service FQDN (overrides namespace/service)
+#   INSTANCE_DOMAIN_SUFFIX — Dedicated instance origin suffix (default: apps.<DOMAIN>)
 #   SKIP_AZ_VALIDATION     — If non-empty, skip az CLI checks (for CI with pre-provided certs)
 #
 # Usage:
@@ -85,6 +86,7 @@ KEY_VAULT_CERT_NAME="${KEY_VAULT_CERT_NAME:-sslcert}"
 PORTAL_AUTH_NAMESPACE="${PORTAL_AUTH_NAMESPACE:-cetirun-portal}"
 PORTAL_AUTH_SERVICE="${PORTAL_AUTH_SERVICE:-cetirun-portal}"
 PORTAL_AUTH_CLUSTER_HOST="${PORTAL_AUTH_CLUSTER_HOST:-${PORTAL_AUTH_SERVICE}.${PORTAL_AUTH_NAMESPACE}.svc.cluster.local}"
+INSTANCE_DOMAIN_SUFFIX="${INSTANCE_DOMAIN_SUFFIX:-apps.${DOMAIN}}"
 if [[ -z "${PORTAL_AUTH_CLUSTER_HOST}" ]]; then
   echo "ERROR: PORTAL_AUTH_CLUSTER_HOST must not be empty." >&2
   exit 1
@@ -255,6 +257,7 @@ HELM_ARGS=(
   --set "tenantId=${TENANT_ID}"
   --set "allowedGroups=${ALLOWED_GROUPS//,/\\,}"
   --set "domain=${DOMAIN}"
+  --set "instanceDomainSuffix=${INSTANCE_DOMAIN_SUFFIX}"
   --set-string "portalAuth.clusterHost=${PORTAL_AUTH_CLUSTER_HOST}"
   --set "portalAuth.mtls.enabled=true"
   --set-string "portalAuth.mtls.serverIdentity=${PORTAL_AUTH_SERVER_IDENTITY}"
@@ -328,7 +331,8 @@ echo "ConfigMap: ${CONFIGMAP} (aks-istio-system)"
 echo "Reconciling the oauth2-proxy extension provider..."
 python3 "${SCRIPT_DIR}/../../scripts/ensure-oauth2-proxy-id-token-header.py" \
   --namespace aks-istio-system \
-  --name "${CONFIGMAP}"
+  --name "${CONFIGMAP}" \
+  --instance-auth-service "${PORTAL_AUTH_CLUSTER_HOST}"
 echo "ext_authz provider configured."
 
 #-----------------------------------------------------------------------

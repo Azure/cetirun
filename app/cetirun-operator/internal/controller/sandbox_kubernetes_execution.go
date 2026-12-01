@@ -412,7 +412,7 @@ func (r *AgentReconciler) observeKubernetesSandbox(ctx context.Context, agent *a
 		if err := r.ensureNativeSandboxRoute(ctx, current); err != nil {
 			return ctrl.Result{}, err
 		}
-		current.Status.AccessURL = accessURLPathBased(current.Name, r.DomainSuffix)
+		current.Status.AccessURL = accessURLForAgent(current.Name, current.UID, r.DomainSuffix)
 	} else {
 		if err := r.withdrawKubernetesSandboxRoute(ctx, current); err != nil {
 			return ctrl.Result{}, err
@@ -550,7 +550,7 @@ func (r *AgentReconciler) ensureNativeSandboxRoute(ctx context.Context, agent *a
 	if r.DomainSuffix == "" || r.IstioGateway == "" {
 		return fmt.Errorf("native Sandbox authenticated ingress requires the configured domain and Gateway")
 	}
-	desired := buildVirtualService(agent, r.DomainSuffix, r.IstioGateway)
+	desired := buildVirtualServiceWithPortal(agent, r.DomainSuffix, r.IstioGateway, r.PortalServiceHost)
 	if desired == nil {
 		return fmt.Errorf("native Sandbox route is unsupported")
 	}
