@@ -11,7 +11,8 @@ that the template gives it, since Kubernetes does not change the volumes of a ru
 when the new values keep HOME in the claim template, the hook stops before it replaces the
 StatefulSet while the running Pod keeps HOME in another claim or in an emptyDir, and so it does
 when an unfinished upgrade left that Pod without its StatefulSet. Its message tells to copy the
-files out, and to check the claim, before an upgrade without the Pod.
+files out, and to check the claim, before the Pod stops: by a suspension of the Agent, which
+scales the StatefulSet to zero, or, without the StatefulSet, by a deletion of the Pod.
 A changed selector stops the hook before it deletes anything: a StatefulSet of the same
 name with another selector can adopt no orphaned Pod, and cannot create a Pod whose name
 an orphan still has. Its message tells how to replace the StatefulSet by hand only when the
@@ -32,8 +33,9 @@ replaces the old StatefulSet with one that has a new HOME claim.
 A missing StatefulSet skips the checks of its fields. Its Pod of ordinal zero can still run,
 orphaned by an upgrade that did not finish: then the hook stops when that Pod's labels do not
 match the new selector, since a StatefulSet of that name could neither adopt the Pod nor create
-its own. Any other kubectl error fails the hook, so that Helm reports it instead of the
-immutable-field error of the later patch.
+its own. The hook first collects what it reads of the StatefulSet or of that Pod, and then
+decides the same way with and without the StatefulSet. Any other kubectl error fails the hook,
+so that Helm reports it instead of the immutable-field error of the later patch.
 */}}
 apiVersion: v1
 kind: ServiceAccount
@@ -288,15 +290,25 @@ spec:
                 fi
               }
 
+              # Why nothing changes. Without the StatefulSet, the hook has nothing to replace.
+              stop_upgrade() {
+                if [ -n "$FOUND" ]; then
+                  echo "So the upgrade stops before the hook or Helm changes anything."
+                else
+                  echo "So the upgrade stops before Helm changes anything."
+                fi
+                exit 1
+              }
               # A StatefulSet with a claim template takes over the running Pod only when that Pod already mounts the
               # claim that the template gives it. Kubernetes does not change the volumes of a Pod, so the controller of
-              # the new StatefulSet would fail to bring the Pod in line, before its rollout replaces the Pod; also when
-              # an unfinished upgrade left the Pod without its StatefulSet. A change of the size or the class of the
-              # template, with the Pod on the claim of the template, goes on. Before the message suggests an upgrade
-              # without the Pod, it tells to copy the files out while the Pod still mounts its claim, and how to check
-              # that claim: once no Pod mounts a claim that is being deleted, it goes, with its disk under the reclaim
-              # policy Delete. The hook may not read a claim that only earlier values named. $1, unless empty, is the
-              # line before the message. Under set -e, a failed read of the Pod ends the hook with kubectl's message.
+              # the new StatefulSet would fail to bring the Pod in line, before its rollout replaces the Pod. A change of
+              # the size or the class of the template, with the Pod on the claim of the template, goes on. Before the
+              # message tells how to remove the Pod, it tells to copy the files out while the Pod still mounts its
+              # claim, and how to check that claim: once no Pod mounts a claim that is being deleted, it goes, with its
+              # disk under the reclaim policy Delete. The hook may not read a claim that only earlier values named. A
+              # suspension stops the Pod of a StatefulSet; nothing stops a Pod without its StatefulSet but a deletion.
+              # $1, unless empty, is the line before the message. Under set -e, a failed read of the Pod ends the hook
+              # with kubectl's message.
               template_takeover() {
                 [ -n "$EXPECT_VCT_NAMES" ] || return 0
                 POD_HOME=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
@@ -318,122 +330,117 @@ spec:
                   echo "Or move HOME to the claim template. First copy the files that you need out of the Pod: an emptyDir ends"
                   echo "with its Pod."
                 fi
-                echo "Then upgrade while no Pod runs, for example while the Agent is suspended: the next Pod has HOME in the"
-                echo "claim $EXPECT_CLAIM, without the files of the running one."
                 if [ -n "$FOUND" ]; then
-                  echo "So the upgrade stops before the hook or Helm changes anything."
+                  echo "Then suspend the Agent, which stops the Pod, and resume it once it is suspended: the upgrade of the"
+                  echo "resume runs while no Pod runs, and the next Pod has HOME in the claim $EXPECT_CLAIM, without the files of"
+                  echo "the running one."
                 else
-                  echo "So the upgrade stops before Helm changes anything."
+                  echo "Then delete the Pod, which no StatefulSet stops, also while the Agent is suspended:"
+                  echo "kubectl delete pod ${STS_NAME}-0 -n $NS"
+                  echo "The next upgrade creates the StatefulSet, and its Pod has HOME in the claim $EXPECT_CLAIM, without the"
+                  echo "files of the running one."
                 fi
-                exit 1
+                stop_upgrade
               }
 
-              # Check if StatefulSet exists. Under set -e, any error other than
+              # Observations, which differ with and without the StatefulSet. Under set -e, any kubectl error other than
               # NotFound ends the hook with kubectl's message.
               FOUND=$(kubectl get statefulset "$STS_NAME" -n "$NS" --ignore-not-found -o name)
-              if [ -z "$FOUND" ]; then
+              CHANGED=""
+              SELECTOR_CHANGED=""
+              if [ -n "$FOUND" ]; then
+                # 1. Check serviceName
+                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.serviceName}')
+                if [ "$CURRENT" != "$EXPECT_SERVICE_NAME" ]; then
+                  CHANGED="${CHANGED}serviceName: '${CURRENT}' -> '${EXPECT_SERVICE_NAME}'; "
+                fi
+
+                # 2. Check selector.matchLabels. The Pods of the StatefulSet carry
+                # these labels, so a StatefulSet with another selector could not
+                # take them over: a changed selector stops the hook (below).
+                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/name}')
+                if [ "$CURRENT" != "$EXPECT_SELECTOR_NAME" ]; then
+                  SELECTOR_CHANGED="${SELECTOR_CHANGED}selector app.kubernetes.io/name: '${CURRENT}' -> '${EXPECT_SELECTOR_NAME}'; "
+                fi
+                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/instance}')
+                if [ "$CURRENT" != "$EXPECT_SELECTOR_INSTANCE" ]; then
+                  SELECTOR_CHANGED="${SELECTOR_CHANGED}selector app.kubernetes.io/instance: '${CURRENT}' -> '${EXPECT_SELECTOR_INSTANCE}'; "
+                fi
+
+                # 3. Check podManagementPolicy (chart doesn't set it, so expect OrderedReady)
+                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.podManagementPolicy}')
+                if [ "$CURRENT" != "OrderedReady" ]; then
+                  CHANGED="${CHANGED}podManagementPolicy: '${CURRENT}' -> 'OrderedReady'; "
+                fi
+
+                # 4. Check volumeClaimTemplates
+                CURRENT_VCT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[*].metadata.name}')
+                if [ "$CURRENT_VCT" != "$EXPECT_VCT_NAMES" ]; then
+                  CHANGED="${CHANGED}volumeClaimTemplate names: '${CURRENT_VCT}' -> '${EXPECT_VCT_NAMES}'; "
+                elif [ -n "$EXPECT_VCT_NAMES" ]; then
+                  # VCT exists in both - check storageClassName and accessModes (also immutable)
+                  CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}')
+                  if [ "$CURRENT" != "$EXPECT_VCT_STORAGE_CLASS" ]; then
+                    CHANGED="${CHANGED}volumeClaimTemplate storageClassName: '${CURRENT}' -> '${EXPECT_VCT_STORAGE_CLASS}'; "
+                  fi
+                  CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.accessModes[0]}')
+                  if [ "$CURRENT" != "$EXPECT_VCT_ACCESS_MODE" ]; then
+                    CHANGED="${CHANGED}volumeClaimTemplate accessMode: '${CURRENT}' -> '${EXPECT_VCT_ACCESS_MODE}'; "
+                  fi
+                  CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}')
+                  if [ "$(canonical "$CURRENT")" != "$(canonical "$EXPECT_VCT_SIZE")" ]; then
+                    CHANGED="${CHANGED}volumeClaimTemplate size: '${CURRENT}' -> '${EXPECT_VCT_SIZE}'; "
+                  fi
+                fi
+              else
                 # Its Pod of ordinal zero can outlive it: after an upgrade whose hook deleted only the StatefulSet
                 # object, and that did not finish. A StatefulSet of the same name takes that Pod over only when its
-                # selector matches the Pod's labels, otherwise it can neither adopt the Pod nor create its own Pod of
-                # that name, and, with a claim template, only when the Pod already mounts its claim.
+                # selector matches the Pod's labels; otherwise it can neither adopt the Pod nor create its own Pod of
+                # that name.
                 ORPHAN=$(kubectl get pod "${STS_NAME}-0" -n "$NS" --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/name}/{.metadata.labels.app\.kubernetes\.io/instance}/')
                 REST=${ORPHAN#*/}
                 ORPHAN_NAME=${REST%%/*}
                 REST=${REST#*/}
                 ORPHAN_INSTANCE=${REST%/}
-                ORPHANED=""
                 if [ -n "$ORPHAN" ] && [ "$ORPHAN_NAME/$ORPHAN_INSTANCE" != "$EXPECT_SELECTOR_NAME/$EXPECT_SELECTOR_INSTANCE" ]; then
-                  ORPHANED=$ORPHAN
-                  echo "StatefulSet $STS_NAME not found, but its Pod ${STS_NAME}-0 runs with other labels than the new selector:"
-                  echo "app.kubernetes.io/name '${ORPHAN_NAME}' -> '${EXPECT_SELECTOR_NAME}', app.kubernetes.io/instance '${ORPHAN_INSTANCE}' -> '${EXPECT_SELECTOR_INSTANCE}'."
-                  echo "A StatefulSet of this name with the new selector could not take over that Pod, nor create its Pod while"
-                  echo "that one keeps the name. Set nameOverride back."
-                elif [ -n "$DROPPED" ]; then
-                  echo "StatefulSet $STS_NAME not found."
-                fi
-                if [ -n "$DROPPED" ]; then
-                  dropped_claim
-                fi
-                if [ -n "$ORPHANED" ]; then
-                  pod_home ""
-                  exit 1
-                fi
-                if [ -n "$DROPPED" ]; then
-                  echo "So the upgrade stops before Helm changes anything."
-                  exit 1
-                fi
-                template_takeover "StatefulSet $STS_NAME not found, but its Pod ${STS_NAME}-0 runs."
-                echo "StatefulSet $STS_NAME not found, nothing to do"
-                exit 0
-              fi
-
-              CHANGED=""
-
-              # 1. Check serviceName
-              CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.serviceName}')
-              if [ "$CURRENT" != "$EXPECT_SERVICE_NAME" ]; then
-                CHANGED="${CHANGED}serviceName: '${CURRENT}' -> '${EXPECT_SERVICE_NAME}'; "
-              fi
-
-              # 2. Check selector.matchLabels. The Pods of the StatefulSet carry
-              # these labels, so a StatefulSet with another selector could not
-              # take them over: a changed selector stops the hook (below).
-              SELECTOR_CHANGED=""
-              CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/name}')
-              if [ "$CURRENT" != "$EXPECT_SELECTOR_NAME" ]; then
-                SELECTOR_CHANGED="${SELECTOR_CHANGED}selector app.kubernetes.io/name: '${CURRENT}' -> '${EXPECT_SELECTOR_NAME}'; "
-              fi
-              CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/instance}')
-              if [ "$CURRENT" != "$EXPECT_SELECTOR_INSTANCE" ]; then
-                SELECTOR_CHANGED="${SELECTOR_CHANGED}selector app.kubernetes.io/instance: '${CURRENT}' -> '${EXPECT_SELECTOR_INSTANCE}'; "
-              fi
-
-              # 3. Check podManagementPolicy (chart doesn't set it, so expect OrderedReady)
-              CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.podManagementPolicy}')
-              if [ "$CURRENT" != "OrderedReady" ]; then
-                CHANGED="${CHANGED}podManagementPolicy: '${CURRENT}' -> 'OrderedReady'; "
-              fi
-
-              # 4. Check volumeClaimTemplates
-              CURRENT_VCT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[*].metadata.name}')
-              if [ "$CURRENT_VCT" != "$EXPECT_VCT_NAMES" ]; then
-                CHANGED="${CHANGED}volumeClaimTemplate names: '${CURRENT_VCT}' -> '${EXPECT_VCT_NAMES}'; "
-              elif [ -n "$EXPECT_VCT_NAMES" ]; then
-                # VCT exists in both — check storageClassName and accessModes (also immutable)
-                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}')
-                if [ "$CURRENT" != "$EXPECT_VCT_STORAGE_CLASS" ]; then
-                  CHANGED="${CHANGED}volumeClaimTemplate storageClassName: '${CURRENT}' -> '${EXPECT_VCT_STORAGE_CLASS}'; "
-                fi
-                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.accessModes[0]}')
-                if [ "$CURRENT" != "$EXPECT_VCT_ACCESS_MODE" ]; then
-                  CHANGED="${CHANGED}volumeClaimTemplate accessMode: '${CURRENT}' -> '${EXPECT_VCT_ACCESS_MODE}'; "
-                fi
-                CURRENT=$(kubectl get statefulset "$STS_NAME" -n "$NS" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}')
-                if [ "$(canonical "$CURRENT")" != "$(canonical "$EXPECT_VCT_SIZE")" ]; then
-                  CHANGED="${CHANGED}volumeClaimTemplate size: '${CURRENT}' -> '${EXPECT_VCT_SIZE}'; "
+                  SELECTOR_CHANGED="app.kubernetes.io/name '${ORPHAN_NAME}' -> '${EXPECT_SELECTOR_NAME}', app.kubernetes.io/instance '${ORPHAN_INSTANCE}' -> '${EXPECT_SELECTOR_INSTANCE}'."
                 fi
               fi
 
-              # Decision
-              if [ -n "$SELECTOR_CHANGED" ]; then
+              # Decisions, the same with and without the StatefulSet, in this order: a changed selector, the claim of
+              # the chart, the HOME of the running Pod under a claim template, and then the replacement of the
+              # StatefulSet, or, without it, its creation by Helm.
+              if [ -n "$SELECTOR_CHANGED" ] && [ -n "$FOUND" ]; then
                 echo "The selector of StatefulSet $STS_NAME cannot change: ${SELECTOR_CHANGED}${CHANGED}"
                 echo "A StatefulSet of this name with another selector could not take over the running Pod, nor create its"
                 echo "Pod while the old one keeps the name, so the StatefulSet stays as it is. Set nameOverride back."
-              elif [ -n "$DROPPED" ] && [ -n "$CHANGED" ]; then
+              elif [ -n "$SELECTOR_CHANGED" ]; then
+                echo "StatefulSet $STS_NAME not found, but its Pod ${STS_NAME}-0 runs with other labels than the new selector:"
+                echo "$SELECTOR_CHANGED"
+                echo "A StatefulSet of this name with the new selector could not take over that Pod, nor create its Pod while"
+                echo "that one keeps the name. Set nameOverride back."
+              elif [ -n "$DROPPED" ] && [ -n "$FOUND" ] && [ -n "$CHANGED" ]; then
                 echo "Immutable StatefulSet fields changed: ${CHANGED}"
+              elif [ -n "$DROPPED" ] && [ -z "$FOUND" ]; then
+                echo "StatefulSet $STS_NAME not found."
               fi
               if [ -n "$DROPPED" ]; then
                 dropped_claim
               fi
-              if [ -n "$SELECTOR_CHANGED" ]; then
+              if [ -n "$SELECTOR_CHANGED" ] && [ -n "$FOUND" ]; then
                 pod_home "$STS_NAME"
+                exit 1
+              elif [ -n "$SELECTOR_CHANGED" ]; then
+                pod_home ""
                 exit 1
               fi
               if [ -n "$DROPPED" ]; then
-                echo "So the upgrade stops before the hook or Helm changes anything."
-                exit 1
+                stop_upgrade
               fi
-              if [ -n "$CHANGED" ]; then
+              if [ -z "$FOUND" ]; then
+                template_takeover "StatefulSet $STS_NAME not found, but its Pod ${STS_NAME}-0 runs."
+                echo "StatefulSet $STS_NAME not found, nothing to do"
+              elif [ -n "$CHANGED" ]; then
                 echo "Immutable StatefulSet fields changed: ${CHANGED}"
                 template_takeover ""
                 echo "Orphan-deleting StatefulSet $STS_NAME (pods will keep running)"

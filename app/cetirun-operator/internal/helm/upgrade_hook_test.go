@@ -264,16 +264,20 @@ func upgradeHookTakeoverMessage(claim string, found bool) string {
 			"being deleted goes once no Pod mounts it, and with the reclaim policy Delete, so does its disk:\n" +
 			"kubectl get pvc " + claim + " -n cetirun-example -o jsonpath='{.metadata.deletionTimestamp}'\n"
 	}
-	stop := "So the upgrade stops before Helm changes anything.\n"
+	// Without the StatefulSet, a suspension does not stop the Pod; only its deletion does.
+	stop := "Then delete the Pod, which no StatefulSet stops, also while the Agent is suspended:\n" +
+		"kubectl delete pod cetirun-example-0 -n cetirun-example\n" +
+		"The next upgrade creates the StatefulSet, and its Pod has HOME in the claim data-cetirun-example-0, without the\n" +
+		"files of the running one.\nSo the upgrade stops before Helm changes anything.\n"
 	if found {
-		stop = "So the upgrade stops before the hook or Helm changes anything.\n"
+		stop = "Then suspend the Agent, which stops the Pod, and resume it once it is suspended: the upgrade of the\n" +
+			"resume runs while no Pod runs, and the next Pod has HOME in the claim data-cetirun-example-0, without the files " +
+			"of\nthe running one.\nSo the upgrade stops before the hook or Helm changes anything.\n"
 	}
 	return "The running Pod cetirun-example-0 keeps HOME in " + home + ", and the claim template of the new\n" +
 		"StatefulSet would give it the claim data-cetirun-example-0. Kubernetes does not change the volumes of a " +
 		"running Pod,\nso the new StatefulSet could not take the Pod over, and its rollout would stop. Set back the " +
-		"persistence\nvalues that keep HOME in " + home + ".\n" + move +
-		"Then upgrade while no Pod runs, for example while the Agent is suspended: the next Pod has HOME in the\n" +
-		"claim data-cetirun-example-0, without the files of the running one.\n" + stop
+		"persistence\nvalues that keep HOME in " + home + ".\n" + move + stop
 }
 
 // hookClaim is a PVC of the namespace: the release that created it, its
@@ -966,6 +970,14 @@ func TestUpgradeHookScript(t *testing.T) {
 			output: "StatefulSet cetirun-example not found, but its Pod cetirun-example-0 runs.\n" +
 				upgradeHookTakeoverMessage("", false),
 			absent: "nothing to do"},
+		// The decisions come in the same order with and without the StatefulSet: the claim of the chart stops the
+		// upgrade before the HOME of the Pod is examined.
+		{name: "missing StatefulSet, its Pod with the new labels and HOME in an existing claim beside a claim of the chart",
+			missing: "yes", live: map[string]string{livePodHome: "cetirun-example-0/home-example"},
+			claims: map[string]hookClaim{"cetirun-example-data": {release: "cetirun-example"}, "home-example": {}},
+			output: "StatefulSet cetirun-example not found.\n" + upgradeHookDroppedMessage +
+				"So the upgrade stops before Helm changes anything.\n",
+			absent: "The running Pod"},
 		// Without a claim template, the new StatefulSet adopts the Pod, and its rollout replaces it.
 		{name: "missing StatefulSet, its Pod with HOME elsewhere, without a claim template", missing: "yes",
 			persistence: map[string]any{"existingClaim": "home-example"},
