@@ -405,6 +405,10 @@ class PublishedIntegrationTests(unittest.TestCase):
             config, values, _ = DEPLOY.published_configuration(self.configuration(), self.lock, Path(temporary))
             driver = SyntheticCluster(config, values, Path(temporary) / "deployment")
             driver.published_artifacts = self.lock
+            mesh = yaml.safe_load(driver.mesh["data"]["mesh"])
+            mesh["extensionProviders"].append(DEPLOY.MESH._instance_auth_provider(
+                values["istio"]["portalAuth"]["clusterHost"]))
+            driver.mesh["data"]["mesh"] = yaml.safe_dump(mesh)
             driver.namespaces = {config[name]["namespace"]: {"labels": {"istio.io/rev": config["istio"]["revision"]}}
                                  for name in DEPLOY.CHARTS}
             before = copy.deepcopy(driver.mesh)
