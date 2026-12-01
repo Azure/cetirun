@@ -574,6 +574,7 @@ func TestCustomDesktopDisableAndEnableCleansRoute(t *testing.T) {
 func TestCustomDeletingOrphanedRecordsCanFinish(t *testing.T) {
 	requireLegacyCustomRuntime(t)
 	s := newCompletionScenario(t)
+	s.reconciler.DomainSuffix = "platform.example.com"
 	s.provider.store.failures = 1
 	_ = s.step()
 	s.observeApplied()

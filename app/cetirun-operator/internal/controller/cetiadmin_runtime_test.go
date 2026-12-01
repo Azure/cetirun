@@ -179,7 +179,7 @@ func TestCetiAdminMonitorModelReachesTheRuntime(t *testing.T) {
 }
 
 func TestCetiAdminRuntimeUsesExistingHelmProducer(t *testing.T) {
-	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin", UID: "admin-uid"}, Spec: api.AgentSpec{
+	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin", UID: "01234567-89ab-cdef-0123-456789abcdef"}, Spec: api.AgentSpec{
 		Agent: api.HarnessSpec{Type: api.AgentTypeHermes, Username: ptr.To("vibe")}, User: api.UserSpec{Alias: "owner"}, Team: "cetiadmin", Model: "auto", GatewayTokenSecretRef: "native-auth", Helm: api.HelmSpec{Version: "0.1.1"}}}
 	provider := boundCetiAdminForTest(t, agent, "100")
 	r := &AgentReconciler{CetiAdmin: provider, HelmClient: &chartHelm{}, DomainSuffix: "example.com", DefaultModel: "auto",

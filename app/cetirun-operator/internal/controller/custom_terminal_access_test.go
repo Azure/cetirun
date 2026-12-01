@@ -66,13 +66,22 @@ func TestCustomTerminalUsesSeparateServiceAndStopsOnSuspension(t *testing.T) {
 				t.Fatal(err)
 			}
 			foundTerminal, foundDesktop := false, false
+			authPaths := map[string]bool{}
 			for _, rule := range route.Spec.Http {
 				for _, destination := range rule.Route {
 					switch destination.Destination.Port.Number {
+					case 8080:
+						path := rule.Match[0].Uri.GetExact()
+						if destination.Destination.Host != "cetirun-portal.cetirun-system.svc.cluster.local" ||
+							rule.Match[0].Method.GetExact() != "GET" ||
+							(path != "/_cetirun/auth/start" && path != "/_cetirun/auth/callback") {
+							t.Fatal("unapproved instance authentication endpoint")
+						}
+						authPaths[path] = true
 					case 7681:
 						foundTerminal = true
 						want := terminalpolicy.WorkloadName("cetirun-completion") + ".cetirun-completion.svc.cluster.local"
-						if destination.Destination.Host != want || rule.Match[0].Uri.GetPrefix() != "/completion/term/" || rule.Retries != nil {
+						if destination.Destination.Host != want || rule.Match[0].Uri.GetPrefix() != "/term/" || rule.Retries != nil {
 							t.Fatal("terminal route target, prefix or retry policy changed")
 						}
 					case 6080:
@@ -82,7 +91,7 @@ func TestCustomTerminalUsesSeparateServiceAndStopsOnSuspension(t *testing.T) {
 					}
 				}
 			}
-			if !foundTerminal || foundDesktop != desktop {
+			if !foundTerminal || foundDesktop != desktop || len(authPaths) != 2 {
 				t.Fatal("routes do not match platform services")
 			}
 			deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
