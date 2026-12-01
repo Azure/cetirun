@@ -103,6 +103,15 @@ def _instance_auth_provider(service="cetirun-portal.cetirun-system.svc.cluster.l
     }
 
 
+def _validate_instance_auth_provider(provider: object, service: str) -> None:
+    """Reject drift in the security-sensitive instance authorizer contract."""
+    expected = _instance_auth_provider(service)
+    if provider != expected:
+        raise RuntimeError(
+            "cetirun-instance-auth extension provider does not match the required contract"
+        )
+
+
 def _load_mesh(mesh_text: str) -> dict:
     if not isinstance(mesh_text, str):
         raise RuntimeError("Istio mesh configuration is invalid")
@@ -175,9 +184,7 @@ def _ensure_provider(mesh_text: str, add_missing: bool, service=None, instance_a
             providers.append(_instance_auth_provider(instance_auth_service))
             changed = True
         else:
-            instance_http = instance_matches[0].get("envoyExtAuthzHttp")
-            if not isinstance(instance_http, dict) or instance_http.get("service") != instance_auth_service:
-                raise RuntimeError("cetirun-instance-auth extension provider points to another service")
+            _validate_instance_auth_provider(instance_matches[0], instance_auth_service)
     if "authorization" not in headers:
         headers.append("authorization")
         changed = True

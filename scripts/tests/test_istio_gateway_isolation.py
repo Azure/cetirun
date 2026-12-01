@@ -24,8 +24,8 @@ LUA_LIBRARY = ctypes.util.find_library("lua5.4")
 
 class IstioGatewayIsolationTests(unittest.TestCase):
     @staticmethod
-    def _call_rendered_lua(script, function, value):
-        """Evaluate one pure helper from rendered Envoy Lua when liblua is available."""
+    def _call_rendered_lua(script, function, value=None):
+        """Evaluate a rendered Envoy Lua helper with a synthetic value/fixture."""
         lua = ctypes.CDLL(LUA_LIBRARY)
         lua.luaL_newstate.restype = ctypes.c_void_p
         lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
@@ -44,14 +44,106 @@ class IstioGatewayIsolationTests(unittest.TestCase):
             if lua.luaL_loadstring(state, script.encode()) != 0 or lua.lua_pcallk(state, 0, 0, 0, 0, None) != 0:
                 raise AssertionError("rendered ownership Lua did not compile")
             lua.lua_getglobal(state, function.encode())
-            lua.lua_pushstring(state, value.encode())
-            if lua.lua_pcallk(state, 1, 1, 0, 0, None) != 0:
+            arguments = 0
+            if value is not None:
+                lua.lua_pushstring(state, value.encode())
+                arguments = 1
+            if lua.lua_pcallk(state, arguments, 1, 0, 0, None) != 0:
                 raise AssertionError(f"rendered Lua helper {function} failed")
             length = ctypes.c_size_t()
             result = lua.lua_tolstring(state, -1, ctypes.byref(length))
             return result[:length.value].decode() if result else None
         finally:
             lua.lua_close(state)
+
+    @staticmethod
+    def _inline_lua(rendered, name):
+        for document in yaml.safe_load_all(rendered):
+            if document and document.get("kind") == "EnvoyFilter" and document.get("metadata", {}).get("name") == name:
+                for patch in document["spec"]["configPatches"]:
+                    config = patch.get("patch", {}).get("value", {}).get("typed_config", {})
+                    if config.get("inline_code"):
+                        return config["inline_code"]
+        raise AssertionError(f"rendered EnvoyFilter {name} has no Lua code")
+
+    @staticmethod
+    def _header_fixture(path, host="demo-11111111-1111-1111-1111-111111111111.apps.example.com"):
+        return f'''
+function header_fixture()
+  local values = {{
+    [":path"] = {json.dumps(path)}, [":method"] = "GET",
+    [":authority"] = {json.dumps(host)},
+    ["authorization"] = "Bearer native-token",
+    ["x-cetirun-owner-object-id"] = "spoofed",
+    ["x-cetirun-portal-id-token"] = "spoofed-token",
+    ["cookie"] = "__Host-cetirun_oauth2=platform; app_session=keep",
+    ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
+  }}
+  local metadata = {{}}
+  function metadata:get(key)
+    return key == "cetirun" and metadata.cetirun or nil
+  end
+  function metadata:set(namespace, key, value)
+    metadata[namespace] = metadata[namespace] or {{}}
+    metadata[namespace][key] = value
+  end
+  local headers = {{}}
+  function headers:get(name) return values[name] end
+  function headers:remove(name)
+    values[name] = nil
+  end
+  function headers:replace(name, value) values[name] = value end
+  function headers:add(name, value)
+    values[name] = values[name] or {{}}
+    table.insert(values[name], value)
+  end
+  function headers:getNumValues(name)
+    return values[name] and #values[name] or 0
+  end
+  function headers:getAtIndex(name, index)
+    return values[name] and values[name][index + 1]
+  end
+  local stream, handle = {{}}, {{}}
+  function stream:dynamicMetadata() return metadata end
+  function handle:headers() return headers end
+  function handle:streamInfo() return stream end
+  if security_request then security_request(handle) end
+  envoy_on_request(handle)
+  local cookie = values["cookie"] or ""
+  local auth = values["authorization"] or ""
+  local request_host = values["x-cetirun-request-host"] or ""
+  local request_path = values["x-cetirun-request-path"] or ""
+  return table.concat({{auth, cookie, request_host, request_path,
+    values["x-cetirun-owner-object-id"] or "", values["x-cetirun-portal-id-token"] or ""}}, "\\t")
+end
+'''
+
+    @staticmethod
+    def _response_fixture(path):
+        return f'''
+function response_fixture()
+  local values = {{
+    ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
+  }}
+  local metadata = {{cetirun = {{path = {json.dumps(path)}, host = "demo-11111111-1111-1111-1111-111111111111.apps.example.com"}}}}
+  function metadata:get(key) return metadata[key] end
+  local headers = {{}}
+  function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  function headers:add(name, value) values[name] = values[name] or {{}}; table.insert(values[name], value) end
+  function headers:getNumValues(name) return values[name] and #values[name] or 0 end
+  function headers:getAtIndex(name, index) return values[name] and values[name][index + 1] end
+  local stream = {{}}
+  function stream:dynamicMetadata() return metadata end
+  local handle = {{}}
+  function handle:headers() return headers end
+  function handle:streamInfo() return stream end
+  envoy_on_response(handle)
+  local cookies = values["set-cookie"] or {{}}
+  return table.concat(cookies, "\\t") .. "\\n" .. (values["cache-control"] or "") .. "\\n" .. (values["referrer-policy"] or "")
+end
+'''
 
     @staticmethod
     def render(*extra):
@@ -89,6 +181,21 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         self.assertIn('handle:headers():replace("x-cetirun-request-host", host)', SECURITY)
         self.assertIn('handle:headers():replace("x-cetirun-request-path", path)', SECURITY)
 
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_request_filters_strip_spoofed_headers_and_restore_native_credential(self):
+        rendered = self.render().stdout
+        security = self._inline_lua(rendered, "cetirun-security-headers")
+        alias = self._inline_lua(rendered, "cetirun-ownership-check")
+        result = self._call_rendered_lua(
+            security + "\nsecurity_request = envoy_on_request\n" + alias
+            + self._header_fixture("/desktop"), "header_fixture"
+        ).split("\t")
+        self.assertEqual(result[0], "Bearer native-token")
+        self.assertEqual(result[1], "app_session=keep")
+        self.assertEqual(result[2], "demo-11111111-1111-1111-1111-111111111111.apps.example.com")
+        self.assertEqual(result[3], "/desktop")
+        self.assertEqual(result[4:], ["", ""])
+
     def test_all_set_cookie_values_are_filtered_and_normal_cookies_retained(self):
         self.assertIn('getNumValues("set-cookie")', SECURITY)
         self.assertIn('getAtIndex("set-cookie", index)', SECURITY)
@@ -96,6 +203,25 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         self.assertIn('name:match("^__Host%-cetirun_")', SECURITY)
         self.assertIn('name:match("^_cetirun_oauth2[_%-]")', SECURITY)
         self.assertIn('lower:match(";%s*domain%s*=")', SECURITY)
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_response_filter_removes_platform_and_domain_cookies(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        result = self._call_rendered_lua(
+            script + self._response_fixture("/desktop"), "response_fixture"
+        ).split("\n")
+        self.assertEqual(result[0], "app_session=ok; Path=/")
+        self.assertEqual(result[1:], ["", "strict-origin-when-cross-origin"])
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_auth_callback_keeps_cookie_exchange_and_sets_no_store(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        result = self._call_rendered_lua(
+            script + self._response_fixture("/_cetirun/auth/callback?code=synthetic"),
+            "response_fixture",
+        ).split("\n")
+        self.assertIn("__Host-cetirun_oauth2=bad", result[0])
+        self.assertEqual(result[1:], ["no-store", "no-referrer"])
 
     def test_callback_security_headers_and_application_csp_intersection(self):
         self.assertIn('handle:headers():replace("cache-control", "no-store")', SECURITY)
@@ -127,7 +253,7 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         ):
             self.assertIn(f'name: "{route}"', rendered)
         self.assertIn("applyTo: HTTP_ROUTE", STREAM_DURATION)
-        self.assertIn("max_stream_duration: 300s", STREAM_DURATION)
+        self.assertIn("route:\n            max_stream_duration:\n              max_stream_duration: 300s", STREAM_DURATION)
         self.assertNotIn("applyTo: NETWORK_FILTER", STREAM_DURATION)
         self.assertNotIn("http_connection_manager", STREAM_DURATION)
         self.assertNotIn("portal", STREAM_DURATION.lower())

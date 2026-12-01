@@ -40,7 +40,7 @@ class WebappRuntimeTests(unittest.TestCase):
             "HERMES_PYTHON": "/usr/local/bin/hermes-python", "API_SERVER_ENABLED": "true",
             "API_SERVER_HOST": "0.0.0.0", "API_SERVER_PORT": "8642", "CETIRUN_AI_GATEWAY": "true",
             "HERMES_WEBAPP_ENABLED": "true", "HERMES_WEBAPP_HOST": "0.0.0.0", "HERMES_WEBAPP_PORT": "9120",
-            "HERMES_WEBAPP_PUBLIC_URL": "https://agents.example.com/ui/synthetic-agent",
+            "HERMES_WEBAPP_PUBLIC_URL": "https://synthetic-agent.apps.example.com/",
             "HERMES_WEBAPP_DIST": str(self.image / "apps/desktop/dist-webapp"),
             "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "cetirun", "API_SERVER_KEY": "synthetic-api-key-" * 3,
             "CETIRUN_AUTH_KEY": "synthetic-signing-key-" * 3, "CETIRUN_GATEWAY_KEY_ENV": "CETIRUN_GATEWAY_API_KEY",
@@ -224,7 +224,7 @@ class WebappChartTests(unittest.TestCase):
             "helm", "template", "synthetic-agent", str(CHART), "--set", "aiGateway.enabled=true",
             "--set", "aiGateway.keySecretName=synthetic-model-key", "--set", "secrets.model=synthetic-model",
             "--set", "secrets.apiBase=http://gateway.example.com/v1",
-            "--set", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://agents.example.com/ui/synthetic-agent", *extra,
+            "--set", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://synthetic-agent.apps.example.com/", *extra,
         ], capture_output=True, text=True)
 
     def test_chart_renders_managed_mount_gateway_launcher_and_full_readiness(self):

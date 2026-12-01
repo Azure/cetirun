@@ -71,7 +71,7 @@
       },
       "gateway": {
         "controlUi": {
-          "dangerouslyAllowHostHeaderOriginFallback": true
+          "dangerouslyAllowHostHeaderOriginFallback": false
         },
         "mode": "local",
         "port": 18789,

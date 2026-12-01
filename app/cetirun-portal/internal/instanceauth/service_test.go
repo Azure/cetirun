@@ -211,6 +211,8 @@ func TestInstanceAuthHandoffAndSiblingIsolation(t *testing.T) {
 		{"ticket reuse", hostB, "GET", "", "same-origin", "", ca},
 		{"sibling GET", hostB, "GET", "https://" + hostA, "same-site", "", cb},
 		{"sibling resource without Origin", hostB, "GET", "", "same-site", "", cb},
+		{"resource without browser metadata", hostB, "GET", "", "", "", cb},
+		{"HEAD without browser metadata", hostB, "HEAD", "", "", "", cb},
 		{"sibling POST", hostB, "POST", "https://" + hostA, "same-site", "", cb},
 		{"missing write Origin", hostB, "POST", "", "same-origin", "", cb},
 		{"null Origin", hostB, "POST", "null", "cross-site", "", cb},

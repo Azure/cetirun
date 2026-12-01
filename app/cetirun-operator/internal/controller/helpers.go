@@ -568,7 +568,7 @@ func platformRuntimeDefaults(name string) map[string]any {
 		"networkPolicy": map[string]any{
 			"istioNamespace": "aks-istio-system", "istioIngressNamespace": "aks-istio-ingress",
 		},
-		"desktop": map[string]any{"novncPathPrefix": name + "/desktop/"},
+		"desktop": map[string]any{"novncPathPrefix": "desktop/"},
 	}
 }
 
@@ -707,7 +707,7 @@ func routeName(path string) string {
 		return "cetirun-instance-desktop"
 	case "/v1":
 		return "cetirun-instance-hermes-api"
-	case "/healthz", "/readyz":
+	case "/health", "/healthz", "/readyz":
 		return "cetirun-instance-hermes-health"
 	default:
 		return "cetirun-instance-root"

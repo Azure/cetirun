@@ -32,7 +32,7 @@ class ConnectionsMCPChartTests(unittest.TestCase):
             "--set-string",
             "aiGateway.keySecretName=lint-model-key",
             "--set-string",
-            "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://agents.example.com/ui/cetirun",
+            "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://cetirun.apps.example.com/",
             "--set-json",
             'aiGateway.models=[{"id":"lint-model","name":"Lint model"}]',
             "--set",

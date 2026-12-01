@@ -117,7 +117,7 @@ def reconciled_values(agent_type):
     }
     if agent_type == "hermes":
         # The chart requires the Hermes Webapp's public URL; the operator sets it from the platform domain.
-        values["hermes"] = {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://agents.example.com/ui/example-agent"}}
+        values["hermes"] = {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://example-agent.apps.example.com/"}}
     return values
 
 

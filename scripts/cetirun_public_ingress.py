@@ -156,6 +156,10 @@ def normalize(data):
         for field in ("subscriptionID", "resourceGroupName", "hostedZoneName", "managedIdentityClientID", "managedIdentityResourceID", "oidcIssuer"):
             text_field(dns_config.get(field), "instanceAzureDNS." + field)
         require(dns_name(dns_config["hostedZoneName"]), "instanceAzureDNS.hostedZoneName must be a DNS hostname")
+        suffix = c["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns_config["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within instanceAzureDNS.hostedZoneName")
     absolute_path(c.get("stateDirectory"), "stateDirectory")
     state = Path(c["stateDirectory"]).resolve()
     require(state != ROOT and ROOT not in state.parents, "stateDirectory must be outside the repository")
@@ -552,6 +556,10 @@ class Ingress:
         if not self.config.get("instanceDomainSuffix"):
             return
         dns = self.config["instanceAzureDNS"]
+        suffix = self.config["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within the configured Azure DNS zone")
         identity = self.az_for_instance_dns("identity", "show", "--ids", dns["managedIdentityResourceID"])
         require(identity.get("clientId") == dns["managedIdentityClientID"],
                 "Azure DNS managed identity resource does not match managedIdentityClientID")
@@ -576,8 +584,9 @@ class Ingress:
             except (KeyError, IngressError):
                 issuer = ""
         issuer = issuer or dns.get("oidcIssuer", "")
-        require(issuer and any(item.get("subject") == expected_subject and item.get("issuer") == issuer
-                               and "api://AzureADTokenExchange" in item.get("audiences", [])
+        require(issuer and any((item.get("properties") or {}).get("subject") == expected_subject
+                               and (item.get("properties") or {}).get("issuer") == issuer
+                               and "api://AzureADTokenExchange" in (item.get("properties") or {}).get("audiences", [])
                     for item in federated),
                 "Managed identity has no matching issuer, subject, or audience for the cert-manager ServiceAccount")
 
@@ -585,20 +594,28 @@ class Ingress:
         if not self.config.get("instanceDomainSuffix"):
             return
         dns = self.config["instanceAzureDNS"]
-        existing = self.az_for_instance_dns("network", "dns", "record-set", "a", "show",
-                                            "--resource-group", dns["resourceGroupName"],
-                                            "--zone-name", dns["hostedZoneName"], "--name", "*")
-        records = {item.get("ipv4Address") for item in existing.get("aRecords", [])}
+        suffix = self.config["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within the configured Azure DNS zone")
+        relative = suffix[:-len(zone)].rstrip(".") if suffix != zone else ""
+        record_name = "*." + relative if relative else "*"
+        listed = self.az_for_instance_dns("network", "dns", "record-set", "a", "list",
+                                          "--resource-group", dns["resourceGroupName"],
+                                          "--zone-name", dns["hostedZoneName"])
+        require(isinstance(listed, list), "Azure DNS A record listing returned an invalid response")
+        existing = next((item for item in listed if item.get("name", "").lower().rstrip(".") == record_name), None)
+        records = {item.get("ipv4Address") for item in (existing or {}).get("aRecords", [])}
         if records == {self.service["ip"]}:
             return
         require(not records, "Existing wildcard DNS record does not point only to the ingress address")
         self.mutate("instance-wildcard-dns", lambda: (
             self.az_for_instance_dns("network", "dns", "record-set", "a", "create",
                                      "--resource-group", dns["resourceGroupName"], "--zone-name", dns["hostedZoneName"],
-                                     "--name", "*", "--ttl", "300"),
+                                     "--name", record_name, "--ttl", "300"),
             self.az_for_instance_dns("network", "dns", "record-set", "a", "add-record",
                                      "--resource-group", dns["resourceGroupName"], "--zone-name", dns["hostedZoneName"],
-                                     "--name", "*", "--ipv4-address", self.service["ip"])))
+                                     "--name", record_name, "--ipv4-address", self.service["ip"])))
         check_instance_dns(self.config["instanceDomainSuffix"], self.service["ip"])
 
     def resource_check(self, doc, release, namespace):
@@ -1019,9 +1036,12 @@ class Ingress:
         # release's Certificate has not yet been created.
         if self.api_groups.issuperset({"certificates.cert-manager.io"}):
             certificates = json.loads(self.kube("get", "certificates.cert-manager.io", "--namespace", i["namespace"], "-o", "json"))["items"]
+            managed_certificates = set(CERTIFICATES.values())
+            if self.config.get("instanceDomainSuffix"):
+                managed_certificates.update(INSTANCE_CERTIFICATES.values())
             for cert in certificates:
-                if cert["spec"].get("secretName") in CERTIFICATES.values():
-                    require(cert["metadata"]["name"] in CERTIFICATES.values()
+                if cert["spec"].get("secretName") in managed_certificates:
+                    require(cert["metadata"]["name"] in managed_certificates
                             and metadata_owned(cert, i["release"], i["releaseNamespace"]), "Another Certificate already writes the target TLS Secret")
 
     def preflight(self):
@@ -1228,6 +1248,8 @@ class Ingress:
         name = INSTANCE_CERTIFICATES["production"]
         cert = self.get("certificate.cert-manager.io", name, i["namespace"])
         require(cert and condition(cert, "Ready"), "Instance production wildcard Certificate is not Ready")
+        self.renewal_check(cert)
+        self.certificate_secret_check(cert)
         secret_name = "cetirun-apps-tls"
         encoded = self.kube("get", "secret", secret_name, "--namespace", i["namespace"], "-o", r"jsonpath={.data.tls\.crt}")
         try:
@@ -1240,7 +1262,12 @@ class Ingress:
         leaf.write_text(chain[0] + "\n")
         probe = "probe." + self.config["instanceDomainSuffix"]
         self.run(["openssl", "x509", "-in", str(leaf), "-noout", "-checkend", "0"])
-        self.run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", probe, str(leaf)])
+        intermediates = self.scratch / "instance-chain.pem"
+        intermediates.write_text("\n".join(chain[1:]) + "\n")
+        command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", probe]
+        if len(chain) > 1:
+            command += ["-untrusted", str(intermediates)]
+        self.run([*command, str(leaf)])
         if check_served:
             with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
                 with tls_context().wrap_socket(raw, server_hostname=probe) as tls:
@@ -1339,8 +1366,10 @@ class Ingress:
         status, location, _ = self.http("/", secure=False)
         require(status == 301 and location == f"https://{self.domain}/", "Ordinary HTTP must redirect to HTTPS")
         if instance_expected:
-            require(self.state.get("instanceCertificateSHA256") == instance_expected,
-                    "Instance wildcard certificate fingerprint differs from the prepared receipt")
+            # A cert-manager renewal legitimately rotates the leaf. The served
+            # certificate was already checked against the current Secret above;
+            # do not mutate the preparation receipt during read-only verify.
+            pass
         status, location, _ = self.http("/")
         redirect = urlsplit(location or "")
         require(status in (302, 303) and redirect.scheme == "https" and redirect.hostname == "login.microsoftonline.com",

@@ -23,6 +23,7 @@ spec:
       patch:
         operation: MERGE
         value:
-          max_stream_duration:
-            max_stream_duration: 300s
+          route:
+            max_stream_duration:
+              max_stream_duration: 300s
     {{- end }}

@@ -204,7 +204,9 @@ func BrowserRequestAllowed(method, host string, h http.Header) bool {
 		return true
 	}
 	site := h.Get("Sec-Fetch-Site")
-	return site == "same-origin" || site == "" && origin == "" || origin == "https://"+host && site == ""
+	// An absent Origin alone cannot establish where a resource request came
+	// from. Require Fetch Metadata or an explicit matching Origin.
+	return site == "same-origin" || origin == "https://"+host && site == ""
 }
 
 func (s *Service) Start(w http.ResponseWriter, r *http.Request) {

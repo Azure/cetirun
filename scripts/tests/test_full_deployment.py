@@ -86,7 +86,7 @@ class SyntheticCluster(DEPLOY.Deployment):
             if "-startdate" in command:
                 return "notBefore=Jan  1 00:00:00 2000 GMT\n"
             if "-checkhost" in command:
-                return f"Hostname {self.config['domain']} does match certificate\n"
+                return f"Hostname {command[command.index('-checkhost') + 1]} does match certificate\n"
             return "public certificate check passed\n"
         if command[0] == sys.executable:
             if "ensure-oauth2-proxy-id-token-header.py" not in command[2]:
@@ -743,7 +743,7 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
         self.assertEqual(plan["releases"]["broker"]["namespace"], "cetirun-credentials")
         # The ADX-Mon collection is part of every deployment.
         self.assertEqual(set(plan["releases"]["platform"]["workloads"]), {
-            "cetirun-operator", "cetirun-portal", "cetirun-ai-gateway", "cetirun-ai-gateway-postgresql",
+            "cetirun-operator", "cetirun-portal", "cetirun-portal-instance-sessions", "cetirun-ai-gateway", "cetirun-ai-gateway-postgresql",
             "cetirun-ai-gateway-valkey", "cetirun-connections-mcp", "cetirun-sandbox-admission",
             "cetirun-adx-mon-ingestor", "cetirun-telemetry", "cetirun-kube-state-metrics"})
         platform = deployment.values["platform"]
@@ -865,6 +865,46 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing regeneration"):
             deployment.execute()
         self.assertEqual(deployment.writes, [])
+
+    def test_instance_session_store_can_be_added_once_to_an_existing_release(self):
+        deployment = self.deployment()
+        deployment.execute()
+        deployment.writes.clear()
+        session_name = "cetirun-portal-instance-sessions"
+        for kind in ("secret", "deployment"):
+            deployment.objects.pop((kind, "cetirun-system", session_name))
+        original_helm = deployment.helm
+
+        def previous_release(*args, **kwargs):
+            result = original_helm(*args, **kwargs)
+            if args[:3] == ("get", "manifest", deployment.config["platform"]["release"]):
+                return yaml.safe_dump_all(doc for doc in yaml.safe_load_all(result)
+                                          if doc.get("metadata", {}).get("name") != session_name)
+            return result
+
+        with patch.object(deployment, "helm", side_effect=previous_release):
+            deployment.preflight()
+        self.assertEqual(deployment.writes, [])
+        # A store already recorded by Helm cannot be silently recreated, even
+        # if both its live Deployment and Secret were removed.
+        with self.assertRaisesRegex(ValueError, "refusing regeneration"):
+            deployment.preflight()
+        self.assertEqual(deployment.writes, [])
+
+    def test_missing_instance_tls_secret_stops_before_writes(self):
+        deployment = self.deployment()
+        deployment.objects.pop(("secret", "aks-istio-ingress", "cetirun-apps-tls"))
+        with self.assertRaisesRegex(ValueError, "Required Secret reference is missing.*cetirun-apps-tls"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
+
+    def test_external_instance_tls_secret_name_is_validated(self):
+        config = copy.deepcopy(self.config)
+        config["istio"].setdefault("values", {})["instanceTLS"] = {"secretName": "external-apps-tls"}
+        deployment = self.deployment(config, "external-apps-tls")
+        self.assertIn(("Secret", "aks-istio-ingress", "external-apps-tls", "tls.crt"), deployment.references())
+        deployment.check_tls()
+        self.assertTrue(any("probe.apps.example.com" in command for command in deployment.commands if command[0] == "openssl"))
 
     def test_installed_release_with_an_api_the_cluster_no_longer_serves_stops_before_writes(self):
         # Earlier platform releases hold the AI Gateway's PodMonitor of managed Prometheus. Turning managed
@@ -1061,6 +1101,10 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
         deployment.execute()
         self.assertTrue(any("ensure-oauth2-proxy-id-token-header.py" in " ".join(map(str, command))
                             and "istio-shared-configmap" in command for command in deployment.writes))
+        mesh_command = next(command for command in deployment.writes
+                            if "ensure-oauth2-proxy-id-token-header.py" in " ".join(map(str, command)))
+        self.assertEqual(mesh_command[mesh_command.index("--instance-auth-service") + 1],
+                         deployment.values["istio"]["portalAuth"]["clusterHost"])
 
 
 @unittest.skipUnless(shutil.which("helm"), "requires existing Helm")
@@ -2231,9 +2275,19 @@ class PublicTLSPreflightTests(unittest.TestCase):
     def test_current_matching_ingress_certificate_is_accepted(self):
         deployment = self.deployment("valid-ingress")
         leaf = self.certificate(host=deployment.config["domain"])
-        deployment.public_certificate = lambda *_args: leaf
+        wildcard = self.certificate(host="*." + deployment.values["istio"]["instanceDomainSuffix"])
+        deployment.public_certificate = lambda _ns, name, _key: wildcard if name == "cetirun-apps-tls" else leaf
         deployment.verify_certificate = lambda *_args, **_kwargs: None
         deployment.check_tls()
+        self.assertEqual(deployment.writes, [])
+
+    def test_instance_certificate_hostname_mismatch_is_rejected(self):
+        deployment = self.deployment("wrong-instance-ingress")
+        leaf = self.certificate(host=deployment.config["domain"])
+        deployment.public_certificate = lambda *_args: leaf
+        deployment.verify_certificate = lambda *_args, **_kwargs: None
+        with self.assertRaisesRegex(ValueError, "does not cover probe"):
+            deployment.check_tls()
         self.assertEqual(deployment.writes, [])
 
     def test_expired_ingress_certificate_is_rejected(self):

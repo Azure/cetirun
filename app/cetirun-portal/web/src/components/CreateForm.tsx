@@ -247,7 +247,7 @@ export function CreateForm({ onCreated, onCancel }: {
           </Field>
           <Switch checked={webUI} label="Serve Web UI" onChange={(_, data) => setWebUI(data.checked)} />
           <Field label={webUI ? "Web UI Port" : "HTTP Port (optional)"} required={webUI}
-            hint={webUI ? "Serve a browser UI through platform authentication instead of the Chat API. The image must support /ui/<instance>/ and /healthz." : "Leave blank for headless operation. Platform Terminal and Desktop do not need this port."}>
+            hint={webUI ? "Serve a browser UI through platform authentication instead of the Chat API. The image must serve its UI at / and provide /healthz." : "Leave blank for headless operation. Platform Terminal and Desktop do not need this port."}>
             <Input type="number" min={1} max={65535} step={1} value={port} required={webUI} onChange={(_, data) => setPort(data.value)} placeholder="e.g. 8080" />
           </Field>
         </>

@@ -1359,6 +1359,8 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
         values["platform"].update(PUBLIC_TLS.chart_values(tls_config, config["domain"], production=True, bootstrap=False))
         values["istio"]["tls"]["enabled"] = False
         values["istio"]["gateway"]["includeWildcardHost"] = True
+        if values["istio"]["instanceTLS"]["secretName"] != "cetirun-apps-tls":
+            raise ValueError("Managed publicTLS requires instanceTLS.secretName=cetirun-apps-tls")
     config["_source"] = source
     if published_artifacts:
         runtime_digest = published_artifacts.get("charts", {}).get("cetirun", {}).get("digest")
@@ -1891,6 +1893,7 @@ class Deployment:
                 refs.add(("Secret", "cetirun-" + admin["instanceName"], admin["monitor"]["slackSecretName"], key))
         for namespace, name, keys in (
             (c["istio"]["ingressNamespace"], "cetirun-tls", ("tls.crt", "tls.key")),
+            (c["istio"]["ingressNamespace"], self.values["istio"]["instanceTLS"]["secretName"], ("tls.crt", "tls.key")),
             (c["broker"]["namespace"], broker["tls"]["secretName"], (broker["tls"]["certKey"], broker["tls"]["keyKey"], broker["tls"]["clientCAKey"])),
             (c["platform"]["namespace"], operator["sandboxAdmission"]["tlsSecretName"], ("tls.crt", "tls.key")),
             (c["platform"]["namespace"], operator["connectionsMCP"]["caSecretName"], ("ca.crt",)),
@@ -1974,11 +1977,11 @@ class Deployment:
                                 client_uri=f"spiffe://cluster.local/ns/{b['toolService']['namespace']}/sa/{b['toolService']['serviceAccount']}")
         if self.defer_public_tls:
             return
-        certificates = [("ingress-public", "cetirun-tls", c["domain"])]
-        if (c.get("publicTLS", {}).get("instanceDomainSuffix") and
-                self.resource("secret", "cetirun-apps-tls", c["istio"]["ingressNamespace"])):
-            certificates.append(("ingress-instances", "cetirun-apps-tls",
-                                 "probe." + c["publicTLS"]["instanceDomainSuffix"]))
+        certificates = [
+            ("ingress-public", "cetirun-tls", c["domain"]),
+            ("ingress-instances", self.values["istio"]["instanceTLS"]["secretName"],
+             "probe." + self.values["istio"]["instanceDomainSuffix"]),
+        ]
         for label, secret_name, hostname in certificates:
             ingress = self.scratch / (label + ".pem")
             ingress.write_text(self.public_certificate(c["istio"]["ingressNamespace"], secret_name, "tls.crt"))
@@ -2712,7 +2715,17 @@ class Deployment:
                     # ingestor's TLS Secret; once the ingestor exists, the Secret is kept.
                     adding_observability = (name == "platform" and metadata["name"] == self.observability_tls_secret()
                         and not self.resource("StatefulSet", OBSERVABILITY_INGESTOR, namespace))
-                    if not adding_sessions and not adding_observability:
+                    portal_name = (self.values["platform"]["cetirun-portal"].get("fullnameOverride") or "cetirun-portal")[:63].rstrip("-")
+                    instance_sessions = portal_name + "-instance-sessions"
+                    adding_instance_sessions = (name == "platform" and metadata["name"] == instance_sessions
+                        and not self.resource("Deployment", instance_sessions, namespace))
+                    if adding_instance_sessions:
+                        previous_manifest = self.helm("get", "manifest", section["release"], "--namespace", section["namespace"])
+                        adding_instance_sessions = not any(
+                            previous and previous.get("kind") in ("Secret", "Deployment")
+                            and previous.get("metadata", {}).get("name") == instance_sessions
+                            for previous in yaml.safe_load_all(previous_manifest))
+                    if not adding_sessions and not adding_observability and not adding_instance_sessions:
                         raise ValueError(f"Retained Secret {namespace}/{metadata['name']} is missing; refusing regeneration")
         self.check_release_apis()
         if not self.values["platform"]["cetirun-operator"]["enabled"]:
@@ -2994,7 +3007,8 @@ class Deployment:
         self.ready("istio")
         command = [sys.executable, "-B", str(ROOT / "scripts/ensure-oauth2-proxy-id-token-header.py"),
                    "--context", c["target"]["context"], "--namespace", c["istio"]["controlPlaneNamespace"],
-                   "--name", c["istio"]["meshConfigMap"], "--service", self.oauth_service()]
+                   "--name", c["istio"]["meshConfigMap"], "--service", self.oauth_service(),
+                   "--instance-auth-service", self.values["istio"]["portalAuth"]["clusterHost"]]
         if self.mesh_uid:
             command += ["--uid", self.mesh_uid]
         if c["istio"].get("mode", "manage") == "manage" and not self.published_artifacts:

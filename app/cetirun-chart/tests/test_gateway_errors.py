@@ -90,7 +90,7 @@ class GatewayErrorsChartTests(unittest.TestCase):
             "--set-string", "secrets.model=lint-model",
             "--set-string", "secrets.apiBase=http://gateway.example.svc.cluster.local:4000/v1",
             "--set-string", "aiGateway.keySecretName=lint-model-key",
-            "--set-string", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://agents.example.com/ui/cetirun",
+            "--set-string", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://cetirun.apps.example.com/",
             "--set-json", 'aiGateway.models=[{"id":"lint-model","name":"Lint model"}]',
             *extra,
         ]

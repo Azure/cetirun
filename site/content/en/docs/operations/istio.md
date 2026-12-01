@@ -587,7 +587,9 @@ coordinated Portal and store restarts.
 
 Browser writes and WebSockets require an exact `Origin`. Fetch metadata checks
 also reject sibling-origin resource requests, while permitting top-level page
-navigation. Portal management APIs apply the same browser boundary. Different
+navigation. Resource requests without Fetch Metadata require an exact `Origin`;
+older browsers that supply neither are unsupported. Portal management APIs
+apply the same browser boundary. Different
 subdomains can still be same-site; `SameSite` alone is not the isolation check.
 
 By default, OAuth2 Proxy uses Entra's `preferred_username` as its email claim.

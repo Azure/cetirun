@@ -438,11 +438,11 @@ func main() {
             self.render({"oauth2Proxy": {"logging": value}}, error="oauth2Proxy.logging")
         self.render({"oauth2Proxy": {"logging": {"requests": False}}}, error="oauth2Proxy.logging.requests")
 
-    @unittest.skip("instanceDomainSuffix is a required origin boundary, not a legacy optional value")
     def test_missing_new_values_keep_compatible_defaults_on_upgrade(self):
         default = self.render()
         old = self.render({
-            "gateway": {"includeWildcardHost": None},
+            "instanceDomainSuffix": "apps.example.com",
+            "gateway": {"includeWildcardHost": True},
             "oauth2Proxy": {"logging": None, "skipJwtBearerTokens": None},
             "cookieSecretLegacyNamespace": None,
         }, upgrade=True)

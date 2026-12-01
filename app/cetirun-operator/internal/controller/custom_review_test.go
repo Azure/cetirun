@@ -44,6 +44,10 @@ import (
 func runningCustomReview(t *testing.T) *completionScenario {
 	t.Helper()
 	s := newCompletionScenario(t)
+	// Native routes are now bound to the immutable instance origin. Keep this
+	// legacy Custom review fixture on a synthetic public suffix so it exercises
+	// the same production routing contract as a configured Operator.
+	s.reconciler.DomainSuffix = "platform.example.com"
 	if err := s.step(); err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +658,7 @@ func TestControllerPlatformConfigurationParity(t *testing.T) {
 			t.Fatalf("%s lost platform defaults: %v", typ, network)
 		}
 		desktop := h.lastValues["desktop"].(map[string]any)
-		if desktop["novncPathPrefix"] != "example/desktop/" || desktop["image"].(map[string]any)["repository"] != "registry.example.com/cetirun-desktop" {
+		if desktop["novncPathPrefix"] != "desktop/" || desktop["image"].(map[string]any)["repository"] != "registry.example.com/cetirun-desktop" {
 			t.Fatal("controller did not preserve desktop routing/image defaults")
 		}
 		ch, err := loader.Load("../../../cetirun-chart")

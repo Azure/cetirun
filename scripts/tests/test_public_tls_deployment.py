@@ -38,8 +38,9 @@ class BoundIngress(ingress_tests.SyntheticAPIIngress):
         super()._deploy_ingress(production)
         if production:
             namespace = self.config["ingress"]["namespace"]
-            self.cluster.objects[("secret", namespace, "cetirun-tls")] = {"name": "cetirun-tls", "uid": "cert-manager-cetirun-tls"}
-            self.cluster.keys[(namespace, "cetirun-tls")] = {"tls.crt", "tls.key"}
+            for name in ("cetirun-tls", "cetirun-apps-tls"):
+                self.cluster.objects[("secret", namespace, name)] = {"name": name, "uid": "cert-manager-" + name}
+                self.cluster.keys[(namespace, name)] = {"tls.crt", "tls.key"}
         # Keep the deployment fake's Helm view coherent with the independently
         # rendered certificate-only revision.
         self.cluster.installed.add(self.config["ingress"]["release"])
@@ -119,8 +120,9 @@ class PublicTLSDeploymentTests(unittest.TestCase):
         cluster.seed_references()
         # This output must be created by cert-manager during the helper stage,
         # never accepted as a pre-existing deployment reference.
-        cluster.objects.pop(("secret", config["istio"]["ingressNamespace"], "cetirun-tls"), None)
-        cluster.keys.pop((config["istio"]["ingressNamespace"], "cetirun-tls"), None)
+        for name in ("cetirun-tls", "cetirun-apps-tls"):
+            cluster.objects.pop(("secret", config["istio"]["ingressNamespace"], name), None)
+            cluster.keys.pop((config["istio"]["ingressNamespace"], name), None)
         ingress = captured["ingress"]
         original_upgrade = cluster.upgrade
 
