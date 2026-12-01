@@ -441,11 +441,11 @@ that it finds:
 | Rule | An alert for each | Values under `alerter.rules` |
 | --- | --- | --- |
 | `cetirun-collection-health` | Check of `CollectionHealth()` with the status `Failed` | `collectionHealth` |
-| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses itself before it calls a provider, for a key, a model, a budget, or a request limit, do not count. An outage of its database counts | `gatewayFailures`: `failedShare`, `minimumCalls` |
+| `cetirun-gateway-failures` | Cluster where more than 25% of the AI Gateway calls of clients failed in 15 minutes, with at least 20 calls. Calls that the AI Gateway refuses itself before it calls a provider, for a key, a model, a budget, or a request limit, do not count. An outage of its database counts. A call that LiteLLM sent on after a failed attempt counts once, with the outcome of its last attempt | `gatewayFailures`: `failedShare`, `minimumCalls` |
 | `cetirun-failed-agents` | Agent in the phase `Failed`, from the inventory | `failedAgents` |
 | `cetirun-full-volumes` | Volume claim with less than 10% free space, such as the HOME volume of an Agent | `fullVolumes`: `usedShare` |
 | `cetirun-full-node-file-systems` | File system of a node, of 1 GiB or more, that is more than 85% full | `fullNodeFileSystems`: `usedShare` |
-| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX in the two intervals before the run. Off by default | `budgetRefusals` |
+| `cetirun-budget-refusals` | AI Gateway key whose calls the AI Gateway refused for a budget, among the refusals that reached ADX in the two intervals before the run. The key of an Agent goes by the Agent, another key by its hash. Off by default | `budgetRefusals` |
 
 Each rule also has the values `enabled` and `interval`. The chart creates the
 rules on volumes and on node file systems only while the collector keeps their
@@ -507,8 +507,8 @@ or one rule by its name.
 | `Summary` | The detail, and links that run the query in Azure Data Explorer |
 | `Description` | Where to see more |
 | `Source` | The namespace and the name of the `AlertRule` |
-| `CorrelationID` | `<platform namespace>/<rule>://<rule>/<cluster>`, followed by the check, the Agent UID, the volume claim, the node and the device, or the key |
-| `CustomFields` | The cluster, and what the alert is about: the check, the Agent with its UID, owner alias, and Team, the volume claim, the node and the device, the key alias, or the counts of calls |
+| `CorrelationID` | `<platform namespace>/<rule>://<rule>/<cluster>`, followed by the check, the Agent UID, the volume claim, the node and the device, or the hash of a key without an Agent |
+| `CustomFields` | The cluster, and what the alert is about: the check, the Agent with its UID, owner alias, and Team, the volume claim, the node and the device, the key alias and the hash of a key without an Agent, or the counts of calls |
 
 When a query fails, the alerter sends an alert with the title
 `Alert <namespace>/<rule> has query errors on <Kusto endpoint>`. The alerter

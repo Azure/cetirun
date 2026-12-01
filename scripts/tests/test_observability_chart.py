@@ -322,6 +322,15 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertIn("let windowStart = _endTime - 2 * (_endTime - _startTime);\n", budget)
         self.assertIn("| where ingestion_time() > windowStart and ingestion_time() <= _endTime\n", budget)
         self.assertNotIn("_endTime - 2m", budget)
+        # One alert for each key: an Agent's key by the Agent's UID, another by its hash, as a key can have no alias.
+        self.assertIn('by Cluster, AgentUid, KeyHash = iff(isempty(AgentUid), KeyHash, "")\n', budget)
+        self.assertIn('CorrelationId = strcat("cetirun-budget-refusals/", Cluster, "/", iff(isempty(AgentUid), KeyHash, AgentUid))',
+                      budget)
+        # Each attempt of a call that LiteLLM sent on writes a line with the call ID: a call counts once, with the
+        # outcome of its last attempt, in the window of that attempt.
+        failures = self.find(defaults, "AlertRule", "cetirun-gateway-failures")["spec"]["query"]
+        self.assertIn("| summarize arg_max(Timestamp, Status, ErrorClass, ErrorCode) by Cluster, Call = coalesce(CallId, RequestId)\n"
+                      "| where Timestamp between ((end - 15m) .. end)\n", failures)
         documents = self.render(*ALERTER, "--set", "alerter.rules.gatewayFailures.failedShare=0.4",
                                 "--set", "alerter.rules.gatewayFailures.minimumCalls=50",
                                 "--set", "alerter.rules.fullVolumes.usedShare=0.8",
