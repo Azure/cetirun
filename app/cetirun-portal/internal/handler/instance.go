@@ -704,6 +704,9 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	auditTarget(r, "", string(instance.UID))
+	// The Agent exists: a later step that fails, such as saving its registry
+	// credentials, does not undo that this request created it.
+	auditApplied(r)
 	if req.RegistryAuth != nil {
 		if err := h.Kube.SaveRegistryCredentials(r.Context(), instance, *req.RegistryAuth, true); err != nil {
 			writeRegistryError(w, err, instance)

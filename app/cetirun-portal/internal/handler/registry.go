@@ -244,6 +244,8 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	auditTarget(r, "", string(existing.UID))
+	// The first request created this Agent; this one saves its credentials.
+	auditAction(r, auditCreateRetried)
 	// A retry resumes the persisted Agent, whose explicit source switches can
 	// differ from today's defaults for the original request's omitted fields.
 	// Revalidate that actual configuration before writing its credentials.

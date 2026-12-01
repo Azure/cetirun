@@ -69,27 +69,29 @@ The changes are the `POST`, `PUT`, `PATCH`, and `DELETE` requests of the Portal
 API. They include the private registry credentials, the GitHub Copilot sign-in,
 and the connections. A chat message is not a change. A GitHub Copilot sign-in
 completes in the `GET` request that polls it, and that request writes the line
-of the completion. Requests without a signed-in user get no line.
+of the completion. Another poll or a cancel can find the same completion and
+write its line again, with the same `audit_id`. Requests without a signed-in
+user get no line.
 
 | Key | Content |
 | --- | --- |
 | `msg` | `Portal change` |
 | `log_type` | `cetirun.portal.audit` |
-| `audit_id` | A random ID of the line. The log store can receive a line twice, with the same ID |
+| `audit_id` | The ID of the line, random but for the completion of a GitHub Copilot sign-in, whose ID comes from the Agent, the sign-in, and the outcome. The log store can receive a line twice, with the same ID |
 | `actor` | `alias`, `tenant_id`, `object_id`, and `admin` of the user. The tenant and object IDs are empty when the Portal does not verify the user's ID token |
 | `action` | The change, for example `agent.update` or `admin.policy.update` |
 | `route` | The route of the request, for example `PATCH /api/v1/instances/{name}` |
 | `target` | `kind`, `name`, `namespace`, and `uid` of the object, when the request names them. For an Agent, `namespace` is the namespace of its workload, `cetirun-<name>` |
 | `fields` | The names of the fields that the request sets or changes |
 | `status` | The HTTP status of the response |
-| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown` |
+| `outcome` | `succeeded` for a `2xx` status, `rejected` for `4xx`, `failed` for `5xx`, or `unknown`. A create whose Agent exists before a later step fails has `succeeded`, with the status and the error code of that step |
 | `error_code` | The `error.code` of an error response. The line never has the message |
 
 These are the actions:
 
-- Agents: `agent.create`, `agent.update`, `agent.delete`, `agent.upgrade`,
-  `agent.restart`, `agent.suspend`, `agent.resume`, `agent.registry_auth.put`,
-  and `agent.registry_auth.delete`.
+- Agents: `agent.create`, `agent.create.retry`, `agent.update`, `agent.delete`,
+  `agent.upgrade`, `agent.restart`, `agent.suspend`, `agent.resume`,
+  `agent.registry_auth.put`, and `agent.registry_auth.delete`.
 - GitHub Copilot sign-in: `agent.copilot_signin.start`,
   `agent.copilot_signin.cancel`, and `agent.copilot_signin.complete`.
 - Connections of an Agent: `agent.tool_identity.create`,
@@ -101,6 +103,13 @@ These are the actions:
   `admin.sandbox.create`, `admin.sandbox.update`, `admin.sandbox.delete`,
   `admin.team.create`, `admin.team.update`, `admin.team.delete`,
   `admin.policy.create`, `admin.policy.update`, and `admin.policy.delete`.
+
+An Agent create with private registry credentials creates the Agent, then
+saves the credentials. When the save fails, the answer is an error, and the
+line has the outcome `succeeded` with that status and error code: the Agent
+exists. A retry with the same `Idempotency-Key` finds that Agent and saves its
+credentials. Its line has the action `agent.create.retry`, so it does not
+count as another creation.
 
 For an Agent create or update, `fields` names the top-level fields of the
 request. The administrator update names `agent.image`, `agent.port`, and

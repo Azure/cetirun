@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -56,6 +58,12 @@ const (
 // completed. The poll that completes it, or that settles its outcome, is a
 // GET, which the middleware does not record, so its handler writes the line.
 const auditCopilotSignInCompleted = "agent.copilot_signin.complete"
+
+// auditCreateRetried is the action of a retry of an Agent create with private
+// registry credentials that finds the Agent that the first request created.
+// The retry saves the credentials, when they are not saved yet, and creates
+// nothing.
+const auditCreateRetried = "agent.create.retry"
 
 // NameSource says where the name of the object that a change route changes
 // comes from.
@@ -242,6 +250,12 @@ type auditRecord struct {
 	name   string
 	uid    string
 	fields []string
+	// action replaces the action of the route, for a request that made
+	// another change.
+	action string
+	// applied: the change took effect before a later step of the request
+	// failed.
+	applied bool
 }
 
 func auditRecordOf(r *http.Request) *auditRecord {
@@ -272,6 +286,30 @@ func auditFields(r *http.Request, fields ...string) {
 		record.mu.Lock()
 		defer record.mu.Unlock()
 		record.fields = slices.Clone(fields)
+	}
+}
+
+// auditApplied records that the change of the request took effect, although
+// a later step of the request can still fail, as when an Agent create cannot
+// save the registry credentials of the Agent that it created. The line then
+// has the outcome succeeded, with the status and the error code of the
+// response. Outside the audit middleware, it does nothing.
+func auditApplied(r *http.Request) {
+	if record := auditRecordOf(r); record != nil {
+		record.mu.Lock()
+		defer record.mu.Unlock()
+		record.applied = true
+	}
+}
+
+// auditAction records that the request made another change than the one of
+// its route: its line has this action. Outside the audit middleware, it does
+// nothing.
+func auditAction(r *http.Request, action string) {
+	if record := auditRecordOf(r); record != nil {
+		record.mu.Lock()
+		defer record.mu.Unlock()
+		record.action = action
 	}
 }
 
@@ -333,6 +371,11 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 	}
 	target.uid = record.uid
 	fields := record.fields
+	action := change.action
+	if record.action != "" {
+		action = record.action
+	}
+	applied := record.applied
 	record.mu.Unlock()
 
 	status := response.status
@@ -349,7 +392,10 @@ func (record *auditRecord) write(r *http.Request, response *auditResponse, compl
 		// The handler stopped with a panic, possibly after its write.
 		outcome = auditUnknown
 	}
-	writeAuditLine(r.Context(), auditLine{action: change.action, route: matched.Pattern, target: target,
+	if applied {
+		outcome = auditSucceeded
+	}
+	writeAuditLine(r.Context(), auditLine{action: action, route: matched.Pattern, target: target,
 		fields: fields, status: status, outcome: outcome, errorCode: code})
 }
 
@@ -480,6 +526,8 @@ type auditObject struct {
 
 // auditLine is one change made through the Portal.
 type auditLine struct {
+	// id is the audit ID of the line; empty for a random one.
+	id            string
 	action, route string
 	target        auditObject
 	fields        []string
@@ -505,9 +553,13 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 			fields = append(fields, agenttools.AuditText(field, 128))
 		}
 	}
+	id := line.id
+	if id == "" {
+		id = rand.Text()
+	}
 	slog.Info("Portal change",
 		"log_type", auditLogType,
-		"audit_id", rand.Text(),
+		"audit_id", id,
 		slog.Group("actor",
 			"alias", claims.Alias,
 			"tenant_id", claims.TenantID,
@@ -526,18 +578,32 @@ func writeAuditLine(ctx context.Context, line auditLine) {
 		"error_code", line.errorCode)
 }
 
-// auditCopilotSignIn writes the audit line of a GitHub Copilot sign-in that a
-// poll completed: with outcome succeeded, or unknown when the poll could not
-// read back whether its completion took effect. A poll that settles the
-// outcome of a sign-in whose completion did not report it, and finds that it
-// completed, writes the line with outcome succeeded when its own versioned
-// write publishes that outcome. Only one request can publish it, so the
-// settlement has one line.
-func auditCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, outcome string) {
+// auditCopilotSignIn writes the audit line of a GitHub Copilot sign-in that
+// completed: with outcome succeeded, or unknown when the poll that completed
+// it could not read back whether its completion took effect. A request that
+// settles a sign-in and finds it completed writes the line with outcome
+// succeeded, also when it cannot publish that outcome: a new start can
+// replace the sign-in before another request settles it. More than one
+// request can therefore find the same completion. Their lines have the same
+// audit ID, from the Agent, the sign-in's generation and the outcome, and the
+// log store keeps a line of an ID once.
+func auditCopilotSignIn(r *http.Request, instance *cetirunv1alpha1.Agent, generation, outcome string) {
+	id := ""
+	if generation != "" {
+		id = copilotCompletionAuditID(string(instance.UID), generation, outcome)
+	}
 	writeAuditLine(r.Context(), auditLine{
+		id:     id,
 		action: auditCopilotSignInCompleted,
 		route:  r.Pattern,
 		target: auditObject{kind: auditAgent, name: instance.Name, uid: string(instance.UID)},
 		status: http.StatusOK, outcome: outcome,
 	})
+}
+
+// copilotCompletionAuditID is the audit ID of the line of a GitHub Copilot
+// sign-in's completion: 26 characters of base32, as a random ID has.
+func copilotCompletionAuditID(uid, generation, outcome string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{auditCopilotSignInCompleted, uid, generation, outcome}, "\x00")))
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:16])
 }

@@ -429,6 +429,13 @@ func TestAuditCopilotSignInCompletionWritesItsOwnLine(t *testing.T) {
 	if strings.Contains(entry.raw, "gho_alice") || strings.Contains(entry.raw, "WXYZ-9876") {
 		t.Fatalf("the audit line holds a credential or a code: %s", entry.raw)
 	}
+	// The ID of the line names the completion, so that the lines of requests
+	// that find the same completion count once.
+	generation := f.secret(cetirunv1alpha1.CopilotTokenSecretName).Annotations[cetirunv1alpha1.AnnotationCopilotSignInGeneration]
+	if want := copilotCompletionAuditID("uid-1", generation, auditSucceeded); generation == "" || entry.AuditID != want || len(want) != 26 ||
+		want == copilotCompletionAuditID("uid-1", generation, auditUnknown) || want == copilotCompletionAuditID("uid-2", generation, auditSucceeded) {
+		t.Fatalf("audit ID %q of the completion %q", entry.AuditID, generation)
+	}
 	// Reading the outcome again changes nothing.
 	logs.Reset()
 	if resp := poll(); resp.State != copilotLoginSucceeded {
