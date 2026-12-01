@@ -269,20 +269,28 @@ func agentRecordAfter(agent *api.Agent, previous *AgentRecord) *AgentRecord {
 // by an administrator. The operator sets it before it sets status.blocked.
 const keyBlockedReason = "KeyBlocked"
 
+// modelUnavailableReason is the operator's AI Gateway reason for a CetiAdmin
+// key that it read back, and whose configured model the key does not reach.
+// The operator sets it after it records what it read in the status, in the
+// same pass, so status.blocked is the block of that read.
+const modelUnavailableReason = "ModelUnavailable"
+
 // keyBlocked reports whether the AI Gateway blocks the Agent's key, as the
 // operator last confirmed it, or nil while the operator knows of no key. The
 // status confirms a block once status.blocked or the reason KeyBlocked says
 // so, and an open key once the operator's read finds the key active: the
-// phase Ready without a reason. Other states confirm nothing, and the record
-// keeps the value of previous: a block that the operator recorded and has not
-// applied yet, a new reason for a block, which clears status.blocked until the
-// next read, and a failed read, which replaces the reason KeyBlocked.
+// phase Ready without a reason, or the reason ModelUnavailable, which follows
+// a read. Other states confirm nothing, and the record keeps the value of
+// previous: a block that the operator recorded and has not applied yet, a new
+// reason for a block, which clears status.blocked until the next read, and a
+// failed read, which replaces the reason KeyBlocked.
 func keyBlocked(gateway *api.AIGatewayStatus, previous *AgentRecord) *bool {
 	var blocked bool
 	switch {
 	case gateway.Blocked || gateway.Reason == keyBlockedReason:
 		blocked = true
-	case gateway.Phase == api.AIGatewayPhaseReady && gateway.Reason == "" && gateway.KeyID != "":
+	case gateway.KeyID != "" && ((gateway.Phase == api.AIGatewayPhaseReady && gateway.Reason == "") ||
+		gateway.Reason == modelUnavailableReason):
 		blocked = false
 	case gateway.KeyID != "" && previous != nil:
 		return previous.KeyBlocked

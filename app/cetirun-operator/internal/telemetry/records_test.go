@@ -329,6 +329,13 @@ func TestAgentRecordNamesTheBlockOfTheKeyThatTheOperatorConfirmed(t *testing.T) 
 			Reason: "GatewayUnavailable"}, confirmed(true), `"key_blocked":true`},
 		{"failed read of an active key", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseDegraded,
 			Reason: "GatewayUnavailable"}, confirmed(false), `"key_blocked":false`},
+		// The operator read the key back, open after an administrator lifted
+		// a block, then found that the key does not reach the configured
+		// CetiAdmin model.
+		{"read of an open key whose model is missing", &api.AIGatewayStatus{KeyID: "key-id",
+			Phase: api.AIGatewayPhaseDegraded, Reason: "ModelUnavailable"}, confirmed(true), `"key_blocked":false`},
+		{"read of an open key whose model is missing, without an earlier record", &api.AIGatewayStatus{KeyID: "key-id",
+			Phase: api.AIGatewayPhaseDegraded, Reason: "ModelUnavailable"}, nil, `"key_blocked":false`},
 	}
 	for _, c := range cases {
 		agent := synthAgent()
