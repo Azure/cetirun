@@ -27,6 +27,9 @@ func restartStateError(instance *api.Agent) error {
 	if !instance.DeletionTimestamp.IsZero() {
 		return ErrInstanceDeleting
 	}
+	if IsInstanceInitializationPending(instance) {
+		return ErrInstanceInitializationPending
+	}
 	if instance.Spec.Suspended {
 		return ErrInstanceSuspended
 	}

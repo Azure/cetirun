@@ -58,6 +58,9 @@ func validateInstanceUpdate(instance *cetirunv1alpha1.Agent, opts UpdateInstance
 			return err
 		}
 	}
+	if !opts.allowInitialization && IsInstanceInitializationPending(instance) {
+		return ErrInstanceInitializationPending
+	}
 	if instance.Spec.Agent.Type == cetirunv1alpha1.AgentTypeCustom &&
 		(opts.GatewayToken != nil || opts.TailscaleAuthKey != nil) {
 		return ErrUnsupportedCustomUpdate
@@ -98,6 +101,8 @@ func IsCetiAdmin(instance *cetirunv1alpha1.Agent) bool {
 // UpdateInstanceOpts specifies which fields to update on an existing instance.
 // nil pointer = no change; non-nil = apply the pointed-to value.
 type UpdateInstanceOpts struct {
+	// Only initialization and deletion may operate before initialization completes.
+	allowInitialization     bool
 	Agent                   *cetirunv1alpha1.HarnessSpec
 	ExpectedUID             types.UID
 	ExpectedResourceVersion string
@@ -286,7 +291,7 @@ func (c *Client) DeleteInstanceByName(ctx context.Context, instanceName string, 
 		return err
 	}
 	if len(versions) > 0 {
-		if err := validateInstanceUpdate(instance, UpdateInstanceOpts{ExpectedUID: versions[0].UID, ExpectedResourceVersion: versions[0].ResourceVersion}); err != nil {
+		if err := validateInstanceUpdate(instance, UpdateInstanceOpts{ExpectedUID: versions[0].UID, ExpectedResourceVersion: versions[0].ResourceVersion, allowInitialization: true}); err != nil {
 			return err
 		}
 	}
@@ -567,6 +572,9 @@ func (c *Client) UpgradeInstanceByName(ctx context.Context, instanceName string,
 			if err := validateInstanceUpdate(instance, UpdateInstanceOpts{ExpectedUID: versions[0].UID, ExpectedResourceVersion: versions[0].ResourceVersion}); err != nil {
 				return err
 			}
+		}
+		if IsInstanceInitializationPending(instance) {
+			return ErrInstanceInitializationPending
 		}
 		if instance.Spec.Helm.Version == latestVersion {
 			result = instance

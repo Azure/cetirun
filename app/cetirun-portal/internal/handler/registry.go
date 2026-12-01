@@ -118,6 +118,10 @@ func (h *InstanceHandler) registryInstance(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusConflict, "instance_changed", "Instance changed; refresh before changing registry credentials")
 		return nil
 	}
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return nil
+	}
 	return instance
 }
 

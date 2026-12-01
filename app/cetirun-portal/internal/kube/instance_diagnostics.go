@@ -44,6 +44,9 @@ func (c *Client) GetInstanceEvents(ctx context.Context, instance *api.Agent) ([]
 // Legacy namespaces without ownership metadata retain the established naming
 // convention; namespaces with ownership metadata must identify this Agent.
 func (c *Client) GetInstanceDiagnosticNamespace(ctx context.Context, instance *api.Agent) (*DiagnosticNamespace, error) {
+	if IsInstanceInitializationPending(instance) {
+		return nil, ErrInstanceInitializationPending
+	}
 	ns := instance.Status.Namespace
 	if ns == "" {
 		return nil, nil
@@ -71,6 +74,9 @@ func (c *Client) GetInstanceDiagnosticNamespace(ctx context.Context, instance *a
 // VerifyInstanceDiagnosticNamespace confirms that a namespace remained the
 // verified incarnation while its diagnostics were listed.
 func (c *Client) VerifyInstanceDiagnosticNamespace(ctx context.Context, instance *api.Agent, namespace *DiagnosticNamespace) error {
+	if IsInstanceInitializationPending(instance) {
+		return ErrInstanceInitializationPending
+	}
 	if namespace == nil || namespace.Name == "" || namespace.UID == "" {
 		return fmt.Errorf("namespace diagnostic identity is required")
 	}

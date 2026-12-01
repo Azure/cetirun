@@ -277,10 +277,12 @@ func (h *InstanceHandler) GetInstanceByName(w http.ResponseWriter, r *http.Reque
 		http.Error(w, fmt.Sprintf("failed to build response: %v", err), http.StatusInternalServerError)
 		return
 	}
-	if resp.AIGateway != nil {
-		resp.AIGateway.RateLimits = h.policyRateLimits(r.Context(), instance)
+	if !kube.IsInstanceInitializationPending(instance) {
+		if resp.AIGateway != nil {
+			resp.AIGateway.RateLimits = h.policyRateLimits(r.Context(), instance)
+		}
+		resp.TeamSkills, resp.TeamSkillsRestartNeeded, resp.TeamSkillsPublicationFailed = h.teamSkills(r.Context(), instance)
 	}
-	resp.TeamSkills, resp.TeamSkillsRestartNeeded, resp.TeamSkillsPublicationFailed = h.teamSkills(r.Context(), instance)
 	w.Header().Set("ETag", kube.RegistryETag(instance))
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -407,6 +409,10 @@ func (h *InstanceHandler) GetInstanceStatusByName(w http.ResponseWriter, r *http
 		return
 	}
 
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return
+	}
 	ns := fmt.Sprintf("cetirun-%s", instance.Name)
 	resp := StatusResponse{
 		Conditions: []ConditionStatus{},
@@ -768,7 +774,11 @@ func (h *InstanceHandler) UpgradeInstance(w http.ResponseWriter, r *http.Request
 }
 
 func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *cetirunv1alpha1.Agent) (InstanceResponse, error) {
-	configured, synchronized := h.Kube.RegistryAuthState(ctx, instance)
+	pending := kube.IsInstanceInitializationPending(instance)
+	configured, synchronized := false, false
+	if !pending {
+		configured, synchronized = h.Kube.RegistryAuthState(ctx, instance)
+	}
 	resp := InstanceResponse{
 		Alias:                    instance.Spec.User.Alias,
 		InstanceName:             instance.Name,
@@ -817,6 +827,12 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 			Message:            c.Message,
 			ObservedGeneration: c.ObservedGeneration,
 		})
+	}
+
+	if pending {
+		resp.Phase = cetirunv1alpha1.PhasePending
+		resp.SuspensionUnavailableReason = kube.ErrInstanceInitializationPending.Error()
+		return resp, nil
 	}
 
 	// Determine if an upgrade is available by comparing instance version with operator latest.

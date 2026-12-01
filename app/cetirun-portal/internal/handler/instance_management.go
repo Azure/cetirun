@@ -259,6 +259,8 @@ func writeManagementError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &detail):
 		writeError(w, detail.status, detail.code, detail.message)
+	case errors.Is(err, kube.ErrInstanceInitializationPending):
+		writeError(w, http.StatusConflict, "initialization_pending", kube.ErrInstanceInitializationPending.Error())
 	case errors.Is(err, kube.ErrInstanceChanged), apierrors.IsConflict(err):
 		writeError(w, http.StatusConflict, "instance_changed", kube.ErrInstanceChanged.Error())
 	case errors.Is(err, kube.ErrInstanceDeleting):

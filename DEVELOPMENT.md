@@ -674,6 +674,11 @@ Idempotent registry-create retries return HTTP 409 with `initialization_pending`
 while this marker remains set. They do not save registry credentials or report
 successful creation until native initialization has completed.
 
+Pending initialization also blocks credential and configuration edits, sign-in
+operations, and namespace diagnostics. Agent metadata remains readable and
+deletion remains available. Kubernetes foreground and orphan garbage-collection
+finalizers do not indicate that runtime provisioning has started.
+
 Deploy the matching Operator and admission handlers before the Portal to avoid
 initialization races during rollout. If an earlier Operator already started
 provisioning, the updated Operator restores the ordinary reconciliation and

@@ -33,6 +33,9 @@ var (
 // CheckSuspensionHome reads the effective workload, including chart and
 // deployment defaults that are not present in the Agent's Helm overrides.
 func (c *Client) CheckSuspensionHome(ctx context.Context, instance *api.Agent) error {
+	if IsInstanceInitializationPending(instance) {
+		return ErrInstanceInitializationPending
+	}
 	workload := &appsv1.StatefulSet{}
 	key := client.ObjectKey{Namespace: InstanceNamespace(instance.Name), Name: chataccess.ServiceName(instance.Name)}
 	if err := c.client.Get(ctx, key, workload); err != nil {
@@ -164,6 +167,7 @@ func sandboxGrantJournalName(uid types.UID) string {
 
 func canChangeSuspension(instance *api.Agent) bool {
 	return instance.UID != "" && instance.ResourceVersion != "" && instance.DeletionTimestamp.IsZero() &&
+		!IsInstanceInitializationPending(instance) &&
 		!slices.Contains(instance.Finalizers, api.SandboxPreparationFinalizer)
 }
 

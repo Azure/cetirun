@@ -16,6 +16,12 @@ import (
 )
 
 var ErrInstanceInitializationFailed = errors.New("Agent was created but initialization failed; delete the Agent before retrying")
+var ErrInstanceInitializationPending = errors.New("Agent initialization is pending; wait for creation to finish or delete the Agent to recover")
+
+func IsInstanceInitializationPending(instance *api.Agent) bool {
+	_, pending := instance.Annotations[api.AnnotationInitializationPending]
+	return pending
+}
 
 func (c *Client) initializeInstance(ctx context.Context, instance *api.Agent, gatewayToken, tailscaleAuthKey string) error {
 	if instance.UID == "" {
@@ -69,7 +75,7 @@ func (c *Client) initializingInstance(ctx context.Context, instance *api.Agent) 
 	if err != nil {
 		return nil, err
 	}
-	if err := validateInstanceUpdate(current, UpdateInstanceOpts{ExpectedUID: instance.UID}); err != nil {
+	if err := validateInstanceUpdate(current, UpdateInstanceOpts{ExpectedUID: instance.UID, allowInitialization: true}); err != nil {
 		return nil, err
 	}
 	if _, pending := current.Annotations[api.AnnotationInitializationPending]; !pending {
