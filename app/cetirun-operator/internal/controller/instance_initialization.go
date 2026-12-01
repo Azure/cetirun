@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -67,7 +68,9 @@ func initializationHasProgress(instance *api.Agent) bool {
 		return true
 	}
 	for _, finalizer := range instance.Finalizers {
-		if finalizer != api.Finalizer {
+		switch finalizer {
+		case api.Finalizer, metav1.FinalizerDeleteDependents, metav1.FinalizerOrphanDependents:
+		default:
 			return true
 		}
 	}
