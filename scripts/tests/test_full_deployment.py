@@ -635,12 +635,26 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
     def external_deployment(self, name):
         deployment = self.deployment(name=name)
         deployment.upgrade("istio")
+        # An externally managed mesh must already supply both providers.
+        mesh = yaml.safe_load(deployment.mesh["data"]["mesh"])
+        mesh["extensionProviders"].append(DEPLOY.MESH._instance_auth_provider(
+            deployment.values["istio"]["portalAuth"]["clusterHost"]))
+        deployment.mesh["data"]["mesh"] = yaml.safe_dump(mesh)
         namespace = deployment.config["istio"]["namespace"]
         deployment.objects[("namespace", "", namespace)] = {"name": namespace, "uid": "existing-istio-namespace"}
         deployment.config["istio"]["mode"] = "external"
         deployment.writes.clear()
         deployment.applied.clear()
         return deployment
+
+    def test_external_istio_missing_instance_provider_stops_before_writes(self):
+        deployment = self.external_deployment("external-missing-instance-provider")
+        mesh = yaml.safe_load(deployment.mesh["data"]["mesh"])
+        mesh["extensionProviders"] = [DEPLOY.MESH._oauth2_proxy_provider(deployment.oauth_service())]
+        deployment.mesh["data"]["mesh"] = yaml.safe_dump(mesh)
+        with self.assertRaisesRegex(ValueError, "External Istio has no matching"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
 
     def test_external_istio_missing_objects_fail_before_writes(self):
         for kind in ("AuthorizationPolicy", "Gateway", "EnvoyFilter", "VirtualService", "Deployment", "Service", "ServiceAccount"):
