@@ -94,6 +94,8 @@ class SyntheticCluster(DEPLOY.Deployment):
             self.writes.append(command)
             return ""
         if command[0] == "helm":
+            if command[1:2] == ["version"]:
+                return "v3.22.0\n"
             if command[1:3] != ["--kube-context", self.config["target"]["context"]]:
                 raise AssertionError(f"Unbound Helm: {command}")
             args = command[3:]

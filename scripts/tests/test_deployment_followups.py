@@ -85,6 +85,7 @@ class ArtifactPreflightTests(DeploymentFixture, unittest.TestCase):
         revisions = {"istio": 3, "broker": 4, "platform": 5}
         before = Mock(side_effect=lambda name, values: revisions[name])
         with patch.object(deployment, "preflight"), patch.object(deployment, "kubectl"), \
+             patch.object(deployment, "resource", return_value=None), \
              patch.object(deployment, "ready"), patch.object(deployment, "run"), patch.object(deployment, "upgrade") as upgrade:
             deployment.execute_platform(before_upgrade=before)
         self.assertEqual([call.args[0] for call in upgrade.call_args_list], list(revisions))

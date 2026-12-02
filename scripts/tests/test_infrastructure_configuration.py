@@ -671,6 +671,7 @@ class PublishedInfrastructureRenderTests(unittest.TestCase):
             deployment.namespaces = {config[name]["namespace"]: {"labels": {"istio.io/rev": config["istio"]["revision"]}}
                                      for name in deployment.chart_specs}
             deployment.kubectl = Mock()
+            deployment.resource = Mock(return_value=None)
             deployment.upgrade = Mock()
             deployment.ready = Mock()
             before, after = Mock(return_value=7), Mock()
