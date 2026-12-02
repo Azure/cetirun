@@ -3067,8 +3067,11 @@ example, a background health check probe is `"health_check"`. As a result,
 usage figures can omit it. If a call for a request fails, LiteLLM can make
 another call to a different model or to another deployment of the same model.
 This call carries `fallback_from` (the model that the request was for),
-`attempted_fallbacks`, and `fallback_cause`. This is a shortened example of a
-line:
+`attempted_fallbacks`, and `fallback_cause`. The calls for one request have the
+same `gateway_request_id`. The AI Gateway gives this ID to each request that it
+receives, and a client cannot choose it. A client can choose the call ID
+(`call_id`) with the `x-litellm-call-id` header. This is a shortened example of
+a line:
 
 ```json
 {"log_type":"cetirun.ai_gateway.request","schema_version":1,"time":"2026-10-08T13:13:27.780Z","status":"success","route":"/v1/chat/completions","stream":false,"model":"gpt-4o","provider_model":"azure/prod-gpt-4o","prompt_tokens":1000,"completion_tokens":1000,"cached_tokens":800,"spend":0.014,"key_alias":"cetirun-alice-agent-1234","user_id":"alice","team_alias":"research","key_metadata":{"cetirun_agent":"alice-agent","cetirun_team":"research"},"duration_ms":686}

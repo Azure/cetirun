@@ -168,28 +168,9 @@ spec:
           port: 4023
 {{- if $alerter.rules.collectionHealth.enabled }}
 ---
-# A hook, so that Helm creates the rule after the AlertRule definition, which
-# the same installation or upgrade can add. Helm records no owner on a hook, so
-# the rule names this release itself, as make deploy expects of a retained
-# hook. One alert for each failed check; the columns other than Title,
-# Severity, Summary, Description and CorrelationId reach the receiver as custom
-# fields.
-apiVersion: adx-mon.azure.com/v1
-kind: AlertRule
-metadata:
-  name: cetirun-collection-health
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "cetirun-observability.labels" $labels | nindent 4 }}
-  annotations:
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
-    meta.helm.sh/release-name: {{ .Release.Name | quote }}
-    meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
-spec:
-  database: {{ $databases.metrics }}
-  interval: {{ $alerter.rules.collectionHealth.interval }}
-  destination: {{ $alerter.destination | quote }}
+# One alert for each failed check; the columns other than Title, Severity,
+# Summary, Description and CorrelationId reach the receiver as custom fields.
+{{ include "cetirun-observability.alertRule" (dict "context" . "name" "cetirun-collection-health" "database" $databases.metrics "interval" $alerter.rules.collectionHealth.interval) }}
   query: |
     CollectionHealth()
     | where Cluster == {{ .Values.clusterName | quote }} and Status == "Failed"

@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/wait"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +36,9 @@ type Recorder struct {
 	last map[string]string
 	// registered holds the inventory kinds whose handlers are added.
 	registered map[string]bool
+	// synced reports, for each inventory handler added, whether it has
+	// handled the objects of its informer's initial list.
+	synced []func() bool
 	// deleted holds the UIDs deleted while a snapshot runs, nil otherwise.
 	deleted map[string]bool
 
@@ -48,16 +52,26 @@ type Recorder struct {
 type inventory struct {
 	logType string
 	object  client.Object
-	record  func(client.Object) Record
+	// record returns the record of an object. previous is the record written
+	// last for the object, or nil.
+	record func(object client.Object, previous *Record) Record
 }
 
 var kinds = []inventory{
-	{LogTypeAgent, &api.Agent{}, func(o client.Object) Record { return Record{Agent: AgentRecordOf(o.(*api.Agent))} }},
-	{LogTypeTeam, &api.Team{}, func(o client.Object) Record { return Record{Team: TeamRecordOf(o.(*api.Team))} }},
-	{LogTypeAgentPolicy, &api.AgentPolicy{}, func(o client.Object) Record {
+	{LogTypeAgent, &api.Agent{}, func(o client.Object, previous *Record) Record {
+		var before *AgentRecord
+		if previous != nil {
+			before = previous.Agent
+		}
+		return Record{Agent: agentRecordAfter(o.(*api.Agent), before)}
+	}},
+	{LogTypeTeam, &api.Team{}, func(o client.Object, _ *Record) Record { return Record{Team: TeamRecordOf(o.(*api.Team))} }},
+	{LogTypeAgentPolicy, &api.AgentPolicy{}, func(o client.Object, _ *Record) Record {
 		return Record{AgentPolicy: AgentPolicyRecordOf(o.(*api.AgentPolicy))}
 	}},
-	{LogTypeSandbox, &api.Sandbox{}, func(o client.Object) Record { return Record{Sandbox: SandboxRecordOf(o.(*api.Sandbox))} }},
+	{LogTypeSandbox, &api.Sandbox{}, func(o client.Object, _ *Record) Record {
+		return Record{Sandbox: SandboxRecordOf(o.(*api.Sandbox))}
+	}},
 }
 
 // Register adds the recorder's handlers to the informers of the cache.
@@ -105,7 +119,7 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 		if err != nil {
 			return added, missing, fmt.Errorf("%s informer: %w", kind.logType, err)
 		}
-		if _, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		registration, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 			AddFunc:    func(object any) { r.inventory(kind, object, ActionUpsert) },
 			UpdateFunc: func(_, object any) { r.inventory(kind, object, ActionUpsert) },
 			DeleteFunc: func(object any) {
@@ -114,7 +128,8 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 				}
 				r.inventory(kind, object, ActionDelete)
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			return added, missing, fmt.Errorf("%s handler: %w", kind.logType, err)
 		}
 		r.mu.Lock()
@@ -122,6 +137,7 @@ func (r *Recorder) registerInventory(ctx context.Context, c cache.Cache) (int, i
 			r.registered = map[string]bool{}
 		}
 		r.registered[kind.logType] = true
+		r.synced = append(r.synced, registration.HasSynced)
 		r.mu.Unlock()
 		added++
 	}
@@ -132,6 +148,22 @@ func (r *Recorder) isRegistered(logType string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.registered[logType]
+}
+
+// waitForHandlers waits until each inventory handler added has handled the
+// objects of its informer's initial list, or until ctx ends.
+func (r *Recorder) waitForHandlers(ctx context.Context) error {
+	r.mu.Lock()
+	synced := append([]func() bool(nil), r.synced...)
+	r.mu.Unlock()
+	return wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		for _, done := range synced {
+			if !done() {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 }
 
 // RunRegistration registers the inventory kinds that were missing at start
@@ -180,7 +212,20 @@ func (r *Recorder) RunRegistration(ctx context.Context, c cache.Cache, interval 
 // as the current ones: an object deleted while this program was not running
 // is absent from its next snapshot. A kind whose list or writes fail gets no
 // completion record, and its previous snapshot stays the latest.
+//
+// The entry of an object repeats the object's record rather than the listed
+// object. The informer updates the listed objects before it hands their
+// events to the handlers, so a listed object can be newer or, once an update
+// arrives after the list, older than the record. An object without a record
+// gets no entry: its events are still queued, and the record that they write
+// comes after the snapshot started, which a query counts as a change. The
+// snapshot first waits until the handlers have recorded the objects of their
+// informers' initial lists, so that the objects present at the start of this
+// program have their entries.
 func (r *Recorder) Snapshot(ctx context.Context, reader client.Reader) error {
+	if err := r.waitForHandlers(ctx); err != nil {
+		return fmt.Errorf("wait for the inventory handlers: %w", err)
+	}
 	r.snapshotMu.Lock()
 	defer r.snapshotMu.Unlock()
 	r.mu.Lock()
@@ -281,18 +326,16 @@ func (r *Recorder) inventory(kind inventory, object any, action string) {
 // writeInventory writes the record of one object and says whether it wrote
 // one. An upsert that changes no recorded field writes nothing. Neither does a
 // snapshot entry of an object deleted since the snapshot started: it would
-// follow the delete record and make the object current again. The lock is
+// follow the delete record and make the object current again. A snapshot entry
+// repeats the object's record, and an object without one gets no entry: the
+// handlers record the objects in the order of their events, and the listed
+// object can be newer or older than the events handled so far. The lock is
 // held while the record is written, so a delete and a snapshot entry of one
 // object are written in the order they are decided.
 func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID string) (bool, error) {
 	value, ok := object.(client.Object)
 	if !ok {
 		return false, nil
-	}
-	record := kind.record(value)
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		return false, fmt.Errorf("encode a %s record: %w", kind.logType, err)
 	}
 	key := string(value.GetUID())
 	r.mu.Lock()
@@ -302,6 +345,26 @@ func (r *Recorder) writeInventory(kind inventory, object any, action, snapshotID
 	}
 	if r.last == nil {
 		r.last = map[string]string{}
+	}
+	var previous *Record
+	if last, ok := r.last[key]; ok {
+		previous = &Record{}
+		if err := json.Unmarshal([]byte(last), previous); err != nil {
+			return false, fmt.Errorf("decode the last %s record: %w", kind.logType, err)
+		}
+	}
+	var record Record
+	if action == ActionSnapshot {
+		if previous == nil {
+			return false, nil
+		}
+		record = *previous
+	} else {
+		record = kind.record(value, previous)
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return false, fmt.Errorf("encode a %s record: %w", kind.logType, err)
 	}
 	unchanged := r.last[key] == string(encoded)
 	if action == ActionDelete {

@@ -6,6 +6,7 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,7 @@ func synthAgent() *api.Agent {
 			Phase: "Ready", Namespace: "cetirun-example",
 			Policy: &api.PolicyStatus{EffectivePolicyRef: &api.EffectivePolicyReference{
 				PolicyObjectReference: api.PolicyObjectReference{Name: "policy-a"}}},
+			AIGateway: &api.AIGatewayStatus{BudgetUSD: "25", BudgetDuration: "1mo", SpendUSD: "12.345678"},
 		},
 	}
 }
@@ -51,7 +53,8 @@ func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 	want := AgentRecord{
 		Name: "example", UID: "agent-uid", Namespace: "cetirun-example", Type: "hermes",
 		ChartVersion: "1.2.3", Image: "registry.example.com/agents/hermes-gateway:1.2.3@sha256:" + strings.Repeat("a", 64),
-		Team: "team-a", Sandbox: "kata", Policy: "policy-a", Phase: "Ready", Created: "2026-01-02T03:04:05Z",
+		Team: "team-a", Sandbox: "kata", Policy: "policy-a", Phase: "Ready", BudgetUSD: "25",
+		Created: "2026-01-02T03:04:05Z",
 		Owner: Owner{Alias: "owner", DisplayName: "Owner Example", Email: "owner@example.com",
 			TenantID: "tenant-id", ObjectID: "object-id"},
 	}
@@ -62,7 +65,7 @@ func TestAgentRecordHoldsTheMappingAndNothingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, leaked := range []string{"do-not-record", "SYNTHETIC_SECRET", "kept out"} {
+	for _, leaked := range []string{"do-not-record", "SYNTHETIC_SECRET", "kept out", "12.345678", "1mo"} {
 		if strings.Contains(string(encoded), leaked) {
 			t.Fatalf("record contains %q: %s", leaked, encoded)
 		}
@@ -248,6 +251,225 @@ func TestRecorderWritesAnUpgradeOfTheChartOrTheImage(t *testing.T) {
 	}
 	oldImage := *agent.Spec.Agent.Image
 	want := []string{"1.2.3 " + oldImage, "1.2.4 " + oldImage, "1.2.4 " + newImage}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("records = %v, want %v", got, want)
+	}
+}
+
+func int64Pointer(value int64) *int64 { return &value }
+
+func synthPolicy() *api.AgentPolicy {
+	created := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	return &api.AgentPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-a", UID: types.UID("policy-uid"), Generation: 4,
+			CreationTimestamp: created},
+		Spec: api.AgentPolicySpec{
+			Harnesses: api.AgentPolicyHarnesses{Allowed: []api.AgentType{"hermes"}},
+			ModelAccess: api.AgentPolicyModelAccess{
+				Copilot:       api.AgentPolicyCopilotAccess{Allowed: true},
+				SharedModels:  api.AgentPolicySharedModelsAccess{Allowed: []string{"router-c", "gpt-b", "gpt-a"}},
+				GatewayBudget: &api.AgentPolicyGatewayBudget{DefaultMonthlyUSD: "10", MaxMonthlyUSD: "50.5"},
+				RateLimits: &api.AgentPolicyRateLimits{
+					MaxParallelRequests: int64Pointer(4), RPM: int64Pointer(60), TPM: int64Pointer(200000),
+					PerModel: map[string]api.AgentPolicyModelRateLimit{
+						"gpt-b": {TPM: int64Pointer(100000)}, "gpt-a": {RPM: int64Pointer(30)}},
+				},
+			},
+			AgentIdentity: api.AgentPolicyAgentIdentity{Allowed: true, CredentialServices: []string{"kept-out-service"}},
+			Network:       api.AgentPolicyNetwork{BlockedFQDNs: []string{"kept-out.example.com"}},
+		},
+		Status: api.AgentPolicyStatus{Conditions: []metav1.Condition{
+			{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 4}}},
+	}
+}
+
+// keyBlockedProperty returns the key_blocked property of an encoded Agent
+// record, or empty when the record has none.
+func keyBlockedProperty(encoded []byte) string {
+	for _, property := range []string{`"key_blocked":true`, `"key_blocked":false`} {
+		if strings.Contains(string(encoded), property) {
+			return property
+		}
+	}
+	return ""
+}
+
+func TestAgentRecordNamesTheBlockOfTheKeyThatTheOperatorConfirmed(t *testing.T) {
+	verified := metav1.NewTime(time.Date(2026, 1, 3, 4, 5, 6, 0, time.UTC))
+	confirmed := func(blocked bool) *AgentRecord { return &AgentRecord{KeyBlocked: &blocked} }
+	cases := []struct {
+		name     string
+		status   *api.AIGatewayStatus
+		previous *AgentRecord
+		want     string
+	}{
+		{"no AI Gateway status", nil, confirmed(true), ""},
+		{"no key yet", &api.AIGatewayStatus{Reason: "NoModelEntitlement"}, nil, ""},
+		// The operator's read found the key active.
+		{"active key", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, LastVerifiedTime: &verified},
+			confirmed(true), `"key_blocked":false`},
+		{"block read back", &api.AIGatewayStatus{KeyID: "key-id", Reason: "Suspended", Blocked: true}, nil, `"key_blocked":true`},
+		// The operator found the key blocked outside CetiRun, and set the
+		// reason before status.blocked.
+		{"block outside CetiRun", &api.AIGatewayStatus{KeyID: "key-id", Reason: "KeyBlocked"}, confirmed(false),
+			`"key_blocked":true`},
+		// The operator recorded its block, and the AI Gateway has not
+		// confirmed it yet: the key stays as it was.
+		{"block not applied yet", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"},
+			confirmed(false), `"key_blocked":false`},
+		{"block not applied yet, without an earlier record",
+			&api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"}, nil, ""},
+		// A key blocked for a policy without models gets the reason Suspended:
+		// the operator clears status.blocked until its next read.
+		{"new reason for a block", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseReady, Reason: "Suspended"},
+			confirmed(true), `"key_blocked":true`},
+		// A failed read replaces the reason KeyBlocked of a block outside
+		// CetiRun.
+		{"failed read after a block", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseDegraded,
+			Reason: "GatewayUnavailable"}, confirmed(true), `"key_blocked":true`},
+		{"failed read of an active key", &api.AIGatewayStatus{KeyID: "key-id", Phase: api.AIGatewayPhaseDegraded,
+			Reason: "GatewayUnavailable"}, confirmed(false), `"key_blocked":false`},
+		// The operator read the key back, open after an administrator lifted
+		// a block, then found that the key does not reach the configured
+		// CetiAdmin model.
+		{"read of an open key whose model is missing", &api.AIGatewayStatus{KeyID: "key-id",
+			Phase: api.AIGatewayPhaseDegraded, Reason: "ModelUnavailable"}, confirmed(true), `"key_blocked":false`},
+		{"read of an open key whose model is missing, without an earlier record", &api.AIGatewayStatus{KeyID: "key-id",
+			Phase: api.AIGatewayPhaseDegraded, Reason: "ModelUnavailable"}, nil, `"key_blocked":false`},
+	}
+	for _, c := range cases {
+		agent := synthAgent()
+		agent.Status.AIGateway = c.status
+		encoded, err := json.Marshal(agentRecordAfter(agent, c.previous))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := keyBlockedProperty(encoded); got != c.want {
+			t.Errorf("%s: key_blocked %q, want %q: %s", c.name, got, c.want, encoded)
+		}
+		if c.status == nil && strings.Contains(string(encoded), "budget_usd") {
+			t.Errorf("an Agent without an AI Gateway key has a budget: %s", encoded)
+		}
+	}
+}
+
+func TestAgentPolicyRecordHoldsTheGatewayAccessAndNothingElse(t *testing.T) {
+	encoded, err := json.Marshal(AgentPolicyRecordOf(synthPolicy()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"name":"policy-a","uid":"policy-uid","generation":4,"accepted":"True",` +
+		`"default_monthly_budget_usd":"10","max_monthly_budget_usd":"50.5","copilot":true,` +
+		`"shared_models":["gpt-a","gpt-b","router-c"],"rate_limits":{"max_parallel_requests":4,"rpm":60,"tpm":200000,` +
+		`"per_model":{"gpt-a":{"rpm":30},"gpt-b":{"tpm":100000}}},"created":"2026-01-02T03:04:05Z"}`
+	if string(encoded) != want {
+		t.Fatalf("record = %s\nwant     %s", encoded, want)
+	}
+}
+
+func TestAgentPolicyRecordLeavesOutTheAccessThatThePolicyDoesNotSet(t *testing.T) {
+	policy := synthPolicy()
+	policy.Spec.ModelAccess = api.AgentPolicyModelAccess{}
+	encoded, err := json.Marshal(AgentPolicyRecordOf(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A policy that does not allow GitHub Copilot says so.
+	want := `{"name":"policy-a","uid":"policy-uid","generation":4,"accepted":"True","copilot":false,` +
+		`"created":"2026-01-02T03:04:05Z"}`
+	if string(encoded) != want {
+		t.Fatalf("record = %s\nwant     %s", encoded, want)
+	}
+}
+
+func TestAgentPolicyRecordNamesTheAcceptanceOfItsGenerationOnly(t *testing.T) {
+	policy := synthPolicy()
+	// An edit: the condition is still of the generation before it.
+	policy.Generation = 5
+	policy.Spec.ModelAccess.GatewayBudget.MaxMonthlyUSD = "80"
+	if record := AgentPolicyRecordOf(policy); record.Accepted != "" || record.MaxMonthlyBudgetUSD != "80" {
+		t.Fatalf("record = %+v", *record)
+	}
+	policy.Status.Conditions[0].ObservedGeneration = 5
+	policy.Status.Conditions[0].Status = metav1.ConditionFalse
+	if record := AgentPolicyRecordOf(policy); record.Accepted != "False" {
+		t.Fatalf("record = %+v", *record)
+	}
+}
+
+func kindOf(t *testing.T, logType string) inventory {
+	t.Helper()
+	for _, kind := range kinds {
+		if kind.logType == logType {
+			return kind
+		}
+	}
+	t.Fatalf("no inventory kind %s", logType)
+	return inventory{}
+}
+
+func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
+	var out bytes.Buffer
+	recorder := &Recorder{Writer: NewWriter(&out), Events: EventsNone, Log: logr.Discard()}
+	policies, agents := kindOf(t, LogTypeAgentPolicy), kindOf(t, LogTypeAgent)
+	policy := synthPolicy()
+	recorder.inventory(policies, policy, ActionUpsert)
+	reordered := policy.DeepCopy()
+	reordered.Spec.ModelAccess.SharedModels.Allowed = []string{"gpt-a", "router-c", "gpt-b"}
+	recorder.inventory(policies, reordered, ActionUpsert)
+	raised := reordered.DeepCopy()
+	raised.Spec.ModelAccess.GatewayBudget.MaxMonthlyUSD = "80"
+	recorder.inventory(policies, raised, ActionUpsert)
+	limited := raised.DeepCopy()
+	limited.Spec.ModelAccess.RateLimits.PerModel["gpt-a"] = api.AgentPolicyModelRateLimit{RPM: int64Pointer(10)}
+	recorder.inventory(policies, limited, ActionUpsert)
+	agent := synthAgent()
+	agent.Status.AIGateway.KeyID = "key-id"
+	agent.Status.AIGateway.Phase = api.AIGatewayPhaseReady
+	recorder.inventory(agents, agent, ActionUpsert)
+	spent := agent.DeepCopy()
+	spent.Status.AIGateway.SpendUSD = "20"
+	recorder.inventory(agents, spent, ActionUpsert)
+	lowered := spent.DeepCopy()
+	lowered.Status.AIGateway.BudgetUSD = "5"
+	recorder.inventory(agents, lowered, ActionUpsert)
+	// The operator records its block before the AI Gateway applies it.
+	pending := lowered.DeepCopy()
+	pending.Status.AIGateway.Reason = "Suspended"
+	recorder.inventory(agents, pending, ActionUpsert)
+	blocked := pending.DeepCopy()
+	blocked.Status.AIGateway.Blocked = true
+	recorder.inventory(agents, blocked, ActionUpsert)
+	// A new reason for the block clears status.blocked until the next read,
+	// and a failed read confirms nothing: the key stays blocked.
+	reason := blocked.DeepCopy()
+	reason.Status.AIGateway.Blocked, reason.Status.AIGateway.Reason = false, "PolicyReprojection"
+	recorder.inventory(agents, reason, ActionUpsert)
+	failed := reason.DeepCopy()
+	failed.Status.AIGateway.Phase = api.AIGatewayPhaseDegraded
+	recorder.inventory(agents, failed, ActionUpsert)
+	// The next read finds the key active.
+	active := failed.DeepCopy()
+	active.Status.AIGateway.Phase, active.Status.AIGateway.Reason = api.AIGatewayPhaseReady, ""
+	recorder.inventory(agents, active, ActionUpsert)
+	var got []string
+	for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
+		var record Record
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if policy := record.AgentPolicy; policy != nil {
+			got = append(got, fmt.Sprintf("policy %s %d", policy.MaxMonthlyBudgetUSD, *policy.RateLimits.PerModel["gpt-a"].RPM))
+		} else {
+			blocked := "unknown"
+			if record.Agent.KeyBlocked != nil {
+				blocked = fmt.Sprint(*record.Agent.KeyBlocked)
+			}
+			got = append(got, fmt.Sprintf("agent %s %s", record.Agent.BudgetUSD, blocked))
+		}
+	}
+	want := []string{"policy 50.5 30", "policy 80 30", "policy 80 10", "agent 25 false", "agent 5 false", "agent 5 true",
+		"agent 5 false"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("records = %v, want %v", got, want)
 	}

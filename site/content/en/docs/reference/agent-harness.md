@@ -713,7 +713,10 @@ An initial image-pull failure is different. A Pod that never ran an Agent and
 does not have the new pull reference is replaced with UID and resource-version
 preconditions. Its StatefulSet and PVCs are kept. This recovery path does not
 replace a Pod that is healthy or that already ran a workload. Identical retries
-of an applied native release skip upgrade hooks.
+of the deployed native release, and credential-only updates from it, skip
+upgrade hooks only while it is the latest revision. After a failed upgrade, or
+without a deployed release, the hooks run, and a credential-only update still
+keeps a healthy Pod.
 
 New built-in namespaces record their Agent UID at creation, before Pod
 readiness. An unowned namespace that already exists is not adopted on the basis

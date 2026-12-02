@@ -103,20 +103,91 @@ names the value to set.
 {{- if not (regexMatch "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" (.Values.alerter.clientId | toString)) }}
 {{- fail "alerter.clientId must be the client ID of the managed identity that the alerter uses through workload identity" }}
 {{- end }}
-{{- $interval := .Values.alerter.rules.collectionHealth.interval | toString }}
-{{- if not (regexMatch "^([0-9]+(s|m|h))+$" $interval) }}
-{{- fail "alerter.rules.collectionHealth.interval must be a Go duration in seconds, minutes or hours, such as 5m" }}
+{{- $known := list "collectionHealth" "gatewayFailures" "failedAgents" "fullVolumes" "fullNodeFileSystems" "budgetRefusals" }}
+{{- $_ := include "cetirun-observability.seconds" (dict "name" "alerter.ingestionDelay" "value" .Values.alerter.ingestionDelay) }}
+{{- range $key, $rule := .Values.alerter.rules }}
+{{- if not (has $key $known) }}
+{{- fail (printf "alerter.rules.%s is not a rule of the chart: its rules are %s" $key (join ", " $known)) }}
 {{- end }}
+{{- if $rule.enabled }}
 {{- /* The AlertRule resource of ADX-Mon refuses a shorter interval, and the
    rule is a hook, so the release would fail after its other changes. */}}
-{{- $seconds := 0 }}
-{{- range $part := regexFindAll "[0-9]+[smh]" $interval -1 }}
-{{- $seconds = add $seconds (mul (atoi (regexFind "[0-9]+" $part)) (get (dict "s" 1 "m" 60 "h" 3600) (regexFind "[smh]" $part))) }}
+{{- $name := printf "alerter.rules.%s.interval" $key }}
+{{- if lt (include "cetirun-observability.seconds" (dict "name" $name "value" $rule.interval) | int) 30 }}
+{{- fail (printf "%s must be at least 30s, the shortest interval of an ADX-Mon AlertRule" $name) }}
 {{- end }}
-{{- if lt (int $seconds) 30 }}
-{{- fail "alerter.rules.collectionHealth.interval must be at least 30s, the shortest interval of an ADX-Mon AlertRule" }}
+{{- range $share := list "failedShare" "usedShare" }}
+{{- if hasKey $rule $share }}
+{{- $value := index $rule $share | toString }}
+{{- if not (and (regexMatch "^0?\\.[0-9]+$" $value) (gt (float64 $value) 0.0)) }}
+{{- fail (printf "alerter.rules.%s.%s must be a share between 0 and 1, such as 0.9" $key $share) }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if and (hasKey $rule "minimumCalls") (not (regexMatch "^[1-9][0-9]*$" ($rule.minimumCalls | toString))) }}
+{{- fail (printf "alerter.rules.%s.minimumCalls must be a whole number of at least 1" $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+The seconds of a Go duration of hours, minutes and seconds, such as 1h30m.
+Fails with the name of the value for any other duration.
+*/}}
+{{- define "cetirun-observability.seconds" -}}
+{{- $value := .value | toString -}}
+{{- if not (regexMatch "^([0-9]+(s|m|h))+$" $value) -}}
+{{- fail (printf "%s must be a Go duration in seconds, minutes or hours, such as 5m" .name) -}}
+{{- end -}}
+{{- $seconds := 0 -}}
+{{- range $part := regexFindAll "[0-9]+[smh]" $value -1 -}}
+{{- $seconds = add $seconds (mul (atoi (regexFind "[0-9]+" $part)) (get (dict "s" 1 "m" 60 "h" 3600) (regexFind "[smh]" $part))) -}}
+{{- end -}}
+{{- $seconds -}}
+{{- end }}
+
+{{/*
+"true" when the collector keeps every metric of .names: a keep expression of
+the chart matches the name, and no drop expression does. A rule that reads a
+metric that the collector drops would never find anything.
+*/}}
+{{- define "cetirun-observability.keeps" -}}
+{{- $metrics := .context.Values.metrics -}}
+{{- $all := true -}}
+{{- range $name := .names -}}
+{{- $kept := false -}}
+{{- range $metrics.keep }}{{ if regexMatch . $name }}{{ $kept = true }}{{ end }}{{ end -}}
+{{- range $metrics.drop }}{{ if regexMatch . $name }}{{ $kept = false }}{{ end }}{{ end -}}
+{{- if not $kept }}{{ $all = false }}{{ end -}}
+{{- end -}}
+{{- if $all }}true{{ end -}}
+{{- end }}
+
+{{/*
+The head of an AlertRule of the chart, up to its query. A hook, so that Helm
+creates the rule after the AlertRule definition, which the same installation or
+upgrade can add. Helm records no owner on a hook, so the rule names this release
+itself, as make deploy expects of a retained hook.
+*/}}
+{{- define "cetirun-observability.alertRule" -}}
+apiVersion: adx-mon.azure.com/v1
+kind: AlertRule
+metadata:
+  name: {{ .name }}
+  namespace: {{ .context.Release.Namespace }}
+  labels:
+    {{- include "cetirun-observability.labels" (dict "name" (include "cetirun-observability.alerterName" .context) "context" .context) | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    meta.helm.sh/release-name: {{ .context.Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ .context.Release.Namespace | quote }}
+spec:
+  database: {{ .database }}
+  interval: {{ .interval }}
+  destination: {{ .context.Values.alerter.destination | quote }}
 {{- end }}
 
 {{/*

@@ -48,6 +48,64 @@ profile and the recorded claim template of the Agent. A separate approved
 migration or expansion is still necessary to change the storage class or size
 of a claim that already exists.
 
+### Grow the HOME of an Agent
+
+This procedure is for Hermes and OpenClaw Agents without a Sandbox, in the
+namespace `cetirun-<name>`. The StorageClass of the HOME claim must allow
+volume expansion.
+
+1. Find the claim that holds HOME in the running Pod:
+
+   ```bash
+   kubectl get pod cetirun-<name>-0 -n cetirun-<name> \
+     -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}'
+   ```
+
+   With the default values, it is `data-cetirun-<name>-0`, the claim of the
+   claim template of the StatefulSet. An existing claim or a claim that the
+   chart creates has another name. Without output, HOME is an `emptyDir`,
+   which cannot grow this way.
+
+2. Increase the storage request of that claim. The CSI driver expands the disk
+   and the file system while the Agent runs:
+
+   ```bash
+   kubectl patch pvc <claim> -n cetirun-<name> --type merge \
+     -p '{"spec":{"resources":{"requests":{"storage":"120Gi"}}}}'
+   ```
+
+3. Set `spec.helm.values.persistence.size` of the Agent to the same size when
+   the chart creates the claim. Otherwise the next upgrade asks Kubernetes to
+   make the claim smaller again, which Kubernetes refuses, so the upgrade fails:
+
+   - For `data-cetirun-<name>-0`, the claim of the claim template, the claim
+     template of the StatefulSet then agrees with the claim. Kubernetes cannot
+     change this template in place. The upgrade hook of the chart deletes only
+     the StatefulSet object. Helm creates it again with the new size. The Pod
+     keeps running.
+   - For `cetirun-<name>-data`, the claim that the chart creates when
+     `persistence.useStatefulSetVolumeClaim` is `false`, the chart writes
+     `persistence.size` into the request of the claim. With the new size, the
+     next upgrade keeps the request.
+   - An existing claim, `persistence.existingClaim`, does not get its size from
+     the chart. Keep `persistence.size` as it is.
+
+Agent charts 0.2.2 and earlier cannot apply a larger `persistence.size` to the
+claim template. Their upgrade hook does not replace the StatefulSet, so each
+later Helm upgrade of the Agent fails with
+`spec.volumeClaimTemplates: ... field is immutable`, and the Agent stays
+`Provisioning`. For these Agents, when HOME is in `data-cetirun-<name>-0`, do
+only steps 1 and 2. If `persistence.size` was already changed, set it back to
+the size in the StatefulSet template. The claim keeps its larger size.
+Alternatively, delete only the StatefulSet object:
+
+```bash
+kubectl delete statefulset cetirun-<name> -n cetirun-<name> --cascade=orphan
+```
+
+The next retry of the operator creates the StatefulSet with the new size. The
+Pod and the claim stay the same.
+
 ## Sandbox HOME class selection
 
 When native Sandbox sources are configured, Portal administrators choose HOME
@@ -290,9 +348,53 @@ persistence nor a `Retain` policy is a substitute for backup.
 
 When immutable fields differ, the agent chart's
 [pre-upgrade/pre-rollback hook]({{< repo "app/cetirun-chart/templates/pre-upgrade-hook.yaml" >}})
-can orphan-delete and recreate a StatefulSet. It does not migrate data or
-automatically resize a PVC that already exists. After a successful chart update,
-you must examine the mounted storage class, size, and contents.
+can orphan-delete and recreate a StatefulSet that keeps its name. A changed
+selector, for example after a change of `nameOverride`, stops the upgrade
+instead: a StatefulSet with another selector cannot take over the running Pod.
+So does a Pod that an unfinished upgrade left without its StatefulSet, when the
+new selector does not match its labels. Set `nameOverride` back. A switch to
+the claim template stops too while the running Pod keeps HOME elsewhere:
+Kubernetes does not change the volumes of a running Pod.
+
+The hook also stops an upgrade whose values omit the chart's claim,
+`cetirun-<name>-data`, while this claim exists and Helm does not keep it. If
+the Agent's release created the claim, the upgrade deletes it and its files,
+also after a restore that dropped or changed its Helm annotations. So the hook
+stops for any such claim before it changes anything. It does so also for a
+change to only `persistence.existingClaim`, while no Pod runs, as for a
+suspended Agent, and without a StatefulSet.
+
+To keep the claim, restore the persistence values that create it. Or first
+annotate the claim, so that Helm keeps it:
+
+```bash
+kubectl annotate pvc cetirun-<name>-data -n cetirun-<name> helm.sh/resource-policy=keep --overwrite
+```
+
+Helm compares the value exactly: a value that ends with a newline, as a YAML
+block scalar writes it, does not keep the claim. Kubernetes deletes a claim
+that has a `deletionTimestamp`, and its files, when no Pod mounts the claim.
+The annotation does not stop this deletion. When `cetirun-<name>-data` has a
+`deletionTimestamp`, the hook also stops an upgrade whose values omit the
+claim. Copy the files out of the Pod that mounts the claim before that Pod
+stops.
+
+The message can also tell how to replace the StatefulSet or its Pod by hand
+and keep HOME. It does so when the running Pod keeps HOME in the claim that the
+new StatefulSet mounts. That claim must also stay: the upgrade does not delete
+it, and it has no `deletionTimestamp`. And `cetirun-<name>-data` must not stop
+the upgrade, or no upgrade could create the Pod again.
+
+The hook does not protect a rename. Without `fullnameOverride`, a change of
+`nameOverride` can also change the name of the StatefulSet. The hook then
+finds no StatefulSet of the new name. Helm creates one with a new, empty HOME
+claim and deletes the old StatefulSet. With `persistence.retainPolicy: Delete`,
+this also deletes the old HOME claim. Keep the name of the StatefulSet: set
+`fullnameOverride` to the current name before you change `nameOverride`.
+
+The hook does not migrate data or automatically resize a PVC that already
+exists. After a successful chart update, you must examine the mounted storage
+class, size, and contents.
 
 Before you delete an Agent or its namespace, read
 [Delete only with a recovery plan](../agent-lifecycle/#delete-only-with-a-recovery-plan).
