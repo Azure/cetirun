@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
@@ -489,6 +490,107 @@ func TestRegistrySuspensionDoesNotNeedCredentialsOrHelm(t *testing.T) {
 			}
 			if err := r.Get(ctx, client.ObjectKeyFromObject(route), route); !apierrors.IsNotFound(err) {
 				t.Fatal("native ingress remained after suspension")
+			}
+		})
+	}
+}
+
+// A suspension is complete only once the Pod of ordinal zero is gone: a Pod that
+// an unfinished upgrade left without its StatefulSet keeps running and writing
+// HOME, and no StatefulSet with zero replicas stops it.
+func TestRegistrySuspensionWaitsForThePodToStop(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		statefulSet, owned   bool
+		deleting, terminated bool
+		message              string
+		retry                time.Duration
+	}{
+		{name: "the Pod of the scaled StatefulSet", statefulSet: true, owned: true,
+			message: "Waiting for Pod cetirun-example-0 to stop", retry: 5 * time.Second},
+		{name: "a Pod without its StatefulSet",
+			message: "Pod cetirun-example-0 runs without the StatefulSet that would stop it", retry: 30 * time.Second},
+		{name: "a Pod that another StatefulSet left", statefulSet: true,
+			message: "Pod cetirun-example-0 runs without the StatefulSet that would stop it", retry: 30 * time.Second},
+		{name: "a Pod that is being deleted", deleting: true,
+			message: "Waiting for Pod cetirun-example-0 to stop", retry: 5 * time.Second},
+		{name: "a Pod that ended", terminated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, agent, _ := registryFixture(t)
+			ctx := context.Background()
+			if _, err := r.syncRegistryCredentials(ctx, agent, "default"); err != nil {
+				t.Fatal(err)
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: instanceServiceName(agent.Name) + "-0", Namespace: instanceNamespace(agent.Name),
+				Finalizers: []string{"test.example/hold"}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: *agent.Spec.Agent.Image}}}}
+			if tc.statefulSet {
+				sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+					Name: instanceServiceName(agent.Name), Namespace: instanceNamespace(agent.Name),
+					OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)},
+					Annotations: map[string]string{
+						"cetirun.microsoft.com/agent-uid": string(agent.UID),
+						"meta.helm.sh/release-name":       helmReleaseName(agent.Name),
+						"meta.helm.sh/release-namespace":  instanceNamespace(agent.Name),
+					},
+				}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)}}
+				if err := r.Create(ctx, sts); err != nil {
+					t.Fatal(err)
+				}
+				if tc.owned {
+					pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: sts.Name,
+						UID: sts.UID, Controller: ptr.To(true)}}
+				}
+			}
+			if tc.terminated {
+				pod.Status.Phase = corev1.PodFailed
+			}
+			if err := r.Create(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if tc.deleting {
+				if err := r.Delete(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			agent.Spec.Suspended = true
+			agent.Finalizers = []string{api.Finalizer}
+			if err := r.Update(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: agent.Name}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Get(ctx, client.ObjectKeyFromObject(agent), agent)
+			ready := meta.FindStatusCondition(agent.Status.Conditions, api.ConditionReady)
+			if tc.message == "" {
+				if agent.Status.Phase != api.PhaseSuspended {
+					t.Fatalf("phase %s with a Pod that ended", agent.Status.Phase)
+				}
+				return
+			}
+			if agent.Status.Phase == api.PhaseSuspended || ready == nil || ready.Reason != "SuspensionPending" ||
+				!strings.Contains(ready.Message, tc.message) || result.RequeueAfter != tc.retry {
+				t.Fatalf("suspension reported while the Pod runs: phase %s, Ready %+v, requeue %v", agent.Status.Phase, ready, result.RequeueAfter)
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
+				t.Fatal("the operator deleted the Pod")
+			}
+			pod.Finalizers = nil
+			if err := r.Update(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: agent.Name}}); err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Get(ctx, client.ObjectKeyFromObject(agent), agent)
+			if agent.Status.Phase != api.PhaseSuspended {
+				t.Fatalf("phase %s after the Pod stopped", agent.Status.Phase)
 			}
 		})
 	}
