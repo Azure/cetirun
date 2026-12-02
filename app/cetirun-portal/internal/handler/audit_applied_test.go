@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -772,5 +774,131 @@ func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
 	}
 	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), &api.AgentPolicy{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the policy is not deleted: %v", err)
+	}
+}
+
+// Two administrators delete the same Agent Policy, at the same version. The
+// second request finds no deletion to recover, and the first request records
+// and begins its deletion. Before the first request's Delete, a status update
+// of the policy supersedes that deletion. The second request then finds the
+// deletion when it reserves its own, observes the newer resourceVersion, and
+// releases the reservation: no deletion took effect. The second request
+// answers 409, and its line has the outcome rejected, not observed. The first
+// request's Delete is refused by its precondition: its outcome is uncertain to
+// it, and its line has the outcome unknown. The policy is still there.
+func TestAuditAgentPolicyDeleteSupersededByAStatusUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	authority := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
+			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
+		Data: map[string]string{"coordination.json": `{"version":1,"executions":[],"changes":[]}`},
+	}
+	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
+	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
+	current := &api.AgentPolicy{}
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
+		t.Fatal(err)
+	}
+	recovered, superseded, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var secondReads atomic.Int32
+	coordinated := interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); !ok || key.Name != authority.Name || ctx.Value(administratorKey{}) != "second" {
+				return c.Get(ctx, key, obj, opts...)
+			}
+			switch secondReads.Add(1) {
+			case 1:
+				// The read that finds no deletion to recover.
+				defer close(recovered)
+			case 2:
+				// The read that reserves the deletion waits until the
+				// first request's deletion is superseded.
+				select {
+				case <-superseded:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*api.AgentPolicy); !ok || ctx.Value(administratorKey{}) != "first" {
+				return c.Delete(ctx, obj, opts...)
+			}
+			// A status update lands before the first request's Delete.
+			live := &api.AgentPolicy{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+				return err
+			}
+			live.Status.ObservedGeneration = live.Generation + 1
+			if err := c.Update(ctx, live); err != nil {
+				return err
+			}
+			close(superseded)
+			select {
+			case <-secondDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			// The API server refuses the Delete: its resourceVersion
+			// precondition no longer holds.
+			return apierrors.NewConflict(schema.GroupResource{Group: "cetirun.microsoft.com", Resource: "agentpolicies"},
+				obj.GetName(), errors.New("the resourceVersion precondition failed"))
+		},
+	})
+	coordinator, err := configurationcoordination.New(coordinated, coordinated, configurationcoordination.Authority{
+		Namespace: authority.Namespace, Name: authority.Name, UID: authority.UID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal := kube.NewClient(coordinated)
+	portal.SetConfigurationCoordination(coordinator)
+	h := &AdminPolicyHandler{Kube: portal}
+	body := `{"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"}`
+	logs := captureLogs(t)
+	send := func(administrator string) *httptest.ResponseRecorder {
+		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
+			routes.HandleChange("DELETE /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
+		})
+		r := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/policies/standard", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		return w
+	}
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := send("second")
+		close(secondDone)
+		second <- w
+	}()
+	select {
+	case <-recovered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	first := send("first")
+	finder := <-second
+	if finder.Code != http.StatusConflict || !strings.Contains(finder.Body.String(), "policy_change_conflict") ||
+		first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
+		t.Fatalf("second request: %d %s; first request: %d %s", finder.Code, finder.Body.String(), first.Code, first.Body.String())
+	}
+	if secondReads.Load() < 2 {
+		t.Fatalf("setup: %d reads of the second request, want the read that reserves", secondReads.Load())
+	}
+	outcomes := map[string]string{}
+	for _, entry := range auditEntries(t, logs) {
+		if entry.Action != "admin.policy.delete" || entry.Target.UID != string(current.UID) {
+			t.Fatalf("unexpected audit line: %s", entry.raw)
+		}
+		outcomes[entry.Actor.Alias] = entry.Outcome
+	}
+	if want := map[string]string{"second-admin": "rejected", "first-admin": auditUnknown}; !reflect.DeepEqual(outcomes, want) {
+		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
+	}
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), &api.AgentPolicy{}); err != nil {
+		t.Fatalf("the policy after the superseded deletion: %v", err)
 	}
 }

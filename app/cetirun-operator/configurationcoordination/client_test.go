@@ -731,6 +731,69 @@ func TestClientDeleteReportsADeletionWhoseReservationItFound(t *testing.T) {
 	assertNoChanges(t, store)
 }
 
+// A status update can supersede the deletion that another caller recorded and
+// began, before its Delete. No deletion took effect, and the policy is live. A
+// caller that finds that deletion, when it recovers or when it reserves its
+// own, reports a conflict, as for a superseded update, and not a deletion that
+// it confirmed.
+func TestClientDeleteReportsConflictForChangingStatusOnlySupersession(t *testing.T) {
+	ctx := context.Background()
+	// supersede records and begins the deletion of another caller, and then
+	// updates the status of the policy.
+	supersede := func(ctx context.Context, storage client.WithWatch, store sandboxcoordination.Store, before *api.AgentPolicy) error {
+		ticket, err := store.AcquireConfigurationDeletion(ctx, before)
+		if err != nil {
+			return err
+		}
+		if _, err := store.BeginChange(ctx, ticket); err != nil {
+			return err
+		}
+		current := &api.AgentPolicy{}
+		if err := storage.Get(ctx, client.ObjectKeyFromObject(before), current); err != nil {
+			return err
+		}
+		current.Status.ObservedGeneration = current.Generation
+		return storage.Status().Update(ctx, current)
+	}
+	for _, when := range []string{"recovers", "reserves its own"} {
+		t.Run("found when it "+when, func(t *testing.T) {
+			storage, store, authority, before := coordinationFixture(t)
+			var reader client.Reader = storage
+			if when == "recovers" {
+				if err := supersede(ctx, storage, store, before); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// The caller's first read of the authority finds no
+				// deletion to recover; the other caller's deletion and the
+				// status update come before its next read, which reserves.
+				var reads atomic.Int32
+				reader = interceptor.NewClient(storage, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+						if _, ok := object.(*corev1.ConfigMap); ok && key.Name == authority.Name && reads.Add(1) == 2 {
+							if err := supersede(ctx, storage, store, before); err != nil {
+								return err
+							}
+						}
+						return c.Get(ctx, key, object, opts...)
+					},
+				})
+			}
+			coordinator, err := New(storage, reader, authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result, err := coordinator.DeleteWithResult(ctx, before); !IsConflict(err) || result.Submitted {
+				t.Fatalf("superseded deletion: %+v %v, want a conflict", result, err)
+			}
+			assertNoChanges(t, store)
+			if err := storage.Get(ctx, client.ObjectKeyFromObject(before), &api.AgentPolicy{}); err != nil {
+				t.Fatalf("the policy after a superseded deletion: %v", err)
+			}
+		})
+	}
+}
+
 func coordinationFixture(t *testing.T) (client.WithWatch, sandboxcoordination.Store, Authority, *api.AgentPolicy) {
 	t.Helper()
 	scheme := runtime.NewScheme()

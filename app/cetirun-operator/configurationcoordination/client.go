@@ -155,6 +155,8 @@ func (c *Client) RecoverUpdate(ctx context.Context, before, after client.Object)
 
 // Delete reserves and submits one exact UID/resourceVersion-conditional
 // background Delete. An uncertain outcome deliberately retains the reservation.
+// A deletion that a newer resourceVersion superseded before it committed
+// returns a conflict rather than claiming that the object was deleted.
 func (c *Client) Delete(ctx context.Context, before client.Object) error {
 	_, err := c.DeleteWithResult(ctx, before)
 	return err
@@ -180,6 +182,12 @@ func (c *Client) DeleteWithResult(ctx context.Context, before client.Object) (Re
 	observed := &observedChangeAdapter{ChangeAdapter: adapter}
 	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
 		return Result{}, err
+	}
+	// A newer resourceVersion can supersede the Delete of another caller
+	// whose reservation this call found. The reservation is then released,
+	// and the object is still live.
+	if observed.outcome != nil && observed.outcome.Superseded {
+		return Result{}, fmt.Errorf("%w: configuration deletion was superseded before it committed", sandboxcoordination.ErrConflict)
 	}
 	return Result{Submitted: observed.submitted}, nil
 }
