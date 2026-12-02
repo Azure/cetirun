@@ -225,40 +225,61 @@ func TestMaintenanceDoesNotChangeNormalHookOrHistoryPolicy(t *testing.T) {
 	})
 }
 
-// The hooks of an ordinary upgrade run again after a revision that failed,
-// also for values that restore the deployed revision: Helm patches from the
-// failed one, and its pre-upgrade hook may have replaced the StatefulSet.
+// The hooks of an ordinary upgrade run again after a revision that failed, and
+// when no revision was ever deployed, also for values that restore the deployed
+// revision: the live StatefulSet may differ from what the baseline describes.
+// Whether the running Pod is kept is decided apart: a change of only the pull
+// binding keeps it in each case.
 func TestOrdinaryUpgradeRunsHooksAfterAFailedRevision(t *testing.T) {
-	deployedValues := func() map[string]any { return map[string]any{"replicaCount": 1, "message": "original"} }
-	upgrade := func(p *PreparedRelease, cfg *action.Configuration) error {
-		return (&Client{}).installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p,
-			func(string) (*action.Configuration, error) { return cfg, nil })
+	values := func(pull ...any) map[string]any {
+		return map[string]any{"replicaCount": 1, "message": "original", "runtime": map[string]any{"imagePullSecrets": pull}}
 	}
-	t.Run("identical retry of the latest revision", func(t *testing.T) {
-		p, cfg, kube, _ := maintenanceFixture(t, true)
-		p.Values = deployedValues()
-		if err := upgrade(p, cfg); err != nil || kube.hooks != 0 {
-			t.Fatalf("an identical retry ran hooks: hooks=%d, error=%v", kube.hooks, err)
-		}
-	})
-	t.Run("deployed values after a failed revision", func(t *testing.T) {
-		p, cfg, kube, _ := maintenanceFixture(t, true)
-		deployed, err := cfg.Releases.Last(maintenanceReleaseName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		failed := sandboxReleaseCopy(deployed)
-		failed.Version, failed.Info.Status = deployed.Version+1, release.StatusFailed
-		failed.Config = map[string]any{"replicaCount": 1, "message": "resized"}
-		if err := cfg.Releases.Create(failed); err != nil {
-			t.Fatal(err)
-		}
-		p.Values = deployedValues()
-		_ = upgrade(p, cfg)
-		if kube.hooks == 0 {
-			t.Fatal("values that restore the deployed revision after a failed one skipped the hooks")
-		}
-	})
+	pull := map[string]any{"name": "registry-pull-exampleuid"}
+	for _, c := range []struct {
+		name        string
+		baseline    release.Status
+		failedAfter bool
+		values      map[string]any
+		hooks, keep bool
+	}{
+		{"identical retry of the deployed latest revision", release.StatusDeployed, false, values(), false, false},
+		{"pull binding after the deployed latest revision", release.StatusDeployed, false, values(pull), false, true},
+		{"deployed values after a failed revision", release.StatusDeployed, true, values(), true, false},
+		{"pull binding after a failed revision", release.StatusDeployed, true, values(pull), true, true},
+		{"pull binding without a deployed revision", release.StatusFailed, false, values(pull), true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, true)
+			baseline, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseline.Config, baseline.Info.Status = values(), c.baseline
+			if err := cfg.Releases.Update(baseline); err != nil {
+				t.Fatal(err)
+			}
+			if c.failedAfter {
+				failed := sandboxReleaseCopy(baseline)
+				failed.Version, failed.Info.Status = baseline.Version+1, release.StatusFailed
+				failed.Config = map[string]any{"replicaCount": 1, "message": "resized"}
+				if err := cfg.Releases.Create(failed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p.Values = c.values
+			// The fake client refuses every hook, so an upgrade that runs them fails.
+			err = (&Client{}).installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p,
+				func(string) (*action.Configuration, error) { return cfg, nil })
+			applied, readErr := cfg.Releases.Last(maintenanceReleaseName)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			kept := object(applied.Config["runtime"])["preserveRunningPod"] == true
+			if (kube.hooks != 0) != c.hooks || (err != nil) != c.hooks || kept != c.keep {
+				t.Fatalf("hooks=%d, error=%v, keeps the Pod %t; want hooks %t, keeps the Pod %t", kube.hooks, err, kept, c.hooks, c.keep)
+			}
+		})
+	}
 }
 
 func TestMaintenanceRejectsArgumentsBeforeConfiguration(t *testing.T) {
