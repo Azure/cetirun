@@ -464,15 +464,21 @@ func TestClientRequiresRecoveryWhenReleaseFails(testContext *testing.T) {
 				if err != nil {
 					testContext.Fatal(err)
 				}
+				var result Result
 				if action == "update" {
 					after := before.DeepCopy()
 					after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-					err = coordinator.Update(ctx, before, after)
+					result, err = coordinator.UpdateWithResult(ctx, before, after)
 				} else {
-					err = coordinator.Delete(ctx, before)
+					result, err = coordinator.DeleteWithResult(ctx, before)
 				}
 				if !IsUnavailable(err) || !errors.Is(err, cause) {
 					testContext.Fatalf("release failure did not require recovery while retaining its API status: %v", err)
+				}
+				// The outcome was validated before the release: the write took
+				// effect, and this call submitted it.
+				if !result.Applied || !result.Submitted {
+					testContext.Fatalf("release failure dropped the confirmed write: %+v", result)
 				}
 				journal := &corev1.ConfigMap{}
 				if err := storage.Get(ctx, client.ObjectKey{Namespace: authority.Namespace, Name: authority.Name}, journal); err != nil {
@@ -512,7 +518,8 @@ func TestClientRequiresRecoveryWhenReleaseFails(testContext *testing.T) {
 // the same update while the first caller's write is in effect, but before the
 // first caller released the reservation, only confirms that write: it reports
 // that it did not submit it. The first caller then finds its reservation
-// released, and requires recovery, as for any release that fails.
+// released, and requires recovery, as for any release that fails; it still
+// reports the write that it submitted and confirmed.
 func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -546,22 +553,26 @@ func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
 	}
 	after := before.DeepCopy()
 	after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-	first := make(chan error, 1)
+	type outcome struct {
+		result Result
+		err    error
+	}
+	first := make(chan outcome, 1)
 	go func() {
-		_, err := coordinator.UpdateWithResult(ctx, before, after)
-		first <- err
+		result, err := coordinator.UpdateWithResult(ctx, before, after)
+		first <- outcome{result, err}
 	}()
 	select {
 	case <-written:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if result, err := coordinator.UpdateWithResult(ctx, before, after); err != nil || result.Submitted {
+	if result, err := coordinator.UpdateWithResult(ctx, before, after); err != nil || result != (Result{Applied: true}) {
 		t.Fatalf("the second caller: %+v %v, want a confirmed write that it did not submit", result, err)
 	}
 	close(resume)
-	if err := <-first; !IsUnavailable(err) {
-		t.Fatalf("the first caller, whose reservation the second one released: %v", err)
+	if got := <-first; !IsUnavailable(got.err) || got.result != (Result{Applied: true, Submitted: true}) {
+		t.Fatalf("the first caller, whose reservation the second one released: %+v %v", got.result, got.err)
 	}
 	if writes.Load() != 1 {
 		t.Fatalf("%d writes of the policy, want 1", writes.Load())
@@ -574,7 +585,7 @@ func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
 	}
 	next := current.DeepCopy()
 	next.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeOpenClaw}
-	if result, err := coordinator.UpdateWithResult(ctx, current, next); err != nil || !result.Submitted {
+	if result, err := coordinator.UpdateWithResult(ctx, current, next); err != nil || result != (Result{Applied: true, Submitted: true}) {
 		t.Fatalf("an update that submits its write: %+v %v", result, err)
 	}
 	assertNoChanges(t, store)
@@ -584,7 +595,8 @@ func TestClientUpdateReportsWhetherItSubmittedTheWrite(t *testing.T) {
 // while the first caller's deletion is in effect, but before the first caller
 // released its reservation, recovers that deletion: it reports that it did
 // not submit it. The first caller then finds its reservation released, and
-// requires recovery, as for any release that fails.
+// requires recovery, as for any release that fails; it still reports the
+// deletion that it submitted and confirmed.
 func TestClientDeleteReportsWhetherItSubmittedTheDeletion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -613,22 +625,26 @@ func TestClientDeleteReportsWhetherItSubmittedTheDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := make(chan error, 1)
+	type outcome struct {
+		result Result
+		err    error
+	}
+	first := make(chan outcome, 1)
 	go func() {
-		_, err := coordinator.DeleteWithResult(ctx, before)
-		first <- err
+		result, err := coordinator.DeleteWithResult(ctx, before)
+		first <- outcome{result, err}
 	}()
 	select {
 	case <-deleted:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || result.Submitted {
+	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || result != (Result{Applied: true}) {
 		t.Fatalf("the second caller: %+v %v, want a confirmed deletion that it did not submit", result, err)
 	}
 	close(resume)
-	if err := <-first; !IsUnavailable(err) {
-		t.Fatalf("the first caller, whose reservation the second one released: %v", err)
+	if got := <-first; !IsUnavailable(got.err) || got.result != (Result{Applied: true, Submitted: true}) {
+		t.Fatalf("the first caller, whose reservation the second one released: %+v %v", got.result, got.err)
 	}
 	if deletes.Load() != 1 {
 		t.Fatalf("%d deletions of the policy, want 1", deletes.Load())
@@ -640,7 +656,7 @@ func TestClientDeleteReportsWhetherItSubmittedTheDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || !result.Submitted {
+	if result, err := coordinator.DeleteWithResult(ctx, before); err != nil || result != (Result{Applied: true, Submitted: true}) {
 		t.Fatalf("a deletion that submits its Delete: %+v %v", result, err)
 	}
 	assertNoChanges(t, store)
@@ -718,7 +734,7 @@ func TestClientDeleteReportsADeletionWhoseReservationItFound(t *testing.T) {
 		_, err := coordinator.DeleteWithResult(context.WithValue(ctx, callerKey{}, "first"), before)
 		first <- err
 	}()
-	if got := <-second; got.err != nil || got.result.Submitted {
+	if got := <-second; got.err != nil || got.result != (Result{Applied: true}) {
 		t.Fatalf("the second caller: %+v %v, want a confirmed deletion that it did not submit", got.result, got.err)
 	}
 	close(resume)
@@ -792,6 +808,229 @@ func TestClientDeleteReportsConflictForChangingStatusOnlySupersession(t *testing
 			}
 		})
 	}
+}
+
+// A caller can recover the update that another caller recorded and wrote,
+// before that caller released its reservation. When it is the same update, the
+// same before into the same after, the recovery reports it as a write that
+// took effect, which this call did not submit, also when the release of the
+// reservation fails afterwards. The recovery of another update releases it,
+// and reports nothing. A recovery never writes the update.
+func TestClientRecoverUpdateReportsTheSameUpdateOfAnotherCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		other, releaseFail bool
+		want               Result
+	}{
+		{name: "the same update", want: Result{Applied: true}},
+		{name: "another update", other: true},
+		{name: "the same update, the release fails", releaseFail: true, want: Result{Applied: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			storage, store, authority, before := coordinationFixture(t)
+			type callerKey struct{}
+			written, resume := make(chan struct{}), make(chan struct{})
+			var writes atomic.Int32
+			writer := interceptor.NewClient(storage, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					if authority, ok := object.(*corev1.ConfigMap); ok && tc.releaseFail && ctx.Value(callerKey{}) == "recovery" {
+						var state struct {
+							Changes []sandboxcoordination.Change `json:"changes"`
+						}
+						if err := json.Unmarshal([]byte(authority.Data[sandboxcoordination.DataKey]), &state); err == nil && len(state.Changes) == 0 {
+							return errors.New("synthetic failed release")
+						}
+					}
+					if _, ok := object.(*api.AgentPolicy); !ok {
+						return c.Update(ctx, object, opts...)
+					}
+					if err := c.Update(ctx, object, opts...); err != nil {
+						return err
+					}
+					// The first caller's write takes effect, and it stalls before
+					// it observes and releases it.
+					writes.Add(1)
+					close(written)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return nil
+				},
+			})
+			coordinator, err := New(writer, storage, authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := before.DeepCopy()
+			after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+			first := make(chan Result, 1)
+			go func() {
+				result, _ := coordinator.UpdateWithResult(ctx, before, after)
+				first <- result
+			}()
+			select {
+			case <-written:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			recovered := after
+			if tc.other {
+				recovered = before.DeepCopy()
+				recovered.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeOpenClaw, api.AgentTypeHermes}
+			}
+			result, err := coordinator.RecoverUpdateWithResult(context.WithValue(ctx, callerKey{}, "recovery"), before, recovered)
+			if result != tc.want || (err != nil) != tc.releaseFail || tc.releaseFail && !IsUnavailable(err) {
+				t.Fatalf("the recovery: %+v %v, want %+v", result, err, tc.want)
+			}
+			close(resume)
+			if got := <-first; got != (Result{Applied: true, Submitted: true}) {
+				t.Fatalf("the first caller: %+v", got)
+			}
+			if writes.Load() != 1 {
+				t.Fatalf("%d writes of the policy, want 1", writes.Load())
+			}
+			assertNoChanges(t, store)
+		})
+	}
+}
+
+// A caller that confirms the write of another caller can fail to release the
+// reservation. It still reports the write that took effect, which it did not
+// submit; the reservation stays for recovery, and the caller that submitted
+// the write releases it. A write that a status update superseded is not
+// reported, also when the release fails.
+func TestClientReportsAConfirmedWriteWhoseReleaseFails(t *testing.T) {
+	type callerKey struct{}
+	// failRelease fails the write of the authority that releases the last
+	// reservation, for the caller that is not the first.
+	failRelease := func(ctx context.Context, object client.Object) (bool, error) {
+		authority, ok := object.(*corev1.ConfigMap)
+		if !ok || ctx.Value(callerKey{}) != "second" {
+			return false, nil
+		}
+		var state struct {
+			Changes []sandboxcoordination.Change `json:"changes"`
+		}
+		if err := json.Unmarshal([]byte(authority.Data[sandboxcoordination.DataKey]), &state); err != nil || len(state.Changes) != 0 {
+			return false, err
+		}
+		return true, errors.New("synthetic failed release")
+	}
+	for _, action := range []string{"update", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			storage, store, authority, before := coordinationFixture(t)
+			written, resume := make(chan struct{}), make(chan struct{})
+			stall := func(ctx context.Context) error {
+				if ctx.Value(callerKey{}) != "first" {
+					return nil
+				}
+				close(written)
+				select {
+				case <-resume:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			writer := interceptor.NewClient(storage, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					if failed, err := failRelease(ctx, object); failed || err != nil {
+						return err
+					}
+					if err := c.Update(ctx, object, opts...); err != nil {
+						return err
+					}
+					if _, ok := object.(*api.AgentPolicy); ok {
+						return stall(ctx)
+					}
+					return nil
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+					if err := c.Delete(ctx, object, opts...); err != nil {
+						return err
+					}
+					return stall(ctx)
+				},
+			})
+			coordinator, err := New(writer, storage, authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := before.DeepCopy()
+			after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+			run := func(caller string) (Result, error) {
+				ctx := context.WithValue(ctx, callerKey{}, caller)
+				if action == "update" {
+					return coordinator.UpdateWithResult(ctx, before, after)
+				}
+				return coordinator.DeleteWithResult(ctx, before)
+			}
+			type outcome struct {
+				result Result
+				err    error
+			}
+			first := make(chan outcome, 1)
+			go func() {
+				result, err := run("first")
+				first <- outcome{result, err}
+			}()
+			select {
+			case <-written:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if result, err := run("second"); !IsUnavailable(err) || result != (Result{Applied: true}) {
+				t.Fatalf("the caller that confirmed the write: %+v %v", result, err)
+			}
+			close(resume)
+			if got := <-first; got.err != nil || got.result != (Result{Applied: true, Submitted: true}) {
+				t.Fatalf("the caller that submitted the write: %+v %v", got.result, got.err)
+			}
+			assertNoChanges(t, store)
+		})
+	}
+	t.Run("superseded", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), callerKey{}, "second")
+		storage, store, authority, before := coordinationFixture(t)
+		after := before.DeepCopy()
+		after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+		ticket, err := store.AcquireConfigurationChange(ctx, before, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.BeginChange(ctx, ticket); err != nil {
+			t.Fatal(err)
+		}
+		current := &api.AgentPolicy{}
+		if err := storage.Get(ctx, client.ObjectKeyFromObject(before), current); err != nil {
+			t.Fatal(err)
+		}
+		current.Status.ObservedGeneration = current.Generation
+		if err := storage.Status().Update(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		writer := interceptor.NewClient(storage, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+				if failed, err := failRelease(ctx, object); failed || err != nil {
+					return err
+				}
+				return c.Update(ctx, object, opts...)
+			},
+		})
+		coordinator, err := New(writer, storage, authority)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := coordinator.UpdateWithResult(ctx, before, after); !IsUnavailable(err) || result != (Result{}) {
+			t.Fatalf("a superseded update whose release fails: %+v %v", result, err)
+		}
+	})
 }
 
 func coordinationFixture(t *testing.T) (client.WithWatch, sandboxcoordination.Store, Authority, *api.AgentPolicy) {

@@ -47,35 +47,85 @@ func checkTeamConfigurationVersion(team *api.Team, version ConfigurationVersion)
 	return nil
 }
 
-func (c *Client) recoverConfigurationUpdate(ctx context.Context, before, after client.Object) error {
-	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.RecoverUpdate(ctx, before, after); err != nil {
-			return fmt.Errorf("observe recorded configuration update: %w", err)
-		}
+// recoverConfigurationUpdate recovers an update of before that the
+// configuration coordination recorded and did not release. recovered reports
+// that the recovery confirmed this request's update, the same before into the
+// same after, which another request wrote: there is nothing left to write.
+// With an error, it reports such an update whose reservation the recovery
+// could not release.
+func (c *Client) recoverConfigurationUpdate(ctx context.Context, before, after client.Object) (recovered bool, err error) {
+	if c.configurationCoordination == nil {
+		return false, nil
 	}
-	return nil
+	result, err := c.configurationCoordination.RecoverUpdateWithResult(ctx, before, after)
+	if err != nil {
+		err = fmt.Errorf("observe recorded configuration update: %w", err)
+	}
+	return result.Applied, err
 }
 
-// updateConfiguration writes after over before, through the configuration
-// coordination when the Portal has one, and reads the result back into after.
-// It is the one place that decides what a write of a Team, a Sandbox or an
-// Agent Policy did. observed reports that the coordination found the same
-// update of another request, whose write was submitted already, and only
-// confirmed that it took effect. Once the coordination has confirmed the
-// write, a failed read of the result is an AppliedError.
-func (c *Client) updateConfiguration(ctx context.Context, before, after client.Object) (observed bool, err error) {
-	if c.configurationCoordination != nil {
-		result, err := c.configurationCoordination.UpdateWithResult(ctx, before, after)
-		if err != nil {
-			return false, fmt.Errorf("coordinate configuration update: %w", err)
-		}
-		if err := c.client.Get(ctx, client.ObjectKeyFromObject(after), after); err != nil {
-			// The coordinator confirmed the update; only the read failed.
-			return !result.Submitted, &AppliedError{Err: fmt.Errorf("read coordinated configuration update: %w", err)}
-		}
-		return !result.Submitted, nil
+// updateConfiguration updates before into after, the same object with the
+// spec of the request; beforeSpec and afterSpec are their specs. It is the one
+// place that decides what an update of a Team, a Sandbox or an Agent Policy
+// did. It first recovers an update of the object that the configuration
+// coordination recorded, then checks the version of the request with
+// checkVersion. A save without a change writes nothing. The write goes
+// through the coordination when the Portal has one, and the result is read
+// back into after.
+//
+// Observed reports that this request did not write the update: the
+// coordination found the same update of another request, whose write was
+// submitted already, and only confirmed that it took effect, also when the
+// recovery found it. Once the coordination has confirmed the write, a failed
+// release of its reservation or a failed read of the result is an
+// AppliedError.
+func (c *Client) updateConfiguration(ctx context.Context, before, after client.Object, beforeSpec, afterSpec any, checkVersion func() error) (SpecChanges, error) {
+	recovered, recoverErr := c.recoverConfigurationUpdate(ctx, before, after)
+	if recoverErr != nil && !recovered {
+		return SpecChanges{}, recoverErr
 	}
-	return false, c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
+	if err := checkVersion(); err != nil {
+		return SpecChanges{}, err
+	}
+	if equality.Semantic.DeepEqual(beforeSpec, afterSpec) {
+		return SpecChanges{}, nil
+	}
+	changes := SpecChanges{Fields: ChangedFields(beforeSpec, afterSpec)}
+	if recovered {
+		changes.Observed = true
+		if recoverErr != nil {
+			// The recovery confirmed the update; only the release of its
+			// reservation failed.
+			return changes, &AppliedError{Err: recoverErr}
+		}
+		return changes, c.readConfiguration(ctx, after)
+	}
+	if c.configurationCoordination == nil {
+		return changes, c.client.Patch(ctx, after, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict))
+	}
+	result, err := c.configurationCoordination.UpdateWithResult(ctx, before, after)
+	if err != nil {
+		err = fmt.Errorf("coordinate configuration update: %w", err)
+		if result.Applied {
+			// The coordinator confirmed the update; only the release of its
+			// reservation failed.
+			changes.Observed = !result.Submitted
+			return changes, &AppliedError{Err: err}
+		}
+		return changes, err
+	}
+	changes.Observed = !result.Submitted
+	return changes, c.readConfiguration(ctx, after)
+}
+
+// readConfiguration reads back an object whose update the configuration
+// coordination confirmed. A failed read is an AppliedError: the update took
+// effect.
+func (c *Client) readConfiguration(ctx context.Context, object client.Object) error {
+	if err := c.client.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+		return &AppliedError{Err: fmt.Errorf("read coordinated configuration update: %w", err)}
+	}
+	return nil
 }
 
 // deleteConfiguration deletes object, through the configuration coordination
@@ -83,10 +133,16 @@ func (c *Client) updateConfiguration(ctx context.Context, before, after client.O
 // a Team, a Sandbox or an Agent Policy did, as updateConfiguration is for
 // their updates. observed reports that the coordination found the same
 // deletion of another request, which had submitted it, and only confirmed its
-// outcome.
+// outcome. Once the coordination has confirmed the deletion, a failed release
+// of its reservation is an AppliedError.
 func (c *Client) deleteConfiguration(ctx context.Context, object client.Object) (observed bool, err error) {
 	if c.configurationCoordination != nil {
 		result, err := c.configurationCoordination.DeleteWithResult(ctx, object)
+		if err != nil && result.Applied {
+			// The coordinator confirmed the deletion; only the release of its
+			// reservation failed.
+			return !result.Submitted, &AppliedError{Err: err}
+		}
 		if err != nil {
 			return false, err
 		}
@@ -158,17 +214,9 @@ func (c *Client) UpdateTeamSpecChanges(ctx context.Context, name string, spec ap
 	}
 	before := team.DeepCopy()
 	team.Spec = *spec.DeepCopy()
-	if err := c.recoverConfigurationUpdate(ctx, before, team); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if err := checkTeamConfigurationVersion(team, version); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if equality.Semantic.DeepEqual(before.Spec, team.Spec) {
-		return team, SpecChanges{}, nil
-	}
-	changes := SpecChanges{Fields: ChangedFields(before.Spec, team.Spec)}
-	changes.Observed, err = c.updateConfiguration(ctx, before, team)
+	changes, err := c.updateConfiguration(ctx, before, team, before.Spec, team.Spec, func() error {
+		return checkTeamConfigurationVersion(team, version)
+	})
 	if err != nil {
 		return nil, changes, err
 	}
@@ -226,17 +274,9 @@ func (c *Client) UpdateSandboxSpecChanges(ctx context.Context, name string, spec
 	}
 	before := box.DeepCopy()
 	box.Spec = *spec.DeepCopy()
-	if err := c.recoverConfigurationUpdate(ctx, before, box); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if err := checkConfigurationVersion(box, version); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if equality.Semantic.DeepEqual(before.Spec, box.Spec) {
-		return box, SpecChanges{}, nil
-	}
-	changes := SpecChanges{Fields: ChangedFields(before.Spec, box.Spec)}
-	changes.Observed, err = c.updateConfiguration(ctx, before, box)
+	changes, err := c.updateConfiguration(ctx, before, box, before.Spec, box.Spec, func() error {
+		return checkConfigurationVersion(box, version)
+	})
 	if err != nil {
 		return nil, changes, err
 	}

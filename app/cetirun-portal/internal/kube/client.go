@@ -16,7 +16,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -152,11 +151,13 @@ type Client struct {
 
 // ConfigurationCoordination serializes writes protected by the optional
 // UID-pinned Sandbox configuration authority. UpdateWithResult and
-// DeleteWithResult tell whether the call submitted the write, or confirmed the
-// identical write of another request.
+// DeleteWithResult tell whether the write took effect, and whether the call
+// submitted it or confirmed the identical write of another request.
+// RecoverUpdateWithResult tells whether a recovery confirmed the identical
+// update of another request.
 type ConfigurationCoordination interface {
 	UpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error)
-	RecoverUpdate(context.Context, client.Object, client.Object) error
+	RecoverUpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error)
 	DeleteWithResult(context.Context, client.Object) (configurationcoordination.Result, error)
 }
 
@@ -939,9 +940,9 @@ func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec ce
 }
 
 // UpdateAgentPolicySpecChanges is UpdateAgentPolicySpec, and also returns what
-// the update changes, as UpdateTeamSpecChanges does. It writes as the Team
-// and Sandbox updates do; the merge of the Portal-managed fields, the version
-// check and the save without a change are its own.
+// the update changes, as UpdateTeamSpecChanges does. It updates as the Team
+// and Sandbox updates do; the merge of the Portal-managed fields and the
+// version check are its own.
 func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, SpecChanges, error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
@@ -958,17 +959,9 @@ func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, 
 	policy.Spec.Security = managed.Security
 	policy.Spec.Network = managed.Network
 	policy.Spec.KubernetesAccess = managed.KubernetesAccess
-	if err := c.recoverConfigurationUpdate(ctx, before, policy); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return nil, SpecChanges{}, err
-	}
-	if equality.Semantic.DeepEqual(before.Spec, policy.Spec) {
-		return policy, SpecChanges{}, nil
-	}
-	changes := SpecChanges{Fields: ChangedFields(before.Spec, policy.Spec)}
-	changes.Observed, err = c.updateConfiguration(ctx, before, policy)
+	changes, err := c.updateConfiguration(ctx, before, policy, before.Spec, policy.Spec, func() error {
+		return validateAgentPolicyVersion(policy, version)
+	})
 	if err != nil {
 		return nil, changes, err
 	}

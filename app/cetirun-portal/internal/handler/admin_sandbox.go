@@ -219,7 +219,8 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 	box, changes, err := h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
 	auditSpecChanges(r, changes)
 	if err != nil {
-		// A confirmed coordinated update whose read failed took effect.
+		// A confirmed coordinated update took effect, also when the release of
+		// its reservation or the read of the result failed afterwards.
 		auditWrites(r, err)
 		writeConfigurationError(w, "update", "Sandbox", name, err)
 		return
@@ -249,6 +250,9 @@ func (h *AdminSandboxHandler) DeleteSandbox(w http.ResponseWriter, r *http.Reque
 	observed, err := h.Kube.DeleteSandbox(r.Context(), name, version)
 	auditObservedChange(r, observed)
 	if err != nil {
+		// A confirmed coordinated deletion took effect, also when the release
+		// of its reservation failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "delete", "Sandbox", name, err)
 		return
 	}

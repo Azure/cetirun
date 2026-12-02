@@ -113,8 +113,9 @@ error code of that answer. These are the cases:
 
 - An Agent create made the Agent, and then could not bind the namespace to it
   or save its private registry credentials.
-- An update of a Team, a Sandbox, or an Agent Policy was confirmed, and the
-  read of the updated object failed.
+- An update or a deletion of a Team, a Sandbox, or an Agent Policy was
+  confirmed. Then the release of its reservation, or the read of the updated
+  object, failed.
 - A `PUT` of registry credentials or a create retry saved the credentials, and
   then found that the Agent changed meanwhile.
 
@@ -150,11 +151,12 @@ fields whose values change. Other changes have no fields.
 
 Two administrators can save the same edit of a Team, a Sandbox, or an Agent
 Policy at the same time, or delete the same one. When one request finds that
-the other one already wrote the same update or deletion, it only confirms it.
-Its answer is a success, and its line has the outcome `observed`, so the
-change does not count for it. The request that wrote the change has
-`succeeded`. It has `unknown` when the other request completed the
-coordinated change before it could.
+the other one already wrote the same update or deletion, it only confirms it,
+and writes nothing. Its answer is a success, and its line has the outcome
+`observed`, so the change does not count for it. The request that wrote the
+change has `succeeded`, also when the other request completed the
+coordinated change before it could. Its answer is then `503`, and the line
+keeps that status and the error code.
 
 The outcome is `unknown` for a `503` answer with the code
 `configuration_change_unavailable` or `policy_change_unavailable`. It is also

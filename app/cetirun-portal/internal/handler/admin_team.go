@@ -361,7 +361,8 @@ func (h *AdminTeamHandler) UpdateTeam(w http.ResponseWriter, r *http.Request) {
 	updated, changes, err := h.Kube.UpdateTeamSpecChanges(r.Context(), name, toTeamSpec(req), version)
 	auditSpecChanges(r, changes)
 	if err != nil {
-		// A confirmed coordinated update whose read failed took effect.
+		// A confirmed coordinated update took effect, also when the release of
+		// its reservation or the read of the result failed afterwards.
 		auditWrites(r, err)
 		writeConfigurationError(w, "update", "Team", name, err)
 		return
@@ -396,6 +397,9 @@ func (h *AdminTeamHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
 	observed, err := h.Kube.DeleteTeam(r.Context(), name, version)
 	auditObservedChange(r, observed)
 	if err != nil {
+		// A confirmed coordinated deletion took effect, also when the release
+		// of its reservation failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "delete", "Team", name, err)
 		return
 	}

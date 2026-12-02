@@ -21,19 +21,33 @@ import (
 
 // confirmingCoordination writes the update to storage and confirms it: as
 // the submission of this request, or as the submission of another request
-// with the same update. Or it fails without writing.
+// with the same update. Or it fails without writing. With recover, the
+// recovery before the update finds the same update, written by another
+// request, and confirms it. With unreleased, the confirmation is followed by a
+// failed release of the reservation.
 type confirmingCoordination struct {
-	storage   client.Client
-	confirmed bool
-	observe   bool
-	fail      error
+	storage    client.Client
+	confirmed  bool
+	observe    bool
+	recover    bool
+	fail       error
+	unreleased error
+	updates    int
 }
 
-func (c *confirmingCoordination) RecoverUpdate(context.Context, client.Object, client.Object) error {
-	return nil
+func (c *confirmingCoordination) RecoverUpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.Result, error) {
+	if !c.recover {
+		return configurationcoordination.Result{}, nil
+	}
+	if err := c.storage.Update(ctx, after.DeepCopyObject().(client.Object)); err != nil {
+		return configurationcoordination.Result{}, err
+	}
+	c.confirmed = true
+	return configurationcoordination.Result{Applied: true}, c.unreleased
 }
 
 func (c *confirmingCoordination) UpdateWithResult(ctx context.Context, _, after client.Object) (configurationcoordination.Result, error) {
+	c.updates++
 	if c.fail != nil {
 		return configurationcoordination.Result{}, c.fail
 	}
@@ -41,7 +55,7 @@ func (c *confirmingCoordination) UpdateWithResult(ctx context.Context, _, after 
 		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
-	return configurationcoordination.Result{Submitted: !c.observe}, nil
+	return configurationcoordination.Result{Applied: true, Submitted: !c.observe}, c.unreleased
 }
 
 func (c *confirmingCoordination) DeleteWithResult(ctx context.Context, before client.Object) (configurationcoordination.Result, error) {
@@ -52,27 +66,34 @@ func (c *confirmingCoordination) DeleteWithResult(ctx context.Context, before cl
 		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
-	return configurationcoordination.Result{Submitted: !c.observe}, nil
+	return configurationcoordination.Result{Applied: true, Submitted: !c.observe}, c.unreleased
 }
 
 // Team, Sandbox and Agent Policy updates share one decision of what a
 // coordinated write did. A write that the coordinator confirmed took effect,
-// also when the read of the updated object fails afterwards: the error says
-// so, without fields. A write that the coordinator confirmed for another
-// request, which had submitted the same update, is observed. A coordinator
-// that fails leaves the outcome as it was.
+// also when the read of the updated object or the release of its reservation
+// fails afterwards: the error says so, without fields. A write that the
+// coordinator confirmed for another request, which had submitted the same
+// update, is observed, also when the recovery before the update found it:
+// the request then writes nothing. A coordinator that fails leaves the
+// outcome as it was.
 func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []string{"AgentPolicy", "Team", "Sandbox"} {
 		for _, tc := range []struct {
-			name                     string
-			observe, readFails, fail bool
-			applied                  bool
+			name                                    string
+			observe, recover, readFails, fail, held bool
+			applied                                 bool
 		}{
 			{name: "submitted"},
 			{name: "observed", observe: true},
 			{name: "submitted, the read fails", readFails: true, applied: true},
 			{name: "observed, the read fails", observe: true, readFails: true, applied: true},
+			{name: "submitted, the release fails", held: true, applied: true},
+			{name: "observed, the release fails", observe: true, held: true, applied: true},
+			{name: "the recovery observed it", observe: true, recover: true},
+			{name: "the recovery observed it, the read fails", observe: true, recover: true, readFails: true, applied: true},
+			{name: "the recovery observed it, the release fails", observe: true, recover: true, held: true, applied: true},
 			{name: "the coordination fails", fail: true},
 		} {
 			t.Run(kind+", "+tc.name, func(t *testing.T) {
@@ -89,9 +110,12 @@ func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 						Spec: api.SandboxSpec{Type: api.SandboxKata}}
 				}
 				storage := newFakeClient(object)
-				coordination := &confirmingCoordination{storage: storage, observe: tc.observe}
+				coordination := &confirmingCoordination{storage: storage, observe: tc.observe, recover: tc.recover}
 				if tc.fail {
 					coordination.fail = errors.New("synthetic coordination failure")
+				}
+				if tc.held {
+					coordination.unreleased = errors.New("synthetic failed release")
 				}
 				portal := NewClient(interceptor.NewClient(storage.(client.WithWatch), interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -134,9 +158,17 @@ func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 						ConfigurationVersion{UID: current.UID, ResourceVersion: current.ResourceVersion})
 				}
 				fields, applied := Applied(err)
-				if (err != nil) != (tc.readFails || tc.fail) || applied != tc.applied || len(fields) != 0 ||
+				if (err != nil) != (tc.readFails || tc.fail || tc.held) || applied != tc.applied || len(fields) != 0 ||
 					changes.Observed != tc.observe || len(changes.Fields) != 1 {
 					t.Fatalf("changes %+v, err %v, applied %v, fields %v", changes, err, applied, fields)
+				}
+				if tc.held && !errors.Is(err, coordination.unreleased) {
+					t.Fatalf("the error of the release is lost: %v", err)
+				}
+				// A request whose update the recovery confirmed does not
+				// write it again.
+				if wantUpdates := map[bool]int{true: 0, false: 1}[tc.recover]; coordination.updates != wantUpdates {
+					t.Fatalf("%d coordinated updates, want %d", coordination.updates, wantUpdates)
 				}
 			})
 		}
@@ -145,16 +177,20 @@ func TestCoordinatedSpecUpdatesShareWhatTheWriteDid(t *testing.T) {
 
 // Team, Sandbox and Agent Policy deletions share one decision of what a
 // coordinated deletion did: a deletion that the coordinator confirmed for
-// another request, which had submitted the same deletion, is observed.
+// another request, which had submitted the same deletion, is observed. A
+// deletion that the coordinator confirmed took effect, also when the release
+// of its reservation fails afterwards: the error says so.
 func TestCoordinatedDeletionsShareWhatTheDeletionDid(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []string{"AgentPolicy", "Team", "Sandbox"} {
 		for _, tc := range []struct {
-			name          string
-			observe, fail bool
+			name                string
+			observe, fail, held bool
 		}{
 			{name: "submitted"},
 			{name: "observed", observe: true},
+			{name: "submitted, the release fails", held: true},
+			{name: "observed, the release fails", observe: true, held: true},
 			{name: "the coordination fails", fail: true},
 		} {
 			t.Run(kind+", "+tc.name, func(t *testing.T) {
@@ -175,6 +211,9 @@ func TestCoordinatedDeletionsShareWhatTheDeletionDid(t *testing.T) {
 				if tc.fail {
 					coordination.fail = errors.New("synthetic coordination failure")
 				}
+				if tc.held {
+					coordination.unreleased = errors.New("synthetic failed release")
+				}
 				portal := NewClient(storage)
 				portal.SetConfigurationCoordination(coordination)
 				var observed bool
@@ -187,8 +226,12 @@ func TestCoordinatedDeletionsShareWhatTheDeletionDid(t *testing.T) {
 				default:
 					observed, err = portal.DeleteSandbox(ctx, "example", ConfigurationVersion{UID: object.GetUID(), ResourceVersion: object.GetResourceVersion()})
 				}
-				if (err != nil) != tc.fail || observed != tc.observe {
-					t.Fatalf("observed %v, err %v", observed, err)
+				fields, applied := Applied(err)
+				if (err != nil) != (tc.fail || tc.held) || observed != tc.observe || applied != tc.held || len(fields) != 0 {
+					t.Fatalf("observed %v, err %v, applied %v, fields %v", observed, err, applied, fields)
+				}
+				if tc.held && !errors.Is(err, coordination.unreleased) {
+					t.Fatalf("the error of the release is lost: %v", err)
 				}
 			})
 		}

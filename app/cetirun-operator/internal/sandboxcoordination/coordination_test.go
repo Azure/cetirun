@@ -409,3 +409,46 @@ func TestLostTransitionReplyCannotAuthorizeStart(t *testing.T) {
 		t.Fatal("uncertain transition authorized resubmission:", err)
 	}
 }
+
+// A release that fails after the store validated the outcome of a change keeps
+// the reservation for recovery. Its error carries that outcome, with the
+// message and the causes of the failed release. An outcome that the
+// validation refuses is not carried.
+func TestChangeReleaseFailureCarriesTheValidatedOutcome(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("validated %v", valid), func(t *testing.T) {
+			ctx := context.Background()
+			store, storage := fixture(t)
+			change, err := store.AcquireChange(ctx, testIntent("one").Sources[4], strings.Repeat("b", 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := errors.New("synthetic failed release")
+			store.Client = interceptor.NewClient(storage, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					if authority, ok := object.(*corev1.ConfigMap); ok && !strings.Contains(authority.Data[DataKey], change.Change.ID) {
+						return failed
+					}
+					return c.Update(ctx, object, opts...)
+				},
+			})
+			adapter := &syntheticChangeAdapter{outcome: func(ticket ChangeTicket) *ChangeOutcome {
+				outcome := completeChange(ticket)
+				outcome.NoPendingSubmissions = valid
+				return outcome
+			}}
+			ticket, err := store.ReconcileChange(ctx, change, adapter)
+			var unreleased *UnreleasedChangeError
+			if carried := errors.As(err, &unreleased); carried != valid || ticket.Change.Phase != Changing {
+				t.Fatalf("validated %v: carried %v, phase %s: %v", valid, carried, ticket.Change.Phase, err)
+			}
+			if valid && (!errors.Is(err, failed) || err.Error() != failed.Error() || !unreleased.Outcome.Applied ||
+				unreleased.Outcome.OperationID != ticket.Change.ID) {
+				t.Fatalf("the release error or its outcome: %v %+v", err, unreleased.Outcome)
+			}
+			if err := store.CheckChange(ctx, ticket); err != nil {
+				t.Fatalf("the reservation is not kept for recovery: %v", err)
+			}
+		})
+	}
+}

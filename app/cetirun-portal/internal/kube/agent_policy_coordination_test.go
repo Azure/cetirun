@@ -22,19 +22,19 @@ type recordingPolicyCoordination struct {
 	deleted client.Object
 }
 
-func (r *recordingPolicyCoordination) RecoverUpdate(context.Context, client.Object, client.Object) error {
-	return nil
+func (r *recordingPolicyCoordination) RecoverUpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error) {
+	return configurationcoordination.Result{}, nil
 }
 
 func (r *recordingPolicyCoordination) UpdateWithResult(ctx context.Context, before, after client.Object) (configurationcoordination.Result, error) {
 	r.before = before.DeepCopyObject().(client.Object)
 	r.after = after.DeepCopyObject().(client.Object)
-	return configurationcoordination.Result{Submitted: true}, r.storage.Update(ctx, after)
+	return configurationcoordination.Result{Applied: true, Submitted: true}, r.storage.Update(ctx, after)
 }
 
 func (r *recordingPolicyCoordination) DeleteWithResult(ctx context.Context, before client.Object) (configurationcoordination.Result, error) {
 	r.deleted = before.DeepCopyObject().(client.Object)
-	return configurationcoordination.Result{Submitted: true}, r.storage.Delete(ctx, before)
+	return configurationcoordination.Result{Applied: true, Submitted: true}, r.storage.Delete(ctx, before)
 }
 
 func TestAgentPolicyMutationsUseConfiguredCoordination(t *testing.T) {
