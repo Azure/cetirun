@@ -113,6 +113,7 @@ func (h *InstanceHandler) registryInstance(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusForbidden, "forbidden", "Only the instance owner may manage registry credentials")
 		return nil
 	}
+	auditTarget(r, "", string(instance.UID))
 	if instance.UID == "" || !instance.DeletionTimestamp.IsZero() || r.Header.Get("If-Match") != kube.RegistryETag(instance) {
 		writeError(w, http.StatusConflict, "instance_changed", "Instance changed; refresh before changing registry credentials")
 		return nil
@@ -151,8 +152,15 @@ func (h *InstanceHandler) PutRegistryAuth(w http.ResponseWriter, r *http.Request
 	updated, err := h.Kube.BeginRegistryUpdate(r.Context(), instance, false)
 	if err == nil {
 		err = h.Kube.SaveRegistryCredentials(r.Context(), updated, credentials, false)
+		if _, saved := kube.Applied(err); err != nil && !saved {
+			// The Agent records the new registry operation, which the earlier
+			// credentials no longer match, but the new ones are not saved.
+			auditAppliedParts(r, auditPartRegistryOperation)
+		}
 	}
 	if err != nil {
+		// Saved credentials whose intent changed afterwards took effect.
+		auditWrites(r, err)
 		writeRegistryError(w, err, instance)
 		return
 	}
@@ -242,6 +250,9 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusConflict, "instance_exists", "This name is already in use; manage credentials on the existing instance")
 		return true
 	}
+	auditTarget(r, "", string(existing.UID))
+	// The first request created this Agent; this one saves its credentials.
+	auditAction(r, auditCreateRetried)
 	// A retry resumes the persisted Agent, whose explicit source switches can
 	// differ from today's defaults for the original request's omitted fields.
 	// Revalidate that actual configuration before writing its credentials.
@@ -253,6 +264,7 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	if err := h.Kube.SaveRegistryCredentials(r.Context(), existing, *req.RegistryAuth, true); err != nil {
+		auditWrites(r, err)
 		writeRegistryError(w, err, existing)
 		return true
 	}

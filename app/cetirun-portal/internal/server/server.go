@@ -38,113 +38,31 @@ func New(
 	// Public config endpoint (no auth required — serves static portal configuration).
 	mux.HandleFunc("GET /api/v1/config", configHandler.GetConfig)
 
-	// API endpoints (auth headers validated by middleware).
-	api := http.NewServeMux()
 	if instanceHandler.InstanceAuth != nil {
 		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"start", instanceHandler.InstanceAuth.Start)
 		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"callback", instanceHandler.InstanceAuth.Callback)
 		mux.HandleFunc("GET /oauth2/sign_out", instanceHandler.InstanceAuth.SignOutPage)
 		mux.HandleFunc("POST "+instanceauth.LogoutPath, instanceHandler.InstanceAuth.Logout)
-		api.HandleFunc("GET "+instanceauth.AuthorizePath, instanceHandler.InstanceAuth.Authorize)
 	}
-	chatHandler := handler.NewChatHandler(instanceHandler)
-	api.HandleFunc("GET /api/v1/instances/{name}/chat", chatHandler.Describe)
-	api.HandleFunc("GET /api/v1/instances/{name}/chat/v1/models", chatHandler.Models)
-	api.HandleFunc("POST /api/v1/instances/{name}/chat/v1/chat/completions", chatHandler.Complete)
-	api.HandleFunc("GET /api/v1/me", meHandler.GetMe)
-	api.HandleFunc("GET /api/v1/instance/create-options", instanceHandler.GetCreateOptions)
-	api.HandleFunc("GET /api/v1/instance", instanceHandler.GetInstance)
-	api.HandleFunc("POST /api/v1/instance", instanceHandler.CreateInstance)
-	api.HandleFunc("PATCH /api/v1/instance", instanceHandler.UpdateInstance)
-	api.HandleFunc("DELETE /api/v1/instance", instanceHandler.DeleteInstance)
-	api.HandleFunc("POST /api/v1/instance/upgrade", instanceHandler.UpgradeInstance)
-	api.HandleFunc("POST /api/v1/instance/restart", instanceHandler.RestartInstance)
-	api.HandleFunc("POST /api/v1/instance/suspend", instanceHandler.SuspendInstance)
-	api.HandleFunc("POST /api/v1/instance/resume", instanceHandler.ResumeInstance)
-	api.HandleFunc("GET /api/v1/instance/status", instanceHandler.GetInstanceStatus)
 
-	// Multi-instance API
-	api.HandleFunc("GET /api/v1/instances", instanceHandler.ListInstances)
-	api.HandleFunc("POST /api/v1/instances", instanceHandler.CreateInstance)
-	api.HandleFunc("GET /api/v1/instances/{name}", instanceHandler.GetInstanceByName)
-	api.HandleFunc("PATCH /api/v1/instances/{name}", instanceHandler.UpdateInstanceByName)
-	api.HandleFunc("DELETE /api/v1/instances/{name}", instanceHandler.DeleteInstanceByName)
-	api.HandleFunc("PUT /api/v1/instances/{name}/registry-auth", instanceHandler.PutRegistryAuth)
-	api.HandleFunc("DELETE /api/v1/instances/{name}/registry-auth", instanceHandler.DeleteRegistryAuth)
-	api.HandleFunc("POST /api/v1/instances/{name}/upgrade", instanceHandler.UpgradeInstanceByName)
-	api.HandleFunc("POST /api/v1/instances/{name}/restart", instanceHandler.RestartInstanceByName)
-	api.HandleFunc("POST /api/v1/instances/{name}/suspend", instanceHandler.SuspendInstanceByName)
-	api.HandleFunc("POST /api/v1/instances/{name}/resume", instanceHandler.ResumeInstanceByName)
-	api.HandleFunc("GET /api/v1/instances/{name}/status", instanceHandler.GetInstanceStatusByName)
-	api.HandleFunc("GET /api/v1/teams", instanceHandler.ListTeams)
-	api.HandleFunc("GET /api/v1/ai-gateway/catalog", instanceHandler.GetAIGatewayCatalog)
-	api.HandleFunc("POST /api/v1/instances/{name}/copilot/login", instanceHandler.StartCopilotLogin)
-	api.HandleFunc("GET /api/v1/instances/{name}/copilot/login", instanceHandler.PollCopilotLogin)
-	api.HandleFunc("DELETE /api/v1/instances/{name}/copilot/login", instanceHandler.CancelCopilotLogin)
-	// The AI Gateway usage from Azure Data Explorer.
-	usageHandler := handler.NewUsageHandler(instanceHandler)
-	api.HandleFunc("GET /api/v1/usage", usageHandler.GetUsage)
-	api.HandleFunc("GET /api/v1/instances/{name}/usage", usageHandler.GetInstanceUsage)
-	if len(toolConnectionsHandlers) > 0 && toolConnectionsHandlers[0] != nil {
-		toolConnectionsHandler := toolConnectionsHandlers[0]
+	var toolConnectionsHandler *handler.ToolConnectionsHandler
+	if len(toolConnectionsHandlers) > 0 {
+		toolConnectionsHandler = toolConnectionsHandlers[0]
+	}
+	if toolConnectionsHandler != nil {
+		// The callbacks of the connection providers, outside the Portal's
+		// sign-in.
 		mux.HandleFunc("GET /api/v1/connections/callback", toolConnectionsHandler.ConnectionCallback)
 		mux.HandleFunc("POST /api/v1/connections/callback", toolConnectionsHandler.ConnectionCallback)
 		mux.HandleFunc("GET /api/v1/connections/github-app/setup", toolConnectionsHandler.GitHubAppSetup)
-		api.HandleFunc("GET /api/v1/connections", toolConnectionsHandler.ListConnections)
-		api.HandleFunc("POST /api/v1/connections/start", toolConnectionsHandler.StartConnection)
-		// Keep this exact route before the parameterized connection routes. The
-		// App configuration is not a connection named "github-app".
-		api.HandleFunc("GET /api/v1/connections/github-app/config", toolConnectionsHandler.GitHubAppConfig)
-		api.HandleFunc("GET /api/v1/connections/{id}", toolConnectionsHandler.GetConnection)
-		api.HandleFunc("GET /api/v1/connections/{id}/github/installations", toolConnectionsHandler.ListGitHubInstallations)
-		api.HandleFunc("GET /api/v1/connections/{id}/github/repositories", toolConnectionsHandler.ListGitHubRepositories)
-		api.HandleFunc("POST /api/v1/connections/{id}/github/installation", toolConnectionsHandler.SelectGitHubInstallation)
-		api.HandleFunc("GET /api/v1/connection-authorizations/{id}", toolConnectionsHandler.GetConnectionAuthorization)
-		api.HandleFunc("GET /api/v1/connections/{id}/usage", toolConnectionsHandler.GetConnectionUsage)
-		api.HandleFunc("DELETE /api/v1/connections/{id}", toolConnectionsHandler.DeleteConnection)
-		api.HandleFunc("POST /api/v1/connections/{id}/reconnect", toolConnectionsHandler.ReconnectConnection)
-		api.HandleFunc("GET /api/v1/instances/{name}/connection-bindings", toolConnectionsHandler.ListConnectionBindings)
-		api.HandleFunc("POST /api/v1/instances/{name}/tool-identities", toolConnectionsHandler.CreateToolIdentity)
-		api.HandleFunc("POST /api/v1/instances/{name}/connection-bindings", toolConnectionsHandler.CreateConnectionBinding)
-		api.HandleFunc("PUT /api/v1/instances/{name}/connection-bindings/{id}", toolConnectionsHandler.UpdateConnectionBinding)
-		api.HandleFunc("DELETE /api/v1/instances/{name}/connection-bindings/{id}", toolConnectionsHandler.DeleteConnectionBinding)
 	}
 
-	// Admin API: gated by RequireAdmin (in addition to the auth middleware
-	// applied to the entire /api/ subtree). Mounted on a child mux so
-	// requireAdmin only wraps these routes.
-	adminMux := http.NewServeMux()
-	adminSandboxHandler := &handler.AdminSandboxHandler{Kube: adminTeamHandler.Kube, Config: adminTeamHandler.Config}
-	adminMux.HandleFunc("GET /api/v1/admin/sandbox-storage-options", adminSandboxHandler.GetStorageOptions)
-	adminMux.HandleFunc("GET /api/v1/admin/sandboxes", adminSandboxHandler.ListSandboxes)
-	adminMux.HandleFunc("POST /api/v1/admin/sandboxes", adminSandboxHandler.CreateSandbox)
-	adminMux.HandleFunc("GET /api/v1/admin/sandboxes/{name}", adminSandboxHandler.GetSandbox)
-	adminMux.HandleFunc("PUT /api/v1/admin/sandboxes/{name}", adminSandboxHandler.UpdateSandbox)
-	adminMux.HandleFunc("DELETE /api/v1/admin/sandboxes/{name}", adminSandboxHandler.DeleteSandbox)
-	adminMux.HandleFunc("GET /api/v1/admin/teams", adminTeamHandler.ListTeams)
-	adminMux.HandleFunc("POST /api/v1/admin/teams", adminTeamHandler.CreateTeam)
-	adminMux.HandleFunc("GET /api/v1/admin/teams/{name}", adminTeamHandler.GetTeam)
-	adminMux.HandleFunc("PUT /api/v1/admin/teams/{name}", adminTeamHandler.UpdateTeam)
-	adminMux.HandleFunc("DELETE /api/v1/admin/teams/{name}", adminTeamHandler.DeleteTeam)
-	adminMux.HandleFunc("GET /api/v1/admin/policies", adminPolicyHandler.ListPolicies)
-	adminMux.HandleFunc("POST /api/v1/admin/policies", adminPolicyHandler.CreatePolicy)
-	adminMux.HandleFunc("GET /api/v1/admin/policies/{name}", adminPolicyHandler.GetPolicy)
-	adminMux.HandleFunc("PUT /api/v1/admin/policies/{name}", adminPolicyHandler.UpdatePolicy)
-	adminMux.HandleFunc("DELETE /api/v1/admin/policies/{name}", adminPolicyHandler.DeletePolicy)
-	// The Skill Marketplace catalog Team skills are chosen from; it shares
-	// the Team handler's client and configuration.
-	adminSkillMarketplaceHandler := &handler.AdminSkillMarketplaceHandler{Kube: adminTeamHandler.Kube, Config: adminTeamHandler.Config}
-	adminMux.HandleFunc("GET /api/v1/admin/skill-marketplace", adminSkillMarketplaceHandler.GetSkillMarketplace)
-	adminMux.HandleFunc("GET /api/v1/admin/instances", adminInstanceHandler.ListAllInstances)
-	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}", adminInstanceHandler.GetInstance)
-	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/status", adminInstanceHandler.GetInstanceStatus)
-	adminMux.HandleFunc("PATCH /api/v1/admin/instances/{name}", adminInstanceHandler.UpdateInstance)
-	adminMux.HandleFunc("DELETE /api/v1/admin/instances/{name}", adminInstanceHandler.DeleteInstance)
-	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/usage", usageHandler.GetAdminInstanceUsage)
-	adminMux.HandleFunc("GET /api/v1/admin/usage", usageHandler.GetAdminUsage)
-	api.Handle("/api/v1/admin/", requireAdmin(adminMux))
+	// API endpoints (auth headers validated by middleware).
+	api := newAPI(instanceHandler, meHandler, adminTeamHandler, adminInstanceHandler, adminPolicyHandler, requireAdmin, toolConnectionsHandler)
 
-	var apiHandler http.Handler = api
+	// Inside the authentication: each change writes an audit line that names
+	// the signed-in user.
+	var apiHandler http.Handler = handler.AuditChanges(api)
 	if instanceHandler.InstanceAuth != nil {
 		apiHandler = instanceHandler.InstanceAuth.ObservePortal(apiHandler)
 	}
@@ -160,6 +78,117 @@ func New(
 	mux.Handle("/", spaHandler(fileServer, staticFS))
 
 	return mux
+}
+
+// newAPI registers the routes of the Portal API, which need a signed-in user.
+// Each route that can change something names the change of its audit line.
+func newAPI(
+	instanceHandler *handler.InstanceHandler,
+	meHandler *handler.MeHandler,
+	adminTeamHandler *handler.AdminTeamHandler,
+	adminInstanceHandler *handler.AdminInstanceHandler,
+	adminPolicyHandler *handler.AdminPolicyHandler,
+	requireAdmin func(http.Handler) http.Handler,
+	toolConnectionsHandler *handler.ToolConnectionsHandler,
+) *handler.APIMux {
+	api := handler.NewAPIMux()
+	if instanceHandler.InstanceAuth != nil {
+		api.HandleFunc("GET "+instanceauth.AuthorizePath, instanceHandler.InstanceAuth.Authorize)
+	}
+	chatHandler := handler.NewChatHandler(instanceHandler)
+	api.HandleFunc("GET /api/v1/instances/{name}/chat", chatHandler.Describe)
+	api.HandleFunc("GET /api/v1/instances/{name}/chat/v1/models", chatHandler.Models)
+	// A chat message changes nothing.
+	api.HandleNoChange("POST /api/v1/instances/{name}/chat/v1/chat/completions", chatHandler.Complete)
+	api.HandleFunc("GET /api/v1/me", meHandler.GetMe)
+	api.HandleFunc("GET /api/v1/instance/create-options", instanceHandler.GetCreateOptions)
+	api.HandleFunc("GET /api/v1/instance", instanceHandler.GetInstance)
+	api.HandleChange("POST /api/v1/instance", handler.AgentChange("agent.create", handler.NameFromHandler), instanceHandler.CreateInstance)
+	api.HandleChange("PATCH /api/v1/instance", handler.AgentChange("agent.update", handler.NameFromAlias), instanceHandler.UpdateInstance)
+	api.HandleChange("DELETE /api/v1/instance", handler.AgentChange("agent.delete", handler.NameFromAlias), instanceHandler.DeleteInstance)
+	api.HandleChange("POST /api/v1/instance/upgrade", handler.AgentChange("agent.upgrade", handler.NameFromAlias), instanceHandler.UpgradeInstance)
+	api.HandleChange("POST /api/v1/instance/restart", handler.AgentChange("agent.restart", handler.NameFromAlias), instanceHandler.RestartInstance)
+	api.HandleChange("POST /api/v1/instance/suspend", handler.AgentChange("agent.suspend", handler.NameFromAlias), instanceHandler.SuspendInstance)
+	api.HandleChange("POST /api/v1/instance/resume", handler.AgentChange("agent.resume", handler.NameFromAlias), instanceHandler.ResumeInstance)
+	api.HandleFunc("GET /api/v1/instance/status", instanceHandler.GetInstanceStatus)
+
+	// Multi-instance API
+	api.HandleFunc("GET /api/v1/instances", instanceHandler.ListInstances)
+	api.HandleChange("POST /api/v1/instances", handler.AgentChange("agent.create", handler.NameFromHandler), instanceHandler.CreateInstance)
+	api.HandleFunc("GET /api/v1/instances/{name}", instanceHandler.GetInstanceByName)
+	api.HandleChange("PATCH /api/v1/instances/{name}", handler.AgentChange("agent.update", handler.NameFromPath), instanceHandler.UpdateInstanceByName)
+	api.HandleChange("DELETE /api/v1/instances/{name}", handler.AgentChange("agent.delete", handler.NameFromPath), instanceHandler.DeleteInstanceByName)
+	api.HandleChange("PUT /api/v1/instances/{name}/registry-auth", handler.AgentChange("agent.registry_auth.put", handler.NameFromPath), instanceHandler.PutRegistryAuth)
+	api.HandleChange("DELETE /api/v1/instances/{name}/registry-auth", handler.AgentChange("agent.registry_auth.delete", handler.NameFromPath), instanceHandler.DeleteRegistryAuth)
+	api.HandleChange("POST /api/v1/instances/{name}/upgrade", handler.AgentChange("agent.upgrade", handler.NameFromPath), instanceHandler.UpgradeInstanceByName)
+	api.HandleChange("POST /api/v1/instances/{name}/restart", handler.AgentChange("agent.restart", handler.NameFromPath), instanceHandler.RestartInstanceByName)
+	api.HandleChange("POST /api/v1/instances/{name}/suspend", handler.AgentChange("agent.suspend", handler.NameFromPath), instanceHandler.SuspendInstanceByName)
+	api.HandleChange("POST /api/v1/instances/{name}/resume", handler.AgentChange("agent.resume", handler.NameFromPath), instanceHandler.ResumeInstanceByName)
+	api.HandleFunc("GET /api/v1/instances/{name}/status", instanceHandler.GetInstanceStatusByName)
+	api.HandleFunc("GET /api/v1/teams", instanceHandler.ListTeams)
+	api.HandleFunc("GET /api/v1/ai-gateway/catalog", instanceHandler.GetAIGatewayCatalog)
+	api.HandleChange("POST /api/v1/instances/{name}/copilot/login", handler.AgentChange("agent.copilot_signin.start", handler.NameFromPath), instanceHandler.StartCopilotLogin)
+	// A poll writes the audit line of a sign-in that it completes or settles.
+	api.HandleFunc("GET /api/v1/instances/{name}/copilot/login", instanceHandler.PollCopilotLogin)
+	api.HandleChange("DELETE /api/v1/instances/{name}/copilot/login", handler.AgentChange("agent.copilot_signin.cancel", handler.NameFromPath), instanceHandler.CancelCopilotLogin)
+	// The AI Gateway usage from Azure Data Explorer.
+	usageHandler := handler.NewUsageHandler(instanceHandler)
+	api.HandleFunc("GET /api/v1/usage", usageHandler.GetUsage)
+	api.HandleFunc("GET /api/v1/instances/{name}/usage", usageHandler.GetInstanceUsage)
+	if toolConnectionsHandler != nil {
+		api.HandleFunc("GET /api/v1/connections", toolConnectionsHandler.ListConnections)
+		api.HandleChange("POST /api/v1/connections/start", handler.ConnectionChange("connection.start", handler.NameFromHandler), toolConnectionsHandler.StartConnection)
+		// Keep this exact route before the parameterized connection routes. The
+		// App configuration is not a connection named "github-app".
+		api.HandleFunc("GET /api/v1/connections/github-app/config", toolConnectionsHandler.GitHubAppConfig)
+		api.HandleFunc("GET /api/v1/connections/{id}", toolConnectionsHandler.GetConnection)
+		api.HandleFunc("GET /api/v1/connections/{id}/github/installations", toolConnectionsHandler.ListGitHubInstallations)
+		api.HandleFunc("GET /api/v1/connections/{id}/github/repositories", toolConnectionsHandler.ListGitHubRepositories)
+		api.HandleChange("POST /api/v1/connections/{id}/github/installation", handler.ConnectionChange("connection.github_installation", handler.NameFromID), toolConnectionsHandler.SelectGitHubInstallation)
+		api.HandleFunc("GET /api/v1/connection-authorizations/{id}", toolConnectionsHandler.GetConnectionAuthorization)
+		api.HandleFunc("GET /api/v1/connections/{id}/usage", toolConnectionsHandler.GetConnectionUsage)
+		api.HandleChange("DELETE /api/v1/connections/{id}", handler.ConnectionChange("connection.delete", handler.NameFromID), toolConnectionsHandler.DeleteConnection)
+		api.HandleChange("POST /api/v1/connections/{id}/reconnect", handler.ConnectionChange("connection.reconnect", handler.NameFromID), toolConnectionsHandler.ReconnectConnection)
+		api.HandleFunc("GET /api/v1/instances/{name}/connection-bindings", toolConnectionsHandler.ListConnectionBindings)
+		api.HandleChange("POST /api/v1/instances/{name}/tool-identities", handler.AgentChange("agent.tool_identity.create", handler.NameFromPath), toolConnectionsHandler.CreateToolIdentity)
+		api.HandleChange("POST /api/v1/instances/{name}/connection-bindings", handler.AgentChange("agent.connection_binding.create", handler.NameFromPath), toolConnectionsHandler.CreateConnectionBinding)
+		api.HandleChange("PUT /api/v1/instances/{name}/connection-bindings/{id}", handler.AgentChange("agent.connection_binding.update", handler.NameFromPath), toolConnectionsHandler.UpdateConnectionBinding)
+		api.HandleChange("DELETE /api/v1/instances/{name}/connection-bindings/{id}", handler.AgentChange("agent.connection_binding.delete", handler.NameFromPath), toolConnectionsHandler.DeleteConnectionBinding)
+	}
+
+	// Admin API: gated by RequireAdmin (in addition to the auth middleware
+	// applied to the entire /api/ subtree). Mounted on a child mux so
+	// requireAdmin only wraps these routes.
+	adminMux := api.Subtree("/api/v1/admin/", requireAdmin)
+	adminSandboxHandler := &handler.AdminSandboxHandler{Kube: adminTeamHandler.Kube, Config: adminTeamHandler.Config}
+	adminMux.HandleFunc("GET /api/v1/admin/sandbox-storage-options", adminSandboxHandler.GetStorageOptions)
+	adminMux.HandleFunc("GET /api/v1/admin/sandboxes", adminSandboxHandler.ListSandboxes)
+	adminMux.HandleChange("POST /api/v1/admin/sandboxes", handler.SandboxChange("admin.sandbox.create", handler.NameFromHandler), adminSandboxHandler.CreateSandbox)
+	adminMux.HandleFunc("GET /api/v1/admin/sandboxes/{name}", adminSandboxHandler.GetSandbox)
+	adminMux.HandleChange("PUT /api/v1/admin/sandboxes/{name}", handler.SandboxChange("admin.sandbox.update", handler.NameFromPath), adminSandboxHandler.UpdateSandbox)
+	adminMux.HandleChange("DELETE /api/v1/admin/sandboxes/{name}", handler.SandboxChange("admin.sandbox.delete", handler.NameFromPath), adminSandboxHandler.DeleteSandbox)
+	adminMux.HandleFunc("GET /api/v1/admin/teams", adminTeamHandler.ListTeams)
+	adminMux.HandleChange("POST /api/v1/admin/teams", handler.TeamChange("admin.team.create", handler.NameFromHandler), adminTeamHandler.CreateTeam)
+	adminMux.HandleFunc("GET /api/v1/admin/teams/{name}", adminTeamHandler.GetTeam)
+	adminMux.HandleChange("PUT /api/v1/admin/teams/{name}", handler.TeamChange("admin.team.update", handler.NameFromPath), adminTeamHandler.UpdateTeam)
+	adminMux.HandleChange("DELETE /api/v1/admin/teams/{name}", handler.TeamChange("admin.team.delete", handler.NameFromPath), adminTeamHandler.DeleteTeam)
+	adminMux.HandleFunc("GET /api/v1/admin/policies", adminPolicyHandler.ListPolicies)
+	adminMux.HandleChange("POST /api/v1/admin/policies", handler.AgentPolicyChange("admin.policy.create", handler.NameFromHandler), adminPolicyHandler.CreatePolicy)
+	adminMux.HandleFunc("GET /api/v1/admin/policies/{name}", adminPolicyHandler.GetPolicy)
+	adminMux.HandleChange("PUT /api/v1/admin/policies/{name}", handler.AgentPolicyChange("admin.policy.update", handler.NameFromPath), adminPolicyHandler.UpdatePolicy)
+	adminMux.HandleChange("DELETE /api/v1/admin/policies/{name}", handler.AgentPolicyChange("admin.policy.delete", handler.NameFromPath), adminPolicyHandler.DeletePolicy)
+	// The Skill Marketplace catalog Team skills are chosen from; it shares
+	// the Team handler's client and configuration.
+	adminSkillMarketplaceHandler := &handler.AdminSkillMarketplaceHandler{Kube: adminTeamHandler.Kube, Config: adminTeamHandler.Config}
+	adminMux.HandleFunc("GET /api/v1/admin/skill-marketplace", adminSkillMarketplaceHandler.GetSkillMarketplace)
+	adminMux.HandleFunc("GET /api/v1/admin/instances", adminInstanceHandler.ListAllInstances)
+	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}", adminInstanceHandler.GetInstance)
+	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/status", adminInstanceHandler.GetInstanceStatus)
+	adminMux.HandleChange("PATCH /api/v1/admin/instances/{name}", handler.AgentChange("admin.agent.update", handler.NameFromPath), adminInstanceHandler.UpdateInstance)
+	adminMux.HandleChange("DELETE /api/v1/admin/instances/{name}", handler.AgentChange("admin.agent.delete", handler.NameFromPath), adminInstanceHandler.DeleteInstance)
+	adminMux.HandleFunc("GET /api/v1/admin/instances/{name}/usage", usageHandler.GetAdminInstanceUsage)
+	adminMux.HandleFunc("GET /api/v1/admin/usage", usageHandler.GetAdminUsage)
+	return api
 }
 
 // spaHandler serves static files when they exist, otherwise falls back to index.html.

@@ -287,11 +287,13 @@ func (h *AdminTeamHandler) CreateTeam(w http.ResponseWriter, r *http.Request) {
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditFields(r, kube.ChangedFields(cetirunv1alpha1.TeamSpec{}, toTeamSpec(req))...)
 	if !teamNamePattern.MatchString(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid_name",
 			"name must be a DNS-1123 label (start with letter, lowercase, max 63 chars)")
 		return
 	}
+	auditTarget(r, req.Name, "")
 	if msg := validateSkillStorage(req.SkillStorage); msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_skill_storage", msg)
 		return
@@ -308,6 +310,7 @@ func (h *AdminTeamHandler) CreateTeam(w http.ResponseWriter, r *http.Request) {
 		writeConfigurationError(w, "create", "Team", req.Name, err)
 		return
 	}
+	auditTarget(r, "", string(created.UID))
 	writeJSON(w, http.StatusCreated, toTeamDTO(created))
 }
 
@@ -323,6 +326,7 @@ func (h *AdminTeamHandler) UpdateTeam(w http.ResponseWriter, r *http.Request) {
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditTarget(r, "", req.UID)
 	if req.Name != "" && req.Name != name {
 		writeError(w, http.StatusBadRequest, "name_mismatch",
 			"body.name does not match URL name")
@@ -354,8 +358,12 @@ func (h *AdminTeamHandler) UpdateTeam(w http.ResponseWriter, r *http.Request) {
 	if !h.validateTeamBindings(w, r, req, previous) {
 		return
 	}
-	updated, err := h.Kube.UpdateTeamSpec(r.Context(), name, toTeamSpec(req), version)
+	updated, changes, err := h.Kube.UpdateTeamSpecChanges(r.Context(), name, toTeamSpec(req), version)
+	auditSpecChanges(r, changes)
 	if err != nil {
+		// A confirmed coordinated update took effect, also when the release of
+		// its reservation or the read of the result failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "update", "Team", name, err)
 		return
 	}
@@ -377,6 +385,7 @@ func (h *AdminTeamHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditTarget(r, "", req.UID)
 	version, valid := configurationVersion(req.UID, req.ResourceVersion)
 	if !valid {
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Team are required")
@@ -385,7 +394,12 @@ func (h *AdminTeamHandler) DeleteTeam(w http.ResponseWriter, r *http.Request) {
 	if version.Generation, valid = readTeamGeneration(w, r, req.Generation); !valid {
 		return
 	}
-	if err := h.Kube.DeleteTeam(r.Context(), name, version); err != nil {
+	observed, err := h.Kube.DeleteTeam(r.Context(), name, version)
+	auditObservedChange(r, observed)
+	if err != nil {
+		// A confirmed coordinated deletion took effect, also when the release
+		// of its reservation failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "delete", "Team", name, err)
 		return
 	}

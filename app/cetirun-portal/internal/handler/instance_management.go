@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"sort"
 	"strings"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -111,6 +110,9 @@ func (h *InstanceHandler) updateInstance(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return
 	}
+	changed := requestFields(fields, "uid", "resourceVersion")
+	auditTarget(r, "", req.UID)
+	auditFields(r, changed...)
 	for key, raw := range fields {
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			writeError(w, http.StatusBadRequest, "invalid_body", key+" must not be null; clear only optional fields inside agent with null")
@@ -208,6 +210,8 @@ func (h *InstanceHandler) updateInstance(w http.ResponseWriter, r *http.Request,
 	}
 	updated, err := h.Kube.UpdateInstanceByName(r.Context(), name, opts)
 	if err != nil {
+		// Secrets of the request can be written before the Agent update fails.
+		auditWrites(r, err)
 		writeManagementError(w, err)
 		return
 	}
@@ -216,13 +220,6 @@ func (h *InstanceHandler) updateInstance(w http.ResponseWriter, r *http.Request,
 		writeManagementError(w, err)
 		return
 	}
-	changed := make([]string, 0, len(fields))
-	for field := range fields {
-		if field != "uid" && field != "resourceVersion" {
-			changed = append(changed, field)
-		}
-	}
-	sort.Strings(changed)
 	slog.Info("Instance updated", "name", name, "fields", changed)
 	writeJSON(w, http.StatusOK, response)
 }
@@ -239,6 +236,7 @@ func (h *InstanceHandler) readInstanceVersion(w http.ResponseWriter, r *http.Req
 	if _, ok := decodeManagementRequest(w, r, &version); !ok {
 		return version, false
 	}
+	auditTarget(r, "", string(version.UID))
 	if version.UID == "" || version.ResourceVersion == "" {
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Agent are required")
 		return version, false

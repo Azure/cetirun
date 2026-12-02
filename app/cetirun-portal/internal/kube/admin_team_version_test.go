@@ -42,7 +42,7 @@ func TestTeamGenerationAllowsStatusRefresh(t *testing.T) {
 					portal.SetConfigurationCoordination(coordination)
 				}
 				if operation == "delete" {
-					if err := portal.DeleteTeam(ctx, team.Name, version); err != nil {
+					if _, err := portal.DeleteTeam(ctx, team.Name, version); err != nil {
 						t.Fatal(err)
 					}
 					if err := storage.Get(ctx, client.ObjectKeyFromObject(team), &api.Team{}); !apierrors.IsNotFound(err) {
@@ -108,7 +108,7 @@ func TestTeamGenerationRejectsChangedConfiguration(t *testing.T) {
 			if _, err := portal.UpdateTeamSpec(ctx, team.Name, team.Spec, version); !errors.Is(err, ErrConfigurationChanged) {
 				t.Fatalf("update accepted stale configuration: %v", err)
 			}
-			if err := portal.DeleteTeam(ctx, team.Name, version); !errors.Is(err, ErrConfigurationChanged) {
+			if _, err := portal.DeleteTeam(ctx, team.Name, version); !errors.Is(err, ErrConfigurationChanged) {
 				t.Fatalf("delete accepted stale configuration: %v", err)
 			}
 			if coordination.before != nil || coordination.deleted != nil {
@@ -155,7 +155,7 @@ func TestTeamGenerationPreservesConditionalWriteRace(t *testing.T) {
 			if operation == "update" {
 				_, err = portal.UpdateTeamSpec(ctx, team.Name, api.TeamSpec{MemberContext: api.TeamContextSpec{Role: "Reviewer"}}, version)
 			} else {
-				err = portal.DeleteTeam(ctx, team.Name, version)
+				_, err = portal.DeleteTeam(ctx, team.Name, version)
 			}
 			if !apierrors.IsConflict(err) || attempts != 1 {
 				t.Fatalf("race was ignored or retried: attempts=%d err=%v", attempts, err)

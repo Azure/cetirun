@@ -76,9 +76,27 @@ func (s Store) observeAndReleaseChange(ctx context.Context, ticket ChangeTicket,
 		return nil, fmt.Errorf("%w: source change outcome is unknown or mismatched", ErrUnavailable)
 	}
 	if err := s.ReleaseChange(ctx, ticket); err != nil {
-		return nil, err
+		return nil, &UnreleasedChangeError{Outcome: *outcome, Err: err}
 	}
 	return outcome, nil
+}
+
+// UnreleasedChangeError reports a change whose outcome the store validated,
+// but whose reservation it could not release. The reservation still requires
+// recovery. Outcome tells a caller what the change did, for example whether
+// its write took effect. The message and the wrapped errors are the ones of
+// the failed release.
+type UnreleasedChangeError struct {
+	Outcome ChangeOutcome
+	Err     error
+}
+
+func (e *UnreleasedChangeError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *UnreleasedChangeError) Unwrap() error {
+	return e.Err
 }
 
 func validChangeAfter(outcome *ChangeOutcome) bool {

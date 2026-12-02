@@ -23,6 +23,8 @@ import (
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -511,6 +513,78 @@ func TestRegistryRetryKeepsRetainedChartWhenDefaultRoutingChanges(t *testing.T) 
 			}
 			if _, err := h.Kube.GetInstanceByName(ctx, "alice-second"); !kube.IsNotFound(err) {
 				t.Fatal("new Agent bypassed the default-chart check")
+			}
+		})
+	}
+}
+
+// A create with private registry credentials creates the Agent first, then
+// saves the credentials. When the save fails, the answer is an error, but the
+// line records that this request created the Agent. A retry with the same
+// Idempotency-Key finds that Agent and saves its credentials: its line has
+// the action agent.create.retry, so that it does not count as a second
+// creation.
+func TestAuditCreateWhoseCredentialsFailRecordsTheCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"the save fails", errors.New("synthetic save failure"), http.StatusServiceUnavailable, "registry_save_pending"},
+		{"the save conflicts", apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, "registry-source"),
+			http.StatusConflict, "instance_changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failing := true
+			c := fake.NewClientBuilder().WithScheme(newScheme()).WithStatusSubresource(&api.Agent{}).
+				WithObjects(gatewayTeam("aks"), catalogConfigMap("gpt-6", "gpt-6-astra")).
+				WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if review, ok := obj.(*authorizationv1.SubjectAccessReview); ok {
+						review.Status.Denied = true
+						return nil
+					}
+					if secret, ok := obj.(*corev1.Secret); ok && secret.Type == corev1.SecretTypeDockerConfigJson && failing {
+						return tc.err
+					}
+					if obj.GetUID() == "" {
+						obj.SetUID(types.UID("uid-" + obj.GetName()))
+					}
+					return c.Create(ctx, obj, opts...)
+				}}).Build()
+			h := &InstanceHandler{Kube: kube.NewClient(c), Config: config.Config{MaxInstancesPerUser: 1, PortalOrigin: "https://portal.example.com",
+				AIGatewayEnabled: true, AIGatewayCatalogNamespace: "cetirun-system"}}
+			routes := NewAPIMux()
+			routes.HandleChange("POST /api/v1/instances", AgentChange("agent.create", NameFromHandler), h.CreateInstance)
+			changes := AuditChanges(routes)
+			logs := captureLogs(t)
+			w := httptest.NewRecorder()
+			changes.ServeHTTP(w, registryRequest(http.MethodPost, registryCreateBody, nil))
+			if w.Code != tc.status {
+				t.Fatalf("create: %d %s", w.Code, w.Body.String())
+			}
+			created, err := h.Kube.GetInstanceByName(context.Background(), "alice-research")
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := oneAuditEntry(t, logs)
+			if entry.Action != "agent.create" || entry.Outcome != auditSucceeded || entry.Status != tc.status || entry.ErrorCode != tc.code ||
+				entry.Target.Name != "alice-research" || entry.Target.UID != string(created.UID) {
+				t.Fatalf("the create line must record the created Agent with the error of the save: %s", entry.raw)
+			}
+			// The retry saves the credentials of the Agent that the first
+			// request created, and does not count as a creation.
+			failing = false
+			logs.Reset()
+			w = httptest.NewRecorder()
+			changes.ServeHTTP(w, registryRequest(http.MethodPost, registryCreateBody, nil))
+			if w.Code != http.StatusOK || !h.Kube.RegistryAuthConfigured(context.Background(), created) {
+				t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+			}
+			entry = oneAuditEntry(t, logs)
+			if entry.Action != auditCreateRetried || entry.Outcome != auditSucceeded || entry.Status != http.StatusOK ||
+				entry.Route != "POST /api/v1/instances" || entry.Target.UID != string(created.UID) {
+				t.Fatalf("the retry line: %s", entry.raw)
 			}
 		})
 	}

@@ -68,6 +68,14 @@ func (s Store) AcquireConfigurationChange(ctx context.Context, before, after cli
 	return s.acquireChange(ctx, change.before.reference, change.after.digest, change.before.digest, nil, change.unchangedDigest, "")
 }
 
+// ConfigurationUpdateMatches reports whether recorded is the exact update of
+// before into after, as AcquireConfigurationChange records it. It reads
+// nothing, so a caller can compare a change that it already read.
+func ConfigurationUpdateMatches(before, after client.Object, recorded Change) bool {
+	change, err := newConfigurationChange(before, after, false)
+	return err == nil && change.matches(recorded)
+}
+
 // ReadConfigurationChange only looks up the exact journaled update. It neither
 // acquires nor releases a reservation and works with a read-only Store.
 func (s Store) ReadConfigurationChange(ctx context.Context, before, after client.Object) (ChangeTicket, error) {

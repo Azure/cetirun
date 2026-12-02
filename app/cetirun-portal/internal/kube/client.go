@@ -16,7 +16,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -151,11 +150,15 @@ type Client struct {
 }
 
 // ConfigurationCoordination serializes writes protected by the optional
-// UID-pinned Sandbox configuration authority.
+// UID-pinned Sandbox configuration authority. UpdateWithResult and
+// DeleteWithResult tell whether the write took effect, and whether the call
+// submitted it or confirmed the identical write of another request.
+// RecoverUpdateWithResult tells whether a recovery confirmed the identical
+// update of another request.
 type ConfigurationCoordination interface {
-	Update(context.Context, client.Object, client.Object) error
-	RecoverUpdate(context.Context, client.Object, client.Object) error
-	Delete(context.Context, client.Object) error
+	UpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error)
+	RecoverUpdateWithResult(context.Context, client.Object, client.Object) (configurationcoordination.Result, error)
+	DeleteWithResult(context.Context, client.Object) (configurationcoordination.Result, error)
 }
 
 // NewClient creates a new kube Client.
@@ -213,7 +216,9 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 	ns := fmt.Sprintf("cetirun-%s", instanceName)
 	var createdNamespace *corev1.Namespace
 
-	// Pre-create secrets if provided.
+	// Pre-create secrets if provided. Once one is written, a failure after it
+	// names it as written.
+	written := []string{}
 	if gatewayToken != "" || tailscaleAuthKey != "" {
 		var err error
 		createdNamespace, err = c.createNamespace(ctx, ns, alias)
@@ -227,13 +232,15 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 		}); err != nil {
 			return nil, fmt.Errorf("create gateway-token secret: %w", err)
 		}
+		written = append(written, FieldGatewayToken)
 	}
 	if tailscaleAuthKey != "" {
 		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
 			"TAILSCALE_AUTH_KEY": []byte(tailscaleAuthKey),
 		}); err != nil {
-			return nil, fmt.Errorf("create tailscale-auth secret: %w", err)
+			return nil, appliedIn(fmt.Errorf("create tailscale-auth secret: %w", err), written)
 		}
+		written = append(written, FieldTailscaleAuthKey)
 	}
 
 	instance := &cetirunv1alpha1.Agent{
@@ -279,11 +286,12 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 		instance.Spec.ModelAccess = optional[0].ModelAccess.DeepCopy()
 	}
 	if err := c.client.Create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, err
+		return nil, appliedIn(err, written)
 	}
 	if createdNamespace != nil {
 		if err := c.bindCreatedNamespace(ctx, createdNamespace, instance); err != nil {
-			return nil, fmt.Errorf("Agent created but namespace ownership could not be recorded; cleanup requires recovery: %w", err)
+			// The Agent exists: the caller gets it with the error.
+			return instance, &AppliedError{Err: fmt.Errorf("Agent created but namespace ownership could not be recorded; cleanup requires recovery: %w", err)}
 		}
 	}
 	return instance, nil
@@ -466,6 +474,8 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 	alias := existing.Spec.User.Alias
 	ns := fmt.Sprintf("cetirun-%s", instanceName)
 	secretsUpdated := false
+	// Once a Secret is written, a failure after it names it as written.
+	written := []string{}
 
 	if opts.GatewayToken != nil && *opts.GatewayToken != "" {
 		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
@@ -477,17 +487,19 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 			return nil, fmt.Errorf("update gateway-token secret: %w", err)
 		}
 		secretsUpdated = true
+		written = append(written, FieldGatewayToken)
 	}
 	if opts.TailscaleAuthKey != nil && *opts.TailscaleAuthKey != "" {
 		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
-			return nil, fmt.Errorf("ensure namespace %s: %w", ns, err)
+			return nil, appliedIn(fmt.Errorf("ensure namespace %s: %w", ns, err), written)
 		}
 		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
 			"TAILSCALE_AUTH_KEY": []byte(*opts.TailscaleAuthKey),
 		}); err != nil {
-			return nil, fmt.Errorf("update tailscale-auth secret: %w", err)
+			return nil, appliedIn(fmt.Errorf("update tailscale-auth secret: %w", err), written)
 		}
 		secretsUpdated = true
+		written = append(written, FieldTailscaleAuthKey)
 	}
 
 	var result *cetirunv1alpha1.Agent
@@ -558,7 +570,7 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, appliedIn(err, written)
 	}
 	return result, nil
 }
@@ -923,9 +935,18 @@ func validateAgentPolicyVersion(policy *cetirunv1alpha1.AgentPolicy, version Age
 // preserving runtime-owned controls. The handler supplies a spec already
 // merged from the current resource for controls that the Portal does not own.
 func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, error) {
+	policy, _, err := c.UpdateAgentPolicySpecChanges(ctx, name, spec, version)
+	return policy, err
+}
+
+// UpdateAgentPolicySpecChanges is UpdateAgentPolicySpec, and also returns what
+// the update changes, as UpdateTeamSpecChanges does. It updates as the Team
+// and Sandbox updates do; the merge of the Portal-managed fields and the
+// version check are its own.
+func (c *Client) UpdateAgentPolicySpecChanges(ctx context.Context, name string, spec cetirunv1alpha1.AgentPolicySpec, version AgentPolicyVersion) (*cetirunv1alpha1.AgentPolicy, SpecChanges, error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, SpecChanges{}, err
 	}
 	before := policy.DeepCopy()
 	managed := spec.DeepCopy()
@@ -938,47 +959,25 @@ func (c *Client) UpdateAgentPolicySpec(ctx context.Context, name string, spec ce
 	policy.Spec.Security = managed.Security
 	policy.Spec.Network = managed.Network
 	policy.Spec.KubernetesAccess = managed.KubernetesAccess
-	if err := c.recoverConfigurationUpdate(ctx, before, policy); err != nil {
-		return nil, err
+	changes, err := c.updateConfiguration(ctx, before, policy, before.Spec, policy.Spec, func() error {
+		return validateAgentPolicyVersion(policy, version)
+	})
+	if err != nil {
+		return nil, changes, err
 	}
-	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return nil, err
-	}
-	if equality.Semantic.DeepEqual(before.Spec, policy.Spec) {
-		return policy, nil
-	}
-	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.Update(ctx, before, policy); err != nil {
-			return nil, fmt.Errorf("update agent policy through configuration coordination: %w", err)
-		}
-		updated, err := c.GetAgentPolicy(ctx, name)
-		if err != nil {
-			return nil, fmt.Errorf("read coordinated agent policy update: %w", err)
-		}
-		return updated, nil
-	}
-	if err := c.client.Patch(ctx, policy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
-		return nil, fmt.Errorf("update agent policy: %w", err)
-	}
-	return policy, nil
+	return policy, changes, nil
 }
 
-// DeleteAgentPolicy deletes the exact AgentPolicy the caller read.
-func (c *Client) DeleteAgentPolicy(ctx context.Context, name string, version AgentPolicyVersion) error {
+// DeleteAgentPolicy deletes the exact AgentPolicy the caller read, as Teams
+// and Sandboxes are deleted, and reports an observed deletion as DeleteTeam
+// does.
+func (c *Client) DeleteAgentPolicy(ctx context.Context, name string, version AgentPolicyVersion) (observed bool, err error) {
 	policy, err := c.GetAgentPolicy(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := validateAgentPolicyVersion(policy, version); err != nil {
-		return err
+		return false, err
 	}
-	if c.configurationCoordination != nil {
-		if err := c.configurationCoordination.Delete(ctx, policy); err != nil {
-			return fmt.Errorf("delete agent policy through configuration coordination: %w", err)
-		}
-		return nil
-	}
-	return c.client.Delete(ctx, policy,
-		client.Preconditions{UID: &policy.UID, ResourceVersion: &policy.ResourceVersion},
-		client.PropagationPolicy(metav1.DeletePropagationBackground))
+	return c.deleteConfiguration(ctx, policy)
 }
