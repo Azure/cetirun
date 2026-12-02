@@ -100,6 +100,28 @@ class WebappRuntimeTests(unittest.TestCase):
         os.environ.update(API_SERVER_HOST="127.0.0.1", HERMES_WEBAPP_HOST="127.0.0.1")
         self.assertEqual(runtime.contract(), self.expected)
 
+    def test_effective_webapp_accepts_the_upstream_canonical_root_url(self):
+        canonical = "https://synthetic-agent.apps.example.com"
+        web = types.SimpleNamespace(enabled=True, reason=None, host="0.0.0.0", port=9120, public_url=canonical)
+        for expected_url in (canonical, canonical + "/"):
+            with self.subTest(expected_url=expected_url):
+                runtime.validate_effective_webapp(web, self.expected | {"public_url": expected_url})
+
+    def test_effective_webapp_still_rejects_changed_listener_or_origin(self):
+        original = dict(enabled=True, reason=None, host="0.0.0.0", port=9120,
+                        public_url="https://synthetic-agent.apps.example.com")
+        for change in (
+            {"enabled": False}, {"enabled": 1}, {"reason": "invalid configuration"},
+            {"host": "127.0.0.1"}, {"port": 9121},
+            {"public_url": "https://sibling.apps.example.com"},
+            {"public_url": "http://synthetic-agent.apps.example.com"},
+            {"public_url": "https://synthetic-agent.apps.example.com:8443"},
+            {"public_url": "https://synthetic-agent.apps.example.com/unexpected"},
+            {"public_url": "https://synthetic-agent.apps.example.com?unexpected=true"},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "EffectiveWebappInvalid"):
+                runtime.validate_effective_webapp(types.SimpleNamespace(**(original | change)), self.expected)
+
     def test_missing_or_shared_auth_keys_never_fall_back(self):
         for name in ("API_SERVER_KEY", "CETIRUN_AUTH_KEY", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
                      "HERMES_DASHBOARD_BASIC_AUTH_SECRET"):

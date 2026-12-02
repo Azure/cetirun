@@ -20,17 +20,19 @@ GUARD = Path(__file__).resolve().parents[1] / "helm_revision_guard.py"
 
 
 class HelmRevisionGuardTests(unittest.TestCase):
-    def run_guard(self, history, *, exit_code=0, tls_metadata=None):
+    def run_guard(self, history, *, exit_code=0, tls_metadata=None, expected_status=None):
         with tempfile.TemporaryDirectory() as temporary:
             command = Path(temporary) / "helm"
             command.write_text(f"#!{sys.executable}\nimport os, sys\nprint(os.environ['CETIRUN_TEST_HISTORY'])\nsys.exit({exit_code})\n")
             command.chmod(0o700)
             tls_args = []
+            if expected_status is not None:
+                tls_args += ["--expected-status", expected_status]
             if tls_metadata is not None:
                 kubectl = Path(temporary) / "kubectl"
                 kubectl.write_text(f"#!{sys.executable}\nimport os\nprint(os.environ['CETIRUN_TEST_TLS_METADATA'])\n")
                 kubectl.chmod(0o700)
-                tls_args = ["--tls-secret-namespace", "ingress", "--tls-secret-name", "cetirun-tls",
+                tls_args += ["--tls-secret-namespace", "ingress", "--tls-secret-name", "cetirun-tls",
                             "--tls-secret-uid", "tls-uid", "--tls-secret-resource-version", "11"]
             return subprocess.run([sys.executable, "-B", str(GUARD), "--expected-revision", "7", "--release", "example",
                                    "--namespace", "example", "--context", "synthetic", *tls_args],
@@ -45,6 +47,7 @@ class HelmRevisionGuardTests(unittest.TestCase):
 
     def test_competing_or_missing_history_emits_no_manifest(self):
         for history in ([], {}, [{"revision": 8, "status": "deployed"}],
+                        [{"revision": 7, "status": "failed"}],
                         [{"revision": 7, "status": "pending-upgrade"}],
                         [{"revision": 7, "status": "deployed"}, {"revision": 8, "status": "failed"}],
                         [{"status": "deployed"}]):
@@ -52,6 +55,27 @@ class HelmRevisionGuardTests(unittest.TestCase):
                 result = self.run_guard(history)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
+
+    def test_explicit_recovery_requires_the_exact_failed_revision(self):
+        history = [{"revision": 6, "status": "deployed"}, {"revision": 7, "status": "failed"}]
+        accepted = self.run_guard(history, expected_status="failed")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(accepted.stdout, "---\nkind: ConfigMap\nmetadata: {name: example}\n")
+        for actual in (
+            [{"revision": 7, "status": "deployed"}],
+            [{"revision": 7, "status": "pending-upgrade"}],
+            [*history, {"revision": 8, "status": "failed"}],
+            [*history, {"revision": 8, "status": "deployed"}],
+            [*history, {"revision": 8, "status": "pending-upgrade"}],
+        ):
+            with self.subTest(history=actual):
+                refused = self.run_guard(actual, expected_status="failed")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+        refused = self.run_guard(history, expected_status="failed",
+                                 tls_metadata={"uid": "tls-uid", "resourceVersion": "12"})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
 
     def test_retained_tls_rotation_after_data_read_blocks_manifest_release(self):
         original = {"uid": "tls-uid", "resourceVersion": "11"}
