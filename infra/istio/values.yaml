@@ -82,7 +82,7 @@ securityHeaders:
   xContentTypeOptions: "nosniff"
   xFrameOptions: "DENY"
   referrerPolicy: "strict-origin-when-cross-origin"
-  # Applies outside /ui/<instance>/. Agent UIs retain their own CSP, if any.
+  # Portal policy. Instance origins retain their application's CSP, if any.
   contentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss:; img-src 'self' data:; font-src 'self'"
 
 # Internal portal auth endpoint for instance ownership check
@@ -92,9 +92,8 @@ portalAuth:
   clusterHost: "cetirun-portal.cetirun-portal.svc.cluster.local"
   clusterPort: 8081
   path: "/internal/instance-auth"
-  # Use a TLS-only cluster to send the trusted ID token to Portal. Disabling
-  # mTLS selects legacy alias/email-only ownership, which cannot verify
-  # identity-bound Agents. Keep this aligned with Portal's internalAuthMTLS.
+  # Use a TLS-only cluster for host-bound instance-session checks. Disabling
+  # mTLS denies instance access. Keep this aligned with Portal's internalAuthMTLS.
   mtls:
     enabled: true
     # Required when enabled. This is compared as an exact URI SAN.

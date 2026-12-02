@@ -283,13 +283,13 @@ end
         ).split("\t")
 
     @staticmethod
-    def _response_fixture(path):
+    def _response_fixture(path, method="GET", host="demo-11111111-1111-1111-1111-111111111111.apps.example.com"):
         return f'''
 function response_fixture()
   local values = {{
     ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
   }}
-  local metadata = {{cetirun = {{path = {json.dumps(path)}, host = "demo-11111111-1111-1111-1111-111111111111.apps.example.com"}}}}
+  local metadata = {{cetirun = {{path = {json.dumps(path)}, method = {json.dumps(method)}, host = {json.dumps(host)}}}}}
   function metadata:get(key) return metadata[key] end
   local headers = {{}}
   function headers:get(name) return values[name] end
@@ -502,6 +502,34 @@ end
         ).split("\n")
         self.assertIn("__Host-cetirun_oauth2=bad", result[0])
         self.assertEqual(result[1:], ["no-store", "no-referrer"])
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_workload_responses_under_auth_prefix_still_filter_cookies(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        for path, method in (
+            ("/_cetirun/auth/other", "GET"),
+            ("/_cetirun/auth/callback/extra", "GET"),
+            ("/_cetirun/auth/start", "POST"),
+            ("/_cetirun/auth/callback?code=synthetic", "POST"),
+            ("/_cetirun/auth/callback", "HEAD"),
+        ):
+            with self.subTest(path=path, method=method):
+                result = self._call_rendered_lua(
+                    script + self._response_fixture(path, method), "response_fixture"
+                ).split("\n")
+                self.assertEqual(result[0], "app_session=ok; Path=/")
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_response_filter_recognizes_gateway_host_spellings(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        host = "demo-11111111-1111-1111-1111-111111111111.apps.example.com"
+        for suffix in ("", ":443", ".", ".:443"):
+            with self.subTest(suffix=suffix):
+                result = self._call_rendered_lua(
+                    script + self._response_fixture("/desktop", host=host.upper() + suffix),
+                    "response_fixture",
+                ).split("\n")
+                self.assertEqual(result[0], "app_session=ok; Path=/")
 
     def test_callback_security_headers_and_application_csp_intersection(self):
         self.assertIn('handle:headers():replace("cache-control", "no-store")', SECURITY)

@@ -68,6 +68,7 @@ spec:
                 handle:headers():replace("x-cetirun-request-method", handle:headers():get(":method") or "")
                 handle:streamInfo():dynamicMetadata():set("cetirun", "path", path)
                 handle:streamInfo():dynamicMetadata():set("cetirun", "host", host)
+                handle:streamInfo():dynamicMetadata():set("cetirun", "method", handle:headers():get(":method") or "")
                 local authorization = handle:headers():get("authorization")
                 if authorization and authorization ~= "" then
                   handle:streamInfo():dynamicMetadata():set("cetirun", "client_authorization", authorization)
@@ -82,11 +83,16 @@ spec:
                 local meta = handle:streamInfo():dynamicMetadata():get("cetirun")
                 local response_path = ((meta and meta["path"]) or ""):match("^([^?]*)") or "/"
                 local response_host = (meta and meta["host"] or ""):lower()
+                response_host = response_host:gsub(":%d+$", ""):gsub("%.$", "")
+                -- Match the exact GET routes sent to Portal. Other paths and
+                -- methods under this prefix can still reach an application.
+                local platform_auth_response = meta and meta["method"] == "GET" and
+                  (response_path == "/_cetirun/auth/start" or response_path == "/_cetirun/auth/callback")
                 local instance_suffix = ".{{ .Values.instanceDomainSuffix | lower }}"
                 local instance_label = response_host:sub(-#instance_suffix) == instance_suffix and
                   response_host:sub(1, #response_host - #instance_suffix) or ""
                 local instance_response = instance_label ~= "" and not instance_label:find("%.")
-                if instance_response and not response_path:match("^/_cetirun/auth/") then
+                if instance_response and not platform_auth_response then
                   local retained_cookies = {}
                   local cookie_count = handle:headers():getNumValues("set-cookie")
                   for index = 0, cookie_count - 1 do
@@ -107,7 +113,7 @@ spec:
                 handle:headers():replace("x-content-type-options", "{{ .Values.securityHeaders.xContentTypeOptions }}")
                 handle:headers():replace("referrer-policy", "{{ .Values.securityHeaders.referrerPolicy }}")
                 local path = (meta and meta["path"]) or ""
-                local host = (meta and meta["host"]) or ""
+                local host = response_host
                 path = path:match("^([^?]*)") or ""
                 if (meta and meta["instance_auth_response"]) or
                   path:match("^/_cetirun/auth/") or path == "/oauth2/sign_out" then
