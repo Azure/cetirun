@@ -121,6 +121,40 @@ func TestConfigurationNoopCannotAcquireAReservation(t *testing.T) {
 	}
 }
 
+// A recorded update matches the same before and after, as its reservation
+// recorded them, and nothing else: not another after, not another version of
+// the before, and not a save without a change.
+func TestConfigurationUpdateMatchesOnlyTheRecordedUpdate(t *testing.T) {
+	for _, kind := range []string{"Team", "Sandbox", "AgentPolicy"} {
+		t.Run(kind, func(t *testing.T) {
+			store, _, before, after := configurationFixture(t, kind)
+			ticket, err := store.AcquireConfigurationChange(context.Background(), before, after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := after.DeepCopyObject().(client.Object)
+			other.SetAnnotations(map[string]string{"example.com/change": "other"})
+			staleBefore, staleAfter := before.DeepCopyObject().(client.Object), after.DeepCopyObject().(client.Object)
+			staleBefore.SetResourceVersion("999")
+			staleAfter.SetResourceVersion("999")
+			for _, tc := range []struct {
+				name          string
+				before, after client.Object
+				want          bool
+			}{
+				{"the recorded update", before, after, true},
+				{"another after", before, other, false},
+				{"another version of the before", staleBefore, staleAfter, false},
+				{"a save without a change", before, before, false},
+			} {
+				if got := ConfigurationUpdateMatches(tc.before, tc.after, ticket.Change); got != tc.want {
+					t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestConfigurationDefaultsArePinnedBeforeReservation(t *testing.T) {
 	for _, kind := range []string{"Sandbox", "AgentPolicy"} {
 		t.Run(kind, func(t *testing.T) {

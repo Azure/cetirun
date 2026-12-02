@@ -113,9 +113,10 @@ error code of that answer. These are the cases:
 
 - An Agent create made the Agent, and then could not bind the namespace to it
   or save its private registry credentials.
-- An update or a deletion of a Team, a Sandbox, or an Agent Policy was
-  confirmed. Then the release of its reservation, or the read of the updated
-  object, failed.
+- The API server accepted an update or a deletion of a Team, a Sandbox, or an
+  Agent Policy, or the coordination confirmed it. Then the observation of its
+  outcome, the release of its reservation, or the read of the updated object
+  failed.
 - A `PUT` of registry credentials or a create retry saved the credentials, and
   then found that the Agent changed meanwhile.
 

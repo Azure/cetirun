@@ -65,16 +65,26 @@ func New(writer client.Client, reader client.Reader, authority Authority) (*Clie
 // Result tells what an update or a deletion did.
 type Result struct {
 	// Applied reports that the coordination confirmed that the write took
-	// effect. An update or a deletion that returns without an error always
-	// has it. With an error, it reports a write whose outcome the
-	// coordination validated before it failed to release the reservation:
-	// the reservation still requires recovery.
+	// effect: it observed the outcome. An update or a deletion that returns
+	// without an error always has it. With an error, it reports a write whose
+	// outcome the coordination validated before it failed to release the
+	// reservation: the reservation still requires recovery.
 	Applied bool
-	// Submitted reports that this call submitted the write. It is false when
-	// the call found the same operation recorded by another caller, which had
-	// already submitted it: the call only confirmed its outcome and released
-	// the reservation, or failed to release it.
+	// Submitted reports that this call submitted the write, and that the API
+	// server accepted it. That write took effect, also when the call then
+	// fails to observe its outcome, for example the completion of a
+	// deletion, or to release the reservation: with an error, Submitted
+	// still reports it, and the reservation requires recovery. It is false
+	// when the call found the same operation recorded by another caller,
+	// which had already submitted it: the call only confirmed its outcome and
+	// released the reservation, or failed to release it.
 	Submitted bool
+}
+
+// TookEffect reports that the write took effect: the coordination confirmed
+// it, or the API server accepted the write of this call.
+func (r Result) TookEffect() bool {
+	return r.Applied || r.Submitted
 }
 
 // Update reserves and submits one exact resource-version-conditional Update,
@@ -100,7 +110,7 @@ func (c *Client) UpdateWithResult(ctx context.Context, before, after client.Obje
 	}
 	observed := &observedChangeAdapter{ChangeAdapter: adapter}
 	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
-		return observed.unreleased(err), err
+		return observed.failed(err), err
 	}
 	if observed.outcome != nil && observed.outcome.Superseded {
 		return Result{}, fmt.Errorf("%w: configuration update was superseded before it committed", sandboxcoordination.ErrConflict)
@@ -163,10 +173,10 @@ func (c *Client) RecoverUpdateWithResult(ctx context.Context, before, after clie
 		return Result{}, c.reconcileChange(ctx, ticket, adapter)
 	}
 	// The recorded update is this call's update when another caller recorded
-	// the same before and after. A recovery only observes it: nothing is
-	// written again.
-	same, err := c.store.ReadConfigurationChange(ctx, before, after)
-	matching := err == nil && same.Change.ID == ticket.Change.ID
+	// the same before and after. The comparison reads nothing more, so a
+	// recovery never releases this call's update without reporting it. A
+	// recovery only observes it: nothing is written again.
+	matching := sandboxcoordination.ConfigurationUpdateMatches(before, after, ticket.Change)
 	adapter, err := sandboxcoordination.NewKubernetesUpdateRecoveryAdapter(c.reader, ticket, before)
 	if err != nil {
 		return Result{}, err
@@ -177,7 +187,7 @@ func (c *Client) RecoverUpdateWithResult(ctx context.Context, before, after clie
 	case !matching:
 		return Result{}, err
 	case err != nil:
-		return Result{Applied: observed.unreleased(err).Applied}, err
+		return Result{Applied: observed.failed(err).Applied}, err
 	}
 	return Result{Applied: observed.outcome != nil && observed.outcome.Applied}, nil
 }
@@ -219,7 +229,7 @@ func (c *Client) DeleteWithResult(ctx context.Context, before client.Object) (Re
 	}
 	observed := &observedChangeAdapter{ChangeAdapter: adapter}
 	if err := c.reconcileChange(ctx, ticket, observed); err != nil {
-		return observed.unreleased(err), err
+		return observed.failed(err), err
 	}
 	// A newer resourceVersion can supersede the Delete of another caller
 	// whose reservation this call found. The reservation is then released,
@@ -261,15 +271,15 @@ func (a *observedChangeAdapter) ObserveChange(ctx context.Context, ticket sandbo
 	return outcome, err
 }
 
-// unreleased is the Result of a reconciliation that failed with err. A write
-// whose outcome the coordination validated as applied before it failed to
-// release the reservation took effect, submitted by this call or not. Any
-// other failure confirmed nothing.
-func (a *observedChangeAdapter) unreleased(err error) Result {
-	if outcome, ok := unreleasedOutcome(err); ok && outcome.Applied {
-		return Result{Applied: true, Submitted: a.submitted}
-	}
-	return Result{}
+// failed is the Result of a reconciliation that failed with err. The write of
+// this call that the API server accepted took effect, also when observing its
+// outcome or releasing the reservation failed afterwards. A write whose
+// outcome the coordination validated as applied before it failed to release
+// the reservation took effect, submitted by this call or not. Any other
+// failure confirmed nothing.
+func (a *observedChangeAdapter) failed(err error) Result {
+	outcome, ok := unreleasedOutcome(err)
+	return Result{Applied: ok && outcome.Applied, Submitted: a.submitted}
 }
 
 // unreleasedOutcome returns the outcome that the coordination validated before

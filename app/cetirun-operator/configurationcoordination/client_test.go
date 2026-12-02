@@ -105,8 +105,8 @@ func TestClientRetainsReservationWhenUpdateOutcomeIsUnknown(t *testing.T) {
 	}
 	after := before.DeepCopy()
 	after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-	if err := coordinator.Update(ctx, before, after); err == nil {
-		t.Fatal("unknown Update outcome was reported as successful")
+	if result, err := coordinator.UpdateWithResult(ctx, before, after); err == nil || result != (Result{}) {
+		t.Fatalf("unknown Update outcome was reported as a write that took effect: %+v %v", result, err)
 	}
 	current := &api.AgentPolicy{}
 	if err := storage.Get(ctx, client.ObjectKeyFromObject(before), current); err != nil {
@@ -1031,6 +1031,68 @@ func TestClientReportsAConfirmedWriteWhoseReleaseFails(t *testing.T) {
 			t.Fatalf("a superseded update whose release fails: %+v %v", result, err)
 		}
 	})
+}
+
+// When the API server accepted the write of this call, but reading the
+// object back to observe the outcome fails, the call returns an error that
+// requires recovery: the reservation stays. It still reports the write that
+// the API server accepted, which took effect, without a confirmed outcome.
+func TestClientReportsAnAcceptedWriteWhoseObservationFails(t *testing.T) {
+	for _, action := range []string{"update", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			storage, store, authority, before := coordinationFixture(t)
+			var accepted atomic.Bool
+			writer := interceptor.NewClient(storage, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					if err := c.Update(ctx, object, opts...); err != nil {
+						return err
+					}
+					if _, ok := object.(*api.AgentPolicy); ok {
+						accepted.Store(true)
+					}
+					return nil
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+					if err := c.Delete(ctx, object, opts...); err != nil {
+						return err
+					}
+					accepted.Store(true)
+					return nil
+				},
+			})
+			policyKey := client.ObjectKeyFromObject(before)
+			reader := interceptor.NewClient(storage, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+					if key == policyKey && accepted.Load() {
+						return errors.New("synthetic failed observation")
+					}
+					return c.Get(ctx, key, object, opts...)
+				},
+			})
+			coordinator, err := New(writer, reader, authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result Result
+			var ticket sandboxcoordination.ChangeTicket
+			if action == "update" {
+				after := before.DeepCopy()
+				after.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+				result, err = coordinator.UpdateWithResult(ctx, before, after)
+				ticket, _ = store.ReadConfigurationChange(ctx, before, after)
+			} else {
+				result, err = coordinator.DeleteWithResult(ctx, before)
+				ticket, _ = store.ReadConfigurationDeletion(ctx, before)
+			}
+			if !accepted.Load() || !IsUnavailable(err) || result != (Result{Submitted: true}) || !result.TookEffect() {
+				t.Fatalf("accepted %v: %+v %v", accepted.Load(), result, err)
+			}
+			if ticket.Change.Phase != sandboxcoordination.Changing {
+				t.Fatalf("the reservation was not kept for recovery: %+v", ticket)
+			}
+		})
+	}
 }
 
 func coordinationFixture(t *testing.T) (client.WithWatch, sandboxcoordination.Store, Authority, *api.AgentPolicy) {

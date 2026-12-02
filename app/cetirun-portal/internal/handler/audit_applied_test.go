@@ -356,12 +356,15 @@ func TestAuditCreateRetryWhoseAgentChangedAfterTheSave(t *testing.T) {
 // this request, or as the submission of another request with the same
 // update. With recover, the recovery before the update finds the same update,
 // written by another request, and confirms it. With unreleased, the
-// confirmation is followed by a failed release of the reservation.
+// confirmation is followed by a failed release of the reservation. With
+// unobserved, the API server accepts the write of this request, and the
+// observation of its outcome fails.
 type appliedCoordination struct {
 	storage    client.Client
 	observe    bool
 	recover    bool
 	unreleased error
+	unobserved error
 	confirmed  bool
 	updates    int
 }
@@ -383,6 +386,9 @@ func (c *appliedCoordination) UpdateWithResult(ctx context.Context, _, after cli
 		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
+	if c.unobserved != nil {
+		return configurationcoordination.Result{Submitted: true}, c.unobserved
+	}
 	return configurationcoordination.Result{Applied: true, Submitted: !c.observe}, c.unreleased
 }
 
@@ -391,6 +397,9 @@ func (c *appliedCoordination) DeleteWithResult(ctx context.Context, object clien
 		return configurationcoordination.Result{}, err
 	}
 	c.confirmed = true
+	if c.unobserved != nil {
+		return configurationcoordination.Result{Submitted: true}, c.unobserved
+	}
 	return configurationcoordination.Result{Applied: true, Submitted: !c.observe}, c.unreleased
 }
 
@@ -414,12 +423,13 @@ func unavailableCoordination(t *testing.T) error {
 
 // A coordinated update of a Team, a Sandbox, or an Agent Policy that the
 // coordinator confirmed took effect, also when the read of the updated object
-// or the release of its reservation fails afterwards: the line has the
-// outcome succeeded, with the status and the error code of the answer. When
-// the coordinator confirmed the same update of another request, which had
-// submitted it, the line has the outcome observed, with the status of the
-// answer, also when the recovery before the update found it: the request then
-// writes nothing.
+// or the release of its reservation fails afterwards, and so did a write that
+// the API server accepted, also when the coordinator could not observe its
+// outcome: the line has the outcome succeeded, with the status and the error
+// code of the answer. When the coordinator confirmed the same update of
+// another request, which had submitted it, the line has the outcome observed,
+// with the status of the answer, also when the recovery before the update
+// found it: the request then writes nothing.
 func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 	scratch := adminSandboxFixture()
 	scratch.Storage.Scratch.SizeLimit = resource.MustParse("2Gi")
@@ -463,18 +473,19 @@ func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 	}
 	for _, kind := range kinds {
 		for _, tc := range []struct {
-			name                              string
-			observe, recover, readFails, held bool
-			outcome                           string
+			name                                          string
+			observe, recover, readFails, held, unobserved bool
+			outcome                                       string
 		}{
-			{"submitted", false, false, false, false, auditSucceeded},
-			{"observed", true, false, false, false, auditObserved},
-			{"submitted, the read fails", false, false, true, false, auditSucceeded},
-			{"observed, the read fails", true, false, true, false, auditObserved},
-			{"submitted, the release fails", false, false, false, true, auditSucceeded},
-			{"observed, the release fails", true, false, false, true, auditObserved},
-			{"the recovery observed it", true, true, false, false, auditObserved},
-			{"the recovery observed it, the release fails", true, true, false, true, auditObserved},
+			{"submitted", false, false, false, false, false, auditSucceeded},
+			{"submitted, the observation fails", false, false, false, false, true, auditSucceeded},
+			{"observed", true, false, false, false, false, auditObserved},
+			{"submitted, the read fails", false, false, true, false, false, auditSucceeded},
+			{"observed, the read fails", true, false, true, false, false, auditObserved},
+			{"submitted, the release fails", false, false, false, true, false, auditSucceeded},
+			{"observed, the release fails", true, false, false, true, false, auditObserved},
+			{"the recovery observed it", true, true, false, false, false, auditObserved},
+			{"the recovery observed it, the release fails", true, true, false, true, false, auditObserved},
 		} {
 			t.Run(kind.kind+", "+tc.name, func(t *testing.T) {
 				storage := newFakeClient(
@@ -488,6 +499,9 @@ func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 				coordination := &appliedCoordination{storage: storage, observe: tc.observe, recover: tc.recover}
 				if tc.held {
 					coordination.unreleased = unavailableCoordination(t)
+				}
+				if tc.unobserved {
+					coordination.unobserved = unavailableCoordination(t)
 				}
 				targetType := reflect.TypeOf(kind.target)
 				portal := kube.NewClient(interceptor.NewClient(storage, interceptor.Funcs{
@@ -512,9 +526,9 @@ func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 				r.Header.Set("Content-Type", "application/json")
 				w := httptest.NewRecorder()
 				server.ServeHTTP(w, r)
-				fails := tc.readFails || tc.held
+				fails := tc.readFails || tc.held || tc.unobserved
 				if !coordination.confirmed || (w.Code == http.StatusOK) == fails || (w.Code >= http.StatusInternalServerError) != fails ||
-					tc.held && w.Code != http.StatusServiceUnavailable {
+					(tc.held || tc.unobserved) && w.Code != http.StatusServiceUnavailable {
 					t.Fatalf("update: confirmed %v, %d %s", coordination.confirmed, w.Code, w.Body.String())
 				}
 				if wantUpdates := map[bool]int{true: 0, false: 1}[tc.recover]; coordination.updates != wantUpdates {
@@ -534,8 +548,9 @@ func TestAuditCoordinatedConfigurationUpdates(t *testing.T) {
 // Its line has the outcome succeeded, or observed when the coordinator
 // confirmed the same deletion of another request, which had submitted it.
 // When the release of the reservation fails after the coordinator confirmed
-// the deletion, the answer is 503, and the line keeps that outcome, with the
-// status and the error code of the answer.
+// the deletion, or the coordinator cannot observe the outcome of a Delete that
+// the API server accepted, the answer is 503. The line keeps the outcome of
+// the deletion, with the status and the error code of the answer.
 func TestAuditCoordinatedConfigurationDeletions(t *testing.T) {
 	kinds := []struct {
 		kind, route, path string
@@ -558,14 +573,15 @@ func TestAuditCoordinatedConfigurationDeletions(t *testing.T) {
 	}
 	for _, kind := range kinds {
 		for _, tc := range []struct {
-			name          string
-			observe, held bool
-			outcome       string
+			name                      string
+			observe, held, unobserved bool
+			outcome                   string
 		}{
-			{"submitted", false, false, auditSucceeded},
-			{"observed", true, false, auditObserved},
-			{"submitted, the release fails", false, true, auditSucceeded},
-			{"observed, the release fails", true, true, auditObserved},
+			{"submitted", false, false, false, auditSucceeded},
+			{"observed", true, false, false, auditObserved},
+			{"submitted, the release fails", false, true, false, auditSucceeded},
+			{"observed, the release fails", true, true, false, auditObserved},
+			{"submitted, the observation fails", false, false, true, auditSucceeded},
 		} {
 			t.Run(kind.kind+", "+tc.name, func(t *testing.T) {
 				object := kind.object.DeepCopyObject().(client.Object)
@@ -577,6 +593,9 @@ func TestAuditCoordinatedConfigurationDeletions(t *testing.T) {
 				if tc.held {
 					coordination.unreleased = unavailableCoordination(t)
 				}
+				if tc.unobserved {
+					coordination.unobserved = unavailableCoordination(t)
+				}
 				portal := kube.NewClient(storage)
 				portal.SetConfigurationCoordination(coordination)
 				server := audited(auth.Claims{Alias: "administrator", IsAdmin: true}, func(routes *APIMux) {
@@ -585,12 +604,13 @@ func TestAuditCoordinatedConfigurationDeletions(t *testing.T) {
 				logs := captureLogs(t)
 				body := `{"uid":"` + string(object.GetUID()) + `","resourceVersion":"` + object.GetResourceVersion() + `"}`
 				w := serveAudited(server, http.MethodDelete, kind.path, body)
-				status := map[bool]int{true: http.StatusServiceUnavailable, false: http.StatusNoContent}[tc.held]
+				fails := tc.held || tc.unobserved
+				status := map[bool]int{true: http.StatusServiceUnavailable, false: http.StatusNoContent}[fails]
 				if w.Code != status || !coordination.confirmed {
 					t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 				}
 				entry := oneAuditEntry(t, logs)
-				if entry.Outcome != tc.outcome || entry.Status != status || (entry.ErrorCode != "") != tc.held ||
+				if entry.Outcome != tc.outcome || entry.Status != status || (entry.ErrorCode != "") != fails ||
 					entry.Target.Kind != kind.kind || entry.Target.UID != string(object.GetUID()) {
 					t.Fatalf("unexpected audit line: %s", entry.raw)
 				}
@@ -629,17 +649,10 @@ func (c observingCoordination) DeleteWithResult(ctx context.Context, object clie
 
 type administratorKey struct{}
 
-// Two administrators send the same edit of an Agent Policy, against the same
-// version. The first one's coordinated write takes effect. Before it releases
-// its reservation, the second request finds the same update recorded,
-// confirms the write and releases the reservation. The second request
-// answers 200, and its line has the outcome observed: it did not write the
-// change. The first request confirms its write, but cannot release its
-// reservation, which the second one released: it answers 503, and its line
-// has the outcome succeeded, with that status.
-func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+// coordinatedPolicy is an Agent Policy in a fake API server, with the
+// authority of the configuration coordination, and the policy as read.
+func coordinatedPolicy(t *testing.T) (client.WithWatch, *corev1.ConfigMap, *api.AgentPolicy) {
+	t.Helper()
 	authority := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
 			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
@@ -648,96 +661,151 @@ func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
 	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
 	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
 	current := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
+	if err := storage.Get(context.Background(), client.ObjectKeyFromObject(stored), current); err != nil {
 		t.Fatal(err)
 	}
-	secondWaits, firstWrote, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	writer := interceptor.NewClient(storage, interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if err := c.Update(ctx, obj, opts...); err != nil {
-				return err
-			}
-			// The first request's write took effect; it stalls before it
-			// observes and releases it.
-			if _, ok := obj.(*api.AgentPolicy); ok && ctx.Value(administratorKey{}) == "first" {
-				close(firstWrote)
-				select {
-				case <-secondDone:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			return nil
-		},
+	return storage, authority, current
+}
+
+// sendAsAdministrator sends a request of the administrator through the audit
+// middleware. Its context names the administrator for the hooks of a test.
+func sendAsAdministrator(ctx context.Context, administrator, method, route, path, body string, change Change, handler http.HandlerFunc) *httptest.ResponseRecorder {
+	server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
+		routes.HandleChange(route, change, handler)
 	})
-	coordinator, err := configurationcoordination.New(writer, writer, configurationcoordination.Authority{
-		Namespace: authority.Namespace, Name: authority.Name, UID: authority.UID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	portal := kube.NewClient(writer)
-	portal.SetConfigurationCoordination(observingCoordination{Client: coordinator, before: func(ctx context.Context) {
-		// The second request read the policy and checked its version before
-		// the first one wrote; it records its update once that write took
-		// effect.
-		if ctx.Value(administratorKey{}) == "second" {
-			close(secondWaits)
-			select {
-			case <-firstWrote:
-			case <-ctx.Done():
-			}
-		}
-	}})
-	h := &AdminPolicyHandler{Kube: portal}
-	req := validPolicyRequest()
-	req.Name, req.UID, req.ResourceVersion = "", string(current.UID), current.ResourceVersion
-	req.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-	raw, err := json.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := captureLogs(t)
-	send := func(administrator string) *httptest.ResponseRecorder {
-		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
-			routes.HandleChange("PUT /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.update", NameFromPath), h.UpdatePolicy)
-		})
-		r := httptest.NewRequest(http.MethodPut, "/api/v1/admin/policies/standard", bytes.NewReader(raw))
-		r.Header.Set("Content-Type", "application/json")
-		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
-		w := httptest.NewRecorder()
-		server.ServeHTTP(w, r)
-		return w
-	}
-	second := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		w := send("second")
-		close(secondDone)
-		second <- w
-	}()
-	select {
-	case <-secondWaits:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	first := send("first")
-	observer := <-second
-	if observer.Code != http.StatusOK || first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
-		t.Fatalf("second request: %d %s; first request: %d %s", observer.Code, observer.Body.String(), first.Code, first.Body.String())
-	}
-	outcomes := map[string]string{}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, r)
+	return w
+}
+
+// linePerActor checks that each actor has exactly one line, with the action,
+// and that the outcomes of the actors are the ones of want. It returns the
+// line of each actor.
+func linePerActor(t *testing.T, logs *bytes.Buffer, action string, want map[string]string) map[string]auditEntry {
+	t.Helper()
+	lines, outcomes := map[string]auditEntry{}, map[string]string{}
 	for _, entry := range auditEntries(t, logs) {
-		if !reflect.DeepEqual(entry.Fields, []string{"harnesses"}) || entry.Action != "admin.policy.update" {
-			t.Fatalf("unexpected audit line: %s", entry.raw)
+		if _, seen := lines[entry.Actor.Alias]; seen || entry.Action != action {
+			t.Fatalf("a second line of the actor, or another action: %s", logs.String())
 		}
-		outcomes[entry.Actor.Alias] = entry.Outcome
+		lines[entry.Actor.Alias], outcomes[entry.Actor.Alias] = entry, entry.Outcome
 	}
-	if want := map[string]string{"second-admin": auditObserved, "first-admin": auditSucceeded}; !reflect.DeepEqual(outcomes, want) {
+	if !reflect.DeepEqual(outcomes, want) {
 		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
 	}
-	updated := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), updated); err != nil || len(updated.Spec.Harnesses.Allowed) != 1 ||
-		updated.Spec.Harnesses.Allowed[0] != api.AgentTypeHermes {
-		t.Fatalf("the policy: %+v %v", updated.Spec.Harnesses, err)
+	return lines
+}
+
+// Two administrators send the same edit of an Agent Policy, against the same
+// version. The first one's coordinated write takes effect, and it stalls
+// before it observes and releases it. The second request read the policy
+// before that write, and finds the same update recorded after it: when it
+// reserves its own write, or in the recovery before that. It confirms the
+// write, releases the reservation and writes nothing: it answers 200, and its
+// line has the outcome observed. The first request confirms its write, but
+// cannot release its reservation, which the second one released: it answers
+// 503, and its line has the outcome succeeded, with that status. Each request
+// writes exactly one line, and the policy is written once.
+func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
+	for _, schedule := range []string{"when it reserves its write", "in its recovery"} {
+		t.Run("the second request finds the update "+schedule, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			storage, authority, current := coordinatedPolicy(t)
+			secondWaits, firstWrote, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			// The Updates of the policy that the requests send, also one that
+			// the API server refuses.
+			var updates atomic.Int32
+			writer := interceptor.NewClient(storage, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					_, policy := obj.(*api.AgentPolicy)
+					if policy {
+						updates.Add(1)
+					}
+					if err := c.Update(ctx, obj, opts...); err != nil || !policy {
+						return err
+					}
+					// The first request's write took effect; it stalls before
+					// it observes and releases it.
+					if ctx.Value(administratorKey{}) == "first" {
+						close(firstWrote)
+						select {
+						case <-secondDone:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				},
+			})
+			coordinator, err := configurationcoordination.New(writer, writer, configurationcoordination.Authority{
+				Namespace: authority.Namespace, Name: authority.Name, UID: authority.UID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The second request read the policy before the first one wrote; it
+			// continues once that write took effect.
+			afterTheFirstWrite := func(ctx context.Context) {
+				if ctx.Value(administratorKey{}) == "second" {
+					close(secondWaits)
+					select {
+					case <-firstWrote:
+					case <-ctx.Done():
+					}
+				}
+			}
+			observing := observingCoordination{Client: coordinator}
+			if schedule == "in its recovery" {
+				observing.beforeRecovery = afterTheFirstWrite
+			} else {
+				observing.before = afterTheFirstWrite
+			}
+			portal := kube.NewClient(writer)
+			portal.SetConfigurationCoordination(observing)
+			h := &AdminPolicyHandler{Kube: portal}
+			req := validPolicyRequest()
+			req.Name, req.UID, req.ResourceVersion = "", string(current.UID), current.ResourceVersion
+			req.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := captureLogs(t)
+			send := func(administrator string) *httptest.ResponseRecorder {
+				return sendAsAdministrator(ctx, administrator, http.MethodPut, "PUT /api/v1/admin/policies/{name}",
+					"/api/v1/admin/policies/standard", string(raw), AgentPolicyChange("admin.policy.update", NameFromPath), h.UpdatePolicy)
+			}
+			second := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				w := send("second")
+				close(secondDone)
+				second <- w
+			}()
+			select {
+			case <-secondWaits:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			first := send("first")
+			observer := <-second
+			if observer.Code != http.StatusOK || first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
+				t.Fatalf("second request: %d %s; first request: %d %s", observer.Code, observer.Body.String(), first.Code, first.Body.String())
+			}
+			lines := linePerActor(t, logs, "admin.policy.update", map[string]string{"second-admin": auditObserved, "first-admin": auditSucceeded})
+			for _, entry := range lines {
+				if !reflect.DeepEqual(entry.Fields, []string{"harnesses"}) {
+					t.Fatalf("unexpected audit line: %s", entry.raw)
+				}
+			}
+			updated := &api.AgentPolicy{}
+			if err := storage.Get(ctx, client.ObjectKeyFromObject(current), updated); err != nil || len(updated.Spec.Harnesses.Allowed) != 1 ||
+				updated.Spec.Harnesses.Allowed[0] != api.AgentTypeHermes || updates.Load() != 1 {
+				t.Fatalf("the policy: %+v %v, %d Updates", updated.Spec.Harnesses, err, updates.Load())
+			}
+		})
 	}
 }
 
@@ -751,26 +819,23 @@ func TestAuditSameAgentPolicyEditOfTwoAdministrators(t *testing.T) {
 func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	authority := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
-			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
-		Data: map[string]string{"coordination.json": `{"version":1,"executions":[],"changes":[]}`},
-	}
-	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
-	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
-	current := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
-		t.Fatal(err)
-	}
+	storage, authority, current := coordinatedPolicy(t)
 	secondWaits, firstDeleted, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	// The Deletes of the policy that the requests send, also one that the API
+	// server refuses.
+	var deletes atomic.Int32
 	writer := interceptor.NewClient(storage, interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			_, policy := obj.(*api.AgentPolicy)
+			if policy {
+				deletes.Add(1)
+			}
 			if err := c.Delete(ctx, obj, opts...); err != nil {
 				return err
 			}
 			// The first request's deletion took effect; it stalls before it
 			// observes and releases it.
-			if _, ok := obj.(*api.AgentPolicy); ok && ctx.Value(administratorKey{}) == "first" {
+			if policy && ctx.Value(administratorKey{}) == "first" {
 				close(firstDeleted)
 				select {
 				case <-secondDone:
@@ -802,15 +867,8 @@ func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
 	body := `{"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"}`
 	logs := captureLogs(t)
 	send := func(administrator string) *httptest.ResponseRecorder {
-		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
-			routes.HandleChange("DELETE /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
-		})
-		r := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/policies/standard", strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
-		w := httptest.NewRecorder()
-		server.ServeHTTP(w, r)
-		return w
+		return sendAsAdministrator(ctx, administrator, http.MethodDelete, "DELETE /api/v1/admin/policies/{name}",
+			"/api/v1/admin/policies/standard", body, AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
 	}
 	second := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -828,18 +886,14 @@ func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
 	if observer.Code != http.StatusNoContent || first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
 		t.Fatalf("second request: %d %s; first request: %d %s", observer.Code, observer.Body.String(), first.Code, first.Body.String())
 	}
-	outcomes := map[string]string{}
-	for _, entry := range auditEntries(t, logs) {
-		if entry.Action != "admin.policy.delete" || entry.Target.UID != string(current.UID) {
+	lines := linePerActor(t, logs, "admin.policy.delete", map[string]string{"second-admin": auditObserved, "first-admin": auditSucceeded})
+	for _, entry := range lines {
+		if entry.Target.UID != string(current.UID) {
 			t.Fatalf("unexpected audit line: %s", entry.raw)
 		}
-		outcomes[entry.Actor.Alias] = entry.Outcome
 	}
-	if want := map[string]string{"second-admin": auditObserved, "first-admin": auditSucceeded}; !reflect.DeepEqual(outcomes, want) {
-		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
-	}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), &api.AgentPolicy{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("the policy is not deleted: %v", err)
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(current), &api.AgentPolicy{}); !apierrors.IsNotFound(err) || deletes.Load() != 1 {
+		t.Fatalf("the policy is not deleted by one Delete: %v, %d Deletes", err, deletes.Load())
 	}
 }
 
@@ -855,17 +909,7 @@ func TestAuditSameAgentPolicyDeleteOfTwoAdministrators(t *testing.T) {
 func TestAuditAgentPolicyDeleteSupersededByAStatusUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	authority := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
-			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
-		Data: map[string]string{"coordination.json": `{"version":1,"executions":[],"changes":[]}`},
-	}
-	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
-	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
-	current := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
-		t.Fatal(err)
-	}
+	storage, authority, current := coordinatedPolicy(t)
 	recovered, superseded, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var secondReads atomic.Int32
 	coordinated := interceptor.NewClient(storage, interceptor.Funcs{
@@ -924,15 +968,8 @@ func TestAuditAgentPolicyDeleteSupersededByAStatusUpdate(t *testing.T) {
 	body := `{"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"}`
 	logs := captureLogs(t)
 	send := func(administrator string) *httptest.ResponseRecorder {
-		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
-			routes.HandleChange("DELETE /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
-		})
-		r := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/policies/standard", strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
-		w := httptest.NewRecorder()
-		server.ServeHTTP(w, r)
-		return w
+		return sendAsAdministrator(ctx, administrator, http.MethodDelete, "DELETE /api/v1/admin/policies/{name}",
+			"/api/v1/admin/policies/standard", body, AgentPolicyChange("admin.policy.delete", NameFromPath), h.DeletePolicy)
 	}
 	second := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -954,133 +991,13 @@ func TestAuditAgentPolicyDeleteSupersededByAStatusUpdate(t *testing.T) {
 	if secondReads.Load() < 2 {
 		t.Fatalf("setup: %d reads of the second request, want the read that reserves", secondReads.Load())
 	}
-	outcomes := map[string]string{}
-	for _, entry := range auditEntries(t, logs) {
-		if entry.Action != "admin.policy.delete" || entry.Target.UID != string(current.UID) {
+	lines := linePerActor(t, logs, "admin.policy.delete", map[string]string{"second-admin": "rejected", "first-admin": auditUnknown})
+	for _, entry := range lines {
+		if entry.Target.UID != string(current.UID) {
 			t.Fatalf("unexpected audit line: %s", entry.raw)
 		}
-		outcomes[entry.Actor.Alias] = entry.Outcome
 	}
-	if want := map[string]string{"second-admin": "rejected", "first-admin": auditUnknown}; !reflect.DeepEqual(outcomes, want) {
-		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
-	}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), &api.AgentPolicy{}); err != nil {
+	if err := storage.Get(ctx, client.ObjectKeyFromObject(current), &api.AgentPolicy{}); err != nil {
 		t.Fatalf("the policy after the superseded deletion: %v", err)
-	}
-}
-
-// Two administrators send the same edit of an Agent Policy, against the same
-// version. The second request reads the policy before the first one writes,
-// and recovers the recorded updates of the policy after that write took
-// effect, before the first request releases its reservation. The recovery
-// finds the same update, confirms the write and releases the reservation. The
-// second request writes nothing: it answers 200, and its line has the outcome
-// observed. The first request confirms its write, but cannot release its
-// reservation: it answers 503, and its line has the outcome succeeded, with
-// that status. The policy is written once.
-func TestAuditSameAgentPolicyEditFoundByRecovery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	authority := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "configuration-coordination", UID: "authority-uid",
-			Finalizers: []string{"sandbox.cetirun.microsoft.com/coordination"}},
-		Data: map[string]string{"coordination.json": `{"version":1,"executions":[],"changes":[]}`},
-	}
-	stored := &api.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: "policy-uid"}, Spec: toAgentPolicySpec(validPolicyRequest())}
-	storage := fake.NewClientBuilder().WithScheme(newScheme()).WithGlobalResourceVersionCounter().WithObjects(authority, stored).Build()
-	current := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), current); err != nil {
-		t.Fatal(err)
-	}
-	secondWaits, firstWrote, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var writes atomic.Int32
-	writer := interceptor.NewClient(storage, interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if err := c.Update(ctx, obj, opts...); err != nil {
-				return err
-			}
-			// The first request's write took effect; it stalls before it
-			// observes and releases it.
-			if _, ok := obj.(*api.AgentPolicy); ok {
-				writes.Add(1)
-				if ctx.Value(administratorKey{}) == "first" {
-					close(firstWrote)
-					select {
-					case <-secondDone:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-			}
-			return nil
-		},
-	})
-	coordinator, err := configurationcoordination.New(writer, writer, configurationcoordination.Authority{
-		Namespace: authority.Namespace, Name: authority.Name, UID: authority.UID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	portal := kube.NewClient(writer)
-	portal.SetConfigurationCoordination(observingCoordination{Client: coordinator, beforeRecovery: func(ctx context.Context) {
-		// The second request read the policy before the first one wrote;
-		// it recovers once that write took effect.
-		if ctx.Value(administratorKey{}) == "second" {
-			close(secondWaits)
-			select {
-			case <-firstWrote:
-			case <-ctx.Done():
-			}
-		}
-	}})
-	h := &AdminPolicyHandler{Kube: portal}
-	req := validPolicyRequest()
-	req.Name, req.UID, req.ResourceVersion = "", string(current.UID), current.ResourceVersion
-	req.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes}
-	raw, err := json.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := captureLogs(t)
-	send := func(administrator string) *httptest.ResponseRecorder {
-		server := audited(auth.Claims{Alias: administrator + "-admin", IsAdmin: true}, func(routes *APIMux) {
-			routes.HandleChange("PUT /api/v1/admin/policies/{name}", AgentPolicyChange("admin.policy.update", NameFromPath), h.UpdatePolicy)
-		})
-		r := httptest.NewRequest(http.MethodPut, "/api/v1/admin/policies/standard", bytes.NewReader(raw))
-		r.Header.Set("Content-Type", "application/json")
-		r = r.WithContext(context.WithValue(ctx, administratorKey{}, administrator))
-		w := httptest.NewRecorder()
-		server.ServeHTTP(w, r)
-		return w
-	}
-	second := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		w := send("second")
-		close(secondDone)
-		second <- w
-	}()
-	select {
-	case <-secondWaits:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	first := send("first")
-	observer := <-second
-	if observer.Code != http.StatusOK || first.Code != http.StatusServiceUnavailable || !strings.Contains(first.Body.String(), "policy_change_unavailable") {
-		t.Fatalf("second request: %d %s; first request: %d %s", observer.Code, observer.Body.String(), first.Code, first.Body.String())
-	}
-	outcomes := map[string]string{}
-	for _, entry := range auditEntries(t, logs) {
-		if !reflect.DeepEqual(entry.Fields, []string{"harnesses"}) || entry.Action != "admin.policy.update" {
-			t.Fatalf("unexpected audit line: %s", entry.raw)
-		}
-		outcomes[entry.Actor.Alias] = entry.Outcome
-	}
-	if want := map[string]string{"second-admin": auditObserved, "first-admin": auditSucceeded}; !reflect.DeepEqual(outcomes, want) {
-		t.Fatalf("outcomes %v, want %v: %s", outcomes, want, logs.String())
-	}
-	updated := &api.AgentPolicy{}
-	if err := storage.Get(ctx, client.ObjectKeyFromObject(stored), updated); err != nil || len(updated.Spec.Harnesses.Allowed) != 1 ||
-		updated.Spec.Harnesses.Allowed[0] != api.AgentTypeHermes || writes.Load() != 1 {
-		t.Fatalf("the policy: %+v %v, %d writes", updated.Spec.Harnesses, err, writes.Load())
 	}
 }

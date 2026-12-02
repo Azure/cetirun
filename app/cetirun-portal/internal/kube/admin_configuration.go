@@ -76,9 +76,10 @@ func (c *Client) recoverConfigurationUpdate(ctx context.Context, before, after c
 // Observed reports that this request did not write the update: the
 // coordination found the same update of another request, whose write was
 // submitted already, and only confirmed that it took effect, also when the
-// recovery found it. Once the coordination has confirmed the write, a failed
-// release of its reservation or a failed read of the result is an
-// AppliedError.
+// recovery found it. Once the coordination has confirmed the write, or the API
+// server has accepted the write of this request, a later failure is an
+// AppliedError: the observation of the outcome, the release of the
+// reservation, or the read of the result.
 func (c *Client) updateConfiguration(ctx context.Context, before, after client.Object, beforeSpec, afterSpec any, checkVersion func() error) (SpecChanges, error) {
 	recovered, recoverErr := c.recoverConfigurationUpdate(ctx, before, after)
 	if recoverErr != nil && !recovered {
@@ -106,9 +107,9 @@ func (c *Client) updateConfiguration(ctx context.Context, before, after client.O
 	result, err := c.configurationCoordination.UpdateWithResult(ctx, before, after)
 	if err != nil {
 		err = fmt.Errorf("coordinate configuration update: %w", err)
-		if result.Applied {
-			// The coordinator confirmed the update; only the release of its
-			// reservation failed.
+		if result.TookEffect() {
+			// The update took effect; only a later step of the coordination
+			// failed.
 			changes.Observed = !result.Submitted
 			return changes, &AppliedError{Err: err}
 		}
@@ -133,14 +134,15 @@ func (c *Client) readConfiguration(ctx context.Context, object client.Object) er
 // a Team, a Sandbox or an Agent Policy did, as updateConfiguration is for
 // their updates. observed reports that the coordination found the same
 // deletion of another request, which had submitted it, and only confirmed its
-// outcome. Once the coordination has confirmed the deletion, a failed release
-// of its reservation is an AppliedError.
+// outcome. Once the coordination has confirmed the deletion, or the API server
+// has accepted the Delete of this request, a later failure is an AppliedError:
+// the observation of the outcome or the release of the reservation.
 func (c *Client) deleteConfiguration(ctx context.Context, object client.Object) (observed bool, err error) {
 	if c.configurationCoordination != nil {
 		result, err := c.configurationCoordination.DeleteWithResult(ctx, object)
-		if err != nil && result.Applied {
-			// The coordinator confirmed the deletion; only the release of its
-			// reservation failed.
+		if err != nil && result.TookEffect() {
+			// The deletion took effect; only a later step of the coordination
+			// failed.
 			return !result.Submitted, &AppliedError{Err: err}
 		}
 		if err != nil {
