@@ -96,6 +96,39 @@
         Truncated = tobool(Body['truncated'])
 }
 
+.create-or-alter function with (folder = "CetiRun", docstring = "Changes made through the Portal, one row per change: the Portal user, the action, the object, the names of the changed fields and the outcome. No field values.", skipvalidation = "true") PortalChanges() {
+    Platform
+    | where Container == "portal" and tostring(Body['log_type']) == "cetirun.portal.audit"
+    | extend Actor = Body['actor'], Target = Body['target']
+    | project
+        Timestamp = coalesce(todatetime(Body['time']), Timestamp),
+        Cluster,
+        AuditId = tostring(Body['audit_id']),
+        ActorAlias = tostring(Actor['alias']),
+        // The user's Entra tenant and object IDs; empty when the Portal does
+        // not verify the user's token.
+        ActorTenantId = tostring(Actor['tenant_id']),
+        ActorObjectId = tostring(Actor['object_id']),
+        Admin = tobool(Actor['admin']),
+        Action = tostring(Body['action']),
+        Route = tostring(Body['route']),
+        TargetKind = tostring(Target['kind']),
+        TargetName = tostring(Target['name']),
+        TargetNamespace = tostring(Target['namespace']),
+        TargetUid = tostring(Target['uid']),
+        Fields = Body['fields'],
+        // The fields whose writes took effect before the request failed, when
+        // only part of its change did. Lines of earlier Portals have none.
+        AppliedFields = Body['applied_fields'],
+        Status = toint(Body['status']),
+        Outcome = tostring(Body['outcome']),
+        ErrorCode = tostring(Body['error_code'])
+    // Delivery is at least once: a line can arrive twice. Keep each once.
+    | summarize arg_min(Timestamp, *) by Cluster, AuditId
+    | project Timestamp, Cluster, AuditId, ActorAlias, ActorTenantId, ActorObjectId, Admin, Action, Route,
+        TargetKind, TargetName, TargetNamespace, TargetUid, Fields, AppliedFields, Status, Outcome, ErrorCode
+}
+
 .create-or-alter function with (folder = "CetiRun", docstring = "Kubernetes events from the telemetry program, one row per event version.", skipvalidation = "true") KubeEvents() {
     Telemetry
     | where Container == "telemetry" and tostring(Body['log_type']) == "cetirun.k8s.event"

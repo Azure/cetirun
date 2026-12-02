@@ -134,7 +134,15 @@ func (c *Client) SaveRegistryCredentials(ctx context.Context, expected *api.Agen
 	} else {
 		err = c.client.Update(ctx, secret)
 	}
-	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) || !c.registryIntentCurrent(ctx, expected) {
+	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
+		return ErrRegistryConflict
+	}
+	if !c.registryIntentCurrent(ctx, expected) {
+		if err == nil {
+			// The credentials are saved, and the Agent's registry intent
+			// changed meanwhile.
+			return &AppliedError{Err: ErrRegistryConflict}
+		}
 		return ErrRegistryConflict
 	}
 	if err != nil {

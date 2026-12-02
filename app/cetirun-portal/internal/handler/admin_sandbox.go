@@ -173,10 +173,12 @@ func (h *AdminSandboxHandler) CreateSandbox(w http.ResponseWriter, r *http.Reque
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditFields(r, kube.ChangedFields(api.SandboxSpec{}, req.SandboxSpec)...)
 	if !teamNamePattern.MatchString(req.Name) {
 		writeError(w, http.StatusBadRequest, "invalid_name", "Name must be a DNS-1123 label (start with letter, lowercase, max 63 chars)")
 		return
 	}
+	auditTarget(r, req.Name, "")
 	if msg := validateSandboxSpec(req.SandboxSpec); msg != "" {
 		writeError(w, http.StatusBadRequest, "invalid_sandbox", msg)
 		return
@@ -186,6 +188,7 @@ func (h *AdminSandboxHandler) CreateSandbox(w http.ResponseWriter, r *http.Reque
 		writeConfigurationError(w, "create", "Sandbox", req.Name, err)
 		return
 	}
+	auditTarget(r, "", string(box.UID))
 	writeJSON(w, http.StatusCreated, toSandboxDTO(box))
 }
 
@@ -199,6 +202,7 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditTarget(r, "", req.UID)
 	if req.Name != "" && req.Name != name {
 		writeError(w, http.StatusBadRequest, "name_mismatch", "body.name does not match URL name")
 		return
@@ -212,8 +216,12 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
 		return
 	}
-	box, err := h.Kube.UpdateSandboxSpec(r.Context(), name, req.SandboxSpec, version)
+	box, changes, err := h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
+	auditSpecChanges(r, changes)
 	if err != nil {
+		// A confirmed coordinated update took effect, also when the release of
+		// its reservation or the read of the result failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "update", "Sandbox", name, err)
 		return
 	}
@@ -233,12 +241,18 @@ func (h *AdminSandboxHandler) DeleteSandbox(w http.ResponseWriter, r *http.Reque
 	if !decodeConfigurationRequest(w, r, &req) {
 		return
 	}
+	auditTarget(r, "", req.UID)
 	version, valid := configurationVersion(req.UID, req.ResourceVersion)
 	if !valid {
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
 		return
 	}
-	if err := h.Kube.DeleteSandbox(r.Context(), name, version); err != nil {
+	observed, err := h.Kube.DeleteSandbox(r.Context(), name, version)
+	auditObservedChange(r, observed)
+	if err != nil {
+		// A confirmed coordinated deletion took effect, also when the release
+		// of its reservation failed afterwards.
+		auditWrites(r, err)
 		writeConfigurationError(w, "delete", "Sandbox", name, err)
 		return
 	}

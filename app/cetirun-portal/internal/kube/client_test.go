@@ -803,7 +803,7 @@ func TestTeamCRUD(t *testing.T) {
 		t.Errorf("role = %q", updated.Spec.MemberContext.Role)
 	}
 	// Delete
-	if err := c.DeleteTeam(ctx, "aks", ConfigurationVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil {
+	if _, err := c.DeleteTeam(ctx, "aks", ConfigurationVersion{UID: updated.UID, ResourceVersion: updated.ResourceVersion}); err != nil {
 		t.Fatalf("DeleteTeam: %v", err)
 	}
 	if _, err := c.GetTeam(ctx, "aks"); err == nil {
