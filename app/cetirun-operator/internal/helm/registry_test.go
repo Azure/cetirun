@@ -87,6 +87,51 @@ func TestNativeNoopUpgradeSkipsHooksOnlyForAppliedIdenticalPlan(t *testing.T) {
 	}
 }
 
+// Helm patches the live objects, which a newer failed revision, or a failed
+// baseline when no revision was ever deployed, can have left out of line with the
+// values: the hooks then run. Whether the running Pod is kept depends on the
+// values alone, so a change of only the pull binding keeps it in each case.
+func TestUpgradeSkipsHooksOnlyFromTheDeployedLatestRevision(t *testing.T) {
+	chrt := testChart(t)
+	input := sampleInput("hermes", "github_copilot", false)
+	first, err := PrepareChart(chrt, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["agentRequest"].(map[string]any)["pullSecretName"] = "registry-pull-exampleuid"
+	second, err := PrepareChart(chrt, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployed := &release.Release{Version: 3, Chart: chrt, Config: first.Values, Info: &release.Info{Status: release.StatusDeployed}}
+	failed := &release.Release{Version: 4, Chart: chrt, Config: map[string]any{"resized": true},
+		Info: &release.Info{Status: release.StatusFailed}}
+	failedBaseline := &release.Release{Version: 2, Chart: chrt, Config: first.Values, Info: &release.Info{Status: release.StatusFailed}}
+	for _, c := range []struct {
+		name              string
+		previous, last    *release.Release
+		values            map[string]any
+		maintenance       bool
+		pullOnly, noHooks bool
+	}{
+		{"identical retry of the deployed latest revision", deployed, deployed, first.Values, false, false, true},
+		{"pull binding after the deployed latest revision", deployed, deployed, second.Values, false, true, true},
+		{"maintenance with a pull binding", deployed, deployed, second.Values, true, false, false},
+		{"deployed values after a newer failed revision", deployed, failed, first.Values, false, false, false},
+		{"pull binding after a newer failed revision", deployed, failed, second.Values, false, true, false},
+		{"identical retry without a deployed revision", failedBaseline, failedBaseline, first.Values, false, false, false},
+		{"pull binding without a deployed revision", failedBaseline, failedBaseline, second.Values, false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pullOnly := !c.maintenance && registryBindingOnly(c.previous, testChart(t), c.values)
+			noHooks := hooklessUpgrade(c.previous, c.last, testChart(t), c.values, pullOnly)
+			if pullOnly != c.pullOnly || noHooks != c.noHooks {
+				t.Fatalf("keeps the Pod %t, skips the hooks %t; want %t, %t", pullOnly, noHooks, c.pullOnly, c.noHooks)
+			}
+		})
+	}
+}
+
 func TestRegistryNormalRolloutClearsLiveOnDeleteOverride(t *testing.T) {
 	prepared, err := PrepareChart(testChart(t), sampleInput("hermes", "github_copilot", false))
 	if err != nil {

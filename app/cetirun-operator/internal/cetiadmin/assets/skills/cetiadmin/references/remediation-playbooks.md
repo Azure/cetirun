@@ -216,10 +216,26 @@ every `*.log` under HOME disposable. If no safe files exist, skip cleanup.
 
 Measure again after cleanup. If use remains above 85% or is above 95%, recommend
 expansion and obtain confirmation. Check the actual StorageClass's expansion
-support and current PVC ownership. Increase both the permitted Agent capacity
-intent (`spec.helm.values.persistence.size` for ordinary targets) and the bound
-PVC request, using observed identities and conditional writes. Never shrink or
-change reclaim policy, existingClaim, mount ownership, or volume binding.
+support and current PVC ownership. Resolve the HOME mount of the running Pod to
+its bound PVC. Increase that PVC's request first, using observed identities and
+conditional writes. Never shrink or change reclaim policy, existingClaim, mount
+ownership, or volume binding.
+
+For an ordinary target, then raise the capacity intent
+`spec.helm.values.persistence.size` to the same size when the chart creates
+that PVC. The chart's own claim, `cetirun-<name>-data`, takes its request from
+`persistence.size` when `persistence.useStatefulSetVolumeClaim` is false. With
+the old size, the next Helm upgrade asks to shrink that PVC, which Kubernetes
+refuses. Leave the size of a claim that `persistence.existingClaim` names.
+
+Raise the size for the claim of the StatefulSet's claim template only when the
+target's `spec.helm.version` is later than 0.2.2. Charts 0.2.2 and earlier
+cannot replace the StatefulSet template. A larger size then makes every later
+Helm upgrade of the target fail with an immutable `volumeClaimTemplates` error.
+There, keep the size and report that the template keeps the old size. If such a
+target already fails that way, confirm and set `persistence.size` back to the
+size in its `volumeClaimTemplates`. The PVC and the file system keep their
+larger size, so this is not a shrink.
 
 Observe the PVC's resize conditions and the mounted filesystem capacity.
 Record a partial or failed expansion rather than assuming the second write or

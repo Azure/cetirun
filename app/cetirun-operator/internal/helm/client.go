@@ -339,8 +339,12 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		if err != nil {
 			return fmt.Errorf("read previous release for registry rollout classification")
 		}
+		last, err := cfg.Releases.Last(releaseName)
+		if err != nil {
+			return fmt.Errorf("read latest release for registry rollout classification")
+		}
 		pullOnly := prepared.maintenance == nil && registryBindingOnly(previous, chrt, values)
-		noHooks := pullOnly || nativeNoopUpgrade(previous, chrt, values)
+		noHooks := hooklessUpgrade(previous, last, chrt, values, pullOnly)
 		// The common Sandbox renderer must apply its already-authorized
 		// manifest, not a late mutation of the sealed input values.
 		if pullOnly && prepared.sandboxReconcile == nil {
