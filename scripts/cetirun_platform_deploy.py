@@ -1043,16 +1043,16 @@ def _image_repository(reference):
     return repository
 
 
-def validate_mesh_configmap(document, service, *, published=False, instance_auth_service=None):
+def validate_mesh_configmap(document, service, *, published=False):
     """Validate the existing mesh contract without changing the cluster."""
     try:
-        patch, changed = MESH.configmap_patch(document, service, instance_auth_service=instance_auth_service)
+        patch, changed = MESH.configmap_patch(document, service)
     except RuntimeError as error:
         if published:
-            raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 and instance authorization providers") from error
+            raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and header configuration") from error
         raise
     if published and changed:
-        raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 and instance authorization providers")
+        raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and header configuration")
     return patch, changed
 
 
@@ -2673,6 +2673,7 @@ class Deployment:
         if (self.resource("namespace", "kube-system") or {}).get("uid") != c["target"]["clusterUID"]:
             raise ValueError("target.clusterUID does not match this cluster's kube-system UID")
         self.check_kubectl_version()
+        self.check_legacy_instance_policy()
         for kind in ("gateways.networking.istio.io", "virtualservices.networking.istio.io", "authorizationpolicies.security.istio.io"):
             if not self.resource("customresourcedefinition", kind):
                 raise ValueError(f"Managed Istio prerequisite is missing: {kind}")
@@ -2808,6 +2809,7 @@ class Deployment:
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
         self.check_mesh_configuration()
+
         if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
             raise ValueError("istio.mode=external requires the named existing CetiRun Istio release")
         tls = self.resource("Secret", "cetirun-tls", c["istio"]["ingressNamespace"])
@@ -2863,6 +2865,18 @@ class Deployment:
             for entry in release_inventory(c)["charts"]:
                 self.run(["helm", "show", "chart", f"oci://{c['release']['registry']}/helm/{entry['name']}", "--version", c["release"]["version"]])
 
+    def check_legacy_instance_policy(self):
+        """Reject unsafe upgrades from the early dual-provider release."""
+        c = self.config
+        namespaces = {c["istio"]["namespace"], c["istio"]["ingressNamespace"]}
+        for namespace in namespaces:
+            if self.resource("AuthorizationPolicy", "cetirun-auth-instance", namespace):
+                raise ValueError(
+                    "Found legacy AuthorizationPolicy/cetirun-auth-instance; refusing deployment. "
+                    "Follow the documented DENY-protected staged migration and verify every ingress "
+                    "replica before removing the legacy policy."
+                )
+
     def oauth_service(self):
         return f"oauth2-proxy.{self.config['istio']['namespace']}.svc.cluster.local"
 
@@ -2872,13 +2886,8 @@ class Deployment:
         if mesh.strip():
             document = json.loads(mesh)
             self.mesh_uid = document["metadata"]["uid"]
-            instance_service = None
-            if (self.config.get("instanceDomainSuffix") or
-                    self.config.get("publicTLS", {}).get("instanceDomainSuffix")):
-                instance_service = f"cetirun-portal.{self.config['platform']['namespace']}.svc.cluster.local"
             _, changed = validate_mesh_configmap(
-                document, self.oauth_service(), published=bool(self.published_artifacts),
-                instance_auth_service=instance_service)
+                document, self.oauth_service(), published=bool(self.published_artifacts))
             if changed and c["istio"].get("mode", "manage") == "external":
                 raise ValueError("External Istio has no matching OAuth2 provider/header configuration")
         else:
@@ -3061,12 +3070,12 @@ class Deployment:
             if name != "istio" and (self.namespaces[namespace] or {}).get("labels", {}).get("istio.io/rev") != c["istio"]["revision"]:
                 self.kubectl("label", "namespace", namespace, f"istio.io/rev={c['istio']['revision']}", "--overwrite=false")
         if c["istio"].get("mode", "manage") == "manage":
+            self.check_legacy_instance_policy()
             upgrade("istio")
         self.ready("istio")
         command = [sys.executable, "-B", str(ROOT / "scripts/ensure-oauth2-proxy-id-token-header.py"),
                    "--context", c["target"]["context"], "--namespace", c["istio"]["controlPlaneNamespace"],
-                   "--name", c["istio"]["meshConfigMap"], "--service", self.oauth_service(),
-                   "--instance-auth-service", self.values["istio"]["portalAuth"]["clusterHost"]]
+                   "--name", c["istio"]["meshConfigMap"], "--service", self.oauth_service()]
         if self.mesh_uid:
             command += ["--uid", self.mesh_uid]
         if c["istio"].get("mode", "manage") == "manage" and not self.published_artifacts:

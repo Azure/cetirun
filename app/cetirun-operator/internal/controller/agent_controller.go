@@ -304,14 +304,6 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return r.handleDelete(ctx, instance)
 	}
 
-	// "ui" is the top-level namespace for native agent routes (/ui/<instance>/).
-	// It must never remain an externally routed instance name: otherwise a legacy
-	// /ui/... VirtualService can overlap native routes and route an authorized
-	// request for one instance to the "ui" workload. This is intentionally a
-	// breaking change; no migration path exists for the reserved legacy name.
-	if instance.Name == "ui" {
-		return r.rejectReservedUIInstance(ctx, instance)
-	}
 	if r.CetiAdmin != nil || instance.Spec.Helm.Maintenance != nil || instance.Status.HelmMaintenance != nil {
 		result, handled, err := r.reconcileHelmMaintenance(ctx, instance)
 		if handled {
@@ -2071,27 +2063,6 @@ func (r *AgentReconciler) ensureVirtualService(ctx context.Context, instance *ce
 		return controllerutil.OperationResultNone, fmt.Errorf("update VirtualService: %w", err)
 	}
 	return controllerutil.OperationResultUpdated, nil
-}
-
-// rejectReservedUIInstance removes the externally routable VirtualService for
-// an instance whose name conflicts with the native /ui/<instance>/ namespace.
-func (r *AgentReconciler) rejectReservedUIInstance(ctx context.Context, instance *cetirunv1alpha1.Agent) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-	vsName := virtualServiceName(instance.Name)
-	vs := &istiov1beta1.VirtualService{}
-	vsKey := types.NamespacedName{Name: vsName, Namespace: instanceNamespace(instance.Name)}
-
-	if err := r.Get(ctx, vsKey, vs); err != nil {
-		if !errors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("get VirtualService for reserved instance %s/%s: %w", vsKey.Namespace, vsName, err)
-		}
-	} else if err := r.Delete(ctx, vs); err != nil && !errors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("delete VirtualService for reserved instance %s/%s: %w", vsKey.Namespace, vsName, err)
-	} else {
-		logger.Info("Removed VirtualService for reserved instance name", "name", instance.Name, "virtualService", vsName)
-	}
-
-	return r.failWith(ctx, instance, "ReservedInstanceName", "instance name 'ui' is reserved for native agent routes")
 }
 
 // ensureTailscaleAuthKey reads the Tailscale auth key from the user-supplied Secret

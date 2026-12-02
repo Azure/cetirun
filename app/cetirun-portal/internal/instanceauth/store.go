@@ -6,6 +6,7 @@ package instanceauth
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,6 +17,10 @@ import (
 type Store interface {
 	Put(context.Context, string, []byte, time.Duration) error
 	PutIfAbsent(context.Context, string, []byte, time.Duration) error
+	// Claim atomically reserves a short-lived key. A false result means the
+	// key was already claimed and must never be reused.
+	Claim(context.Context, string, time.Duration) (bool, error)
+	Allow(context.Context, string, int64, time.Duration) (bool, error)
 	Get(context.Context, string) ([]byte, error)
 	Take(context.Context, string) ([]byte, error)
 	Delete(context.Context, string) error
@@ -48,7 +53,48 @@ func (s *RedisStore) Close() error { return s.client.Close() }
 func (s *RedisStore) Ping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return s.client.Ping(ctx).Err()
+	if err := s.client.Ping(ctx).Err(); err != nil {
+		return err
+	}
+	// PING only proves that a connection can issue reads. Readiness must also
+	// detect noeviction/read-only/ACL failures that would break session writes.
+	key := "health:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := s.client.Set(ctx, "cetirun:instanceauth:"+key, "1", 5*time.Second).Err(); err != nil {
+		return err
+	}
+	if value, err := s.Get(ctx, key); err != nil || string(value) != "1" {
+		if err != nil {
+			return err
+		}
+		return errors.New("session store probe returned an unexpected value")
+	}
+	value, err := s.Take(ctx, key)
+	if err != nil || string(value) != "1" {
+		if err != nil {
+			return err
+		}
+		return errors.New("session store probe could not consume its value")
+	}
+	claimKey := "health-claim:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	claimed, err := s.Claim(ctx, claimKey, 5*time.Second)
+	if err != nil || !claimed {
+		if err != nil {
+			return err
+		}
+		return errors.New("session store probe could not claim its value")
+	}
+	if err := s.Delete(ctx, claimKey); err != nil {
+		return err
+	}
+	limitKey := "health-limit:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	allowed, err := s.Allow(ctx, limitKey, 1, 5*time.Second)
+	if err != nil || !allowed {
+		if err != nil {
+			return err
+		}
+		return errors.New("session store probe limiter failed")
+	}
+	return s.Delete(ctx, "limit:"+limitKey)
 }
 
 func (s *RedisStore) Put(ctx context.Context, key string, value []byte, ttl time.Duration) error {
@@ -57,6 +103,23 @@ func (s *RedisStore) Put(ctx context.Context, key string, value []byte, ttl time
 
 func (s *RedisStore) PutIfAbsent(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	return s.client.SetNX(ctx, "cetirun:instanceauth:"+key, value, ttl).Err()
+}
+
+func (s *RedisStore) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return s.client.SetNX(ctx, "cetirun:instanceauth:"+key, "1", ttl).Result()
+}
+
+// Allow applies a fixed-window limit using an atomic Redis Lua script.
+func (s *RedisStore) Allow(ctx context.Context, key string, limit int64, window time.Duration) (bool, error) {
+	// Set the expiry before incrementing. Redis does not roll back commands
+	// already executed when a later Lua command fails (for example an ACL
+	// denial), so INCR followed by EXPIRE could leave an unbounded key.
+	const script = `redis.call('SET', KEYS[1], 0, 'EX', ARGV[1], 'NX'); local count = redis.call('INCR', KEYS[1]); if count <= tonumber(ARGV[2]) then return 1 else return 0 end`
+	result, err := s.client.Eval(ctx, script, []string{"cetirun:instanceauth:limit:" + key}, int64(window/time.Second), limit).Int64()
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
 }
 
 func redisValue(value []byte, err error) ([]byte, error) {

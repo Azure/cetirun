@@ -27,6 +27,15 @@ func TestReadinessRequiresSessionStoreButLivenessDoesNot(t *testing.T) {
 	}
 }
 
+func TestReadinessRequiresSynchronizedAuthorizationView(t *testing.T) {
+	h := &HealthHandler{InstanceCacheReady: func(context.Context) error { return errors.New("synthetic watch failure") }}
+	w := httptest.NewRecorder()
+	h.Readiness(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness = %d", w.Code)
+	}
+}
+
 func TestLiveness(t *testing.T) {
 	h := &HealthHandler{
 		KubeClient: newFakeClient(),

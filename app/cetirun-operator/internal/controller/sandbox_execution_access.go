@@ -561,7 +561,9 @@ func accessOwned(route *istio.VirtualService, intent sandboxcoordination.Intent)
 }
 
 func sandboxAccessNameAllowed(name string) bool {
-	return name != "" && name != "api" && name != "ui" && len(validation.IsDNS1123Subdomain(name)) == 0
+	// Instance routes use UID-qualified hostnames, so legacy shared-path names
+	// such as "api" and "ui" no longer collide with another instance.
+	return name != "" && len(validation.IsDNS1123Subdomain(name)) == 0
 }
 
 func copyAccessIntent(intent sandboxcoordination.Intent) sandboxcoordination.Intent {

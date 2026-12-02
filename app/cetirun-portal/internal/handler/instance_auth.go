@@ -25,12 +25,31 @@ import (
 
 type instanceResolver struct{ handler *InstanceHandler }
 
-// Only the first unauthenticated navigation needs a list. Authenticated requests
-// already carry a server-stored name and use a direct Get with UID revalidation.
+// Host lookup and authorization use the watched Agent view in production.
+// Tests without a background watcher can use their isolated direct client.
 func (r instanceResolver) ResolveHost(ctx context.Context, host string) (instanceauth.Target, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	instances, err := r.handler.Kube.ListAllInstances(ctx)
+	if indexed, ok := r.handler.InstanceAuthLookup.(interface {
+		GetInstanceByHost(context.Context, string) (*api.Agent, error)
+	}); ok {
+		instance, err := indexed.GetInstanceByHost(ctx, host)
+		if kube.IsNotFound(err) {
+			return instanceauth.Target{}, instanceauth.ErrDenied
+		}
+		if err != nil {
+			return instanceauth.Target{}, err
+		}
+		if !instanceBrowserAvailable(instance) {
+			return instanceauth.Target{}, instanceauth.ErrDenied
+		}
+		return instanceauth.Target{Name: instance.Name, UID: string(instance.UID), Host: host}, nil
+	}
+	lookup := r.handler.InstanceAuthLookup
+	if lookup == nil {
+		lookup = r.handler.Kube
+	}
+	instances, err := lookup.ListAllInstances(ctx)
 	if err != nil {
 		return instanceauth.Target{}, err
 	}
@@ -52,7 +71,11 @@ func instanceBrowserAvailable(instance *api.Agent) bool {
 func (r instanceResolver) Authorize(ctx context.Context, target instanceauth.Target, claims auth.Claims) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	instance, err := r.handler.Kube.GetInstanceByName(ctx, target.Name)
+	lookup := r.handler.InstanceAuthLookup
+	if lookup == nil {
+		lookup = r.handler.Kube
+	}
+	instance, err := lookup.GetInstanceByName(ctx, target.Name)
 	if err != nil {
 		if kube.IsNotFound(err) {
 			return instanceauth.ErrDenied

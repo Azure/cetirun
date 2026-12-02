@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/instanceauth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
@@ -27,6 +29,38 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestInstanceResolverUsesAuthorizationViewAndFailsClosedWhenUnavailable(t *testing.T) {
+	instance := sampleInstance()
+	instance.UID = "00000000-0000-4000-8000-000000000001"
+	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: api.ConditionIngressReady, Status: metav1.ConditionTrue})
+	h := &InstanceHandler{Config: config.Config{InstanceDomainSuffix: "apps.example.com"},
+		InstanceAuthLookup: kube.NewClient(newFakeClient(instance))}
+	// Deliberately omit the direct Kubernetes client. Authorization must use
+	// the configured view and never fall back to per-request API calls.
+	r := instanceResolver{h}
+	host, err := browserorigin.Host(instance.Name, string(instance.UID), h.Config.InstanceDomainSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := r.ResolveHost(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Authorize(context.Background(), target, auth.Claims{Alias: instance.Spec.User.Alias}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Authorize(context.Background(), target, auth.Claims{Alias: "other-owner"}); !errors.Is(err, instanceauth.ErrDenied) {
+		t.Fatalf("wrong owner accepted: %v", err)
+	}
+	h.InstanceAuthLookup = kube.NewInstanceAccessCache(nil, h.Config.InstanceDomainSuffix)
+	if _, err := r.ResolveHost(context.Background(), host); !errors.Is(err, kube.ErrInstanceAccessUnavailable) {
+		t.Fatalf("unsynced lookup: %v", err)
+	}
+	if err := r.Authorize(context.Background(), target, auth.Claims{Alias: instance.Spec.User.Alias}); !errors.Is(err, kube.ErrInstanceAccessUnavailable) {
+		t.Fatalf("unsynced authorization: %v", err)
+	}
+}
 
 func TestHermesBootstrapUsesVerifiedInstanceTLSAndServerCredential(t *testing.T) {
 	instance := sampleInstance()

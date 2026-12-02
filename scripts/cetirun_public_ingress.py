@@ -450,8 +450,14 @@ class Ingress:
                 raise IngressError("Cannot read prior ingress state") from None
         coordinates = {k: self.config.get(k) for k in ("target", "ingress", "dns", "azure")}
         coordinates["certManager"] = {k: self.config["certManager"][k] for k in ("namespace", "release")}
+        # Keep receipts without these optional features compatible, while binding
+        # every instance DNS/solver coordinate before any journaled mutation.
+        for key in ("instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"):
+            if self.config.get(key):
+                coordinates[key] = self.config[key]
         fingerprint = hashlib.sha256(json.dumps(coordinates, sort_keys=True).encode()).hexdigest()
-        require(not self.state or self.state.get("identity") == fingerprint, "Private state belongs to a different target, domain or ingress")
+        require(not self.state or self.state.get("identity") == fingerprint,
+                "Private state belongs to a different target, domain, ingress or DNS solver; review the prior receipt before using a new stateDirectory")
         self.state.setdefault("identity", fingerprint)
 
     def archive_check(self):

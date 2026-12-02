@@ -570,10 +570,21 @@ The Portal OAuth cookie is host-only `__Host-cetirun_oauth2`; instance cookies
 are host-only `__Host-cetirun_instance`. No parent-domain cookie is needed.
 
 The handoff binds a single-use code to a browser nonce, exact hostname, Agent
-UID and verified owner. Codes last 60 seconds, transactions five minutes,
+UID and verified owner. The public start endpoint only sets the browser nonce
+and redirects to Portal; it does not query Kubernetes or allocate session-store
+records. After Portal authentication and ownership verification, the authorize
+endpoint reserves the transaction once and issues the code. Each browser family
+can request up to 60 grants per one-minute fixed window; return paths longer
+than 4096 bytes fall back to `/`. Codes last 60 seconds, transactions five minutes,
 instance sessions at most 30 minutes (capped by the verified ID token expiry),
 and browser families at most eight hours. Every instance request rechecks the
-current owner, UID, readiness and suspension state. Logout revokes the whole
+current owner, UID, readiness and suspension state against a watched Agent
+snapshot. The Portal requires Agent `get`, `list`, and `watch` permissions.
+Watch updates replace or delete authorization data; a closed watch, failed
+reconnection, or snapshot older than its 35-second watch deadline denies
+requests until a new list and watch succeed. These changes have normal Kubernetes
+watch propagation latency. Portal readiness also requires a usable snapshot
+and a successful expiring session-store write and delete. Logout revokes the whole
 browser family; already-open instance streams have a 300-second maximum
 lifetime. Portal Chat keeps its separate stream timeout.
 
@@ -584,6 +595,10 @@ For an external store, set `instanceSessions.bundled.enabled: false`, `redisURL`
 and `existingSecret` in the Portal chart. Use a private, trusted TLS endpoint
 and do not restore stale session snapshots. A password rotation requires
 coordinated Portal and store restarts.
+The external store ACL must permit `PING`, `GET`, `SET` (including `NX` and
+expiry options), `GETDEL`, `DEL`, and `EVAL` with `SET`/`INCR` for the grant
+limiter, scoped to `cetirun:instanceauth:*`. Readiness exercises the write,
+atomic consume, and limiter commands with short-lived probe keys.
 
 Browser writes and WebSockets require an exact `Origin`. Fetch metadata checks
 also reject sibling-origin resource requests, while permitting top-level page

@@ -13,8 +13,9 @@ import (
 
 // HealthHandler provides liveness and readiness probes.
 type HealthHandler struct {
-	KubeClient       client.Client
-	SessionStorePing func(context.Context) error
+	KubeClient         client.Client
+	SessionStorePing   func(context.Context) error
+	InstanceCacheReady func(context.Context) error
 }
 
 // Liveness always returns 200 — if the process is running, it's alive.
@@ -25,6 +26,10 @@ func (h *HealthHandler) Liveness(w http.ResponseWriter, r *http.Request) {
 
 // Readiness verifies the dependencies required to authorize instance requests.
 func (h *HealthHandler) Readiness(w http.ResponseWriter, r *http.Request) {
+	if h.InstanceCacheReady != nil && h.InstanceCacheReady(r.Context()) != nil {
+		http.Error(w, "instance authorization cache unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if h.SessionStorePing != nil && h.SessionStorePing(r.Context()) != nil {
 		http.Error(w, "instance session store unavailable", http.StatusServiceUnavailable)
 		return

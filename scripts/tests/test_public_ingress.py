@@ -813,6 +813,76 @@ class PublicIngressTests(unittest.TestCase):
             next_run.load_state()
             self.assertEqual(next_run.state["lastStep"]["status"], "uncertain")
 
+    def test_receipt_binds_instance_dns_solver_and_legacy_domain_before_preparation(self):
+        value = self.normalized()
+        value.update({
+            "instanceDomainSuffix": "apps.example.invalid",
+            "legacyDomain": "old.example.invalid",
+            "instanceAzureDNS": {
+                "subscriptionID": SUBSCRIPTION,
+                "resourceGroupName": "dns-rg",
+                "hostedZoneName": "example.invalid",
+                "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+                "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cert-manager",
+                "oidcIssuer": "https://oidc.example.invalid/cluster/",
+            },
+        })
+        value = INGRESS.normalize(value)
+        with tempfile.TemporaryDirectory() as scratch:
+            initial = StagedIngress(value, scratch)
+            initial.load_state(write=True)
+            initial.save()
+            saved = (initial.state_dir / "state.json").read_bytes()
+            resumed = StagedIngress(value, scratch)
+            resumed.load_state()
+            self.assertEqual(resumed.state, initial.state)
+
+            candidates = []
+            for key, replacement in (("instanceDomainSuffix", "other.example.invalid"),
+                                     ("legacyDomain", "previous.example.invalid")):
+                changed = copy.deepcopy(value)
+                changed[key] = replacement
+                candidates.append((key, changed))
+            for key in value["instanceAzureDNS"]:
+                changed = copy.deepcopy(value)
+                changed["instanceAzureDNS"][key] += "-changed"
+                candidates.append(("instanceAzureDNS." + key, changed))
+            for key in ("instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"):
+                changed = copy.deepcopy(value)
+                del changed[key]
+                candidates.append(("removed " + key, changed))
+
+            for label, changed in candidates:
+                for operation in ("load_state", "prepare"):
+                    with self.subTest(field=label, operation=operation):
+                        ingress = StagedIngress(value, scratch)
+                        ingress.config = changed
+                        with self.assertRaisesRegex(INGRESS.IngressError, "different target.*DNS solver"):
+                            getattr(ingress, operation)()
+                        self.assertEqual(ingress.calls, [])
+                        self.assertEqual((initial.state_dir / "state.json").read_bytes(), saved)
+
+    def test_receipt_without_optional_origins_stays_compatible_but_cannot_add_them(self):
+        value = self.normalized()
+        coordinates = {key: value.get(key) for key in ("target", "ingress", "dns", "azure")}
+        coordinates["certManager"] = {key: value["certManager"][key] for key in ("namespace", "release")}
+        old_identity = hashlib.sha256(json.dumps(coordinates, sort_keys=True).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as scratch:
+            initial = StagedIngress(value, scratch)
+            initial.load_state(write=True)
+            self.assertEqual(initial.state["identity"], old_identity)
+            initial.save()
+            StagedIngress(value, scratch).load_state()
+            for key, added in (("instanceDomainSuffix", "apps.example.invalid"),
+                               ("instanceAzureDNS", {"hostedZoneName": "example.invalid"}),
+                               ("legacyDomain", "old.example.invalid")):
+                with self.subTest(field=key):
+                    ingress = StagedIngress(value, scratch)
+                    ingress.config = {**value, key: added}
+                    with self.assertRaisesRegex(INGRESS.IngressError, "different target"):
+                        ingress.prepare()
+                    self.assertEqual(ingress.calls, [])
+
     def test_unmanaged_resource_and_tls_secret_are_never_adopted(self):
         value = self.normalized()
         with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:

@@ -361,15 +361,22 @@ spec:
                   local object = response_headers["x-cetirun-owner-object-id"]
                   local name = response_headers["x-cetirun-instance-name"]
                   local uid = response_headers["x-cetirun-instance-uid"]
-                  if not valid_identity_header(tenant) or not valid_identity_header(object) or
+                  -- Generic OIDC ownership is resolved by alias in Portal and
+                  -- has no Entra tenant/object pair. Reject a partial pair.
+                  local has_owner = (tenant ~= nil and tenant ~= "") or (object ~= nil and object ~= "")
+                  if (has_owner and (not valid_identity_header(tenant) or not valid_identity_header(object))) or
                     not identity_host_matches(host, name, uid) then
                     return instance_auth_response(request_handle, "503")
                   end
                   -- httpCall yields. Envoy invalidates header handles across
                   -- that yield, so acquire a fresh handle before writing.
                   incoming = request_handle:headers()
-                  incoming:replace("x-cetirun-owner-tenant-id", tenant)
-                  incoming:replace("x-cetirun-owner-object-id", object)
+                  incoming:remove("x-cetirun-owner-tenant-id")
+                  incoming:remove("x-cetirun-owner-object-id")
+                  if has_owner then
+                    incoming:replace("x-cetirun-owner-tenant-id", tenant)
+                    incoming:replace("x-cetirun-owner-object-id", object)
+                  end
                   incoming:replace("x-cetirun-instance-name", name)
                   incoming:replace("x-cetirun-instance-uid", uid)
                   return true

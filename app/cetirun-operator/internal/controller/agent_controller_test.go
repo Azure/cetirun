@@ -1103,53 +1103,6 @@ func TestReconcile_ReadyInstanceBackfillsCetiRunAuthKey(t *testing.T) {
 	}
 }
 
-func TestReconcile_RejectsReservedUIInstance(t *testing.T) {
-	alias := "ui"
-	cr := newCR(alias, cetirunv1alpha1.PhaseReady, nil, 1, 1, "")
-	vs := &istiov1beta1.VirtualService{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "cetirun-ui",
-			Namespace: "cetirun-ui",
-		},
-	}
-
-	s := testScheme()
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(cr, vs).
-		WithStatusSubresource(cr).
-		Build()
-	helmFake := &fakeHelmClient{useHarness: true}
-	r := &controller.AgentReconciler{
-		Client:            fakeClient,
-		Scheme:            s,
-		EventRecorder:     record.NewFakeRecorder(10),
-		HelmClient:        helmFake,
-		OperatorNamespace: "cetirun-system",
-		OperatorSAName:    "cetirun-operator-controller-manager",
-		ChartVersion:      "0.1.28",
-		DomainSuffix:      "example.com",
-	}
-
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: alias}}); err == nil {
-		t.Fatal("expected reconcile to reject the reserved instance name")
-	}
-	if helmFake.installCalled {
-		t.Fatal("reserved instance must not run Helm deployment")
-	}
-	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "cetirun-ui", Namespace: "cetirun-ui"}, &istiov1beta1.VirtualService{}); err == nil {
-		t.Fatal("VirtualService for reserved instance was not deleted")
-	}
-
-	updated := &cetirunv1alpha1.Agent{}
-	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: alias}, updated); err != nil {
-		t.Fatalf("get reserved instance: %v", err)
-	}
-	if updated.Status.Phase != cetirunv1alpha1.PhaseFailed {
-		t.Fatalf("phase = %q, want Failed", updated.Status.Phase)
-	}
-}
-
 // computeOperatorHash reproduces the operatorConfigHash logic for test seeding.
 // The optional config values mirror configHash's cache-invalidation inputs.
 func computeOperatorHash(domainSuffix, secretHash, skillsStorageAccount, cetirunHelmValuesHash, chartRegistry string, config ...string) string {

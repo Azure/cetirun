@@ -63,11 +63,15 @@ func main() {
 		slog.Error("Failed to get kubeconfig", "error", err)
 		os.Exit(1)
 	}
-	k8sClient, err := client.New(restConfig, client.Options{Scheme: scheme})
+	k8sClient, err := client.NewWithWatch(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		slog.Error("Failed to create Kubernetes client", "error", err)
 		os.Exit(1)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	instanceAccess := kube.NewInstanceAccessCache(k8sClient, cfg.InstanceDomainSuffix)
+	go instanceAccess.Run(ctx)
 
 	// Features that manage owner-scoped resources require a signed Entra ID
 	// token from oauth2-proxy. A configured Entra identity also enables the
@@ -117,7 +121,7 @@ func main() {
 		kubeClient.SetConfigurationCoordination(coordination)
 	}
 	kubeClient.SetRegistryCredentialNamespace(cfg.RegistryCredentialNamespace)
-	instanceHandler := &handler.InstanceHandler{Kube: kubeClient, Config: cfg}
+	instanceHandler := &handler.InstanceHandler{Kube: kubeClient, Config: cfg, InstanceAuthLookup: instanceAccess}
 	sessionStore, err := instanceauth.NewRedisStore(cfg.InstanceSessionRedisURL, cfg.InstanceSessionRedisUser, cfg.InstanceSessionRedisPassword)
 	if err != nil {
 		slog.Error("Invalid instance session store configuration")
@@ -153,7 +157,7 @@ func main() {
 			instanceHandler.Usage = usageReport
 		}
 	}
-	healthHandler := &handler.HealthHandler{KubeClient: k8sClient, SessionStorePing: sessionStore.Ping}
+	healthHandler := &handler.HealthHandler{KubeClient: k8sClient, SessionStorePing: sessionStore.Ping, InstanceCacheReady: instanceAccess.Ready}
 	featuresHandler := &handler.FeaturesHandler{Config: cfg}
 	configHandler := &handler.ConfigHandler{NoticeBanner: cfg.NoticeBanner}
 	meHandler := &handler.MeHandler{ChatIdentityRealm: cfg.ChatIdentityRealm}
@@ -187,10 +191,6 @@ func main() {
 		Addr:    cfg.InternalListenAddr,
 		Handler: internalMux,
 	}
-
-	// Graceful shutdown.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 
 	// Check the logs database of the usage report in the background.
 	if usageReport != nil {

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ type memoryStore struct {
 	mu      sync.Mutex
 	records map[string][]byte
 	down    bool
+	puts    int
+	limits  map[string]int64
 }
 
 func (s *memoryStore) Put(_ context.Context, k string, v []byte, _ time.Duration) error {
@@ -29,6 +32,7 @@ func (s *memoryStore) Put(_ context.Context, k string, v []byte, _ time.Duration
 	if s.down {
 		return errors.New("unavailable")
 	}
+	s.puts++
 	s.records[k] = append([]byte(nil), v...)
 	return nil
 }
@@ -42,6 +46,30 @@ func (s *memoryStore) PutIfAbsent(_ context.Context, k string, v []byte, _ time.
 		s.records[k] = append([]byte(nil), v...)
 	}
 	return nil
+}
+func (s *memoryStore) Claim(_ context.Context, k string, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.down {
+		return false, errors.New("unavailable")
+	}
+	if _, exists := s.records[k]; exists {
+		return false, nil
+	}
+	s.records[k] = []byte("1")
+	return true, nil
+}
+func (s *memoryStore) Allow(_ context.Context, k string, limit int64, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.down {
+		return false, errors.New("unavailable")
+	}
+	if s.limits == nil {
+		s.limits = map[string]int64{}
+	}
+	s.limits[k]++
+	return s.limits[k] <= limit, nil
 }
 func (s *memoryStore) Get(_ context.Context, k string) ([]byte, error) {
 	s.mu.Lock()
@@ -79,16 +107,168 @@ func (s *memoryStore) Delete(_ context.Context, k string) error {
 }
 
 type resolver struct {
-	targets map[string]Target
-	denied  bool
+	targets  map[string]Target
+	denied   bool
+	resolves atomic.Int64
 }
 
 func (r *resolver) ResolveHost(_ context.Context, host string) (Target, error) {
+	r.resolves.Add(1)
 	v, ok := r.targets[host]
 	if !ok || r.denied {
 		return Target{}, ErrDenied
 	}
 	return v, nil
+}
+
+func TestStartDoesNotResolveOrAllocateBeforePortalAuthentication(t *testing.T) {
+	s, store, lookup := fixture(t)
+	for i := 0; i < 10; i++ {
+		r := httptest.NewRequest("GET", "https://"+hostA+AuthPrefix+"start?return=/chat", nil)
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Dest", "document")
+		r.Header.Set("Sec-Fetch-Site", "same-site")
+		w := httptest.NewRecorder()
+		s.Start(w, r)
+		if w.Code != http.StatusFound {
+			t.Fatalf("start = %d", w.Code)
+		}
+	}
+	if lookup.resolves.Load() != 0 || store.puts != 0 {
+		t.Fatalf("anonymous starts touched resolver/store: resolves=%d puts=%d", lookup.resolves.Load(), store.puts)
+	}
+}
+
+func TestAuthorizeWithoutClaimsDoesNotResolveOrStore(t *testing.T) {
+	s, store, lookup := fixture(t)
+	req := httptest.NewRequest("GET", s.PortalOrigin+AuthorizePath+"?transaction="+token()+"&nonce="+token()+"&host="+url.QueryEscape(hostA), nil)
+	out := httptest.NewRecorder()
+	s.Authorize(out, req)
+	if out.Code != http.StatusForbidden {
+		t.Fatalf("anonymous authorize = %d", out.Code)
+	}
+	if lookup.resolves.Load() != 0 || store.puts != 0 {
+		t.Fatalf("anonymous authorize touched resolver/store: resolves=%d puts=%d", lookup.resolves.Load(), store.puts)
+	}
+}
+
+func TestAnonymousCheckDoesNotResolveHost(t *testing.T) {
+	s, store, lookup := fixture(t)
+	w := check(s, hostA, nil, "GET", "", "same-origin", "")
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous check = %d", w.Code)
+	}
+	if lookup.resolves.Load() != 0 || store.puts != 0 {
+		t.Fatalf("anonymous check touched resolver/store: resolves=%d puts=%d", lookup.resolves.Load(), store.puts)
+	}
+}
+
+func TestAuthorizeStateCannotBeReplayedOrRebound(t *testing.T) {
+	s, _, _ := fixture(t)
+	r := httptest.NewRequest("GET", "https://"+hostA+AuthPrefix+"start", nil)
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	r.Header.Set("Sec-Fetch-Dest", "document")
+	r.Header.Set("Sec-Fetch-Site", "same-site")
+	w := httptest.NewRecorder()
+	s.Start(w, r)
+	authorizeURL := w.Header().Get("Location")
+	for i, location := range []string{authorizeURL, strings.Replace(authorizeURL, "host="+url.QueryEscape(hostA), "host="+url.QueryEscape(hostB), 1)} {
+		req := httptest.NewRequest("GET", location, nil).WithContext(auth.NewContext(context.Background(), owner))
+		req.AddCookie(&http.Cookie{Name: "__Host-cetirun_oauth2", Value: "synthetic-platform-session"})
+		out := httptest.NewRecorder()
+		s.Authorize(out, req)
+		if i == 0 && out.Code != http.StatusFound {
+			t.Fatalf("first authorize = %d", out.Code)
+		}
+		if i == 1 && out.Code != http.StatusForbidden {
+			t.Fatalf("rebound authorize = %d", out.Code)
+		}
+	}
+}
+
+func TestAuthorizeConcurrentSameStateOnlyOneGrant(t *testing.T) {
+	s, store, lookup := fixture(t)
+	r := httptest.NewRequest("GET", "https://"+hostA+AuthPrefix+"start", nil)
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	r.Header.Set("Sec-Fetch-Dest", "document")
+	r.Header.Set("Sec-Fetch-Site", "same-site")
+	w := httptest.NewRecorder()
+	s.Start(w, r)
+	location := w.Header().Get("Location")
+	results := make(chan int, 16)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest("GET", location, nil).WithContext(auth.NewContext(context.Background(), owner))
+			req.AddCookie(&http.Cookie{Name: "__Host-cetirun_oauth2", Value: "synthetic-platform-session"})
+			out := httptest.NewRecorder()
+			s.Authorize(out, req)
+			results <- out.Code
+		}()
+	}
+	wg.Wait()
+	close(results)
+	success := 0
+	for code := range results {
+		if code == http.StatusFound {
+			success++
+		} else if code != http.StatusForbidden {
+			t.Fatalf("unexpected concurrent authorize status %d", code)
+		}
+	}
+	if success != 1 {
+		t.Fatalf("same state produced %d grants", success)
+	}
+	store.mu.Lock()
+	codeRecords := 0
+	for key := range store.records {
+		if strings.HasPrefix(key, "code:") {
+			codeRecords++
+		}
+	}
+	store.mu.Unlock()
+	if codeRecords != 1 || lookup.resolves.Load() == 0 {
+		t.Fatalf("records/resolution = %d/%d", codeRecords, lookup.resolves.Load())
+	}
+}
+
+func TestAuthorizeRateLimitDoesNotClaimRejectedState(t *testing.T) {
+	s, store, _ := fixture(t)
+	for i := 0; i < 61; i++ {
+		r := httptest.NewRequest("GET", "https://"+hostA+AuthPrefix+"start", nil)
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Dest", "document")
+		r.Header.Set("Sec-Fetch-Site", "same-site")
+		start := httptest.NewRecorder()
+		s.Start(start, r)
+		req := httptest.NewRequest("GET", start.Header().Get("Location"), nil).WithContext(auth.NewContext(context.Background(), owner))
+		req.AddCookie(&http.Cookie{Name: "__Host-cetirun_oauth2", Value: "synthetic-platform-session"})
+		out := httptest.NewRecorder()
+		s.Authorize(out, req)
+		want := http.StatusFound
+		if i == 60 {
+			want = http.StatusForbidden
+		}
+		if out.Code != want {
+			t.Fatalf("authorize %d = %d, want %d", i+1, out.Code, want)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	claims, transactions := 0, 0
+	for key := range store.records {
+		if strings.HasPrefix(key, "code:") {
+			claims++
+		}
+		if strings.HasPrefix(key, "transaction:") {
+			transactions++
+		}
+	}
+	if claims != 60 || transactions != 60 {
+		t.Fatalf("rate limit records = code:%d transaction:%d", claims, transactions)
+	}
 }
 func (r *resolver) Authorize(_ context.Context, target Target, claims auth.Claims) error {
 	current, ok := r.targets[target.Host]
@@ -362,7 +542,7 @@ func TestInstanceAuthSeparateReplicaAndOpenRedirects(t *testing.T) {
 	if w := check(s, hostA, c, "GET", "", "same-origin", ""); w.Code != 200 {
 		t.Fatal("replicas cannot share session")
 	}
-	for _, input := range []string{"https://evil.example/", "//evil.example/", "/%2f/evil.example/", "/\\evil.example/", "/_cetirun/auth/callback?code=x"} {
+	for _, input := range []string{"https://evil.example/", "//evil.example/", "/%2f/evil.example/", "/\\evil.example/", "/_cetirun/auth/callback?code=x", "/" + strings.Repeat("a", 4096)} {
 		if got := safeReturn(input); got != "/" {
 			t.Errorf("unsafe return %q -> %q", input, got)
 		}
@@ -445,6 +625,10 @@ func TestLogoutRevokesHandoffBeforeFamilyCookieArrives(t *testing.T) {
 	r := httptest.NewRequest("POST", s.PortalOrigin+LogoutPath, nil)
 	r.Header.Set("Origin", s.PortalOrigin)
 	r.AddCookie(&http.Cookie{Name: "__Host-cetirun_oauth2", Value: "synthetic-platform-session"})
+	// A stale FamilyCookie can equal the derived parent family handle. It must
+	// not suppress the unconditional parent revocation below.
+	parent := parentFamilyToken(r)
+	r.AddCookie(&http.Cookie{Name: FamilyCookie, Value: parent})
 	w := httptest.NewRecorder()
 	s.Logout(w, r)
 	if w.Code != http.StatusNoContent {
@@ -461,6 +645,22 @@ func TestLogoutRevokesHandoffBeforeFamilyCookieArrives(t *testing.T) {
 		if c.Name == SessionCookie && c.Value != "" {
 			t.Fatal("logout issued a session")
 		}
+	}
+}
+
+func TestUnknownFamilyCookieDoesNotCreateRevocationTombstone(t *testing.T) {
+	s, store, _ := fixture(t)
+	unknown := token()
+	r := httptest.NewRequest("GET", "https://"+s.PortalOrigin[len("https://"):]+AuthorizePath+"?transaction="+token(), nil)
+	r.AddCookie(&http.Cookie{Name: FamilyCookie, Value: unknown})
+	// Calling family directly models a verified Portal authorize request. The
+	// unknown browser value must be discarded without filling Redis with a
+	// long-lived tombstone.
+	if _, _, err := s.family(httptest.NewRecorder(), r, owner); !errors.Is(err, ErrDenied) {
+		t.Fatalf("family without parent ticket = %v", err)
+	}
+	if _, ok := store.records["revoked:"+key("family", unknown)]; ok {
+		t.Fatal("unknown family cookie created a revocation tombstone")
 	}
 }
 

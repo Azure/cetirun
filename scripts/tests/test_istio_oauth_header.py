@@ -18,70 +18,20 @@ SPEC.loader.exec_module(module)
 
 
 class OAuthHeaderTest(unittest.TestCase):
-    def test_instance_provider_contract_is_complete_and_idempotent(self):
-        result, changed = module.ensure_provider(
-            "extensionProviders: []\n",
-            instance_auth_service="portal.example.svc.cluster.local",
-        )
+    def test_reconciler_does_not_create_instance_provider(self):
+        result, changed = module.ensure_provider("extensionProviders: []\n")
         self.assertTrue(changed)
-        expected = module._instance_auth_provider("portal.example.svc.cluster.local")
-        self.assertEqual(self.provider(result, "cetirun-instance-auth"), expected)
-        repeated, changed_again = module.ensure_provider(
-            result, instance_auth_service="portal.example.svc.cluster.local"
-        )
-        self.assertFalse(changed_again)
-        self.assertEqual(repeated, result)
+        self.assertEqual(len(module._load_mesh(result)["extensionProviders"]), 1)
+        self.assertEqual(self.provider(result)["name"], "oauth2-proxy")
 
-    def test_instance_provider_rejects_contract_drift(self):
-        provider = module._instance_auth_provider("portal.example.svc.cluster.local")
-        for field, value in (
-            ("port", 8082),
-            ("pathPrefix", "/wrong"),
-            ("includeRequestHeadersInCheck", ["cookie"]),
-            ("headersToUpstreamOnAllow", []),
-            ("headersToDownstreamOnAllow", []),
-            ("headersToDownstreamOnDeny", []),
-            ("statusOnError", "200"),
-        ):
-            with self.subTest(field=field):
-                drifted = module._instance_auth_provider("portal.example.svc.cluster.local")
-                drifted["envoyExtAuthzHttp"][field] = value
-                source = yaml.safe_dump(
-                    {"extensionProviders": [drifted]}, sort_keys=False
-                )
-                with self.assertRaisesRegex(RuntimeError, "required contract"):
-                    module.ensure_provider(
-                        source, instance_auth_service="portal.example.svc.cluster.local"
-                    )
-
-    def test_configmap_patch_marks_missing_instance_provider_as_changed(self):
-        patch, changed = module.configmap_patch(
-            {
-                "metadata": {"resourceVersion": "7"},
-                "data": {"mesh": "extensionProviders: []\n"},
-            },
-            instance_auth_service="portal.example.svc.cluster.local",
-        )
+    def test_reconciler_preserves_unused_instance_provider(self):
+        legacy = {"name": "cetirun-instance-auth", "envoyExtAuthzHttp": {"service": "old.example"}}
+        source = yaml.safe_dump({"extensionProviders": [legacy]}, sort_keys=False)
+        result, changed = module.ensure_provider(source)
         self.assertTrue(changed)
-        self.assertEqual(
-            self.provider(patch["data"]["mesh"], "cetirun-instance-auth")["envoyExtAuthzHttp"]["port"],
-            8081,
-        )
-
-    def test_configmap_patch_is_unchanged_for_valid_instance_provider(self):
-        mesh = yaml.safe_dump(
-            {"extensionProviders": [
-                module._oauth2_proxy_provider(),
-                module._instance_auth_provider("portal.example.svc.cluster.local"),
-            ]},
-            sort_keys=False,
-        )
-        patch, changed = module.configmap_patch(
-            {"metadata": {"resourceVersion": "8"}, "data": {"mesh": mesh}},
-            instance_auth_service="portal.example.svc.cluster.local",
-        )
-        self.assertFalse(changed)
-        self.assertEqual(patch["data"]["mesh"], mesh)
+        providers = module._load_mesh(result)["extensionProviders"]
+        self.assertIn(legacy, providers)
+        self.assertEqual(len([item for item in providers if item["name"] == "cetirun-instance-auth"]), 1)
     def test_provider_forwards_refreshed_cookie_on_success(self):
         source = """extensionProviders:
 - name: oauth2-proxy

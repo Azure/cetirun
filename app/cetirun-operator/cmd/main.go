@@ -40,6 +40,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/controller"
 	helmclient "github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/skillmarketplace"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 )
@@ -211,8 +212,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if domainSuffix == "" {
-		setupLog.Info("domain-suffix must be set (e.g. --domain-suffix=example.com)")
+	if err := browserorigin.ValidateSuffix(domainSuffix); err != nil {
+		setupLog.Error(err, "invalid domain-suffix (must be a lowercase DNS suffix with at least two labels)")
 		os.Exit(1)
 	}
 	if istioGateway == "" {

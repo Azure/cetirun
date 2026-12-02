@@ -75,6 +75,7 @@ function header_fixture()
     [":authority"] = {json.dumps(host)},
     ["authorization"] = "Bearer native-token",
     ["x-cetirun-owner-object-id"] = "spoofed",
+    ["x-cetirun-owner-tenant-id"] = "spoofed",
     ["x-cetirun-portal-id-token"] = "spoofed-token",
     ["cookie"] = "__Host-cetirun_oauth2=platform; app_session=keep",
     ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
@@ -203,6 +204,7 @@ function instance_auth_fixture(kind)
     ["sec-fetch-site"] = "same-origin", ["sec-fetch-mode"] = "navigate",
     ["sec-fetch-dest"] = "document", ["upgrade"] = "websocket",
     ["x-cetirun-owner-object-id"] = "spoofed",
+    ["x-cetirun-owner-tenant-id"] = "spoofed",
   }
   local metadata = {}
   function metadata:get(name) return metadata[name] end
@@ -232,6 +234,15 @@ function instance_auth_fixture(kind)
     if kind == "exception" then error("private backend detail") end
     if kind == "timeout" then return nil, "private backend detail" end
     if kind == "missing" then return {[":status"] = "200"}, "" end
+    if kind == "alias" or kind == "alias-empty" or kind == "tenant-only" or kind == "object-only" then
+      local response = {[":status"] = "200", ["x-cetirun-instance-name"] = instance_name,
+        ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}
+      if kind == "alias-empty" then
+        response["x-cetirun-owner-tenant-id"] = ""; response["x-cetirun-owner-object-id"] = ""
+      elseif kind == "tenant-only" then response["x-cetirun-owner-tenant-id"] = "tenant"
+      elseif kind == "object-only" then response["x-cetirun-owner-object-id"] = "object" end
+      return response, ""
+    end
     if kind == "wrong-uid" then
       return {[":status"] = "200", ["x-cetirun-owner-tenant-id"] = "tenant",
         ["x-cetirun-owner-object-id"] = "object", ["x-cetirun-instance-name"] = instance_name,
@@ -249,6 +260,11 @@ function instance_auth_fixture(kind)
       ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}, ""
   end
   envoy_on_request(handle)
+  if kind == "alias" or kind == "alias-empty" then
+    return table.concat({call.status or "", values["x-cetirun-owner-tenant-id"] or "",
+      values["x-cetirun-owner-object-id"] or "", values["x-cetirun-instance-name"] or "",
+      values["x-cetirun-instance-uid"] or ""}, "\t")
+  end
   return table.concat({call.cluster or "", call.path or "", call.authority or "", call.timeout or "",
     call.cookie or "", call.authorization or "", call.request_host or "", call.request_path or "",
     call.request_method or "", call.origin or "", call.fetch or "", call.status or "", call.location or "",
@@ -407,11 +423,18 @@ end
 
     @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
     def test_instance_auth_rejects_bad_identity_and_backend_failures(self):
-        for kind in ("missing", "wrong-uid", "exception", "timeout", "unknown"):
+        for kind in ("missing", "wrong-uid", "exception", "timeout", "unknown", "tenant-only", "object-only"):
             with self.subTest(kind=kind):
                 result = self._run_instance_auth_fixture(kind)
                 self.assertEqual(result[11], "503")
                 self.assertEqual(result[15], "spoofed")
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_accepts_alias_ownership_and_removes_spoofed_entra_headers(self):
+        for kind in ("alias", "alias-empty"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self._run_instance_auth_fixture(kind),
+                                 ["", "", "", "demo", "11111111-1111-1111-1111-111111111111"])
 
     @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
     def test_instance_auth_redirect_is_same_host_and_safe(self):

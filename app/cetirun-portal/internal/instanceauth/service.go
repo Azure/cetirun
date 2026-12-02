@@ -179,6 +179,9 @@ func safeReturn(value string) string {
 	if value == "" {
 		return "/"
 	}
+	if len(value) > 4096 {
+		return "/"
+	}
 	u, err := url.ParseRequestURI(value)
 	if err != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") ||
 		strings.ContainsAny(u.Path, "\\\r\n") || strings.HasPrefix(u.Path, "/_cetirun/") {
@@ -215,19 +218,17 @@ func (s *Service) Start(w http.ResponseWriter, r *http.Request) {
 		fail(w, ErrDenied)
 		return
 	}
-	target, err := s.Resolver.ResolveHost(r.Context(), r.Host)
-	if err != nil {
-		fail(w, err)
-		return
-	}
 	state, nonce := token(), token()
-	tx := transaction{Target: target, Return: safeReturn(r.URL.Query().Get("return")), NonceHash: digest(nonce), State: state, Expires: s.now().Add(handshakeTTL)}
-	if err := s.put(r.Context(), key("transaction", state), tx, tx.Expires); err != nil {
-		fail(w, err)
-		return
-	}
-	setCookie(w, handshakeCookie+state, nonce, tx.Expires, s.now())
-	http.Redirect(w, r, s.PortalOrigin+AuthorizePath+"?transaction="+url.QueryEscape(state), http.StatusFound)
+	expires := s.now().Add(handshakeTTL)
+	setCookie(w, handshakeCookie+state, nonce, expires, s.now())
+	// Do not resolve the instance or allocate Redis state before Portal OAuth
+	// authentication. The host, return path and nonce are public handoff
+	// parameters; Authorize binds them to the verified identity and creates a
+	// one-use transaction only after that check.
+	location := s.PortalOrigin + AuthorizePath + "?transaction=" + url.QueryEscape(state) +
+		"&host=" + url.QueryEscape(r.Host) + "&return=" + url.QueryEscape(safeReturn(r.URL.Query().Get("return"))) +
+		"&nonce=" + url.QueryEscape(nonce)
+	http.Redirect(w, r, location, http.StatusFound)
 }
 
 func sameIdentity(a, b auth.Claims) bool {
@@ -250,8 +251,12 @@ func (s *Service) family(w http.ResponseWriter, r *http.Request, claims auth.Cla
 			}
 			return key("family", value), f, nil
 		}
-		if err := s.revoke(r.Context(), key("family", value)); err != nil {
-			return "", f, err
+		// Only revoke a family that was actually present.  A stale or forged
+		// browser cookie must not create an eight-hour tombstone in Redis.
+		if err == nil {
+			if err := s.revoke(r.Context(), key("family", value)); err != nil {
+				return "", f, err
+			}
 		}
 	}
 	// Concurrent first launches must join the same family. Derive a one-way
@@ -343,27 +348,49 @@ func (s *Service) Authorize(w http.ResponseWriter, r *http.Request) {
 	// Retain only authorization identity, never login hints or administrative UI claims.
 	claims = auth.Claims{Subject: claims.Subject, TenantID: claims.TenantID, ObjectID: claims.ObjectID,
 		Alias: claims.Alias, Email: claims.Email, ExpiresUnix: claims.ExpiresUnix}
-	state := r.URL.Query().Get("transaction")
-	if !ok || !sameIdentity(claims, claims) || r.Method != "GET" || "https://"+r.Host != s.PortalOrigin || !validToken(state) {
+	state, nonce, host := r.URL.Query().Get("transaction"), r.URL.Query().Get("nonce"), r.URL.Query().Get("host")
+	returnPath := safeReturn(r.URL.Query().Get("return"))
+	if !ok || !sameIdentity(claims, claims) || r.Method != "GET" || "https://"+r.Host != s.PortalOrigin || !validToken(state) || !validToken(nonce) || !s.instanceHost(host) {
 		fail(w, ErrDenied)
 		return
 	}
-	var tx transaction
-	if err := s.read(r.Context(), key("transaction", state), &tx, true); err != nil {
+	target, err := s.Resolver.ResolveHost(r.Context(), host)
+	if err != nil || target.Host != host || !s.instanceHost(target.Host) {
+		if err == nil {
+			err = ErrDenied
+		}
 		fail(w, err)
 		return
 	}
-	if !tx.Expires.After(s.now()) || tx.State != state || !s.instanceHost(tx.Target.Host) {
-		fail(w, ErrDenied)
-		return
-	}
-	if err := s.Resolver.Authorize(r.Context(), tx.Target, claims); err != nil {
+	if err := s.Resolver.Authorize(r.Context(), target, claims); err != nil {
 		fail(w, err)
 		return
 	}
+	tx := transaction{Target: target, Return: returnPath, NonceHash: digest(nonce), State: state, Expires: s.now().Add(handshakeTTL)}
 	familyKey, _, err := s.family(w, r, claims)
 	if err != nil {
 		fail(w, err)
+		return
+	}
+	allowed, err := s.Store.Allow(r.Context(), "grant:"+familyKey, 60, time.Minute)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !allowed {
+		fail(w, ErrDenied)
+		return
+	}
+	// Reserve the state only after the authenticated family is within its
+	// grant budget. This prevents rejected requests from filling Redis with
+	// transaction tombstones.
+	claimed, err := s.Store.Claim(r.Context(), key("transaction", state), handshakeTTL)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !claimed {
+		fail(w, ErrDenied)
 		return
 	}
 	code := token()
@@ -507,10 +534,6 @@ func (s *Service) Check(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) requireSignIn(w http.ResponseWriter, r *http.Request, host, path, method string) {
-	if _, err := s.Resolver.ResolveHost(r.Context(), host); err != nil {
-		fail(w, err)
-		return
-	}
 	if method == "GET" && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document" {
 		w.Header().Set("Location", "https://"+host+AuthPrefix+"start?return="+url.QueryEscape(safeReturn(path)))
 		w.WriteHeader(http.StatusFound)
@@ -529,9 +552,22 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) {
 	// browser. Revoke the current login-derived family as well as an established
 	// family that survived an OAuth ticket refresh.
 	families := map[string]bool{}
-	for _, value := range []string{cookie(r, FamilyCookie), parentFamilyToken(r)} {
+	for index, value := range []string{cookie(r, FamilyCookie), parentFamilyToken(r)} {
 		if value == "" || families[value] {
 			continue
+		}
+		// A FamilyCookie is client-controlled and may be stale or forged.  Do
+		// not create a revocation tombstone unless it names an existing family.
+		// The parent OAuth family is intentionally revoked unconditionally so a
+		// real platform logout also closes an in-flight handoff.
+		if index == 0 {
+			var existing family
+			if err := s.read(r.Context(), key("family", value), &existing, false); errors.Is(err, ErrMissing) {
+				continue
+			} else if err != nil {
+				fail(w, err)
+				return
+			}
 		}
 		families[value] = true
 		if err := s.revoke(r.Context(), key("family", value)); err != nil {
@@ -589,9 +625,11 @@ func (s *Service) ObservePortal(next http.Handler) http.Handler {
 				return
 			}
 			if err != nil || !sameIdentity(f.Claims, claims) || !f.Expires.After(s.now()) {
-				if err := s.revoke(r.Context(), key("family", value)); err != nil {
-					fail(w, err)
-					return
+				if err == nil {
+					if err := s.revoke(r.Context(), key("family", value)); err != nil {
+						fail(w, err)
+						return
+					}
 				}
 				clearCookie(w, FamilyCookie)
 			}

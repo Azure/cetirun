@@ -225,8 +225,13 @@ refuses an existing record pointing elsewhere.
 
 The deployment keeps a private receipt in `stateDirectory`. The receipt
 records the target, the ingress Service, the Public IP, and the controller
-archive. Use the same `stateDirectory` for all runs against one target, keep it
-private, and do not edit it.
+archive. Its identity also binds the instance domain suffix, the complete
+Azure DNS solver configuration, and the retained Portal hostname. Use the same
+`stateDirectory` when resuming an unchanged configuration, keep it private,
+and do not edit it. A receipt created before these instance coordinates were
+bound cannot be reused for an instance-enabled deployment. Review that receipt
+and the existing resources before using a new private state directory for the
+reviewed migration.
 
 If a run stops during the certificate-only installation, run `make deploy`
 again. The deployment continues only if the latest Helm revision of the

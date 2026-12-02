@@ -17,7 +17,7 @@ func TestOrigin(t *testing.T) {
 }
 
 func TestHostRejectsInvalidInputs(t *testing.T) {
-	for _, tc := range [][3]string{{"", "01234567-89ab-cdef-0123-456789abcdef", "apps.example.com"}, {"a", "bad", "apps.example.com"}, {"a", "01234567-89ab-cdef-0123-456789abcdef", "localhost"}} {
+	for _, tc := range [][3]string{{"", "01234567-89ab-cdef-0123-456789abcdef", "apps.example.com"}, {"a", "bad", "apps.example.com"}, {"a", "01234567-89ab-cdef-0123-456789abcdef", "localhost"}, {"a", "01234567-89ab-cdef-0123-456789abcdef", "Apps.example.com"}} {
 		if _, err := Host(tc[0], tc[1], tc[2]); err == nil {
 			t.Errorf("Host(%q, %q, %q) accepted invalid input", tc[0], tc[1], tc[2])
 		}

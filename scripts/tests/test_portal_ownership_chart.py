@@ -52,6 +52,16 @@ class PortalOwnershipChartTests(unittest.TestCase):
                 self.assertIn("ENTRA_TENANT_ID", env)
                 self.assertIn("PORTAL_OIDC_CLIENT_ID", env)
 
+    def test_browser_authorization_can_watch_agents_without_expanding_other_resources(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        objects = [x for x in yaml.safe_load_all(result.stdout) if x]
+        role = next(x for x in objects if x["kind"] == "ClusterRole")
+        agents = next(rule for rule in role["rules"] if rule["resources"] == ["agents"])
+        self.assertTrue({"get", "list", "watch"}.issubset(agents["verbs"]))
+        secrets = next(rule for rule in role["rules"] if rule["resources"] == ["secrets"])
+        self.assertNotIn("watch", secrets["verbs"])
+
     def test_unsupported_cloud_is_rejected(self):
         result = self.render(cloud="unknown")
         self.assertNotEqual(result.returncode, 0)

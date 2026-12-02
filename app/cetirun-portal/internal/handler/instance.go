@@ -206,6 +206,12 @@ type InstanceHandler struct {
 	Kube         *kube.Client
 	Config       config.Config
 	InstanceAuth *instanceauth.Service
+	// InstanceAuthLookup is the watch-backed view used only by browser
+	// authorization. Other operations retain their direct Kubernetes reads.
+	InstanceAuthLookup interface {
+		ListAllInstances(context.Context) ([]cetirunv1alpha1.Agent, error)
+		GetInstanceByName(context.Context, string) (*cetirunv1alpha1.Agent, error)
+	}
 	// VerifyInternalIdentity verifies the Portal-only ID token that the
 	// gateway forwards to the internal ownership endpoint. It is intentionally
 	// a function, rather than an interface containing a typed nil pointer, so

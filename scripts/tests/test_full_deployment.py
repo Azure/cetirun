@@ -632,29 +632,39 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
             deployment.execute()
         self.assertEqual(deployment.writes, [])
 
+    def test_legacy_instance_policy_stops_before_any_platform_write(self):
+        for field in ("namespace", "ingressNamespace"):
+            with self.subTest(namespace=field):
+                deployment = self.deployment(name="legacy-instance-policy-" + field)
+                namespace = deployment.config["istio"][field]
+                deployment.objects[("authorizationpolicy", namespace, "cetirun-auth-instance")] = {
+                    "name": "cetirun-auth-instance", "uid": "legacy-policy-uid"}
+                with self.assertRaisesRegex(ValueError, "DENY-protected staged migration"):
+                    deployment.execute()
+                self.assertEqual(deployment.writes, [])
+
+    def test_legacy_instance_policy_is_rechecked_before_istio_upgrade(self):
+        deployment = self.deployment(name="legacy-instance-policy-race")
+        preflight = deployment.preflight
+        def introduce_after_preflight():
+            preflight()
+            deployment.objects[("authorizationpolicy", deployment.config["istio"]["namespace"],
+                                "cetirun-auth-instance")] = {"name": "cetirun-auth-instance", "uid": "legacy-policy-uid"}
+        deployment.preflight = introduce_after_preflight
+        with self.assertRaisesRegex(ValueError, "DENY-protected staged migration"):
+            deployment.execute()
+        self.assertEqual(deployment.applied, [])
+        self.assertFalse(any(command[0] == "helm" and "upgrade" in command for command in deployment.writes))
+
     def external_deployment(self, name):
         deployment = self.deployment(name=name)
         deployment.upgrade("istio")
-        # An externally managed mesh must already supply both providers.
-        mesh = yaml.safe_load(deployment.mesh["data"]["mesh"])
-        mesh["extensionProviders"].append(DEPLOY.MESH._instance_auth_provider(
-            deployment.values["istio"]["portalAuth"]["clusterHost"]))
-        deployment.mesh["data"]["mesh"] = yaml.safe_dump(mesh)
         namespace = deployment.config["istio"]["namespace"]
         deployment.objects[("namespace", "", namespace)] = {"name": namespace, "uid": "existing-istio-namespace"}
         deployment.config["istio"]["mode"] = "external"
         deployment.writes.clear()
         deployment.applied.clear()
         return deployment
-
-    def test_external_istio_missing_instance_provider_stops_before_writes(self):
-        deployment = self.external_deployment("external-missing-instance-provider")
-        mesh = yaml.safe_load(deployment.mesh["data"]["mesh"])
-        mesh["extensionProviders"] = [DEPLOY.MESH._oauth2_proxy_provider(deployment.oauth_service())]
-        deployment.mesh["data"]["mesh"] = yaml.safe_dump(mesh)
-        with self.assertRaisesRegex(ValueError, "External Istio has no matching"):
-            deployment.execute()
-        self.assertEqual(deployment.writes, [])
 
     def test_external_istio_missing_objects_fail_before_writes(self):
         for kind in ("AuthorizationPolicy", "Gateway", "EnvoyFilter", "VirtualService", "Deployment", "Service", "ServiceAccount"):
@@ -1117,8 +1127,7 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
                             and "istio-shared-configmap" in command for command in deployment.writes))
         mesh_command = next(command for command in deployment.writes
                             if "ensure-oauth2-proxy-id-token-header.py" in " ".join(map(str, command)))
-        self.assertEqual(mesh_command[mesh_command.index("--instance-auth-service") + 1],
-                         deployment.values["istio"]["portalAuth"]["clusterHost"])
+        self.assertNotIn("--instance-auth-service", mesh_command)
 
 
 @unittest.skipUnless(shutil.which("helm"), "requires existing Helm")
