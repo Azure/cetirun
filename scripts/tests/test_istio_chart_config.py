@@ -177,6 +177,26 @@ class IstioChartConfigTests(unittest.TestCase):
                     "cetirun-ownership-check", "cetirun-redirect-header", "cetirun-security-headers",
                 ])
 
+    def test_access_logs_register_the_query_stripping_formatter(self):
+        objects = self.render()
+        patches = objects[("EnvoyFilter", "cetirun-istio-accesslog-format")]["spec"]["configPatches"]
+        self.assertCountEqual(
+            [patch["match"]["listener"]["filterChain"]["filter"]["name"] for patch in patches],
+            ["envoy.filters.network.tcp_proxy", "envoy.filters.network.http_connection_manager"],
+        )
+        for patch in patches:
+            with self.subTest(filter=patch["patch"]["value"]["typed_config"]["@type"]):
+                logs = patch["patch"]["value"]["typed_config"]["access_log"]
+                self.assertEqual(len(logs), 1)
+                log_format = logs[0]["typed_config"]["log_format"]
+                self.assertEqual(log_format["json_format"]["path"], "%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%")
+                self.assertIn({
+                    "name": "envoy.formatter.req_without_query",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery",
+                    },
+                }, log_format["formatters"])
+
     @unittest.skipUnless(gateway.LUA_LIBRARY, "requires liblua5.4")
     def test_login_return_header_never_replays_oauth_endpoints(self):
         objects = self.render()
