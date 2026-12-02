@@ -109,7 +109,8 @@ spec:
                 local path = (meta and meta["path"]) or ""
                 local host = (meta and meta["host"]) or ""
                 path = path:match("^([^?]*)") or ""
-                if path:match("^/_cetirun/auth/") or path == "/oauth2/sign_out" then
+                if (meta and meta["instance_auth_response"]) or
+                  path:match("^/_cetirun/auth/") or path == "/oauth2/sign_out" then
                   handle:headers():replace("cache-control", "no-store")
                   handle:headers():replace("referrer-policy", "no-referrer")
                 end

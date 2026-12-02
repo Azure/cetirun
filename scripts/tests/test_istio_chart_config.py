@@ -285,8 +285,14 @@ func main() {
         self.assertEqual(len(apex_only[key]["spec"]["servers"]), 1)
         self.assertEqual(server[0]["tls"]["credentialName"], "cetirun-tls")
         self.assertEqual(server[1]["tls"]["credentialName"], "cetirun-apps-tls")
-        self.assertEqual(default[("AuthorizationPolicy", "cetirun-auth-instance")]["spec"]["provider"], {"name": "cetirun-instance-auth"})
-        self.assertNotIn(("AuthorizationPolicy", "cetirun-auth-instance"), apex_only)
+        portal = ("AuthorizationPolicy", "cetirun-auth-portal")
+        self.assertEqual(default[portal]["spec"], apex_only[portal]["spec"])
+        for objects in (default, apex_only):
+            custom = [obj for (kind, _), obj in objects.items()
+                      if kind == "AuthorizationPolicy" and obj["spec"].get("action") == "CUSTOM"]
+            self.assertEqual(custom, [objects[portal]])
+            self.assertEqual(custom[0]["spec"]["provider"], {"name": "oauth2-proxy"})
+        self.assertNotIn(("VirtualService", "cetirun-instance-auth"), apex_only)
 
     def test_session_protections_and_logging_defaults(self):
         objects = self.render()

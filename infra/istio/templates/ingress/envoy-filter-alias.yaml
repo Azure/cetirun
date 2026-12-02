@@ -140,6 +140,8 @@ spec:
               local PORTAL_DOMAIN = "{{ .Values.domain | lower }}"
               local LEGACY_PORTAL_DOMAIN = {{ .Values.legacyPortalDomain | toJson }}
               local INSTANCE_DOMAIN_SUFFIX = "{{ .Values.instanceDomainSuffix | lower }}"
+              local PORTAL_AUTH_CLUSTER = "portal_auth_mtls_cluster"
+              local PORTAL_AUTH_MTLS_ENABLED = {{ if $portalAuthMTLSEnabled }}true{{ else }}false{{ end }}
               local PORTAL_COOKIE_NAME = "__Host-cetirun_oauth2"
               local AGENT_API_KEY_HEADER = "x-cetirun-agent-api-key"
 
@@ -276,6 +278,111 @@ spec:
                   path == "/_cetirun/auth/callback") and method == "GET")
               end
 
+              -- Only the session cookies used by InstanceAuth are sent to the
+              -- internal Portal endpoint. In particular, never forward the
+              -- Portal/OAuth cookies or arbitrary application cookies.
+              function instance_auth_cookie_header(value)
+                if not value or value == "" then return nil end
+                local retained = {}
+                for item in value:gmatch("[^;]+") do
+                  local cookie = item:match("^%s*(.-)%s*$")
+                  local name = cookie:match("^([^=]+)=")
+                  if name == "__Host-cetirun_instance" or name == "__Host-cetirun_family" then
+                    table.insert(retained, cookie)
+                  end
+                end
+                if #retained == 0 then return nil end
+                return table.concat(retained, "; ")
+              end
+
+              function valid_identity_header(value)
+                return type(value) == "string" and #value > 0 and #value <= 256 and
+                  not value:find("%c", 1, false)
+              end
+
+              function identity_host_matches(host, name, uid)
+                if not valid_identity_header(name) or not valid_identity_header(uid) then return false end
+                if not name:match("^[a-z0-9][a-z0-9-]*$") or
+                  not uid:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then return false end
+                -- Match the shared Go InstanceHost contract, including long names.
+                local label = name:sub(1, 26):gsub("-+$", "")
+                return host == label .. "-" .. uid:lower() .. "." .. INSTANCE_DOMAIN_SUFFIX
+              end
+
+              function safe_auth_redirect(location, host)
+                if type(location) ~= "string" then return nil end
+                local expected = "https://" .. host .. "/_cetirun/auth/start"
+                if location == expected then return location end
+                local prefix = expected .. "?return="
+                if location:sub(1, #prefix) == prefix and
+                  location:sub(#prefix + 1):match("^[%w%%._~%+%-]+$") then return location end
+                return nil
+              end
+
+              function instance_auth_response(request_handle, status, location)
+                request_handle:streamInfo():dynamicMetadata():set("cetirun", "instance_auth_response", true)
+                local headers = { [":status"] = status,
+                  ["cache-control"] = "no-store", ["referrer-policy"] = "no-referrer" }
+                if location then headers["location"] = location end
+                request_handle:respond(headers, "")
+                return false
+              end
+
+              function instance_auth_check(request_handle, host, path, method)
+                -- A chart configured without mTLS must never silently use the
+                -- legacy plaintext cluster for this identity-bearing request.
+                if not PORTAL_AUTH_MTLS_ENABLED then
+                  return instance_auth_response(request_handle, "503")
+                end
+                local incoming = request_handle:headers()
+                local outbound = {
+                  [":method"] = "GET",
+                  [":path"] = "/internal/instance-auth/check",
+                  [":authority"] = "{{ .Values.portalAuth.clusterHost }}",
+                  ["x-cetirun-request-host"] = host,
+                  ["x-cetirun-request-path"] = path,
+                  ["x-cetirun-request-method"] = method,
+                }
+                local cookie = instance_auth_cookie_header(incoming:get("cookie"))
+                if cookie then outbound["cookie"] = cookie end
+                for _, name in ipairs({"origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "upgrade"}) do
+                  local value = incoming:get(name)
+                  if value and value ~= "" then outbound[name] = value end
+                end
+                local ok, response_headers, _ = pcall(function()
+                  return request_handle:httpCall(PORTAL_AUTH_CLUSTER, outbound, "", 1500)
+                end)
+                if not ok or type(response_headers) ~= "table" then
+                  return instance_auth_response(request_handle, "503")
+                end
+                local status = response_headers[":status"]
+                if status == "200" then
+                  local tenant = response_headers["x-cetirun-owner-tenant-id"]
+                  local object = response_headers["x-cetirun-owner-object-id"]
+                  local name = response_headers["x-cetirun-instance-name"]
+                  local uid = response_headers["x-cetirun-instance-uid"]
+                  if not valid_identity_header(tenant) or not valid_identity_header(object) or
+                    not identity_host_matches(host, name, uid) then
+                    return instance_auth_response(request_handle, "503")
+                  end
+                  -- httpCall yields. Envoy invalidates header handles across
+                  -- that yield, so acquire a fresh handle before writing.
+                  incoming = request_handle:headers()
+                  incoming:replace("x-cetirun-owner-tenant-id", tenant)
+                  incoming:replace("x-cetirun-owner-object-id", object)
+                  incoming:replace("x-cetirun-instance-name", name)
+                  incoming:replace("x-cetirun-instance-uid", uid)
+                  return true
+                end
+                if status == "302" then
+                  local location = safe_auth_redirect(response_headers["location"], host)
+                  if location then return instance_auth_response(request_handle, "302", location) end
+                elseif status == "401" or status == "403" or status == "503" then
+                  return instance_auth_response(request_handle, status)
+                end
+                return instance_auth_response(request_handle, "503")
+              end
+
               function is_anonymous_apex_bypass(path, method, authority)
                 if request_host(authority) ~= PORTAL_DOMAIN then return false end
                 if OAUTH_CALLBACK_PATH ~= "" and path == OAUTH_CALLBACK_PATH and (method == "GET" or method == "POST") then return true end
@@ -353,8 +460,17 @@ spec:
                   return
                 end
 
-                -- Instance ext_authz has already authenticated the host-bound
-                -- session and supplied trusted owner headers. Only remove the
+                local ok, authorized = pcall(instance_auth_check, request_handle, host, path, method)
+                if not ok then
+                  instance_auth_response(request_handle, "503")
+                  return
+                end
+                if not authorized then
+                  return
+                end
+
+                -- The mTLS Portal check authenticated the host-bound session and
+                -- supplied trusted owner headers. Only remove the
                 -- platform cookies and platform Authorization before routing.
                 strip_portal_session_cookie(request_handle)
                 forward_native_agent_api_key(request_handle, path_only, authority)

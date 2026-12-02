@@ -642,10 +642,30 @@ owner and instance identity headers are forwarded. The post-auth filter
 removes platform cookies and credentials before the request reaches a workload,
 while preserving the application's own authentication headers and cookies.
 
-Both authorization providers must be present in the mesh configuration:
-`oauth2-proxy` for the Portal and `cetirun-instance-auth` for instance hosts.
-`make deploy` and `infra/istio/deploy.sh` reconcile these providers. A Helm
-upgrade alone does not change an AKS-managed mesh ConfigMap.
+The gateway has one CUSTOM authorization provider, `oauth2-proxy`, for Portal
+traffic. Instance hosts are checked by the ownership Lua filter, which calls
+Portal's `/internal/instance-auth/check` endpoint through the dedicated
+`portal_auth_mtls_cluster`. The call sends only the request metadata, the two
+host-bound instance session cookies, and the browser origin/fetch metadata; it
+never sends `Authorization`. The filter accepts only HTTP 200 responses with
+all four trusted owner and instance identity headers, and requires the returned
+instance name and UID to reconstruct the requested UID-bound hostname. Missing
+headers, a mismatched host, an error, or an unexpected status fails closed.
+The mTLS cluster is mandatory for this call; disabling `portalAuth.mtls` does
+not fall back to plaintext and causes instance requests to fail closed.
+
+Keeping one CUSTOM provider avoids requiring Istio's optional multiple-CUSTOM-
+provider feature flag. A Helm upgrade alone does not change an AKS-managed mesh
+ConfigMap; `make deploy` and `infra/istio/deploy.sh` reconcile the gateway
+configuration.
+
+When replacing a previously installed instance CUSTOM policy, protect the
+transition with a temporary DENY policy scoped to the gateway selector, HTTPS
+port and instance hosts. Envoy configuration updates are not atomic. Keep that
+policy until every ingress replica has loaded both new Lua filters and the
+strict mTLS cluster, and only the Portal CUSTOM provider remains selected.
+Then remove the temporary policy with its UID and resource version as
+preconditions, and verify login redirects and unauthenticated request denial.
 
 Portal ports 8080 and 8081 remain private to the configured ingress gateway
 service account, with strict mTLS and NetworkPolicy. Set
