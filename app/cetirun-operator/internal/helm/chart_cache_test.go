@@ -302,11 +302,11 @@ func TestChartCacheBoundsEntriesAndBytes(t *testing.T) {
 func TestChartCachePreservesUnpinnedVersionSelection(t *testing.T) {
 	r, host := newCacheRegistry(t, "1.0.0")
 	r.addChart("v1.0.0", cacheChartArchive(t, "1.0.0", "alias"))
-	r.addChart("1.2.0", cacheChartArchive(t, "1.2.0", "minor"))
+	r.addChart("1.2.0_build.7", cacheChartArchive(t, "1.2.0+build.7", "minor"))
 	r.addChart("2.0.0", cacheChartArchive(t, "2.0.0", "major"))
 	c := NewClient(ChartReference{RepoURL: "oci://" + host + "/helm/cetirun", Version: "1.0.0"})
 	cfg := &action.Configuration{RegistryClient: cacheClient(t, host)}
-	for _, tc := range []struct{ requested, selected string }{{"v1.0.0", "1.0.0"}, {"1.x", "1.2.0"}} {
+	for _, tc := range []struct{ requested, selected string }{{"v1.0.0", "1.0.0"}, {"1.x", "1.2.0+build.7"}} {
 		got, err := c.loadChart(cfg, "synthetic", tc.requested)
 		if err != nil {
 			t.Fatal(err)

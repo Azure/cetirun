@@ -102,6 +102,10 @@ func (c *Client) loadChart(cfg *action.Configuration, namespace, version string)
 		if err != nil {
 			return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: err}
 		}
+		// ValidateReference returns repository:tag with SemVer build metadata
+		// written as '+'. Resolve expects the OCI spelling ('_') in the tag.
+		repository, tag, _ := strings.Cut(selected.Path, ":")
+		selected.Path = repository + ":" + strings.ReplaceAll(tag, "+", "_")
 		ref = strings.TrimPrefix(selected.String(), "oci://")
 	}
 	// Resolve every reference, including pinned digests. Besides turning a tag
