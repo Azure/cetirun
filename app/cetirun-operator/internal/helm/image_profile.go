@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -66,14 +67,17 @@ func (c *Client) ReadImageProfile(ctx context.Context, version, kind, imageRegis
 	if credentialsFile != "" {
 		store, err := credentials.NewStore(credentialsFile, credentials.StoreOptions{})
 		if err != nil {
-			return empty, fmt.Errorf("cannot initialize the configured chart-read credential")
+			return empty, agents.ErrImageProfileCredential
 		}
 		// ORAS treats a missing file as an empty store. Require the configured
 		// credential even when the registry would serve the chart anonymously.
 		host := repo.Reference.Registry
 		credential, err := store.Get(ctx, credentials.ServerAddressFromRegistry(host))
+		if ctx.Err() != nil {
+			return empty, ctx.Err()
+		}
 		if err != nil || credential == auth.EmptyCredential {
-			return empty, fmt.Errorf("configured chart-read credential is unavailable for the chart registry")
+			return empty, agents.ErrImageProfileCredential
 		}
 		client.Credential = auth.StaticCredential(host, credential)
 	}
@@ -134,6 +138,14 @@ func profileFetchError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// Registry errors can quote signed URLs. Log only the classification.
-	return fmt.Errorf("cannot fetch native image profile (%s)", (&ChartDownloadError{Err: err}).Class())
+	// Registry errors can quote signed URLs. Only the class crosses this boundary.
+	class := (&ChartDownloadError{Err: err}).Class()
+	switch {
+	case class == ChartDownloadUnauthorized || errors.Is(err, auth.ErrBasicCredentialNotFound):
+		return agents.ErrImageProfileCredential
+	case class == ChartDownloadNotFound:
+		return agents.ErrImageProfileNotFound
+	default:
+		return fmt.Errorf("cannot fetch native image profile (%s)", class)
+	}
 }

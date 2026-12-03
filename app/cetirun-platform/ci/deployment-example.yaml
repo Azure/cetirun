@@ -91,6 +91,9 @@ platform:
       # chart: a kubernetes.io/dockerconfigjson Secret in this namespace.
       # acrDockerSecret: acr-helm-pull
       sandboxAdmission:
+        # For explicit native Hermes or OpenClaw image changes with a private runtime chart.
+        # Admission does not inherit acrDockerSecret. Use a chart-read-only Secret.
+        # chartPullSecretName: acr-helm-pull
         tlsSecretName: cetirun-sandbox-admission-tls
         # Render-only PEM framing, not a certificate and not valid for deployment.
         caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClFRPT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQ==

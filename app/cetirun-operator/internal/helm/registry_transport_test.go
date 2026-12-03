@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents"
 )
 
 // stalledRegistry is a registry address that accepts connections and never
@@ -112,7 +114,7 @@ func TestNativeImageProfileRequiresConfiguredCredential(t *testing.T) {
 				if !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("restored credential did not allow a registry lookup: %v", err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "configured chart-read credential") {
+			} else if !errors.Is(err, agents.ErrImageProfileCredential) {
 				t.Fatalf("missing registry credential must fail before the registry lookup: %v", err)
 			}
 		})

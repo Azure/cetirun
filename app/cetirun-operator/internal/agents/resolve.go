@@ -15,7 +15,11 @@ import (
 
 var usernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
-var ErrImageProfileVersion = errors.New("native image selection requires an exact semantic chart version")
+var (
+	ErrImageProfileVersion    = errors.New("native image selection requires an exact semantic chart version")
+	ErrImageProfileCredential = errors.New("cannot fetch native image profile (unauthorized)")
+	ErrImageProfileNotFound   = errors.New("cannot fetch native image profile (notFound)")
+)
 
 // AllowsImage uses exact chart-owned references. A tag is not an alias for a
 // tag with a digest, but a chart can explicitly qualify either spelling.

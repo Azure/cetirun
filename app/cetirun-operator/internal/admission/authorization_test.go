@@ -7,11 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxbinding"
 	jsonpatch "github.com/evanphx/json-patch/v5"
@@ -522,6 +525,50 @@ func TestNativeExplicitImageUpdateRequiresTargetProfile(t *testing.T) {
 			requireResponse(t, response, false, "dependencies are unavailable")
 			if response.Result.Code != 503 {
 				t.Fatalf("expected retryable dependency error, got %d", response.Result.Code)
+			}
+		})
+	}
+}
+
+func TestNativeExplicitImageUpdateRegistryErrors(t *testing.T) {
+	f := assignedFixture(t)
+	f.handler.config.NativeExecution = true
+	stampFixtureAuthorization(t, f)
+	next := f.agent.DeepCopy()
+	next.Spec.Helm.Version = "2.0.0"
+	next.Spec.Agent.Image = ptr.To("images.example.com/hermes-gateway:2.0.0")
+	request := requestFor(t, admissionv1.Update, next, f.agent, "member")
+	for _, tc := range []struct {
+		status, wantCode int
+		wantMessage      string
+	}{
+		{401, 403, "sandboxAdmission.chartPullSecretName"},
+		{403, 403, "sandboxAdmission.chartPullSecretName"},
+		{404, 403, "spec.helm.version"},
+		{503, 503, "retry without weakening policy"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == http.StatusUnauthorized {
+					w.Header().Set("WWW-Authenticate", `Basic realm="charts"`)
+				}
+				http.Error(w, "synthetic registry detail", tc.status)
+			}))
+			t.Cleanup(server.Close)
+			// Trust only the loopback registry's test certificate for this lookup.
+			previous := http.DefaultTransport
+			http.DefaultTransport = server.Client().Transport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			host := strings.TrimPrefix(server.URL, "https://")
+			reader := helm.NewClient(helm.ChartReference{RepoURL: "oci://" + host + "/helm/cetirun"})
+			f.handler.imageProfile = func(ctx context.Context, version, kind string) (agents.Profile, error) {
+				return reader.ReadImageProfile(ctx, version, kind, "images.example.com", "")
+			}
+			response := f.handler.Validate(t.Context(), request)
+			requireResponse(t, response, false, tc.wantMessage)
+			if response.Result.Code != int32(tc.wantCode) || strings.Contains(response.Result.Message, host) ||
+				strings.Contains(response.Result.Message, "synthetic registry detail") {
+				t.Fatalf("unexpected registry failure response: %+v", response.Result)
 			}
 		})
 	}
