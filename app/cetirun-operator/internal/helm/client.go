@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,8 +19,6 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
-	"helm.sh/helm/v3/pkg/chart/loader"
-	"helm.sh/helm/v3/pkg/cli"
 	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
@@ -59,19 +58,23 @@ func (ref *ChartReference) Validate() error {
 
 // Client wraps the Helm action configuration and provides high-level install/upgrade/uninstall operations.
 type Client struct {
-	chartRef ChartReference
-	writesMu sync.Mutex
-	writes   map[string]*releaseWriteState
+	chartRef   ChartReference
+	writesMu   sync.Mutex
+	writes     map[string]*releaseWriteState
+	chartsMu   sync.Mutex
+	charts     map[string]cachedChart
+	inflight   map[chartLoadKey]*chartLoad
+	chartBytes int64
+	cacheClock uint64
 }
 
 // NewClient creates a new Helm client that loads the chart based on the provided ChartReference.
 func NewClient(chartRef ChartReference) *Client {
-	return &Client{chartRef: chartRef}
+	return &Client{chartRef: chartRef, charts: make(map[string]cachedChart), inflight: make(map[chartLoadKey]*chartLoad)}
 }
 
-// loadChart pulls the chart from the OCI registry.
-// cfg must have RegistryClient set (done by actionConfig) so that LocateChart
-// can authenticate with the OCI registry.
+// loadChart resolves the chart with the current registry client before reusing
+// an immutable archive. cfg must have RegistryClient set (done by actionConfig).
 // version overrides the default chart version; if empty, c.chartRef.Version is used.
 func (c *Client) loadChart(cfg *action.Configuration, namespace, version string) (*chart.Chart, error) {
 	if version == "" {
@@ -83,29 +86,51 @@ func (c *Client) loadChart(cfg *action.Configuration, namespace, version string)
 	if pinned {
 		chartURL = c.chartRef.RepoURL + "@" + c.chartRef.Digest
 	}
-	logger.Info("Pulling chart from OCI registry", "url", chartURL)
-
-	// action.NewInstall copies cfg.RegistryClient into ChartPathOptions.registryClient,
-	// which is the private field that LocateChart checks for OCI references.
-	install := action.NewInstall(cfg)
-	install.Version = version
-	if pinned {
-		// Supplying both a version and digest makes Helm resolve the mutable
-		// version tag again. Pull only the verified digest, then check metadata.
-		install.Version = ""
+	logger.V(1).Info("Resolving chart from OCI registry", "url", chartURL)
+	if cfg == nil || cfg.RegistryClient == nil {
+		return nil, fmt.Errorf("registry client is required")
 	}
-
-	chartPath, err := install.LocateChart(chartURL, cli.New())
+	ref := strings.TrimPrefix(chartURL, "oci://")
+	if !pinned {
+		// Preserve Helm's version selection (including semver constraints and
+		// OCI tag normalization) without caching a mutable tag-to-digest map.
+		parsed, err := url.Parse(chartURL)
+		if err != nil {
+			return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: err}
+		}
+		selected, err := cfg.RegistryClient.ValidateReference(chartURL, version, parsed)
+		if err != nil {
+			return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: err}
+		}
+		ref = strings.TrimPrefix(selected.String(), "oci://")
+	}
+	// Resolve every reference, including pinned digests. Besides turning a tag
+	// into its immutable identity, this performs an authorization check for the
+	// current registry client before an archive can be served from the cache.
+	descriptor, resolveErr := cfg.RegistryClient.Resolve(ref)
+	if resolveErr != nil {
+		return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: resolveErr}
+	}
+	if err := descriptor.Digest.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid chart manifest digest: %w", err)
+	}
+	if pinned && descriptor.Digest.String() != c.chartRef.Digest {
+		return nil, fmt.Errorf("pinned chart manifest digest mismatch: got %s, want %s", descriptor.Digest, c.chartRef.Digest)
+	}
+	resolvedRef := strings.TrimPrefix(c.chartRef.RepoURL, "oci://") + "@" + descriptor.Digest.String()
+	archive, err := c.loadArchive(cfg.RegistryClient, resolvedRef, version, pinned)
 	if err != nil {
-		return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: err}
+		var download *ChartDownloadError
+		if errors.As(err, &download) {
+			// Preserve the caller's requested reference in diagnostics, even
+			// though the archive was downloaded using its resolved digest.
+			return nil, &ChartDownloadError{Chart: chartURL, Version: version, Err: download.Err}
+		}
+		return nil, err
 	}
-
-	chrt, err := loader.Load(chartPath)
+	chrt, err := validatedChartArchive(archive, version, pinned)
 	if err != nil {
-		return nil, fmt.Errorf("load chart from %s: %w", chartPath, err)
-	}
-	if pinned && (chrt.Name() != "cetirun" || chrt.Metadata.Version != version) {
-		return nil, fmt.Errorf("pinned runtime chart metadata does not match cetirun version %s", version)
+		return nil, err
 	}
 
 	logger.Info("Successfully loaded chart from OCI registry",
