@@ -2139,10 +2139,11 @@ Hermes does not read this information. It sends its own reasoning effort to
 each model.
 
 Under one AI Gateway model name, deployments can differ in reasoning support.
-The guard keeps the reasoning parameters when any candidate deployment reasons.
-LiteLLM can then still answer 400 when it picks a deployment that does not
-reason. Do not put such models under one name. By the rules above, OpenClaw
-sends no reasoning settings for such a name.
+The guard removes the reasoning parameters from each call to a deployment that
+does not reason. A deployment that reasons gets the request with its effort.
+Avoid such models under one name: the answers then differ by the deployment
+that serves the request. By the rules above, OpenClaw sends no reasoning
+settings for such a name.
 
 LiteLLM validates a key against the requested model only. A fallback that is
 configured for the AI Gateway in `router_settings` or in the console is selected
@@ -2356,10 +2357,10 @@ these actions:
   (`max_input_tokens`, `max_output_tokens`) take precedence over the upstream's.
 - It shortens the request that a router with a jev classifier sends to its
   decision model. The limit in bytes starts at the number of tokens that the
-  model takes. This number is the smallest `model_info.max_input_tokens` of
-  the decision model's deployments, or 32,768 when none sets it. From this
-  limit, the guard subtracts the size of the questions that LiteLLM asks, and
-  512 bytes for the service's own template.
+  model takes. This number is the `model_info.max_input_tokens` of the
+  deployment that gets the request, or 32,768 when the deployment does not set
+  it. From this limit, the guard subtracts the size of the questions that
+  LiteLLM asks, and 512 bytes for the service's own template.
 
   LiteLLM sends the caller's whole system prompt and its latest user messages
   to the classifier, and it does not limit their length. Microsoft-Decision-1
@@ -2437,8 +2438,8 @@ these actions:
   entry lets `none` through. Refer to
   [Prices are not pinned to the image by default](#known-gaps).
 - It removes `reasoning_effort` from a Chat Completions request, and the
-  `reasoning` object from a Responses API request, when no deployment that can
-  serve the request reasons. LiteLLM decides with its own
+  `reasoning` object from a Responses API request, when the deployment that
+  LiteLLM calls does not reason. LiteLLM decides with its own
   `get_supported_openai_params`: a deployment does not reason when the list
   for its model, provider, and `base_model` does not include
   `reasoning_effort`. Otherwise LiteLLM refuses the request with a 400
@@ -2447,13 +2448,13 @@ these actions:
   a router sent such a request to a tier with `gpt-4.1-mini`, and the request
   failed.
 
-  The guard does not change the request when one of the deployments reasons,
-  because that deployment can serve the request. It also does not change the
-  request for a GitHub Copilot route, or when LiteLLM does not know the model.
-  The AI Gateway logs a warning for each request that it changes. An Azure
-  deployment of a reasoning model under a name of your own needs `base_model`,
-  as [Reasoning models](#reasoning-models) tells. Without it, the guard removes
-  the effort, and the model reasons at its default effort.
+  The guard decides for each call, by the deployment of the call. Under one
+  model name, a deployment that reasons keeps the effort. The guard does not
+  change the request for a GitHub Copilot route, or when LiteLLM does not know
+  the model. The AI Gateway logs a warning for each request that it changes. An
+  Azure deployment of a reasoning model under a name of your own needs
+  `base_model`, as [Reasoning models](#reasoning-models) tells. Without it, the
+  guard removes the effort, and the model reasons at its default effort.
 - It lets a request fail over from the deployment that its key is kept on.
   Refer to [A key stays on its deployment](#a-key-stays-on-its-deployment).
 - It removes fields that Azure OpenAI refuses from the items of a Responses
@@ -2485,6 +2486,21 @@ these actions:
   is spent. The message says which budget is spent and who can raise it,
   without the key's alias. The response keeps its status and the error type
   `budget_exceeded`. Refer to [When a budget runs out](#when-a-budget-runs-out).
+
+The guard removes the parameters that a deployment refuses, and shortens a
+request to a decision model, immediately before LiteLLM calls the deployment.
+It does this for each call, also for a retry or a fallback, by the deployment
+of that call. LiteLLM 1.110.1 gives the filter of the deployments only a copy
+of the request. Before, the guard changed the request in that filter, and with
+LiteLLM 1.110.1 these changes did not reach the deployment. In a local test of
+the AI Gateway image with LiteLLM 1.110.1 and that guard, these requests failed
+with LiteLLM's 400 before a provider call: a reasoning effort for a model that
+does not reason, `temperature: 0` for a reasoning model, and
+`reasoning_effort: none` for an Azure deployment that does not take it. A
+router whose tier does not reason answered from another tier, and a decision
+model got the whole request. The image build calls deployments through
+LiteLLM's router with such parameters. It fails when a parameter that the guard
+removes reaches the call.
 
 When `operatorIntegration` is off, the guard's request fields, its decision
 model rules, its parameter changes, and its error messages apply in the same

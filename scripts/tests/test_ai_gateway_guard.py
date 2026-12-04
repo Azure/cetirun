@@ -692,6 +692,40 @@ class ChangeSet:
         self.refresh_model_info, self.refresh_client = refresh_model_info, refresh_client
 
 
+class CallingRouter(CooldownRouter):
+    """A router shaped like LiteLLM 1.110.1's where a call to a deployment is concerned. It calls the deployment
+    hook of each of LiteLLM's callbacks (litellm, set by the test) with a copy of the call's arguments: the request's,
+    the deployment's litellm_params, its model_info and the metadata with the model name. It continues with what a
+    hook returns, unless uses_the_answer is off. Then it refuses what LiteLLM's own check refuses before a mock
+    response: a reasoning effort for gpt-4o, sampling parameters for gpt-5 unless its effort is none, and an effort of
+    none for gpt-5 on Azure; and it answers with the deployment's mock response."""
+
+    litellm = None
+    uses_the_answer = True
+
+    async def acompletion(self, model, messages, **params):
+        deployment = next(entry for entry in self.deployments.values() if entry["model_name"] == model)
+        kwargs = {"messages": messages, **params, **deployment["litellm_params"],
+                  "model_info": deployment["model_info"],
+                  "metadata": {"model_group": model, "deployment": deployment["litellm_params"]["model"]}}
+        for callback in self.litellm.callbacks:
+            hook = getattr(callback, "async_pre_call_deployment_hook", None)
+            answer = await hook(dict(kwargs), None) if hook is not None else None
+            if answer is not None and self.uses_the_answer:
+                kwargs = answer
+        provider, name = kwargs["model"].split("/", 1)
+        effort = kwargs.get("reasoning_effort")
+        if name == "gpt-4o" and effort is not None:
+            raise ValueError("synthetic UnsupportedParamsError: reasoning_effort")
+        if name == "gpt-5" and provider == "azure" and effort == "none":
+            raise ValueError("synthetic UnsupportedParamsError: reasoning_effort=none")
+        if name == "gpt-5" and effort != "none" and (kwargs.get("temperature") not in (None, 1)
+                                                     or kwargs.get("top_p") is not None):
+            raise ValueError("synthetic UnsupportedParamsError: temperature, top_p")
+        message = types.SimpleNamespace(content=kwargs["mock_response"])
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+
 def provider_deployment(identifier, model):
     return {"model_name": "gpt-6-sol", "litellm_params": {"model": model}, "model_info": {"id": identifier}}
 
@@ -814,6 +848,31 @@ class GuardTest(unittest.TestCase):
         return asyncio.run(self.guard.async_filter_deployments(
             model=model, healthy_deployments=list(deployments), messages=None,
             request_kwargs=request_kwargs))
+
+    def called(self, request, deployment, call_type=None):
+        """The arguments of the call to the deployment after the guard's deployment hook.
+
+        As LiteLLM 1.110.1's router calls a deployment: with the request's arguments, the deployment's
+        litellm_params and its model_info, and the request's metadata with the model name and the deployment's
+        model recorded; for a tier that an auto router chose, the router's name, with the tier's model in the
+        routing decision. The request itself is left as it is: LiteLLM calls the hook with a copy of it.
+        """
+        kwargs = dict(request)
+        kwargs.update(deployment.get("litellm_params") or {})
+        kwargs["model_info"] = dict(deployment.get("model_info") or {})
+        for name in ("metadata", "litellm_metadata"):
+            if not isinstance(kwargs.get(name), dict):
+                continue
+            bucket = kwargs[name] = dict(kwargs[name])
+            decision = bucket.get("routing_decision")
+            if isinstance(decision, dict) and decision.get("router_model_name"):
+                bucket["routing_decision"] = {"routed_model": deployment.get("model_name"), **decision}
+                bucket.setdefault("model_group", decision["router_model_name"])
+            bucket.setdefault("model_group", deployment.get("model_name"))
+            bucket.setdefault("deployment", kwargs["model"])
+        result = asyncio.run(self.guard.async_pre_call_deployment_hook(kwargs, call_type))
+        self.assertIs(result, kwargs)
+        return result
 
     def refused(self, request_kwargs, deployments=(LARGE,), model="large"):
         """The error the filter raised, which must be the refusal."""
@@ -1520,11 +1579,9 @@ class GuardTest(unittest.TestCase):
                            separators=(",", ":"))
         return (self.CONTEXT if context is None else context) - len(asked.encode("utf-8")) - self.RESERVE
 
-    def bounded(self, request, deployments=None):
-        """The request's state after the filter, which keeps every deployment of the decision model."""
-        deployments = [self.decision_deployment()] if deployments is None else deployments
-        self.assertEqual(self.filtered(request, deployments, "decision"), deployments)
-        return request["state"]
+    def bounded(self, request, deployment=None):
+        """The request's state in the call to the decision model, after the guard's deployment hook."""
+        return self.called(request, self.decision_deployment() if deployment is None else deployment)["state"]
 
     def test_a_classifier_request_that_fits_is_left_alone(self):
         state = self.classifier_state(self.ASK, "You are a careful assistant.", ["What changed in the build?"])
@@ -1615,26 +1672,47 @@ class GuardTest(unittest.TestCase):
 
     def test_the_decision_models_stated_context_sets_the_budget(self):
         state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
-        # The smallest stated context of its deployments; values that state none are ignored. However
-        # small the context, a request keeps 1,024 bytes.
-        for stated, context, size in (([8000], 8000, self.budget(context=8000)),
-                                      ([64000, 16000], 16000, self.budget(context=16000)),
-                                      ([12000, None], 12000, self.budget(context=12000)),
-                                      ([None, 0, -5, True, "4096"], 32768, self.budget()),
-                                      ([1000], 1000, 1024)):
+        # The context that the called deployment states; a value that states none is ignored. However small the
+        # context, a request keeps 1,024 bytes.
+        for stated, context, size in ((8000, 8000, self.budget(context=8000)),
+                                      (16000, 16000, self.budget(context=16000)),
+                                      (None, 32768, self.budget()), (0, 32768, self.budget()),
+                                      (-5, 32768, self.budget()), (True, 32768, self.budget()),
+                                      ("4096", 32768, self.budget()), (1000, 1000, 1024)):
             with self.subTest(stated=stated):
-                deployments = []
-                for index, value in enumerate(stated):
-                    deployment = self.decision_deployment()
-                    deployment["model_info"]["id"] = f"decision-{index}"
-                    if value is not None:
-                        deployment["model_info"]["max_input_tokens"] = value
-                    deployments.append(deployment)
+                deployment = self.decision_deployment()
+                if stated is not None:
+                    deployment["model_info"]["max_input_tokens"] = stated
                 with self.assertLogs(LOGGER, "WARNING") as logs:
-                    shortened = self.bounded(self.classifier_request(state), deployments)
+                    shortened = self.bounded(self.classifier_request(state), deployment)
                 self.assertEqual(len(shortened.encode("utf-8")), size)
                 self.assertIn(f"its {context}-token context", logs.output[0])
                 self.assertTrue(shortened.endswith(self.MARKER + self.ASK))
+
+    def test_each_deployment_of_the_decision_model_gets_a_request_for_its_context(self):
+        # Each call is held to the deployment it goes to, also a retry on another deployment.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        sizes = []
+        for index, stated in enumerate((64000, 16000)):
+            deployment = self.decision_deployment()
+            deployment["model_info"].update({"id": f"decision-{index}", "max_input_tokens": stated})
+            with self.assertLogs(LOGGER, "WARNING"):
+                sizes.append(len(self.bounded(request, deployment).encode("utf-8")))
+        self.assertEqual(sizes, [self.budget(context=64000), self.budget(context=16000)])
+        self.assertIs(request["state"], state)
+
+    def test_the_shortened_request_is_logged_under_the_decision_models_name(self):
+        # LiteLLM 1.110.1 sends the router's classifier call with the metadata of the router's request, which
+        # names the router, and records the decision model's name and deployment in the other bucket.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        request["metadata"].update({"model_group": "auto-decision", "deployment": None})
+        request["litellm_metadata"] = {"model_group": "decision", "deployment": "openai/decision"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.bounded(request)
+        self.assertIn("to the decision model decision from", logs.output[0])
+        self.assertNotIn("auto-decision", logs.output[0])
 
     def test_the_questions_count_against_the_budget(self):
         questions = copy.deepcopy(self.JEV_QUESTIONS)
@@ -1665,15 +1743,14 @@ class GuardTest(unittest.TestCase):
         messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": long}]
         request = {"model": "small", "messages": copy.deepcopy(messages), "metadata": dict(classifier)}
         with self.assertNoLogs(LOGGER, "WARNING"):
-            self.assertEqual(self.filtered(request, [SMALL], "small"), [SMALL])
-        self.assertEqual(request, {"model": "small", "messages": messages, "metadata": classifier})
+            self.assertEqual(self.called(request, SMALL)["messages"], messages)
         # Not the Decisions API's state and questions.
         for fields in ({"state": long}, {"state": long, "questions": "tier"}, {"state": [long], "questions": {}}):
             with self.subTest(fields=sorted(fields)):
                 request = {"model": "decision", **copy.deepcopy(fields), "metadata": dict(classifier)}
                 with self.assertNoLogs(LOGGER, "WARNING"):
-                    self.filtered(request, [self.decision_deployment()], "decision")
-                self.assertEqual(request, {"model": "decision", **fields, "metadata": classifier})
+                    call = self.called(request, self.decision_deployment())
+                self.assertEqual({name: call[name] for name in fields}, fields)
 
     def test_shortening_twice_changes_nothing(self):
         state = self.classifier_state("Explain the retry path. " * 2000, "Rules of the deployment. " * 20000,
@@ -1681,11 +1758,22 @@ class GuardTest(unittest.TestCase):
         request = self.classifier_request(state)
         with self.assertLogs(LOGGER, "WARNING"):
             once = self.bounded(request)
+        # A retry or a nested call gets the shortened request again.
         with self.assertNoLogs(LOGGER, "WARNING"):
-            self.assertIs(self.bounded(request), once)
+            self.assertIs(self.bounded({**request, "state": once}), once)
         # The same request shortened afresh comes out the same.
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertEqual(self.bounded(self.classifier_request(state)), once)
+
+    def test_the_filter_leaves_a_classifier_request_to_the_call(self):
+        # LiteLLM 1.110.1 gives the filter a copy of the request: a request it shortened reached the decision
+        # model whole.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        deployment = self.decision_deployment()
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.filtered(request, [deployment], "decision"), [deployment])
+        self.assertIs(request["state"], state)
 
     def test_a_shortened_request_never_exceeds_its_budget(self):
         texts = (self.classifier_state(self.ASK_ZH * 50, self.SYSTEM_ZH * 300, ["\U0001f600" * 200]),
@@ -1703,8 +1791,30 @@ class GuardTest(unittest.TestCase):
 
     # ----- sampling parameters a router's chosen model refuses -----
 
-    def with_gpt5_rule(self, none_effort=()):
-        """LiteLLM's GPT-5 rule, as 1.105.6 states it, for model names; none_effort supports and defaults to none."""
+    @staticmethod
+    def install_rule_module(provider, module, name, rules):
+        """A stand-in for LiteLLM's module of the GPT-5 rules for the provider, under the module's name; the
+        function that restores sys.modules."""
+        names = ("litellm.llms", f"litellm.llms.{provider}", f"litellm.llms.{provider}.chat",
+                 f"litellm.llms.{provider}.chat.{module}")
+        stubs = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
+        stubs[names[-1]] = types.ModuleType(names[-1])
+        setattr(stubs[names[-1]], name, rules)
+        saved = {name: sys.modules.get(name) for name in stubs}
+        sys.modules.update(stubs)
+
+        def restore():
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+        return restore
+
+    def with_gpt5_rule(self, none_effort=(), module="gpt_reasoning_transformation"):
+        """LiteLLM's GPT-5 rule, as 1.105.6 states it, for model names; none_effort supports and defaults to none.
+        LiteLLM 1.110.1 keeps it in gpt_reasoning_transformation, earlier releases in gpt_5_transformation."""
 
         class OpenAIGPT5Config:
             @classmethod
@@ -1719,21 +1829,7 @@ class GuardTest(unittest.TestCase):
             def effort_resolves_to_none(cls, model, effort):
                 return effort == "none" if effort is not None else model in none_effort
 
-        names = ("litellm.llms", "litellm.llms.openai", "litellm.llms.openai.chat",
-                 "litellm.llms.openai.chat.gpt_5_transformation")
-        stubs = {name: types.ModuleType(name) for name in names}
-        stubs[names[-1]].OpenAIGPT5Config = OpenAIGPT5Config
-        saved = {name: sys.modules.get(name) for name in stubs}
-        sys.modules.update(stubs)
-
-        def restore():
-            for name, previous in saved.items():
-                if previous is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = previous
-
-        self.addCleanup(restore)
+        self.addCleanup(self.install_rule_module("openai", module, "OpenAIGPT5Config", OpenAIGPT5Config))
 
     @staticmethod
     def model_deployment(name, model, base_model=None):
@@ -1753,17 +1849,16 @@ class GuardTest(unittest.TestCase):
         # A Copilot route behind the Gateway: the proxy applies the same rule.
         copilot = self.model_deployment("gpt-6-sol", "litellm_proxy/gpt-6-sol")
         for bucket in ("metadata", "litellm_metadata"):
-            for tier, deployments in (("gpt-5.6-terra", [azure]), ("gpt-6-sol", [copilot])):
-                with self.subTest(bucket=bucket, tier=tier):
+            for deployment in (azure, copilot):
+                with self.subTest(bucket=bucket, tier=deployment["litellm_params"]["model"]):
                     request = self.routed(bucket=bucket, temperature=0, top_p=0.5, logprobs=True, top_logprobs=2,
                                           max_tokens=16)
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        kept = self.filtered(request, deployments, tier)
-                    self.assertEqual(kept, deployments)
+                        call = self.called(request, deployment)
                     for name in ("temperature", "top_p", "logprobs", "top_logprobs"):
-                        self.assertNotIn(name, request)
-                    self.assertEqual(request["max_tokens"], 16)
-                    self.assertIn("auto", logs.output[0])
+                        self.assertNotIn(name, call)
+                    self.assertEqual(call["max_tokens"], 16)
+                    self.assertIn(f"the router auto sent to {deployment['model_name']}", logs.output[0])
 
     def test_temperature_one_and_models_that_take_sampling_stay(self):
         self.with_gpt5_rule(none_effort=("gpt-5.4-nano",))
@@ -1773,34 +1868,31 @@ class GuardTest(unittest.TestCase):
         # Defaults to effort none: LiteLLM accepts any temperature.
         none_default = self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano")
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        for deployments, params in (([plain], {"temperature": 0, "top_p": 0.5}), ([named], {"temperature": 0}),
-                                    ([none_default], {"temperature": 0}), ([terra], {"temperature": 1}),
-                                    ([terra], {"temperature": None})):
-            with self.subTest(deployments=deployments[0]["model_name"], params=params):
-                request = self.routed(**params)
-                self.filtered(request, deployments, deployments[0]["model_name"])
+        for deployment, params in ((plain, {"temperature": 0, "top_p": 0.5}), (named, {"temperature": 0}),
+                                   (none_default, {"temperature": 0}), (terra, {"temperature": 1}),
+                                   (terra, {"temperature": None})):
+            with self.subTest(deployment=deployment["model_name"], params=params):
+                call = self.called(self.routed(**params), deployment)
                 for name, value in params.items():
-                    self.assertEqual(request[name], value)
+                    self.assertEqual(call[name], value)
 
     def test_an_effort_of_none_keeps_sampling(self):
         self.with_gpt5_rule(none_effort=("gpt-5.6-terra",))
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
         for effort in ({"reasoning_effort": "none"}, {"reasoning_effort": {"effort": "none"}}, {"reasoning": {"effort": "none"}}):
             with self.subTest(effort=effort):
-                request = self.routed(temperature=0, **effort)
-                self.filtered(request, [terra], "gpt-5.6-terra")
-                self.assertEqual(request["temperature"], 0)
-        request = self.routed(temperature=0, reasoning={"effort": "high"})
-        self.filtered(request, [terra], "gpt-5.6-terra")
-        self.assertNotIn("temperature", request)
+                self.assertEqual(self.called(self.routed(temperature=0, **effort), terra)["temperature"], 0)
+        self.assertNotIn("temperature", self.called(self.routed(temperature=0, reasoning={"effort": "high"}), terra))
 
-    def test_one_deployment_that_refuses_is_enough(self):
-        # Which deployment serves the request is chosen after this.
+    def test_each_deployment_of_a_name_keeps_the_sampling_parameters_it_takes(self):
+        # Each call is judged by the deployment it goes to. Before LiteLLM 1.110.1, the filter removed them from
+        # the request when any deployment of the name refused them.
         self.with_gpt5_rule()
-        deployments = [self.model_deployment("mixed", "openai/gpt-4.1"), self.model_deployment("mixed", "azure/gpt-6-sol")]
         request = self.routed(temperature=0.2)
-        self.filtered(request, deployments, "mixed")
-        self.assertNotIn("temperature", request)
+        plain = self.called(request, self.model_deployment("mixed", "openai/gpt-4.1"))
+        self.assertEqual(plain["temperature"], 0.2)
+        self.assertNotIn("temperature", self.called(request, self.model_deployment("mixed", "azure/gpt-6-sol")))
+        self.assertEqual(request["temperature"], 0.2)
 
     def test_a_model_asked_for_by_name_gets_no_sampling_parameters_it_refuses(self):
         # Measured on the e2e cluster: Hermes sends side tasks such as titles
@@ -1809,29 +1901,47 @@ class GuardTest(unittest.TestCase):
         self.with_gpt5_rule()
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
         copilot = self.model_deployment("gpt-6-sol", "litellm_proxy/gpt-6-sol")
-        for deployments, model in (([terra], "gpt-5.6-terra"), ([copilot], "gpt-6-sol")):
+        for deployment in (terra, copilot):
+            model = deployment["model_name"]
             for request in ({"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "temperature": 0, "top_p": 0.5},
-                            # The router's own selection, before it picks a tier.
+                            # A routing decision that names the model as its own router.
                             self.routed(router=model, temperature=0, top_p=0.5),
                             {"metadata": {"routing_decision": None}, "temperature": 0, "top_p": 0.5},
+                            # Without metadata, the call is named by the deployment's model.
                             {"temperature": 0, "top_p": 0.5}):
                 with self.subTest(model=model, request=request):
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        self.filtered(request, deployments, model)
-                    self.assertNotIn("temperature", request)
-                    self.assertNotIn("top_p", request)
-                    self.assertIn(f"for {model}", logs.output[0])
+                        call = self.called(request, deployment)
+                    self.assertNotIn("temperature", call)
+                    self.assertNotIn("top_p", call)
+                    named = model if "metadata" in request else deployment["litellm_params"]["model"]
+                    self.assertIn(f"for {named},", logs.output[0])
 
     def test_a_model_asked_for_by_name_that_takes_sampling_keeps_it(self):
         self.with_gpt5_rule(none_effort=("gpt-5.4-nano",))
         for deployment in (self.model_deployment("gpt-4.1", "azure/gpt-4.1"),
                            self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano")):
-            request = {"temperature": 0, "top_p": 0.5}
-            self.filtered(request, [deployment], deployment["model_name"])
-            self.assertEqual(request, {"temperature": 0, "top_p": 0.5})
+            call = self.called({"temperature": 0, "top_p": 0.5}, deployment)
+            self.assertEqual((call["temperature"], call["top_p"]), (0, 0.5))
+
+    def test_litellms_earlier_module_name_still_applies(self):
+        # LiteLLM 1.110.1 moved the rules of the series from gpt_5_transformation to
+        # gpt_reasoning_transformation, and the guard, which imported the earlier name only, applied none of them.
+        terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
+        self.with_gpt5_rule(module="gpt_5_transformation")
+        self.with_azure_gpt5_rule(module="gpt_5_transformation")
+        call = self.called(self.routed(temperature=0, reasoning_effort="none"), terra)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertNotIn("temperature", call)
+        # With both names, the later one decides: here it takes none, and sampling with it.
+        self.with_gpt5_rule(none_effort=("gpt-5.6-terra",))
+        self.with_azure_gpt5_rule(none_effort=("gpt-5.6-terra",))
+        call = self.called(self.routed(temperature=0, reasoning_effort="none"), terra)
+        self.assertEqual((call["reasoning_effort"], call["temperature"]), ("none", 0))
+
     # ----- a reasoning effort of none that an Azure deployment refuses -----
 
-    def with_azure_gpt5_rule(self, none_effort=()):
+    def with_azure_gpt5_rule(self, none_effort=(), module="gpt_reasoning_transformation"):
         """LiteLLM's Azure GPT-5 rule, as 1.105.6 states it; none_effort lists the models marked as taking none."""
 
         class AzureOpenAIGPT5Config:
@@ -1843,22 +1953,7 @@ class GuardTest(unittest.TestCase):
             def _supports_reasoning_effort_level(cls, model, level):
                 return level == "none" and model in none_effort
 
-        names = ("litellm.llms", "litellm.llms.azure", "litellm.llms.azure.chat",
-                 "litellm.llms.azure.chat.gpt_5_transformation")
-        stubs = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
-        stubs[names[-1]] = types.ModuleType(names[-1])
-        stubs[names[-1]].AzureOpenAIGPT5Config = AzureOpenAIGPT5Config
-        saved = {name: sys.modules.get(name) for name in stubs}
-        sys.modules.update(stubs)
-
-        def restore():
-            for name, previous in saved.items():
-                if previous is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = previous
-
-        self.addCleanup(restore)
+        self.addCleanup(self.install_rule_module("azure", module, "AzureOpenAIGPT5Config", AzureOpenAIGPT5Config))
 
     def test_an_azure_model_that_refuses_no_reasoning_gets_the_request_without_it(self):
         # Measured on the e2e cluster: Hermes sends side tasks with
@@ -1873,12 +1968,11 @@ class GuardTest(unittest.TestCase):
                              "temperature": 0, "max_tokens": 16}):
                 with self.subTest(effort=effort, routed="routing_decision" in request["metadata"]):
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        kept = self.filtered(request, [astra], "gpt-6-astra")
-                    self.assertEqual(kept, [astra])
+                        call = self.called(request, astra)
                     # Without the effort the model reasons, so temperature goes too.
-                    self.assertNotIn("reasoning_effort", request)
-                    self.assertNotIn("temperature", request)
-                    self.assertEqual(request["max_tokens"], 16)
+                    self.assertNotIn("reasoning_effort", call)
+                    self.assertNotIn("temperature", call)
+                    self.assertEqual(call["max_tokens"], 16)
                     self.assertIn("reasoning_effort none", logs.output[0])
 
     def test_no_reasoning_stays_where_it_is_taken(self):
@@ -1893,28 +1987,22 @@ class GuardTest(unittest.TestCase):
                            # Not of the series LiteLLM applies the rule to.
                            self.model_deployment("gpt-4.1", "azure/gpt-4.1")):
             with self.subTest(deployment=deployment["litellm_params"]["model"]):
-                request = self.routed(reasoning_effort="none")
-                self.filtered(request, [deployment], deployment["model_name"])
-                self.assertEqual(request["reasoning_effort"], "none")
+                self.assertEqual(self.called(self.routed(reasoning_effort="none"), deployment)["reasoning_effort"], "none")
         astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
         for effort in ("low", {"effort": "high"}, None):
             with self.subTest(effort=effort):
-                request = self.routed(reasoning_effort=effort)
-                self.filtered(request, [astra], "gpt-6-astra")
-                self.assertEqual(request["reasoning_effort"], effort)
+                self.assertEqual(self.called(self.routed(reasoning_effort=effort), astra)["reasoning_effort"], effort)
 
-    def test_one_azure_deployment_that_refuses_no_reasoning_is_enough(self):
+    def test_each_deployment_of_a_name_keeps_an_effort_of_none_it_takes(self):
         self.with_azure_gpt5_rule()
-        deployments = [self.model_deployment("gpt-6-astra", "litellm_proxy/gpt-6-astra"),
-                       self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")]
         request = self.routed(reasoning_effort="none")
-        self.filtered(request, deployments, "gpt-6-astra")
-        self.assertNotIn("reasoning_effort", request)
+        copilot = self.called(request, self.model_deployment("gpt-6-astra", "litellm_proxy/gpt-6-astra"))
+        self.assertEqual(copilot["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", self.called(request, self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")))
+
     def test_without_litellms_rule_nothing_is_removed(self):
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        request = self.routed(temperature=0)
-        self.filtered(request, [terra], "gpt-5.6-terra")
-        self.assertEqual(request["temperature"], 0)
+        self.assertEqual(self.called(self.routed(temperature=0, reasoning_effort="none"), terra)["temperature"], 0)
 
     # ----- reasoning parameters for models that do not reason -----
 
@@ -1963,10 +2051,9 @@ class GuardTest(unittest.TestCase):
             with self.subTest(bucket=bucket):
                 request = self.routed(bucket=bucket, reasoning_effort="high", max_tokens=16)
                 with self.assertLogs(LOGGER, level="WARNING") as logs:
-                    kept = self.filtered(request, [mini], "gpt-4.1-mini")
-                self.assertEqual(kept, [mini])
-                self.assertNotIn("reasoning_effort", request)
-                self.assertEqual(request["max_tokens"], 16)
+                    call = self.called(request, mini)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual(call["max_tokens"], 16)
                 self.assertIn("removed reasoning_effort", logs.output[0])
                 self.assertIn("the router auto sent to gpt-4.1-mini", logs.output[0])
         self.assertIn(("gpt-4.1-mini", "azure", None), calls)
@@ -1977,17 +2064,17 @@ class GuardTest(unittest.TestCase):
         request = self.routed(bucket="litellm_metadata", reasoning={"effort": "medium", "summary": "auto"},
                               input=[{"role": "user", "content": "hi"}])
         with self.assertLogs(LOGGER, level="WARNING"):
-            self.filtered(request, [mini], "gpt-4.1-mini")
-        self.assertNotIn("reasoning", request)
-        self.assertEqual(request["input"], [{"role": "user", "content": "hi"}])
+            call = self.called(request, mini, "aresponses")
+        self.assertNotIn("reasoning", call)
+        self.assertEqual(call["input"], [{"role": "user", "content": "hi"}])
 
     def test_a_model_asked_for_by_name_that_does_not_reason_gets_no_reasoning_effort(self):
         self.with_supported_params()
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
         request = {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "reasoning_effort": "low"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
-            self.filtered(request, [mini], "gpt-4.1-mini")
-        self.assertNotIn("reasoning_effort", request)
+            call = self.called(request, mini)
+        self.assertNotIn("reasoning_effort", call)
         self.assertIn("for gpt-4.1-mini", logs.output[0])
 
     def test_reasoning_stays_where_litellm_knows_it_is_taken_or_cannot_tell(self):
@@ -2004,24 +2091,22 @@ class GuardTest(unittest.TestCase):
                 self.model_deployment("mystery", "azure/mystery"),
                 self.model_deployment("broken", "azure/broken")):
             with self.subTest(deployment=deployment["litellm_params"]):
-                request = self.routed(reasoning_effort="high", reasoning={"effort": "high"})
-                self.filtered(request, [deployment], deployment["model_name"])
-                self.assertEqual(request["reasoning_effort"], "high")
-                self.assertEqual(request["reasoning"], {"effort": "high"})
+                call = self.called(self.routed(reasoning_effort="high", reasoning={"effort": "high"}), deployment)
+                self.assertEqual(call["reasoning_effort"], "high")
+                self.assertEqual(call["reasoning"], {"effort": "high"})
         self.assertIn(("enterprise", "azure", "gpt-5"), calls)
         self.assertFalse([call for call in calls if call[1] in ("litellm_proxy", "github_copilot")])
 
-    def test_one_deployment_that_reasons_keeps_the_effort(self):
-        # The deployment that reasons may serve the request.
+    def test_each_deployment_of_a_name_keeps_the_effort_if_it_reasons(self):
+        # Each call is judged by the deployment it goes to. Before LiteLLM 1.110.1, the filter kept the effort
+        # when any deployment of the name reasoned, and a call to one that did not failed with LiteLLM's 400.
         self.with_supported_params(reasoning=("gpt-5",))
-        deployments = [self.model_deployment("mixed", "azure/gpt-4.1-mini"), self.model_deployment("mixed", "azure/gpt-5")]
         request = self.routed(reasoning_effort="high")
-        self.filtered(request, deployments, "mixed")
-        self.assertEqual(request["reasoning_effort"], "high")
-        deployments = [self.model_deployment("mixed", "azure/gpt-4.1-mini"),
-                       self.model_deployment("mixed", "litellm_proxy/gpt-4.1-mini")]
-        request = self.routed(reasoning_effort="high")
-        self.filtered(request, deployments, "mixed")
+        for deployment, kept in ((self.model_deployment("mixed", "azure/gpt-5"), True),
+                                 (self.model_deployment("mixed", "litellm_proxy/gpt-4.1-mini"), True),
+                                 (self.model_deployment("mixed", "azure/gpt-4.1-mini"), False)):
+            with self.subTest(deployment=deployment["litellm_params"]["model"]):
+                self.assertEqual("reasoning_effort" in self.called(request, deployment), kept)
         self.assertEqual(request["reasoning_effort"], "high")
 
     def test_an_effort_of_none_goes_from_a_model_that_does_not_reason(self):
@@ -2030,19 +2115,37 @@ class GuardTest(unittest.TestCase):
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
         for effort in ("none", {"effort": "none"}):
             with self.subTest(effort=effort):
-                request = self.routed(reasoning_effort=effort, temperature=0)
                 with self.assertLogs(LOGGER, level="WARNING") as logs:
-                    self.filtered(request, [mini], "gpt-4.1-mini")
-                self.assertNotIn("reasoning_effort", request)
-                self.assertEqual(request["temperature"], 0)
+                    call = self.called(self.routed(reasoning_effort=effort, temperature=0), mini)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual(call["temperature"], 0)
                 self.assertEqual(len(logs.output), 1)
 
     def test_without_reasoning_parameters_nothing_is_looked_up(self):
         calls = self.with_supported_params()
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
-        request = self.routed(max_tokens=16)
-        self.filtered(request, [mini], "gpt-4.1-mini")
+        self.called(self.routed(max_tokens=16), mini)
         self.assertEqual(calls, [])
+
+    def test_the_filter_leaves_the_parameters_to_the_call(self):
+        # LiteLLM 1.110.1 gives the filter a copy of the request: a parameter that it removed reached the
+        # deployment. The filter now changes none of them, and logs none.
+        self.with_supported_params()
+        self.with_gpt5_rule()
+        self.with_azure_gpt5_rule()
+        for deployment, params in ((self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini"), {"reasoning_effort": "high"}),
+                                   (self.model_deployment("gpt-6-sol", "azure/gpt-6-sol"), {"temperature": 0}),
+                                   (self.model_deployment("gpt-6-astra", "azure/gpt-6-astra"), {"reasoning_effort": "none"})):
+            with self.subTest(deployment=deployment["model_name"]):
+                request = self.routed(**params)
+                with self.assertNoLogs(LOGGER, level="WARNING"):
+                    self.assertEqual(self.filtered(request, [deployment], deployment["model_name"]), [deployment])
+                self.assertEqual({name: request[name] for name in params}, params)
+
+    def test_a_call_without_a_model_is_left_alone(self):
+        for kwargs in ({"reasoning_effort": "high", "temperature": 0}, {"model": None}, {"model": ""}, None, []):
+            with self.subTest(kwargs=kwargs), self.assertNoLogs(LOGGER, level="WARNING"):
+                self.assertIsNone(asyncio.run(self.guard.async_pre_call_deployment_hook(kwargs, None)))
 
     # ----- encrypted reasoning without the Gateway's mark -----
 
@@ -2308,16 +2411,20 @@ class GuardTest(unittest.TestCase):
         self.install_listing(proxy_loaded=True, deployed_argument=True)
         self.install_savings()
         self.install_responses_utils()
-        self.install_router_modules()
+        self.install_router_modules(self.calling_router())
         self.install_answer_modules()
         self.install_upstream_info()
         self.install_catalog()
+        self.with_supported_params(reasoning=("gpt-5",))
+        self.with_gpt5_rule()
+        self.with_azure_gpt5_rule()
         for install in (self.module.install_mark_form, self.module.install_router_alias_listing,
                         self.module.install_savings_provider_lookup):
             self.assertTrue(install())
         self.assertEqual(self.module.exercise_patches(),
                          {**dict.fromkeys(self.module.PATCHED, True), "credentials_cooldown": True,
-                          "credentials_answer": True, "table_limits": True})
+                          "credentials_answer": True, "table_limits": True, "reasoning_rules": True,
+                          "call_changes": True})
 
     def test_the_build_check_keeps_the_exercises_out_of_the_log(self):
         # The exercises fail requests and a credential on purpose: neither the guard's log lines nor LiteLLM's show
@@ -2785,6 +2892,50 @@ class GuardTest(unittest.TestCase):
 
         self.install_router_modules(Router)
         self.assertIs(self.module.exercise_credentials_cooldown(), False)
+
+    # ----- what the guard removes from a call, through LiteLLM's router -----
+
+    def calling_router(self, uses_the_answer=True):
+        """CallingRouter with the callbacks of the guard's LiteLLM, which do not include the guard."""
+        if not hasattr(self.module.litellm, "callbacks"):
+            self.module.litellm.callbacks = []
+            self.addCleanup(delattr, self.module.litellm, "callbacks")
+        return type("Router", (CallingRouter,), {"litellm": self.module.litellm, "uses_the_answer": uses_the_answer})
+
+    def with_litellms_rules(self):
+        self.with_supported_params(reasoning=("gpt-5",))
+        self.with_gpt5_rule()
+        self.with_azure_gpt5_rule()
+
+    def test_the_build_calls_each_deployment_without_what_the_guard_removed(self):
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        callbacks = self.module.litellm.callbacks
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), True)
+        self.assertEqual(len(logs.output), 4)
+        # The guard is LiteLLM's callback for the exercise only.
+        self.assertIs(self.module.litellm.callbacks, callbacks)
+        self.assertNotIn(self.module.handler, callbacks)
+
+    def test_a_litellm_that_calls_a_deployment_without_the_hooks_answer_fails_the_build(self):
+        # As LiteLLM 1.110.1 does with what async_filter_deployments changes: it gets a copy of the request.
+        self.install_router_modules(self.calling_router(uses_the_answer=False))
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+        self.assertNotIn(self.module.handler, self.module.litellm.callbacks)
+
+    def test_the_build_needs_litellms_rules_for_both_providers(self):
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_gpt5_rule()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # The earlier name of the module, as LiteLLM before 1.110.1 has it.
+        self.with_azure_gpt5_rule(module="gpt_5_transformation")
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Rules that take an effort of none for gpt-5 are not LiteLLM's: the later name decides.
+        self.with_azure_gpt5_rule(none_effort=("gpt-5",))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
 
     # ----- how the proxy answers the refusal of the Gateway's credentials -----
 

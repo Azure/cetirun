@@ -217,6 +217,17 @@ request with 400 unless the reasoning effort resolves to none. Hermes sends its
 side tasks, such as a conversation title, with temperature 0 to the model the
 user chose or to auto; with a reasoning model each failed, out of the user's
 sight. LiteLLM's own rule decides, read from LiteLLM, and each change is logged.
+
+The parameters that a deployment refuses are removed just before LiteLLM calls
+it, for each call, a retry or a fallback too, by that deployment alone: under a
+model name whose deployments differ, a call keeps a parameter that its own
+deployment takes. A deployment that does not reason loses the reasoning
+parameters, by LiteLLM's own list of the parameters the model takes, and an
+Azure deployment of the GPT-5 or GPT-6 series loses a reasoning effort of none
+when LiteLLM's price table does not mark its model as taking it. A router's
+call to a decision model is shortened there too. LiteLLM 1.110.1 gives the
+filter of the deployments a copy of the request: what the guard removed there
+still reached the deployment, and LiteLLM refused the request with 400.
 """
 
 import asyncio
@@ -347,9 +358,16 @@ PROVIDER_LOGIC_MODULE = "litellm.litellm_core_utils.get_llm_provider_logic"
 # its reasoning effort is none; LiteLLM refuses the request (400) otherwise,
 # temperature only when it is not 1.
 SAMPLING_PARAMETERS = ("temperature", "top_p", "logprobs", "top_logprobs")
+# LiteLLM's modules with its rules for the GPT-5 and GPT-6 series, for OpenAI
+# and for Azure: the name LiteLLM 1.110.1 gives them, then the earlier name.
+REASONING_RULE_MODULES = ("gpt_reasoning_transformation", "gpt_5_transformation")
 # Where an auto router records its choice on a request, with its own name.
 ROUTING_DECISION = "routing_decision"
 ROUTER_NAME = "router_model_name"
+# The model of the tier that the router chose, in its routing decision, and the
+# model name that the router records for each call.
+ROUTED_MODEL = "routed_model"
+MODEL_GROUP = "model_group"
 # The modes of a model Agents can hold a conversation with; a deployment without one counts.
 CHAT_MODES = (None, "", "chat", "completion", "responses")
 
@@ -1561,12 +1579,59 @@ def exercise_credentials_answer():
             and error.get("message") == answer.detail and response.headers.get("x-should-retry") == "false")
 
 
+def exercise_reasoning_rules():
+    """Whether the guard finds LiteLLM's rules for the GPT-5 and GPT-6 series, for OpenAI and for Azure, and they
+    answer for gpt-5 as LiteLLM's own check does: it reasons, so it takes no sampling parameters, and it takes no
+    reasoning effort of none."""
+    return (reasoning_rules("openai", "OpenAIGPT5Config") is not None
+            and reasoning_rules("azure", "AzureOpenAIGPT5Config") is not None
+            and refuses_sampling("gpt-5", None)
+            and refuses_no_reasoning({"litellm_params": {"model": "azure/gpt-5"}}))
+
+
+def exercise_call_changes():
+    """Whether what the guard removes from a call to a deployment stays out of the call, which LiteLLM's router
+    makes as it does for the proxy. LiteLLM's own check refuses each of these calls (UnsupportedParamsError)
+    before it answers with the deployment's mock response, so a call answers only when LiteLLM called the guard's
+    deployment hook with the deployment and called the deployment with what the hook returned. With LiteLLM
+    1.110.1, async_filter_deployments gets a copy of the request, and what the guard removed there reached the
+    call."""
+
+    def deployment(name, model, **params):
+        return {"model_name": name, "model_info": {"id": name},
+                "litellm_params": {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
+                                   "mock_response": EXERCISE_CONTENT, **params}}
+
+    calls = ((deployment(f"{EXERCISE_MODEL}-no-reasoning", "openai/gpt-4o"), {"reasoning_effort": "low"}),
+             (deployment(f"{EXERCISE_MODEL}-reasoning", "openai/gpt-5"), {"temperature": 0, "top_p": 0.5}),
+             (deployment(f"{EXERCISE_MODEL}-azure", "azure/gpt-5", api_version="2025-04-01-preview"),
+              {"reasoning_effort": "none", "temperature": 0}))
+    router = importlib.import_module(ROUTER_MODULE).Router(model_list=[target for target, _ in calls])
+
+    async def answers():
+        found = []
+        for target, params in calls:
+            response = await router.acompletion(
+                model=target["model_name"], messages=[{"role": "user", "content": EXERCISE_MODEL}], **params)
+            found.append(response.choices[0].message.content)
+        return found
+
+    callbacks = litellm.callbacks
+    litellm.callbacks = callbacks if handler in callbacks else [*callbacks, handler]
+    try:
+        return asyncio.run(answers()) == [EXERCISE_CONTENT] * len(calls)
+    finally:
+        litellm.callbacks = callbacks
+
+
 def exercise_patches():
-    """Each replaced LiteLLM function, called the way LiteLLM calls it, and the router's records that the
-    failure hook reads: True for what works, False or the error otherwise. The image build requires True for
-    each, so a LiteLLM upgrade that calls such a function by another name or with other arguments, or keeps
-    those records otherwise, fails the build. Without this check, LiteLLM 1.108.3 failed every
-    GET /v1/models with 500 and wrote LiteLLM's form of the mark again.
+    """Each replaced LiteLLM function, called the way LiteLLM calls it, the router's records that the failure hook
+    reads, and LiteLLM's rules and hook that the guard's changes to a call depend on: True for what works, False or
+    the error otherwise. The image build requires True for each, so a LiteLLM upgrade that calls such a function by
+    another name or with other arguments, keeps those records otherwise, or no longer takes the guard's changes to
+    a call, fails the build. Without this check, LiteLLM 1.108.3 failed every GET /v1/models with 500 and wrote
+    LiteLLM's form of the mark again, and with LiteLLM 1.110.1 the parameters that the guard removed reached the
+    provider.
     """
     exercises = {
         "mark_form": exercise_mark_form,
@@ -1577,6 +1642,8 @@ def exercise_patches():
         "credentials_answer": exercise_credentials_answer,
         "kept_upstream_limits": exercise_kept_upstream_limits,
         "table_limits": exercise_table_limits,
+        "reasoning_rules": exercise_reasoning_rules,
+        "call_changes": exercise_call_changes,
     }
     results = {}
     # The exercises fail requests and a credential on purpose; their log lines, and LiteLLM's, would read as failures
@@ -1771,6 +1838,21 @@ def requested_effort(request_kwargs):
     return effort if isinstance(effort, str) else None
 
 
+def reasoning_rules(provider, name):
+    """LiteLLM's class with its rules for the GPT-5 and GPT-6 series, for the provider (openai or azure), or None.
+
+    LiteLLM 1.110.1 renamed the module that holds these classes. The guard imported the earlier name only, the
+    import failed, and the rules that read the classes no longer applied. The image build check requires both
+    classes.
+    """
+    for module in REASONING_RULE_MODULES:
+        try:
+            return getattr(importlib.import_module(f"litellm.llms.{provider}.chat.{module}"), name)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def refuses_sampling(name, effort):
     """Whether LiteLLM refuses sampling parameters for the model name at the reasoning effort.
 
@@ -1778,31 +1860,26 @@ def refuses_sampling(name, effort):
     no top_p or logprobs, unless the effort, asked for or the model's default,
     resolves to none.
     """
-    try:
-        from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
-    except Exception:  # noqa: BLE001
+    rules = reasoning_rules("openai", "OpenAIGPT5Config")
+    if rules is None:
         return False
     try:
-        if not OpenAIGPT5Config.is_model_gpt_5_model(name):
+        if not rules.is_model_gpt_5_model(name):
             return False
-        return not (OpenAIGPT5Config._supports_reasoning_effort_level(name, "none")
-                    and OpenAIGPT5Config.effort_resolves_to_none(name, effort))
+        return not (rules._supports_reasoning_effort_level(name, "none")
+                    and rules.effort_resolves_to_none(name, effort))
     except Exception:  # noqa: BLE001
         return True
 
 
-def strip_sampling(request_kwargs, deployments):
-    """Remove the sampling parameters the requested or routed model refuses, in place; the names removed.
-
-    Removed when any of the deployments refuses them: which one serves the
-    request is chosen later, and the others accept the request without them.
-    """
+def strip_sampling(request_kwargs, deployment):
+    """Remove the sampling parameters that the deployment's model refuses, in place; the names removed."""
     present = [name for name in SAMPLING_PARAMETERS
                if request_kwargs.get(name) is not None and not (name == "temperature" and request_kwargs[name] == 1)]
     if not present:
         return []
     effort = requested_effort(request_kwargs)
-    if not any(refuses_sampling(name, effort) for deployment in deployments for name in deployment_model_names(deployment)):
+    if not any(refuses_sampling(name, effort) for name in deployment_model_names(deployment)):
         return []
     for name in present:
         request_kwargs.pop(name, None)
@@ -1826,26 +1903,24 @@ def refuses_no_reasoning(deployment):
     info = deployment.get("model_info")
     base = params.get("base_model") or (info.get("base_model") if isinstance(info, dict) else None)
     name = base if isinstance(base, str) and base else model[len("azure/"):]
-    try:
-        from litellm.llms.azure.chat.gpt_5_transformation import AzureOpenAIGPT5Config
-    except Exception:  # noqa: BLE001
+    rules = reasoning_rules("azure", "AzureOpenAIGPT5Config")
+    if rules is None:
         return False
     try:
-        return bool(AzureOpenAIGPT5Config.is_model_gpt_5_model(name)) and not AzureOpenAIGPT5Config._supports_reasoning_effort_level(name, "none")
+        return bool(rules.is_model_gpt_5_model(name)) and not rules._supports_reasoning_effort_level(name, "none")
     except Exception:  # noqa: BLE001
         return True
 
 
-def strip_refused_no_reasoning(request_kwargs, deployments):
-    """Remove a reasoning effort of none that a deployment refuses, in place; whether it was removed.
+def strip_refused_no_reasoning(request_kwargs, deployment):
+    """Remove a reasoning effort of none that the deployment refuses, in place; whether it was removed.
 
     The same as LiteLLM's drop_params would do for this one parameter: the model
-    then reasons at its default effort. Removed when any of the deployments
-    refuses it, as for the sampling parameters.
+    then reasons at its default effort.
     """
     effort = request_kwargs.get("reasoning_effort")
     level = effort.get("effort") if isinstance(effort, dict) else effort
-    if level != "none" or not any(refuses_no_reasoning(deployment) for deployment in deployments):
+    if level != "none" or not refuses_no_reasoning(deployment):
         return False
     request_kwargs.pop("reasoning_effort", None)
     return True
@@ -1904,21 +1979,56 @@ def refuses_reasoning(deployment):
     return isinstance(supported, (list, tuple)) and "reasoning_effort" not in supported
 
 
-def strip_refused_reasoning(request_kwargs, deployments):
-    """Remove the reasoning parameters that every deployment refuses, in place; the names removed.
+def strip_refused_reasoning(request_kwargs, deployment):
+    """Remove the reasoning parameters that the deployment refuses, in place; the names removed.
 
     reasoning_effort in the Chat Completions form, and the reasoning object in
-    the Responses API form. Removed only when all of the deployments refuse
-    them: when one of them reasons, it may serve the request, and it then keeps
-    the effort that the client asked for. This is what LiteLLM's drop_params
-    does for these parameters, without the other parameters drop_params drops.
+    the Responses API form. This is what LiteLLM's drop_params does for these
+    parameters, without the other parameters drop_params drops.
     """
     present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None]
-    if not present or not deployments or not all(map(refuses_reasoning, deployments)):
+    if not present or not refuses_reasoning(deployment):
         return []
     for name in present:
         request_kwargs.pop(name, None)
     return present
+
+
+def called_deployment(kwargs):
+    """The deployment that LiteLLM is about to call, from the arguments of the call, or None without a model.
+
+    The router calls a deployment with its litellm_params as arguments, and its model_info.
+    """
+    model = kwargs.get("model") if isinstance(kwargs, dict) else None
+    if not isinstance(model, str) or not model:
+        return None
+    params = {"model": model}
+    for name in ("custom_llm_provider", "base_model"):
+        value = kwargs.get(name)
+        if isinstance(value, str) and value:
+            params[name] = value
+    info = kwargs.get("model_info")
+    return {"litellm_params": params, "model_info": info if isinstance(info, dict) else {}}
+
+
+def called_model(kwargs):
+    """The model name of the call, for the guard's log.
+
+    The tier that an auto router chose, by its routing decision; else the model name that the router records for
+    the call; else the deployment's model. A router's classifier call to a decision model carries the metadata of
+    the router's request too, with the router's name, after the bucket in which the router records the call.
+    """
+    buckets = [bucket for name in METADATA_BUCKETS if isinstance(bucket := kwargs.get(name), dict)]
+    for bucket in buckets:
+        decision = bucket.get(ROUTING_DECISION)
+        routed = decision.get(ROUTED_MODEL) if isinstance(decision, dict) else None
+        if isinstance(routed, str) and routed:
+            return routed
+    for bucket in buckets:
+        group = bucket.get(MODEL_GROUP)
+        if isinstance(group, str) and group:
+            return group
+    return kwargs.get("model")
 
 
 def access_groups(deployment):
@@ -2038,16 +2148,14 @@ def evaluation_only(deployment):
     return isinstance(info, dict) and info.get("mode") == "evaluation"
 
 
-def decision_context(deployments):
-    """The decision model's context in tokens: the smallest model_info.max_input_tokens its deployments
-    state, or Microsoft-Decision-1's when none states one."""
-    sizes = []
-    for deployment in deployments:
-        info = deployment.get("model_info") if isinstance(deployment, dict) else None
-        size = info.get("max_input_tokens") if isinstance(info, dict) else None
-        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
-            sizes.append(size)
-    return min(sizes) if sizes else DECISION_CONTEXT_TOKENS
+def decision_context(deployment):
+    """The decision model's context in tokens: the deployment's model_info.max_input_tokens, or
+    Microsoft-Decision-1's when it states none."""
+    info = deployment.get("model_info") if isinstance(deployment, dict) else None
+    size = info.get("max_input_tokens") if isinstance(info, dict) else None
+    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+        return size
+    return DECISION_CONTEXT_TOKENS
 
 
 def utf8_size(text):
@@ -2118,10 +2226,10 @@ def bounded_classifier_state(state, budget):
     return beginning_and_end(rest, budget - utf8_size(newest)) + newest, kept
 
 
-def bound_classifier_request(request_kwargs, deployments):
-    """Shorten, in place, the request a router sends a decision model to classify, to fit the model's
-    context: (bytes before, bytes after, the context in tokens, what it keeps), or None when it fits or is
-    not such a request.
+def bound_classifier_request(request_kwargs, deployment):
+    """Shorten, in place, the request a router sends a decision model to classify, to fit the context of the
+    model's deployment: (bytes before, bytes after, the context in tokens, what it keeps), or None when it fits
+    or is not such a request.
 
     LiteLLM's complexity router sends a jev classifier the caller's whole system prompt, up to three
     earlier user messages and the newest one, however long they are. Microsoft-Decision-1 refuses a
@@ -2142,7 +2250,7 @@ def bound_classifier_request(request_kwargs, deployments):
     state, questions = request_kwargs.get("state"), request_kwargs.get("questions")
     if not isinstance(state, str) or not isinstance(questions, dict):
         return None
-    context = decision_context(deployments)
+    context = decision_context(deployment)
     budget = max(context - question_size(questions) - DECISION_RESERVE_BYTES, DECISION_MINIMUM_BYTES)
     shortened, kept = bounded_classifier_state(state, budget)
     if kept is None:
@@ -2576,15 +2684,17 @@ class Guard(CustomLogger):
         auto router's tier selection goes through this again with the same
         request, so a tier is held to the same rules. A request for a decision
         model through any API but the Decisions API is refused, for every
-        caller. A router's call to a decision model to classify a request is
-        shortened to fit the model's context. While encrypted content
-        affinity applies to the model, unmarked or shortened encrypted reasoning
-        is removed from a Responses API request first. A fallback after a
-        deployment refused the request's encrypted reasoning is ended here, so
-        the client gets that first error. A request to models that do not reason
-        loses its reasoning parameters, a request to a model that reasons
-        the sampling parameters the model refuses, and a request to Azure OpenAI
-        the fields it refuses in items that another provider returned.
+        caller. While encrypted content affinity applies to the model, unmarked
+        or shortened encrypted reasoning is removed from a Responses API request
+        first. A fallback after a deployment refused the request's encrypted
+        reasoning is ended here, so the client gets that first error. A request
+        to Azure OpenAI loses the fields it refuses in items that another
+        provider returned.
+
+        LiteLLM gives this hook a shallow copy of the request: an item of the
+        request's input changed in place reaches the deployment, a field of the
+        request removed here does not. The parameters that a deployment refuses
+        are removed in async_pre_call_deployment_hook instead.
         """
         refusal = unreadable_reasoning_refusal(request_kwargs)
         if refusal is not None:
@@ -2629,44 +2739,68 @@ class Guard(CustomLogger):
                     return allowed
                 raise ModelRefused(model)
             kept = allowed
-        shortened = bound_classifier_request(request_kwargs, kept) if kept else None
+        if isinstance(request_kwargs, dict) and any(map(azure_openai, kept)):
+            statuses, ids = strip_azure_refused_fields(request_kwargs.get("input"))
+            if statuses or ids:
+                router = routing_router(model, request_kwargs)
+                verbose_proxy_logger.warning(
+                    "CetiRun guard: removed the status of %d reasoning item%s and the ID of %d item%s longer than "
+                    "%d characters from a request %s %s; Azure OpenAI refuses both.",
+                    statuses, "" if statuses == 1 else "s", ids, "" if ids == 1 else "s", AZURE_MAX_ITEM_ID,
+                    f"the router {router} sent to" if router else "for", model)
+        return kept
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        """Remove what the deployment that LiteLLM is about to call refuses; the call's arguments.
+
+        LiteLLM calls this hook before each call to a deployment, also before a
+        retry or a fallback, with the arguments of that call, and continues with
+        the arguments that the hook returns. Since LiteLLM 1.110.1,
+        async_filter_deployments gets a copy of the request, so a parameter that
+        it removed still reached the call, and the provider or LiteLLM's own
+        check refused the request.
+
+        A call to a deployment that does not reason loses its reasoning
+        parameters. A call to an Azure deployment that refuses a reasoning
+        effort of none loses that effort. A call to a model that reasons loses
+        the sampling parameters that the model refuses. A router's call to a
+        decision model to classify a request is shortened to fit the context of
+        the deployment. Each attempt is judged by its own deployment: a model
+        name with deployments that differ keeps a parameter for the deployments
+        that take it.
+        """
+        deployment = called_deployment(kwargs)
+        if deployment is None:
+            return None
+        model = called_model(kwargs)
+        shortened = bound_classifier_request(kwargs, deployment)
         if shortened is not None:
             before, after, context, what = shortened
             verbose_proxy_logger.warning(
                 "CetiRun guard: shortened a router's request to the decision model %s from %d to %d bytes, to fit "
                 "its %d-token context; kept %s.", model, before, after, context, what)
-        if isinstance(request_kwargs, dict) and kept:
-            router = routing_router(model, request_kwargs)
-            target = f"the router {router} sent to" if router else "for"
-            if any(map(azure_openai, kept)):
-                statuses, ids = strip_azure_refused_fields(request_kwargs.get("input"))
-                if statuses or ids:
-                    verbose_proxy_logger.warning(
-                        "CetiRun guard: removed the status of %d reasoning item%s and the ID of %d item%s longer than "
-                        "%d characters from a request %s %s; Azure OpenAI refuses both.",
-                        statuses, "" if statuses == 1 else "s", ids, "" if ids == 1 else "s", AZURE_MAX_ITEM_ID,
-                        target, model)
-            # A model that does not reason refuses every reasoning parameter: removed
-            # when every deployment refuses them, so a router's tier without reasoning
-            # answers too.
-            dropped = strip_refused_reasoning(request_kwargs, kept)
-            if dropped:
-                verbose_proxy_logger.warning(
-                    "CetiRun guard: removed %s from a request %s %s, which does not reason.",
-                    ", ".join(dropped), target, model)
-            # Then: without the effort of none, the model reasons, and the sampling
-            # parameters it then refuses go too.
-            if strip_refused_no_reasoning(request_kwargs, kept):
-                verbose_proxy_logger.warning(
-                    "CetiRun guard: removed reasoning_effort none from a request %s %s, which does not take it; "
-                    "the model reasons at its default effort.", target, model)
-            removed = strip_sampling(request_kwargs, kept)
-            if removed:
-                verbose_proxy_logger.warning(
-                    "CetiRun guard: removed %s from a request %s %s, which takes no sampling parameters while it "
-                    "reasons.",
-                    ", ".join(removed), target, model)
-        return kept
+        router = routing_router(model, kwargs)
+        target = f"the router {router} sent to" if router else "for"
+        # A model that does not reason refuses every reasoning parameter, so a
+        # router's tier without reasoning answers too.
+        dropped = strip_refused_reasoning(kwargs, deployment)
+        if dropped:
+            verbose_proxy_logger.warning(
+                "CetiRun guard: removed %s from a request %s %s, which does not reason.",
+                ", ".join(dropped), target, model)
+        # Then: without the effort of none, the model reasons, and the sampling
+        # parameters it then refuses go too.
+        if strip_refused_no_reasoning(kwargs, deployment):
+            verbose_proxy_logger.warning(
+                "CetiRun guard: removed reasoning_effort none from a request %s %s, which does not take it; "
+                "the model reasons at its default effort.", target, model)
+        removed = strip_sampling(kwargs, deployment)
+        if removed:
+            verbose_proxy_logger.warning(
+                "CetiRun guard: removed %s from a request %s %s, which takes no sampling parameters while it "
+                "reasons.",
+                ", ".join(removed), target, model)
+        return kwargs
 
     async def async_filter_listed_models(self, user_api_key_dict, model_names):
         """Keep a key the operator issued from listing what is not a model it can talk to.
