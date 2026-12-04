@@ -982,7 +982,8 @@ func (r *CetiAdminReconciler) deactivate(ctx context.Context, checkpoint *corev1
 	var revokeErr error
 	if r.RevokeAccess == nil {
 		// Missing wiring is still an error, but must not leave existing grants.
-		revokeErr = errors.Join(r.withdrawResources(ctx, state), fmt.Errorf("access revocation callback is unavailable"))
+		revokeErr = errors.Join(r.revokeNamespaceAccess(ctx, state), r.withdrawResources(ctx, state),
+			fmt.Errorf("access revocation callback is unavailable"))
 	} else {
 		revokeErr = r.RevokeAccess(ctx, state)
 	}

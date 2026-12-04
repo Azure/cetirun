@@ -497,8 +497,9 @@ func TestCetiAdminInstallationLostCreateResponses(t *testing.T) {
 				identities = append(identities, resource.UID)
 			}
 			if kind == "RoleBinding" {
+				// The first diagnostics binding is the one in the namespace of CetiAdmin.
 				bindings := &rbacv1.RoleBindingList{}
-				if err := f.kube.List(f.ctx, bindings, client.InNamespace(f.source.Namespace)); err != nil {
+				if err := f.kube.List(f.ctx, bindings); err != nil {
 					t.Fatal(err)
 				}
 				for _, binding := range bindings.Items {
