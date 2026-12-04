@@ -1350,6 +1350,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	setCondition(&instance.Status.Conditions, builtInPrerequisitesReady,
 		metav1.ConditionTrue, "PrerequisitesResolved", "Blocking Agent prerequisites reconciled")
 	workloadReady, workloadResult, err := r.observeWorkload(ctx, instance)
+	// The Ready condition before this pass marks the workload. Step 11a keeps
+	// it for an unchanged refusal of the CetiAdmin API token.
+	readyBefore := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionReady).DeepCopy()
 	setWorkloadReadiness(instance, workloadReady)
 	if !workloadReady {
 		if statusErr := r.updateStatus(ctx, instance); err != nil || statusErr != nil {
@@ -1362,17 +1365,29 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	}
 
 	// 11a. A running CetiAdmin needs the API server to accept its API token.
-	var previousAPI metav1.ConditionStatus
-	if condition := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionKubernetesAPIReady); condition != nil {
-		previousAPI = condition.Status
-	}
+	apiBefore := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionKubernetesAPIReady).DeepCopy()
 	checkToken := r.checkCetiAdminAPIToken
 	if r.cetiAdminTokenCheck != nil {
 		checkToken = r.cetiAdminTokenCheck
 	}
 	if refusal := checkToken(ctx, instance); refusal != "" {
+		refusedBefore := func(before *metav1.Condition, reason string) bool {
+			return before != nil && before.Status == metav1.ConditionFalse && before.Reason == reason && sameAPITokenRefusal(before.Message, refusal)
+		}
 		instance.Status.Phase = cetirunv1alpha1.PhaseFailed
 		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionReady, metav1.ConditionFalse, "KubernetesAPITokenRefused", refusal)
+		// As a steady Ready Agent does, a CetiAdmin whose token the API server
+		// refuses again for the same ServiceAccount and audience keeps its status
+		// for ten minutes. Its own status event then does not start the next
+		// check before the timer.
+		if refusedBefore(readyBefore, "KubernetesAPITokenRefused") && refusedBefore(apiBefore, "APITokenRefused") &&
+			instance.Status.LastReconcileTime != nil {
+			if elapsed := reconciledAt.Sub(instance.Status.LastReconcileTime.Time); elapsed >= 0 && elapsed < 10*time.Minute {
+				reconciledAt = *instance.Status.LastReconcileTime
+				restoreCondition(instance.Status.Conditions, *readyBefore)
+				restoreCondition(instance.Status.Conditions, *apiBefore)
+			}
+		}
 		instance.Status.Namespace = ns
 		instance.Status.HelmReleaseName = releaseName
 		instance.Status.LastReconcileTime = &reconciledAt
@@ -1380,7 +1395,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			logger.Error(err, "Failed to update status after a refused CetiAdmin API token", "alias", alias)
 			return ctrl.Result{}, err
 		}
-		if previousAPI != metav1.ConditionFalse {
+		if !refusedBefore(apiBefore, "APITokenRefused") {
 			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "KubernetesAPITokenRefused", refusal)
 		}
 		// As for a Ready Agent: a change of the configuration reconciles at once.
