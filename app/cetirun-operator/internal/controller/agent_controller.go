@@ -132,6 +132,9 @@ type AgentReconciler struct {
 	// aiGatewayClientFactory is test-only dependency injection. A nil factory
 	// reads the master key Secret and calls the configured Gateway.
 	aiGatewayClientFactory func(context.Context) (aiGatewayKeyClient, error)
+	// cetiAdminTokenCheck is test-only dependency injection. A nil check is
+	// checkCetiAdminAPIToken.
+	cetiAdminTokenCheck func(context.Context, *cetirunv1alpha1.Agent) string
 	// aiGatewayCatalog is the operator's view of the Gateway's models, kept
 	// fresh by reconciles and the catalog publisher.
 	aiGatewayCatalog aiGatewayCatalog
@@ -1366,6 +1369,32 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			err = r.recoverStalledRollout(ctx, instance, team)
 		}
 		return workloadResult, err
+	}
+
+	// 11a. A running CetiAdmin needs the API server to accept its API token.
+	var previousAPI metav1.ConditionStatus
+	if condition := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionKubernetesAPIReady); condition != nil {
+		previousAPI = condition.Status
+	}
+	checkToken := r.checkCetiAdminAPIToken
+	if r.cetiAdminTokenCheck != nil {
+		checkToken = r.cetiAdminTokenCheck
+	}
+	if refusal := checkToken(ctx, instance); refusal != "" {
+		instance.Status.Phase = cetirunv1alpha1.PhaseFailed
+		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionReady, metav1.ConditionFalse, "KubernetesAPITokenRefused", refusal)
+		instance.Status.Namespace = ns
+		instance.Status.HelmReleaseName = releaseName
+		instance.Status.LastReconcileTime = &reconciledAt
+		if err := r.updateStatus(ctx, instance); err != nil {
+			logger.Error(err, "Failed to update status after a refused CetiAdmin API token", "alias", alias)
+			return ctrl.Result{}, err
+		}
+		if previousAPI != metav1.ConditionFalse {
+			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "KubernetesAPITokenRefused", refusal)
+		}
+		// As for a Ready Agent: a change of the configuration reconciles at once.
+		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
 	}
 
 	// 12. Persist Ready after prerequisites and workload observation.

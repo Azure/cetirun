@@ -446,6 +446,27 @@ func TestHookUsesOrdinaryConditionAndRetainedSuspensionConventions(t *testing.T)
 	}
 }
 
+// A check that waits for a CetiAdmin whose API token the API server refuses
+// names the refusal when it times out.
+func TestHookNamesARefusedAPIToken(t *testing.T) {
+	kube, options, _, state := hookTestFixture(t, true)
+	refusal := "The API server refuses the token of ServiceAccount cetirun-cetiadmin/cetirun-cetiadmin for audience api://example-wrong-audience"
+	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: state.Agent.Name}}
+	hookTestUpdate(t, kube, agent, func() {
+		agent.Status.Phase = api.PhaseFailed
+		agent.Status.Conditions = []metav1.Condition{
+			{Type: api.ConditionReady, Status: metav1.ConditionFalse, Reason: "KubernetesAPITokenRefused", Message: refusal},
+			{Type: api.ConditionKubernetesAPIReady, Status: metav1.ConditionFalse, Reason: "APITokenRefused", Message: refusal},
+		}
+	})
+	if err := RunHook(context.Background(), kube, options); err == nil || !strings.Contains(err.Error(), "waiting for the CetiAdmin Agent: "+refusal) {
+		t.Fatalf("the check did not name the refused API token: %v", err)
+	}
+	if kube.patches != 0 {
+		t.Fatal("check hook wrote an object")
+	}
+}
+
 func TestHookConsumesActualChartConfigAndWaitsForItsObservation(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("local Helm is required for the source serialization check")
