@@ -74,6 +74,10 @@ CETIADMIN_FIELDS = {
     "monitor": {"enabled", "schedule", "timezone", "deliver", "slackChannel", "slackSecretName", "model"},
 }
 CETIADMIN_AGENT_FIELDS = ("spec.suspended", "status.phase", "status.accessUrl", "spec.helm.maintenance", "status.helmMaintenance")
+# The offline render uses these for the CetiAdmin API inputs that make deploy reads from the target cluster. The
+# deployment replaces them before its first write, and refuses to write them.
+CETIADMIN_TARGET_AUDIENCE = "https://cetiadmin-api-audience.invalid/"
+CETIADMIN_TARGET_CIDR = "192.0.2.1/32"
 CETIADMIN_WRITER_FIELDS = {
     "pods": ("metadata.uid", "metadata.deletionTimestamp", "status.phase"),
     "statefulsets": ("metadata.uid", "spec.replicas", "status.replicas"),
@@ -450,6 +454,33 @@ def nonzero_uuid(value):
 def forbidden_api_address(address):
     address = getattr(address, "ipv4_mapped", None) or address
     return address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified
+
+
+def cetiadmin_deployment_defaults(config, operator):
+    """Fill the CetiAdmin inputs that the environment file leaves out and that this deployment knows or can read.
+
+    CetiAdmin reads the namespaces that the deployment installs or uses: the platform, Istio and kube-system. An
+    explicit list, also [], stays. The API audience and the API addresses come from the target before the first
+    write; until then, the offline render uses placeholders. Returns the kubernetes fields to read from the target.
+    """
+    admin = operator.get("cetiadmin")
+    if not isinstance(admin, dict) or admin.get("enabled") is not True:
+        return []
+    if get_value(config, "platform.values.cetirun-operator.cetiadmin.platformReadNamespaces") is None:
+        admin["platformReadNamespaces"] = list(dict.fromkeys((
+            config["platform"]["namespace"], config["istio"]["namespace"], config["istio"]["controlPlaneNamespace"],
+            config["istio"]["ingressNamespace"], "kube-system")))
+    access = admin.get("kubernetes")
+    if not isinstance(access, dict):
+        return []
+    fields = []
+    if access.get("apiAudience") in (None, ""):
+        access["apiAudience"] = CETIADMIN_TARGET_AUDIENCE
+        fields.append("apiAudience")
+    if access.get("apiEgressCIDRs") in (None, []):
+        access["apiEgressCIDRs"] = [CETIADMIN_TARGET_CIDR]
+        fields.append("apiEgressCIDRs")
+    return fields
 
 
 def validate_cetiadmin(config, operator):
@@ -1312,6 +1343,7 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
         params = entry.get("litellm_params", {})
         if "api_key" in params and not re.fullmatch(r"os\.environ/[A-Za-z_][A-Za-z0-9_]*", str(params["api_key"])):
             raise ValueError("Model api_key must reference a provider Secret environment variable")
+    config["_cetiadminTargetInputs"] = cetiadmin_deployment_defaults(config, operator)
     validate_cetiadmin(config, operator)
     if operator["cetiadmin"]["enabled"]:
         owner_id = operator["cetiadmin"]["owner"]["objectID"].lower()
@@ -1438,6 +1470,8 @@ class Deployment:
         self.mesh_uid = None
         self.cetiadmin_stop_pin = None
         self.cetiadmin_migration_receipt = None
+        # The CetiAdmin API inputs that this deployment read from the target, kept across repeated preflights.
+        self.cetiadmin_target_inputs = {}
         self.ingress = None
         self.defer_public_tls = False
         self.retained_database_pin = None
@@ -1639,6 +1673,94 @@ class Deployment:
             if not latest or any(latest.get(field) != metadata.get(field) for field in ("uid", "resourceVersion")):
                 raise ValueError("CetiAdmin stop observation changed during readback")
         self.cetiadmin_stop_pin = pin
+
+    def check_cetiadmin_api_access(self):
+        """Read the CetiAdmin API inputs that the environment file leaves out, and verify the audience, before any write."""
+        if self.config.get("_infrastructureOnly"):
+            return
+        admin = get_value(self.values, "platform.cetirun-operator.cetiadmin")
+        if not isinstance(admin, dict) or admin.get("enabled") is not True:
+            return
+        access, fields = admin["kubernetes"], self.config.get("_cetiadminTargetInputs") or []
+        read = False
+        if "apiEgressCIDRs" in fields and access["apiEgressCIDRs"] == [CETIADMIN_TARGET_CIDR]:
+            access["apiEgressCIDRs"] = self.cetiadmin_target_inputs.get("apiEgressCIDRs") or self.api_server_addresses()
+            read = True
+        if "apiAudience" in fields and access["apiAudience"] == CETIADMIN_TARGET_AUDIENCE:
+            access["apiAudience"] = self.cetiadmin_target_inputs.get("apiAudience") or self.api_server_issuer()
+            read = True
+        self.verify_api_audience(access["apiAudience"], from_issuer="apiAudience" in fields)
+        self.cetiadmin_target_inputs.update(apiAudience=access["apiAudience"], apiEgressCIDRs=list(access["apiEgressCIDRs"]))
+        if read:
+            validate_cetiadmin(self.config, self.values["platform"]["cetirun-operator"])
+            print(f"CetiAdmin API access from the target: audience {access['apiAudience']}, "
+                  f"API addresses {', '.join(access['apiEgressCIDRs'])}", flush=True)
+            # The upgrades use the values files of the render.
+            self.render()
+
+    def api_server_addresses(self):
+        """The addresses of the API servers in the EndpointSlices of default/kubernetes, as single-host CIDRs."""
+        raw = self.kubectl("get", "endpointslices", "--namespace", "default", "--selector",
+                           "kubernetes.io/service-name=kubernetes", "-o", "json")
+        cidrs = set()
+        try:
+            for item in json.loads(raw)["items"]:
+                if item.get("addressType") not in ("IPv4", "IPv6"):
+                    continue
+                for endpoint in item.get("endpoints") or []:
+                    if (endpoint.get("conditions") or {}).get("ready") is False:
+                        continue
+                    for value in endpoint.get("addresses") or []:
+                        address = ipaddress.ip_address(value)
+                        if forbidden_api_address(address):
+                            raise ValueError()
+                        cidrs.add(ipaddress.ip_network(f"{address}/{address.max_prefixlen}"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("The EndpointSlices of the default/kubernetes Service hold no usable API server address; "
+                             "set cetiadmin.kubernetes.apiEgressCIDRs") from None
+        if not cidrs:
+            raise ValueError("The EndpointSlices of the default/kubernetes Service hold no ready API server address; "
+                             "set cetiadmin.kubernetes.apiEgressCIDRs")
+        return [str(cidr) for cidr in sorted(cidrs, key=lambda cidr: (cidr.version, cidr.network_address))]
+
+    def api_server_issuer(self):
+        """The service account issuer that the API server publishes, the candidate audience of CetiAdmin's token."""
+        raw = self.kubectl("get", "--raw", "/.well-known/openid-configuration")
+        try:
+            issuer = json.loads(raw)["issuer"]
+            parsed = urlsplit(issuer)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None
+                    or parsed.query or parsed.fragment or any(char.isspace() for char in issuer)):
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("The API server publishes no usable service account issuer; "
+                             "set cetiadmin.kubernetes.apiAudience") from None
+        return issuer
+
+    def verify_api_audience(self, audience, *, from_issuer):
+        """Ask the API server to review a ten-minute token of the default ServiceAccount for audience.
+
+        Without its own audiences, a TokenReview checks the token against the audiences of the API server, as a
+        request with the token does. The token is neither stored nor shown.
+        """
+        token = self.kubectl("create", "token", "default", "--namespace", "default", "--audience", audience,
+                             "--duration", "10m").strip()
+        review = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}}
+        try:
+            status = json.loads(self.kubectl("create", "-f", "-", "-o", "json", input_text=json.dumps(review)))["status"]
+        except (ValueError, KeyError, TypeError):
+            status = {}
+        if (isinstance(status, dict) and status.get("authenticated") is True
+                and (status.get("user") or {}).get("username") == "system:serviceaccount:default:default"):
+            return
+        error = status.get("error") if isinstance(status, dict) else None
+        reason = ""
+        if isinstance(error, str) and error.strip() and token not in error:
+            reason = ": " + " ".join(error.split())[:300]
+        if from_issuer:
+            raise ValueError(f"The API server does not accept a ServiceAccount token for the issuer of the cluster, {audience}"
+                             f"{reason}. Set cetiadmin.kubernetes.apiAudience to an audience that it accepts")
+        raise ValueError(f"The API server does not accept a ServiceAccount token for cetiadmin.kubernetes.apiAudience{reason}")
 
     def check_operator_removal_controls(self):
         # CetiAdmin shutdown cannot authorize removal of independent governance.
@@ -2574,6 +2696,7 @@ class Deployment:
         if (self.resource("namespace", "kube-system") or {}).get("uid") != c["target"]["clusterUID"]:
             raise ValueError("target.clusterUID does not match this cluster's kube-system UID")
         self.check_kubectl_version()
+        self.check_cetiadmin_api_access()
         for kind in ("gateways.networking.istio.io", "virtualservices.networking.istio.io", "authorizationpolicies.security.istio.io"):
             if not self.resource("customresourcedefinition", kind):
                 raise ValueError(f"Managed Istio prerequisite is missing: {kind}")
@@ -2814,6 +2937,12 @@ class Deployment:
                 raise ValueError(f"published chart {package_name} is not the rendered archive")
         if name == "platform":
             self.check_retained_postgresql()
+            access = get_value(self.values, "platform.cetirun-operator.cetiadmin.kubernetes") or {}
+            path = self.files.get(values or name)
+            rendered = path.read_text() if path is not None and path.is_file() else ""
+            if (access.get("apiAudience") == CETIADMIN_TARGET_AUDIENCE or CETIADMIN_TARGET_CIDR in (access.get("apiEgressCIDRs") or [])
+                    or CETIADMIN_TARGET_AUDIENCE in rendered or CETIADMIN_TARGET_CIDR in rendered):
+                raise ValueError("The CetiAdmin API inputs were not read from the target; deployment did not write them")
         if name == "platform" and not self.values["platform"]["cetirun-operator"]["enabled"]:
             self.check_cetiadmin_stopped()
         elif name == "platform":
@@ -3007,7 +3136,9 @@ class Deployment:
                 "clientOpenAPIValidation": self.config["release"].get("clientOpenAPIValidation", True),
                 "cetiadmin": {"enabled": self.values["platform"]["cetirun-operator"]["cetiadmin"]["enabled"],
                               "operatorRemovalRequested": not self.values["platform"]["cetirun-operator"]["enabled"],
-                              "stopConfirmed": False},
+                              "stopConfirmed": False,
+                              "platformReadNamespaces": self.values["platform"]["cetirun-operator"]["cetiadmin"].get("platformReadNamespaces") or [],
+                              "readFromTarget": ["kubernetes." + field for field in self.config.get("_cetiadminTargetInputs") or []]},
                 "preserves": ["existing Agents and HOME/PVCs except the explicit CetiAdmin retained lifecycle", "OAuth cookie and database keys", "other Helm releases"],
                 "notQualified": not_qualified}
 
