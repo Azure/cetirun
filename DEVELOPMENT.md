@@ -713,12 +713,22 @@ namespace. The Operator verifies the replacement UID and lack of an execution
 lifetime, completes its own UID-scoped registry, identity, Broker and Gateway
 cleanup, then removes only its lifecycle finalizer. Failed or unconfirmed cleanup
 keeps that finalizer. Unrelated finalizers remain for their owning controllers.
+An Agent can be marked `Suspended` or receive the Operator's hold finalizer
+before execution starts. These states alone do not prevent replacement cleanup.
+The Operator still rejects recorded runtime history, positive readiness,
+bootstrap/preparation/ownership receipts, grants, or execution reservations.
+After confirmed UID-scoped cleanup, it removes its ordinary and pre-execution
+hold finalizers without changing unrelated finalizers or the retained namespace.
 
 Ordinary credential edits never create a namespace. They require a live,
 UID-bound namespace with the Agent's exact owner reference, recheck the Agent
 identity and authorization, and preserve Secret UID/resource-version conditions.
-Missing or replaced namespaces return `409 instance_changed`; metadata-only edits
-do not require a namespace.
+Each edit binds the currently verified namespace UID for that request. If the
+Operator recreated the namespace for the same Agent before a fresh edit, that
+edit can use the new namespace; the immutable bootstrap namespace receipt stays
+unchanged for initialization cleanup. Missing namespaces or a namespace replaced
+during an edit return `409 instance_changed`; metadata-only edits do not require
+a namespace.
 
 **Unknown outcomes deliberately hold cleanup indefinitely.** Process loss,
 an ambiguous CREATE, or an unconfirmed acknowledgement retains the barrier;

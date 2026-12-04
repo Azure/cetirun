@@ -40,7 +40,7 @@ func (r *AgentReconciler) deleteRetainedNamespaceReplacement(ctx context.Context
 		return true, ctrl.Result{}, err
 	}
 	namespaceUID, namespaceVersion := namespace.UID, namespace.ResourceVersion
-	if !controllerutil.ContainsFinalizer(agent, api.Finalizer) {
+	if !controllerutil.ContainsFinalizer(agent, api.Finalizer) && !controllerutil.ContainsFinalizer(agent, api.SandboxHoldFinalizer) {
 		return true, ctrl.Result{}, nil
 	}
 	if _, err := r.connectionsMCPBrokerStorageEnabled(); err != nil {
@@ -68,7 +68,8 @@ func (r *AgentReconciler) deleteRetainedNamespaceReplacement(ctx context.Context
 		return true, ctrl.Result{}, fmt.Errorf("replacement Gateway cleanup requires its configured Gateway")
 	}
 	// Recheck uncached identity, revision and lifetime evidence after external
-	// cleanup. Only the ordinary finalizer belongs to this cleanup path.
+	// cleanup. A pre-bootstrap hold is also ours, but cannot be released until
+	// every UID-scoped obligation has completed.
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(namespace), namespace); err != nil {
 		return true, ctrl.Result{}, err
 	}
@@ -81,6 +82,7 @@ func (r *AgentReconciler) deleteRetainedNamespaceReplacement(ctx context.Context
 	before := agent.DeepCopy()
 	before.UID = ""
 	controllerutil.RemoveFinalizer(agent, api.Finalizer)
+	controllerutil.RemoveFinalizer(agent, api.SandboxHoldFinalizer)
 	if err := r.Patch(ctx, agent, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return true, ctrl.Result{}, fmt.Errorf("complete replacement cleanup: %w", err)
 	}
@@ -101,14 +103,22 @@ func (r *AgentReconciler) validateRetainedNamespaceReplacement(ctx context.Conte
 		namespace.Name == r.OperatorNamespace || namespace.Name == r.registryNamespace() || namespace.Name == registryauth.DefaultNamespace {
 		return fail()
 	}
-	if _, err := r.readAgentForStatusPatch(ctx, agent); err != nil {
+	current, err := r.readAgentForStatusPatch(ctx, agent)
+	if err != nil {
 		return err
 	}
+	// Cleanup helpers may change their local status. Only the persisted,
+	// uncached revision can prove the absence of an execution lifetime.
+	agent = current
+	// suspendRegistryBuiltin records Suspended with observedGeneration=0 even
+	// before provisioning; failed binding/bootstrap also persists a hold before
+	// creating receipts. Neither marker alone proves a prior runtime. Keep all
+	// runtime history and receipt checks, including positive readiness.
 	if agent.Status.Namespace != "" || agent.Status.HelmReleaseName != "" || agent.Status.AccessURL != "" ||
 		agent.Status.ObservedGeneration != 0 || agent.Status.ObservedOperatorHash != "" || agent.Status.LastReconcileTime != nil ||
 		agent.Status.HelmMaintenance != nil || agent.Status.Sandbox != nil || agent.Status.RegistryCredentials != nil ||
 		agent.Status.PlannedMigration != nil || agent.Status.ObservedRestartRequestID != "" ||
-		agent.Status.Phase == api.PhaseReady || agent.Status.Phase == api.PhaseSuspended ||
+		agent.Status.Phase == api.PhaseReady ||
 		agent.Spec.PlannedMigration != nil {
 		return fail()
 	}
@@ -119,7 +129,7 @@ func (r *AgentReconciler) validateRetainedNamespaceReplacement(ctx context.Conte
 		}
 	}
 	for _, finalizer := range []string{api.FinalizerInitializationWriter, api.SandboxPreparationFinalizer,
-		api.SandboxBootstrapFinalizer, api.SandboxHoldFinalizer, customOwnershipFinalizer} {
+		api.SandboxBootstrapFinalizer, customOwnershipFinalizer} {
 		if controllerutil.ContainsFinalizer(agent, finalizer) {
 			return fail()
 		}
@@ -146,6 +156,18 @@ func (r *AgentReconciler) validateRetainedNamespaceReplacement(ctx context.Conte
 			if err != nil {
 				return fmt.Errorf("read replacement execution receipt: %w", err)
 			}
+			return fail()
+		}
+	}
+	if r.SandboxNativeCoordination != nil {
+		store := *r.SandboxNativeCoordination
+		if store.Namespace != r.OperatorNamespace {
+			return fail()
+		}
+		store.APIReader = r.APIReader
+		if _, found, err := store.ReadNative(ctx, agent.UID); err != nil {
+			return fmt.Errorf("read replacement execution reservation: %w", err)
+		} else if found {
 			return fail()
 		}
 	}

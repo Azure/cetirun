@@ -24,7 +24,7 @@ func TestCredentialEditRequiresExistingBoundNamespace(t *testing.T) {
 	for _, scenario := range []string{
 		"missing", "no-namespace-uid", "no-agent-uid", "ownerless", "foreign-uid", "foreign-name",
 		"foreign-kind", "foreign-api", "multiple-owners", "foreign-annotation", "deleting",
-		"initialization-namespace-replaced", "status-namespace-mismatch",
+		"status-namespace-mismatch",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			agent := sampleInstance()
@@ -53,8 +53,6 @@ func TestCredentialEditRequiresExistingBoundNamespace(t *testing.T) {
 			case "deleting":
 				namespace.DeletionTimestamp = ptr.To(metav1.Now())
 				namespace.Finalizers = []string{"example.com/deletion"}
-			case "initialization-namespace-replaced":
-				agent.Annotations = map[string]string{api.AnnotationInitializationNamespaceUID: "previous-namespace"}
 			case "status-namespace-mismatch":
 				agent.Status.Namespace = "cetirun-other"
 			}

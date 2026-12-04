@@ -7,16 +7,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/azure"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
+	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	appsv1 "k8s.io/api/apps/v1"
@@ -172,6 +177,9 @@ func (f *retainedReplacementFixture) assertFinalizer(t *testing.T) {
 	if err := f.storage.Get(t.Context(), client.ObjectKeyFromObject(f.agent), current); err != nil || !slices.Contains(current.Finalizers, api.Finalizer) {
 		t.Fatalf("unconfirmed cleanup lost its finalizer: %v", err)
 	}
+	if slices.Contains(f.agent.Finalizers, api.SandboxHoldFinalizer) && !slices.Contains(current.Finalizers, api.SandboxHoldFinalizer) {
+		t.Fatal("unconfirmed cleanup released the Sandbox hold")
+	}
 }
 
 func (f *retainedReplacementFixture) assertDeleted(t *testing.T) {
@@ -222,10 +230,50 @@ func TestRetainedReplacementDeletion(t *testing.T) {
 	})
 }
 
+func TestRetainedReplacementPreExecutionMarkers(t *testing.T) {
+	for _, phase := range []string{"", api.PhasePending, api.PhaseFailed, api.PhaseSuspended} {
+		for _, hold := range []bool{false, true} {
+			t.Run(phase+fmt.Sprint("/hold=", hold), func(t *testing.T) {
+				finalizers := []string{"example.com/cleanup"}
+				if hold {
+					finalizers = append(finalizers, api.SandboxHoldFinalizer)
+				}
+				f := newRetainedReplacementFixture(t, api.AgentTypeHermes, finalizers...)
+				f.agent.Status.Phase = phase
+				f.saveStatus(t)
+				if err := f.reconcile(t); err != nil {
+					t.Fatal(err)
+				}
+				current := &api.Agent{}
+				if err := f.storage.Get(t.Context(), client.ObjectKeyFromObject(f.agent), current); err != nil ||
+					!slices.Equal(current.Finalizers, []string{"example.com/cleanup"}) {
+					t.Fatalf("cleanup did not release only its own markers: %v %+v", err, current.Finalizers)
+				}
+				// Retry after restart with only the foreign finalizer remaining.
+				f.r = &AgentReconciler{Client: f.r.Client, APIReader: f.r.APIReader, OperatorNamespace: f.r.OperatorNamespace}
+				if err := f.reconcile(t); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+	t.Run("hold-without-ordinary-finalizer", func(t *testing.T) {
+		f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw, api.SandboxHoldFinalizer)
+		f.agent.Finalizers = []string{api.SandboxHoldFinalizer}
+		if err := f.storage.Update(t.Context(), f.agent); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		f.assertDeleted(t)
+	})
+}
+
 func TestRetainedReplacementRegistryCleanup(t *testing.T) {
 	for _, mode := range []string{"success", "failure", "unconfirmed", "list-failure"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newRetainedReplacementFixture(t, api.AgentTypeHermes)
+			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
 			own := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 				Name: "registry-source-replacement", Namespace: registryauth.DefaultNamespace, UID: "replacement-source",
 				OwnerReferences: []metav1.OwnerReference{registryauth.Owner(f.agent)}, Labels: registryauth.Labels(f.agent.UID),
@@ -295,7 +343,7 @@ func (f *retainedReplacementFixture) broker(t *testing.T, status *int) *int {
 }
 
 func TestRetainedReplacementBrokerCleanup(t *testing.T) {
-	f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw)
+	f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw, api.SandboxHoldFinalizer)
 	status := http.StatusServiceUnavailable
 	calls := f.broker(t, &status)
 	if err := f.reconcile(t); err == nil {
@@ -315,7 +363,7 @@ func TestRetainedReplacementBrokerCleanup(t *testing.T) {
 func TestRetainedReplacementIdentityCleanup(t *testing.T) {
 	for _, mode := range []string{"canonical", "recovered", "unknown-create", "lookup-failure", "delete-failure", "foreign-binding", "incomplete-binding", "ambiguous"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newRetainedReplacementFixture(t, api.AgentTypeHermes)
+			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
 			status := http.StatusNoContent
 			f.broker(t, &status)
 			displayName := f.r.agentIdentityDisplayName(f.agent)
@@ -376,7 +424,7 @@ func TestRetainedReplacementIdentityCleanup(t *testing.T) {
 func TestRetainedReplacementGatewayCleanup(t *testing.T) {
 	for _, mode := range []string{"unrecorded", "recorded", "key-failure", "list-failure", "model-failure", "unconfigured"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw)
+			f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw, api.SandboxHoldFinalizer)
 			gateway := newFakeAIGateway()
 			f.r.AIGateway = AIGatewayConfig{URL: testAIGatewayURL, MasterKeySecretName: "gateway-key"}
 			f.r.aiGatewayClientFactory = func(context.Context) (aiGatewayKeyClient, error) { return gateway, nil }
@@ -420,87 +468,95 @@ func TestRetainedReplacementGatewayCleanup(t *testing.T) {
 }
 
 func TestRetainedReplacementRejectsExecutionHistory(t *testing.T) {
-	for _, mode := range []string{"namespace", "helm", "ready", "generation", "sandbox", "key-secret", "copilot",
-		"bootstrap-receipt", "preparation-receipt", "grant-journal", "custom-receipt", "receipt-read-failure", "no-reader",
-		"bootstrap-finalizer", "preparation-finalizer", "hold-finalizer", "custom-finalizer",
-		"current-owner-marker", "malformed-marker", "namespace-owner", "namespace-uid-annotation", "writer-pin"} {
-		t.Run(mode, func(t *testing.T) {
-			var finalizers []string
-			if finalizer := map[string]string{
-				"bootstrap-finalizer": api.SandboxBootstrapFinalizer, "preparation-finalizer": api.SandboxPreparationFinalizer,
-				"hold-finalizer": api.SandboxHoldFinalizer, "custom-finalizer": customOwnershipFinalizer,
-			}[mode]; finalizer != "" {
-				finalizers = append(finalizers, finalizer)
-			}
-			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, finalizers...)
-			var key client.ObjectKey
-			switch mode {
-			case "namespace":
-				f.agent.Status.Namespace = f.namespace.Name
-			case "helm":
-				f.agent.Status.HelmReleaseName = helmReleaseName(f.agent.Name)
-			case "ready":
-				f.agent.Status.Phase = api.PhaseReady
-			case "generation":
-				f.agent.Status.ObservedGeneration = 1
-			case "sandbox":
-				f.agent.Status.Sandbox = &api.SandboxStatus{}
-			case "key-secret":
-				f.agent.Status.AIGateway = &api.AIGatewayStatus{KeySecretName: aiGatewayKeySecretName}
-			case "copilot":
-				f.agent.Status.AIGateway = &api.AIGatewayStatus{Copilot: &api.AIGatewayCopilotStatus{Registered: []string{"original-route"}}}
-			case "bootstrap-receipt":
-				key = f.r.sandboxBootstrapKey(f.agent)
-			case "preparation-receipt":
-				key = f.r.sandboxPreparationKey(f.agent)
-			case "grant-journal":
-				key = client.ObjectKey{Namespace: f.r.OperatorNamespace, Name: sandboxpolicy.GrantJournalName(f.agent.UID)}
-			case "custom-receipt":
-				key = f.r.ownershipKey(f.agent)
-			case "receipt-read-failure":
-				f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{
-					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
-						if _, ok := object.(*corev1.ConfigMap); ok {
-							return errors.New("synthetic receipt read failure")
-						}
-						return c.Get(ctx, key, object, options...)
-					},
-				})
-			case "no-reader":
-				f.r.APIReader = nil
-			case "current-owner-marker":
-				f.namespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] = string(f.agent.UID)
-			case "malformed-marker":
-				f.namespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] = ""
-			case "namespace-owner":
-				f.namespace.OwnerReferences = []metav1.OwnerReference{registryauth.Owner(f.agent)}
-			case "namespace-uid-annotation":
-				f.namespace.Annotations[customAgentUID] = string(f.agent.UID)
-			case "writer-pin":
-				f.namespace.Finalizers = []string{api.FinalizerInitializationWriter}
-			}
-			f.saveStatus(t)
-			if err := f.storage.Update(t.Context(), f.namespace); err != nil {
-				t.Fatal(err)
-			}
-			if key.Name != "" {
-				// Even a malformed receipt is evidence, not proof of absence.
-				if err := f.storage.Create(t.Context(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}); err != nil {
+	for _, suspended := range []bool{false, true} {
+		for _, mode := range []string{"namespace", "helm", "ready", "generation", "sandbox", "key-secret", "copilot",
+			"bootstrap-receipt", "preparation-receipt", "grant-journal", "custom-receipt", "receipt-read-failure", "no-reader",
+			"bootstrap-finalizer", "preparation-finalizer", "custom-finalizer",
+			"current-owner-marker", "malformed-marker", "namespace-owner", "namespace-uid-annotation", "writer-pin"} {
+			t.Run(mode+fmt.Sprint("/suspended=", suspended), func(t *testing.T) {
+				var finalizers []string
+				if finalizer := map[string]string{
+					"bootstrap-finalizer": api.SandboxBootstrapFinalizer, "preparation-finalizer": api.SandboxPreparationFinalizer,
+					"custom-finalizer": customOwnershipFinalizer,
+				}[mode]; finalizer != "" {
+					finalizers = append(finalizers, finalizer)
+				}
+				if suspended {
+					finalizers = append(finalizers, api.SandboxHoldFinalizer)
+				}
+				f := newRetainedReplacementFixture(t, api.AgentTypeHermes, finalizers...)
+				if suspended {
+					f.agent.Status.Phase = api.PhaseSuspended
+				}
+				var key client.ObjectKey
+				switch mode {
+				case "namespace":
+					f.agent.Status.Namespace = f.namespace.Name
+				case "helm":
+					f.agent.Status.HelmReleaseName = helmReleaseName(f.agent.Name)
+				case "ready":
+					f.agent.Status.Phase = api.PhaseReady
+				case "generation":
+					f.agent.Status.ObservedGeneration = 1
+				case "sandbox":
+					f.agent.Status.Sandbox = &api.SandboxStatus{}
+				case "key-secret":
+					f.agent.Status.AIGateway = &api.AIGatewayStatus{KeySecretName: aiGatewayKeySecretName}
+				case "copilot":
+					f.agent.Status.AIGateway = &api.AIGatewayStatus{Copilot: &api.AIGatewayCopilotStatus{Registered: []string{"original-route"}}}
+				case "bootstrap-receipt":
+					key = f.r.sandboxBootstrapKey(f.agent)
+				case "preparation-receipt":
+					key = f.r.sandboxPreparationKey(f.agent)
+				case "grant-journal":
+					key = client.ObjectKey{Namespace: f.r.OperatorNamespace, Name: sandboxpolicy.GrantJournalName(f.agent.UID)}
+				case "custom-receipt":
+					key = f.r.ownershipKey(f.agent)
+				case "receipt-read-failure":
+					f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+							if _, ok := object.(*corev1.ConfigMap); ok {
+								return errors.New("synthetic receipt read failure")
+							}
+							return c.Get(ctx, key, object, options...)
+						},
+					})
+				case "no-reader":
+					f.r.APIReader = nil
+				case "current-owner-marker":
+					f.namespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] = string(f.agent.UID)
+				case "malformed-marker":
+					f.namespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] = ""
+				case "namespace-owner":
+					f.namespace.OwnerReferences = []metav1.OwnerReference{registryauth.Owner(f.agent)}
+				case "namespace-uid-annotation":
+					f.namespace.Annotations[customAgentUID] = string(f.agent.UID)
+				case "writer-pin":
+					f.namespace.Finalizers = []string{api.FinalizerInitializationWriter}
+				}
+				f.saveStatus(t)
+				if err := f.storage.Update(t.Context(), f.namespace); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := f.reconcile(t); err == nil {
-				t.Fatal("unconfirmed or progressed replacement was finalized")
-			}
-			f.assertFinalizer(t)
-		})
+				if key.Name != "" {
+					// Even a malformed receipt is evidence, not proof of absence.
+					if err := f.storage.Create(t.Context(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := f.reconcile(t); err == nil {
+					t.Fatal("unconfirmed or progressed replacement was finalized")
+				}
+				f.assertFinalizer(t)
+			})
+		}
 	}
 }
 
 func TestRetainedReplacementRejectsStaleAgent(t *testing.T) {
 	for _, mode := range []string{"revision", "uid", "patch-race"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newRetainedReplacementFixture(t, api.AgentTypeHermes)
+			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
 			stale := f.agent.DeepCopy()
 			if mode == "uid" {
 				stale.UID = "88888888-8888-4888-8888-888888888888"
@@ -536,13 +592,14 @@ func TestRetainedReplacementRejectsStaleAgent(t *testing.T) {
 func TestRetainedReplacementRechecksNamespaceAfterCleanup(t *testing.T) {
 	for _, field := range []string{"uid", "resourceVersion"} {
 		t.Run(field, func(t *testing.T) {
-			f := newRetainedReplacementFixture(t, api.AgentTypeHermes)
+			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
 			reads := 0
 			f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
 					if err := c.Get(ctx, key, object, options...); err != nil {
 						return err
 					}
+
 					if namespace, ok := object.(*corev1.Namespace); ok {
 						reads++
 						if reads == 2 {
@@ -560,6 +617,112 @@ func TestRetainedReplacementRechecksNamespaceAfterCleanup(t *testing.T) {
 				t.Fatal("replacement ignored a namespace identity/revision change during cleanup")
 			}
 			f.assertFinalizer(t)
+		})
+	}
+}
+
+func TestRetainedReplacementRechecksExecutionEvidence(t *testing.T) {
+	for _, mode := range []string{"persisted-status", "receipt-after-cleanup"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRetainedReplacementFixture(t, api.AgentTypeOpenClaw, api.SandboxHoldFinalizer)
+			f.agent.Status.Phase = api.PhaseSuspended
+			if mode == "persisted-status" {
+				f.agent.Status.Namespace = f.namespace.Name
+				f.saveStatus(t)
+				f.agent.Status.Namespace = ""
+			} else {
+				f.saveStatus(t)
+				reads := 0
+				f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+						if _, ok := object.(*api.Agent); ok {
+							reads++
+							if reads == 2 {
+								key := f.r.sandboxPreparationKey(f.agent)
+								if err := f.storage.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+									Name: key.Name, Namespace: key.Namespace,
+								}}); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+						return c.Get(ctx, key, object, options...)
+					},
+				})
+			}
+			if handled, _, err := f.r.deleteRetainedNamespaceReplacement(t.Context(), f.agent); !handled || err == nil {
+				t.Fatal("uncached execution evidence was ignored")
+			}
+			f.assertFinalizer(t)
+			f.r = &AgentReconciler{Client: f.r.Client, APIReader: f.r.Client, OperatorNamespace: f.r.OperatorNamespace}
+			if err := f.reconcile(t); err == nil {
+				t.Fatal("restart ignored the durable execution evidence")
+			}
+			f.assertFinalizer(t)
+		})
+	}
+}
+
+func TestRetainedReplacementExecutionReservation(t *testing.T) {
+	for _, mode := range []string{"absent", "original", "reserved", "stopping", "unavailable", "wrong-namespace"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
+			state, err := sandboxcoordination.NewState(f.r.OperatorNamespace, "coordination")
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.UID = "coordination-uid"
+			if mode != "unavailable" {
+				if err := f.storage.Create(t.Context(), state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &sandboxcoordination.Store{Client: f.storage, APIReader: f.storage, Namespace: state.Namespace,
+				Identity: w.ObjectIdentity{Name: state.Name, UID: state.UID}}
+			if mode == "original" || mode == "reserved" || mode == "stopping" {
+				uid := f.agent.UID
+				if mode == "original" {
+					uid = retainedOriginalUID
+				}
+				intent := sandboxcoordination.NativeIntent{
+					Agent: w.ObjectIdentity{Name: f.agent.Name, UID: uid}, AgentGeneration: 1,
+					Namespace: w.ObjectIdentity{Name: f.namespace.Name, UID: f.namespace.UID},
+					Home:      w.ObjectIdentity{Name: "home", UID: "home-uid"}, Workload: w.ObjectIdentity{Name: "workload", UID: "workload-uid"},
+					Binding:  sandbox.Binding{AgentUID: uid, TeamUID: "team-uid", SandboxUID: "sandbox-uid", AgentPolicyUID: "policy-uid"},
+					Revision: "reserved-revision", SourceDigests: map[string]string{},
+				}
+				for _, item := range []struct{ kind, name string }{{"Team", "team"}, {"Sandbox", "sandbox"}, {"AgentPolicy", "policy"}} {
+					source := w.SourceReference{APIVersion: api.GroupVersion.String(), Kind: item.kind,
+						Name: item.name, UID: types.UID(item.name + "-uid"), ResourceVersion: "1"}
+					intent.Sources = append(intent.Sources, source)
+					intent.SourceDigests[w.SourceKey(source)] = strings.Repeat("a", 64)
+				}
+				ticket, err := store.AcquireNative(t.Context(), intent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "stopping" {
+					if _, err := store.BeginNativeStop(t.Context(), ticket); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.r.SandboxNativeCoordination = store
+			if mode == "wrong-namespace" {
+				store.Namespace = f.namespace.Name
+			}
+			err = f.reconcile(t)
+			if mode == "absent" || mode == "original" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.assertDeleted(t)
+			} else {
+				if err == nil {
+					t.Fatal("unconfirmed or reserved execution was finalized")
+				}
+				f.assertFinalizer(t)
+			}
 		})
 	}
 }

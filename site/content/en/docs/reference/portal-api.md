@@ -88,15 +88,22 @@ finished. Do not remove finalizers or reuse the name based on elapsed time or
 the absence of resources.
 
 Ordinary credential edits use an existing namespace bound to the Agent UID;
-they never create a namespace. A missing, deleting, ownerless, or replaced
-namespace returns `instance_changed`. Metadata-only edits do not require a
-namespace. A retained namespace and its contents require an explicit
-administrator decision before removal or name reuse.
+they never create a namespace. Each edit pins the verified namespace UID for that
+request. A fresh edit can use a namespace that the operator recreated for the
+same Agent. It does not change the original namespace receipt used for
+initialization cleanup. A missing, deleting, ownerless, or foreign namespace,
+or a namespace replaced during the request, returns `instance_changed`.
+Metadata-only edits do not require a namespace. A retained namespace and its
+contents require an explicit administrator decision before removal or name reuse.
 
 A replacement Agent that never provisioned can still be deleted without removing
 the retained namespace. The operator first completes cleanup for the replacement
 UID. Failed or unconfirmed cleanup delays finalization; it does not authorize
 access to the previous Agent's retained contents.
+`Suspended` or a hold before execution starts does not by itself prove a prior
+runtime. After verifying that no execution lifetime exists and completing
+UID-scoped cleanup, the operator releases its ordinary and pre-execution hold
+finalizers. Unrelated finalizers remain for their owning controllers.
 
 ## Audit lines
 

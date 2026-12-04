@@ -45,9 +45,9 @@ func (c *Client) instanceEditNamespace(ctx context.Context, instance *api.Agent,
 		len(namespace.OwnerReferences) != 1 {
 		return nil, fmt.Errorf("%w: instance namespace identity or ownership is unverified", ErrInstanceChanged)
 	}
-	if uid, bound := current.Annotations[api.AnnotationInitializationNamespaceUID]; bound && uid != string(namespace.UID) {
-		return nil, fmt.Errorf("%w: instance namespace was replaced", ErrInstanceChanged)
-	}
+	// The bootstrap receipt identifies initialization cleanup, not every future
+	// namespace incarnation. Each new edit pins the currently verified owner;
+	// expectedUID prevents that request from crossing a later recreation.
 	// Reuse the diagnostic ownership/Agent annotation rules, but never its
 	// ownerless legacy fallback for a credential write.
 	if err := verifyDiagnosticNamespace(namespace, current); err != nil {

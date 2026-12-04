@@ -20,6 +20,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/controller"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
@@ -44,7 +45,21 @@ func TestInitializationReviewLifecycleAPIServer(t *testing.T) {
 	}
 	environment := &envtest.Environment{
 		BinaryAssetsDirectory: assets, UseExistingCluster: ptr.To(false),
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDs: []*apiextensionsv1.CustomResourceDefinition{{
+			ObjectMeta: metav1.ObjectMeta{Name: "virtualservices.networking.istio.io"},
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Group: "networking.istio.io", Scope: apiextensionsv1.NamespaceScoped,
+				Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: "VirtualService", Plural: "virtualservices"},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{Name: "v1beta1", Served: true, Storage: true,
+					Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+						Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{
+							"spec": {Type: "object", XPreserveUnknownFields: ptr.To(true)},
+						},
+					}},
+				}},
+			},
+		}},
 		ErrorIfCRDPathMissing: true, ControlPlaneStartTimeout: 60 * time.Second,
 		ControlPlaneStopTimeout: 30 * time.Second,
 	}
@@ -95,9 +110,11 @@ func TestInitializationReviewLifecycleAPIServer(t *testing.T) {
 		t.Fatal("create namespace for in-memory Gateway fixture:", err)
 	}
 	for _, runtime := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeOpenClaw} {
-		t.Run(string(runtime), func(t *testing.T) {
-			initializationReviewLifecycleAPI(t, ctx, storage, reader, runtime)
-		})
+		for _, transition := range []string{"ordinary", "suspended"} {
+			t.Run(string(runtime)+"/"+transition, func(t *testing.T) {
+				initializationReviewLifecycleAPI(t, ctx, storage, reader, runtime, transition)
+			})
+		}
 	}
 	t.Run("unrelated-finalizer", func(t *testing.T) {
 		agent := initializationReviewAgent("review-unrelated-finalizer", api.AgentTypeHermes)
@@ -156,9 +173,9 @@ func initializationReviewReconciler(c client.Client, reader client.Reader, hc *f
 	}
 }
 
-func initializationReviewLifecycleAPI(t *testing.T, ctx context.Context, storage client.WithWatch, reader client.Reader, runtime api.AgentType) {
+func initializationReviewLifecycleAPI(t *testing.T, ctx context.Context, storage client.WithWatch, reader client.Reader, runtime api.AgentType, transition string) {
 	t.Helper()
-	agent := initializationReviewAgent("review-orphan-"+string(runtime), runtime)
+	agent := initializationReviewAgent("review-orphan-"+string(runtime)+"-"+transition, runtime)
 	agent.Annotations = map[string]string{
 		api.AnnotationInitializationPending:       "true",
 		api.AnnotationInitializationWritesDrained: "true",
@@ -388,6 +405,41 @@ func initializationReviewLifecycleAPI(t *testing.T, ctx context.Context, storage
 	if !slices.Contains(replacement.Finalizers, api.Finalizer) {
 		t.Fatal("ordinary replacement lost its lifecycle finalizer")
 	}
+	if transition == "suspended" {
+		replacement.Spec.Suspended = true
+		if err := storage.Update(ctx, replacement); err != nil {
+			t.Fatal("owner suspends before the replacement ever runs:", err)
+		}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, request); err != nil {
+				t.Fatal("record actual pre-execution suspension:", err)
+			}
+			assertRetained()
+		}
+		replacement = readAgent()
+		if replacement.Status.Phase != api.PhaseSuspended || replacement.Status.Namespace != "" ||
+			replacement.Status.HelmReleaseName != "" || replacement.Status.ObservedGeneration != 0 {
+			t.Fatalf("replacement did not reach pre-execution suspension: %+v", replacement.Status)
+		}
+	}
+	deletionGuard := interceptor.Funcs{
+		Get: func(callCtx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+			if key.Namespace == namespace.Name {
+				t.Fatalf("replacement cleanup read retained namespace contents: %T %s", object, key)
+			}
+			return c.Get(callCtx, key, object, options...)
+		},
+		List: func(callCtx context.Context, c client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+			opts := &client.ListOptions{}
+			opts.ApplyOptions(options)
+			if opts.Namespace == namespace.Name {
+				t.Fatalf("replacement cleanup listed retained namespace contents: %T", list)
+			}
+			return c.List(callCtx, list, options...)
+		},
+	}
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), deletionGuard)
+	r.APIReader = interceptor.NewClient(storage, deletionGuard)
 	if err := storage.Delete(ctx, replacement, client.Preconditions{UID: &replacement.UID, ResourceVersion: &replacement.ResourceVersion}); err != nil {
 		t.Fatal("delete replacement Agent:", err)
 	}

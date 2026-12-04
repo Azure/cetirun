@@ -88,6 +88,53 @@ func TestCredentialEditsAPIServer(t *testing.T) {
 		}
 	}
 
+	t.Run("fresh edits after namespace recreation preserve bootstrap receipt", func(t *testing.T) {
+		agent, original := fixture("recreated")
+		originalUID := original.UID
+		agentUID := agent.UID
+		agent.Annotations = map[string]string{
+			api.AnnotationInitializationNamespaceUID:  string(originalUID),
+			api.AnnotationInitializationWritesDrained: "true",
+		}
+		if err := backend.Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		deleteNamespace(original)
+		recreated := credentialEditNamespace(agent)
+		recreated.UID = ""
+		recreated.Labels = map[string]string{"app.kubernetes.io/managed-by": "cetirun-operator"}
+		if err := backend.Create(ctx, recreated); err != nil {
+			t.Fatal(err)
+		}
+		if recreated.UID == originalUID {
+			t.Fatal("API server reused the original namespace UID")
+		}
+		gateway := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "gateway-token", Namespace: recreated.Name},
+			Data: map[string][]byte{"OPENCLAW_GATEWAY_TOKEN": []byte("dummy-generated"), "CETIRUN_AUTH_KEY": []byte("dummy-session")}}
+		if err := backend.Create(ctx, gateway); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := NewClient(backend).UpdateInstanceByName(ctx, agent.Name, UpdateInstanceOpts{
+			GatewayToken: ptr.To("dummy-rotated"), TailscaleAuthKey: ptr.To("dummy-restored"),
+			ExpectedUID: agentUID, ExpectedResourceVersion: agent.ResourceVersion,
+		})
+		if err != nil {
+			t.Fatalf("fresh edit rejected Operator-recreated namespace: %v", err)
+		}
+		if updated.UID != agentUID || updated.Annotations[api.AnnotationInitializationNamespaceUID] != string(originalUID) {
+			t.Fatal("fresh edit rewrote the bootstrap cleanup identity")
+		}
+		gotGateway, gotTailscale := &corev1.Secret{}, &corev1.Secret{}
+		if err := backend.Get(ctx, client.ObjectKeyFromObject(gateway), gotGateway); err != nil ||
+			gotGateway.UID != gateway.UID || string(gotGateway.Data["OPENCLAW_GATEWAY_TOKEN"]) != "dummy-rotated" {
+			t.Fatalf("gateway rotation failed after namespace recovery: %v", err)
+		}
+		if err := backend.Get(ctx, client.ObjectKey{Namespace: recreated.Name, Name: "tailscale-auth"}, gotTailscale); err != nil ||
+			string(gotTailscale.Data["TAILSCALE_AUTH_KEY"]) != "dummy-restored" {
+			t.Fatalf("missing Tailscale key was not restored: %v", err)
+		}
+	})
+
 	t.Run("gateway and Tailscale edits", func(t *testing.T) {
 		agent, namespace := fixture("normal")
 		original := namespace.DeepCopy()

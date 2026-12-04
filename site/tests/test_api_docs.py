@@ -25,6 +25,9 @@ class ApiDocumentationTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertIn(f"`{code}`", initialization)
         self.assertIn("they never create a namespace", initialization)
+        self.assertIn("Each edit pins the verified namespace UID", initialization)
+        self.assertIn("A fresh edit can use a namespace that the operator recreated", initialization)
+        self.assertIn("`Suspended` or a hold before execution starts", initialization)
         self.assertIn("deletion alone cannot release the protection", initialization)
         self.assertIn("original writer and every submitted request", initialization)
         self.assertIn("An Agent create reserves the Agent first.", page)
