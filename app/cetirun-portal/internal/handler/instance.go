@@ -277,10 +277,12 @@ func (h *InstanceHandler) GetInstanceByName(w http.ResponseWriter, r *http.Reque
 		http.Error(w, fmt.Sprintf("failed to build response: %v", err), http.StatusInternalServerError)
 		return
 	}
-	if resp.AIGateway != nil {
-		resp.AIGateway.RateLimits = h.policyRateLimits(r.Context(), instance)
+	if !kube.IsInstanceInitializationPending(instance) {
+		if resp.AIGateway != nil {
+			resp.AIGateway.RateLimits = h.policyRateLimits(r.Context(), instance)
+		}
+		resp.TeamSkills, resp.TeamSkillsRestartNeeded, resp.TeamSkillsPublicationFailed = h.teamSkills(r.Context(), instance)
 	}
-	resp.TeamSkills, resp.TeamSkillsRestartNeeded, resp.TeamSkillsPublicationFailed = h.teamSkills(r.Context(), instance)
 	w.Header().Set("ETag", kube.RegistryETag(instance))
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -407,6 +409,10 @@ func (h *InstanceHandler) GetInstanceStatusByName(w http.ResponseWriter, r *http
 		return
 	}
 
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return
+	}
 	ns := fmt.Sprintf("cetirun-%s", instance.Name)
 	resp := StatusResponse{
 		Conditions: []ConditionStatus{},
@@ -695,12 +701,21 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 	}
 	instance, err := h.Kube.CreateInstance(r.Context(), claims.Alias, claims.DisplayName, team, claims.Email, instanceName, agent, req.GatewayToken, req.TailscaleAuthKey, strings.TrimSpace(req.Model), options)
 	if err != nil {
-		// The Agent can exist although a step after its creation failed, and
-		// Secrets of the request can be written although the creation failed.
+		// Initialization may fail after the Agent has been created.
 		if instance != nil {
 			auditTarget(r, "", string(instance.UID))
 		}
 		auditWrites(r, err)
+		if errors.Is(err, kube.ErrInstanceInitializationFailed) {
+			slog.Error("Instance initialization failed", "name", instanceName, "error", err)
+			writeError(w, http.StatusInternalServerError, "initialization_failed",
+				kube.ErrInstanceInitializationFailed.Error()+". "+kube.InitializationRecoveryGuidance(instance))
+			return
+		}
+		if errors.Is(err, kube.ErrInitializationWritesUnconfirmed) {
+			writeError(w, http.StatusInternalServerError, "initialization_unconfirmed", kube.ErrInitializationWritesUnconfirmed.Error())
+			return
+		}
 		if kube.IsAlreadyExists(err) {
 			writeError(w, http.StatusConflict, "instance_exists",
 				"Instance already exists for user "+claims.Alias)
@@ -764,7 +779,11 @@ func (h *InstanceHandler) UpgradeInstance(w http.ResponseWriter, r *http.Request
 }
 
 func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *cetirunv1alpha1.Agent) (InstanceResponse, error) {
-	configured, synchronized := h.Kube.RegistryAuthState(ctx, instance)
+	pending := kube.IsInstanceInitializationPending(instance)
+	configured, synchronized := false, false
+	if !pending {
+		configured, synchronized = h.Kube.RegistryAuthState(ctx, instance)
+	}
 	resp := InstanceResponse{
 		Alias:                    instance.Spec.User.Alias,
 		InstanceName:             instance.Name,
@@ -813,6 +832,12 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 			Message:            c.Message,
 			ObservedGeneration: c.ObservedGeneration,
 		})
+	}
+
+	if pending {
+		resp.Phase = cetirunv1alpha1.PhasePending
+		resp.SuspensionUnavailableReason = kube.ErrInstanceInitializationPending.Error()
+		return resp, nil
 	}
 
 	// Determine if an upgrade is available by comparing instance version with operator latest.

@@ -51,6 +51,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 )
 
@@ -260,6 +261,15 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			return ctrl.Result{}, r.reconcileCetiAdminAccess(ctx, req.Name)
 		}
 		return ctrl.Result{}, fmt.Errorf("get Agent: %w", err)
+	}
+	if _, pending := instance.Annotations[cetirunv1alpha1.AnnotationInitializationPending]; pending ||
+		controllerutil.ContainsFinalizer(instance, cetirunv1alpha1.FinalizerInitializationWriter) {
+		return r.reconcileInstanceInitialization(ctx, instance)
+	}
+	if !instance.DeletionTimestamp.IsZero() {
+		if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+			return result, err
+		}
 	}
 	// The phase stored when this reconcile started. Lifecycle events report
 	// transitions from it, so that the periodic full reconcile of an Agent
@@ -1383,6 +1393,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 // handleDelete performs cleanup and removes the finalizer.
 func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1alpha1.Agent) (ctrl.Result, error) {
+	if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+		return result, err
+	}
 	logger := log.FromContext(ctx)
 	alias := instance.Spec.User.Alias
 	reconciledSandbox, err := r.recordedReconciledSandbox(ctx, instance)
@@ -1416,9 +1429,14 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			if !errors.IsNotFound(err) {
 				return ctrl.Result{}, fmt.Errorf("read namespace ownership before cleanup: %w", err)
 			}
-		} else if len(namespace.OwnerReferences) != 0 {
-			if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+		} else {
+			if err := instanceinitialization.ValidateNamespace(namespace); err != nil {
 				return ctrl.Result{}, err
+			}
+			if len(namespace.OwnerReferences) != 0 {
+				if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 		}
 	}
@@ -1496,6 +1514,9 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			return ctrl.Result{}, fmt.Errorf("get namespace %s for deletion: %w", ns, err)
 		}
 	} else {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return ctrl.Result{}, err
+		}
 		if !reconciledSandbox && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, instance); err != nil {
 				return ctrl.Result{}, err
@@ -1747,6 +1768,9 @@ func (r *AgentReconciler) ensureNamespace(ctx context.Context, ns, alias string,
 	nsObj := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, nsObj)
 	if err == nil {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return err
+		}
 		if len(owner) > 0 && owner[0] != nil && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, owner[0]); err != nil {
 				return err

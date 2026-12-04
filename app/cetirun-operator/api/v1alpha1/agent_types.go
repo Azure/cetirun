@@ -821,6 +821,20 @@ const (
 // Finalizer name used by the operator.
 const Finalizer = "cetirun.microsoft.com/finalizer"
 
+// AnnotationInitializationPending holds provisioning until Portal credentials are persisted.
+const AnnotationInitializationPending = "cetirun.microsoft.com/initialization-pending"
+
+// FinalizerInitializationWriter prevents name reuse until the originating
+// credential writer has conclusively finished every submitted CREATE.
+const FinalizerInitializationWriter = "cetirun.microsoft.com/initialization-writer"
+
+// AnnotationInitializationWritesDrained is the immutable acknowledgement of
+// initialization write quiescence, not an observation or a time-based lease.
+const AnnotationInitializationWritesDrained = "cetirun.microsoft.com/initialization-writes-drained"
+
+// AnnotationInitializationNamespaceUID binds a drain receipt to the namespace actually created.
+const AnnotationInitializationNamespaceUID = "cetirun.microsoft.com/initialization-namespace-uid"
+
 // Owner binding annotations are written only by trusted platform code from
 // verified Entra ID-token claims.
 const (

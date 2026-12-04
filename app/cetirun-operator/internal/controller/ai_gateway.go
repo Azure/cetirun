@@ -1332,6 +1332,16 @@ func (r *AgentReconciler) aiGatewayKeySecret(ctx context.Context, instance *ceti
 }
 
 func (r *AgentReconciler) revokeAIGatewayKey(ctx context.Context, instance *cetirunv1alpha1.Agent) error {
+	return r.revokeAIGatewayKeyWithNamespace(ctx, instance, true)
+}
+
+// A rejected replacement cannot own the retained namespace's key Secret.
+// The UID-derived alias and access group still recover unrecorded remote creates.
+func (r *AgentReconciler) revokeAIGatewayKeyWithoutNamespace(ctx context.Context, instance *cetirunv1alpha1.Agent) error {
+	return r.revokeAIGatewayKeyWithNamespace(ctx, instance, false)
+}
+
+func (r *AgentReconciler) revokeAIGatewayKeyWithNamespace(ctx context.Context, instance *cetirunv1alpha1.Agent, readNamespace bool) error {
 	var failures []error
 	status := ensureAIGatewayStatus(instance)
 	// Report the revocation once, on the pass that starts it. Later passes
@@ -1355,9 +1365,12 @@ func (r *AgentReconciler) revokeAIGatewayKey(ctx context.Context, instance *ceti
 	if err := r.deleteCopilotRegistrations(ctx, client, instance); err != nil {
 		failures = append(failures, fmt.Errorf("remove Copilot model registrations: %w", err))
 	}
-	secret, err := r.aiGatewayKeySecret(ctx, instance)
-	if err != nil {
-		failures = append(failures, err)
+	var secret *corev1.Secret
+	if readNamespace {
+		secret, err = r.aiGatewayKeySecret(ctx, instance)
+		if err != nil {
+			failures = append(failures, err)
+		}
 	}
 	if secret != nil {
 		if value := string(secret.Data[aiGatewayKeySecretField]); aigateway.ValidKeyValue(value) {

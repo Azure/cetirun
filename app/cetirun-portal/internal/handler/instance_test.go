@@ -624,7 +624,7 @@ func TestCreateInstance_DisplayName(t *testing.T) {
 func TestCreateInstance_WithGatewayToken(t *testing.T) {
 	fc := newGatewayFakeClient()
 	h := &InstanceHandler{
-		Kube: kube.NewClient(fc), Config: gatewayTestConfig(),
+		Kube: kube.NewClient(fc, fc.Create), Config: gatewayTestConfig(),
 	}
 
 	body := CreateInstanceRequest{InstanceName: "research", Agent: &agentconfig.Input{}, Team: "aks", GatewayToken: "my-secret-token"}
@@ -661,7 +661,7 @@ func TestCreateInstance_WithGatewayToken(t *testing.T) {
 func TestCreateInstance_WithTailscaleAuthKey(t *testing.T) {
 	fc := newGatewayFakeClient()
 	h := &InstanceHandler{
-		Kube:   kube.NewClient(fc),
+		Kube:   kube.NewClient(fc, fc.Create),
 		Config: func() config.Config { cfg := gatewayTestConfig(); cfg.TailscaleEnabled = true; return cfg }(),
 	}
 
@@ -1208,7 +1208,7 @@ func TestUpdateInstance_EmptyBodyRejected(t *testing.T) {
 
 func TestUpdateInstance_WithGatewayToken(t *testing.T) {
 	instance := sampleInstance()
-	fc := newFakeClient(instance)
+	fc := newFakeClient(instance, credentialEditNamespace(instance))
 	h := &InstanceHandler{
 		Kube: kube.NewClient(fc),
 	}
@@ -1267,7 +1267,7 @@ func TestUpdateInstance_EmptyDisplayNameUsesNameFallback(t *testing.T) {
 
 func TestUpdateInstance_WithTailscaleAuthKey(t *testing.T) {
 	instance := sampleInstance()
-	fc := newFakeClient(instance)
+	fc := newFakeClient(instance, credentialEditNamespace(instance))
 	h := &InstanceHandler{
 		Kube:   kube.NewClient(fc),
 		Config: config.Config{TailscaleEnabled: true},

@@ -5,6 +5,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -108,5 +109,21 @@ func TestDiagnosticNamespaceRequiresUIDAndRetainsOwnershipMetadata(t *testing.T)
 	}
 	if err := diagnosticClient.VerifyInstanceDiagnosticNamespace(context.Background(), instance, snapshot); err == nil {
 		t.Fatal("diagnostics accepted removed namespace ownership metadata")
+	}
+}
+
+func TestPendingInitializationBlocksNamespaceDiagnostics(t *testing.T) {
+	instance := sampleInstance()
+	instance.UID = "agent-uid"
+	instance.Status.Namespace = "cetirun-alice"
+	instance.Annotations = map[string]string{api.AnnotationInitializationPending: "true"}
+	c := NewClient(newFakeClient())
+	if _, err := c.GetInstanceDiagnosticNamespace(context.Background(), instance); !errors.Is(err, ErrInstanceInitializationPending) {
+		t.Fatalf("namespace lookup did not report pending initialization: %v", err)
+	}
+	if err := c.VerifyInstanceDiagnosticNamespace(context.Background(), instance, &DiagnosticNamespace{
+		Name: instance.Status.Namespace, UID: "namespace-uid",
+	}); !errors.Is(err, ErrInstanceInitializationPending) {
+		t.Fatalf("namespace verification did not report pending initialization: %v", err)
 	}
 }

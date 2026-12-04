@@ -5,8 +5,7 @@ package kube
 
 import stderrors "errors"
 
-// The fields of the Portal API request whose values an Agent create or update
-// writes to Secrets of the Agent before it writes the Agent.
+// Portal request fields whose values are written to Agent Secrets.
 const (
 	FieldGatewayToken     = "gatewayToken"
 	FieldTailscaleAuthKey = "tailscaleAuthKey"
@@ -14,8 +13,8 @@ const (
 
 // AppliedError is the error of a step that failed after writes of the request
 // took effect, so that the answer is an error although something changed: the
-// read that follows a confirmed coordinated update, the namespace binding of an
-// Agent that was created, the update of an Agent that follows the writes of its
+// read that follows a confirmed coordinated update, credential initialization of
+// an Agent that was created, the update of an Agent that follows the writes of its
 // Secrets, or the check that follows a saved registry credential. The answer
 // keeps the error. The audit line of the request records what took effect.
 type AppliedError struct {

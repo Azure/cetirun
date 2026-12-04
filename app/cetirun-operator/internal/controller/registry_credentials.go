@@ -286,8 +286,24 @@ func (r *AgentReconciler) cleanupRegistryCredentials(ctx context.Context, agent 
 			}
 		}
 	}
+	if err := r.cleanupRegistryCredentialCopies(ctx, agent, []string{r.registryNamespace(), instanceNamespace(agent.Name)}, keep, false); err != nil {
+		return err
+	}
+	if keep == "" && !deleting {
+		before := agent.DeepCopy().Status
+		agent.Status.RegistryCredentials = nil
+		setCondition(&agent.Status.Conditions, api.ConditionRegistryCredentialsReady, metav1.ConditionTrue,
+			"RegistryCredentialsNotConfigured", "Managed pull credentials removed; future pulls may require node authentication")
+		if !reflect.DeepEqual(before, agent.Status) {
+			return r.updateStatus(ctx, agent)
+		}
+	}
+	return nil
+}
+
+func (r *AgentReconciler) cleanupRegistryCredentialCopies(ctx context.Context, agent *api.Agent, namespaces []string, keep string, confirmRemoval bool) error {
 	localName, _ := registryauth.PullSecretName(agent.UID)
-	for _, namespace := range []string{r.registryNamespace(), instanceNamespace(agent.Name)} {
+	for _, namespace := range namespaces {
 		secrets := &corev1.SecretList{}
 		if err := r.customReader().List(ctx, secrets, client.InNamespace(namespace)); err != nil {
 			return fmt.Errorf("RegistryCleanupPending")
@@ -306,15 +322,11 @@ func (r *AgentReconciler) cleanupRegistryCredentials(ctx context.Context, agent 
 			if err := r.Delete(ctx, secret, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("RegistryCleanupPending")
 			}
-		}
-	}
-	if keep == "" && !deleting {
-		before := agent.DeepCopy().Status
-		agent.Status.RegistryCredentials = nil
-		setCondition(&agent.Status.Conditions, api.ConditionRegistryCredentialsReady, metav1.ConditionTrue,
-			"RegistryCredentialsNotConfigured", "Managed pull credentials removed; future pulls may require node authentication")
-		if !reflect.DeepEqual(before, agent.Status) {
-			return r.updateStatus(ctx, agent)
+			if confirmRemoval {
+				if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{}); !apierrors.IsNotFound(err) {
+					return fmt.Errorf("RegistryCleanupPending")
+				}
+			}
 		}
 	}
 	return nil
