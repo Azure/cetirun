@@ -72,13 +72,13 @@ platform:
           alias: example-owner
           tenantID: "11111111-1111-1111-1111-111111111111"
           objectID: "88888888-8888-8888-8888-888888888888"
+        # make deploy reads apiAudience and apiEgressCIDRs from the target and
+        # verifies the audience before it writes. Set them only to override.
+        # It also gives CetiAdmin read access to the platform, Istio and
+        # kube-system namespaces; set platformReadNamespaces: [] to give none.
         kubernetes:
           apiServer: https://kubernetes.default.svc
-          # Replace with a ServiceAccount audience accepted by the target API server.
-          apiAudience: REPLACE_WITH_API_SERVER_AUDIENCE
           caConfigMapName: kube-root-ca.crt
-          # Replace with the target API endpoint addresses after Service DNAT.
-          apiEgressCIDRs: [192.0.2.10/32]
         model:
           default: auto
           initialMonthlyBudgetUSD: "100"

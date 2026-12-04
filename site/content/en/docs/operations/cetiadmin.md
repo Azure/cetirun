@@ -108,6 +108,7 @@ The operator gives the CetiAdmin ServiceAccount these Kubernetes permissions:
 | --- | --- |
 | Namespace of each standard Agent | Read all Secrets (`get`, `list`, `watch`). Run `kubectl exec` in the Agent Pods. Delete Pods to restart them. Create and change Secrets and ConfigMaps. Change Services, StatefulSets, and Deployments. Write Events. Expand PVCs. Read Pod logs and the diagnostic resources. |
 | Namespace of each Sandbox Agent | Read Pod logs and the diagnostic resources. Write Events. Expand PVCs. No Secret access and no `kubectl exec`. |
+| Namespace of CetiAdmin, `cetirun-<instanceName>` | Read Pod logs and the diagnostic resources. No Secret access, no `kubectl exec`, and no writes. |
 | Namespaces in `cetiadmin.platformReadNamespaces` | Read Pod logs and the diagnostic resources. |
 | Cluster | Read the cluster-scoped diagnostic resources. Create, update, and patch Agent resources. |
 
@@ -115,6 +116,15 @@ The diagnostic resources are an explicit list of resource types, with `get`,
 `list`, and `watch`. Examples are Pods, Events, ConfigMaps, Nodes, Namespaces,
 RBAC objects, CustomResourceDefinitions, admission configuration, and network,
 Istio, storage, and CetiRun resources. The list does not include Secrets.
+
+When the environment file does not set `cetiadmin.platformReadNamespaces`,
+`make deploy` sets it to the namespaces that it installs or uses. These are the
+platform namespace, the Istio namespaces of the environment file, and
+`kube-system`.
+CetiAdmin can then examine the operator, the AI Gateway, the Portal, the
+admission server, Istio, and CoreDNS. To give it no platform namespace, set the
+list to `[]`. A chart installation without `make deploy` uses `[]` by default.
+A change of the list restarts CetiAdmin once.
 
 Kubernetes RBAC and the CetiAdmin admission webhooks enforce these
 permissions. The admission webhooks check writes and `kubectl exec`, for
@@ -189,13 +199,15 @@ The skill also sets rate limits, for example 30 Kubernetes API writes and 10
 
 With `make deploy`, configure CetiAdmin under
 `platform.values.cetirun-operator.cetiadmin` in the environment file. When
-CetiAdmin is enabled, its owner, its initial monthly budget, and its Kubernetes
-API audience and addresses are necessary.
+CetiAdmin is enabled, its owner and its initial monthly budget are necessary.
+`make deploy` reads the Kubernetes API audience and addresses from the cluster,
+unless you set them.
 [CetiAdmin values](../../reference/helm/#cetiadmin-values) gives the format and
 the default of each value. `make deploy` also examines these rules:
 
 - `owner.alias` is equal to `ownerAlias`.
 - `owner.tenantID` is equal to `identity.tenantId`.
+- The API server accepts a ServiceAccount token for `kubernetes.apiAudience`.
 
 For a complete example, the monitor, Slack delivery, and the migration from an
 older administration Agent, refer to
@@ -229,10 +241,21 @@ way, restart the Portal, so that the owner can open the **Admin** pages:
 kubectl rollout restart deployment/cetirun-portal -n cetirun-system
 ```
 
-The API audience is cluster-specific. Replace the example placeholder with an
-audience accepted by the target API server. Neither its DNS address nor an OIDC
-issuer URL is a portable default. The configuration and verification steps are
-in the [platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+The API audience is cluster-specific. When the environment file does not set
+`cetiadmin.kubernetes.apiAudience`, `make deploy` uses the service account
+issuer that the API server publishes. Before it writes, `make deploy` asks the
+API server to review a ten-minute token for the audience. It does so for an
+explicit audience too. If the API server refuses the token, `make deploy` stops
+and asks for an audience that the API server accepts. Without
+`cetiadmin.kubernetes.apiEgressCIDRs`, `make deploy` reads the ready addresses
+of the API server from the EndpointSlices of the `default/kubernetes` Service.
+
+While CetiAdmin runs, the operator does the same check about every ten minutes.
+When the API server refuses the token, the CetiAdmin Agent is `Failed`. Its
+`KubernetesAPIReady` condition gives the audience and the answer of the API
+server. The check of a Helm installation or upgrade then waits for CetiAdmin,
+and names the refusal if it times out. The configuration steps of a chart installation are in the
+[platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
 
 ## Disable CetiAdmin
 

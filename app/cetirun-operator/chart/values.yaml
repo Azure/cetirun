@@ -90,10 +90,15 @@ cetiadmin:
     tenantID: ""
     objectID: ""
   # Extra platform diagnostics only. All ordinary managed Agents are included
-  # automatically, regardless of their Team or namespace.
+  # automatically, regardless of their Team or namespace, and CetiAdmin always
+  # reads its own namespace. When the environment file leaves this list out,
+  # make deploy sets the platform, Istio, and kube-system namespaces.
   platformReadNamespaces: []
   kubernetes:
     apiServer: https://kubernetes.default.svc
+    # A token audience that the API server accepts, and the API server
+    # addresses after Service translation. When the environment file leaves
+    # them out, make deploy reads them from the target and verifies the audience.
     apiAudience: ""
     caConfigMapName: kube-root-ca.crt
     apiEgressCIDRs: []
