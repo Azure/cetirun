@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -29,14 +30,15 @@ func IsInstanceInitializationPending(instance *api.Agent) bool {
 
 func (c *Client) initializeInstance(ctx context.Context, instance *api.Agent, gatewayToken, tailscaleAuthKey string) error {
 	settled := true
-	err := c.writeInstanceCredentials(ctx, instance, gatewayToken, tailscaleAuthKey, &settled)
+	var namespaceUID types.UID
+	err := c.writeInstanceCredentials(ctx, instance, gatewayToken, tailscaleAuthKey, &settled, &namespaceUID)
 	// Deliberately not deferred: a panic or process loss must retain the barrier.
 	if !settled {
 		return fmt.Errorf("%w: %w", ErrInitializationWritesUnconfirmed, err)
 	}
 	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if ackErr := c.acknowledgeInitialization(ackCtx, instance, err == nil); ackErr != nil {
+	if ackErr := c.acknowledgeInitialization(ackCtx, instance, err == nil, namespaceUID); ackErr != nil {
 		return errors.Join(err, fmt.Errorf("%w: persist initialization acknowledgement: %w", ErrInitializationWritesUnconfirmed, ackErr))
 	}
 	if err == nil && !instance.DeletionTimestamp.IsZero() {
@@ -48,7 +50,7 @@ func (c *Client) initializeInstance(ctx context.Context, instance *api.Agent, ga
 	return nil
 }
 
-func (c *Client) writeInstanceCredentials(ctx context.Context, instance *api.Agent, gatewayToken, tailscaleAuthKey string, settled *bool) error {
+func (c *Client) writeInstanceCredentials(ctx context.Context, instance *api.Agent, gatewayToken, tailscaleAuthKey string, settled *bool, namespaceUID *types.UID) error {
 	if instance.UID == "" {
 		return fmt.Errorf("Agent must have a persisted UID")
 	}
@@ -68,6 +70,13 @@ func (c *Client) writeInstanceCredentials(ctx context.Context, instance *api.Age
 	if err := create(namespace); err != nil {
 		return fmt.Errorf("create instance namespace: %w", err)
 	}
+	if namespace.UID == "" {
+		*settled = false
+		return fmt.Errorf("namespace CREATE returned no persisted UID")
+	}
+	// Keep the CREATE identity even if orphan GC removes its owner reference
+	// before this writer finishes. Persist it atomically with the drain receipt.
+	*namespaceUID = namespace.UID
 	for _, credential := range []struct{ name, key, value string }{
 		{"gateway-token", "OPENCLAW_GATEWAY_TOKEN", gatewayToken},
 		{"tailscale-auth", "TAILSCALE_AUTH_KEY", tailscaleAuthKey},
@@ -119,7 +128,7 @@ func (c *Client) initializingNamespace(ctx context.Context, created *corev1.Name
 	return current, nil
 }
 
-func (c *Client) acknowledgeInitialization(ctx context.Context, instance *api.Agent, complete bool) error {
+func (c *Client) acknowledgeInitialization(ctx context.Context, instance *api.Agent, complete bool, namespaceUID types.UID) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := c.GetInstance(ctx, instance.Name)
 		if err != nil {
@@ -131,10 +140,16 @@ func (c *Client) acknowledgeInitialization(ctx context.Context, instance *api.Ag
 			current.Annotations[api.AnnotationInitializationWritesDrained] != "" {
 			return ErrInstanceChanged
 		}
+		if _, bound := current.Annotations[api.AnnotationInitializationNamespaceUID]; bound {
+			return ErrInstanceChanged
+		}
 		before := current.DeepCopy()
 		before.UID = ""
 		current.Finalizers = slices.DeleteFunc(current.Finalizers, func(f string) bool { return f == api.FinalizerInitializationWriter })
 		current.Annotations[api.AnnotationInitializationWritesDrained] = "true"
+		if namespaceUID != "" {
+			current.Annotations[api.AnnotationInitializationNamespaceUID] = string(namespaceUID)
+		}
 		deleting := !current.DeletionTimestamp.IsZero()
 		if complete && !deleting {
 			delete(current.Annotations, api.AnnotationInitializationPending)

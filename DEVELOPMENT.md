@@ -677,7 +677,10 @@ Kubernetes rejection, not a timeout, transport failure, or uncertain server
 response. After all writes finish, success releases the namespace pin, then
 atomically removes the Agent writer finalizer, records the immutable
 `cetirun.microsoft.com/initialization-writes-drained: "true"` receipt, and clears
-pending. These metadata updates use UID and resource-version preconditions.
+pending. When namespace creation succeeds, the same acknowledgement records its
+actual UID in the immutable `cetirun.microsoft.com/initialization-namespace-uid`
+annotation on the Agent. These metadata updates use UID and resource-version
+preconditions.
 
 A definitively failed initialization records the drain receipt but retains
 pending and its owned namespace pin. The Agent can then be deleted before retrying.
@@ -688,6 +691,12 @@ Secrets with UID/resource-version preconditions and confirms their absence throu
 the uncached API reader. Namespace GC may have completed an empty scan before an
 admitted CREATE committed; removing only the namespace metadata pin would otherwise
 strand that late Secret under a reusable namespace name.
+
+Orphan deletion can remove the namespace's Agent owner reference before the
+writer drains. The recorded namespace UID still permits release of that exact
+namespace's writer pin after drain. An active orphaned namespace and its contents
+are retained, not adopted or deleted. A replacement namespace or one now owned by
+another resource is not modified.
 
 **Unknown outcomes deliberately hold cleanup indefinitely.** Process loss,
 an ambiguous CREATE, or an unconfirmed acknowledgement retains the barrier;
@@ -703,7 +712,10 @@ both pins and escalate operationally; do not force-remove finalizers or reuse na
 After establishing the proof, an authorized platform administrator may perform a
 UID/resource-version-conditional, metadata-only Agent update that removes only
 the writer finalizer and adds the drain receipt. For legacy records, add only the
-receipt. Preserve pending, ordinary and unrelated finalizers, owners and spec.
+receipt when no namespace was created. If creation succeeded and its namespace
+binding is absent, include the independently verified original namespace UID in
+the same acknowledgement. Never infer that identity from its name alone.
+Preserve pending, ordinary and unrelated finalizers, owners and spec.
 Then request normal deletion and let the Operator remove late credentials and
 the namespace pin. An unrelated existing namespace is never modified by this
 cleanup and requires separate administrator resolution.

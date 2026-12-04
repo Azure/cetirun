@@ -39,11 +39,14 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("read initializing namespace: %w", err)
 	}
-	owned := err == nil && connectionsMCPBrokerOwned(namespace, instance)
-	if progressed && err == nil && !owned {
+	recordedUID := instance.Annotations[api.AnnotationInitializationNamespaceUID]
+	bound := err == nil && recordedUID != "" && string(namespace.UID) == recordedUID
+	owned := err == nil && connectionsMCPBrokerOwned(namespace, instance) && (recordedUID == "" || bound)
+	orphaned := bound && len(namespace.OwnerReferences) == 0 && !instance.DeletionTimestamp.IsZero()
+	if progressed && err == nil && !owned && !orphaned {
 		return ctrl.Result{}, fmt.Errorf("cannot restore initialization with an unowned namespace")
 	}
-	if owned && controllerutil.ContainsFinalizer(namespace, api.FinalizerInitializationWriter) {
+	if (owned || orphaned) && controllerutil.ContainsFinalizer(namespace, api.FinalizerInitializationWriter) {
 		if !namespace.DeletionTimestamp.IsZero() {
 			wait, err := r.removeLateInitializationCredentials(ctx, namespace)
 			if err != nil {
@@ -60,7 +63,7 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 			return ctrl.Result{}, fmt.Errorf("release initialization namespace pin: %w", err)
 		}
 	}
-	if progressed {
+	if progressed && !orphaned {
 		// A previous Operator may have started provisioning during a rolling
 		// upgrade. Restore its full lifecycle rather than using bootstrap-only cleanup.
 		log.FromContext(ctx).Info("Restoring reconciliation after initialization already progressed", "name", instance.Name)
@@ -76,8 +79,8 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 		return ctrl.Result{}, nil
 	}
 
-	// Provisioning has not started. Only the namespace bound to this Agent UID
-	// can contain resources from initialization; never run legacy adoption cleanup.
+	// An orphaned namespace is retained, not adopted or deleted. The durable
+	// namespace UID permits only releasing the originating writer's pin.
 	if owned {
 		if namespace.DeletionTimestamp.IsZero() {
 			if err := r.Delete(ctx, namespace, client.Preconditions{UID: &namespace.UID, ResourceVersion: &namespace.ResourceVersion}); client.IgnoreNotFound(err) != nil {

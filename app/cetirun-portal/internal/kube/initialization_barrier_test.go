@@ -19,6 +19,76 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
+func TestInitializationDrainRecordsCreatedNamespaceUIDAfterOrphaning(t *testing.T) {
+	ctx := context.Background()
+	storage := newFakeClient()
+	var createdUID string
+	creator := func(ctx context.Context, object client.Object, options ...client.CreateOption) error {
+		if err := storage.Create(ctx, object, options...); err != nil {
+			return err
+		}
+		if namespace, ok := object.(*corev1.Namespace); ok {
+			createdUID = string(namespace.UID)
+			agent := &api.Agent{}
+			if err := storage.Get(ctx, client.ObjectKey{Name: "alice"}, agent); err != nil {
+				return err
+			}
+			if err := storage.Delete(ctx, agent, client.PropagationPolicy(metav1.DeletePropagationOrphan)); err != nil {
+				return err
+			}
+			orphan := namespace.DeepCopy()
+			orphan.OwnerReferences = nil
+			if err := storage.Update(ctx, orphan); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_, err := createBarrierAgent(ctx, NewClient(storage, creator))
+	if !errors.Is(err, ErrInstanceInitializationFailed) || createdUID == "" {
+		t.Fatalf("expected interrupted initialization with a created namespace: %v", err)
+	}
+	agent := requireWriterBarrier(t, storage, false)
+	if agent.Annotations[api.AnnotationInitializationNamespaceUID] != createdUID || !IsInstanceInitializationPending(agent) {
+		t.Fatal("drain acknowledgement lost the original namespace identity")
+	}
+	namespace := &corev1.Namespace{}
+	if err := storage.Get(ctx, client.ObjectKey{Name: "cetirun-alice"}, namespace); err != nil ||
+		len(namespace.OwnerReferences) != 0 || !slices.Contains(namespace.Finalizers, api.FinalizerInitializationWriter) {
+		t.Fatalf("orphan fixture lost its protected namespace: %v", err)
+	}
+}
+
+func TestInitializationDrainDoesNotBindExistingNamespace(t *testing.T) {
+	ctx := context.Background()
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cetirun-alice", UID: "unrelated-namespace"}}
+	storage := newFakeClient(namespace)
+	_, err := createBarrierAgent(ctx, NewClient(storage, storage.Create))
+	if !errors.Is(err, ErrInstanceInitializationFailed) || !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("expected namespace creation conflict: %v", err)
+	}
+	agent := requireWriterBarrier(t, storage, false)
+	if _, bound := agent.Annotations[api.AnnotationInitializationNamespaceUID]; bound {
+		t.Fatal("failed CREATE bound an existing namespace to the Agent")
+	}
+}
+
+func TestInitializationCompletionPersistsNamespaceIdentity(t *testing.T) {
+	ctx := context.Background()
+	storage := newFakeClient()
+	agent, err := createBarrierAgent(ctx, NewClient(storage, storage.Create))
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := &corev1.Namespace{}
+	if err := storage.Get(ctx, client.ObjectKey{Name: "cetirun-alice"}, namespace); err != nil {
+		t.Fatal(err)
+	}
+	if namespace.UID == "" || agent.Annotations[api.AnnotationInitializationNamespaceUID] != string(namespace.UID) {
+		t.Fatal("completed initialization did not persist its namespace UID")
+	}
+}
+
 func createBarrierAgent(ctx context.Context, c *Client) (*api.Agent, error) {
 	return c.CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "", api.HarnessSpec{}, "dummy-gateway", "", "")
 }
