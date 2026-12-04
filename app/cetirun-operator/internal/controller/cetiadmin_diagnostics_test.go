@@ -6,6 +6,7 @@ package controller
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -127,6 +128,57 @@ func TestCetiAdminDiagnosticGrantFailureIsLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.targetRole(diagnostic.Name)
+}
+
+// CetiAdmin reads its own Pod, events and logs with the read-only diagnostics
+// role, also when no platform namespace is configured, and when the list names
+// its namespace. It gets no Secret, exec or write access there.
+func TestCetiAdminReadsItsOwnNamespace(t *testing.T) {
+	for _, listed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "not listed", true: "listed"}[listed], func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			if listed {
+				f.config.PlatformReadNamespaces = []string{"cetirun-" + f.config.InstanceName}
+				f.updateConfig()
+			}
+			f.converge()
+			state := f.state()
+			bindings := &rbacv1.RoleBindingList{}
+			if err := f.kube.List(f.ctx, bindings, client.InNamespace(state.Namespace.Name)); err != nil {
+				t.Fatal(err)
+			}
+			var own []rbacv1.RoleBinding
+			for _, binding := range bindings.Items {
+				if slices.Contains(binding.Subjects, rbacv1.Subject{Kind: "ServiceAccount", Name: state.ServiceAccount.Name, Namespace: state.ServiceAccount.Namespace}) {
+					own = append(own, binding)
+				}
+			}
+			if len(own) != 1 || own[0].Name != cetiAdminAccessName(state)+"-diagnostics" || !diagnosticBindingOwned(&own[0], state) {
+				t.Fatalf("CetiAdmin has no single diagnostics binding in its own namespace: %+v", own)
+			}
+			role := f.targetRole(state.Namespace.Name)
+			for _, resource := range []string{"pods", "events", "configmaps", "statefulsets"} {
+				group := ""
+				if resource == "statefulsets" {
+					group = "apps"
+				}
+				if !controllerRulesAllow(role.Rules, group, resource, "list", "") {
+					t.Errorf("CetiAdmin cannot list its own %s", resource)
+				}
+			}
+			if !controllerRulesAllow(role.Rules, "", "pods/log", "get", instanceServiceName(state.Agent.Name)+"-0") {
+				t.Error("CetiAdmin cannot read the logs of its own Pod")
+			}
+			for _, item := range []struct{ group, resource, verb string }{
+				{"", "secrets", "get"}, {"", "secrets", "list"}, {"", "pods/exec", "create"}, {"", "pods", "delete"},
+				{"", "pods", "patch"}, {"", "configmaps", "update"}, {"apps", "statefulsets", "patch"}, {"", "events", "create"},
+			} {
+				if controllerRulesAllow(role.Rules, item.group, item.resource, item.verb, "any") {
+					t.Errorf("CetiAdmin can %s %s in its own namespace", item.verb, item.resource)
+				}
+			}
+		})
+	}
 }
 
 func TestCetiAdminDiagnosticConflictPreservesForeignBinding(t *testing.T) {
