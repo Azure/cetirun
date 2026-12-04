@@ -679,7 +679,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('GOFLAGS: "-mod=readonly"', check)
         self.assertIn("KUBECONFIG: /dev/null", check)
         self.assertIn('USE_EXISTING_CLUSTER: "false"', check)
-        self.assertIn("run: go test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer)$' -count=1", check)
+        self.assertIn("run: go test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer|CredentialEditsAPIServer)$' -count=1", check)
         self.assertLess(text.index('echo "KUBEBUILDER_ASSETS=$tools_dir"'), text.index(download))
         self.assertLess(text.index(download), text.index(check))
         self.assertNotIn("continue-on-error:", check)

@@ -108,17 +108,52 @@ func TestPortalCreatedNamespaceBelongsToNewAgent(t *testing.T) {
 	}
 }
 
-func TestPortalNamespaceOwnershipRejectsReplacement(t *testing.T) {
-	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "agent-uid"}}
-	created := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cetirun-example", UID: "created-uid"}}
-	replacement := created.DeepCopy()
-	replacement.UID = "replacement-uid"
-	c := newFakeClient(replacement)
-	if err := NewClient(c).bindCreatedNamespace(context.Background(), created, agent); err == nil {
-		t.Fatal("Portal adopted a replacement namespace")
-	}
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(replacement), replacement); err != nil || len(replacement.OwnerReferences) != 0 {
-		t.Fatalf("replacement namespace changed: %v", err)
+func TestPortalInitializationRejectsNamespaceReplacementOrOwnerChange(t *testing.T) {
+	for _, change := range []string{"replacement", "foreign-owner", "owner-removed"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			c := newFakeClient()
+			var changed *corev1.Namespace
+			create := func(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+				if err := c.Create(ctx, obj, opts...); err != nil {
+					return err
+				}
+				if namespace, ok := obj.(*corev1.Namespace); ok {
+					changed = namespace.DeepCopy()
+					if change == "replacement" {
+						changed.Finalizers = nil
+						if err := c.Update(ctx, changed); err != nil {
+							return err
+						}
+						if err := c.Delete(ctx, changed); err != nil {
+							return err
+						}
+						changed.UID, changed.ResourceVersion = "replacement-uid", ""
+						changed.OwnerReferences = nil
+						return c.Create(ctx, changed)
+					}
+					if change == "foreign-owner" {
+						changed.OwnerReferences[0].UID = "foreign-agent"
+					} else {
+						changed.OwnerReferences = nil
+					}
+					return c.Update(ctx, changed)
+				}
+				return nil
+			}
+			agent, err := NewClient(c, create).CreateInstance(ctx, "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", "")
+			if err == nil || changed == nil || agent == nil || !IsInstanceInitializationPending(agent) {
+				t.Fatalf("initialization accepted an unsafe namespace: %v", err)
+			}
+			stored := &corev1.Namespace{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(changed), stored); err != nil || stored.ResourceVersion != changed.ResourceVersion {
+				t.Fatalf("initialization changed the replacement or foreign namespace: %v", err)
+			}
+			secrets := &corev1.SecretList{}
+			if err := c.List(ctx, secrets); err != nil || len(secrets.Items) != 0 {
+				t.Fatalf("initialization wrote credentials to an unsafe namespace: %v", err)
+			}
+		})
 	}
 }
 
@@ -182,20 +217,25 @@ func TestPortalNamespaceOwnershipRBAC(t *testing.T) {
 	}
 }
 
-func TestPortalNamespaceBindingRetriesWithoutTakingOverOwnership(t *testing.T) {
+func TestPortalInitializationReleaseRetriesWithoutTakingOverOwnership(t *testing.T) {
 	for _, foreignOwner := range []bool{false, true} {
 		t.Run(fmt.Sprintf("foreign-owner=%v", foreignOwner), func(t *testing.T) {
 			ctx := context.Background()
-			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cetirun-example", UID: "namespace-uid"}}
-			agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "agent-uid"}}
 			attempts := 0
-			c := fake.NewClientBuilder().WithScheme(newScheme()).WithObjects(namespace).
+			c := fake.NewClientBuilder().WithScheme(newScheme()).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						obj.SetUID(types.UID("test-" + obj.GetName()))
+						return c.Create(ctx, obj, opts...)
+					},
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*corev1.Namespace); !ok {
+							return c.Patch(ctx, obj, patch, opts...)
+						}
 						attempts++
 						if attempts == 1 {
 							latest := &corev1.Namespace{}
-							if err := c.Get(ctx, client.ObjectKeyFromObject(namespace), latest); err != nil {
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
 								return err
 							}
 							latest.Annotations = map[string]string{"example.com/concurrent-edit": "preserved"}
@@ -212,12 +252,12 @@ func TestPortalNamespaceBindingRetriesWithoutTakingOverOwnership(t *testing.T) {
 						return c.Patch(ctx, obj, patch, opts...)
 					},
 				}).Build()
-			err := NewClient(c).bindCreatedNamespace(ctx, namespace, agent)
+			agent, err := NewClient(c, c.Create).CreateInstance(ctx, "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", "")
 			if foreignOwner && err == nil || !foreignOwner && err != nil {
 				t.Fatalf("unexpected ownership result: %v", err)
 			}
 			stored := &corev1.Namespace{}
-			if err := c.Get(ctx, client.ObjectKeyFromObject(namespace), stored); err != nil {
+			if err := c.Get(ctx, client.ObjectKey{Name: "cetirun-example"}, stored); err != nil {
 				t.Fatal(err)
 			}
 			expectedOwner := agent.UID
@@ -227,7 +267,8 @@ func TestPortalNamespaceBindingRetriesWithoutTakingOverOwnership(t *testing.T) {
 				expectedAttempts = 1
 			}
 			if attempts != expectedAttempts || len(stored.OwnerReferences) != 1 || stored.OwnerReferences[0].UID != expectedOwner ||
-				stored.Annotations["example.com/concurrent-edit"] != "preserved" {
+				stored.Annotations["example.com/concurrent-edit"] != "preserved" ||
+				slices.Contains(stored.Finalizers, api.FinalizerInitializationWriter) != foreignOwner {
 				t.Fatalf("ownership retry lost concurrent metadata or took over a namespace: attempts=%d, metadata=%+v", attempts, stored.ObjectMeta)
 			}
 		})

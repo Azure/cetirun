@@ -391,38 +391,6 @@ func (c *Client) GetTailscaleAuthKey(ctx context.Context, namespace, secretName 
 	return string(keyBytes), nil
 }
 
-// ensureNamespace creates the instance namespace if it doesn't already exist.
-func (c *Client) ensureNamespace(ctx context.Context, ns, alias string) error {
-	_, err := c.createNamespace(ctx, ns, alias)
-	return err
-}
-
-// createNamespace returns only a namespace created by this call, never an
-// existing namespace that a same-named Agent might otherwise adopt.
-// The Operator adds its protected managed-by label during reconciliation.
-func (c *Client) createNamespace(ctx context.Context, ns, alias string) (*corev1.Namespace, error) {
-	nsObj := &corev1.Namespace{}
-	err := c.client.Get(ctx, client.ObjectKey{Name: ns}, nsObj)
-	if err == nil {
-		return nil, instanceinitialization.ValidateNamespace(nsObj)
-	}
-	if !errors.IsNotFound(err) {
-		return nil, fmt.Errorf("get namespace %s: %w", ns, err)
-	}
-	nsObj = newInstanceNamespace(ns, alias)
-	if err := c.client.Create(ctx, nsObj); err != nil {
-		if !errors.IsAlreadyExists(err) {
-			return nil, err
-		}
-		current := &corev1.Namespace{}
-		if err := c.client.Get(ctx, client.ObjectKey{Name: ns}, current); err != nil {
-			return nil, err
-		}
-		return nil, instanceinitialization.ValidateNamespace(current)
-	}
-	return nsObj, nil
-}
-
 func newInstanceNamespace(ns, alias string) *corev1.Namespace {
 	return &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -433,31 +401,6 @@ func newInstanceNamespace(ns, alias string) *corev1.Namespace {
 			},
 		},
 	}
-}
-
-func (c *Client) bindCreatedNamespace(ctx context.Context, created *corev1.Namespace, agent *cetirunv1alpha1.Agent) error {
-	if created.UID == "" || agent.UID == "" {
-		return fmt.Errorf("namespace and Agent must have persisted UIDs")
-	}
-	owner := metav1.OwnerReference{APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: agent.Name, UID: agent.UID}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current := &corev1.Namespace{}
-		if err := c.client.Get(ctx, client.ObjectKeyFromObject(created), current); err != nil {
-			return err
-		}
-		if current.UID != created.UID || !current.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("newly created namespace was replaced or is deleting")
-		}
-		if len(current.OwnerReferences) != 0 {
-			if len(current.OwnerReferences) == 1 && current.OwnerReferences[0] == owner {
-				return nil
-			}
-			return fmt.Errorf("newly created namespace already has another owner")
-		}
-		before := current.DeepCopy()
-		current.OwnerReferences = []metav1.OwnerReference{owner}
-		return c.client.Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
-	})
 }
 
 // UpdateInstance updates an existing Agent CR and its associated Secrets.
@@ -471,7 +414,7 @@ func (c *Client) UpdateInstance(ctx context.Context, alias string, opts UpdateIn
 // Unlike UpdateInstance (which looks up by alias==metadata.name), this uses
 // the actual CR name so it works for instances with custom names (multi-instance).
 func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, opts UpdateInstanceOpts) (*cetirunv1alpha1.Agent, error) {
-	// Pre-flight: verify the instance exists and get the alias for namespace/secret ops.
+	// Bind this edit to the Agent that passed authorization.
 	existing, err := c.GetInstanceByName(ctx, instanceName)
 	if err != nil {
 		return nil, err
@@ -482,17 +425,25 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 	if opts.ExpectedUID == "" {
 		opts.ExpectedUID = existing.UID
 	}
-	alias := existing.Spec.User.Alias
-	ns := fmt.Sprintf("cetirun-%s", instanceName)
+	var namespace *corev1.Namespace
+	if opts.GatewayToken != nil && *opts.GatewayToken != "" || opts.TailscaleAuthKey != nil && *opts.TailscaleAuthKey != "" {
+		if existing.UID == "" || existing.ResourceVersion == "" {
+			return nil, ErrInstanceChanged
+		}
+		if opts.ExpectedResourceVersion == "" {
+			opts.ExpectedResourceVersion = existing.ResourceVersion
+		}
+		namespace, err = c.instanceEditNamespace(ctx, existing, opts, "")
+		if err != nil {
+			return nil, err
+		}
+	}
 	secretsUpdated := false
 	// Once a Secret is written, a failure after it names it as written.
 	written := []string{}
 
 	if opts.GatewayToken != nil && *opts.GatewayToken != "" {
-		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
-			return nil, fmt.Errorf("ensure namespace %s: %w", ns, err)
-		}
-		if err := c.createOrUpdateSecret(ctx, ns, "gateway-token", map[string][]byte{
+		if err := c.updateInstanceSecret(ctx, existing, namespace, opts, "gateway-token", map[string][]byte{
 			"OPENCLAW_GATEWAY_TOKEN": []byte(*opts.GatewayToken),
 		}); err != nil {
 			return nil, fmt.Errorf("update gateway-token secret: %w", err)
@@ -501,10 +452,7 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 		written = append(written, FieldGatewayToken)
 	}
 	if opts.TailscaleAuthKey != nil && *opts.TailscaleAuthKey != "" {
-		if err := c.ensureNamespace(ctx, ns, alias); err != nil {
-			return nil, appliedIn(fmt.Errorf("ensure namespace %s: %w", ns, err), written)
-		}
-		if err := c.createOrUpdateSecret(ctx, ns, "tailscale-auth", map[string][]byte{
+		if err := c.updateInstanceSecret(ctx, existing, namespace, opts, "tailscale-auth", map[string][]byte{
 			"TAILSCALE_AUTH_KEY": []byte(*opts.TailscaleAuthKey),
 		}); err != nil {
 			return nil, appliedIn(fmt.Errorf("update tailscale-auth secret: %w", err), written)
@@ -521,6 +469,11 @@ func (c *Client) UpdateInstanceByName(ctx context.Context, instanceName string, 
 		}
 		if err := validateInstanceUpdate(instance, opts); err != nil {
 			return err
+		}
+		if namespace != nil {
+			if _, err := c.instanceEditNamespace(ctx, existing, opts, namespace.UID); err != nil {
+				return err
+			}
 		}
 		before := instance.DeepCopy()
 		crChanged := false
@@ -628,47 +581,6 @@ func touchSecretAnnotation(instance *cetirunv1alpha1.Agent) {
 		instance.Annotations = make(map[string]string)
 	}
 	instance.Annotations[AnnotationSecretUpdatedAt] = time.Now().UTC().Format(time.RFC3339Nano)
-}
-
-// createOrUpdateSecret creates an Opaque Secret or updates it if it already exists.
-//
-// For the "gateway-token" secret, this also ensures an CETIRUN_AUTH_KEY field
-// is present (auto-generated 48-char alphanumeric, preserved across updates).
-// CETIRUN_AUTH_KEY signs Hermes Dashboard sessions. The chart cannot manage
-// this field itself because Portal passes the secret in as
-// secrets.existingSecret, which skips the chart's Secret template.
-func (c *Client) createOrUpdateSecret(ctx context.Context, ns, name string, data map[string][]byte) error {
-	secret := &corev1.Secret{}
-	err := c.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, secret)
-	if err == nil {
-		// Preserve CETIRUN_AUTH_KEY (and any other chart-managed fields the
-		// caller didn't supply) by merging caller-supplied data over the
-		// in-cluster Secret. Replacing secret.Data outright would rotate the
-		// Dashboard session key on every update, since env-var-mounted secrets
-		// do not refresh in running Pods.
-		if secret.Data == nil {
-			secret.Data = map[string][]byte{}
-		}
-		for k, v := range data {
-			secret.Data[k] = v
-		}
-		if err := ensureCetiRunAuthKey(secret, name); err != nil {
-			return err
-		}
-		return c.client.Update(ctx, secret)
-	}
-	if !errors.IsNotFound(err) {
-		return fmt.Errorf("get secret %s/%s: %w", ns, name, err)
-	}
-	return c.createSecret(ctx, ns, name, data)
-}
-
-func (c *Client) createSecret(ctx context.Context, ns, name string, data map[string][]byte) error {
-	secret, err := newCredentialSecret(ns, name, data)
-	if err != nil {
-		return err
-	}
-	return c.client.Create(ctx, secret)
 }
 
 func newCredentialSecret(ns, name string, data map[string][]byte) (*corev1.Secret, error) {

@@ -323,7 +323,7 @@ func TestUpdateInstanceNamesTheSecretsWrittenBeforeAFailure(t *testing.T) {
 	ctx := context.Background()
 	agent := sampleInstance()
 	agent.UID = "uid-alice"
-	storage := newFakeClient(agent).(client.WithWatch)
+	storage := newFakeClient(agent, credentialEditNamespace(agent)).(client.WithWatch)
 	current := &api.Agent{}
 	if err := storage.Get(ctx, client.ObjectKeyFromObject(agent), current); err != nil {
 		t.Fatal(err)
@@ -348,11 +348,16 @@ func TestUpdateInstanceNamesTheSecretsWrittenBeforeAFailure(t *testing.T) {
 		},
 	}))
 	token := "new-token"
+	tailscale := "dummy-tailscale"
 	_, err := c.UpdateInstanceByName(ctx, agent.Name, UpdateInstanceOpts{GatewayToken: &token,
-		ExpectedUID: current.UID, ExpectedResourceVersion: current.ResourceVersion})
+		TailscaleAuthKey: &tailscale,
+		ExpectedUID:      current.UID, ExpectedResourceVersion: current.ResourceVersion})
 	fields, applied := Applied(err)
 	if !changed || !applied || !reflect.DeepEqual(fields, []string{FieldGatewayToken}) || !errors.Is(err, ErrInstanceChanged) {
 		t.Fatalf("err %v, applied %v, fields %v", err, applied, fields)
+	}
+	if err := storage.Get(ctx, client.ObjectKey{Namespace: "cetirun-alice", Name: "tailscale-auth"}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("credential writes continued after the Agent changed: %v", err)
 	}
 	// Without a Secret in the request, nothing took effect.
 	name := "Renamed"

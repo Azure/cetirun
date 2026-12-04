@@ -266,6 +266,11 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		controllerutil.ContainsFinalizer(instance, cetirunv1alpha1.FinalizerInitializationWriter) {
 		return r.reconcileInstanceInitialization(ctx, instance)
 	}
+	if !instance.DeletionTimestamp.IsZero() {
+		if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+			return result, err
+		}
+	}
 	// The phase stored when this reconcile started. Lifecycle events report
 	// transitions from it, so that the periodic full reconcile of an Agent
 	// at steady state records no events.
@@ -1388,6 +1393,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 // handleDelete performs cleanup and removes the finalizer.
 func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1alpha1.Agent) (ctrl.Result, error) {
+	if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+		return result, err
+	}
 	logger := log.FromContext(ctx)
 	alias := instance.Spec.User.Alias
 	reconciledSandbox, err := r.recordedReconciledSandbox(ctx, instance)

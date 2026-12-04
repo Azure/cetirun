@@ -149,8 +149,9 @@ func initializationReviewAgent(name string, runtime api.AgentType) *api.Agent {
 func initializationReviewReconciler(c client.Client, reader client.Reader, hc *fakeHelmClient) *controller.AgentReconciler {
 	return &controller.AgentReconciler{
 		Client: c, APIReader: reader, Scheme: c.Scheme(), HelmClient: hc,
-		EventRecorder: record.NewFakeRecorder(100),
-		DomainSuffix:  "example.com", IstioRevision: "test", DefaultModel: "test-model",
+		OperatorNamespace: "cetirun-system",
+		EventRecorder:     record.NewFakeRecorder(100),
+		DomainSuffix:      "example.com", IstioRevision: "test", DefaultModel: "test-model",
 		AgentIdentityEnabled: false, ConnectionsMCPBrokerNamespace: "", ConnectionsMCPBrokerServiceAccount: "",
 	}
 }
@@ -344,6 +345,10 @@ func initializationReviewLifecycleAPI(t *testing.T, ctx context.Context, storage
 	rejectPatch, rejectStatusPatch := guard.Patch, guard.SubResourcePatch
 	guard.Patch = func(callCtx context.Context, c client.WithWatch, object client.Object, patch client.Patch, options ...client.PatchOption) error {
 		if current, ok := object.(*api.Agent); ok && current.UID == replacement.UID {
+			if !current.DeletionTimestamp.IsZero() && !slices.Contains(current.Finalizers, api.Finalizer) {
+				stored := readAgent()
+				initializationWriterAssertOptimisticPatch(t, current, patch, stored.ResourceVersion)
+			}
 			return c.Patch(callCtx, object, patch, options...)
 		}
 		return rejectPatch(callCtx, c, object, patch, options...)
@@ -386,15 +391,29 @@ func initializationReviewLifecycleAPI(t *testing.T, ctx context.Context, storage
 	if err := storage.Delete(ctx, replacement, client.Preconditions{UID: &replacement.UID, ResourceVersion: &replacement.ResourceVersion}); err != nil {
 		t.Fatal("delete replacement Agent:", err)
 	}
-	for range 2 {
+	for range 5 {
 		_, err := r.Reconcile(ctx, request)
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "retained") {
-			t.Fatalf("replacement deletion must explicitly refuse the retained namespace before uninstall: %v", err)
+		if err != nil {
+			t.Fatalf("replacement deletion must finish UID-scoped cleanup without touching the retained namespace: %v", err)
 		}
 		assertRetained()
-		current := readAgent()
-		if current.UID != replacement.UID || current.DeletionTimestamp.IsZero() || !slices.Contains(current.Finalizers, api.Finalizer) {
-			t.Fatal("rejected replacement cleanup must retain its ordinary finalizer")
+		if err := reader.Get(ctx, agentKey, &api.Agent{}); apierrors.IsNotFound(err) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
 		}
 	}
+	if err := reader.Get(ctx, agentKey, &api.Agent{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("replacement remains Terminating: %v", err)
+	}
+	agents := &api.AgentList{}
+	if err := reader.List(ctx, agents); err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range agents.Items {
+		if current.Name == replacement.Name || current.UID == replacement.UID {
+			t.Fatal("deleted replacement still consumes an Agent list/quota slot")
+		}
+	}
+	assertRetained()
 }

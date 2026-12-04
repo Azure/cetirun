@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/registryauth"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -57,6 +58,16 @@ func sampleInstance() *cetirunv1alpha1.Agent {
 			},
 		},
 	}
+}
+
+func credentialEditNamespace(instance *cetirunv1alpha1.Agent) *corev1.Namespace {
+	if instance.UID == "" {
+		instance.UID = types.UID("agent-" + instance.Name)
+	}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "cetirun-" + instance.Name, UID: types.UID("namespace-" + instance.Name),
+		OwnerReferences: []metav1.OwnerReference{registryauth.Owner(instance)},
+	}}
 }
 
 func TestGetInstance_Success(t *testing.T) {
@@ -444,7 +455,8 @@ func TestUpdateInstance_DisplayNameAndTeam(t *testing.T) {
 }
 
 func TestUpdateInstance_GatewayToken(t *testing.T) {
-	fc := newFakeClient(sampleInstance())
+	agent := sampleInstance()
+	fc := newFakeClient(agent, credentialEditNamespace(agent))
 	c := NewClient(fc)
 
 	token := "new-gw-token"
@@ -472,7 +484,8 @@ func TestUpdateInstance_GatewayToken(t *testing.T) {
 }
 
 func TestUpdateInstance_EnableTailscale(t *testing.T) {
-	fc := newFakeClient(sampleInstance())
+	agent := sampleInstance()
+	fc := newFakeClient(agent, credentialEditNamespace(agent))
 	c := NewClient(fc)
 
 	tsKey := "tskey-auth-new"

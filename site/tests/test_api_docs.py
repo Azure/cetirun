@@ -12,6 +12,26 @@ REPO = SITE.parent
 
 
 class ApiDocumentationTests(unittest.TestCase):
+    def test_portal_initialization_and_audit_contract(self) -> None:
+        page = (SITE / "content/en/docs/reference/portal-api.md").read_text()
+        initialization = page.split("## Agent initialization\n", 1)[1].split("\n## ", 1)[0]
+        for code in (
+            "initialization_failed",
+            "initialization_unconfirmed",
+            "initialization_pending",
+            "namespace_retained",
+            "instance_changed",
+        ):
+            with self.subTest(code=code):
+                self.assertIn(f"`{code}`", initialization)
+        self.assertIn("they never create a namespace", initialization)
+        self.assertIn("deletion alone cannot release the protection", initialization)
+        self.assertIn("original writer and every submitted request", initialization)
+        self.assertIn("An Agent create reserves the Agent first.", page)
+        self.assertIn("no\ncredential Secret is written and `applied_fields` is empty", page)
+        self.assertIn("`409 initialization_pending`\nwithout saving credentials", page)
+        self.assertNotIn("An Agent create or update writes the gateway token", page)
+
     def test_yaml_examples_use_registered_kinds(self):
         examples = []
         for page in (SITE / "content/en/docs").rglob("*.md"):

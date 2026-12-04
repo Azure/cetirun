@@ -172,7 +172,7 @@ jobs:
           GOFLAGS: "-mod=readonly"
           KUBECONFIG: /dev/null
           USE_EXISTING_CLUSTER: "false"
-        run: go test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer)$' -count=1
+        run: go test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer|CredentialEditsAPIServer)$' -count=1
 
   docker-build:
     name: Operator image CVEs

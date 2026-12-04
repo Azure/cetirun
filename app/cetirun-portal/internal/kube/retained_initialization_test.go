@@ -62,21 +62,33 @@ func TestRetainedNamespaceRejectsCredentialEditsAndDiagnostics(t *testing.T) {
 	}
 }
 
-func TestNamespaceCreationRaceRechecksRetention(t *testing.T) {
+func TestCredentialEditRechecksNamespaceRetention(t *testing.T) {
 	ctx := context.Background()
-	storage := newFakeClient()
+	agent := sampleInstance()
+	namespace := credentialEditNamespace(agent)
+	storage := newFakeClient(agent, namespace)
 	guarded := interceptor.NewClient(storage.(client.WithWatch), interceptor.Funcs{
-		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if _, namespace := obj.(*corev1.Namespace); namespace {
-				if err := c.Create(ctx, retainedInitializationNamespace()); err != nil {
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, secret := obj.(*corev1.Secret); secret {
+				current := &corev1.Namespace{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(namespace), current); err != nil {
+					return err
+				}
+				current.Annotations = retainedInitializationNamespace().Annotations
+				if err := c.Update(ctx, current); err != nil {
 					return err
 				}
 			}
-			return c.Create(ctx, obj, opts...)
+			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	if err := NewClient(guarded).ensureNamespace(ctx, "cetirun-alice", "alice"); !errors.Is(err, instanceinitialization.ErrNamespaceRetained) {
-		t.Fatalf("AlreadyExists race bypassed the retention guard: %v", err)
+	token := "dummy-requested"
+	if _, err := NewClient(guarded).UpdateInstanceByName(ctx, agent.Name, UpdateInstanceOpts{GatewayToken: &token}); !errors.Is(err, instanceinitialization.ErrNamespaceRetained) {
+		t.Fatalf("delayed Secret read bypassed the retention guard: %v", err)
+	}
+	secrets := &corev1.SecretList{}
+	if err := storage.List(ctx, secrets); err != nil || len(secrets.Items) != 0 {
+		t.Fatalf("blocked edit wrote credentials: %v", err)
 	}
 }
 

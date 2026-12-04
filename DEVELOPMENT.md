@@ -703,10 +703,22 @@ without changing the namespace, even if writes have already drained. Before
 releasing an active orphan's pin, it atomically records the original Agent UID in
 `cetirun.microsoft.com/retained-initialization-owner` on the namespace. This
 receipt survives Agent deletion. New Portal creation, credential edits and
-ordinary Operator provisioning/deletion reject the retained namespace, including
+ordinary Operator provisioning reject the retained namespace, including
 same-name Agents without supplied credentials and deployments without Broker
 storage. Use a different Agent name or explicitly remove the retained namespace
 after deciding its contents are no longer needed; it is never adopted implicitly.
+
+Deletion of a replacement that never provisioned does not touch the retained
+namespace. The Operator verifies the replacement UID and lack of an execution
+lifetime, completes its own UID-scoped registry, identity, Broker and Gateway
+cleanup, then removes only its lifecycle finalizer. Failed or unconfirmed cleanup
+keeps that finalizer. Unrelated finalizers remain for their owning controllers.
+
+Ordinary credential edits never create a namespace. They require a live,
+UID-bound namespace with the Agent's exact owner reference, recheck the Agent
+identity and authorization, and preserve Secret UID/resource-version conditions.
+Missing or replaced namespaces return `409 instance_changed`; metadata-only edits
+do not require a namespace.
 
 **Unknown outcomes deliberately hold cleanup indefinitely.** Process loss,
 an ambiguous CREATE, or an unconfirmed acknowledgement retains the barrier;
@@ -755,7 +767,7 @@ The lifecycle and configuration APIs of the Portal have API-server tests.
 Operator CI also runs them:
 
 ```bash
-go -C app/cetirun-portal test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer)$' -count=1
+go -C app/cetirun-portal test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer|CredentialEditsAPIServer)$' -count=1
 go -C app/cetirun-operator test -tags=envtest ./internal/controller -run '^TestInitializationWriterNamespaceReuseAPIServer$' -count=1
 ```
 

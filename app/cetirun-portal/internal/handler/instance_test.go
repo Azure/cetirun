@@ -1208,7 +1208,7 @@ func TestUpdateInstance_EmptyBodyRejected(t *testing.T) {
 
 func TestUpdateInstance_WithGatewayToken(t *testing.T) {
 	instance := sampleInstance()
-	fc := newFakeClient(instance)
+	fc := newFakeClient(instance, credentialEditNamespace(instance))
 	h := &InstanceHandler{
 		Kube: kube.NewClient(fc),
 	}
@@ -1267,7 +1267,7 @@ func TestUpdateInstance_EmptyDisplayNameUsesNameFallback(t *testing.T) {
 
 func TestUpdateInstance_WithTailscaleAuthKey(t *testing.T) {
 	instance := sampleInstance()
-	fc := newFakeClient(instance)
+	fc := newFakeClient(instance, credentialEditNamespace(instance))
 	h := &InstanceHandler{
 		Kube:   kube.NewClient(fc),
 		Config: config.Config{TailscaleEnabled: true},

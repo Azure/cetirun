@@ -77,7 +77,7 @@ func TestAuditWritesRecordWhatTookEffectBeforeAFailure(t *testing.T) {
 func TestAuditOwnerUpdateNamesTheSecretWrittenBeforeAConflict(t *testing.T) {
 	instance := sampleInstance()
 	instance.Annotations = map[string]string{api.AnnotationOwnerTenantID: managementTenant, api.AnnotationOwnerObjectID: managementOwner}
-	storage := newGatewayFakeClient(instance).(client.WithWatch)
+	storage := newGatewayFakeClient(instance, credentialEditNamespace(instance)).(client.WithWatch)
 	current := &api.Agent{}
 	if err := storage.Get(context.Background(), client.ObjectKeyFromObject(instance), current); err != nil {
 		t.Fatal(err)
