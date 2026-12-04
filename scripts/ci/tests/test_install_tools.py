@@ -229,16 +229,22 @@ class InstallerTests(unittest.TestCase):
         download.assert_not_called()
         self.assert_no_outputs()
 
-    def test_operator_packaging_passes_target_arch_to_existing_installer(self):
+    def test_operator_builds_helm_with_the_shared_go_toolchain(self):
         root = Path(__file__).resolve().parents[3]
         dockerfile = (root / "app/cetirun-operator/Dockerfile").read_text()
         self.assertIn("ARG TARGETARCH", dockerfile)
-        self.assertIn("COPY scripts/ci/install_tools.py scripts/ci/tools.json /tools/", dockerfile)
-        self.assertIn('python3 /tools/install_tools.py --arch "${TARGETARCH}" --bin-dir /out/bin helm', dockerfile)
+        self.assertIn("ENV GOTOOLCHAIN=local", dockerfile)
+        self.assertIn("FROM go-toolchain AS helm-build", dockerfile)
+        self.assertIn("FROM go-toolchain AS builder", dockerfile)
+        self.assertIn("python3 /tools/prepare_helm_source.py --output-dir /out", dockerfile)
+        self.assertIn('CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}"', dockerfile)
+        self.assertIn("make build BINDIR=/out GOFLAGS=-mod=readonly", dockerfile)
         self.assertIn(
-            "COPY --from=cetiadmin-tools --chmod=0755 /out/bin/helm /usr/local/share/cetirun/cetiadmin/bin/helm",
+            "COPY --from=helm-build --chmod=0755 /out/helm /usr/local/share/cetirun/cetiadmin/bin/helm",
             dockerfile,
         )
+        self.assertIn("COPY --from=helm-build /src/LICENSE /licenses/helm.LICENSE", dockerfile)
+        self.assertNotIn("/tools/install_tools.py --", dockerfile)
         self.assertNotIn("BUILDARCH", dockerfile)
         self.assertNotIn("get.helm.sh", dockerfile)
         self.assertNotIn("HELM_VERSION", dockerfile)

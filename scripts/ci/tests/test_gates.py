@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install_tools
 import python_safety
 import scan_image
+import check_operator_image
 import validate
 
 
@@ -229,28 +230,171 @@ class GateTests(unittest.TestCase):
         self.assertNotIn(str(directory / "e2e.yml"), command)
 
     def test_image_exists_before_scanner_download(self):
-        with patch.object(scan_image, "run") as run:
+        clean_report = json.dumps({"Results": []})
+        with patch.object(scan_image, "run", side_effect=["", clean_report]) as run:
             self.assertEqual(scan_image.main(["--image", scan_image.IMAGES[0]]), 0)
-        first, second = [call.args[0] for call in run.call_args_list]
+        calls = [call.args[0] for call in run.call_args_list]
+        first = calls[0]
+        second = calls[-1]
         self.assertEqual(first[:3], ["docker", "image", "inspect"])
         self.assertIn("--exit-code", second)
-        self.assertIn("CRITICAL,HIGH", second)
-        self.assertIn("--ignore-unfixed", second)
+        self.assertIn("--format", second)
+        self.assertIn("json", second)
         self.assertIn(scan_image.TRIVY, second)
         # A local image is read through the Docker daemon.
         self.assertIn("/var/run/docker.sock:/var/run/docker.sock", second)
         self.assertNotIn("--image-src", second)
+        self.assertEqual(len(calls), 2)
 
     def test_a_remote_scan_reads_the_registry_without_the_docker_daemon(self):
         image = "mcr.example.com/example:v1@sha256:" + "1" * 64
-        with patch.object(scan_image, "run") as run:
+        with patch.object(scan_image, "run", return_value=json.dumps({"Results": []})) as run:
             scan_image.scan(image, remote=True)
-        command = run.call_args.args[0]
+        command = run.call_args_list[-1].args[0]
         self.assertEqual(command[command.index("image"):command.index("image") + 3], ["image", "--image-src", "remote"])
         self.assertNotIn("/var/run/docker.sock:/var/run/docker.sock", command)
         self.assertEqual(command[-1], image)
-        self.assertIn("CRITICAL,HIGH", command)
-        self.assertIn("--ignore-unfixed", command)
+        self.assertIn("--format", command)
+        self.assertIn("json", command)
+
+    def test_blocked_go_vulnerability_is_rejected_at_any_severity(self):
+        report = json.dumps({"Results": [{"Vulnerabilities": [
+            {"VulnerabilityID": "CVE-2026-111943", "Severity": "LOW"},
+        ]}]})
+        with patch.object(scan_image, "run", return_value=report):
+            with self.assertRaisesRegex(ValueError, "CVE-2026-111943"):
+                scan_image.parse_report(report, "example.invalid/image:tag")
+
+    def test_scanner_fails_closed_for_empty_or_malformed_reports(self):
+        for report in ("", "not-json", "{}", '{"Results": {}}',
+                       '{"Results": [{"Vulnerabilities": [{}]}]}',
+                       '{"Results": [{"Vulnerabilities": [{"VulnerabilityID": "CVE-example"}]}]}',
+                       '{"Results": [{"Vulnerabilities": [{"VulnerabilityID": "CVE-example", "Severity": "HIGH", "FixedVersion": 1}]}]}'):
+            with self.subTest(report=report):
+                with self.assertRaises(ValueError):
+                    scan_image.parse_report(report, "example.invalid/image:tag")
+
+    def test_scanner_preserves_fixable_high_critical_policy(self):
+        for severity, fixed, rejected in (("HIGH", "2.0", True), ("CRITICAL", "2.0", True),
+                                          ("HIGH", "", False), ("MEDIUM", "2.0", False)):
+            with self.subTest(severity=severity, fixed=fixed):
+                report = json.dumps({"Results": [{"Target": "/synthetic-tool", "Vulnerabilities": [{
+                    "VulnerabilityID": "CVE-example", "Severity": severity, "FixedVersion": fixed,
+                    "PkgName": "synthetic-package", "InstalledVersion": "1.0",
+                }]}]})
+                if rejected:
+                    with self.assertRaisesRegex(ValueError, "target=/synthetic-tool package=synthetic-package"):
+                        scan_image.parse_report(report, "example.invalid/image:tag")
+                else:
+                    scan_image.parse_report(report, "example.invalid/image:tag")
+
+    def test_targeted_go_cve_never_depends_on_severity_or_fixed_version(self):
+        for identifier in scan_image.BLOCKED_VULNERABILITY_IDS:
+            report = json.dumps({"Results": [{"Vulnerabilities": [{
+                "VulnerabilityID": identifier, "Severity": "UNKNOWN",
+            }]}]})
+            with self.assertRaisesRegex(ValueError, identifier):
+                scan_image.parse_report(report, "example.invalid/image:tag")
+
+    def test_operator_artifact_check_reads_all_required_binaries(self):
+        calls = []
+        def fake(args, *, capture=False):
+            calls.append(args)
+            if len(args) >= 3 and args[1:3] == ["image", "inspect"]:
+                return "sha256:" + "a" * 64 + "\n"
+            if args[1:3] == ["create", "sha256:" + "a" * 64]:
+                return "container-id\n"
+            if args[1:3] == ["run", "--rm"]:
+                return "binary: go1.27.4\n"
+            return ""
+        with patch.object(check_operator_image, "command", side_effect=fake), \
+             patch.object(check_operator_image.subprocess, "run"):
+            check_operator_image.check("image", "1.27.4", go_image="go-image@sha256:" + "1" * 64)
+        copied = [args[2] for args in calls if len(args) > 2 and args[1] == "cp"]
+        self.assertEqual(len(copied), len(check_operator_image.BINARIES))
+
+    def test_operator_toolchain_image_is_read_from_digest_pinned_stage(self):
+        image = check_operator_image.toolchain_image()
+        self.assertRegex(image, r"^[^@]+@sha256:[0-9a-f]{64}$")
+        dockerfile = (validate.ROOT / "app/cetirun-operator/Dockerfile").read_text()
+        self.assertIn(image, dockerfile)
+
+    def test_operator_artifact_check_rejects_old_go_and_cleans_container(self):
+        def fake(args, *, capture=False):
+            if args[1:3] == ["create", "sha256:" + "a" * 64]:
+                return "container-id\n"
+            if args[1:3] == ["run", "--rm"]:
+                return "binary: go1.26.8\n"
+            if args[1:3] == ["image", "inspect"]:
+                return "sha256:" + "a" * 64 + "\n"
+            return ""
+        with patch.object(check_operator_image, "command", side_effect=fake), \
+             patch.object(check_operator_image.subprocess, "run") as cleanup:
+            with self.assertRaisesRegex(ValueError, "go1.26.8"):
+                check_operator_image.check("tag", "1.27.4", go_image="go-image@sha256:" + "1" * 64)
+        cleanup.assert_called_once()
+
+    def test_operator_copy_or_buildinfo_failure_cleans_container(self):
+        for failure in ("copy", "empty", "malformed"):
+            with self.subTest(failure=failure):
+                def fake(args, *, capture=False):
+                    if args[1:3] == ["image", "inspect"]:
+                        return "sha256:" + "a" * 64 + "\n"
+                    if args[1] == "create":
+                        return "container-id\n"
+                    if args[1] == "cp" and failure == "copy":
+                        raise subprocess.CalledProcessError(1, args)
+                    if args[1] == "run":
+                        return "" if failure == "empty" else "binary: not Go metadata\n"
+                    return ""
+                with patch.object(check_operator_image, "command", side_effect=fake), \
+                     patch.object(check_operator_image.subprocess, "run") as cleanup:
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        check_operator_image.check("image", "1.27.4",
+                                                   go_image="go-image@sha256:" + "1" * 64)
+                self.assertEqual(cleanup.call_args.args[0], ["docker", "rm", "-f", "container-id"])
+
+    def test_operator_helm_smoke_checks_metadata_with_restricted_container(self):
+        calls = []
+        expected = "v3.22.0 144ca65f8501953fa8b41cd1d37c7223051c85b7 clean go1.27.4\n"
+        def fake(args, *, capture=False):
+            calls.append(args)
+            if args[1:3] == ["image", "inspect"]:
+                return "sha256:" + "a" * 64 + "\n"
+            if args[1:3] == ["create", "sha256:" + "a" * 64]:
+                return "container-id\n"
+            if args[1:3] == ["run", "--rm"]:
+                if "--entrypoint" in args and args[args.index("--entrypoint") + 1] != "go":
+                    return expected
+                return "binary: go1.27.4\n"
+            return ""
+        with patch.object(check_operator_image, "command", side_effect=fake), \
+             patch.object(check_operator_image.subprocess, "run"):
+            check_operator_image.check("image", "1.27.4", go_image="go-image@sha256:" + "1" * 64,
+                                       helm_smoke=True)
+        smoke = next(args for args in calls if "/usr/local/share/cetirun/cetiadmin/bin/helm" in args)
+        self.assertIn("--network=none", smoke)
+        self.assertIn("--read-only", smoke)
+        self.assertIn("--cap-drop=ALL", smoke)
+        self.assertIn("--security-opt=no-new-privileges", smoke)
+
+    def test_operator_helm_smoke_rejects_wrong_release_metadata(self):
+        def fake(args, *, capture=False):
+            if args[1:3] == ["image", "inspect"]:
+                return "sha256:" + "a" * 64 + "\n"
+            if args[1] == "create":
+                return "container-id\n"
+            if args[1] == "run":
+                if "/usr/local/share/cetirun/cetiadmin/bin/helm" in args:
+                    return "v3.22 wrong-commit clean go1.27.4"
+                return "binary: go1.27.4\n"
+            return ""
+        with patch.object(check_operator_image, "command", side_effect=fake), \
+             patch.object(check_operator_image.subprocess, "run") as cleanup:
+            with self.assertRaisesRegex(ValueError, "Helm metadata mismatch"):
+                check_operator_image.check("image", "1.27.4",
+                                           go_image="go-image@sha256:" + "1" * 64, helm_smoke=True)
+        cleanup.assert_called_once()
 
     def test_scan_failure_fails_gate(self):
         with patch.object(
@@ -790,6 +934,21 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(
                 "run: '\"$RUNNER_TEMP/cetirun-tools/govulncheck\" ./...'", text
             )
+
+    def test_release_checks_operator_digest_before_promotion(self):
+        text = (validate.ROOT / ".pipelines/release-mcr.yml").read_text()
+        checked = text.index('checked_image="${registry}/${REPOSITORY_PREFIX}/staging/${BUILD_ID}/${artifact}@${digest}"')
+        check = text.index("check_operator_image.py --image \"${checked_image}\"", checked)
+        scan = text.index("scan_image.py --image \"${checked_image}\"", check)
+        append = text.index('staged_images+=("${artifact}@${digest}")', scan)
+        promotion = text.index("docker buildx imagetools create", append)
+        self.assertLess(checked, check)
+        self.assertLess(check, scan)
+        self.assertLess(scan, append)
+        self.assertLess(append, promotion)
+        self.assertIn('operator_staged_digest="${digest}"', text[scan:append])
+        self.assertNotIn('operator_staged_digest="$(az', text)
+        self.assertIn('"${staged_image}@${staged_digest}"', text[promotion:])
 
     def test_write_reporting_jobs_never_checkout_or_run_on_prs(self):
         text = (

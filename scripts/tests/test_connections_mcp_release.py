@@ -38,6 +38,9 @@ with open(os.environ["MCP_RELEASE_LOG"], "a") as log:
 component, version = "cetirun-connections-mcp", os.environ["RELEASE_VERSION"]
 if tool == "python3" and args[:1] == ["-B"]:
     args = args[1:]
+if tool == "python3" and args[:1] == [os.environ.get("MCP_FAIL_OPERATOR_GATE")]:
+    print("synthetic Operator gate failure", file=sys.stderr)
+    sys.exit(7)
 if tool == "python3" and args[:1] == ["-c"]:
     # Execute the pipeline's inline digest-file writer with real Python. Azure,
     # Docker, Helm and provider verification remain intercepted below.
@@ -250,9 +253,18 @@ class ConnectionsMCPReleaseTests(unittest.TestCase):
                          f"mcr.microsoft.com/aks/ai-runtime/cetirun/cetirun-memory-context:{VERSION}@{expected_digests['cetirun-memory-context']}")
         first_package = next(i for i, c in enumerate(commands) if c[:2] == ["helm", "package"])
         digest_reads = [i for i, c in enumerate(commands) if c[:4] == ["az", "acr", "repository", "show"]]
-        self.assertEqual(len(digest_reads), len(inventory["images"]) * 2 + 2)
+        # The checked Operator digest is reused by the wrapper, never resolved again.
+        self.assertEqual(len(digest_reads), len(inventory["images"]) * 2 + 1)
         self.assertLess(digest_reads[len(inventory["images"]) - 1], first_package)
         self.assertGreater(digest_reads[len(inventory["images"])], first_package)
+        checked_operator = (f"synthetic.azurecr.io/{self.env['REPOSITORY_PREFIX']}/staging/42/"
+                            f"cetirun-operator@{expected_digests['cetirun-operator']}")
+        artifact_check = ["python3", "-B", "scripts/ci/check_operator_image.py",
+                          "--image", checked_operator, "--helm-smoke"]
+        vulnerability_check = ["python3", "-B", "scripts/ci/scan_image.py", "--image", checked_operator]
+        self.assertLess(commands.index(["docker", "pull", checked_operator]), commands.index(artifact_check))
+        self.assertLess(commands.index(artifact_check), commands.index(vulnerability_check))
+        self.assertLess(commands.index(vulnerability_check), first_package)
         expected_built = {
             f"synthetic.azurecr.io/{self.env['REPOSITORY_PREFIX']}/staging/42/{entry['name']}:{VERSION}"
             for entry in inventory["images"]
@@ -293,11 +305,12 @@ class ConnectionsMCPReleaseTests(unittest.TestCase):
         self.assertIn("--provenance=true", wrapper_build)
         self.assertIn("--sbom=true", wrapper_build)
         self.assertNotIn("--provenance=false", wrapper_build)
-        promoted = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", self.image, self.staged]
+        promoted = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag",
+                    self.image, f"{self.staged}@{expected_digests[COMPONENT]}"]
         self.assertIn(promoted, commands)
         operator_image = f"synthetic.azurecr.io/{self.env['REPOSITORY_PREFIX']}/cetirun-operator:{VERSION}"
         self.assertIn(["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", operator_image,
-                       f"synthetic.azurecr.io/{self.env['REPOSITORY_PREFIX']}/staging/42/cetirun-operator:{VERSION}-provenance"], commands)
+                       f"synthetic.azurecr.io/{self.env['REPOSITORY_PREFIX']}/staging/42/cetirun-operator:{VERSION}-provenance@{WRAPPER_DIGEST}"], commands)
         self.assertIn(["python3", "scripts/verify-mcr-image.py", "--image",
                        f"mcr.microsoft.com/aks/ai-runtime/cetirun/cetirun-operator:{VERSION}", "--digest", WRAPPER_DIGEST], commands)
         self.assertIn(["docker", "buildx", "imagetools", "inspect", self.image], commands)
@@ -318,6 +331,18 @@ class ConnectionsMCPReleaseTests(unittest.TestCase):
                        "--repository", f'{self.env["REPOSITORY_PREFIX"]}/staging/42/{COMPONENT}',
                        "--yes", "--output", "none"], commands)
         self.assertEqual(self.steps[CLEANUP]["condition"], "and(always(), eq(variables['stagingStarted'], 'true'))")
+
+    def test_operator_gate_failure_prevents_packaging_and_promotion(self):
+        self.run_step(BUILD)
+        for gate in ("scripts/ci/check_operator_image.py", "scripts/ci/scan_image.py"):
+            with self.subTest(gate=gate):
+                self.env["MCP_FAIL_OPERATOR_GATE"] = gate
+                result = self.run_step(PUBLISH, success=False)
+                self.assertIn("synthetic Operator gate failure", result.stderr)
+                commands = self.commands()
+                self.assertFalse(any(c[:2] in (["helm", "package"], ["helm", "push"]) for c in commands))
+                self.assertFalse(any(c[:4] == ["docker", "buildx", "imagetools", "create"] for c in commands))
+                self.assertFalse(Path(str(self.log) + ".wrapper").exists())
 
     def test_operator_wrapper_applies_custom_sbom_generator_policy(self):
         self.run_step(BUILD)
