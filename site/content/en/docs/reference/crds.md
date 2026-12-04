@@ -358,7 +358,7 @@ does not use can be absent or `False`.
 | `TerminalConfigured` | The terminal access of the Agent is configured. |
 | `HelmMaintenanceReady` | Present only while `spec.helm.maintenance` is set. `True` when the controller holds the release for the requested revision. |
 | `PlannedMigrationReady` | The state of the planned migration that `spec.plannedMigration` requests. |
-| `KubernetesAPIReady` | Present only on the CetiAdmin Agent. `True` when the API server accepts the token of its ServiceAccount for `cetiadmin.kubernetes.apiAudience`. `False` with `APITokenRefused` makes the Agent `Failed`, with `Ready` reason `KubernetesAPITokenRefused`. `Unknown` with `APITokenCheckFailed` means that the operator could not run the check. |
+| `KubernetesAPIReady` | Present only on the CetiAdmin Agent. `True` when the API server accepts the token of its ServiceAccount for `cetiadmin.kubernetes.apiAudience`. `False` with `APITokenRefused` makes the Agent `Failed`, with `Ready` reason `KubernetesAPITokenRefused`. `Unknown` with `APITokenCheckFailed` means that the operator could not run the check. After a refusal, a check that cannot run keeps the refusal of the same ServiceAccount and audience. |
 
 While a built-in Agent runs, the operator continues to observe its StatefulSet.
 Each full reconciliation downloads the chart again. If the chart of an

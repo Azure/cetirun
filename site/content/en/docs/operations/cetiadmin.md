@@ -246,14 +246,19 @@ The API audience is cluster-specific. When the environment file does not set
 issuer that the API server publishes. Before it writes, `make deploy` asks the
 API server to review a ten-minute token for the audience. It does so for an
 explicit audience too. If the API server refuses the token, `make deploy` stops
-and asks for an audience that the API server accepts. Without
-`cetiadmin.kubernetes.apiEgressCIDRs`, `make deploy` reads the ready addresses
-of the API server from the EndpointSlices of the `default/kubernetes` Service.
+and asks for an audience that the API server accepts.
+
+Without `cetiadmin.kubernetes.apiEgressCIDRs`, `make deploy` reads the ready
+addresses of the API server from the EndpointSlices of the `default/kubernetes`
+Service. It does so only for the default `cetiadmin.kubernetes.apiServer`, the
+in-cluster Service. For another API server address, set the addresses that it
+resolves to.
 
 While CetiAdmin runs, the operator does the same check about every ten minutes.
 When the API server refuses the token, the CetiAdmin Agent is `Failed`. Its
 `KubernetesAPIReady` condition gives the audience and the answer of the API
-server. The check of a Helm installation or upgrade then waits for CetiAdmin,
+server. If a later check cannot run, the refusal stays until a review accepts
+the token. The check of a Helm installation or upgrade then waits for CetiAdmin,
 and names the refusal if it times out. The configuration steps of a chart installation are in the
 [platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
 
