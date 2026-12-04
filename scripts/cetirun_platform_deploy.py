@@ -78,6 +78,8 @@ CETIADMIN_AGENT_FIELDS = ("spec.suspended", "status.phase", "status.accessUrl", 
 # deployment replaces them before its first write, and refuses to write them.
 CETIADMIN_TARGET_AUDIENCE = "https://cetiadmin-api-audience.invalid/"
 CETIADMIN_TARGET_CIDR = "192.0.2.1/32"
+# The names of the in-cluster kubernetes Service. The EndpointSlices of default/kubernetes list its addresses.
+IN_CLUSTER_API_HOSTS = ("kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local")
 CETIADMIN_WRITER_FIELDS = {
     "pods": ("metadata.uid", "metadata.deletionTimestamp", "status.phase"),
     "statefulsets": ("metadata.uid", "spec.replicas", "status.replicas"),
@@ -456,12 +458,23 @@ def forbidden_api_address(address):
     return address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified
 
 
+def in_cluster_api_server(server):
+    """Whether server is the HTTPS origin of the in-cluster kubernetes Service."""
+    try:
+        parsed = urlsplit(server)
+        return parsed.scheme == "https" and parsed.hostname in IN_CLUSTER_API_HOSTS and (parsed.port or 443) == 443
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def cetiadmin_deployment_defaults(config, operator):
     """Fill the CetiAdmin inputs that the environment file leaves out and that this deployment knows or can read.
 
     CetiAdmin reads the namespaces that the deployment installs or uses: the platform, Istio and kube-system. An
     explicit list, also [], stays. The API audience and the API addresses come from the target before the first
-    write; until then, the offline render uses placeholders. Returns the kubernetes fields to read from the target.
+    write; until then, the offline render uses placeholders. The addresses come from the default/kubernetes Service,
+    so they are read only when CetiAdmin uses that Service as its API server. Returns the kubernetes fields to read
+    from the target.
     """
     admin = operator.get("cetiadmin")
     if not isinstance(admin, dict) or admin.get("enabled") is not True:
@@ -477,7 +490,7 @@ def cetiadmin_deployment_defaults(config, operator):
     if access.get("apiAudience") in (None, ""):
         access["apiAudience"] = CETIADMIN_TARGET_AUDIENCE
         fields.append("apiAudience")
-    if access.get("apiEgressCIDRs") in (None, []):
+    if access.get("apiEgressCIDRs") in (None, []) and in_cluster_api_server(access.get("apiServer")):
         access["apiEgressCIDRs"] = [CETIADMIN_TARGET_CIDR]
         fields.append("apiEgressCIDRs")
     return fields
@@ -548,8 +561,7 @@ def validate_cetiadmin(config, operator):
             raise ValueError()
         origin = (parsed.hostname.lower(), parsed.port or 443)
         target = urlsplit(config["target"]["server"])
-        allowed_origins = {(target.hostname.lower(), target.port or 443)} | {
-            (host, 443) for host in ("kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local")}
+        allowed_origins = {(target.hostname.lower(), target.port or 443)} | {(host, 443) for host in IN_CLUSTER_API_HOSTS}
         if origin not in allowed_origins:
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
@@ -562,6 +574,10 @@ def validate_cetiadmin(config, operator):
         raise ValueError("cetiadmin.kubernetes.caConfigMapName must name the cluster CA ConfigMap")
     cidrs = access.get("apiEgressCIDRs")
     if not isinstance(cidrs, list) or not cidrs:
+        if not in_cluster_api_server(server):
+            # The addresses behind default/kubernetes need not include another origin, such as a private frontend.
+            raise ValueError("cetiadmin.kubernetes.apiEgressCIDRs must list the addresses of cetiadmin.kubernetes.apiServer. "
+                             "make deploy reads API addresses only for the in-cluster kubernetes Service")
         raise ValueError("cetiadmin.kubernetes.apiEgressCIDRs requires verified single-host API CIDRs")
     for value in cidrs:
         try:
@@ -1745,9 +1761,15 @@ class Deployment:
         """
         token = self.kubectl("create", "token", "default", "--namespace", "default", "--audience", audience,
                              "--duration", "10m").strip()
-        review = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}}
+        review = json.dumps({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}})
+        if self.config["release"].get("clientOpenAPIValidation", True):
+            answer = self.kubectl("create", "-f", "-", "-o", "json", input_text=review)
+        else:
+            # As the Team probe does: the fixed collection with strict server validation, and no client schema.
+            answer = self.kubectl("create", "--raw", "/apis/authentication.k8s.io/v1/tokenreviews?fieldValidation=Strict",
+                                  "-f", "-", input_text=review)
         try:
-            status = json.loads(self.kubectl("create", "-f", "-", "-o", "json", input_text=json.dumps(review)))["status"]
+            status = json.loads(answer)["status"]
         except (ValueError, KeyError, TypeError):
             status = {}
         if (isinstance(status, dict) and status.get("authenticated") is True

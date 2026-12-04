@@ -177,7 +177,9 @@ class SyntheticCluster(DEPLOY.Deployment):
             if args[2:5] != ["default", "--namespace", "default"] or args[5] != "--audience" or args[7:] != ["--duration", "10m"]:
                 raise AssertionError(command)
             return "synthetic-token-for " + args[6] + "\n"
-        if args == ["create", "-f", "-", "-o", "json"] and json.loads(input_text).get("kind") == "TokenReview":
+        if args in (["create", "-f", "-", "-o", "json"],
+                    ["create", "--raw", "/apis/authentication.k8s.io/v1/tokenreviews?fieldValidation=Strict", "-f", "-"]) \
+                and json.loads(input_text).get("kind") == "TokenReview":
             token = json.loads(input_text)["spec"]["token"]
             audience = token.removeprefix("synthetic-token-for ")
             if audience in self.api_audiences:
