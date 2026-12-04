@@ -16,25 +16,29 @@ import (
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestRegistryCreateRetryReportsPendingInitialization(t *testing.T) {
 	for _, harness := range []string{"hermes", "openclaw"} {
-		for _, failure := range []string{"namespace", "gateway-token", "tailscale-auth", "completion", "none"} {
+		for _, failure := range []string{"namespace", "gateway-token", "tailscale-auth", "unknown-secret", "completion", "none"} {
 			t.Run(harness+"/"+failure, func(t *testing.T) {
 				ctx := context.Background()
 				failSave := false
 				h, storage := registryHandler(t, &failSave)
 				h.Config.TailscaleEnabled = true
-				h.Kube = kube.NewClient(interceptor.NewClient(storage.(client.WithWatch), interceptor.Funcs{
+				guarded := interceptor.NewClient(storage.(client.WithWatch), interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, secret := obj.(*corev1.Secret); secret && failure == "unknown-secret" {
+							return apierrors.NewTimeoutError("synthetic uncertain credential write", 0)
+						}
 						if _, namespace := obj.(*corev1.Namespace); namespace && failure == "namespace" {
-							return errors.New("synthetic namespace failure")
+							return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("synthetic namespace denial"))
 						}
 						if _, secret := obj.(*corev1.Secret); secret && obj.GetName() == failure {
-							return errors.New("synthetic credential failure")
+							return apierrors.NewForbidden(corev1.Resource("secrets"), obj.GetName(), errors.New("synthetic credential denial"))
 						}
 						return c.Create(ctx, obj, opts...)
 					},
@@ -44,7 +48,8 @@ func TestRegistryCreateRetryReportsPendingInitialization(t *testing.T) {
 						}
 						return c.Patch(ctx, obj, patch, opts...)
 					},
-				}))
+				})
+				h.Kube = kube.NewClient(guarded, guarded.Create)
 				var request CreateInstanceRequest
 				if err := json.Unmarshal([]byte(strings.Replace(registryCreateBody, "hermes", harness, 1)), &request); err != nil {
 					t.Fatal(err)
@@ -72,6 +77,10 @@ func TestRegistryCreateRetryReportsPendingInitialization(t *testing.T) {
 				if pending != (failure != "none") {
 					t.Fatalf("unexpected initialization marker: pending=%v", pending)
 				}
+				uncertain := failure == "unknown-secret" || failure == "completion"
+				if (original.Annotations[api.AnnotationInitializationWritesDrained] == "true") == uncertain {
+					t.Fatalf("wrong initialization acknowledgement for %s", failure)
+				}
 				beforeSecrets := &corev1.SecretList{}
 				if err := storage.List(ctx, beforeSecrets); err != nil {
 					t.Fatal(err)
@@ -79,13 +88,17 @@ func TestRegistryCreateRetryReportsPendingInitialization(t *testing.T) {
 
 				// Restore the backend and discard process-local state. A retry
 				// must inspect the persisted initialization marker before saving.
-				h.Kube = kube.NewClient(storage)
+				h.Kube = kube.NewClient(storage, storage.Create)
 				for range 2 {
 					w = httptest.NewRecorder()
 					h.CreateInstance(w, registryRequest(http.MethodPost, string(body), nil))
 					if pending {
+						guidance := "delete the Agent before retrying"
+						if uncertain {
+							guidance = "cleanup is held"
+						}
 						if w.Code != http.StatusConflict || errorCode(t, w) != "initialization_pending" ||
-							!strings.Contains(w.Body.String(), "delete the Agent before retrying") {
+							!strings.Contains(w.Body.String(), guidance) {
 							t.Fatalf("pending initialization reported incorrectly: %d %s", w.Code, w.Body.String())
 						}
 					} else if w.Code != http.StatusOK {

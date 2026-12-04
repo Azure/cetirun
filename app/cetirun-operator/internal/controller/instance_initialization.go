@@ -20,20 +20,57 @@ import (
 )
 
 func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, instance *api.Agent) (ctrl.Result, error) {
-	if initializationHasProgress(instance) {
+	if controllerutil.ContainsFinalizer(instance, api.FinalizerInitializationWriter) ||
+		instance.Annotations[api.AnnotationInitializationWritesDrained] != "true" {
+		log.FromContext(ctx).V(1).Info("Waiting for originating initialization writer acknowledgement", "name", instance.Name)
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	progressed := initializationHasProgress(instance)
+	if !progressed && instance.DeletionTimestamp.IsZero() {
+		log.FromContext(ctx).V(1).Info("Waiting for deletion of failed initialization", "name", instance.Name)
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	// Cache absence cannot prove late writes were removed before namespace name reuse.
+	if r.APIReader == nil {
+		return ctrl.Result{}, fmt.Errorf("initialization cleanup requires an uncached APIReader")
+	}
+	namespace := &corev1.Namespace{}
+	err := r.APIReader.Get(ctx, client.ObjectKey{Name: instanceNamespace(instance.Name)}, namespace)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("read initializing namespace: %w", err)
+	}
+	owned := err == nil && connectionsMCPBrokerOwned(namespace, instance)
+	if progressed && err == nil && !owned {
+		return ctrl.Result{}, fmt.Errorf("cannot restore initialization with an unowned namespace")
+	}
+	if owned && controllerutil.ContainsFinalizer(namespace, api.FinalizerInitializationWriter) {
+		if !namespace.DeletionTimestamp.IsZero() {
+			wait, err := r.removeLateInitializationCredentials(ctx, namespace)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if wait {
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			}
+		}
+		before := namespace.DeepCopy()
+		before.UID = ""
+		controllerutil.RemoveFinalizer(namespace, api.FinalizerInitializationWriter)
+		if err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, fmt.Errorf("release initialization namespace pin: %w", err)
+		}
+	}
+	if progressed {
 		// A previous Operator may have started provisioning during a rolling
 		// upgrade. Restore its full lifecycle rather than using bootstrap-only cleanup.
 		log.FromContext(ctx).Info("Restoring reconciliation after initialization already progressed", "name", instance.Name)
 		before := instance.DeepCopy()
+		before.UID = ""
 		delete(instance.Annotations, api.AnnotationInitializationPending)
 		if err := r.Patch(ctx, instance, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, fmt.Errorf("restore initialized Agent lifecycle: %w", err)
 		}
 		return ctrl.Result{Requeue: true}, nil
-	}
-	if instance.DeletionTimestamp.IsZero() {
-		log.FromContext(ctx).V(1).Info("Waiting for instance initialization", "name", instance.Name)
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	if !controllerutil.ContainsFinalizer(instance, api.Finalizer) {
 		return ctrl.Result{}, nil
@@ -41,12 +78,7 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 
 	// Provisioning has not started. Only the namespace bound to this Agent UID
 	// can contain resources from initialization; never run legacy adoption cleanup.
-	namespace := &corev1.Namespace{}
-	err := r.customReader().Get(ctx, client.ObjectKey{Name: instanceNamespace(instance.Name)}, namespace)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("read initializing namespace: %w", err)
-	}
-	if err == nil && connectionsMCPBrokerOwned(namespace, instance) {
+	if owned {
 		if namespace.DeletionTimestamp.IsZero() {
 			if err := r.Delete(ctx, namespace, client.Preconditions{UID: &namespace.UID, ResourceVersion: &namespace.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 				return ctrl.Result{}, fmt.Errorf("delete initializing namespace: %w", err)
@@ -56,11 +88,36 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 	}
 
 	before := instance.DeepCopy()
+	before.UID = ""
 	controllerutil.RemoveFinalizer(instance, api.Finalizer)
 	if err := r.Patch(ctx, instance, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, fmt.Errorf("complete initialization cleanup: %w", err)
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *AgentReconciler) removeLateInitializationCredentials(ctx context.Context, namespace *corev1.Namespace) (bool, error) {
+	found := false
+	// Namespace GC may already have cleared spec.finalizers after an empty
+	// scan while these admitted CREATEs were pending. A metadata unpin would
+	// then delete the namespace immediately, stranding credentials under its name.
+	for _, name := range []string{"gateway-token", "tailscale-auth"} {
+		secret := &corev1.Secret{}
+		err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: name}, secret)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read late initialization credential: %w", err)
+		}
+		found = true
+		if err := r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+			return false, fmt.Errorf("delete late initialization credential: %w", err)
+		}
+	}
+	// Even a successful DELETE may leave a finalizer: observe absence on a
+	// later uncached pass, without assuming deletion has finished.
+	return found, nil
 }
 
 func initializationHasProgress(instance *api.Agent) bool {
@@ -69,7 +126,7 @@ func initializationHasProgress(instance *api.Agent) bool {
 	}
 	for _, finalizer := range instance.Finalizers {
 		switch finalizer {
-		case api.Finalizer, metav1.FinalizerDeleteDependents, metav1.FinalizerOrphanDependents:
+		case api.Finalizer, api.FinalizerInitializationWriter, metav1.FinalizerDeleteDependents, metav1.FinalizerOrphanDependents:
 		default:
 			return true
 		}

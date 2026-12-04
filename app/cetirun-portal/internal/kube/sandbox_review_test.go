@@ -79,7 +79,7 @@ func TestPortalCreatedNamespaceBelongsToNewAgent(t *testing.T) {
 				objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cetirun-example", UID: "foreign-namespace"}})
 			}
 			c := newFakeClient(objects...)
-			agent, err := NewClient(c).CreateInstance(context.Background(), "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", "")
+			agent, err := NewClient(c, c.Create).CreateInstance(context.Background(), "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", "")
 			if existing {
 				if !apierrors.IsAlreadyExists(err) {
 					t.Fatalf("expected namespace conflict, got %v", err)
@@ -133,7 +133,7 @@ func TestPortalOwnershipWriteFailureKeepsAgentForRecovery(t *testing.T) {
 				return fmt.Errorf("synthetic ownership write failure")
 			},
 		}).Build()
-	if _, err := NewClient(c).CreateInstance(context.Background(), "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", ""); err == nil {
+	if _, err := NewClient(c, c.Create).CreateInstance(context.Background(), "example", "Example", "", "", "", api.HarnessSpec{}, "dummy-token", "", ""); err == nil {
 		t.Fatal("ownership error was hidden")
 	}
 	agent := &api.Agent{}

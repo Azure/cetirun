@@ -85,6 +85,9 @@ func (h *Handler) Validate(ctx context.Context, request admission.Request) admis
 
 func (h *Handler) validate(ctx context.Context, request admission.Request) admission.Response {
 	if request.SubResource == "status" {
+		if !initializationStatusMetadataUnchanged(request) {
+			return admission.Denied("status updates cannot change initialization metadata")
+		}
 		return admission.Allowed("status authorization belongs to Kubernetes RBAC")
 	}
 	if request.Operation == admissionv1.Delete && request.Resource.Resource == "agents" {
@@ -202,8 +205,7 @@ func (h *Handler) validateAgent(ctx context.Context, request admission.Request, 
 	if err := h.validateInitializationMarker(request, agent, old); err != nil {
 		return admission.Denied(err.Error())
 	}
-	if old != nil && !sameAnnotation(agent, old, api.AnnotationInitializationPending) &&
-		rawChangesOnly(request, nil, []string{"managedFields"}, api.AnnotationInitializationPending) {
+	if initializationMetadataUpdate(request, agent, old) {
 		return admission.Allowed("authorized initialization completion metadata only")
 	}
 	// CetiAdmin already assigns this receipt to the Operator. Its exact metadata
@@ -231,7 +233,7 @@ func (h *Handler) validateAgent(ctx context.Context, request admission.Request, 
 	}
 	if old == nil {
 		for _, finalizer := range agent.Finalizers {
-			if finalizer != api.Finalizer && lifecycleFinalizer(finalizer) {
+			if finalizer != api.Finalizer && finalizer != api.FinalizerInitializationWriter && lifecycleFinalizer(finalizer) {
 				return admission.Denied("controller lifecycle markers cannot be supplied during Agent creation")
 			}
 		}
@@ -578,7 +580,7 @@ func suspensionOnlyUpdate(request admission.Request, agent, old *api.Agent) bool
 }
 
 func lifecycleFinalizer(value string) bool {
-	return slices.Contains([]string{api.Finalizer, sandbox.HoldFinalizer, sandbox.PreparationFinalizer, sandbox.BootstrapFinalizer,
+	return slices.Contains([]string{api.Finalizer, api.FinalizerInitializationWriter, sandbox.HoldFinalizer, sandbox.PreparationFinalizer, sandbox.BootstrapFinalizer,
 		"cetirun.microsoft.com/custom-runtime-ownership", "cetirun.microsoft.com/custom-apply-completion"}, value)
 }
 
@@ -594,7 +596,7 @@ func changedLifecycleFinalizers(a, b []string) bool {
 }
 
 func garbageCollectorFinalizerUpdate(request admission.Request, object, old client.Object) bool {
-	if request.Operation != admissionv1.Update || old == nil || old.GetDeletionTimestamp().IsZero() ||
+	if request.Operation != admissionv1.Update || old == nil || old.GetDeletionTimestamp().IsZero() || !authenticated(request.UserInfo) ||
 		!slices.Contains([]string{
 			"system:kube-controller-manager",
 			"system:serviceaccount:kube-system:generic-garbage-collector",
@@ -611,18 +613,21 @@ func garbageCollectorFinalizerUpdate(request admission.Request, object, old clie
 		return false
 	}
 	expectedFinalizers := make([]string, 0, len(old.GetFinalizers()))
-	foundForegroundDeletion := false
+	removed := false
+	seen := map[string]bool{}
 	for _, value := range old.GetFinalizers() {
-		if value != metav1.FinalizerDeleteDependents {
+		if seen[value] {
+			return false
+		}
+		seen[value] = true
+		if (value != metav1.FinalizerDeleteDependents && value != metav1.FinalizerOrphanDependents) ||
+			slices.Contains(object.GetFinalizers(), value) {
 			expectedFinalizers = append(expectedFinalizers, value)
 			continue
 		}
-		if foundForegroundDeletion {
-			return false
-		}
-		foundForegroundDeletion = true
+		removed = true
 	}
-	return foundForegroundDeletion && slices.Equal(object.GetFinalizers(), expectedFinalizers)
+	return removed && slices.Equal(object.GetFinalizers(), expectedFinalizers)
 }
 
 func controllerFinalizerUpdate(agent, old *api.Agent) bool {

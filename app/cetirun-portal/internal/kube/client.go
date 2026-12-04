@@ -143,6 +143,7 @@ const chartVersionTTL = 5 * time.Minute
 // Client wraps controller-runtime client for Agent operations.
 type Client struct {
 	client                      client.Client
+	initializationCreate        InitializationCreateFunc
 	configurationCoordination   ConfigurationCoordination
 	chartVersionMu              sync.RWMutex
 	chartVersionVal             string
@@ -167,8 +168,12 @@ type ConfigurationCoordination interface {
 }
 
 // NewClient creates a new kube Client.
-func NewClient(c client.Client) *Client {
-	return &Client{client: c, sandboxStateNamespace: "cetirun-system"}
+func NewClient(c client.Client, creators ...InitializationCreateFunc) *Client {
+	result := &Client{client: c, sandboxStateNamespace: "cetirun-system"}
+	if len(creators) == 1 {
+		result.initializationCreate = creators[0]
+	}
+	return result
 }
 
 // SetSandboxStateNamespace selects the operator-owned common execution state.
@@ -260,10 +265,19 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 		instance.Spec.ModelAccess = optional[0].ModelAccess.DeepCopy()
 	}
 	initialize := gatewayToken != "" || tailscaleAuthKey != ""
+	create := c.client.Create
 	if initialize {
+		if c.initializationCreate == nil {
+			return nil, fmt.Errorf("credential initialization requires an explicit single-attempt creator")
+		}
 		metav1.SetMetaDataAnnotation(&instance.ObjectMeta, cetirunv1alpha1.AnnotationInitializationPending, "true")
+		instance.Finalizers = append(instance.Finalizers, cetirunv1alpha1.FinalizerInitializationWriter)
+		create = c.initializationCreate
 	}
-	if err := c.client.Create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
+	if err := create(ctx, instance, client.FieldValidation(metav1.FieldValidationStrict)); err != nil {
+		if initialize && !initializationWriteSettled(err) {
+			return nil, fmt.Errorf("%w: %w", ErrInitializationWritesUnconfirmed, err)
+		}
 		return nil, err
 	}
 	if initialize {
@@ -634,6 +648,14 @@ func (c *Client) createOrUpdateSecret(ctx context.Context, ns, name string, data
 }
 
 func (c *Client) createSecret(ctx context.Context, ns, name string, data map[string][]byte) error {
+	secret, err := newCredentialSecret(ns, name, data)
+	if err != nil {
+		return err
+	}
+	return c.client.Create(ctx, secret)
+}
+
+func newCredentialSecret(ns, name string, data map[string][]byte) (*corev1.Secret, error) {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns,
@@ -647,9 +669,9 @@ func (c *Client) createSecret(ctx context.Context, ns, name string, data map[str
 		Data: data,
 	}
 	if err := ensureCetiRunAuthKey(secret, name); err != nil {
-		return err
+		return nil, err
 	}
-	return c.client.Create(ctx, secret)
+	return secret, nil
 }
 
 // ensureCetiRunAuthKey injects an CETIRUN_AUTH_KEY into the gateway-token

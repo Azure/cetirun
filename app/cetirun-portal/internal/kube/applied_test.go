@@ -259,11 +259,9 @@ func TestCoordinatedDeletionsShareWhatTheDeletionDid(t *testing.T) {
 	}
 }
 
-// An Agent create writes the gateway token and the Tailscale key to Secrets
-// before it creates the Agent. When the create fails after them, the error
-// names the fields whose Secrets were written, and keeps the cause. When the
-// namespace cannot be bound to the Agent that was created, the caller gets
-// the Agent with the error, which says that the create took effect.
+// Credential initialization starts only after Agent creation. A creation conflict
+// writes no credentials; a later initialization failure returns the persisted
+// Agent and an error that records the successful creation.
 func TestCreateInstanceTellsWhatTookEffectBeforeAFailure(t *testing.T) {
 	ctx := context.Background()
 	create := func(c *Client, gatewayToken, tailscaleKey string) (*api.Agent, error) {
@@ -271,7 +269,8 @@ func TestCreateInstanceTellsWhatTookEffectBeforeAFailure(t *testing.T) {
 			api.HarnessSpec{Type: api.AgentTypeOpenClaw}, gatewayToken, tailscaleKey, "", CreateInstanceOptions{})
 	}
 	failing := func(funcs interceptor.Funcs) *Client {
-		return NewClient(interceptor.NewClient(newFakeClient().(client.WithWatch), funcs))
+		writer := interceptor.NewClient(newFakeClient().(client.WithWatch), funcs)
+		return NewClient(writer, writer.Create)
 	}
 	exists := apierrors.NewAlreadyExists(schema.GroupResource{Group: "cetirun.microsoft.com", Resource: "agents"}, "alice-example")
 	refuseAgent := interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -284,15 +283,14 @@ func TestCreateInstanceTellsWhatTookEffectBeforeAFailure(t *testing.T) {
 		name         string
 		gatewayToken string
 		tailscaleKey string
-		want         []string
 	}{
-		{"both Secrets written", "token", "tskey", []string{FieldGatewayToken, FieldTailscaleAuthKey}},
-		{"the gateway token written", "token", "", []string{FieldGatewayToken}},
+		{"neither credential written on conflict", "token", "tskey"},
+		{"gateway token not written on conflict", "token", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent, err := create(failing(refuseAgent), tc.gatewayToken, tc.tailscaleKey)
 			fields, applied := Applied(err)
-			if agent != nil || !applied || !reflect.DeepEqual(fields, tc.want) || !IsAlreadyExists(err) {
+			if agent != nil || applied || len(fields) != 0 || !IsAlreadyExists(err) {
 				t.Fatalf("agent %v, err %v, applied %v, fields %v", agent, err, applied, fields)
 			}
 		})
@@ -303,10 +301,10 @@ func TestCreateInstanceTellsWhatTookEffectBeforeAFailure(t *testing.T) {
 			t.Fatalf("err %v, applied %v", err, applied)
 		}
 	})
-	t.Run("the namespace cannot be bound", func(t *testing.T) {
+	t.Run("the namespace pin cannot be released", func(t *testing.T) {
 		c := failing(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*corev1.Namespace); ok {
-				return errors.New("synthetic bind failure")
+				return errors.New("synthetic namespace release failure")
 			}
 			return c.Patch(ctx, obj, patch, opts...)
 		}})

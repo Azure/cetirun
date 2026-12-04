@@ -662,13 +662,51 @@ go -C app/cetirun-portal test ./internal/... -count=1
 go -C app/cetirun-portal vet ./internal/...
 ```
 
-When an instance is created with supplied credentials, the Portal first creates
-the Agent with `cetirun.microsoft.com/initialization-pending`. The Operator waits
-until the Portal has created an owned namespace and the requested Secrets, then
-the Portal removes the marker. Creation never updates existing Secrets or adopts
-an existing namespace. Failed initialization leaves a Pending Agent that can be
-deleted before retrying; an unrelated existing namespace requires administrator
-resolution and is not removed by that cleanup.
+When an instance is created with supplied credentials, the Portal atomically
+creates the Agent with `cetirun.microsoft.com/initialization-pending: "true"`,
+the ordinary cleanup finalizer, and
+`cetirun.microsoft.com/initialization-writer`. Its new namespace atomically
+contains the persisted Agent UID owner reference and the same writer finalizer
+in **metadata.finalizers**, not `spec.finalizers`. Creation never adopts an
+existing namespace or overwrites Secrets.
+
+The configured initialization creator makes one attempt per CREATE, including
+the Agent CREATE, without retries or redirects. Only the originating writer
+acknowledges conclusively completed requests: success or a definite structured
+Kubernetes rejection, not a timeout, transport failure, or uncertain server
+response. After all writes finish, success releases the namespace pin, then
+atomically removes the Agent writer finalizer, records the immutable
+`cetirun.microsoft.com/initialization-writes-drained: "true"` receipt, and clears
+pending. These metadata updates use UID and resource-version preconditions.
+
+A definitively failed initialization records the drain receipt but retains
+pending and its owned namespace pin. The Agent can then be deleted before retrying.
+The Operator cleans up only an exactly UID-owned namespace and waits for its
+disappearance before releasing the Agent cleanup finalizer. If namespace deletion
+has already started, it first deletes any late `gateway-token` and `tailscale-auth`
+Secrets with UID/resource-version preconditions and confirms their absence through
+the uncached API reader. Namespace GC may have completed an empty scan before an
+admitted CREATE committed; removing only the namespace metadata pin would otherwise
+strand that late Secret under a reusable namespace name.
+
+**Unknown outcomes deliberately hold cleanup indefinitely.** Process loss,
+an ambiguous CREATE, or an unconfirmed acknowledgement retains the barrier;
+deletion requests, restarts, cancellation, object observation, empty lists and
+elapsed time do not establish quiescence. A new Portal process never resumes the
+old writer. Legacy pending Agents without a drain receipt also remain held.
+
+Administrator recovery requires independent proof that the original Portal writer
+cannot submit further operations and that every previously submitted API request
+has finished. Stopping a Portal process or revoking credentials alone does not
+prove that already admitted requests have finished. Without that proof, retain
+both pins and escalate operationally; do not force-remove finalizers or reuse names.
+After establishing the proof, an authorized platform administrator may perform a
+UID/resource-version-conditional, metadata-only Agent update that removes only
+the writer finalizer and adds the drain receipt. For legacy records, add only the
+receipt. Preserve pending, ordinary and unrelated finalizers, owners and spec.
+Then request normal deletion and let the Operator remove late credentials and
+the namespace pin. An unrelated existing namespace is never modified by this
+cleanup and requires separate administrator resolution.
 
 Idempotent registry-create retries return HTTP 409 with `initialization_pending`
 while this marker remains set. They do not save registry credentials or report
@@ -682,13 +720,17 @@ finalizers do not indicate that runtime provisioning has started.
 Deploy the matching Operator and admission handlers before the Portal to avoid
 initialization races during rollout. If an earlier Operator already started
 provisioning, the updated Operator restores the ordinary reconciliation and
-deletion lifecycle instead of using initialization-only cleanup.
+deletion lifecycle only after the writer has drained and the exact owned namespace
+pin can safely be released. Runtime users must not have namespace mutation
+permissions; platform administrators are trusted recovery authorities. The Portal
+needs namespace create/get/patch, not namespace delete or finalize permissions.
 
 The lifecycle and configuration APIs of the Portal have API-server tests.
 Operator CI also runs them:
 
 ```bash
-go -C app/cetirun-portal test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI)$' -count=1
+go -C app/cetirun-portal test -tags=envtest ./internal/kube ./internal/handler -run '^Test(RetainedRestartThroughServedAPI|SandboxDefaultsThroughPortalAndServedAPI|TeamGenerationThroughPortalAndServedAPI|InitializationCreatorBarrierAPIServer)$' -count=1
+go -C app/cetirun-operator test -tags=envtest ./internal/controller -run '^TestInitializationWriterNamespaceReuseAPIServer$' -count=1
 ```
 
 They test the stored restart identity, conditional suspend and resume,
@@ -696,7 +738,9 @@ duplicate requests, stale UIDs and versions, CRD validation, and Sandbox
 defaults through the Portal and the API server. The Team case checks
 status-only resource-version changes, configuration generations, replacement
 UIDs, saves without changes, and deletion through both direct and coordinated
-writes. The tests do not run Pods or connect to a model provider.
+writes. The initialization cases cover delayed credential writes, durable
+acknowledgements and namespace-name reuse after foreground deletion. The tests
+do not run Pods or connect to a model provider.
 
 The frontend build generates `web/dist/THIRD_PARTY_LICENSES.txt` from the
 installed production dependencies. The Portal serves this file at

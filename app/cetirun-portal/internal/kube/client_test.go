@@ -201,7 +201,7 @@ func TestCreateInstance_AlreadyExists(t *testing.T) {
 
 func TestCreateInstance_WithGatewayToken(t *testing.T) {
 	fc := newFakeClient()
-	c := NewClient(fc)
+	c := NewClient(fc, fc.Create)
 
 	instance, err := c.CreateInstance(context.Background(), "bob", "Bob Jones", "other-team", "bob@example.com", "", cetirunv1alpha1.HarnessSpec{}, "my-token", "", "")
 	if err != nil {
@@ -224,7 +224,7 @@ func TestCreateInstance_WithGatewayToken(t *testing.T) {
 
 func TestCreateInstance_WithTailscaleAuthKey(t *testing.T) {
 	fc := newFakeClient()
-	c := NewClient(fc)
+	c := NewClient(fc, fc.Create)
 
 	instance, err := c.CreateInstance(context.Background(), "bob", "Bob Jones", "other-team", "bob@example.com", "", cetirunv1alpha1.HarnessSpec{}, "", "tskey-auth-xxx", "")
 	if err != nil {
@@ -250,7 +250,7 @@ func TestCreateInstance_WithTailscaleAuthKey(t *testing.T) {
 
 func TestCreateInstance_WithBothSecrets(t *testing.T) {
 	fc := newFakeClient()
-	c := NewClient(fc)
+	c := NewClient(fc, fc.Create)
 
 	instance, err := c.CreateInstance(context.Background(), "bob", "Bob Jones", "other-team", "bob@example.com", "", cetirunv1alpha1.HarnessSpec{}, "my-token", "tskey-auth-xxx", "")
 	if err != nil {
@@ -302,7 +302,7 @@ func TestCreateInstanceSecretsLeaveNamespaceManagementToOperator(t *testing.T) {
 						return c.Create(ctx, obj, opts...)
 					},
 				})
-				portal := NewClient(guarded)
+				portal := NewClient(guarded, guarded.Create)
 				agent, err := portal.CreateInstance(ctx, "alice", "Alice", "example-team", "alice@example.com", "alice-example",
 					cetirunv1alpha1.HarnessSpec{Type: harness}, tc.gatewayToken, tc.tailscaleAuthKey, "")
 				if err != nil {

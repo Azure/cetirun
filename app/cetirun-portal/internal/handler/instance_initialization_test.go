@@ -33,7 +33,7 @@ func TestCreateInstanceConflictLeavesCredentialsUnchanged(t *testing.T) {
 			storage := newGatewayFakeClient(instance, namespace, gateway, tailscale)
 			cfg := gatewayTestConfig()
 			cfg.TailscaleEnabled = true
-			h := &InstanceHandler{Kube: kube.NewClient(storage), Config: cfg}
+			h := &InstanceHandler{Kube: kube.NewClient(storage, storage.Create), Config: cfg}
 			body, err := json.Marshal(CreateInstanceRequest{InstanceName: "research", Agent: &agentconfig.Input{}, Team: "aks",
 				GatewayToken: "dummy-new", TailscaleAuthKey: "dummy-new"})
 			if err != nil {
@@ -59,7 +59,7 @@ func TestCreateInstanceConflictLeavesCredentialsUnchanged(t *testing.T) {
 func TestCreateInstanceInitializationFailureExplainsRecovery(t *testing.T) {
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "cetirun-alice-research", UID: "existing-namespace"}}
 	storage := newGatewayFakeClient(namespace)
-	h := &InstanceHandler{Kube: kube.NewClient(storage), Config: gatewayTestConfig()}
+	h := &InstanceHandler{Kube: kube.NewClient(storage, storage.Create), Config: gatewayTestConfig()}
 	body, err := json.Marshal(CreateInstanceRequest{InstanceName: "research", Agent: &agentconfig.Input{}, Team: "aks", GatewayToken: "dummy-token"})
 	if err != nil {
 		t.Fatal(err)

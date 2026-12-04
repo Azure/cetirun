@@ -50,7 +50,7 @@ func TestCreateInstanceConflictPreservesResources(t *testing.T) {
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 			})
-			_, err := NewClient(guarded).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "", api.HarnessSpec{}, "dummy-new", "dummy-new", "")
+			_, err := NewClient(guarded, guarded.Create).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "", api.HarnessSpec{}, "dummy-new", "dummy-new", "")
 			if !IsAlreadyExists(err) || writes != 0 {
 				t.Fatalf("duplicate creation must not write dependent resources: writes=%d err=%v", writes, err)
 			}
@@ -80,7 +80,7 @@ func TestCreateInstanceConcurrentRequestsKeepWinningCredentials(t *testing.T) {
 		go func() {
 			<-start
 			value := fmt.Sprintf("dummy-%d", i)
-			_, err := NewClient(storage).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "alice-example", api.HarnessSpec{}, value, value, "")
+			_, err := NewClient(storage, storage.Create).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "alice-example", api.HarnessSpec{}, value, value, "")
 			results <- result{value, err}
 		}()
 	}
@@ -142,7 +142,7 @@ func TestCreateInstanceInitializationOrdering(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
-	instance, err := NewClient(guarded).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "", api.HarnessSpec{}, "dummy-gateway", "dummy-tailscale", "",
+	instance, err := NewClient(guarded, guarded.Create).CreateInstance(ctx, "alice", "Alice", "", "alice@example.com", "", api.HarnessSpec{}, "dummy-gateway", "dummy-tailscale", "",
 		CreateInstanceOptions{Annotations: map[string]string{"example.com/note": "preserved"}})
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestCreateInstanceInitializationFailuresStayPending(t *testing.T) {
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					_, namespace := obj.(*corev1.Namespace)
 					if namespace && failure == "namespace" || obj.GetName() == failure {
-						return fmt.Errorf("synthetic initialization failure")
+						return apierrors.NewForbidden(corev1.Resource("secrets"), obj.GetName(), errors.New("synthetic initialization denial"))
 					}
 					return c.Create(ctx, obj, opts...)
 				},
@@ -176,7 +176,7 @@ func TestCreateInstanceInitializationFailuresStayPending(t *testing.T) {
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 			})
-			_, err := NewClient(guarded).CreateInstance(ctx, "alice", "Alice", "", "", "", api.HarnessSpec{}, "dummy-gateway", "dummy-tailscale", "")
+			_, err := NewClient(guarded, guarded.Create).CreateInstance(ctx, "alice", "Alice", "", "", "", api.HarnessSpec{}, "dummy-gateway", "dummy-tailscale", "")
 			if !errors.Is(err, ErrInstanceInitializationFailed) {
 				t.Fatalf("initialization failure was not surfaced: %v", err)
 			}
@@ -205,7 +205,7 @@ func TestCreateInstanceNeverUpdatesConcurrentSecret(t *testing.T) {
 					return c.Create(ctx, obj, opts...)
 				},
 			})
-			_, err := NewClient(guarded).CreateInstance(ctx, "alice", "Alice", "", "", "", api.HarnessSpec{}, "dummy-new", "dummy-new", "")
+			_, err := NewClient(guarded, guarded.Create).CreateInstance(ctx, "alice", "Alice", "", "", "", api.HarnessSpec{}, "dummy-new", "dummy-new", "")
 			if !errors.Is(err, ErrInstanceInitializationFailed) || !apierrors.IsAlreadyExists(err) {
 				t.Fatalf("expected initialization conflict: %v", err)
 			}

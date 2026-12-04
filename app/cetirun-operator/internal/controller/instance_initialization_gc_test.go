@@ -25,7 +25,7 @@ func TestInitializingDeletionIgnoresGarbageCollectionFinalizers(t *testing.T) {
 			ctx := context.Background()
 			agent := newCR("example", api.PhasePending, nil, 1, 0, "")
 			agent.Status = api.AgentStatus{}
-			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true"}
+			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true", api.AnnotationInitializationWritesDrained: "true"}
 			agent.Finalizers = append(agent.Finalizers, finalizer)
 			now := metav1.Now()
 			agent.DeletionTimestamp = &now
@@ -39,7 +39,7 @@ func TestInitializingDeletionIgnoresGarbageCollectionFinalizers(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				}}).Build()
 			hc := &fakeHelmClient{}
-			r := &controller.AgentReconciler{Client: storage, HelmClient: hc}
+			r := &controller.AgentReconciler{Client: storage, APIReader: storage, HelmClient: hc}
 			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
 			if _, err := r.Reconcile(ctx, request); err != nil {
 				t.Fatal(err)

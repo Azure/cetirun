@@ -708,7 +708,12 @@ func (h *InstanceHandler) CreateInstance(w http.ResponseWriter, r *http.Request)
 		auditWrites(r, err)
 		if errors.Is(err, kube.ErrInstanceInitializationFailed) {
 			slog.Error("Instance initialization failed", "name", instanceName, "error", err)
-			writeError(w, http.StatusInternalServerError, "initialization_failed", kube.ErrInstanceInitializationFailed.Error())
+			writeError(w, http.StatusInternalServerError, "initialization_failed",
+				kube.ErrInstanceInitializationFailed.Error()+". "+kube.InitializationRecoveryGuidance(instance))
+			return
+		}
+		if errors.Is(err, kube.ErrInitializationWritesUnconfirmed) {
+			writeError(w, http.StatusInternalServerError, "initialization_unconfirmed", kube.ErrInitializationWritesUnconfirmed.Error())
 			return
 		}
 		if kube.IsAlreadyExists(err) {

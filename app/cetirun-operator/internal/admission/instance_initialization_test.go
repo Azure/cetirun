@@ -35,6 +35,9 @@ func TestInitializationMarkerAdmission(t *testing.T) {
 				Spec: api.AgentSpec{Agent: api.HarnessSpec{Type: api.AgentTypeHermes}, User: api.UserSpec{Alias: "example"}}}
 			if tc.finalizer {
 				agent.Finalizers = []string{api.Finalizer}
+				if tc.create {
+					agent.Finalizers = append(agent.Finalizers, api.FinalizerInitializationWriter)
+				}
 			}
 			var previous *api.Agent
 			if !tc.create {
@@ -45,6 +48,10 @@ func TestInitializationMarkerAdmission(t *testing.T) {
 			}
 			if tc.after != "" {
 				agent.Annotations[api.AnnotationInitializationPending] = tc.after
+			}
+			if !tc.create && tc.before == "true" && tc.after == "" {
+				previous.Annotations[api.AnnotationInitializationWritesDrained] = "true"
+				agent.Annotations[api.AnnotationInitializationWritesDrained] = "true"
 			}
 			var request admission.Request
 			if tc.create {
@@ -62,6 +69,7 @@ func TestInitializationCompletionDoesNotRequireAvailablePolicy(t *testing.T) {
 	f := newFixture(t)
 	old := f.agent.DeepCopy()
 	old.Annotations[api.AnnotationInitializationPending] = "true"
+	old.Annotations[api.AnnotationInitializationWritesDrained] = "true"
 	current := old.DeepCopy()
 	delete(current.Annotations, api.AnnotationInitializationPending)
 	// This Agent has no authorization snapshot. Completion changes only the

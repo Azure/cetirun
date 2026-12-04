@@ -31,7 +31,7 @@ func TestReconcileWaitsForInstanceInitialization(t *testing.T) {
 	storage := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.Agent{}).WithObjects(agent).Build()
 	hc := &fakeHelmClient{useHarness: true}
 	r := &controller.AgentReconciler{
-		Client: storage, Scheme: scheme, HelmClient: hc, DefaultModel: "test-model",
+		Client: storage, APIReader: storage, Scheme: scheme, HelmClient: hc, DefaultModel: "test-model",
 		EventRecorder: record.NewFakeRecorder(100), DomainSuffix: "example.com", IstioRevision: "test",
 	}
 	controller.ConfigureTestGateway(t, r)
@@ -52,6 +52,7 @@ func TestReconcileWaitsForInstanceInitialization(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(agent.Annotations, api.AnnotationInitializationPending)
+	agent.Annotations[api.AnnotationInitializationWritesDrained] = "true"
 	if err := storage.Update(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,7 @@ func TestDeletingInitializingInstanceOnlyCleansOwnedNamespace(t *testing.T) {
 			agent.Status = api.AgentStatus{}
 			now := metav1.Now()
 			agent.DeletionTimestamp = &now
-			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true"}
+			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true", api.AnnotationInitializationWritesDrained: "true"}
 			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 				Name: "cetirun-example", UID: "namespace-uid", OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)},
 			}}
@@ -111,7 +112,7 @@ func TestDeletingInitializingInstanceOnlyCleansOwnedNamespace(t *testing.T) {
 					},
 				}).Build()
 			hc := &fakeHelmClient{}
-			r := &controller.AgentReconciler{Client: storage, HelmClient: hc}
+			r := &controller.AgentReconciler{Client: storage, APIReader: storage, HelmClient: hc}
 			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
 			result, err := r.Reconcile(ctx, request)
 			if err != nil {
@@ -150,7 +151,7 @@ func TestInitializingInstanceCleanupRetainsFinalizerOnFailure(t *testing.T) {
 	agent.Status = api.AgentStatus{}
 	now := metav1.Now()
 	agent.DeletionTimestamp = &now
-	agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true"}
+	agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true", api.AnnotationInitializationWritesDrained: "true"}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: "cetirun-example", UID: "namespace-uid", OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)},
 	}}
@@ -160,7 +161,7 @@ func TestInitializingInstanceCleanupRetainsFinalizerOnFailure(t *testing.T) {
 				return fmt.Errorf("synthetic cleanup failure")
 			},
 		}).Build()
-	r := &controller.AgentReconciler{Client: storage}
+	r := &controller.AgentReconciler{Client: storage, APIReader: storage}
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}); err == nil {
 		t.Fatal("cleanup failure was hidden")
 	}
@@ -176,14 +177,14 @@ func TestInitializingInstanceRestoresProgressedLifecycle(t *testing.T) {
 		t.Run(fmt.Sprintf("deleting=%v", deleting), func(t *testing.T) {
 			ctx := context.Background()
 			agent := newCR("example", api.PhaseProvisioning, nil, 1, 0, "")
-			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true"}
+			agent.Annotations = map[string]string{api.AnnotationInitializationPending: "true", api.AnnotationInitializationWritesDrained: "true"}
 			agent.Finalizers = append(agent.Finalizers, "example.com/bootstrap")
 			if deleting {
 				now := metav1.Now()
 				agent.DeletionTimestamp = &now
 			}
 			storage := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(agent).Build()
-			r := &controller.AgentReconciler{Client: storage}
+			r := &controller.AgentReconciler{Client: storage, APIReader: storage}
 			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)})
 			if err != nil || !result.Requeue {
 				t.Fatalf("progressed initialization must requeue ordinary lifecycle: %+v %v", result, err)
