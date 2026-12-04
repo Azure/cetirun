@@ -525,8 +525,11 @@ these inputs before the first run:
   CetiAdmin Pods connect to after Service address translation. Each entry is
   one `/32` or `/128` address. When the environment file does not set it,
   `make deploy` reads the ready addresses from the EndpointSlices of the
-  `default/kubernetes` Service. To read them yourself, run this command, and
-  add `/32` to each IPv4 address:
+  `default/kubernetes` Service. It does so only when
+  `cetiadmin.kubernetes.apiServer` is the in-cluster Service, which is the
+  default. For another API server address, for example a private endpoint, set
+  the addresses that it resolves to. To read the addresses of the Service
+  yourself, run this command, and add `/32` to each IPv4 address:
 
   ```bash
   kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes \

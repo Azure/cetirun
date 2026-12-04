@@ -74,6 +74,8 @@ platform:
           objectID: "88888888-8888-8888-8888-888888888888"
         # make deploy reads apiAudience and apiEgressCIDRs from the target and
         # verifies the audience before it writes. Set them only to override.
+        # For an apiServer other than the in-cluster Service, also set
+        # apiEgressCIDRs to the addresses of that apiServer.
         # It also gives CetiAdmin read access to the platform, Istio and
         # kube-system namespaces; set platformReadNamespaces: [] to give none.
         kubernetes:

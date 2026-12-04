@@ -287,6 +287,8 @@ manifests before choosing this mode. All other preflight, ownership, TLS,
 artifact, rollout, and admission checks remain active. The final Team probe
 uses the fixed API collection with `dryRun=All&fieldValidation=Strict`, so it
 still checks strict server validation and admission without a schema download.
+The review of the CetiAdmin API audience also uses its fixed API collection,
+with `fieldValidation=Strict`.
 The offline plan reports this choice. There is no automatic fallback after a
 validation error.
 
@@ -459,17 +461,23 @@ owner tenant. Separate releases need the same configuration.
 When the file leaves out `kubernetes.apiAudience` or `kubernetes.apiEgressCIDRs`,
 `make deploy` reads them from the target. The audience is the service account
 issuer that the API server publishes. The addresses are the ready addresses in
-the EndpointSlices of the `default/kubernetes` Service. Before it writes,
-`make deploy` asks the API server to review a ten-minute token of the `default`
-ServiceAccount for the audience. It does so for an explicit audience too, and it
-stops if the API server refuses the token.
+the EndpointSlices of the `default/kubernetes` Service. They are the addresses
+of the in-cluster Service, so `make deploy` reads them only when
+`kubernetes.apiServer` is that Service, which is the default. For another
+`kubernetes.apiServer`, for example a private endpoint of the API server, set
+`kubernetes.apiEgressCIDRs` to the addresses that it resolves to. Without them,
+`make deploy` stops. Before it writes, `make deploy` asks the API server to
+review a ten-minute token of the `default` ServiceAccount for the audience. It
+does so for an explicit audience too, and it stops if the API server refuses the
+token.
 
 For a component-chart installation, set both values. The API server's DNS
 address is not necessarily its audience. An AKS OIDC issuer URL is a candidate
 only if that cluster accepts it; it is not a universal value. While CetiAdmin
 runs, the operator reviews a token of its ServiceAccount about every ten
 minutes. When the API server refuses it, the CetiAdmin Agent is `Failed`, and
-its `KubernetesAPIReady` condition gives the audience and the answer. The
+its `KubernetesAPIReady` condition gives the audience and the answer. If a later
+check cannot run, the refusal stays until a review accepts the token. The
 post-install and post-upgrade checks then wait, and name the refusal if they
 time out.
 

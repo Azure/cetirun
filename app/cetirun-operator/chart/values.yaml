@@ -99,6 +99,7 @@ cetiadmin:
     # A token audience that the API server accepts, and the API server
     # addresses after Service translation. When the environment file leaves
     # them out, make deploy reads them from the target and verifies the audience.
+    # It reads the addresses only when apiServer is the in-cluster Service.
     apiAudience: ""
     caConfigMapName: kube-root-ca.crt
     apiEgressCIDRs: []
