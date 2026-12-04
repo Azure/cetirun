@@ -95,7 +95,7 @@ type Custom struct {
 
 func (b Custom) HarnessBindings() agents.Bindings {
 	bindings := agents.Bindings{ContextRevision: b.Context.Revision,
-		WebBasePath: "/ui/" + b.AgentName + "/", WebInstance: b.AgentUID}
+		WebBasePath: "/", WebInstance: b.AgentUID}
 	bindings.Model = agents.ModelBinding{BaseURL: b.Model.BaseURL, CredentialSlot: "model", Revision: b.Model.Revision,
 		Gateway: true, GatewayModels: b.Model.GatewayModels}
 	return bindings

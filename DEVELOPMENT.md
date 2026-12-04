@@ -309,6 +309,35 @@ It listens on `LISTEN_ADDR` (default `:8080`) and `INTERNAL_LISTEN_ADDR`
 (default `:8081`). The `FEATURE_*` settings are off unless you set them to
 `true`.
 
+### Validate instance browser origins
+
+The Portal now requires `PORTAL_ORIGIN`, `INSTANCE_DOMAIN_SUFFIX`,
+`OAUTH2_PROXY_URL`, `INSTANCE_SESSION_REDIS_URL` and
+`INSTANCE_SESSION_REDIS_PASSWORD` at startup.
+The Portal hostname must be outside the instance suffix. All Portal replicas
+use the same dedicated instance-session store. This store does not share the
+OAuth2 Proxy password or session encoding. The client uses
+[go-redis v9](https://github.com/redis/go-redis), under the BSD 2-Clause license;
+its version is pinned in the Portal Go module.
+
+The Go tests in `internal/instanceauth` cover handoff replay, concurrent login,
+logout, ownership, UID changes, expiry and store failure. An optional Chromium
+check runs only against a local test server with synthetic identity. Supply an
+already-installed Playwright module and Chromium; the test does not download
+them:
+
+```bash
+CETIRUN_PLAYWRIGHT_MODULE=/absolute/path/to/node_modules/playwright \
+  GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+  go -C app/cetirun-portal test ./internal/instanceauth \
+  -run '^TestInstanceAuthChromiumIsolation$' -count=1 -v
+```
+
+This checks browser cookie/storage and request-origin behavior. It does not
+exercise live OIDC, an actual Envoy gateway, wildcard DNS/certificate issuance,
+or native applications in a deployed Agent. Those need an authorized target
+and a separate deployment verification.
+
 ### Start the Operator
 
 > **Warning:** A local Operator reconciles the CetiRun resources in the
@@ -1335,8 +1364,11 @@ Missing installed storage required by the candidate also blocks recreation.
 Newly planned PVCs retain their first observed UID and storage contract through
 all remaining upgrades, acceptance, and failure reporting; only their initial
 volume binding is allowed to change. Each published Helm upgrade requires an
-explicit expected revision. The final Operator receipt wrapper uses the shared
-Buildx provenance/SBOM policy, including the configured SBOM generator.
+explicit expected revision. Helm 3 executes the revision guard directly; Helm 4
+uses the same guard through a temporary plugin directory scoped to that command.
+The deployment does not install plugins globally. The final Operator receipt
+wrapper uses the shared Buildx provenance/SBOM policy, including the configured
+SBOM generator.
 
 Offline release and deployment tests use synthetic APIs and local Helm:
 

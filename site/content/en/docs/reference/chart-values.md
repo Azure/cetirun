@@ -325,6 +325,8 @@ Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values
 | `publicTLS.bootstrapOnly` | `false` | Render only the public TLS resources. This is intended for a certificate-first bootstrap before the rest of the platform is deployed. |
 | `publicTLS.bootstrapRevision` | `1` | Reserved for the deployment helper: expected next Helm revision. Bootstrap upgrades refuse a stale revision after a concurrent deployment. |
 | `publicTLS.domain` | `""` |  |
+| `publicTLS.legacyDomain` | `""` | Optional previous Portal hostname sharing the same Certificate and Secret. Prepare both HTTP-01 listeners and verify both SANs before a domain cutover. |
+| `publicTLS.instanceDomainSuffix` | `""` |  |
 | `publicTLS.ingressNamespace` | `"aks-istio-ingress"` |  |
 | `publicTLS.ingressServiceHostname` | `"aks-istio-ingressgateway-external.aks-istio-ingress.svc.cluster.local"` |  |
 | `publicTLS.gateway.name` | `"cetirun-acme-http"` |  |
@@ -337,6 +339,20 @@ Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values
 | `publicTLS.acme.productionCertificateEnabled` | `false` |  |
 | `publicTLS.acme.productionCertificateName` | `"cetirun-tls"` |  |
 | `publicTLS.acme.productionSecretName` | `"cetirun-tls"` |  |
+| `publicTLS.acme.instanceStagingCertificateEnabled` | `false` |  |
+| `publicTLS.acme.instanceStagingIssuerName` | `"cetirun-apps-letsencrypt-staging"` |  |
+| `publicTLS.acme.instanceStagingCertificateName` | `"cetirun-apps-tls-staging"` |  |
+| `publicTLS.acme.instanceStagingSecretName` | `"cetirun-apps-tls-staging"` |  |
+| `publicTLS.acme.instanceProductionCertificateEnabled` | `false` |  |
+| `publicTLS.acme.instanceProductionIssuerName` | `"cetirun-apps-letsencrypt-production"` |  |
+| `publicTLS.acme.instanceProductionCertificateName` | `"cetirun-apps-tls"` |  |
+| `publicTLS.acme.instanceProductionSecretName` | `"cetirun-apps-tls"` |  |
+| `publicTLS.acme.azureDNS.subscriptionID` | `""` |  |
+| `publicTLS.acme.azureDNS.resourceGroupName` | `""` |  |
+| `publicTLS.acme.azureDNS.hostedZoneName` | `""` |  |
+| `publicTLS.acme.azureDNS.managedIdentityClientID` | `""` |  |
+| `publicTLS.acme.azureDNS.managedIdentityResourceID` | `""` |  |
+| `publicTLS.acme.azureDNS.oidcIssuer` | `""` |  |
 | `cetirun-connections-mcp.enabled` | `false` |  |
 | `cetirun-agent-broker.enabled` | `false` |  |
 | `istio.enabled` | `false` |  |
@@ -350,6 +366,7 @@ Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values
 | `cetirun-operator.aiGateway.enabled` | `true` |  |
 | `cetirun-operator.sandboxAdmission.portalServiceAccount` | `"cetirun-portal"` |  |
 | `cetirun-portal.enabled` | `true` |  |
+| `cetirun-portal.instanceDomainSuffix` | `"apps.example.com"` |  |
 | `cetirun-portal.istio.host` | `""` |  |
 | `cetirun-portal.istio.gateway` | `"aks-istio-ingress/cetirun-gateway"` |  |
 | `cetirun-portal.istio.gatewayNamespace` | `"aks-istio-ingress"` |  |
@@ -401,6 +418,7 @@ Source: [app/cetirun-operator/chart/values.yaml]({{< repo "app/cetirun-operator/
 | `namespace` | `"cetirun-system"` | Namespace to deploy the operator into. The namespace is created by the operator's Helm chart installation, not by the operator itself. |
 | `istioRevision` | `""` | Istio revision label for AKS managed Istio sidecar injection. When empty (default), the operator auto-detects the revision from ConfigMaps in aks-istio-system. Set explicitly to override auto-detection or to pin a specific revision (e.g. "asm-1-22"). |
 | `istioGateway` | `"aks-istio-ingress/cetirun-gateway"` | Namespace/name of the Istio Gateway used by instance VirtualServices. |
+| `portalServiceHost` | `"cetirun-portal.cetirun-system.svc.cluster.local"` | In-cluster Portal service used by instance authentication callbacks. |
 | `domainSuffix` | `""` | Base domain suffix for instance access URLs (e.g. alias.example.com). |
 | `cetirun` |  | CetiRun Helm chart configuration. |
 | `cetirun.defaultModel` | `"gpt-6-astra"` | The operator writes it to `secrets.model`, but the AI Gateway projection replaces that value. To select the default model of Agents, use `aiGateway.defaultModel`. |
@@ -661,5 +679,18 @@ Source: [app/cetirun-portal/chart/values.yaml]({{< repo "app/cetirun-portal/char
 | `agentIdentity.brokerURL` | `"http://cetirun-agent-broker.cetirun-credentials.svc.cluster.local:8080"` |  |
 | `agentTools.runtimeTypes` | `["hermes", "openclaw"]` |  |
 | `agentTools.brokerURL` | `"http://cetirun-agent-broker.cetirun-credentials.svc.cluster.local:8080"` |  |
+| `instanceDomainSuffix` | `"apps.example.com"` |  |
+| `oauth2ProxyURL` | `"http://oauth2-proxy.cetirun-istio.svc.cluster.local:4180"` |  |
+| `instanceGatewayAddress` | `"aks-istio-ingressgateway-external.aks-istio-ingress.svc.cluster.local:443"` |  |
+| `instanceSessions.redisURL` | `""` |  |
+| `instanceSessions.username` | `""` |  |
+| `instanceSessions.existingSecret` | `""` |  |
+| `instanceSessions.passwordKey` | `"password"` |  |
+| `instanceSessions.bundled.enabled` | `true` |  |
+| `instanceSessions.bundled.image` | `"mcr.microsoft.com/azurelinux/base/valkey:8@sha256:1f9457e9e325de0301c85d0c18765777820e06290c03849545868b4d22781496"` |  |
+| `instanceSessions.bundled.resources.requests.cpu` | `"50m"` |  |
+| `instanceSessions.bundled.resources.requests.memory` | `"64Mi"` |  |
+| `instanceSessions.bundled.resources.limits.cpu` | `"250m"` |  |
+| `instanceSessions.bundled.resources.limits.memory` | `"384Mi"` |  |
 
 <!-- /generated: values-portal -->

@@ -120,7 +120,7 @@ spec:
                     default: false
                     description: |-
                       WebUI declares that Port serves a browser application instead of Chat.
-                      Custom-only; the platform publishes it at /ui/<instance>/ with authentication.
+                      Custom-only; the platform publishes it at the instance origin root with authentication.
                     type: boolean
                 type: object
                 x-kubernetes-validations:
@@ -420,7 +420,7 @@ spec:
               accessUrl:
                 description: |-
                   AccessURL is the HTTPS endpoint for the instance's native agent UI.
-                  Example: "https://cetirun.example.com/ui/alice/"
+                  Example: "https://alice-01234567-89ab-cdef-0123-456789abcdef.apps.example.com/"
                 type: string
               agentIdentity:
                 description: |-

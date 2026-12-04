@@ -663,21 +663,39 @@ def validate_cetiadmin_writers(kind, rows):
 def public_tls_config(config):
     tls = mapping(config.get("publicTLS", {}), "publicTLS")
     PUBLIC_TLS.keys(tls, {"enabled", "dns", "azure", "certManager", "acme", "stateDirectory",
-                          "timeoutSeconds", "ingressService", "gatewayName"}, "publicTLS")
+                          "timeoutSeconds", "ingressService", "gatewayName", "instanceDomainSuffix",
+                          "instanceAzureDNS"}, "publicTLS")
     if type(tls.get("enabled", False)) is not bool:
         raise ValueError("publicTLS.enabled must be a boolean")
     if "publicTLS" in config.get("platform", {}).get("values", {}):
         raise ValueError("Use the top-level publicTLS configuration; platform.values.publicTLS is reserved")
     if not tls.get("enabled", False):
         return None
+    if not tls.get("instanceDomainSuffix"):
+        raise ValueError("publicTLS.enabled requires instanceDomainSuffix and its Azure DNS DNS-01 configuration")
+    top_level_suffix = config.get("instanceDomainSuffix")
+    if top_level_suffix is not None and top_level_suffix != tls["instanceDomainSuffix"]:
+        raise ValueError("publicTLS.instanceDomainSuffix conflicts with instanceDomainSuffix")
     if os.environ.get("HELM_DRIVER", "secret") not in ("", "secret"):
         raise ValueError("publicTLS requires Helm's Secret storage driver")
     if config.get("istio", {}).get("tlsMode", "external") != "external":
         raise ValueError("Managed publicTLS requires istio.tlsMode=external")
     wildcard = get_value(config, "istio.values.gateway.includeWildcardHost")
-    if wildcard is not None and wildcard is not False:
-        raise ValueError("Managed publicTLS supports one exact hostname; includeWildcardHost must be false")
-    result = {key: tls[key] for key in ("dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds") if key in tls}
+    if wildcard is not None and wildcard is not True:
+        raise ValueError("Instance origins require includeWildcardHost=true")
+    result = {key: tls[key] for key in ("dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds",
+                                        "instanceDomainSuffix", "instanceAzureDNS") if key in tls}
+    result["legacyDomain"] = config.get("legacyPortalDomain", "")
+    if tls.get("instanceDomainSuffix"):
+        if not isinstance(tls["instanceDomainSuffix"], str) or not re.fullmatch(DNS_SUBDOMAIN, tls["instanceDomainSuffix"]):
+            raise ValueError("publicTLS.instanceDomainSuffix must be a DNS hostname")
+        dns = mapping(tls.get("instanceAzureDNS"), "publicTLS.instanceAzureDNS")
+        for field in ("subscriptionID", "resourceGroupName", "hostedZoneName", "managedIdentityClientID", "managedIdentityResourceID", "oidcIssuer"):
+            value = dns.get(field)
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError("publicTLS.instanceAzureDNS." + field + " is required and must be a nonempty string")
+        if not re.fullmatch(DNS_SUBDOMAIN, dns["hostedZoneName"]):
+            raise ValueError("publicTLS.instanceAzureDNS.hostedZoneName must be a DNS hostname")
     result["target"] = config.get("target", {})
     result["ingress"] = {"namespace": required(config, "istio.ingressNamespace"),
                          "release": required(config, "platform.release"),
@@ -880,6 +898,22 @@ def infrastructure_configuration(path, artifacts, scratch):
         block["image"].update(repository=identity[0], tag=release["version"], digest=identity[1])
     if "portal" in values and platform["cetirun-portal"]["enabled"] is not False:
         raise ValueError("Standalone Portal requires cetirun-portal.enabled=false in the umbrella release")
+    legacy = config.get("legacyPortalDomain", "")
+    PUBLIC_TLS.validate_legacy_domain(legacy, config["domain"], values["istio"].get("instanceDomainSuffix", ""))
+    active_portal = values["portal"] if "portal" in values else platform["cetirun-portal"]
+    portal_source = config["portal"].get("values", {}) if "portal" in values else config["platform"].get("values", {}).get("cetirun-portal", {})
+    for supplied, expected, field in (
+            (get_value(config["istio"].get("values", {}), "legacyPortalDomain"), legacy, "istio.values.legacyPortalDomain"),
+            (get_value(portal_source, "istio.legacyHost"), legacy, "Portal istio.legacyHost")):
+        if supplied is not None and supplied != expected:
+            raise ValueError(field + " conflicts with legacyPortalDomain")
+    values["istio"]["legacyPortalDomain"] = legacy
+    active_portal.setdefault("istio", {})["legacyHost"] = legacy
+    if platform.get("publicTLS", {}).get("enabled"):
+        supplied = get_value(config["platform"].get("values", {}), "publicTLS.legacyDomain")
+        if supplied is not None and supplied != legacy:
+            raise ValueError("platform.values.publicTLS.legacyDomain conflicts with legacyPortalDomain")
+        platform["publicTLS"]["legacyDomain"] = legacy
     if not operator["enabled"]:
         raise ValueError("Infrastructure deployment requires the existing Operator; removal is a separate operation")
     if config.get("modelRouting", {"mode": "preserve"}) != {"mode": "preserve"}:
@@ -1015,10 +1049,10 @@ def validate_mesh_configmap(document, service, *, published=False):
         patch, changed = MESH.configmap_patch(document, service)
     except RuntimeError as error:
         if published:
-            raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and headers") from error
+            raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and header configuration") from error
         raise
     if published and changed:
-        raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and headers")
+        raise ValueError("Istio mesh ConfigMap does not already contain the required OAuth2 provider and header configuration")
     return patch, changed
 
 
@@ -1147,9 +1181,28 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
     elif requested_storage.get("platformNamespace") or requested_storage.get("platformConfigMapName"):
         raise ValueError("cetirun-portal.sandboxStorage requires enabled cetirun-operator.sandboxSources")
     gateway = f"{config['istio']['ingressNamespace']}/cetirun-gateway"
+    instance_domain_suffix = (config.get("publicTLS", {}).get("instanceDomainSuffix")
+                              or config.get("instanceDomainSuffix", ""))
+    if (not isinstance(instance_domain_suffix, str) or len(instance_domain_suffix) > 189
+            or not re.fullmatch(DNS_SUBDOMAIN, instance_domain_suffix)
+            or domain == instance_domain_suffix or domain.endswith("." + instance_domain_suffix)):
+        raise ValueError("instanceDomainSuffix must be an explicit DNS suffix separate from the Portal hostname")
+    legacy_domain = config.get("legacyPortalDomain", "")
+    PUBLIC_TLS.validate_legacy_domain(legacy_domain, domain, instance_domain_suffix)
+    if get_value(config, "istio.values.gateway.includeWildcardHost") is False:
+        raise ValueError("Instance origins require includeWildcardHost=true")
+    ingress_service = config["istio"].get("ingressServiceHostname")
+    if not ingress_service:
+        public_ingress_service = config.get("publicTLS", {}).get("ingressService")
+        if public_ingress_service:
+            ingress_service = f"{public_ingress_service}.{config['istio']['ingressNamespace']}.svc.cluster.local"
+    if not ingress_service:
+        ingress_service = f"aks-istio-ingressgateway-external.{config['istio']['ingressNamespace']}.svc.cluster.local"
+    instance_gateway_address = ingress_service + ("" if ingress_service.endswith(":443") else ":443")
     broker_http = f"http://cetirun-agent-broker.{bns}.svc.cluster.local:8080"
     assignments = {
-        "istio": {"domain": domain, "clientId": identity["portalClientId"], "tenantId": identity["tenantId"],
+        "istio": {"domain": domain, "legacyPortalDomain": legacy_domain, "instanceDomainSuffix": instance_domain_suffix,
+                  "clientId": identity["portalClientId"], "tenantId": identity["tenantId"],
                   "gateway.namespace": config["istio"]["ingressNamespace"],
                   "egress.namespace": config["istio"]["controlPlaneNamespace"],
                   "portalAuth.clusterHost": f"cetirun-portal.{pns}.svc.cluster.local",
@@ -1166,7 +1219,8 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
                          "global.memoryContext.image": f"{registry}/cetirun-memory-context:{version}"
                      }),
                      "istio.enabled": True, "istio.oauth2Proxy.namespace": ins,
-                     "cetirun-operator.namespace": pns, "cetirun-operator.domainSuffix": domain,
+                     "cetirun-operator.namespace": pns, "cetirun-operator.domainSuffix": instance_domain_suffix,
+                     "cetirun-operator.portalServiceHost": f"cetirun-portal.{pns}.svc.cluster.local",
                      "cetirun-operator.istioRevision": revision, "cetirun-operator.istioGateway": gateway,
                      "cetirun-operator.cetirun.helmValues.networkPolicy.istioIngressNamespace": config["istio"]["ingressNamespace"],
                      "cetirun-operator.customRuntime.enabled": True, "cetirun-operator.memoryContext.enabled": True,
@@ -1177,7 +1231,11 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
                      "cetirun-operator.agentIdentity.enabled": True, "cetirun-operator.agentIdentity.brokerURL": broker_http,
                      "cetirun-operator.agentIdentity.tenantId": identity["tenantId"],
                      "cetirun-operator.agentIdentity.blueprintClientId": identity["blueprintClientId"],
-                     "cetirun-portal.istio.host": domain, "cetirun-portal.istio.gateway": gateway,
+                     "cetirun-portal.istio.host": domain, "cetirun-portal.istio.legacyHost": legacy_domain,
+                     "cetirun-portal.instanceDomainSuffix": instance_domain_suffix,
+                     "cetirun-portal.oauth2ProxyURL": f"http://oauth2-proxy.{ins}.svc.cluster.local:4180",
+                     "cetirun-portal.instanceGatewayAddress": instance_gateway_address,
+                     "cetirun-portal.istio.gateway": gateway,
                      "cetirun-portal.istio.gatewayNamespace": config["istio"]["ingressNamespace"],
                      "cetirun-portal.istio.gatewayServiceAccount": config["istio"]["ingressServiceAccount"],
                      "cetirun-portal.istio.internalAuthMTLS": True,
@@ -1320,7 +1378,9 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
     if tls_config:
         values["platform"].update(PUBLIC_TLS.chart_values(tls_config, config["domain"], production=True, bootstrap=False))
         values["istio"]["tls"]["enabled"] = False
-        values["istio"]["gateway"]["includeWildcardHost"] = False
+        values["istio"]["gateway"]["includeWildcardHost"] = True
+        if values["istio"]["instanceTLS"]["secretName"] != "cetirun-apps-tls":
+            raise ValueError("Managed publicTLS requires instanceTLS.secretName=cetirun-apps-tls")
     config["_source"] = source
     if published_artifacts:
         runtime_digest = published_artifacts.get("charts", {}).get("cetirun", {}).get("digest")
@@ -1464,7 +1524,37 @@ class Deployment:
         return self.run(["kubectl", "--context", self.config["target"]["context"], "--request-timeout=15s", *args], input_text=input_text)
 
     def helm(self, *args):
-        return self.run(["helm", "--kube-context", self.config["target"]["context"], *args])
+        command = ["helm", "--kube-context", self.config["target"]["context"], *args]
+        guard = ROOT / "scripts" / "helm_revision_guard.py"
+        if "--post-renderer" not in command or command[command.index("--post-renderer") + 1] != str(guard):
+            return self.run(command)
+        version = self.run(["helm", "version", "--template", "{{ .Version }}"]).strip()
+        if re.fullmatch(r"v?3\.[0-9]+\.[0-9]+(?:[-+].*)?", version):
+            return self.run(command)
+        if not re.fullmatch(r"v?4\.[0-9]+\.[0-9]+(?:[-+].*)?", version):
+            raise ValueError("Helm revision guard requires Helm 3 or 4")
+        # Helm 4 selects a postrenderer plugin by name instead of executing a
+        # path. Register the same guard only for this invocation; never install
+        # into the user's plugin directory or change its registry credentials.
+        with tempfile.TemporaryDirectory(prefix="helm-revision-guard-", dir=self.scratch) as temporary:
+            plugins = Path(temporary)
+            plugin = plugins / "cetirun-revision-guard"
+            plugin.mkdir()
+            executable = plugin / guard.name
+            shutil.copyfile(guard, executable)
+            executable.chmod(0o700)
+            (plugin / "plugin.yaml").write_text(yaml.safe_dump({
+                "apiVersion": "v1", "name": plugin.name, "version": "1.0.0",
+                "type": "postrenderer/v1", "runtime": "subprocess",
+                "runtimeConfig": {"platformCommand": [{"command": "${HELM_PLUGIN_DIR}/" + guard.name}]},
+            }))
+            command[command.index("--post-renderer") + 1] = plugin.name
+            env = {**os.environ, "HELM_PLUGINS": str(plugins)}
+            if self.config["target"].get("kubeconfig"):
+                env["KUBECONFIG"] = self.config["target"]["kubeconfig"]
+            if self.config.get("publicTLS", {}).get("enabled"):
+                env["HELM_DRIVER"] = "secret"
+            return self.run(command, env=env)
 
     def resource(self, kind, name, namespace=""):
         args = ["get", kind, name, "--ignore-not-found", "-o", "jsonpath={.metadata}"]
@@ -1853,6 +1943,7 @@ class Deployment:
                 refs.add(("Secret", "cetirun-" + admin["instanceName"], admin["monitor"]["slackSecretName"], key))
         for namespace, name, keys in (
             (c["istio"]["ingressNamespace"], "cetirun-tls", ("tls.crt", "tls.key")),
+            (c["istio"]["ingressNamespace"], self.values["istio"]["instanceTLS"]["secretName"], ("tls.crt", "tls.key")),
             (c["broker"]["namespace"], broker["tls"]["secretName"], (broker["tls"]["certKey"], broker["tls"]["keyKey"], broker["tls"]["clientCAKey"])),
             (c["platform"]["namespace"], operator["sandboxAdmission"]["tlsSecretName"], ("tls.crt", "tls.key")),
             (c["platform"]["namespace"], operator["connectionsMCP"]["caSecretName"], ("ca.crt",)),
@@ -1936,17 +2027,25 @@ class Deployment:
                                 client_uri=f"spiffe://cluster.local/ns/{b['toolService']['namespace']}/sa/{b['toolService']['serviceAccount']}")
         if self.defer_public_tls:
             return
-        ingress = self.scratch / "ingress-public.pem"
-        ingress.write_text(self.public_certificate(c["istio"]["ingressNamespace"], "cetirun-tls", "tls.crt"))
-        self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-checkend", "0"])
-        # When the host does not match, OpenSSL 3.0 exits 0 and OpenSSL 3.5 exits 1. Both print the result line.
-        checked = self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-checkhost", c["domain"]], allowed_exits=(1,))
-        if f"Hostname {c['domain']} does match certificate" not in checked.splitlines():
-            raise ValueError("The ingress certificate does not cover the configured domain")
-        starts = self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-startdate"])
-        not_before = datetime.strptime(starts.strip().removeprefix("notBefore="), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-        if not_before > datetime.now(timezone.utc):
-            raise ValueError("The ingress certificate is not yet valid")
+        certificates = [
+            ("ingress-public", "cetirun-tls", c["domain"]),
+            ("ingress-instances", self.values["istio"]["instanceTLS"]["secretName"],
+             "probe." + self.values["istio"]["instanceDomainSuffix"]),
+        ]
+        if c.get("legacyPortalDomain"):
+            certificates.append(("ingress-legacy", "cetirun-tls", c["legacyPortalDomain"]))
+        for label, secret_name, hostname in certificates:
+            ingress = self.scratch / (label + ".pem")
+            ingress.write_text(self.public_certificate(c["istio"]["ingressNamespace"], secret_name, "tls.crt"))
+            self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-checkend", "0"])
+            # When the host does not match, OpenSSL 3.0 exits 0 and OpenSSL 3.5 exits 1. Both print the result line.
+            checked = self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-checkhost", hostname], allowed_exits=(1,))
+            if f"Hostname {hostname} does match certificate" not in checked.splitlines():
+                raise ValueError(f"The ingress certificate does not cover {hostname}")
+            starts = self.run(["openssl", "x509", "-in", str(ingress), "-noout", "-startdate"])
+            not_before = datetime.strptime(starts.strip().removeprefix("notBefore="), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+            if not_before > datetime.now(timezone.utc):
+                raise ValueError(f"The ingress certificate for {hostname} is not yet valid")
 
     def check_agent_mcp_conflicts(self):
         if not self.resource("CustomResourceDefinition", "agents.cetirun.microsoft.com"):
@@ -2574,6 +2673,7 @@ class Deployment:
         if (self.resource("namespace", "kube-system") or {}).get("uid") != c["target"]["clusterUID"]:
             raise ValueError("target.clusterUID does not match this cluster's kube-system UID")
         self.check_kubectl_version()
+        self.check_legacy_instance_policy()
         for kind in ("gateways.networking.istio.io", "virtualservices.networking.istio.io", "authorizationpolicies.security.istio.io"):
             if not self.resource("customresourcedefinition", kind):
                 raise ValueError(f"Managed Istio prerequisite is missing: {kind}")
@@ -2668,7 +2768,17 @@ class Deployment:
                     # ingestor's TLS Secret; once the ingestor exists, the Secret is kept.
                     adding_observability = (name == "platform" and metadata["name"] == self.observability_tls_secret()
                         and not self.resource("StatefulSet", OBSERVABILITY_INGESTOR, namespace))
-                    if not adding_sessions and not adding_observability:
+                    portal_name = (self.values["platform"]["cetirun-portal"].get("fullnameOverride") or "cetirun-portal")[:63].rstrip("-")
+                    instance_sessions = portal_name + "-instance-sessions"
+                    adding_instance_sessions = (name == "platform" and metadata["name"] == instance_sessions
+                        and not self.resource("Deployment", instance_sessions, namespace))
+                    if adding_instance_sessions:
+                        previous_manifest = self.helm("get", "manifest", section["release"], "--namespace", section["namespace"])
+                        adding_instance_sessions = not any(
+                            previous and previous.get("kind") in ("Secret", "Deployment")
+                            and previous.get("metadata", {}).get("name") == instance_sessions
+                            for previous in yaml.safe_load_all(previous_manifest))
+                    if not adding_sessions and not adding_observability and not adding_instance_sessions:
                         raise ValueError(f"Retained Secret {namespace}/{metadata['name']} is missing; refusing regeneration")
         self.check_release_apis()
         if not self.values["platform"]["cetirun-operator"]["enabled"]:
@@ -2683,7 +2793,12 @@ class Deployment:
         self.check_agent_mcp_conflicts()
         self.check_excluded_agent_images()
         for kind, namespace, name, key in self.references():
-            if self.defer_public_tls and (kind, namespace, name) == ("Secret", c["istio"]["ingressNamespace"], "cetirun-tls"):
+            deferred_tls = {
+                ("Secret", c["istio"]["ingressNamespace"], "cetirun-tls"),
+            }
+            if c.get("publicTLS", {}).get("instanceDomainSuffix"):
+                deferred_tls.add(("Secret", c["istio"]["ingressNamespace"], "cetirun-apps-tls"))
+            if self.defer_public_tls and (kind, namespace, name) in deferred_tls:
                 continue
             metadata = self.resource(kind, name, namespace)
             if not metadata:
@@ -2694,6 +2809,7 @@ class Deployment:
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
         self.check_mesh_configuration()
+
         if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
             raise ValueError("istio.mode=external requires the named existing CetiRun Istio release")
         tls = self.resource("Secret", "cetirun-tls", c["istio"]["ingressNamespace"])
@@ -2749,6 +2865,18 @@ class Deployment:
             for entry in release_inventory(c)["charts"]:
                 self.run(["helm", "show", "chart", f"oci://{c['release']['registry']}/helm/{entry['name']}", "--version", c["release"]["version"]])
 
+    def check_legacy_instance_policy(self):
+        """Reject unsafe upgrades from the early dual-provider release."""
+        c = self.config
+        namespaces = {c["istio"]["namespace"], c["istio"]["ingressNamespace"]}
+        for namespace in namespaces:
+            if self.resource("AuthorizationPolicy", "cetirun-auth-instance", namespace):
+                raise ValueError(
+                    "Found legacy AuthorizationPolicy/cetirun-auth-instance; refusing deployment. "
+                    "Follow the documented DENY-protected staged migration and verify every ingress "
+                    "replica before removing the legacy policy."
+                )
+
     def oauth_service(self):
         return f"oauth2-proxy.{self.config['istio']['namespace']}.svc.cluster.local"
 
@@ -2758,7 +2886,8 @@ class Deployment:
         if mesh.strip():
             document = json.loads(mesh)
             self.mesh_uid = document["metadata"]["uid"]
-            _, changed = validate_mesh_configmap(document, self.oauth_service(), published=bool(self.published_artifacts))
+            _, changed = validate_mesh_configmap(
+                document, self.oauth_service(), published=bool(self.published_artifacts))
             if changed and c["istio"].get("mode", "manage") == "external":
                 raise ValueError("External Istio has no matching OAuth2 provider/header configuration")
         else:
@@ -2802,6 +2931,8 @@ class Deployment:
     def upgrade(self, name, values=None, *, expected_revision=None):
         if self.published_artifacts and (type(expected_revision) is not int or expected_revision < 1):
             raise ValueError("published upgrade requires an explicit expected release revision")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            raise ValueError("expected release revision must be a positive integer")
         section = self.config[name]
         if self.published_artifacts:
             package_name = chart_package(name)
@@ -2823,11 +2954,12 @@ class Deployment:
         if name == "platform":
             timeout = str(max(600, self.values["platform"]["cetirun-operator"]["cetiadmin"]["hookTimeoutSeconds"] + 60)) + "s"
         args = ["upgrade"]
-        # Published deployments only target the three pre-existing releases.
+        # Published deployments and explicitly pinned source upgrades only
+        # target pre-existing releases.
         # Omitting --install prevents a missing release from becoming an
-        # unexpected bootstrap during an upgrade. Source-based make deploy
-        # retains its existing bootstrap behavior.
-        if not self.published_artifacts:
+        # unexpected bootstrap during an upgrade. Unpinned source-based
+        # make deploy retains its existing bootstrap behavior.
+        if not self.published_artifacts and expected_revision is None:
             args.append("--install")
         args += [section["release"], str(self.charts[name]), "--namespace", section["namespace"],
                 "--values", str(self.files[values or name]), "--timeout", timeout]
@@ -2842,8 +2974,11 @@ class Deployment:
                 if (not isinstance(history, list) or len(history) != 1 or history[0].get("status") != "deployed" or
                         not str(history[0].get("revision", "")).isdigit() or int(history[0]["revision"]) < 1):
                     raise ValueError("retained TLS requires a deployed release revision")
-                expected_revision = int(history[0]["revision"])
-        if self.published_artifacts or retained:
+                observed_revision = int(history[0]["revision"])
+                if expected_revision is not None and observed_revision != expected_revision:
+                    raise ValueError("retained TLS release revision changed before upgrade")
+                expected_revision = observed_revision if expected_revision is None else expected_revision
+        if self.published_artifacts or retained or expected_revision is not None:
             guard = ROOT / "scripts" / "helm_revision_guard.py"
             args += ["--post-renderer", str(guard)]
             guard_args = ["--expected-revision", str(expected_revision), "--release", section["release"],
@@ -2919,7 +3054,7 @@ class Deployment:
             arguments = (name,) if values is None else (name, values)
             # The caller supplies observations, never the actual writer. Every
             # published write passes through the required revision guard.
-            if self.published_artifacts:
+            if self.published_artifacts or revision is not None:
                 self.upgrade(*arguments, expected_revision=revision)
             else:
                 self.upgrade(*arguments)
@@ -2935,6 +3070,7 @@ class Deployment:
             if name != "istio" and (self.namespaces[namespace] or {}).get("labels", {}).get("istio.io/rev") != c["istio"]["revision"]:
                 self.kubectl("label", "namespace", namespace, f"istio.io/rev={c['istio']['revision']}", "--overwrite=false")
         if c["istio"].get("mode", "manage") == "manage":
+            self.check_legacy_instance_policy()
             upgrade("istio")
         self.ready("istio")
         command = [sys.executable, "-B", str(ROOT / "scripts/ensure-oauth2-proxy-id-token-header.py"),

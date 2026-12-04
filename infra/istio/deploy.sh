@@ -36,6 +36,8 @@
 #   PORTAL_AUTH_NAMESPACE  — Namespace of the portal auth service (default: cetirun-portal)
 #   PORTAL_AUTH_SERVICE    — Name of the portal auth service (default: cetirun-portal)
 #   PORTAL_AUTH_CLUSTER_HOST — Explicit portal auth service FQDN (overrides namespace/service)
+#   INSTANCE_DOMAIN_SUFFIX — Dedicated instance origin suffix (default: apps.<DOMAIN>)
+#   INSTANCE_TLS_SECRET_NAME — Existing wildcard TLS Secret (default: cetirun-apps-tls)
 #   SKIP_AZ_VALIDATION     — If non-empty, skip az CLI checks (for CI with pre-provided certs)
 #
 # Usage:
@@ -85,6 +87,9 @@ KEY_VAULT_CERT_NAME="${KEY_VAULT_CERT_NAME:-sslcert}"
 PORTAL_AUTH_NAMESPACE="${PORTAL_AUTH_NAMESPACE:-cetirun-portal}"
 PORTAL_AUTH_SERVICE="${PORTAL_AUTH_SERVICE:-cetirun-portal}"
 PORTAL_AUTH_CLUSTER_HOST="${PORTAL_AUTH_CLUSTER_HOST:-${PORTAL_AUTH_SERVICE}.${PORTAL_AUTH_NAMESPACE}.svc.cluster.local}"
+INSTANCE_DOMAIN_SUFFIX="${INSTANCE_DOMAIN_SUFFIX:-apps.${DOMAIN}}"
+INSTANCE_TLS_SECRET_NAME="${INSTANCE_TLS_SECRET_NAME:-cetirun-apps-tls}"
+INSTANCE_TLS_NAMESPACE="aks-istio-ingress"
 if [[ -z "${PORTAL_AUTH_CLUSTER_HOST}" ]]; then
   echo "ERROR: PORTAL_AUTH_CLUSTER_HOST must not be empty." >&2
   exit 1
@@ -152,6 +157,46 @@ cleanup_tls_tmp() {
   fi
 }
 trap cleanup_tls_tmp EXIT
+
+# The instance Gateway uses a pre-provisioned wildcard certificate. Validate
+# only its public certificate and metadata before Helm can mutate the release;
+# never print or decode the private key.
+validate_instance_tls_secret() {
+  local secret_type key_marker cert_b64 cert_file san start end now start_epoch end_epoch
+  secret_type=$(kubectl get secret "${INSTANCE_TLS_SECRET_NAME}" --namespace "${INSTANCE_TLS_NAMESPACE}" \
+    --ignore-not-found -o jsonpath='{.type}')
+  key_marker=$(kubectl get secret "${INSTANCE_TLS_SECRET_NAME}" --namespace "${INSTANCE_TLS_NAMESPACE}" \
+    --ignore-not-found -o go-template='{{if (index .data "tls.key")}}present{{end}}')
+  cert_b64=$(kubectl get secret "${INSTANCE_TLS_SECRET_NAME}" --namespace "${INSTANCE_TLS_NAMESPACE}" \
+    --ignore-not-found -o go-template='{{index .data "tls.crt"}}')
+  if [[ "${secret_type}" != "kubernetes.io/tls" || -z "${key_marker}" || -z "${cert_b64}" ]]; then
+    echo "ERROR: wildcard TLS Secret ${INSTANCE_TLS_NAMESPACE}/${INSTANCE_TLS_SECRET_NAME} is missing, is not kubernetes.io/tls, or lacks tls.crt/tls.key." >&2
+    exit 1
+  fi
+  if [[ -z "${TLS_TMPDIR}" ]]; then
+    TLS_TMPDIR=$(mktemp -d)
+  fi
+  cert_file="$(mktemp "${TLS_TMPDIR}/cetirun-instance-cert.XXXXXX.pem")"
+  if ! printf '%s' "${cert_b64}" | base64 --decode >"${cert_file}" 2>/dev/null; then
+    echo "ERROR: wildcard TLS Secret contains an invalid public certificate encoding." >&2
+    exit 1
+  fi
+  san=$(openssl x509 -in "${cert_file}" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed 's/^ *//')
+  if ! grep -Fxq "DNS:*.${INSTANCE_DOMAIN_SUFFIX}" <<<"${san}"; then
+    echo "ERROR: wildcard TLS certificate ${INSTANCE_TLS_NAMESPACE}/${INSTANCE_TLS_SECRET_NAME} does not cover *.${INSTANCE_DOMAIN_SUFFIX}." >&2
+    exit 1
+  fi
+  start=$(openssl x509 -in "${cert_file}" -noout -startdate 2>/dev/null | sed 's/^notBefore=//')
+  end=$(openssl x509 -in "${cert_file}" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+  now=$(date -u +%s)
+  if ! start_epoch=$(date -u -d "${start}" +%s 2>/dev/null) || ! end_epoch=$(date -u -d "${end}" +%s 2>/dev/null) \
+      || (( now < start_epoch || now >= end_epoch )); then
+    echo "ERROR: wildcard TLS certificate ${INSTANCE_TLS_NAMESPACE}/${INSTANCE_TLS_SECRET_NAME} is expired or not yet valid." >&2
+    exit 1
+  fi
+  rm -f "${cert_file}"
+  echo "Validated wildcard TLS Secret ${INSTANCE_TLS_NAMESPACE}/${INSTANCE_TLS_SECRET_NAME} for *.${INSTANCE_DOMAIN_SUFFIX}."
+}
 
 # parse_pfx <pfx_file> — extracts leaf cert + ordered CA chain + private key
 # Reuses TLS_TMPDIR if already set; otherwise creates a new temp dir.
@@ -248,6 +293,27 @@ fi
 #-----------------------------------------------------------------------
 # Helm install / upgrade
 #-----------------------------------------------------------------------
+# Refuse an unsafe transition from the early dual-provider release. A legacy
+# policy may only be removed through the documented temporary-DENY,
+# per-replica staged migration; doing so here could expose old Envoy filters.
+check_legacy_instance_policy() {
+  local policy_namespace policy
+  for policy_namespace in "cetirun-istio" "${INSTANCE_TLS_NAMESPACE}"; do
+    if ! policy=$(kubectl get authorizationpolicy cetirun-auth-instance --namespace "${policy_namespace}" --ignore-not-found -o name); then
+      echo "ERROR: Cannot check the legacy instance policy in ${policy_namespace}; refusing deployment." >&2
+      exit 1
+    fi
+    if [[ -n "${policy}" ]]; then
+      echo "ERROR: Found legacy AuthorizationPolicy/cetirun-auth-instance in ${policy_namespace}; refusing deployment." >&2
+      echo "       Follow the documented DENY-protected staged migration and verify every ingress replica before removing it." >&2
+      exit 1
+    fi
+  done
+}
+check_legacy_instance_policy
+validate_instance_tls_secret
+check_legacy_instance_policy
+
 HELM_ARGS=(
   upgrade --install "${RELEASE_NAME}" "${SCRIPT_DIR}"
   --namespace cetirun-istio --create-namespace
@@ -255,6 +321,8 @@ HELM_ARGS=(
   --set "tenantId=${TENANT_ID}"
   --set "allowedGroups=${ALLOWED_GROUPS//,/\\,}"
   --set "domain=${DOMAIN}"
+  --set "instanceDomainSuffix=${INSTANCE_DOMAIN_SUFFIX}"
+  --set "instanceTLS.secretName=${INSTANCE_TLS_SECRET_NAME}"
   --set-string "portalAuth.clusterHost=${PORTAL_AUTH_CLUSTER_HOST}"
   --set "portalAuth.mtls.enabled=true"
   --set-string "portalAuth.mtls.serverIdentity=${PORTAL_AUTH_SERVER_IDENTITY}"

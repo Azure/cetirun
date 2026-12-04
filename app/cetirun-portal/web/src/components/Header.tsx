@@ -24,6 +24,7 @@ import { useFeatures } from "../hooks/useFeatures";
 import { useMe } from "../context/MeContext";
 import cetirunLogo from "../assets/cetirun.png";
 import { useChatAccount } from "../chat/ChatAccount";
+import { signOutPlatform } from "../api/session";
 
 const HistoryDrawer = lazy(() => import("../chat/HistoryDrawer"));
 
@@ -32,18 +33,6 @@ const THEME_MODES: Array<{ mode: ThemeMode; label: string; icon: ReactElement }>
   { mode: "light", label: "Light", icon: <WeatherSunny16Regular /> },
   { mode: "dark", label: "Dark", icon: <WeatherMoon16Regular /> },
 ];
-
-export function buildSignOutUrl(location: {
-  protocol: string;
-  host: string;
-  pathname: string;
-  search: string;
-  hash: string;
-}): string {
-  const { protocol, host, pathname, search, hash } = location;
-  const returnTo = `${protocol}//${host}${pathname}${search}${hash}`;
-  return `/oauth2/sign_out?rd=${encodeURIComponent(returnTo)}`;
-}
 
 export function Header() {
   const { themeMode, setThemeMode } = useThemeContext();
@@ -56,14 +45,25 @@ export function Header() {
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [clearHistory, setClearHistory] = useState(false);
   const [signOutError, setSignOutError] = useState<string>();
+  const [historyClearFailed, setHistoryClearFailed] = useState(false);
   const finishSignOut = async (clear: boolean) => {
+    setSignOutError(undefined);
+    setHistoryClearFailed(false);
     try {
       await account?.signOut(clear);
-      window.location.href = buildSignOutUrl(window.location);
     } catch {
+      setHistoryClearFailed(true);
       setSignOutError(
         "Local records could not be cleared. You can stay here or sign out without clearing them.",
       );
+      setSignOutOpen(true);
+      return;
+    }
+    try {
+      window.location.href = await signOutPlatform();
+    } catch {
+      setSignOutError("Sign-out could not complete. Please try again.");
+      setSignOutOpen(true);
     }
   };
   const handleSignOut = () => {
@@ -71,7 +71,7 @@ export function Header() {
       setSignOutOpen(true);
       return;
     }
-    window.location.href = buildSignOutUrl(window.location);
+    void finishSignOut(false);
   };
 
   return (
@@ -169,7 +169,7 @@ export function Header() {
             </DialogContent>
             <DialogActions>
               <Button onClick={() => setSignOutOpen(false)}>Stay here</Button>
-              {signOutError && (
+              {historyClearFailed && (
                 <Button onClick={() => void finishSignOut(true)}>
                   Retry clearing
                 </Button>
@@ -177,10 +177,10 @@ export function Header() {
               <Button
                 appearance="primary"
                 onClick={() =>
-                  void finishSignOut(signOutError ? false : clearHistory)
+                  void finishSignOut(historyClearFailed ? false : clearHistory)
                 }
               >
-                {signOutError ? "Sign out without clearing" : "Sign out"}
+                {historyClearFailed ? "Sign out without clearing" : signOutError ? "Retry sign out" : "Sign out"}
               </Button>
             </DialogActions>
           </DialogBody>

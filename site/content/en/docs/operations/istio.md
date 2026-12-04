@@ -40,16 +40,14 @@ headers, and mesh-wide egress resources.
    the cluster’s OIDC issuer URL, with the slash at the end. Its subject is
    `system:serviceaccount:cetirun-istio:oauth2-proxy`, and its audience is
    `api://AzureADTokenExchange`.
-5. Configure the apex to refer to the ingress address. Add wildcard DNS only
-   for subdomain services that you configure. The Portal, Agent UI, and
-   OAuth routes use the apex. For one exact hostname, use
-   [Public DNS and TLS](../public-ingress/) and configure `publicTLS` to
-   prepare Azure Public IP DNS or verify a user-managed record during
-   deployment.
-6. Supply a certificate that covers the actual names. These names include the
-   apex. Optional `publicTLS` in the normal platform deployment can issue and
-   renew the certificate of the external ingress gateway with HTTP-01.
-   Existing certificate workflows remain supported.
+5. Point the Portal hostname and `*.apps.example.com` at the ingress address.
+   Set `instanceDomainSuffix: apps.example.com` consistently in the platform,
+   Istio and Portal configuration, and `domainSuffix` in the Operator chart.
+   The Portal hostname must be outside this suffix.
+6. Supply `cetirun-tls` for the Portal and `cetirun-apps-tls` for
+   `*.apps.example.com` in the ingress namespace. Optional
+   [Public DNS and TLS](../public-ingress/) manages Portal HTTP-01 and instance
+   wildcard Azure DNS DNS-01 certificates separately.
 
 The [OAuth2 Proxy deployment]({{< repo "infra/istio/templates/ingress/oauth2-proxy-deployment.yaml" >}})
 sets the apex callback. Its
@@ -58,8 +56,9 @@ routes apex `/oauth2` requests. An `oauth2.<domain>` exemption in the values
 does **not** create a callback route that works on that host.
 
 The [portal's Sign out action]({{< repo "app/cetirun-portal/web/src/components/Header.tsx" >}})
-uses the apex `/oauth2/sign_out` route. It returns the user to the page from
-which they signed out.
+revokes the browser login family through `POST /api/v1/instance-auth/logout`
+before leaving for `/oauth2/sign_in`. Direct `/oauth2/sign_out` navigation shows
+a confirmation form and uses the same revocation endpoint.
 
 The chart does not issue or renew certificates. The helper can read supplied
 PEM files, decode PFX content, read a PFX file, or download a certificate from
@@ -69,7 +68,8 @@ issuance and the renewal of the certificate. Refer to
 [Certificates and credentials](../certificates/).
 
 The [`Gateway` template]({{< repo "infra/istio/templates/ingress/gateway.yaml" >}})
-always declares HTTPS on port 443 with `credentialName: cetirun-tls`. By
+declares separate HTTPS servers on port 443 with `credentialName: cetirun-tls`
+for the Portal and `credentialName: cetirun-apps-tls` for instances. By
 default, `tls.enabled` is false. This value prevents the creation of the TLS
 Secret. It does **not** prevent HTTPS. Supply `cetirun-tls` in the ingress
 gateway namespace out of band, or set `tls.enabled: true` with the certificate
@@ -136,8 +136,9 @@ DOMAIN=$(az network public-ip update --subscription "$SUBSCRIPTION_ID" \
   --dns-name example-cetirun --query dnsSettings.fqdn --output tsv)
 ```
 
-There are no DNS names below a `cloudapp.azure.com` label. Use only the apex
-routes with it. If AKS replaces the public IP address, set the label again.
+There are no DNS names below a `cloudapp.azure.com` label. It can host the
+Portal, but instances still require a separately controlled wildcard domain.
+If AKS replaces the public IP address, update both DNS configurations.
 
 ### Register the Portal login application
 
@@ -538,12 +539,10 @@ These sign-ins can come from a page reload and background requests, or from
 several tabs. When a sign-in starts, OAuth2 Proxy deletes the oldest of these
 cookies beyond `oauth2Proxy.cookie.csrfPerRequestLimit` (default 20).
 
-Requests below `/api/`, `/ui/<instance>/api/`, `/ui/<instance>/assets/`, and
-`/<instance>/cetirun-auth/`
-answer `401` instead of a redirect to Entra. This is because a browser cannot
-follow that redirect from a script. Also, an Agent UI can request dozens of
-assets at one time. Otherwise, each of these asset requests starts a sign-in.
-The Portal then asks the user to refresh the page.
+Portal API requests and instance API, asset, or WebSocket requests return
+`401` when their session expires. A top-level instance page navigation starts
+a new one-time handoff through the Portal. The existing Portal sign-in can be
+reused while valid; scripts do not follow authentication redirects.
 
 On an OAuth2 Proxy error page, **Sign in** starts a new authentication attempt
 and returns to the Portal home page. It does not revisit the failed callback
@@ -559,9 +558,54 @@ highly available.
 ## Authentication and ownership
 
 ```text
-Browser → gateway → redirect header → OAuth2 Proxy / Entra login
-        → ownership filter → portal or instance VirtualService
+Portal host   → gateway → OAuth2 Proxy → Portal
+Instance host → gateway → Portal instance-session check → Agent Service
+First visit   → instance auth/start → Portal authorize → instance auth/callback
 ```
+
+Each instance gets a hostname made from its name (up to 26 characters, with
+trailing hyphens removed), a hyphen, its full Kubernetes UID, and the configured
+suffix. Recreating an Agent with the same name creates a different origin.
+The Portal OAuth cookie is host-only `__Host-cetirun_oauth2`; instance cookies
+are host-only `__Host-cetirun_instance`. No parent-domain cookie is needed.
+
+The handoff binds a single-use code to a browser nonce, exact hostname, Agent
+UID and verified owner. The public start endpoint only sets the browser nonce
+and redirects to Portal; it does not query Kubernetes or allocate session-store
+records. After Portal authentication and ownership verification, the authorize
+endpoint reserves the transaction once and issues the code. Each browser family
+can request up to 60 grants per one-minute fixed window; return paths longer
+than 4096 bytes fall back to `/`. Codes last 60 seconds, transactions five minutes,
+instance sessions at most 30 minutes (capped by the verified ID token expiry),
+and browser families at most eight hours. Every instance request rechecks the
+current owner, UID, readiness and suspension state against a watched Agent
+snapshot. The Portal requires Agent `get`, `list`, and `watch` permissions.
+Watch updates replace or delete authorization data; a closed watch, failed
+reconnection, or snapshot older than its 35-second watch deadline denies
+requests until a new list and watch succeed. These changes have normal Kubernetes
+watch propagation latency. Portal readiness also requires a usable snapshot
+and a successful expiring session-store write and delete. Logout revokes the whole
+browser family; already-open instance streams have a 300-second maximum
+lifetime. Portal Chat keeps its separate stream timeout.
+
+The Portal replicas share a dedicated Valkey store, separate from OAuth2 Proxy's
+store and credentials. Its bundled single replica uses ephemeral storage: a
+restart invalidates sessions and pending handoffs. Store failure denies access.
+For an external store, set `instanceSessions.bundled.enabled: false`, `redisURL`
+and `existingSecret` in the Portal chart. Use a private, trusted TLS endpoint
+and do not restore stale session snapshots. A password rotation requires
+coordinated Portal and store restarts.
+The external store ACL must permit `PING`, `GET`, `SET` (including `NX` and
+expiry options), `GETDEL`, `DEL`, and `EVAL` with `SET`/`INCR` for the grant
+limiter, scoped to `cetirun:instanceauth:*`. Readiness exercises the write,
+atomic consume, and limiter commands with short-lived probe keys.
+
+Browser writes and WebSockets require an exact `Origin`. Fetch metadata checks
+also reject sibling-origin resource requests, while permitting top-level page
+navigation. Resource requests without Fetch Metadata require an exact `Origin`;
+older browsers that supply neither are unsupported. Portal management APIs
+apply the same browser boundary. Different
+subdomains can still be same-site; `SameSite` alone is not the isolation check.
 
 By default, OAuth2 Proxy uses Entra's `preferred_username` as its email claim.
 It is not certain that local tenant users receive an `email` claim. But the
@@ -606,77 +650,52 @@ routes receive neither the Portal ID token nor its authorization header. Before
 the Portal uses the token for Agent authorization ownership, it verifies the
 token signature, issuer, audience, tenant, object ID, and timestamps.
 
-Agent UIs, such as the OpenClaw Control UI, authenticate some of their
-own HTTP requests with an `Authorization` header that ext-auth replaces. Before
-ext-auth, the security headers filter records the value from the browser in
-the request's dynamic metadata. This metadata never leaves the ingress gateway.
-After the ownership check, the ownership filter restores the value on owned
-`/ui/<instance>/` routes, unless OAuth2 Proxy accepted that same credential as
-the user's identity. The native Agent API routes below continue to accept only
-their dedicated header. On other owned Agent routes, such as the Terminal and
-Desktop, the filter removes `Authorization` unless one of the route-bound
-credentials below applies.
+The gateway strips spoofed internal identity and routing headers before
+external authorization. It supplies the actual host, path and method to the
+Portal's `/internal/instance-auth` endpoint over mesh mTLS. Only verified
+owner and instance identity headers are forwarded. The post-auth filter
+removes platform cookies and credentials before the request reaches a workload,
+while preserving the application's own authentication headers and cookies.
 
-`make deploy` and `infra/istio/deploy.sh` also reconcile `authorization` in the
-`headersToUpstreamOnAllow` of the canonical oauth2-proxy ext-auth provider.
-When you upgrade an older shared Istio ConfigMap, this step is necessary. Helm
-cannot change that AKS-managed ConfigMap.
+The gateway has one CUSTOM authorization provider, `oauth2-proxy`, for Portal
+traffic. Instance hosts are checked by the ownership Lua filter, which calls
+Portal's `/internal/instance-auth/check` endpoint through the dedicated
+`portal_auth_mtls_cluster`. The call sends only the request metadata, the two
+host-bound instance session cookies, and the browser origin/fetch metadata; it
+never sends `Authorization`. The filter accepts only HTTP 200 responses with
+all four trusted owner and instance identity headers, and requires the returned
+instance name and UID to reconstruct the requested UID-bound hostname. Missing
+headers, a mismatched host, an error, or an unexpected status fails closed.
+The mTLS cluster is mandatory for this call; disabling `portalAuth.mtls` does
+not fall back to plaintext and causes instance requests to fail closed.
 
-The ownership filter extracts the Agent name from `/ui/<instance>/`, or from
-the first path segment for other Agent services. Then it calls the portal's
-internal ownership endpoint. Before it forwards a normal or webhook request to
-an Agent workload, it removes the `_cetirun_oauth2` Portal session cookie
-(with chunk suffixes). It also removes the sign-in (CSRF) cookies of OAuth2
-Proxy, but it keeps the cookies that the Agent UI owns.
+Keeping one CUSTOM provider avoids requiring Istio's optional multiple-CUSTOM-
+provider feature flag. A Helm upgrade alone does not change an AKS-managed mesh
+ConfigMap; `make deploy` and `infra/istio/deploy.sh` reconcile the gateway
+configuration.
 
-Portal routes keep the Portal cookie. The filter does not compare a subdomain
-with an owner alias. The portal namespace must have actual sidecar injection,
-enforced NetworkPolicy, and the authorization policy of its chart.
+When replacing a previously installed instance CUSTOM policy, protect the
+transition with a temporary DENY policy scoped to the gateway selector, HTTPS
+port and instance hosts. Envoy configuration updates are not atomic. Keep that
+policy until every ingress replica has loaded both new Lua filters and the
+strict mTLS cluster, and only the Portal CUSTOM provider remains selected.
+Then remove the temporary policy with its UID and resource version as
+preconditions, and verify login redirects and unauthenticated request denial.
 
-Model sign-in uses the Portal and AI Gateway. Hermes native API clients carry
-`API_SERVER_KEY` in `X-CetiRun-Agent-API-Key`. After the ownership check, the
-filter converts it to a bearer credential only for the owned
-`/ui/<instance>/v1/models` and `/ui/<instance>/v1/chat/completions` routes (and
-their legacy subdomain forms). Transport headers are removed from
-unrelated routes.
+Portal ports 8080 and 8081 remain private to the configured ingress gateway
+service account, with strict mTLS and NetworkPolicy. Set
+`portalAuth.clusterHost` and `portalAuth.mtls.serverIdentity` to the actual
+Portal Service and exact SPIFFE identity. The Operator's `portalServiceHost`
+must point at that same Service for browser handoff routes on port 8080.
+`make deploy` supplies the namespaces and identities for these settings.
+The Portal's `instanceGatewayAddress` names the internal ingress Service on
+port 443; native Hermes sign-in still verifies TLS against the instance host.
 
-Portal port 8080 uses strict mTLS and ingress gateway service-account identity.
-Identity-bound Agent ownership also requires mTLS on port 8081. The ingress
-gateway's dedicated TLS cluster sends the signed Portal ID token to the internal
-ownership endpoint. There, Portal checks the recorded tenant and object IDs.
-An owner's display alias or email can change without changing ownership.
-The token is never forwarded to the Agent.
-
-Both Charts default to mTLS. `make deploy` supplies the identity configuration
-for both sides. `infra/istio/deploy.sh` enables ingress mTLS and requires
-`PORTAL_AUTH_SERVER_IDENTITY`; it does not upgrade the Portal. Standalone
-deployments must supply an exact
-`portalAuth.mtls.serverIdentity`, such as
-`spiffe://cluster.local/ns/cetirun-portal/sa/cetirun-portal`, in the Istio chart,
-and `istio.internalAuthMTLS: true` in the Portal chart. Use the actual Portal
-namespace and service account.
-
-SDS supplies the mesh client certificate and CA. The TLS cluster verifies that
-exact Portal identity, and Portal permits only the configured ingress gateway
-service account. NetworkPolicy remains enforced.
-
-For an upgrade, enable Portal's strict internal policy first, then deploy the
-Istio TLS cluster, then update the Portal backend. Native Agent access can be
-briefly unavailable between these steps; Portal port 8080 remains available.
-The TLS cluster has a distinct name so partial xDS propagation fails closed.
-Preserve the TLS settings when you return the backend to an earlier version.
-Existing Helm values that explicitly disable mTLS override the new defaults;
-update both releases' values rather than relying on a Chart upgrade or
-`--reuse-values` to migrate them.
-The older plaintext alias-only transport requires explicit `false` on both sides.
-That mode never forwards ID tokens and cannot authorize identity-bound Agents with
-the updated backend. A configured Entra tenant and Portal client are required
-for bound ownership even when Agent Identity and Agent Tools are disabled.
-
-Non-Entra and local OIDC installations that use alias-only ownership must
-explicitly disable both mTLS ownership settings and leave Portal Agent Identity
-and Agent Tools disabled. The Portal verifier uses the public-cloud
-Entra issuer; enabling this setting does not add support for another issuer.
+Upgrade Portal, Operator, agent charts, Istio and mesh provider configuration
+as one coordinated change. Old path addresses and name-only subdomains have
+no compatibility proxy or redirect. Plan a maintenance window, preserve Agent
+UIDs and HOME storage, update native application roots, and qualify the new
+origins before reopening access.
 
 Sources: [ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter-alias.yaml" >}}),
 [portal peer authentication]({{< repo "app/cetirun-portal/chart/templates/peer-authentication.yaml" >}}),
@@ -692,28 +711,16 @@ helper, this does not grant Portal administrator access.
 
 ### Agent UI content security policy
 
-Applications served below `/ui/<instance>/` own their Content Security Policy
-(CSP). The ingress gateway keeps their `Content-Security-Policy` and
-`Content-Security-Policy-Report-Only` response headers, with dynamic nonces and
-hashes. If the application does not set a CSP, the ingress gateway does not
-supply a fallback CSP. Other routes keep the platform policy. The bare
-`/ui/<instance>` redirect also keeps it. This is a response-header rule, not an
-authentication exemption.
+Applications served on instance origins own their script and resource CSP.
+The gateway preserves CSP nonces and report-only policies and adds a separate
+`frame-ancestors 'none'` policy, intersecting with any application policy. It
+also keeps HSTS and `nosniff`. Authentication callbacks retain `no-store` and
+`no-referrer` so handoff codes are not carried into application requests.
 
-AAD authentication, Agent ownership checks, and the removal of platform
-credentials stay in effect. The ingress gateway also keeps HSTS, `nosniff`,
-Referrer-Policy, and the configured X-Frame-Options header. Applications must
-set a CSP that is correct for their scripts, API calls, workers, and embedded
-content. Platform administrators do not keep per-application resource
-allowlists.
-
-Path prefixes do not isolate browser origins. An Agent UI on the Portal's origin
-can make same-origin requests with the visitor's platform session. The
-server-side permissions of the visitor limit these requests. The removal of
-cookies before a request goes to an Agent does not prevent those separate
-browser requests. When you host mutually untrusted frontends, use separate
-origins and the cookie, CORS, and CSRF controls for these origins. A storage
-namespace adapter is not a security boundary.
+Workload responses cannot set reserved platform cookie names or parent-domain
+cookies. Application cookies stay on their instance host. Local storage,
+IndexedDB and Service Workers are separated by the UID-bound origin. Services
+within one instance (UI, Terminal and Desktop) intentionally share that origin.
 
 ### Portal ownership endpoint
 
@@ -735,23 +742,13 @@ does not reconfigure the independent Istio release. Refer to the
 
 ## Exemptions
 
-| Setting | Scope |
-| --- | --- |
-| `authPolicy.authExemptPrefixes` | Host prefixes that bypass OAuth2 Proxy |
-| `authPolicy.aliasExemptPrefixes` | Host prefixes that skip the ownership check. Sign-in still applies, unless `authExemptPrefixes` also lists the prefix |
-
-Both prefix lists contain `oauth2` and `llmapi`. `authExemptPrefixes` bypasses
-OAuth2 Proxy for those subdomain hosts. For each prefix in
-`aliasExemptPrefixes`, the ownership filter skips the ownership check on the
-host `<prefix>.<domain>`. Add a prefix only for a shared service that does its
-own authorization. Review if they are necessary. These values do not install
-an LLM gateway or supply model request authorization.
-
-The [authorization policy]({{< repo "infra/istio/templates/ingress/authorization-policy.yaml" >}})
-also exempts apex `/oauth2/*`, `/healthz`, and `/readyz`. The static
-portal-path exclusions of the ownership filter are separate from OAuth
-exemptions. If the filter skips an ownership call, this alone does not skip
-sign-in.
+Only the exact instance `GET /_cetirun/auth/start` and
+`GET /_cetirun/auth/callback` routes bypass instance-session authorization.
+The Operator places them before each instance's workload routes and sends them
+to the Portal. They still validate the host and the browser handoff state.
+The Portal keeps its OAuth callback, health probes and explicitly configured
+callback exemptions. Logout bypasses OAuth only for the exact POST endpoint;
+it still checks the Portal origin and revokes the family before sign-out.
 
 ## Egress and logging
 

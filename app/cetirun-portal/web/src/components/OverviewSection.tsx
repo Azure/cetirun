@@ -110,7 +110,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
   if (nativeIntegrations) {
     portHint = "Leave blank to restore the pinned runtime version's default.";
   } else if (editWebUI) {
-    portHint = "Serve a browser UI through platform authentication instead of the Chat API. The image must support /ui/<instance>/ and /healthz.";
+    portHint = "Serve a browser UI through platform authentication instead of the Chat API. The image must serve its UI at / and provide /healthz.";
   }
 
   const handleCopyAgentCredential = useCallback(() => {

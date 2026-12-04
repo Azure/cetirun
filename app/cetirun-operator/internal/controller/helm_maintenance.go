@@ -1581,7 +1581,7 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 	if _, err := r.validateCustomObjects(ctx, agent, bindings); err != nil {
 		return nil, err
 	}
-	desktop := map[string]any{"novncPathPrefix": agent.Name + "/desktop/"}
+	desktop := map[string]any{"novncPathPrefix": "desktop/"}
 	if r.ChartRegistry != "" {
 		desktop["image"] = map[string]any{"repository": r.ChartRegistry + "/cetirun-desktop"}
 		values["ttyd"] = deepMerge(values["ttyd"], map[string]any{"image": map[string]any{"repository": r.ChartRegistry + "/cetirun-terminal"}})

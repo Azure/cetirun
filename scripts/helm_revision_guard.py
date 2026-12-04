@@ -6,7 +6,8 @@
 Helm invokes a post-renderer after rendering and before creating the pending
 release revision. This guard reads the release history at that point and
 passes the rendered manifest through unchanged only when the expected deployed
-revision is still current. Retained TLS additionally requires unchanged Secret
+revision is still current. An explicit recovery can instead require a failed
+revision; pending or competing revisions remain rejected. Retained TLS requires unchanged Secret
 identity/version after chart rendering. A pending or newly completed competing revision is
 therefore rejected before this invocation writes any resources.
 """
@@ -20,6 +21,8 @@ import sys
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-revision", required=True, type=int)
+    parser.add_argument("--expected-status", choices=("deployed", "failed"), default="deployed",
+                        help="require failed only for a separately reviewed recovery of that exact revision")
     parser.add_argument("--release", required=True)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--context", required=True)
@@ -47,7 +50,7 @@ def main(argv=None):
         if not isinstance(history, list) or not history or not all(isinstance(item, dict) for item in history):
             raise ValueError("invalid history")
         latest = max(history, key=lambda item: int(item["revision"]))
-        if latest.get("status") != "deployed" or int(latest["revision"]) != args.expected_revision:
+        if latest.get("status") != args.expected_status or int(latest["revision"]) != args.expected_revision:
             print("helm_revision_guard: release revision changed", file=sys.stderr)
             return 3
     except (TypeError, ValueError, KeyError):

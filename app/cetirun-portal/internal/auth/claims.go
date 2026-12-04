@@ -39,6 +39,8 @@ type Claims struct {
 	// Entra ID token. They are empty when no token verifier is configured.
 	TenantID string
 	ObjectID string
+	// ExpiresUnix is the verified ID token expiry, when a verifier is configured.
+	ExpiresUnix int64
 }
 
 type claimsKey struct{}

@@ -23,7 +23,7 @@ import (
 func runtimeRequest(instance *api.Agent, registry string) map[string]any {
 	agent := instance.Spec.Agent
 	request := map[string]any{
-		"type": string(agent.Type), "registry": registry, "uiPrefix": "/ui/" + instance.Name,
+		"type": string(agent.Type), "registry": registry, "uiPrefix": "/",
 		"tailscaleEnabled": instance.Spec.Tailscale != nil,
 		"releaseName":      helmReleaseName(instance.Name),
 	}

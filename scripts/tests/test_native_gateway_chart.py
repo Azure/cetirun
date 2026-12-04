@@ -123,7 +123,7 @@ def native_values():
                 "models": {"providers": {"other": {"baseUrl": "https://other.example.com"}}},
             },
         },
-        "hermes": {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://example.com/ui/example-agent"}},
+        "hermes": {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://example-agent.apps.example.com/"}},
         "aiGateway": {
             "enabled": True, "keySecretName": "example-model-key",
             "models": [{"id": "example-model", "name": "Example model"}],
@@ -192,15 +192,15 @@ class NativeGatewayChartTests(unittest.TestCase):
     def test_hermes_webapp_receives_the_explicit_public_url(self):
         values = native_values()
         values["agentType"] = "hermes"
-        values["hermes"] = {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://example.com/ui/example-agent"}}
+        values["hermes"] = {"env": {"HERMES_WEBAPP_PUBLIC_URL": "https://example-agent.apps.example.com/"}}
         objects = render(RUNTIME_CHART, values)
         pod = object_of_kind(objects, "StatefulSet")["spec"]["template"]["spec"]
         env = {item["name"]: item for item in pod["containers"][0]["env"]}
         self.assertEqual(env["HERMES_WEBAPP_PUBLIC_URL"], {
-            "name": "HERMES_WEBAPP_PUBLIC_URL", "value": "https://example.com/ui/example-agent",
+            "name": "HERMES_WEBAPP_PUBLIC_URL", "value": "https://example-agent.apps.example.com/",
         })
         managed = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-managed.yaml"])
-        self.assertEqual(managed["webapp"]["public_url"], "https://example.com/ui/example-agent")
+        self.assertEqual(managed["webapp"]["public_url"], "https://example-agent.apps.example.com/")
 
     def test_hermes_rejects_an_empty_public_url(self):
         values = native_values()

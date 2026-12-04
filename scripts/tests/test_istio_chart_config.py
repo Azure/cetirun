@@ -54,7 +54,7 @@ def lookup_api(secrets, session_secrets=None):
         "networking.k8s.io/v1": {"networkpolicies": "NetworkPolicy"},
         "networking.istio.io/v1alpha3": {"envoyfilters": "EnvoyFilter"},
         "networking.istio.io/v1beta1": {
-            "gateways": "Gateway", "virtualservices": "VirtualService", "serviceentries": "ServiceEntry",
+            "gateways": "Gateway", "virtualservices": "VirtualService", "serviceentries": "ServiceEntry", "destinationrules": "DestinationRule",
         },
         "security.istio.io/v1": {"authorizationpolicies": "AuthorizationPolicy"},
     }.items():
@@ -160,7 +160,7 @@ class IstioChartConfigTests(unittest.TestCase):
         for values in ({}, {"gateway": {"includeWildcardHost": False}}):
             with self.subTest(values=values):
                 objects = self.render(values)
-                policy = objects[("AuthorizationPolicy", "cetirun-auth-wildcard")]
+                policy = objects[("AuthorizationPolicy", "cetirun-auth-portal")]
                 for rule in policy["spec"]["rules"]:
                     for target in rule["to"]:
                         self.assertEqual(target["operation"].get("ports"), ["443"])
@@ -176,6 +176,26 @@ class IstioChartConfigTests(unittest.TestCase):
                 self.assertCountEqual(filters, [
                     "cetirun-ownership-check", "cetirun-redirect-header", "cetirun-security-headers",
                 ])
+
+    def test_access_logs_register_the_query_stripping_formatter(self):
+        objects = self.render()
+        patches = objects[("EnvoyFilter", "cetirun-istio-accesslog-format")]["spec"]["configPatches"]
+        self.assertCountEqual(
+            [patch["match"]["listener"]["filterChain"]["filter"]["name"] for patch in patches],
+            ["envoy.filters.network.tcp_proxy", "envoy.filters.network.http_connection_manager"],
+        )
+        for patch in patches:
+            with self.subTest(filter=patch["patch"]["value"]["typed_config"]["@type"]):
+                logs = patch["patch"]["value"]["typed_config"]["access_log"]
+                self.assertEqual(len(logs), 1)
+                log_format = logs[0]["typed_config"]["log_format"]
+                self.assertEqual(log_format["json_format"]["path"], "%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%")
+                self.assertIn({
+                    "name": "envoy.formatter.req_without_query",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery",
+                    },
+                }, log_format["formatters"])
 
     @unittest.skipUnless(gateway.LUA_LIBRARY, "requires liblua5.4")
     def test_login_return_header_never_replays_oauth_endpoints(self):
@@ -260,13 +280,19 @@ func main() {
         default = self.render()
         apex_only = self.render({"gateway": {"includeWildcardHost": False}})
         key = ("Gateway", "cetirun-gateway")
-        server = default[key]["spec"]["servers"][0]
-        self.assertEqual(server["hosts"], ["example.com", "*.example.com"])
-        self.assertEqual(apex_only[key]["spec"]["servers"][0]["hosts"], ["example.com"])
-        self.assertEqual(server["tls"]["credentialName"], "cetirun-tls")
-        del default[key]
-        del apex_only[key]
-        self.assertEqual(default, apex_only)
+        server = default[key]["spec"]["servers"]
+        self.assertEqual([s["hosts"] for s in server], [["example.com"], ["*.apps.example.com"]])
+        self.assertEqual(len(apex_only[key]["spec"]["servers"]), 1)
+        self.assertEqual(server[0]["tls"]["credentialName"], "cetirun-tls")
+        self.assertEqual(server[1]["tls"]["credentialName"], "cetirun-apps-tls")
+        portal = ("AuthorizationPolicy", "cetirun-auth-portal")
+        self.assertEqual(default[portal]["spec"], apex_only[portal]["spec"])
+        for objects in (default, apex_only):
+            custom = [obj for (kind, _), obj in objects.items()
+                      if kind == "AuthorizationPolicy" and obj["spec"].get("action") == "CUSTOM"]
+            self.assertEqual(custom, [objects[portal]])
+            self.assertEqual(custom[0]["spec"]["provider"], {"name": "oauth2-proxy"})
+        self.assertNotIn(("VirtualService", "cetirun-instance-auth"), apex_only)
 
     def test_session_protections_and_logging_defaults(self):
         objects = self.render()
@@ -441,7 +467,8 @@ func main() {
     def test_missing_new_values_keep_compatible_defaults_on_upgrade(self):
         default = self.render()
         old = self.render({
-            "gateway": {"includeWildcardHost": None},
+            "instanceDomainSuffix": "apps.example.com",
+            "gateway": {"includeWildcardHost": True},
             "oauth2Proxy": {"logging": None, "skipJwtBearerTokens": None},
             "cookieSecretLegacyNamespace": None,
         }, upgrade=True)

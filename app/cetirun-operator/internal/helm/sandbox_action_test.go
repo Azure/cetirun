@@ -408,7 +408,7 @@ func assertSandboxHeldWrites(t *testing.T, k *sandboxActionKube) {
 			t.Fatalf("stage wrote execution, route or storage object %s", obj.GetKind())
 		}
 		owners := obj.GetOwnerReferences()
-		if len(owners) != 1 || owners[0].UID != "agent-uid" || owners[0].Kind != "Agent" {
+		if len(owners) != 1 || owners[0].UID != "00000000-0000-4000-8000-000000000001" || owners[0].Kind != "Agent" {
 			t.Fatalf("staged object lacks its exact Agent owner: %s", obj.GetKind())
 		}
 	}
@@ -821,7 +821,7 @@ func TestSandboxStageDoesNotAdoptObjectsWithoutOwnedRelease(t *testing.T) {
 	objects, _ := sandboxStageObjects(p.manifest, sandboxSealIdentity(p.sandboxBundle.Identity()))
 	for _, obj := range objects {
 		obj.SetUID("pre-existing")
-		obj.SetOwnerReferences([]metav1.OwnerReference{sandboxworkload.AgentOwner("example", "agent-uid")})
+		obj.SetOwnerReferences([]metav1.OwnerReference{sandboxworkload.AgentOwner("example", "00000000-0000-4000-8000-000000000001")})
 		obj.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
 		obj.SetAnnotations(map[string]string{"meta.helm.sh/release-name": p.releaseName, "meta.helm.sh/release-namespace": "cetirun-example"})
 		k.objects[sandboxTestPath(&obj)] = obj.DeepCopy()

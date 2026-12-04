@@ -40,7 +40,7 @@ class WebappRuntimeTests(unittest.TestCase):
             "HERMES_PYTHON": "/usr/local/bin/hermes-python", "API_SERVER_ENABLED": "true",
             "API_SERVER_HOST": "0.0.0.0", "API_SERVER_PORT": "8642", "CETIRUN_AI_GATEWAY": "true",
             "HERMES_WEBAPP_ENABLED": "true", "HERMES_WEBAPP_HOST": "0.0.0.0", "HERMES_WEBAPP_PORT": "9120",
-            "HERMES_WEBAPP_PUBLIC_URL": "https://agents.example.com/ui/synthetic-agent",
+            "HERMES_WEBAPP_PUBLIC_URL": "https://synthetic-agent.apps.example.com/",
             "HERMES_WEBAPP_DIST": str(self.image / "apps/desktop/dist-webapp"),
             "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "cetirun", "API_SERVER_KEY": "synthetic-api-key-" * 3,
             "CETIRUN_AUTH_KEY": "synthetic-signing-key-" * 3, "CETIRUN_GATEWAY_KEY_ENV": "CETIRUN_GATEWAY_API_KEY",
@@ -99,6 +99,28 @@ class WebappRuntimeTests(unittest.TestCase):
             runtime.contract()
         os.environ.update(API_SERVER_HOST="127.0.0.1", HERMES_WEBAPP_HOST="127.0.0.1")
         self.assertEqual(runtime.contract(), self.expected)
+
+    def test_effective_webapp_accepts_the_upstream_canonical_root_url(self):
+        canonical = "https://synthetic-agent.apps.example.com"
+        web = types.SimpleNamespace(enabled=True, reason=None, host="0.0.0.0", port=9120, public_url=canonical)
+        for expected_url in (canonical, canonical + "/"):
+            with self.subTest(expected_url=expected_url):
+                runtime.validate_effective_webapp(web, self.expected | {"public_url": expected_url})
+
+    def test_effective_webapp_still_rejects_changed_listener_or_origin(self):
+        original = dict(enabled=True, reason=None, host="0.0.0.0", port=9120,
+                        public_url="https://synthetic-agent.apps.example.com")
+        for change in (
+            {"enabled": False}, {"enabled": 1}, {"reason": "invalid configuration"},
+            {"host": "127.0.0.1"}, {"port": 9121},
+            {"public_url": "https://sibling.apps.example.com"},
+            {"public_url": "http://synthetic-agent.apps.example.com"},
+            {"public_url": "https://synthetic-agent.apps.example.com:8443"},
+            {"public_url": "https://synthetic-agent.apps.example.com/unexpected"},
+            {"public_url": "https://synthetic-agent.apps.example.com?unexpected=true"},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "EffectiveWebappInvalid"):
+                runtime.validate_effective_webapp(types.SimpleNamespace(**(original | change)), self.expected)
 
     def test_missing_or_shared_auth_keys_never_fall_back(self):
         for name in ("API_SERVER_KEY", "CETIRUN_AUTH_KEY", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
@@ -224,7 +246,7 @@ class WebappChartTests(unittest.TestCase):
             "helm", "template", "synthetic-agent", str(CHART), "--set", "aiGateway.enabled=true",
             "--set", "aiGateway.keySecretName=synthetic-model-key", "--set", "secrets.model=synthetic-model",
             "--set", "secrets.apiBase=http://gateway.example.com/v1",
-            "--set", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://agents.example.com/ui/synthetic-agent", *extra,
+            "--set", "hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://synthetic-agent.apps.example.com/", *extra,
         ], capture_output=True, text=True)
 
     def test_chart_renders_managed_mount_gateway_launcher_and_full_readiness(self):

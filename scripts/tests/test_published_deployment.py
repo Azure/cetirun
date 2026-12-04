@@ -309,6 +309,7 @@ class PublishedIntegrationTests(unittest.TestCase):
                                  for name in DEPLOY.CHARTS}
             for revision in (None, 0, -1, True, "7"):
                 with self.subTest(revision=revision), patch.object(driver, "preflight"), \
+                     patch.object(driver, "resource", return_value=None), \
                      patch.object(driver, "helm") as helm, patch.object(driver, "ready"), \
                      self.assertRaisesRegex(ValueError, "explicit expected release revision"):
                     driver.execute_platform(before_upgrade=lambda *args: revision)

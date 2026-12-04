@@ -4,10 +4,37 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
+
+func TestReadinessRequiresSessionStoreButLivenessDoesNot(t *testing.T) {
+	h := &HealthHandler{KubeClient: newFakeClient(), SessionStorePing: func(context.Context) error {
+		return errors.New("synthetic store unavailable")
+	}}
+	w := httptest.NewRecorder()
+	h.Readiness(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness = %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	h.Liveness(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("liveness = %d", w.Code)
+	}
+}
+
+func TestReadinessRequiresSynchronizedAuthorizationView(t *testing.T) {
+	h := &HealthHandler{InstanceCacheReady: func(context.Context) error { return errors.New("synthetic watch failure") }}
+	w := httptest.NewRecorder()
+	h.Readiness(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness = %d", w.Code)
+	}
+}
 
 func TestLiveness(t *testing.T) {
 	h := &HealthHandler{

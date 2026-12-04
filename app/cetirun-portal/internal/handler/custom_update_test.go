@@ -98,19 +98,21 @@ func TestRetiredTeamsEnabledOwnerPatchesDoNotMutate(t *testing.T) {
 
 func TestCustomWebUIResponseDoesNotAdvertiseDesktopOrCredentials(t *testing.T) {
 	instance := sampleInstance()
+	instance.UID = "00000000-0000-4000-8000-000000000001"
 	instance.Spec.Agent = api.HarnessSpec{Type: api.AgentTypeCustom, Port: ptr.To[int32](8080), WebUI: true}
-	instance.Status.AccessURL = "https://platform.example.com/ui/alice/"
+	instance.Status.AccessURL = "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/"
 	instance.Status.Conditions = []metav1.Condition{{Type: api.ConditionIngressReady, Status: metav1.ConditionTrue, Reason: "PlatformWebUIConfigured"}}
 	operator := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "cetirun-system", Name: "cetirun-operator"},
 		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
 			{Name: "manager", Args: []string{"--chart-version=1.0.0", "--domain-suffix=platform.example.com"}},
 		}}}}}
 	h := &InstanceHandler{Kube: kube.NewClient(newFakeClient(instance, operator))}
+	h.Config.InstanceDomainSuffix = "apps.example.com"
 	response, err := h.toInstanceResponse(context.Background(), instance)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.WebUIURL != instance.Status.AccessURL || response.AccessURL != "" || response.GatewayToken != "" {
+	if response.WebUIURL != instance.Status.AccessURL || response.AccessURL != instance.Status.AccessURL || response.DesktopURL != "" || response.TerminalURL != "" || response.GatewayToken != "" {
 		t.Fatalf("wrong Custom Web UI response: %#v", response)
 	}
 	instance.Status.Phase = "Suspended"

@@ -28,7 +28,7 @@ func (r *AgentReconciler) configureCustomAccess(ctx context.Context, instance *a
 			status = metav1.ConditionTrue
 			reason, message = "PlatformServicesConfigured", "Approved platform routes configured; no native Agent UI or public Chat route"
 			if webUI {
-				instance.Status.AccessURL = accessURLPathBased(instance.Name, r.DomainSuffix)
+				instance.Status.AccessURL = accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix)
 				message = "Approved platform and Agent Web UI routes configured; no public Chat route"
 				if !access.desktop && !access.terminal {
 					reason = "PlatformWebUIConfigured"

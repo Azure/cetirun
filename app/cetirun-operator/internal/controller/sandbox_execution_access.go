@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"google.golang.org/protobuf/proto"
 	istioapi "istio.io/api/networking/v1beta1"
 	istio "istio.io/client-go/pkg/apis/networking/v1beta1"
@@ -43,6 +44,12 @@ type SandboxExecutionAccess struct {
 	Coordination sandboxcoordination.Store
 	Now          func() time.Time
 	MaxAge       time.Duration
+}
+
+// inputs validates the canonical host before this value is enrolled or compared.
+func (a SandboxExecutionAccess) instanceHost(agent *api.Agent) string {
+	host, _ := browserorigin.Host(agent.Name, string(agent.UID), a.Reconciler.DomainSuffix)
+	return host
 }
 
 // Enroll creates only a nonforwarding slot during verified held preparation.
@@ -78,7 +85,7 @@ func (a SandboxExecutionAccess) Enroll(ctx context.Context, intent sandboxcoordi
 		Service:           sandboxSource(service, "v1", "Service"),
 		Gateway:           sandboxSource(gateway, "networking.istio.io/v1beta1", "Gateway"),
 		IngressNamespaces: ingressNamespaces,
-		Host:              a.Reconciler.DomainSuffix, Port: *agent.Spec.Agent.Port,
+		Host:              a.instanceHost(agent), Port: *agent.Spec.Agent.Port,
 	}
 	for _, source := range append([]w.SourceReference{binding.Service, binding.Gateway}, ingressNamespaces...) {
 		found := false
@@ -160,7 +167,7 @@ func (a SandboxExecutionAccess) Publish(ctx context.Context, ticket sandboxcoord
 	}
 	binding := intent.Access
 	if binding == nil || service.UID != binding.Service.UID || gateway.UID != binding.Gateway.UID ||
-		binding.Host != a.Reconciler.DomainSuffix || binding.Port != *agent.Spec.Agent.Port {
+		binding.Host != a.instanceHost(agent) || binding.Port != *agent.Spec.Agent.Port {
 		return fmt.Errorf("%w: access inputs differ from enrollment", sandboxcoordination.ErrConflict)
 	}
 	current, err := a.route(ctx, intent)
@@ -177,25 +184,24 @@ func (a SandboxExecutionAccess) Publish(ctx context.Context, ticket sandboxcoord
 	if err != nil {
 		return err
 	}
-	native := buildVirtualService(agent, binding.Host, binding.Gateway.Namespace+"/"+binding.Gateway.Name)
+	native := buildVirtualServiceWithPortal(agent, a.Reconciler.DomainSuffix, binding.Gateway.Namespace+"/"+binding.Gateway.Name, a.Reconciler.PortalServiceHost)
 	if native == nil {
 		return fmt.Errorf("%w: native access renderer is unavailable", sandboxcoordination.ErrUnavailable)
 	}
-	path := "/ui/" + intent.Agent.Name
 	for _, route := range native.Spec.Http {
-		nativeUI := len(route.Match) > 0
-		for _, match := range route.Match {
-			if match.Uri == nil || (match.Uri.GetExact() != path && match.Uri.GetPrefix() != path+"/") {
-				nativeUI = false
-			}
-		}
-		if nativeUI {
+		// Only the enrolled native service is published. Portal handoff routes
+		// must precede it on this exact host; helper services require separate
+		// qualification and are not part of this access binding.
+		switch route.Name {
+		case "cetirun-instance-auth-start", "cetirun-instance-auth-callback",
+			"cetirun-instance-openclaw-ws", "cetirun-instance-root":
 			desired.Spec.Http = append(desired.Spec.Http, proto.Clone(route).(*istioapi.HTTPRoute))
 		}
 	}
-	if len(desired.Spec.Http) != 3 {
-		return fmt.Errorf("%w: expected only native UI redirect, HTTP and WebSocket routes", sandboxcoordination.ErrUnavailable)
+	if len(desired.Spec.Http) != 4 {
+		return fmt.Errorf("%w: expected Portal handoff and native HTTP/WebSocket routes", sandboxcoordination.ErrUnavailable)
 	}
+
 	if !proto.Equal(&current.Spec, &desired.Spec) || current.Annotations[accessPhaseAnnotation] != "published" {
 		current.Spec = *desired.Spec.DeepCopy()
 		current.Annotations[accessPhaseAnnotation] = "published"
@@ -339,7 +345,7 @@ func (a SandboxExecutionAccess) publicationGuard(ctx context.Context, ticket san
 			return err
 		}
 		binding := intent.Access
-		if binding == nil || binding.Host != a.Reconciler.DomainSuffix || binding.Port != *agent.Spec.Agent.Port ||
+		if binding == nil || binding.Host != a.instanceHost(agent) || binding.Port != *agent.Spec.Agent.Port ||
 			binding.Service.UID != service.UID || binding.Gateway.UID != gateway.UID {
 			return fmt.Errorf("%w: access binding differs from the current platform inputs", sandboxcoordination.ErrConflict)
 		}
@@ -388,9 +394,9 @@ func (a SandboxExecutionAccess) inputs(ctx context.Context, intent sandboxcoordi
 	fail := func() (*api.Agent, *corev1.Service, *istio.Gateway, error) {
 		return nil, nil, nil, fmt.Errorf("%w: access requires explicit native Service and HTTPS Gateway bindings", sandboxcoordination.ErrUnavailable)
 	}
-	host := a.Reconciler.DomainSuffix
+	host, hostErr := browserorigin.Host(intent.Agent.Name, string(intent.Agent.UID), a.Reconciler.DomainSuffix)
 	gatewayKey := strings.Split(a.Reconciler.IstioGateway, "/")
-	if len(validation.IsDNS1123Subdomain(host)) != 0 || host == "" || len(gatewayKey) != 2 ||
+	if hostErr != nil || len(gatewayKey) != 2 ||
 		len(validation.IsDNS1123Label(gatewayKey[0])) != 0 || len(validation.IsDNS1123Subdomain(gatewayKey[1])) != 0 {
 		return fail()
 	}
@@ -454,7 +460,7 @@ func (a SandboxExecutionAccess) inputs(ctx context.Context, intent sandboxcoordi
 	}
 	for _, server := range gateway.Spec.Servers {
 		if server.Port != nil && server.Port.Number == 443 && server.Port.Protocol == "HTTPS" && server.Tls != nil &&
-			server.Tls.Mode == istioapi.ServerTLSSettings_SIMPLE && server.Tls.CredentialName != "" && slices.Contains(server.Hosts, host) {
+			server.Tls.Mode == istioapi.ServerTLSSettings_SIMPLE && server.Tls.CredentialName != "" && (slices.Contains(server.Hosts, host) || slices.Contains(server.Hosts, "*."+a.Reconciler.DomainSuffix)) {
 			return agent, service, gateway, nil
 		}
 	}
@@ -537,12 +543,8 @@ func accessRoute(intent sandboxcoordination.Intent, binding *sandboxcoordination
 		},
 	}
 	if phase != "published" {
-		path := "/ui/" + intent.Agent.Name
 		route.Spec.Http = []*istioapi.HTTPRoute{{
-			Match: []*istioapi.HTTPMatchRequest{
-				{Uri: &istioapi.StringMatch{MatchType: &istioapi.StringMatch_Exact{Exact: path}}},
-				{Uri: &istioapi.StringMatch{MatchType: &istioapi.StringMatch_Prefix{Prefix: path + "/"}}},
-			},
+			Match:          []*istioapi.HTTPMatchRequest{{Uri: &istioapi.StringMatch{MatchType: &istioapi.StringMatch_Prefix{Prefix: "/"}}}},
 			DirectResponse: &istioapi.HTTPDirectResponse{Status: 404},
 		}}
 	}
@@ -559,7 +561,9 @@ func accessOwned(route *istio.VirtualService, intent sandboxcoordination.Intent)
 }
 
 func sandboxAccessNameAllowed(name string) bool {
-	return name != "" && name != "api" && name != "ui" && len(validation.IsDNS1123Subdomain(name)) == 0
+	// Instance routes use UID-qualified hostnames, so legacy shared-path names
+	// such as "api" and "ui" no longer collide with another instance.
+	return name != "" && len(validation.IsDNS1123Subdomain(name)) == 0
 }
 
 func copyAccessIntent(intent sandboxcoordination.Intent) sandboxcoordination.Intent {

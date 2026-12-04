@@ -58,8 +58,10 @@ export interface Instance extends InstanceVersion {
   /** Per-instance GitHub Copilot model override; empty means deployment default. */
   model?: string;
   phase: "Pending" | "Provisioning" | "Ready" | "Failed" | "Deleting" | "Suspended";
-  accessUrl?: string;              // Gateway access URL; may have token appended when available
+  accessUrl?: string;              // Immutable instance origin; credentials are returned separately
   webUIUrl?: string;
+  terminalUrl?: string;
+  desktopUrl?: string;
   gatewayToken?: string;           // Token for gateway access, returned separately when available
   apiServerKey?: string;           // Hermes API server key, returned separately when available
   tailscaleAuthKey?: string;       // Tailscale auth key, returned when Tailscale is enabled

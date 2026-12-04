@@ -45,7 +45,7 @@ for agent in openclaw hermes; do
     --set-string secrets.openclawGatewayToken=example-token \
     --set-string aiGateway.keySecretName=example-gateway-key \
     --set-string secrets.apiBase=http://ai-gateway.example.com/v1 \
-    --set-string hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://example.com/ui/example-runtime \
+    --set-string hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://example-runtime.apps.example.com/ \
     --set-string openclaw.image.repository=registry.example.com/openclaw-gateway \
     --set-string hermes.image.repository=registry.example.com/hermes-gateway \
     --set-string desktop.image.repository=registry.example.com/cetirun-desktop \

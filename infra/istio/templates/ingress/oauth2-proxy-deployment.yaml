@@ -210,8 +210,11 @@ spec:
             - --entra-id-federated-token-auth
             {{- end }}
             - --cookie-secret=$(COOKIE_SECRET)
-            - --cookie-domain={{ .Values.domain }}
-            - --cookie-name=_cetirun_oauth2
+            # Keep the Portal session host-only. A parent-domain cookie would
+            # let an instance origin submit the Portal session to another
+            # origin, defeating the browser isolation boundary.
+            - --cookie-name=__Host-cetirun_oauth2
+            - --cookie-path=/
             - --cookie-secure=true
             - --cookie-httponly=true
             - --code-challenge-method=S256

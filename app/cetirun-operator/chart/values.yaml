@@ -50,6 +50,9 @@ istioRevision: ""
 # -- Namespace/name of the Istio Gateway used by instance VirtualServices.
 istioGateway: "aks-istio-ingress/cetirun-gateway"
 
+# -- In-cluster Portal service used by instance authentication callbacks.
+portalServiceHost: "cetirun-portal.cetirun-system.svc.cluster.local"
+
 # -- Base domain suffix for instance access URLs (e.g. alias.example.com).
 domainSuffix: ""
 

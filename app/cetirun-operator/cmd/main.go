@@ -40,6 +40,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/controller"
 	helmclient "github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/skillmarketplace"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 )
@@ -65,6 +66,7 @@ func main() {
 	var chartDigest string
 	var domainSuffix string
 	var istioGateway string
+	var portalServiceHost string
 	var defaultModel string
 	var memoryImage string
 	var memoryEnabled bool
@@ -103,6 +105,7 @@ func main() {
 	flag.StringVar(&domainSuffix, "domain-suffix", "", "Base domain suffix for instance access URLs.")
 	flag.StringVar(&istioGateway, "istio-gateway", controller.DefaultIstioGateway,
 		"Istio Gateway namespace/name used by instance VirtualServices.")
+	flag.StringVar(&portalServiceHost, "portal-service-host", "cetirun-portal.cetirun-system.svc.cluster.local", "In-cluster Portal service host for instance authentication callbacks.")
 	flag.StringVar(&defaultModel, "default-model", "gpt-6-astra", "Default GitHub Copilot model for instances without spec.model.")
 	flag.BoolVar(&memoryEnabled, "memory-context-enabled", true, "Install Memory Context for Agents.")
 	flag.StringVar(&memoryImage, "memory-context-image", "", "Memory Context image override; empty uses each selected runtime chart's registry and appVersion.")
@@ -209,8 +212,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if domainSuffix == "" {
-		setupLog.Info("domain-suffix must be set (e.g. --domain-suffix=example.com)")
+	if err := browserorigin.ValidateSuffix(domainSuffix); err != nil {
+		setupLog.Error(err, "invalid domain-suffix (must be a lowercase DNS suffix with at least two labels)")
 		os.Exit(1)
 	}
 	if istioGateway == "" {
@@ -338,6 +341,7 @@ func main() {
 		IstioRevision:                      istioRevision,
 		IstioGateway:                       istioGateway,
 		DomainSuffix:                       domainSuffix,
+		PortalServiceHost:                  portalServiceHost,
 		SkillsStorageAccount:               skillsStorageAccount,
 		SkillMarketplace:                   skillMarketplaceConfig.Enabled,
 		CetiRunHelmValues:                  cetirunHelmValues,

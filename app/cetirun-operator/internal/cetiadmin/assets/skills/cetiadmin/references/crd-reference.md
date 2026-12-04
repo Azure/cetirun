@@ -119,7 +119,7 @@ not provide the handoff, native Helm writes are unavailable. See
 | --- | --- |
 | `status.phase` | `Pending`, `Provisioning`, `Ready`, `Failed`, `Deleting`, or `Suspended`. Do not restart a deliberately suspended instance. |
 | `status.namespace`, `status.helmReleaseName` | Actual runtime locations. Check their ownership and UIDs rather than deriving authorization from names. |
-| `status.accessUrl` | Actual published access URL, commonly `https://example.com/ui/<alias>/`. Do not guess a per-alias subdomain. |
+| `status.accessUrl` | Actual published instance-origin URL, for example `https://<name>-<uid>.apps.example.com/`. Use the value returned by the API. |
 | `status.observedGeneration` | Generation the Operator observed. A stale Ready phase does not qualify a new configuration. |
 | `status.observedRestartRequestID` | Restart request observed on the current Ready Pod; match the request and generation before claiming restart completion. |
 | `status.observedOperatorHash`, `status.lastReconcileTime` | Reconciliation observations, not standalone runtime health evidence. |

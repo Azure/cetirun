@@ -115,6 +115,12 @@ func TestNativeRoutesUsePinnedPort(t *testing.T) {
 		t.Fatal("Custom lost platform desktop access")
 	}
 	for _, rule := range route.Spec.Http {
+		// The exact-host VirtualService owns the Portal handoff routes as well;
+		// those intentionally target Portal:8080 and are not Custom workload
+		// routes under test here.
+		if rule.Name == "cetirun-instance-auth-start" || rule.Name == "cetirun-instance-auth-callback" {
+			continue
+		}
 		for _, destination := range rule.Route {
 			if destination.Destination.Port.Number != novncPort {
 				t.Fatal("Custom inherited a native Agent or terminal route")

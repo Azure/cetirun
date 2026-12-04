@@ -60,8 +60,8 @@ func TestEnsureGatewayTokenHermesCreatesHermesEnv(t *testing.T) {
 	if !strings.Contains(hermesEnv, "API_SERVER_KEY="+apiKey+"\n") {
 		t.Fatal("hermes.env does not contain generated API_SERVER_KEY")
 	}
-	if !strings.Contains(hermesEnv, "API_SERVER_CORS_ORIGINS=https://claws.example.com\n") {
-		t.Fatal("hermes.env does not contain API_SERVER_CORS_ORIGINS from DomainSuffix")
+	if !strings.Contains(hermesEnv, "API_SERVER_CORS_ORIGINS=https://bob-01234567-89ab-cdef-0123-456789abcdef.claws.example.com\n") {
+		t.Fatal("hermes.env does not bind API_SERVER_CORS_ORIGINS to the instance UID and domain")
 	}
 }
 
@@ -141,8 +141,8 @@ func TestEnsureGatewayTokenHermesPreservesServerAndToolCredentials(t *testing.T)
 	if !strings.Contains(hermesEnv, "BRAVE_API_KEY=tool-key\n") {
 		t.Fatal("Hermes tool credential was lost")
 	}
-	if !strings.Contains(hermesEnv, "API_SERVER_CORS_ORIGINS=https://claws.example.com\n") {
-		t.Fatal("hermes.env does not contain API_SERVER_CORS_ORIGINS")
+	if !strings.Contains(hermesEnv, "API_SERVER_CORS_ORIGINS=https://bob-01234567-89ab-cdef-0123-456789abcdef.claws.example.com\n") {
+		t.Fatal("hermes.env does not bind API_SERVER_CORS_ORIGINS to the instance UID and domain")
 	}
 }
 
@@ -213,7 +213,7 @@ func (c *gatewaySecretCreateRaceClient) Create(ctx context.Context, obj client.O
 
 func hermesSecretTestInstance(alias string) *cetirunv1alpha1.Agent {
 	return &cetirunv1alpha1.Agent{
-		ObjectMeta: metav1.ObjectMeta{Name: alias},
+		ObjectMeta: metav1.ObjectMeta{Name: alias, UID: "01234567-89ab-cdef-0123-456789abcdef"},
 		Spec: cetirunv1alpha1.AgentSpec{
 			Agent:                 cetirunv1alpha1.HarnessSpec{Type: cetirunv1alpha1.AgentTypeHermes},
 			GatewayTokenSecretRef: "gateway-token",

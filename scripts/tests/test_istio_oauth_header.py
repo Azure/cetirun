@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
+import yaml
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ensure-oauth2-proxy-id-token-header.py"
 DEPLOY_SCRIPT = Path(__file__).resolve().parents[2] / "infra" / "istio" / "deploy.sh"
@@ -16,6 +18,20 @@ SPEC.loader.exec_module(module)
 
 
 class OAuthHeaderTest(unittest.TestCase):
+    def test_reconciler_does_not_create_instance_provider(self):
+        result, changed = module.ensure_provider("extensionProviders: []\n")
+        self.assertTrue(changed)
+        self.assertEqual(len(module._load_mesh(result)["extensionProviders"]), 1)
+        self.assertEqual(self.provider(result)["name"], "oauth2-proxy")
+
+    def test_reconciler_preserves_unused_instance_provider(self):
+        legacy = {"name": "cetirun-instance-auth", "envoyExtAuthzHttp": {"service": "old.example"}}
+        source = yaml.safe_dump({"extensionProviders": [legacy]}, sort_keys=False)
+        result, changed = module.ensure_provider(source)
+        self.assertTrue(changed)
+        providers = module._load_mesh(result)["extensionProviders"]
+        self.assertIn(legacy, providers)
+        self.assertEqual(len([item for item in providers if item["name"] == "cetirun-instance-auth"]), 1)
     def test_provider_forwards_refreshed_cookie_on_success(self):
         source = """extensionProviders:
 - name: oauth2-proxy

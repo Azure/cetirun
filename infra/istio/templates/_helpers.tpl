@@ -24,6 +24,27 @@ Lua-safe domain pattern (dots escaped as %.).
 {{/* New ingress options retain their defaults when upgrading older values. */}}
 {{- define "cetirun-istio.ingressSettings" -}}
 {{- $settings := dict "includeWildcardHost" true "cookieSecretLegacyNamespace" "istio-system" "skipJwtBearerTokens" (eq .Values.oauth2Proxy.mode "entra-id") -}}
+{{- if not (kindIs "string" .Values.instanceDomainSuffix) -}}
+{{- fail "instanceDomainSuffix must be a hostname string" -}}
+{{- end -}}
+{{- if or (eq .Values.instanceDomainSuffix "") (eq (lower .Values.instanceDomainSuffix) (lower .Values.domain)) -}}
+{{- fail "instanceDomainSuffix must be non-empty and different from domain" -}}
+{{- end -}}
+{{- if not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` (lower .Values.instanceDomainSuffix)) -}}
+{{- fail "instanceDomainSuffix must be a valid DNS hostname" -}}
+{{- end -}}
+{{- $legacy := .Values.legacyPortalDomain -}}
+{{- if not (kindIs "string" $legacy) -}}
+{{- fail "legacyPortalDomain must be a hostname string or empty" -}}
+{{- end -}}
+{{- if $legacy -}}
+{{- if or (gt (len $legacy) 253) (not (regexMatch `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$` $legacy)) (regexMatch `^[0-9.]+$` $legacy) -}}
+{{- fail "legacyPortalDomain must be one lowercase DNS hostname without a wildcard or IP address" -}}
+{{- end -}}
+{{- if or (eq $legacy (lower .Values.domain)) (eq $legacy (lower .Values.instanceDomainSuffix)) (hasSuffix (printf ".%s" (lower .Values.instanceDomainSuffix)) $legacy) -}}
+{{- fail "legacyPortalDomain must differ from domain and be outside instanceDomainSuffix" -}}
+{{- end -}}
+{{- end -}}
 {{- if hasKey .Values.gateway "includeWildcardHost" -}}
 {{- $value := .Values.gateway.includeWildcardHost -}}
 {{- if not (kindIs "bool" $value) -}}

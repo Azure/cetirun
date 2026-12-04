@@ -80,14 +80,14 @@ func (r *AgentReconciler) configureCustomSandboxInput(ctx context.Context, attem
 		Model: agents.ModelBinding{BaseURL: baseURL, CredentialSlot: "model",
 			Revision: string(attempt.prerequisites.RuntimeSecret.UID), Gateway: true,
 			GatewayModels: r.aiGatewayCustomModels(agent)},
-		WebBasePath: "/ui/" + agent.Name + "/", WebInstance: string(agent.UID),
+		WebBasePath: "/", WebInstance: string(agent.UID),
 	})
 	if err != nil {
 		return err
 	}
 	custom := &w.CustomAgent{
 		Image: resolved.Image, Username: resolved.Username, Home: resolved.HomeDir, Port: resolved.Port, WebUI: resolved.WebUI,
-		WebBasePath: "/ui/" + agent.Name + "/", WebInstance: string(agent.UID),
+		WebBasePath: "/", WebInstance: string(agent.UID),
 	}
 	if len(attempt.resolution.AgentPolicy.Network.BlockedFQDNs) != 0 {
 		provider, ok := r.CustomBindings.(interface {

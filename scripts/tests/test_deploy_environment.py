@@ -98,12 +98,13 @@ class EnvironmentTests(unittest.TestCase):
     def test_infrastructure_preflight_still_rejects_current_pending_revision(self):
         config = {"_infrastructureOnly": True,
                   "target": {"cluster": "fixture", "server": "https://cluster.example.com", "clusterUID": "cluster-uid"},
-                  "istio": {"revision": "test", "controlPlaneNamespace": "mesh", "controlPlaneDeployment": "control",
+                  "istio": {"namespace": "mesh", "revision": "test", "controlPlaneNamespace": "mesh", "controlPlaneDeployment": "control",
                             "ingressNamespace": "mesh", "ingressDeployment": "ingress", "ingressServiceAccount": "ingress"},
                   "platform": {"release": "platform", "namespace": "platform"}}
         driver = deploy.platform.Deployment(config, {}, Path("unused"))
         driver.chart_specs = {"platform": Path("unused")}
-        driver.resource = Mock(return_value={"uid": "cluster-uid", "labels": {"istio.io/rev": "test"}})
+        driver.resource = Mock(side_effect=lambda kind, *args, **kwargs:
+                               None if kind == "AuthorizationPolicy" else {"uid": "cluster-uid", "labels": {"istio.io/rev": "test"}})
         driver.kubectl = Mock(return_value="fixture\nhttps://cluster.example.com")
         driver.check_kubectl_version = Mock()
         driver.helm = Mock(return_value=json.dumps([{"status": "pending-upgrade", "revision": "8"}]))

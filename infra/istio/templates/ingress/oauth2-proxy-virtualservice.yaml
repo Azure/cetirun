@@ -11,6 +11,16 @@ spec:
   gateways:
     - {{ .Values.gateway.namespace }}/cetirun-gateway
   http:
+    # Portal owns logout so it can revoke the instance session family before
+    # delegating the browser sign-out to OAuth2 Proxy.
+    - match:
+        - uri:
+            exact: "/oauth2/sign_out"
+      route:
+        - destination:
+            host: {{ .Values.portalAuth.clusterHost }}
+            port:
+              number: 8080
     - match:
         - uri:
             prefix: "/oauth2"

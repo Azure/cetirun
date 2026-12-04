@@ -17,6 +17,16 @@ not use them on a cluster that `make deploy` manages.
 For a manual Helm install, a separate configuration for external authorization
 is necessary. The chart and the helper do not issue or renew TLS certificates.
 
+The instance listener uses a separate pre-provisioned wildcard Secret. The
+standalone helper checks `INSTANCE_TLS_SECRET_NAME` (default
+`cetirun-apps-tls`) in `INSTANCE_TLS_NAMESPACE` (default
+`aks-istio-ingress`) before running Helm. The Secret must be a
+`kubernetes.io/tls` Secret with `tls.crt` and `tls.key`; its public certificate
+must be current and cover `*.INSTANCE_DOMAIN_SUFFIX`. The helper reads only
+the public certificate for this check and never prints Secret data. Create or
+renew this Secret before running the helper, or override both variables when
+the ingress namespace or name differs.
+
 For a single public hostname backed by Azure Public IP DNS or a user-managed
 DNS record, configure `publicTLS` in the normal environment file as
 [Public DNS and TLS](../../site/content/en/docs/operations/public-ingress.md)

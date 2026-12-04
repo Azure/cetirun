@@ -506,7 +506,7 @@ func (p *PreparedRelease) validateCustomObject(obj map[string]any, kind, name st
 		}
 		if p.Agent.WebUI {
 			env = append(env,
-				corev1.EnvVar{Name: "CETIRUN_WEB_BASE_PATH", Value: "/ui/" + b.AgentName + "/"},
+				corev1.EnvVar{Name: "CETIRUN_WEB_BASE_PATH", Value: "/"},
 				corev1.EnvVar{Name: "CETIRUN_WEB_INSTANCE", Value: b.AgentUID})
 		}
 		if b.Memory != nil {

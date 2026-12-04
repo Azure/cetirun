@@ -4,6 +4,7 @@
 """Offline safety and staged-flow tests for the public ingress helper."""
 
 import copy
+import base64
 import fcntl
 import hashlib
 import importlib.util
@@ -94,6 +95,15 @@ class StagedIngress(INGRESS.Ingress):
         ], "selector": {"istio": "managed"}}
         self.state["service"] = self.service
 
+    def instance_dns_identity_check(self):
+        # The staged no-cloud double validates configuration shape in the
+        # dedicated normalization tests; Azure role/federation reads belong to
+        # connected preparation and are intentionally not simulated here.
+        return None
+
+    def ensure_instance_dns(self):
+        return None
+
     def assign_dns(self):
         self.calls.append("dns")
         self.state["domain"] = self.domain
@@ -127,6 +137,10 @@ class StagedIngress(INGRESS.Ingress):
     def public_certificate(self):
         self.calls.append("certificate")
         return "a" * 64
+
+    def instance_certificate(self, *, check_served=True):
+        self.calls.append("instance-certificate")
+        return "b" * 64 if self.config.get("instanceDomainSuffix") else None
 
     def preserve_service(self):
         self.calls.append("preserve")
@@ -167,6 +181,15 @@ class SyntheticAPIIngress(INGRESS.Ingress):
         self.platform_manifest = ""
         self.platform_hooks = ""
 
+    def instance_dns_identity_check(self):
+        return None
+
+    def ensure_instance_dns(self):
+        return None
+
+    def instance_certificate(self, *, check_served=True):
+        return "b" * 64 if self.config.get("instanceDomainSuffix") else None
+
     def _key(self, kind, name, namespace):
         return kind, name, namespace
 
@@ -190,14 +213,13 @@ class SyntheticAPIIngress(INGRESS.Ingress):
             result["status"] = {"conditions": [{"type": "Programmed", "status": "True", "observedGeneration": 1}]}
         elif result["kind"] == "HTTPRoute":
             result["status"] = {"parents": [{
-                "parentRef": {"name": self.config["ingress"]["gatewayName"],
-                              "namespace": self.config["ingress"]["namespace"], "sectionName": "acme-http"},
+                "parentRef": copy.deepcopy(parent),
                 "controllerName": "istio.io/gateway-controller",
                 "conditions": [
                     {"type": "Accepted", "status": "True", "observedGeneration": 1},
                     {"type": "ResolvedRefs", "status": "True", "observedGeneration": 1},
                 ],
-            }]}
+            } for parent in result["spec"]["parentRefs"]]}
         elif result["kind"] == "Certificate":
             result["status"] = {
                 "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}],
@@ -230,9 +252,12 @@ class SyntheticAPIIngress(INGRESS.Ingress):
                 container.update(args=[
                     "--acme-http01-solver-image=" + self.controller_solver_image,
                     "--config=/etc/cert-manager/config.yaml",
-                ] + self.controller_extra_args, volumeMounts=[{"name": "controller-config", "mountPath": "/etc/cert-manager"}])
+                ] + self.cert_manager_values.get("extraArgs", []) + self.controller_extra_args,
+                    volumeMounts=[{"name": "controller-config", "mountPath": "/etc/cert-manager"}])
             spec = {"replicas": 1, "template": {"spec": {"containers": [container]}}}
             if role == "controller":
+                spec["template"]["spec"]["serviceAccountName"] = self.cert_manager_values.get("serviceAccount", {}).get("name", "cert-manager")
+                spec["template"]["metadata"] = {"labels": self.cert_manager_values.get("podLabels", {})}
                 spec["template"]["spec"]["volumes"] = [{"name": "controller-config", "configMap": {
                     "name": "controller-config", "items": [{"key": "config.yaml", "path": "config.yaml"}],
                 }}]
@@ -259,6 +284,8 @@ class SyntheticAPIIngress(INGRESS.Ingress):
             }]}}
         elif kind == "configmap" and name == "controller-config":
             result = {"data": {"config.yaml": yaml.safe_dump(self.controller_config)}}
+        elif kind == "serviceaccount" and name == "cert-manager":
+            result = {"metadata": {"annotations": self.cert_manager_values.get("serviceAccount", {}).get("annotations", {})}}
         elif kind == "secret" and name == self.account_secret_name:
             result = {"metadata": {"name": name}}
         elif kind == "secret" and name in INGRESS.CERTIFICATES.values():
@@ -374,8 +401,10 @@ class SyntheticAPIIngress(INGRESS.Ingress):
     def public_certificate(self):
         return hashlib.sha256(b"synthetic-public-certificate").hexdigest()
 
-    def http(self, path, secure=True):
-        self.http_calls.append((path, secure))
+    def http(self, path, secure=True, *, domain=None):
+        self.http_calls.append((path, secure, domain) if domain else (path, secure))
+        if domain == self.config.get("legacyDomain") and domain:
+            return 301, "https://" + (self.domain if secure else domain) + "/", ""
         answers = {
             ("/", False): (301, "https://" + self.domain + "/", ""),
             ("/", True): (302, "https://login.microsoftonline.com/synthetic?redirect_uri=https%3A%2F%2F" + self.domain
@@ -531,6 +560,143 @@ class PublicIngressTests(unittest.TestCase):
         with self.assertRaisesRegex(INGRESS.IngressError, "Azure DNS"):
             INGRESS.normalize(invalid)
 
+    def test_instance_wildcard_requires_complete_azure_identity_binding(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.example.invalid"
+        candidate["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION,
+            "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid",
+            "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        normalized = INGRESS.normalize(candidate)
+        values = INGRESS.chart_values(normalized, "portal.example.invalid")
+        self.assertEqual(values["publicTLS"]["instanceDomainSuffix"], "apps.example.invalid")
+        self.assertEqual(values["publicTLS"]["acme"]["azureDNS"]["managedIdentityClientID"], candidate["instanceAzureDNS"]["managedIdentityClientID"])
+        for field in ("managedIdentityResourceID", "oidcIssuer"):
+            invalid = copy.deepcopy(candidate)
+            del invalid["instanceAzureDNS"][field]
+            with self.subTest(field=field), self.assertRaisesRegex(INGRESS.IngressError, "instanceAzureDNS"):
+                INGRESS.normalize(invalid)
+
+    def test_instance_wildcard_refuses_foreign_existing_record(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.example.invalid"
+        candidate["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            ingress = INGRESS.Ingress(INGRESS.normalize(candidate), scratch)
+            ingress.service = {"ip": "192.0.2.10"}
+            with patch.object(ingress, "az_for_instance_dns", return_value=[{"name": "*.apps", "aRecords": [{"ipv4Address": "192.0.2.99"}]}]):
+                with self.assertRaisesRegex(INGRESS.IngressError, "does not point only"):
+                    ingress.ensure_instance_dns()
+
+    def test_instance_suffix_must_be_inside_dns_zone(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.other.invalid"
+        candidate["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        with self.assertRaisesRegex(INGRESS.IngressError, "within.*hostedZoneName"):
+            INGRESS.normalize(candidate)
+
+    def test_instance_dns_creates_relative_wildcard_record_when_absent(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.example.invalid"
+        candidate["instanceAzureDNS"] = {"subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+                                          "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+                                          "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                          "oidcIssuer": "https://oidc.example.invalid/cluster/"}
+        with tempfile.TemporaryDirectory() as scratch:
+            ingress = INGRESS.Ingress(INGRESS.normalize(candidate), scratch)
+            ingress.service = {"ip": "192.0.2.10"}
+            calls = []
+            def az(*args):
+                calls.append(args)
+                return [] if len(calls) == 1 else {}
+            with patch.object(ingress, "az_for_instance_dns", side_effect=az), \
+                 patch.object(ingress, "mutate", side_effect=lambda _name, action: action()), \
+                 patch.object(INGRESS, "check_instance_dns"):
+                ingress.ensure_instance_dns()
+            self.assertEqual(calls[0][:6], ("network", "dns", "record-set", "a", "list", "--resource-group"))
+            self.assertEqual(calls[1][calls[1].index("--name") + 1], "*.apps")
+            self.assertEqual(calls[2][calls[2].index("--name") + 1], "*.apps")
+
+    def test_instance_dns_uses_root_wildcard_when_suffix_equals_zone(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "example.invalid"
+        candidate["instanceAzureDNS"] = {"subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+                                          "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+                                          "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                          "oidcIssuer": "https://oidc.example.invalid/cluster/"}
+        with tempfile.TemporaryDirectory() as scratch:
+            ingress = INGRESS.Ingress(INGRESS.normalize(candidate), scratch)
+            ingress.service = {"ip": "192.0.2.10"}
+            calls = []
+            def az(*args):
+                calls.append(args)
+                return [] if len(calls) == 1 else {}
+            with patch.object(ingress, "az_for_instance_dns", side_effect=az), \
+                 patch.object(ingress, "mutate", side_effect=lambda _name, action: action()), \
+                 patch.object(INGRESS, "check_instance_dns"):
+                ingress.ensure_instance_dns()
+            self.assertEqual(calls[1][calls[1].index("--name") + 1], "*")
+
+    def test_instance_dns_list_error_propagates_without_mutation(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.example.invalid"
+        candidate["instanceAzureDNS"] = {"subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+                                          "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+                                          "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                          "oidcIssuer": "https://oidc.example.invalid/cluster/"}
+        with tempfile.TemporaryDirectory() as scratch:
+            ingress = INGRESS.Ingress(INGRESS.normalize(candidate), scratch)
+            ingress.service = {"ip": "192.0.2.10"}
+            with patch.object(ingress, "az_for_instance_dns", side_effect=INGRESS.IngressError("DNS list failed")), \
+                 patch.object(ingress, "mutate") as mutate:
+                with self.assertRaisesRegex(INGRESS.IngressError, "DNS list failed"):
+                    ingress.ensure_instance_dns()
+                mutate.assert_not_called()
+
+    def test_instance_identity_check_requires_exact_federation_and_zone_role(self):
+        candidate = self.normalized()
+        candidate["instanceDomainSuffix"] = "apps.example.invalid"
+        candidate["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg", "hostedZoneName": "example.invalid",
+            "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            ingress = INGRESS.Ingress(INGRESS.normalize(candidate), scratch)
+            good = [
+                {"clientId": candidate["instanceAzureDNS"]["managedIdentityClientID"]},
+                [{"roleDefinitionName": "DNS Zone Contributor"}],
+                {"value": [{"properties": {"issuer": candidate["instanceAzureDNS"]["oidcIssuer"],
+                             "subject": "system:serviceaccount:cert-manager:cert-manager",
+                             "audiences": ["api://AzureADTokenExchange"]}}]},
+            ]
+            with patch.object(ingress, "az_for_instance_dns", side_effect=good):
+                ingress.instance_dns_identity_check()
+            for mutation in (
+                lambda item: item["properties"].update(audiences=["wrong-audience"]),
+                lambda item: item["properties"].update(issuer="https://wrong.example.invalid/"),
+                lambda item: item["properties"].update(subject="system:serviceaccount:other:cert-manager"),
+            ):
+                federated = copy.deepcopy(good[2])
+                mutation(federated["value"][0])
+                with self.subTest(mutation=mutation), patch.object(ingress, "az_for_instance_dns", side_effect=[good[0], good[1], federated]), self.assertRaisesRegex(INGRESS.IngressError, "matching issuer"):
+                    ingress.instance_dns_identity_check()
+
     def test_bootstrap_values_disable_every_platform_workload(self):
         values = INGRESS.chart_values(self.normalized(), "portal.example.invalid")
         self.assertEqual(values["publicTLS"]["domain"], "portal.example.invalid")
@@ -646,6 +812,76 @@ class PublicIngressTests(unittest.TestCase):
             next_run = INGRESS.Ingress(value, scratch)
             next_run.load_state()
             self.assertEqual(next_run.state["lastStep"]["status"], "uncertain")
+
+    def test_receipt_binds_instance_dns_solver_and_legacy_domain_before_preparation(self):
+        value = self.normalized()
+        value.update({
+            "instanceDomainSuffix": "apps.example.invalid",
+            "legacyDomain": "old.example.invalid",
+            "instanceAzureDNS": {
+                "subscriptionID": SUBSCRIPTION,
+                "resourceGroupName": "dns-rg",
+                "hostedZoneName": "example.invalid",
+                "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+                "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cert-manager",
+                "oidcIssuer": "https://oidc.example.invalid/cluster/",
+            },
+        })
+        value = INGRESS.normalize(value)
+        with tempfile.TemporaryDirectory() as scratch:
+            initial = StagedIngress(value, scratch)
+            initial.load_state(write=True)
+            initial.save()
+            saved = (initial.state_dir / "state.json").read_bytes()
+            resumed = StagedIngress(value, scratch)
+            resumed.load_state()
+            self.assertEqual(resumed.state, initial.state)
+
+            candidates = []
+            for key, replacement in (("instanceDomainSuffix", "other.example.invalid"),
+                                     ("legacyDomain", "previous.example.invalid")):
+                changed = copy.deepcopy(value)
+                changed[key] = replacement
+                candidates.append((key, changed))
+            for key in value["instanceAzureDNS"]:
+                changed = copy.deepcopy(value)
+                changed["instanceAzureDNS"][key] += "-changed"
+                candidates.append(("instanceAzureDNS." + key, changed))
+            for key in ("instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"):
+                changed = copy.deepcopy(value)
+                del changed[key]
+                candidates.append(("removed " + key, changed))
+
+            for label, changed in candidates:
+                for operation in ("load_state", "prepare"):
+                    with self.subTest(field=label, operation=operation):
+                        ingress = StagedIngress(value, scratch)
+                        ingress.config = changed
+                        with self.assertRaisesRegex(INGRESS.IngressError, "different target.*DNS solver"):
+                            getattr(ingress, operation)()
+                        self.assertEqual(ingress.calls, [])
+                        self.assertEqual((initial.state_dir / "state.json").read_bytes(), saved)
+
+    def test_receipt_without_optional_origins_stays_compatible_but_cannot_add_them(self):
+        value = self.normalized()
+        coordinates = {key: value.get(key) for key in ("target", "ingress", "dns", "azure")}
+        coordinates["certManager"] = {key: value["certManager"][key] for key in ("namespace", "release")}
+        old_identity = hashlib.sha256(json.dumps(coordinates, sort_keys=True).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as scratch:
+            initial = StagedIngress(value, scratch)
+            initial.load_state(write=True)
+            self.assertEqual(initial.state["identity"], old_identity)
+            initial.save()
+            StagedIngress(value, scratch).load_state()
+            for key, added in (("instanceDomainSuffix", "apps.example.invalid"),
+                               ("instanceAzureDNS", {"hostedZoneName": "example.invalid"}),
+                               ("legacyDomain", "old.example.invalid")):
+                with self.subTest(field=key):
+                    ingress = StagedIngress(value, scratch)
+                    ingress.config = {**value, key: added}
+                    with self.assertRaisesRegex(INGRESS.IngressError, "different target"):
+                        ingress.prepare()
+                    self.assertEqual(ingress.calls, [])
 
     def test_unmanaged_resource_and_tls_secret_are_never_adopted(self):
         value = self.normalized()
@@ -832,6 +1068,7 @@ class PublicIngressTests(unittest.TestCase):
 
     def test_public_certificate_uses_only_public_tls_data_and_checks_hostname(self):
         value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
         certificate = owned("cetirun-tls", value["ingress"]["namespace"], uid="certificate-uid")
         certificate["spec"] = {"secretName": "cetirun-tls"}
         certificate["status"] = {"observedGeneration": 1, "conditions": [
@@ -853,7 +1090,49 @@ class PublicIngressTests(unittest.TestCase):
                 fingerprint = ingress.public_certificate()
         self.assertEqual(fingerprint, hashlib.sha256(b"public-certificate").hexdigest())
         self.assertIn("portal.example.invalid", commands[1])
+        self.assertIn("old.example.invalid", commands[2])
         self.assertNotIn("tls.key", " ".join(map(str, commands)))
+
+    def test_legacy_portal_requires_both_routes_and_exact_solver_selection(self):
+        value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            ingress.render()
+            ingress._deploy_ingress(True)
+            namespace = value["ingress"]["namespace"]
+            documents = {doc["metadata"]["name"]: doc for doc in ingress.documents}
+            gateway = documents[value["ingress"]["gatewayName"]]
+            self.assertEqual([(x["name"], x["hostname"]) for x in gateway["spec"]["listeners"]],
+                             [("acme-http", ingress.domain), ("acme-http-legacy", value["legacyDomain"])])
+            for stage in ("staging", "production"):
+                name = "cetirun-tls" + ("-staging" if stage == "staging" else "")
+                self.assertEqual(documents[name]["spec"]["dnsNames"], [ingress.domain, value["legacyDomain"]])
+                solvers = documents["cetirun-letsencrypt-" + stage]["spec"]["acme"]["solvers"]
+                self.assertEqual([(solver["selector"]["dnsNames"],
+                                   solver["http01"]["gatewayHTTPRoute"]["parentRefs"][0]["sectionName"])
+                                  for solver in solvers],
+                                 [([ingress.domain], "acme-http"), ([value["legacyDomain"]], "acme-http-legacy")])
+            self.assertTrue(ingress.route_ready())
+            route = ingress.live[ingress._key("httproute.gateway.networking.k8s.io", "cetirun-http-redirect", namespace)]
+            original = copy.deepcopy(route["status"]["parents"])
+            route["status"]["parents"].pop()
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = copy.deepcopy(original)
+            route["status"]["parents"][1]["conditions"][1]["status"] = "False"
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = copy.deepcopy(original)
+            route["status"]["parents"][1]["conditions"][0]["observedGeneration"] = 0
+            self.assertFalse(ingress.route_ready())
+            route["status"]["parents"] = original
+            self.assertTrue(ingress.route_ready())
+
+    def test_legacy_portal_rejects_overlapping_or_malformed_names(self):
+        for legacy in ("portal.example.invalid", "apps.example.invalid", "demo.apps.example.invalid",
+                       "*.example.invalid", "OLD.example.invalid", "192.0.2.1", "old.example.invalid:443", True):
+            with self.subTest(legacy=legacy), self.assertRaises(INGRESS.IngressError):
+                INGRESS.validate_legacy_domain(legacy, "portal.example.invalid", "apps.example.invalid")
+        INGRESS.validate_legacy_domain("old.example.invalid", "portal.example.invalid", "apps.example.invalid")
 
     def test_tool_error_does_not_expose_subprocess_output(self):
         value = self.normalized()
@@ -927,6 +1206,7 @@ class PublicIngressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
             ingress = SyntheticAPIIngress(value, scratch)
             ingress.api_groups = set(INGRESS.CERT_CRDS)
+            self.assertNotIn("--issuer-ambient-credentials=true", ingress.cert_manager_values.get("extraArgs", []))
             ingress.check_controller()
             ingress.controller_solver_image = "quay.io/jetstack/cert-manager-acmesolver:v1.21.3"
             with self.assertRaisesRegex(INGRESS.IngressError, "solver"):
@@ -935,6 +1215,42 @@ class PublicIngressTests(unittest.TestCase):
             ingress.controller_config = {"gatewayAPI": {"enabled": False}}
             with self.assertRaisesRegex(INGRESS.IngressError, "Gateway API"):
                 ingress.check_controller()
+
+    def test_existing_cert_manager_requires_the_dns_workload_identity_binding(self):
+        value = self.normalized()
+        value["instanceDomainSuffix"] = "apps.example.invalid"
+        value["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid", "managedIdentityClientID": "33333333-3333-3333-3333-333333333333",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/",
+        }
+        self.assertEqual(value["certManager"]["mode"], "existing")
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            ingress.api_groups = set(INGRESS.CERT_CRDS)
+            self.assertIn("--issuer-ambient-credentials=true", ingress.cert_manager_values["extraArgs"])
+            ingress.check_controller()
+            installed = copy.deepcopy(ingress.cert_manager_values)
+            for path, replacement, error in (
+                (("podLabels", "azure.workload.identity/use"), "false", "Pod template"),
+                (("podLabels", "azure.workload.identity/use"), None, "Pod template"),
+                (("serviceAccount", "name"), "different-account", "federated"),
+                (("serviceAccount", "annotations", "azure.workload.identity/client-id"), "wrong-client", "managed identity"),
+                (("serviceAccount", "annotations", "azure.workload.identity/client-id"), None, "managed identity"),
+                (("extraArgs",), [], "issuer-ambient-credentials"),
+                (("extraArgs",), ["--issuer-ambient-credentials=false"], "issuer-ambient-credentials"),
+            ):
+                with self.subTest(path=path, replacement=replacement):
+                    ingress.cert_manager_values = copy.deepcopy(installed)
+                    parent = ingress.cert_manager_values
+                    for field in path[:-1]:
+                        parent = parent[field]
+                    parent[path[-1]] = replacement
+                    with self.assertRaisesRegex(INGRESS.IngressError, error):
+                        ingress.check_controller()
+            self.assertFalse(any(call[0] == "az" or call[0] == "helm" and call[1][0] == "upgrade"
+                                 for call in ingress.api_calls))
 
     def test_existing_cert_manager_gateway_api_config_compatibility(self):
         cases = (
@@ -1388,6 +1704,35 @@ class PublicIngressTests(unittest.TestCase):
             with self.assertRaisesRegex(INGRESS.IngressError, "healthy future renewal"):
                 ingress.renewal_check(certificate)
 
+    def test_instance_certificate_checks_renewal_secret_and_intermediate_chain(self):
+        value = self.normalized()
+        value["instanceDomainSuffix"] = "apps.example.invalid"
+        value["instanceAzureDNS"] = {
+            "subscriptionID": SUBSCRIPTION, "resourceGroupName": "dns-rg",
+            "hostedZoneName": "example.invalid", "managedIdentityClientID": "22222222-2222-2222-2222-222222222222",
+            "managedIdentityResourceID": "/subscriptions/" + SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+            "oidcIssuer": "https://oidc.example.invalid/cluster/"}
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = INGRESS.Ingress(value, scratch)
+            cert = {"status": {"conditions": [{"type": "Ready", "status": "True"}],
+                                "notBefore": "2025-01-01T00:00:00Z",
+                                "renewalTime": "2099-01-01T00:00:00Z",
+                                "notAfter": "2100-01-01T00:00:00Z",
+                                "failedIssuanceAttempts": 0}}
+            leaf = "-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----"
+            intermediate = "-----BEGIN CERTIFICATE-----\nintermediate\n-----END CERTIFICATE-----"
+            with patch.object(ingress, "get", return_value=cert) as get, \
+                 patch.object(ingress, "certificate_secret_check") as secret_check, \
+                 patch.object(ingress, "kube", return_value=base64.b64encode((leaf + "\n" + intermediate).encode()).decode()) as kube, \
+                 patch.object(ingress, "run") as run, \
+                 patch.object(INGRESS.ssl, "PEM_cert_to_DER_cert", return_value=b"der"):
+                fingerprint = ingress.instance_certificate(check_served=False)
+            self.assertEqual(fingerprint, hashlib.sha256(b"der").hexdigest())
+            secret_check.assert_called_once_with(cert)
+            self.assertTrue(any("-untrusted" in call.args[0] for call in run.call_args_list))
+            get.assert_called_once()
+            kube.assert_called_once()
+
     def test_verify_uses_only_read_apis_after_preparation(self):
         value = self.normalized()
         with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
@@ -1411,6 +1756,41 @@ class PublicIngressTests(unittest.TestCase):
         self.assertEqual(verified["portalReadiness"], "verified")
         self.assertEqual(len(ingress.helm_values), writes_before)
         self.assertEqual(ingress.http_calls, [("/", False), ("/", True), ("/api/v1/me", True), ("/healthz", True), ("/readyz", True)])
+
+    def test_verify_checks_both_portal_sni_and_legacy_redirects(self):
+        value = self.normalized()
+        value["legacyDomain"] = "old.example.invalid"
+        with tempfile.TemporaryDirectory(prefix="cetirun-public-ingress-scratch-") as scratch:
+            ingress = SyntheticAPIIngress(value, scratch)
+            with patch.object(INGRESS, "check_dns"):
+                ingress.prepare()
+            writes_before = len(ingress.helm_values)
+            raw, tls, context = MagicMock(), MagicMock(), MagicMock()
+            raw.__enter__.return_value = raw
+            tls.__enter__.return_value = tls
+            tls.getpeercert.return_value = b"synthetic-public-certificate"
+            context.wrap_socket.return_value = tls
+            with patch.object(INGRESS, "check_dns"), \
+                 patch.object(INGRESS.socket, "create_connection", return_value=raw), \
+                 patch.object(INGRESS.ssl, "create_default_context", return_value=context):
+                ingress.verify()
+                self.assertEqual([call.kwargs["server_hostname"] for call in context.wrap_socket.call_args_list],
+                                 [ingress.domain, value["legacyDomain"]])
+                self.assertEqual(ingress.http_calls[:2], [("/", False, value["legacyDomain"]),
+                                 ("/oauth2/callback?code=synthetic", True, value["legacyDomain"])])
+                http = ingress.http
+                for secure, error in ((False, "Legacy HTTP listener"), (True, "without forwarding callback data")):
+                    def broken(path, secure=True, *, domain=None, broken_secure=secure):
+                        if domain == value["legacyDomain"] and secure == broken_secure:
+                            return 301, "https://" + ingress.domain + "/oauth2/callback?code=synthetic", ""
+                        return http(path, secure, domain=domain)
+                    with self.subTest(secure=secure), patch.object(ingress, "http", side_effect=broken):
+                        with self.assertRaisesRegex(INGRESS.IngressError, error):
+                            ingress.verify()
+                tls.getpeercert.side_effect = [b"synthetic-public-certificate", b"wrong-legacy-certificate"]
+                with self.assertRaisesRegex(INGRESS.IngressError, "current cert-manager certificate"):
+                    ingress.verify()
+            self.assertEqual(len(ingress.helm_values), writes_before)
 
 
 if __name__ == "__main__":

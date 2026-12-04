@@ -1,9 +1,9 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import json
 import ctypes
 import ctypes.util
-import json
 import os
 from pathlib import Path
 import re
@@ -14,146 +14,18 @@ import unittest
 import yaml
 
 
-TEMPLATE = (
-    Path(__file__).resolve().parents[2]
-    / "infra"
-    / "istio"
-    / "templates"
-    / "ingress"
-    / "envoy-filter-alias.yaml"
-)
-SECURITY_HEADERS_TEMPLATE = TEMPLATE.with_name("envoy-filter-security-headers.yaml")
-CHART = TEMPLATE.parents[2]
+ROOT = Path(__file__).resolve().parents[2]
+CHART = ROOT / "infra" / "istio"
+ALIAS = (CHART / "templates/ingress/envoy-filter-alias.yaml").read_text()
+SECURITY = (CHART / "templates/ingress/envoy-filter-security-headers.yaml").read_text()
+STREAM_DURATION = (CHART / "templates/ingress/envoy-filter-stream-duration.yaml").read_text()
 LUA_LIBRARY = ctypes.util.find_library("lua5.4")
-MTLS_VALUES = (
-    "--set-string", "portalAuth.mtls.serverIdentity=spiffe://cluster.local/ns/synthetic/sa/portal",
-)
-
-LUA_GATEWAY_FIXTURE = r'''
-function gateway_fixture(kind)
-  local result = {}
-  local values = {
-    [":path"] = "/ui/cetiadmin/",
-    [":method"] = "GET",
-    [":authority"] = "example.com",
-    ["x-auth-request-email"] = "owner@example.com",
-    ["authorization"] = "Bearer verified-id-token",
-    ["x-cetirun-portal-id-token"] = "Bearer client-supplied-token",
-    ["x-cetirun-owner-tenant-id"] = "client-supplied-tenant",
-    ["x-cetirun-owner-object-id"] = "client-supplied-object",
-    ["cookie"] = "_cetirun_oauth2=portal; agent_session=agent",
-  }
-  if kind == "missing-identity" then
-    values["x-auth-request-email"] = nil
-    values["x-auth-request-preferred-username"] = nil
-  end
-  if kind == "portal" then values[":path"] = "/api/v1/me" end
-  local headers = {}
-  function headers:get(name) return values[name] end
-  function headers:remove(name) values[name] = nil end
-  function headers:replace(name, value) values[name] = value end
-
-  local metadata = {}
-  function metadata:get(name)
-    result.metadata_read = true
-    if name == "cetirun" then
-      return {client_authorization = "Bearer agent-token"}
-    end
-    return nil
-  end
-  local stream_info = {}
-  function stream_info:dynamicMetadata() return metadata end
-
-  local handle = {}
-  function handle:headers() return headers end
-  function handle:streamInfo() return stream_info end
-  function handle:httpCall(cluster, request_headers, _, timeout)
-    result.cluster = cluster
-    result.internal_token = request_headers["x-cetirun-portal-id-token"]
-    result.timeout = timeout
-    if kind == "denied" then return {[":status"] = "403"}, "" end
-    if kind == "timeout" then return nil, "private backend detail" end
-    if kind == "missing-status" then return {}, "private backend detail" end
-    if kind:match("^status%-") then
-      return {[":status"] = kind:sub(8)}, "private backend detail"
-    end
-    return {
-      [":status"] = "200",
-      ["x-cetirun-owner-tenant-id"] = "11111111-1111-1111-1111-111111111111",
-      ["x-cetirun-owner-object-id"] = "22222222-2222-2222-2222-222222222222",
-    }, ""
-  end
-  function handle:respond(response_headers, body)
-    result.response_status = response_headers[":status"]
-    result.response_body = body
-  end
-
-  envoy_on_request(handle)
-  return table.concat({
-    result.cluster or "",
-    result.internal_token or "",
-    tostring(result.timeout or ""),
-    result.response_status or "",
-    result.response_body or "",
-    result.metadata_read and "metadata-read" or "",
-    values["authorization"] or "",
-    values["cookie"] or "",
-    values["x-cetirun-portal-id-token"] or "",
-    values["x-cetirun-owner-tenant-id"] or "",
-    values["x-cetirun-owner-object-id"] or "",
-  }, "\t")
-end
-'''
 
 
 class IstioGatewayIsolationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.source = TEMPLATE.read_text(encoding="utf-8")
-        cls.security_headers = SECURITY_HEADERS_TEMPLATE.read_text(encoding="utf-8")
-
-    def _lua_string_list(self, name):
-        match = re.search(rf"local {name} = \{{([^\n]*)\}}", self.source)
-        self.assertIsNotNone(match, f"missing Lua list {name}")
-        return re.findall(r'"([^"]+)"', match.group(1))
-
     @staticmethod
-    def _render_chart(*extra_args):
-        command = [
-            "helm", "template", "cetirun-istio", str(CHART),
-            "--namespace", "cetirun-istio",
-            "--set-string", "clientId=lint-client",
-            "--set-string", "tenantId=lint-tenant",
-            "--set-string", "allowedGroups=lint-group",
-            "--set-string", "cookieSecret=0123456789abcdef0123456789abcdef",
-            "--set-string", "oauth2Proxy.sessionStore.redis.existingSecret=synthetic-sessions",
-            *extra_args,
-        ]
-        env = {**os.environ, "KUBECONFIG": os.devnull, "HELM_REGISTRY_CONFIG": os.devnull}
-        return subprocess.run(command, text=True, capture_output=True, env=env, timeout=30, check=False)
-
-    @classmethod
-    def _render_ownership_filter(cls, *extra_args):
-        result = cls._render_chart(*extra_args)
-        if result.returncode:
-            raise AssertionError(f"helm template failed: {result.stderr}")
-        for document in yaml.safe_load_all(result.stdout):
-            if document and document.get("kind") == "EnvoyFilter" and document.get("metadata", {}).get("name") == "cetirun-ownership-check":
-                return document
-        raise AssertionError("rendered ownership EnvoyFilter has no Lua code")
-
-    @classmethod
-    def _render_ownership_lua(cls, *extra_args):
-        ownership_filter = cls._render_ownership_filter(*extra_args)
-        for patch in ownership_filter["spec"]["configPatches"]:
-            typed_config = patch.get("patch", {}).get("value", {}).get("typed_config", {})
-            if typed_config.get("inline_code"):
-                return typed_config["inline_code"]
-        raise AssertionError("rendered ownership EnvoyFilter has no Lua code")
-
-    @staticmethod
-    def _call_rendered_lua(script, function, value):
-        """Evaluate one pure helper from the rendered Envoy Lua without a cluster."""
+    def _call_rendered_lua(script, function, value=None):
+        """Evaluate a rendered Envoy Lua helper with a synthetic value/fixture."""
         lua = ctypes.CDLL(LUA_LIBRARY)
         lua.luaL_newstate.restype = ctypes.c_void_p
         lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
@@ -162,24 +34,21 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
         lua.lua_pcallk.restype = ctypes.c_int
         lua.lua_getglobal.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        lua.lua_getglobal.restype = ctypes.c_int
         lua.lua_pushstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        lua.lua_pushnil.argtypes = [ctypes.c_void_p]
         lua.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
         lua.lua_tolstring.restype = ctypes.c_char_p
         lua.lua_close.argtypes = [ctypes.c_void_p]
-
         state = lua.luaL_newstate()
         try:
             lua.luaL_openlibs(state)
             if lua.luaL_loadstring(state, script.encode()) != 0 or lua.lua_pcallk(state, 0, 0, 0, 0, None) != 0:
                 raise AssertionError("rendered ownership Lua did not compile")
             lua.lua_getglobal(state, function.encode())
-            if value is None:
-                lua.lua_pushnil(state)
-            else:
+            arguments = 0
+            if value is not None:
                 lua.lua_pushstring(state, value.encode())
-            if lua.lua_pcallk(state, 1, 1, 0, 0, None) != 0:
+                arguments = 1
+            if lua.lua_pcallk(state, arguments, 1, 0, 0, None) != 0:
                 raise AssertionError(f"rendered Lua helper {function} failed")
             length = ctypes.c_size_t()
             result = lua.lua_tolstring(state, -1, ctypes.byref(length))
@@ -187,422 +56,518 @@ class IstioGatewayIsolationTests(unittest.TestCase):
         finally:
             lua.lua_close(state)
 
-    def test_portal_exempt_paths_use_exact_and_segment_matches(self):
-        exact_paths = self._lua_string_list("EXEMPT_EXACT_PATHS")
-        path_prefixes = self._lua_string_list("EXEMPT_PATH_PREFIXES")
+    @staticmethod
+    def _inline_lua(rendered, name):
+        for document in yaml.safe_load_all(rendered):
+            if document and document.get("kind") == "EnvoyFilter" and document.get("metadata", {}).get("name") == name:
+                for patch in document["spec"]["configPatches"]:
+                    config = patch.get("patch", {}).get("value", {}).get("typed_config", {})
+                    if config.get("inline_code"):
+                        return config["inline_code"]
+        raise AssertionError(f"rendered EnvoyFilter {name} has no Lua code")
 
-        self.assertIn("/healthz", exact_paths)
-        self.assertIn("/readyz", exact_paths)
-        self.assertNotIn("/healthz", path_prefixes)
-        self.assertNotIn("/readyz", path_prefixes)
-        self.assertIn(
-            "for _, exact_path in ipairs(EXEMPT_EXACT_PATHS) do\n"
-            "                  if path == exact_path then return true end",
-            self.source,
-        )
-        self.assertIn(
-            'return path == prefix or path:sub(1, #prefix + 1) == prefix .. "/"',
-            self.source,
-        )
-        self.assertIn(
-            "for _, prefix in ipairs(EXEMPT_PATH_PREFIXES) do\n"
-            "                  if has_path_segment_prefix(path, prefix) then return true end",
-            self.source,
-        )
+    @staticmethod
+    def _header_fixture(path, host="demo-11111111-1111-1111-1111-111111111111.apps.example.com"):
+        return f'''
+function header_fixture()
+  local values = {{
+    [":path"] = {json.dumps(path)}, [":method"] = "GET",
+    [":authority"] = {json.dumps(host)},
+    ["authorization"] = "Bearer native-token",
+    ["x-cetirun-owner-object-id"] = "spoofed",
+    ["x-cetirun-owner-tenant-id"] = "spoofed",
+    ["x-cetirun-portal-id-token"] = "spoofed-token",
+    ["cookie"] = "__Host-cetirun_oauth2=platform; app_session=keep",
+    ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
+  }}
+  local metadata = {{}}
+  function metadata:get(key)
+    return key == "cetirun" and metadata.cetirun or nil
+  end
+  function metadata:set(namespace, key, value)
+    metadata[namespace] = metadata[namespace] or {{}}
+    metadata[namespace][key] = value
+  end
+  local headers = {{}}
+  function headers:get(name) return values[name] end
+  function headers:remove(name)
+    values[name] = nil
+  end
+  function headers:replace(name, value) values[name] = value end
+  function headers:add(name, value)
+    values[name] = values[name] or {{}}
+    table.insert(values[name], value)
+  end
+  function headers:getNumValues(name)
+    return values[name] and #values[name] or 0
+  end
+  function headers:getAtIndex(name, index)
+    return values[name] and values[name][index + 1]
+  end
+  local stream, handle = {{}}, {{}}
+  function stream:dynamicMetadata() return metadata end
+  function handle:headers() return headers end
+  function handle:streamInfo() return stream end
+  function handle:respond(response_headers, body) values["response_status"] = response_headers[":status"] end
+  function handle:httpCall(cluster, request, body, timeout)
+    return {{[":status"] = "200",
+      ["x-cetirun-owner-tenant-id"] = "tenant-without-uuid",
+      ["x-cetirun-owner-object-id"] = "object-without-uuid",
+      ["x-cetirun-instance-name"] = "demo",
+      ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}}, ""
+  end
+  if security_request then security_request(handle) end
+  envoy_on_request(handle)
+  local cookie = values["cookie"] or ""
+  local auth = values["authorization"] or ""
+  local request_host = values["x-cetirun-request-host"] or ""
+  local request_path = values["x-cetirun-request-path"] or ""
+  return table.concat({{auth, cookie, request_host, request_path,
+    values["x-cetirun-owner-object-id"] or "", values["x-cetirun-portal-id-token"] or ""}}, "\\t")
+end
+'''
 
-        def is_exempt_path(path):
-            return path in exact_paths or any(
-                path == prefix or path.startswith(prefix + "/")
-                for prefix in path_prefixes
-            )
+    @staticmethod
+    def _yield_scope_fixture():
+        return r'''
+function yield_scope_fixture()
+  local values = { [":authority"] = "demo-11111111-1111-1111-1111-111111111111.apps.example.com",
+    [":method"] = "GET", [":path"] = "/desktop", ["cookie"] = "__Host-cetirun_instance=session" }
+  local metadata = {}
+  function metadata:get(name) return metadata[name] end
+  function metadata:set(namespace, name, value) metadata[namespace] = metadata[namespace] or {}; metadata[namespace][name] = value end
+  local stream = {}; function stream:dynamicMetadata() return metadata end
+  local current, response = nil, ""
+  local function make_headers(object)
+    function object:get(name) return values[name] end
+    function object:remove(name) if object.stale then error("header scope expired") end; values[name] = nil end
+    function object:replace(name, value) if object.stale then error("header scope expired") end; values[name] = value end
+    return object
+  end
+  local handle = {}
+  function handle:headers()
+    if not current or current.stale then current = make_headers({}) end
+    return current
+  end
+  function handle:streamInfo() return stream end
+  function handle:respond(headers, body) response = headers[":status"] or "" end
+  function handle:httpCall(cluster, request, body, timeout)
+    current.stale = true
+    return {[":status"] = "200", ["x-cetirun-owner-tenant-id"] = "tenant",
+      ["x-cetirun-owner-object-id"] = "object", ["x-cetirun-instance-name"] = "demo",
+      ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}, ""
+  end
+  envoy_on_request(handle)
+  return table.concat({response, values["x-cetirun-owner-object-id"] or "", values["cookie"] or ""}, "\t")
+end
+'''
 
-        cases = {
-            "/healthz": True,
-            "/readyz": True,
-            "/healthz/live": False,
-            "/readyz/live": False,
-            "/healthz-demo/term/": False,
-            "/readyz-demo/term/": False,
-            "/connections": True,
-            "/connections/": True,
-            "/connections/term/": False,
-            "/connections/desktop/": False,
-            "/connections/cetirun-auth/status": False,
-            "/connections/api/": False,
-            "/connections-demo/term/": False,
-            "/connectionsdemo": False,
-            "/ui/connections/": False,
-            "/usage": True,
-            "/usage/": True,
-            "/usage/term/": False,
-            "/usage/desktop/": False,
-            "/usage/cetirun-auth/status": False,
-            "/usage-demo/term/": False,
-            "/usagedemo": False,
-            "/ui/usage/": False,
-            "/admin": True,
-            "/admin/users": True,
-            "/admin-tools/term/": False,
-            "/api/v1/instance": True,
-            "/api-demo/term/": False,
-        }
-        for path, expected in cases.items():
-            with self.subTest(path=path):
-                self.assertEqual(is_exempt_path(path), expected)
+    @staticmethod
+    def _denied_response_fixture():
+        return r'''
+function denied_response_fixture()
+  local values = { [":authority"] = "demo-11111111-1111-1111-1111-111111111111.apps.example.com",
+    [":method"] = "GET", [":path"] = "/desktop", ["cookie"] = "__Host-cetirun_instance=session" }
+  local metadata = {}; function metadata:get(name) return metadata[name] end
+  function metadata:set(namespace, name, value) metadata[namespace] = metadata[namespace] or {}; metadata[namespace][name] = value end
+  local headers = {}; function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  function headers:add(name, value) values[name] = value end
+  function headers:getNumValues(name) return 0 end
+  function headers:getAtIndex(name, index) return nil end
+  local stream, handle = {}, {}; function stream:dynamicMetadata() return metadata end
+  function handle:headers() return headers end; function handle:streamInfo() return stream end
+  function handle:respond(response, body) values["response-status"] = response[":status"] end
+  function handle:httpCall(cluster, request, body, timeout) return {[":status"] = "403"}, "private" end
+  envoy_on_request(handle); envoy_on_response(handle)
+  return table.concat({values["response-status"] or "", values["cache-control"] or "", values["referrer-policy"] or ""}, "\t")
+end
+'''
 
-    def test_portal_spa_routes_are_exempt_and_reserved(self):
-        # A new Portal page must not be interpreted as an Agent name after
-        # sign-in, or be shadowed by an Agent created with the same bare name.
-        root = TEMPLATE.parents[4]
-        app = (root / "app/cetirun-portal/web/src/App.tsx").read_text()
-        handler = (root / "app/cetirun-portal/internal/handler/instance.go").read_text()
-        reserved_block = re.search(
-            r"var reservedInstanceNames = map\[string\]struct\{\}\{(.*?)\n\}",
-            handler,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(reserved_block)
-        reserved = set(re.findall(r'"([^"/]+)":', reserved_block.group(1)))
-        exemptions = self._lua_string_list("EXEMPT_PATH_PREFIXES") + self._lua_string_list("EXEMPT_EXACT_PATHS")
-        routes = set(re.findall(r'path="/([^/":]+)', app))
-        self.assertIn("connections", routes)
-        self.assertIn("usage", routes)
-        for route in routes:
-            with self.subTest(route=route):
-                self.assertIn("/" + route, exemptions)
-                self.assertIn(route, reserved)
+    @staticmethod
+    def _instance_auth_fixture():
+        """Exercise the rendered request filter with a controllable Portal mock."""
+        return r'''
+function instance_auth_fixture(kind)
+  local instance_name = kind == "long-name" and "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" or "demo"
+  local host_name = instance_name:sub(1, 26):gsub("-+$", "")
+  local host = host_name .. "-11111111-1111-1111-1111-111111111111.apps.example.com"
+  local method = kind == "post" and "POST" or "GET"
+  local path = kind == "bootstrap" and "/_cetirun/auth/start" or "/desktop?x=1"
+  if kind == "post" then path = "/desktop" end
+  if kind == "bootstrap-post" then method = "POST"; path = "/_cetirun/auth/start" end
+  local values = {
+    [":authority"] = host, [":method"] = method, [":path"] = path,
+    ["cookie"] = "__Host-cetirun_instance=session; __Host-cetirun_family=family; _cetirun_oauth2=must-not-forward",
+    ["authorization"] = "Bearer native-token", ["origin"] = "https://" .. host,
+    ["sec-fetch-site"] = "same-origin", ["sec-fetch-mode"] = "navigate",
+    ["sec-fetch-dest"] = "document", ["upgrade"] = "websocket",
+    ["x-cetirun-owner-object-id"] = "spoofed",
+    ["x-cetirun-owner-tenant-id"] = "spoofed",
+  }
+  local metadata = {}
+  function metadata:get(name) return metadata[name] end
+  function metadata:set(namespace, name, value)
+    metadata[namespace] = metadata[namespace] or {}; metadata[namespace][name] = value
+  end
+  local headers = {}
+  function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  local stream, handle, call = {}, {}, {}
+  function stream:dynamicMetadata() return metadata end
+  function handle:headers() return headers end
+  function handle:streamInfo() return stream end
+  function handle:respond(response, body)
+    call.status = response[":status"] or ""; call.location = response["location"] or ""
+    call.cache = response["cache-control"] or ""; call.referrer = response["referrer-policy"] or ""
+  end
+  function handle:httpCall(cluster, request, body, timeout)
+    call.cluster = cluster; call.timeout = tostring(timeout or "")
+    call.path = request[":path"] or ""; call.authority = request[":authority"] or ""
+    call.cookie = request["cookie"] or ""; call.authorization = request["authorization"] or ""
+    call.request_host = request["x-cetirun-request-host"] or ""
+    call.request_path = request["x-cetirun-request-path"] or ""
+    call.request_method = request["x-cetirun-request-method"] or ""
+    call.origin = request["origin"] or ""; call.fetch = request["sec-fetch-mode"] or ""
+    if kind == "exception" then error("private backend detail") end
+    if kind == "timeout" then return nil, "private backend detail" end
+    if kind == "missing" then return {[":status"] = "200"}, "" end
+    if kind == "alias" or kind == "alias-empty" or kind == "tenant-only" or kind == "object-only" then
+      local response = {[":status"] = "200", ["x-cetirun-instance-name"] = instance_name,
+        ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}
+      if kind == "alias-empty" then
+        response["x-cetirun-owner-tenant-id"] = ""; response["x-cetirun-owner-object-id"] = ""
+      elseif kind == "tenant-only" then response["x-cetirun-owner-tenant-id"] = "tenant"
+      elseif kind == "object-only" then response["x-cetirun-owner-object-id"] = "object" end
+      return response, ""
+    end
+    if kind == "wrong-uid" then
+      return {[":status"] = "200", ["x-cetirun-owner-tenant-id"] = "tenant",
+        ["x-cetirun-owner-object-id"] = "object", ["x-cetirun-instance-name"] = instance_name,
+        ["x-cetirun-instance-uid"] = "22222222-2222-2222-2222-222222222222"}, ""
+    end
+    if kind == "unknown" then return {[":status"] = "201"}, "" end
+    if kind == "redirect-good" then
+      return {[":status"] = "302", ["location"] = "https://" .. host .. "/_cetirun/auth/start?return=%2Fdesktop"}, ""
+    end
+    if kind == "redirect-bad" then
+      return {[":status"] = "302", ["location"] = "https://attacker.example/collect"}, ""
+    end
+    return {[":status"] = "200", ["x-cetirun-owner-tenant-id"] = "tenant-not-uuid",
+      ["x-cetirun-owner-object-id"] = "object-not-uuid", ["x-cetirun-instance-name"] = instance_name,
+      ["x-cetirun-instance-uid"] = "11111111-1111-1111-1111-111111111111"}, ""
+  end
+  envoy_on_request(handle)
+  if kind == "alias" or kind == "alias-empty" then
+    return table.concat({call.status or "", values["x-cetirun-owner-tenant-id"] or "",
+      values["x-cetirun-owner-object-id"] or "", values["x-cetirun-instance-name"] or "",
+      values["x-cetirun-instance-uid"] or ""}, "\t")
+  end
+  return table.concat({call.cluster or "", call.path or "", call.authority or "", call.timeout or "",
+    call.cookie or "", call.authorization or "", call.request_host or "", call.request_path or "",
+    call.request_method or "", call.origin or "", call.fetch or "", call.status or "", call.location or "",
+    call.cache or "", call.referrer or "", values["x-cetirun-owner-object-id"] or ""}, "\t")
+end
+'''
 
-    def test_portal_sign_in_cookies_never_reach_agents(self):
-        # OAuth2 Proxy names a CSRF cookie per sign-in when
-        # --cookie-csrf-per-request is on: <session cookie>_<8 characters of
-        # the state hash>_csrf, or <session cookie>_csrf otherwise.
-        for line in (
-            'return name == PORTAL_COOKIE_NAME or',
-            'name:match("^" .. PORTAL_COOKIE_NAME .. "_%d+$") ~= nil or',
-            'name:match("^" .. PORTAL_COOKIE_NAME .. "_[%w_%-]*csrf$") ~= nil',
-        ):
-            with self.subTest(line=line):
-                self.assertIn(line, self.source)
+    def _run_instance_auth_fixture(self, kind, *extra):
+        rendered = self.render(*extra)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        security = self._inline_lua(rendered.stdout, "cetirun-security-headers")
+        alias = self._inline_lua(rendered.stdout, "cetirun-ownership-check")
+        return self._call_rendered_lua(
+            security + "\nsecurity_request = envoy_on_request\n" + alias + self._instance_auth_fixture(),
+            "instance_auth_fixture", kind,
+        ).split("\t")
 
-        # The Lua patterns above, as Python regular expressions.
-        def is_portal_cookie_name(name):
-            return (
-                name == "_cetirun_oauth2"
-                or re.fullmatch(r"_cetirun_oauth2_\d+", name) is not None
-                or re.fullmatch(r"_cetirun_oauth2_[A-Za-z0-9_-]*csrf", name) is not None
-            )
+    @staticmethod
+    def _response_fixture(path, method="GET", host="demo-11111111-1111-1111-1111-111111111111.apps.example.com"):
+        return f'''
+function response_fixture()
+  local values = {{
+    ["set-cookie"] = {{"__Host-cetirun_oauth2=bad; Path=/", "app_session=ok; Path=/", "other=x; Domain=apps.example.com"}},
+  }}
+  local metadata = {{cetirun = {{path = {json.dumps(path)}, method = {json.dumps(method)}, host = {json.dumps(host)}}}}}
+  function metadata:get(key) return metadata[key] end
+  local headers = {{}}
+  function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  function headers:add(name, value) values[name] = values[name] or {{}}; table.insert(values[name], value) end
+  function headers:getNumValues(name) return values[name] and #values[name] or 0 end
+  function headers:getAtIndex(name, index) return values[name] and values[name][index + 1] end
+  local stream = {{}}
+  function stream:dynamicMetadata() return metadata end
+  local handle = {{}}
+  function handle:headers() return headers end
+  function handle:streamInfo() return stream end
+  envoy_on_response(handle)
+  local cookies = values["set-cookie"] or {{}}
+  return table.concat(cookies, "\\t") .. "\\n" .. (values["cache-control"] or "") .. "\\n" .. (values["referrer-policy"] or "")
+end
+'''
 
-        cases = {
-            "_cetirun_oauth2": True,
-            "_cetirun_oauth2_0": True,
-            "_cetirun_oauth2_12": True,
-            "_cetirun_oauth2_csrf": True,
-            "_cetirun_oauth2_D2Wd31uG_csrf": True,
-            "_cetirun_oauth2_-j84Ob9O_csrf": True,
-            "_cetirun_oauth2_6Ys_ZHE7_csrf": True,
-            "_cetirun_oauth2_csrf_extra": False,
-            "_cetirun_oauth2x": False,
-            "agent_session": False,
-            "openclaw_csrf": False,
-        }
-        for name, expected in cases.items():
-            with self.subTest(name=name):
-                self.assertEqual(is_portal_cookie_name(name), expected)
+    @staticmethod
+    def render(*extra):
+        return subprocess.run([
+            "helm", "template", "cetirun-istio", str(CHART), "--namespace", "cetirun-istio",
+            "--set-string", "clientId=lint-client", "--set-string", "tenantId=lint-tenant",
+            "--set-string", "allowedGroups=lint-group", "--set-string", "cookieSecret=0123456789abcdef0123456789abcdef",
+            "--set-string", "oauth2Proxy.sessionStore.redis.existingSecret=synthetic",
+            "--set-string", "portalAuth.mtls.serverIdentity=spiffe://cluster.local/ns/synthetic/sa/portal", *extra,
+        ], text=True, capture_output=True, env={**os.environ, "KUBECONFIG": os.devnull}, timeout=30)
 
-    def test_instance_branch_preserves_ownership_and_credential_isolation(self):
-        token_removal = self.source.index(
-            'request_handle:headers():remove("x-cetirun-portal-id-token")'
-        )
-        exempt_branch = self.source.index(
-            "if is_exempt(path_only, authority) then", token_removal
-        )
-        instance_branch = self.source.index(
-            "-- Native agent UIs are namespaced", exempt_branch
-        )
-        ownership_check = self.source.index(
-            "request_handle:httpCall(", instance_branch
-        )
-        fail_closed = self.source.index(
-            'if status ~= "200" then', ownership_check
-        )
-        cookie_removal = self.source.index(
-            "strip_portal_session_cookie(request_handle)", fail_closed
-        )
-        native_api_auth = self.source.index(
-            "forward_native_agent_api_key(request_handle, path_only, authority)", cookie_removal
-        )
+    def test_uid_host_classifier_rejects_wrong_host_shape(self):
+        self.assertIn("local INSTANCE_DOMAIN_SUFFIX", ALIAS)
+        self.assertRegex(ALIAS, r'instance:match\("\^\[a-z0-9\]')
+        self.assertIn('host ~= PORTAL_DOMAIN and not instance_host(authority)', ALIAS)
+        self.assertIn('Forbidden: invalid instance host', ALIAS)
 
-        self.assertLess(token_removal, exempt_branch)
-        self.assertLess(exempt_branch, instance_branch)
-        self.assertLess(instance_branch, ownership_check)
-        self.assertLess(ownership_check, fail_closed)
-        self.assertLess(fail_closed, cookie_removal)
-        self.assertLess(cookie_removal, native_api_auth)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_legacy_portal_redirect_is_exact_and_drops_callback_data(self):
+        rendered = self.render("--set-string", "legacyPortalDomain=old.example.com")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        objects = [o for o in yaml.safe_load_all(rendered.stdout) if o]
+        gateway = next(o for o in objects if o["kind"] == "Gateway")
+        self.assertEqual(gateway["spec"]["servers"][0]["hosts"], ["example.com", "old.example.com"])
+        policy = next(o for o in objects if o["metadata"]["name"] == "cetirun-auth-portal")
+        self.assertEqual(policy["spec"]["rules"][0]["to"][0]["operation"]["hosts"], ["example.com"])
+        script = self._inline_lua(rendered.stdout, "cetirun-ownership-check")
+        script += '''
+function redirect_fixture(authority)
+  local values = {[":authority"] = authority, [":method"] = "POST",
+    [":path"] = "/oauth2/callback?code=secret&rd=https://attacker.example",
+    ["authorization"] = "Bearer synthetic", ["cookie"] = "synthetic=session"}
+  local headers, handle, response = {}, {}, {}
+  function headers:get(name) return values[name] end
+  function headers:remove(name) values[name] = nil end
+  function headers:replace(name, value) values[name] = value end
+  function handle:headers() return headers end
+  function handle:respond(h, body) response = h; response.body = body end
+  envoy_on_request(handle)
+  return table.concat({response[":status"] or "", response.location or "",
+    response["cache-control"] or "", response.body or ""}, "\\t")
+end
+'''
+        for authority in ("old.example.com", "OLD.EXAMPLE.COM:443", "old.example.com."):
+            with self.subTest(authority=authority):
+                result = self._call_rendered_lua(script, "redirect_fixture", authority).split("\t")
+                self.assertEqual(result, ["301", "https://example.com/", "no-store", ""])
+        for authority in ("old.example.com.attacker.example", "other.example.com", "old@example.com"):
+            with self.subTest(authority=authority):
+                self.assertTrue(self._call_rendered_lua(script, "redirect_fixture", authority).startswith("403\t"))
 
-    @unittest.skipUnless(shutil.which("helm") and LUA_LIBRARY, "requires Helm and liblua5.4")
-    def test_rendered_ownership_lua_forwards_only_the_ext_auth_id_token(self):
-        script = self._render_ownership_lua(*MTLS_VALUES)
-        self.assertIn("function trusted_portal_identity_token(value)", script)
-        self.assertIn(
-            'internal_auth_headers["x-cetirun-portal-id-token"] = identity_token',
-            script,
-        )
-        self.assertNotIn('["authorization"] = identity_token', script)
-        for value, expected in (
-            ("Bearer validated-id-token", "Bearer validated-id-token"),
-            ("bearer validated-id-token", None),
-            ("Basic client-credential", None),
-            ("", None),
-            (None, None),
-        ):
+    def test_legacy_portal_cannot_claim_instance_or_malformed_hosts(self):
+        for value in ("example.com", "apps.example.com", "demo.apps.example.com",
+                      "*.example.com", "Old.example.com", "192.0.2.1", "old.example.com:443"):
             with self.subTest(value=value):
-                self.assertEqual(
-                    self._call_rendered_lua(script, "trusted_portal_identity_token", value),
-                    expected,
-                )
+                result = self.render("--set-string", "legacyPortalDomain=" + value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("legacyPortalDomain", result.stderr)
 
-    @unittest.skipUnless(shutil.which("helm") and LUA_LIBRARY, "requires Helm and liblua5.4")
-    def test_rendered_ownership_lua_keeps_id_tokens_out_of_agent_requests_and_denials(self):
-        plaintext_script = self._render_ownership_lua("--set", "portalAuth.mtls.enabled=false") + LUA_GATEWAY_FIXTURE
-        plaintext_owned = self._call_rendered_lua(plaintext_script, "gateway_fixture", "owned").split("\t")
-        self.assertEqual(plaintext_owned, [
-            "portal_auth_cluster", "", "5000", "", "",
-            "metadata-read", "Bearer agent-token", "agent_session=agent", "", "", "",
-        ])
+    def test_only_exact_get_auth_paths_bypass_instance_auth(self):
+        self.assertIn('path == "/_cetirun/auth/start"', ALIAS)
+        self.assertIn('path == "/_cetirun/auth/callback"', ALIAS)
+        self.assertIn(') and method == "GET")', ALIAS)
+        self.assertNotIn('instance-auth/logout" and method == "POST"', ALIAS)
+        rendered = self.render().stdout
+        self.assertNotIn("name: cetirun-auth-instance", rendered)
+        portal = next(o for o in yaml.safe_load_all(rendered)
+                      if o and o.get("metadata", {}).get("name") == "cetirun-auth-portal")
+        self.assertEqual(portal["spec"]["provider"]["name"], "oauth2-proxy")
 
-        script = self._render_ownership_lua(*MTLS_VALUES) + LUA_GATEWAY_FIXTURE
-
-        owned = self._call_rendered_lua(script, "gateway_fixture", "owned").split("\t")
-        self.assertEqual(owned, [
-            "portal_auth_mtls_cluster", "Bearer verified-id-token", "5000", "", "",
-            "metadata-read", "Bearer agent-token", "agent_session=agent", "",
-            "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
-        ])
-
-        denied = self._call_rendered_lua(script, "gateway_fixture", "denied").split("\t")
-        self.assertEqual(denied[0:3], ["portal_auth_mtls_cluster", "Bearer verified-id-token", "5000"])
-        self.assertEqual(denied[3], "403")
-        self.assertNotIn("verified-id-token", denied[4])
-        self.assertNotIn("client-supplied-token", denied[4])
-        self.assertEqual(denied[5], "")
-
-        missing_identity = self._call_rendered_lua(script, "gateway_fixture", "missing-identity").split("\t")
-        self.assertEqual(missing_identity[0], "")
-        self.assertEqual(missing_identity[3:6], ["403", "Forbidden: no identity", ""])
-
-    @unittest.skipUnless(shutil.which("helm") and LUA_LIBRARY, "requires Helm and liblua5.4")
-    def test_owner_headers_cannot_be_supplied_by_clients_or_plaintext_auth(self):
-        for args in (("--set", "portalAuth.mtls.enabled=false"), MTLS_VALUES):
-            script = self._render_ownership_lua(*args) + LUA_GATEWAY_FIXTURE
-            for kind in ("denied", "status-200", "missing-identity", "portal"):
-                with self.subTest(args=args, kind=kind):
-                    result = self._call_rendered_lua(script, "gateway_fixture", kind).split("\t")
-                    self.assertEqual(result[9:], ["", ""])
-
-    @unittest.skipUnless(shutil.which("helm") and LUA_LIBRARY, "requires Helm and liblua5.4")
-    def test_auth_failures_are_safe_and_distinct_from_service_failures(self):
-        for mtls, args in ((False, ("--set", "portalAuth.mtls.enabled=false")), (True, MTLS_VALUES)):
-            script = self._render_ownership_lua(*args) + LUA_GATEWAY_FIXTURE
-            for kind, status, body in (
-                *[("status-" + code, "403", "Forbidden: access denied") for code in ("401", "403", "404")],
-                *[("status-" + code, "503", "Agent access verification is temporarily unavailable")
-                  for code in ("400", "429", "500", "502", "503", "504", "302", "204", "invalid")],
-                ("timeout", "503", "Agent access verification is temporarily unavailable"),
-                ("missing-status", "503", "Agent access verification is temporarily unavailable"),
-            ):
-                with self.subTest(mtls=mtls, kind=kind):
-                    result = self._call_rendered_lua(script, "gateway_fixture", kind).split("\t")
-                    self.assertEqual(result[3:6], [status, body, ""])
-                    for private in ("owner@example.com", "cetiadmin", "private backend detail", "verified-id-token"):
-                        self.assertNotIn(private, result[4])
-
-    @unittest.skipUnless(shutil.which("helm"), "requires Helm")
-    def test_mtls_ownership_cluster_is_distinct_and_has_no_plaintext_fallback(self):
-        disabled = self._render_ownership_filter("--set", "portalAuth.mtls.enabled=false")
-        enabled = self._render_ownership_filter(*MTLS_VALUES)
-
-        def clusters(ownership_filter):
-            return {
-                value["name"]: value
-                for patch in ownership_filter["spec"]["configPatches"]
-                if (value := patch.get("patch", {}).get("value", {})).get("type") == "LOGICAL_DNS"
-            }
-
-        self.assertEqual(set(clusters(disabled)), {"portal_auth_cluster"})
-        enabled_clusters = clusters(enabled)
-        self.assertEqual(set(enabled_clusters), {"portal_auth_cluster", "portal_auth_mtls_cluster"})
-        mtls = enabled_clusters["portal_auth_mtls_cluster"]
-        self.assertEqual(mtls["transport_socket"]["name"], "envoy.transport_sockets.tls")
-        tls = mtls["transport_socket"]["typed_config"]
-        self.assertEqual(
-            tls["@type"],
-            "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
-        )
-        context = tls["common_tls_context"]
-        self.assertEqual(context["tls_params"], {
-            "tls_minimum_protocol_version": "TLSv1_2",
-            "tls_maximum_protocol_version": "TLSv1_3",
-        })
-        self.assertEqual(context["alpn_protocols"], ["istio-peer-exchange", "istio"])
-        self.assertEqual(context["tls_certificate_sds_secret_configs"][0]["name"], "default")
-        self.assertEqual(
-            context["combined_validation_context"]["validation_context_sds_secret_config"]["name"],
-            "ROOTCA",
-        )
-        self.assertEqual(
-            context["combined_validation_context"]["default_validation_context"]["match_subject_alt_names"],
-            [{"exact": "spiffe://cluster.local/ns/synthetic/sa/portal"}],
-        )
-        for sds in (
-            context["tls_certificate_sds_secret_configs"][0]["sds_config"],
-            context["combined_validation_context"]["validation_context_sds_secret_config"]["sds_config"],
+    def test_spoofed_identity_headers_are_stripped_before_ext_authz(self):
+        for header in (
+            "x-cetirun-owner-tenant-id", "x-cetirun-owner-object-id",
+            "x-cetirun-instance-name", "x-cetirun-instance-uid", "x-cetirun-portal-id-token",
         ):
-            source = sds["api_config_source"]
-            self.assertEqual(source["api_type"], "GRPC")
-            self.assertEqual(source["grpc_services"], [{"envoy_grpc": {"cluster_name": "sds-grpc"}}])
-            self.assertTrue(source["set_node_on_first_message_only"])
-            self.assertEqual(source["transport_api_version"], "V3")
-            self.assertEqual(sds["initial_fetch_timeout"], "0s")
-            self.assertEqual(sds["resource_api_version"], "V3")
-        self.assertEqual(
-            tls["sni"],
-            "outbound_.8081_._.cetirun-portal.cetirun-portal.svc.cluster.local",
-        )
-        self.assertNotIn("transport_socket_matches", mtls)
-        self.assertNotIn("raw_buffer", json.dumps(mtls))
+            self.assertIn(f'"{header}"', SECURITY)
+        self.assertIn('handle:headers():replace("x-cetirun-request-host", host)', SECURITY)
+        self.assertIn('handle:headers():replace("x-cetirun-request-path", path)', SECURITY)
 
-    @unittest.skipUnless(shutil.which("helm"), "requires Helm")
-    def test_mtls_ownership_requires_a_well_formed_server_identity(self):
-        missing = self._render_chart()
-        self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("portalAuth.mtls.serverIdentity is required", missing.stderr)
-        malformed = self._render_chart(
-            "--set", "portalAuth.mtls.enabled=true",
-            "--set-string", "portalAuth.mtls.serverIdentity=spiffe://cluster.local/not-an-identity",
-        )
-        self.assertNotEqual(malformed.returncode, 0)
-        self.assertIn("portalAuth.mtls.serverIdentity must be an exact SPIFFE URI", malformed.stderr)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_request_filters_strip_spoofed_headers_and_restore_native_credential(self):
+        rendered = self.render().stdout
+        security = self._inline_lua(rendered, "cetirun-security-headers")
+        alias = self._inline_lua(rendered, "cetirun-ownership-check")
+        result = self._call_rendered_lua(
+            security + "\nsecurity_request = envoy_on_request\n" + alias
+            + self._header_fixture("/desktop"), "header_fixture"
+        ).split("\t")
+        self.assertEqual(result[0], "Bearer native-token")
+        self.assertEqual(result[1], "app_session=keep")
+        self.assertEqual(result[2], "demo-11111111-1111-1111-1111-111111111111.apps.example.com")
+        self.assertEqual(result[3], "/desktop")
+        self.assertEqual(result[4:], ["object-without-uuid", ""])
 
-    def test_ownership_check_cannot_forward_or_trust_a_client_portal_token(self):
-        # A supplied purpose header is cleared before the non-exempt branch.
-        reset = self.source.index('request_handle:headers():remove("x-cetirun-portal-id-token")')
-        ownership_call = self.source.index("request_handle:httpCall(", reset)
-        self.assertLess(reset, ownership_call)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_sends_only_bound_metadata_and_cookies(self):
+        result = self._run_instance_auth_fixture("ok")
+        self.assertEqual(result[0:4], ["portal_auth_mtls_cluster", "/internal/instance-auth/check",
+                                       "cetirun-portal.cetirun-portal.svc.cluster.local", "1500"])
+        self.assertEqual(result[4], "__Host-cetirun_instance=session; __Host-cetirun_family=family")
+        self.assertEqual(result[5], "")  # Authorization is never sent to Portal Check.
+        self.assertEqual(result[6:11], [
+            "demo-11111111-1111-1111-1111-111111111111.apps.example.com",
+            "/desktop?x=1", "GET", "https://demo-11111111-1111-1111-1111-111111111111.apps.example.com", "navigate",
+        ])
+        self.assertEqual(result[11:], ["", "", "", "", "object-not-uuid"])
 
-        # Portal denial responds at the gateway. The ID token is then never
-        # routed to the Agent; successful requests remove it before routing.
-        denial = self.source.index('request_handle:respond({[":status"] = "403"}', ownership_call)
-        route_credentials = self.source.index(
-            "forward_native_agent_api_key(request_handle, path_only, authority)", denial
-        )
-        self.assertLess(ownership_call, denial)
-        self.assertLess(denial, route_credentials)
-        forward_helper = self.source[
-            self.source.index("function forward_native_agent_api_key"):self.source.index("function is_exempt")
-        ]
-        self.assertIn('local identity_token = headers:get("authorization")', forward_helper)
-        self.assertIn('headers:remove("authorization")', forward_helper)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_uses_canonical_truncated_long_name_for_host_binding(self):
+        result = self._run_instance_auth_fixture("long-name")
+        self.assertEqual(result[11], "")
+        self.assertEqual(result[6], "a" * 26 + "-11111111-1111-1111-1111-111111111111.apps.example.com")
 
-    def test_native_api_credentials_use_a_route_bound_header(self):
-        self.assertIn(
-            'local AGENT_API_KEY_HEADER = "x-cetirun-agent-api-key"', self.source
-        )
-        self.assertIn(
-            'path:match("^/ui/[^/]+/v1/models$") ~= nil', self.source
-        )
-        self.assertIn(
-            'path:match("^/ui/[^/]+/v1/chat/completions$") ~= nil', self.source
-        )
-        self.assertIn(
-            'return path == "/v1/models" or path == "/v1/chat/completions"',
-            self.source,
-        )
-        self.assertIn(
-            "if is_native_agent_api_path(path, authority) and valid_instance_key(api_key) then\n"
-            '                  headers:replace("authorization", "Bearer " .. api_key)',
-            self.source,
-        )
-        self.assertNotIn("CETIRUN_AUTH_KEY_HEADER", self.source)
-        self.assertNotIn("is_cetirun_auth_path", self.source)
-        self.assertEqual(
-            self.source.count(
-                'request_handle:headers():remove(AGENT_API_KEY_HEADER)'
-            ),
-            3,
-        )
-        self.assertIn(
-            'if not instance_name or instance_name == "" then\n'
-            '                  -- Do not let credentials reach a fallback route',
-            self.source,
-        )
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_rejects_bad_identity_and_backend_failures(self):
+        for kind in ("missing", "wrong-uid", "exception", "timeout", "unknown", "tenant-only", "object-only"):
+            with self.subTest(kind=kind):
+                result = self._run_instance_auth_fixture(kind)
+                self.assertEqual(result[11], "503")
+                self.assertEqual(result[15], "spoofed")
 
-    def test_native_ui_routes_restore_only_the_browser_authorization(self):
-        # The security headers filter runs before ext-auth and records the
-        # client's Authorization in dynamic metadata, never in a header.
-        self.assertIn("name: envoy.filters.http.ext_authz", self.security_headers)
-        self.assertIn("operation: INSERT_BEFORE", self.security_headers)
-        self.assertIn(
-            'local authorization = handle:headers():get("authorization")\n'
-            '                if authorization and authorization ~= "" then\n'
-            '                  handle:streamInfo():dynamicMetadata():set("cetirun", "client_authorization", authorization)',
-            self.security_headers,
-        )
-        self.assertNotIn("client_authorization", self.security_headers.split("function envoy_on_response")[1])
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_accepts_alias_ownership_and_removes_spoofed_entra_headers(self):
+        for kind in ("alias", "alias-empty"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self._run_instance_auth_fixture(kind),
+                                 ["", "", "", "demo", "11111111-1111-1111-1111-111111111111"])
 
-        # The ownership filter restores it only after the dedicated route
-        # credentials, only on owned /ui/<instance>/ routes of the Portal
-        # host other than the native Agent API, and never when OAuth2 Proxy
-        # accepted it as the identity.
-        self.assertIn(
-            '                  headers:replace("authorization", "Bearer " .. api_key)\n'
-            "                elseif is_native_ui_path(path, authority) and not is_native_agent_api_path(path, authority) then\n",
-            self.source,
-        )
-        self.assertIn(
-            "                  if client and not same_credential(client, identity_token) then\n"
-            '                    headers:replace("authorization", client)',
-            self.source,
-        )
-        self.assertIn(
-            "return request_host(authority) == PORTAL_DOMAIN and\n"
-            '                  path:match("^/ui/[^/]+/") ~= nil',
-            self.source,
-        )
-        identity = self.source.index('local identity_token = headers:get("authorization")')
-        removal = self.source.index('headers:remove("authorization")', identity)
-        restore = self.source.index('headers:replace("authorization", client)', removal)
-        self.assertLess(identity, removal)
-        self.assertLess(removal, restore)
-        self.assertEqual(self.source.count('headers:replace("authorization", client)'), 1)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_redirect_is_same_host_and_safe(self):
+        good = self._run_instance_auth_fixture("redirect-good")
+        self.assertEqual(good[11:15], ["302", good[12], "no-store", "no-referrer"])
+        self.assertTrue(good[12].startswith("https://demo-"))
+        bad = self._run_instance_auth_fixture("redirect-bad")
+        self.assertEqual(bad[11:15], ["503", "", "no-store", "no-referrer"])
 
-        # same_credential and bearer_token, as Python.
-        def bearer_token(value):
-            match = re.fullmatch(r"\s*[Bb][Ee][Aa][Rr][Ee][Rr]\s+(\S+)\s*", value or "")
-            return match.group(1) if match else None
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_mtls_disabled_fails_closed_and_bootstrap_is_get_only(self):
+        disabled = self._run_instance_auth_fixture("ok", "--set", "portalAuth.mtls.enabled=false")
+        self.assertEqual(disabled[11:15], ["503", "", "no-store", "no-referrer"])
+        self.assertEqual(disabled[0], "")
+        bootstrap = self._run_instance_auth_fixture("bootstrap")
+        self.assertEqual(bootstrap[11], "")
+        self.assertEqual(bootstrap[0], "")
+        post = self._run_instance_auth_fixture("bootstrap-post")
+        self.assertEqual(post[0], "portal_auth_mtls_cluster")
 
-        def same_credential(a, b):
-            if not a or not b:
-                return False
-            if a == b:
-                return True
-            token = bearer_token(a)
-            return token is not None and token == bearer_token(b)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_instance_auth_refreshes_headers_after_http_call_scope_yield(self):
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        script = self._inline_lua(rendered.stdout, "cetirun-ownership-check") + self._yield_scope_fixture()
+        result = self._call_rendered_lua(script, "yield_scope_fixture").split("\t")
+        self.assertEqual(result[0], "")
+        self.assertEqual(result[1], "object")
 
-        self.assertIn(
-            'return value:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(%S+)%s*$")',
-            self.source,
-        )
-        cases = {
-            ("Bearer agent-token", "Bearer id-token"): False,
-            ("Bearer id-token", "Bearer id-token"): True,
-            ("bearer id-token", "Bearer id-token"): True,
-            ("Basic dXNlcjpwYXNz", "Bearer id-token"): False,
-            (None, "Bearer id-token"): False,
-            ("Bearer agent-token", None): False,
-        }
-        for (client, identity), expected in cases.items():
-            with self.subTest(client=client, identity=identity):
-                self.assertEqual(same_credential(client, identity), expected)
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_denied_instance_response_keeps_no_store_and_no_referrer(self):
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        security = self._inline_lua(rendered.stdout, "cetirun-security-headers")
+        alias = self._inline_lua(rendered.stdout, "cetirun-ownership-check")
+        result = self._call_rendered_lua(
+            security + "\n" + alias + self._denied_response_fixture(),
+            "denied_response_fixture",
+        ).split("\t")
+        self.assertEqual(result, ["403", "no-store", "no-referrer"])
+
+    def test_all_set_cookie_values_are_filtered_and_normal_cookies_retained(self):
+        self.assertIn('getNumValues("set-cookie")', SECURITY)
+        self.assertIn('getAtIndex("set-cookie", index)', SECURITY)
+        self.assertIn('headers():add("set-cookie", value)', SECURITY)
+        self.assertIn('name:match("^__Host%-cetirun_")', SECURITY)
+        self.assertIn('name:match("^_cetirun_oauth2[_%-]")', SECURITY)
+        self.assertIn('lower:match(";%s*domain%s*=")', SECURITY)
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_response_filter_removes_platform_and_domain_cookies(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        result = self._call_rendered_lua(
+            script + self._response_fixture("/desktop"), "response_fixture"
+        ).split("\n")
+        self.assertEqual(result[0], "app_session=ok; Path=/")
+        self.assertEqual(result[1:], ["", "strict-origin-when-cross-origin"])
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_auth_callback_keeps_cookie_exchange_and_sets_no_store(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        result = self._call_rendered_lua(
+            script + self._response_fixture("/_cetirun/auth/callback?code=synthetic"),
+            "response_fixture",
+        ).split("\n")
+        self.assertIn("__Host-cetirun_oauth2=bad", result[0])
+        self.assertEqual(result[1:], ["no-store", "no-referrer"])
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_workload_responses_under_auth_prefix_still_filter_cookies(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        for path, method in (
+            ("/_cetirun/auth/other", "GET"),
+            ("/_cetirun/auth/callback/extra", "GET"),
+            ("/_cetirun/auth/start", "POST"),
+            ("/_cetirun/auth/callback?code=synthetic", "POST"),
+            ("/_cetirun/auth/callback", "HEAD"),
+        ):
+            with self.subTest(path=path, method=method):
+                result = self._call_rendered_lua(
+                    script + self._response_fixture(path, method), "response_fixture"
+                ).split("\n")
+                self.assertEqual(result[0], "app_session=ok; Path=/")
+
+    @unittest.skipUnless(LUA_LIBRARY, "requires liblua5.4")
+    def test_response_filter_recognizes_gateway_host_spellings(self):
+        script = self._inline_lua(self.render().stdout, "cetirun-security-headers")
+        host = "demo-11111111-1111-1111-1111-111111111111.apps.example.com"
+        for suffix in ("", ":443", ".", ".:443"):
+            with self.subTest(suffix=suffix):
+                result = self._call_rendered_lua(
+                    script + self._response_fixture("/desktop", host=host.upper() + suffix),
+                    "response_fixture",
+                ).split("\n")
+                self.assertEqual(result[0], "app_session=ok; Path=/")
+
+    def test_callback_security_headers_and_application_csp_intersection(self):
+        self.assertIn('handle:headers():replace("cache-control", "no-store")', SECURITY)
+        self.assertIn('handle:headers():replace("referrer-policy", "no-referrer")', SECURITY)
+        self.assertIn('headers():add("content-security-policy", "frame-ancestors \'none\'")', SECURITY)
+        self.assertIn('local is_instance_host', SECURITY)
+
+    def test_native_authorization_is_restored_from_pre_auth_metadata(self):
+        self.assertIn('local client = client_authorization(request_handle)', ALIAS)
+        self.assertIn('headers:replace("authorization", client)', ALIAS)
+        self.assertIn('return instance_host(authority) and', ALIAS)
+        self.assertIn('headers:remove("authorization")', ALIAS)
+
+    def test_instance_auth_provider_and_mtls_san_render(self):
+        rendered = self.render().stdout
+        destination = next(o for o in yaml.safe_load_all(rendered)
+                           if o and o.get("kind") == "DestinationRule")
+        tls = destination["spec"]["trafficPolicy"]["portLevelSettings"][0]["tls"]
+        self.assertEqual(tls["mode"], "ISTIO_MUTUAL")
+        self.assertEqual(tls["subjectAltNames"], ["spiffe://cluster.local/ns/synthetic/sa/portal"])
+        self.assertNotIn("metadata:\n  name: cetirun-instance-auth\n", rendered)
+        self.assertIn("name: oauth2-proxy", rendered)
+        self.assertIn('local PORTAL_AUTH_CLUSTER = "portal_auth_mtls_cluster"', rendered)
+        self.assertIn('request_handle:httpCall(PORTAL_AUTH_CLUSTER', rendered)
+
+    def test_instance_stream_duration_is_route_scoped(self):
+        rendered = self.render().stdout
+        for route in (
+            "cetirun-instance-openclaw-ws", "cetirun-instance-terminal",
+            "cetirun-instance-desktop", "cetirun-instance-hermes-api",
+            "cetirun-instance-root",
+        ):
+            self.assertIn(f'name: "{route}"', rendered)
+        self.assertIn("applyTo: HTTP_ROUTE", STREAM_DURATION)
+        self.assertIn("route:\n            max_stream_duration:\n              max_stream_duration: 300s", STREAM_DURATION)
+        self.assertNotIn("applyTo: NETWORK_FILTER", STREAM_DURATION)
+        self.assertNotIn("http_connection_manager", STREAM_DURATION)
+        self.assertNotIn("portal", STREAM_DURATION.lower())
 
 
 if __name__ == "__main__":

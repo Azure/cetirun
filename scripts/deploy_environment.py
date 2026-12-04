@@ -33,7 +33,7 @@ except ImportError:  # Direct script invocation.
     import deployment_artifacts as artifacts
 
 
-CONFIG_KEYS = {"target", "release", "domain", "identityRealm", "ownerAlias", "identity",
+CONFIG_KEYS = {"target", "release", "domain", "legacyPortalDomain", "identityRealm", "ownerAlias", "identity",
                "istio", "broker", "platform", "portal", "sharedSkills", "skillMarketplace",
                "observability", "modelRouting", "publicTLS", "auxiliaryManifestReceipts"}
 PRESERVED = ("agents.cetirun.microsoft.com", "teams.cetirun.microsoft.com",

@@ -22,11 +22,13 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/copilot"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/instanceauth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 )
 
 // validInstanceNameSuffix matches a valid user-supplied instance name suffix:
@@ -110,6 +112,8 @@ type InstanceResponse struct {
 	Phase                       string                      `json:"phase"`
 	AccessURL                   string                      `json:"accessUrl,omitempty"` // Access URL (token is returned separately via GatewayToken)
 	WebUIURL                    string                      `json:"webUIUrl,omitempty"`
+	TerminalURL                 string                      `json:"terminalUrl,omitempty"`
+	DesktopURL                  string                      `json:"desktopUrl,omitempty"`
 	GatewayToken                string                      `json:"gatewayToken,omitempty"`     // Separate gateway token for display, when available
 	APIServerKey                string                      `json:"apiServerKey,omitempty"`     // Hermes API server key for display, when available
 	TailscaleAuthKey            string                      `json:"tailscaleAuthKey,omitempty"` // Tailscale auth key for display, when available
@@ -199,8 +203,15 @@ type PodStatus struct {
 
 // InstanceHandler handles /api/v1/instance requests.
 type InstanceHandler struct {
-	Kube   *kube.Client
-	Config config.Config
+	Kube         *kube.Client
+	Config       config.Config
+	InstanceAuth *instanceauth.Service
+	// InstanceAuthLookup is the watch-backed view used only by browser
+	// authorization. Other operations retain their direct Kubernetes reads.
+	InstanceAuthLookup interface {
+		ListAllInstances(context.Context) ([]cetirunv1alpha1.Agent, error)
+		GetInstanceByName(context.Context, string) (*cetirunv1alpha1.Agent, error)
+	}
 	// VerifyInternalIdentity verifies the Portal-only ID token that the
 	// gateway forwards to the internal ownership endpoint. It is intentionally
 	// a function, rather than an interface containing a typed nil pointer, so
@@ -825,7 +836,7 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 		resp.UpgradeAvailable = true
 	}
 
-	// Get gateway token and access URL for Ready or Provisioning instances.
+	// Get native credentials for Ready or Provisioning instances.
 	// The operator records the Agent's namespace once it has created it; until
 	// then there are no Secrets to read.
 	if instance.Spec.Agent.Type != cetirunv1alpha1.AgentTypeCustom &&
@@ -836,11 +847,8 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 		if err != nil {
 			// Log error but don't block the response
 			slog.Warn("Failed to get gateway token", "alias", instance.Spec.User.Alias, "error", err)
-			// Return original URL without token if token fetch fails
-			resp.AccessURL = instance.Status.AccessURL
 		} else {
 			resp.GatewayToken = token
-			resp.AccessURL = instance.Status.AccessURL
 		}
 		if instance.Spec.Agent.Type == cetirunv1alpha1.AgentTypeHermes {
 			apiServerKey, err := h.Kube.GetAPIServerKey(ctx, ns, instance.Spec.GatewayTokenSecretRef)
@@ -866,23 +874,22 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 				resp.TailscaleAuthKey = tsKey
 			}
 		}
-	} else if instance.Spec.Agent.Type != cetirunv1alpha1.AgentTypeCustom {
-		// For other states, and before the namespace is recorded, return the
-		// original URL (without token)
-		resp.AccessURL = instance.Status.AccessURL
 	}
-	if instance.Spec.Agent.Type == cetirunv1alpha1.AgentTypeCustom &&
-		(instance.Status.Phase == "Ready" || instance.Status.Phase == "Provisioning") {
-		for _, condition := range instance.Status.Conditions {
-			if condition.Type == cetirunv1alpha1.ConditionIngressReady && condition.Status == metav1.ConditionTrue {
-				if instance.Spec.Agent.WebUI {
-					resp.WebUIURL = instance.Status.AccessURL
-				}
-				service := customAccessService(instance.Status.Conditions, !instance.Spec.Agent.WebUI)
-				if domain, err := h.Kube.GetOperatorDomainSuffix(ctx); err == nil && service != "" {
-					resp.AccessURL = fmt.Sprintf("https://%s/%s/%s/", domain, instance.Name, service)
-				}
-				break
+	// Generate all browser endpoints from the current immutable identity. A stale
+	// status URL or caller-supplied hostname never selects the destination.
+	resp.AccessURL, resp.WebUIURL = "", ""
+	if (instance.Status.Phase == "Ready" || instance.Status.Phase == "Provisioning") && instance.DeletionTimestamp.IsZero() && !instance.Spec.Suspended && meta.IsStatusConditionTrue(instance.Status.Conditions, cetirunv1alpha1.ConditionIngressReady) {
+		origin, err := browserorigin.Origin(instance.Name, string(instance.UID), h.Config.InstanceDomainSuffix)
+		if err == nil {
+			resp.AccessURL = origin + "/"
+			if instance.Spec.Agent.Type != cetirunv1alpha1.AgentTypeCustom || instance.Spec.Agent.WebUI {
+				resp.WebUIURL = origin + "/"
+			}
+			if instance.Spec.Agent.Type != cetirunv1alpha1.AgentTypeCustom || meta.IsStatusConditionTrue(instance.Status.Conditions, cetirunv1alpha1.ConditionTerminalConfigured) {
+				resp.TerminalURL = origin + "/term/"
+			}
+			if instance.Spec.Agent.Type != cetirunv1alpha1.AgentTypeCustom || meta.IsStatusConditionTrue(instance.Status.Conditions, cetirunv1alpha1.ConditionDesktopConfigured) {
+				resp.DesktopURL = origin + "/desktop/"
 			}
 		}
 	}
@@ -897,26 +904,6 @@ func (h *InstanceHandler) toInstanceResponse(ctx context.Context, instance *ceti
 	resp.AIGateway = aiGatewayResponse(instance)
 
 	return resp, nil
-}
-
-func customAccessService(conditions []metav1.Condition, legacyDesktop bool) string {
-	desktop, terminal := legacyDesktop, false
-	for _, condition := range conditions {
-		switch condition.Type {
-		case cetirunv1alpha1.ConditionDesktopConfigured:
-			desktop = condition.Status == metav1.ConditionTrue
-		case cetirunv1alpha1.ConditionTerminalConfigured:
-			terminal = condition.Status == metav1.ConditionTrue
-		}
-	}
-	if desktop {
-		// Older operators report only IngressReady for their desktop route.
-		return "desktop"
-	}
-	if terminal {
-		return "term"
-	}
-	return ""
 }
 
 // GetInstanceStatus handles GET /api/v1/instance/status.

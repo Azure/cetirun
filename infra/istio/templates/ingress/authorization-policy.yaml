@@ -2,7 +2,7 @@
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
-  name: cetirun-auth-wildcard
+  name: cetirun-auth-portal
   namespace: {{ .Values.gateway.namespace }}
   labels:
     {{- include "cetirun-istio.labels" . | nindent 4 }}
@@ -14,19 +14,7 @@ spec:
   provider:
     name: oauth2-proxy
   rules:
-    # Subdomain hosts authenticate unless explicitly exempted.
-    - to:
-        - operation:
-            ports: ["443"]
-            hosts:
-              - "*.{{ .Values.domain }}"
-            {{- if .Values.authPolicy.authExemptPrefixes }}
-            notHosts:
-            {{- range .Values.authPolicy.authExemptPrefixes }}
-              - "{{ . }}.{{ $.Values.domain }}"
-            {{- end }}
-            {{- end }}
-    # Apex traffic authenticates except health, sign-in, and configured callbacks.
+    # Portal traffic authenticates except health, sign-in, and configured callbacks.
     - to:
         - operation:
             ports: ["443"]
@@ -34,6 +22,7 @@ spec:
               - "{{ .Values.domain }}"
             notPaths:
               - "/oauth2/*"
+              - "/oauth2/sign_out"
               - "/healthz"
               - "/readyz"
               {{- range .Values.authPolicy.apexPostBypassPaths }}

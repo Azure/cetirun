@@ -23,8 +23,9 @@ import (
 // VerifiedIdentity is the immutable tenant/user identity taken from a signed
 // Entra ID token. It is intentionally separate from display headers.
 type VerifiedIdentity struct {
-	TenantID string
-	ObjectID string
+	ExpiresUnix int64
+	TenantID    string
+	ObjectID    string
 	// LoginHint is Entra's opaque optional claim for reliable SSO across
 	// applications. It is a sign-in hint only and must never be used as an
 	// authorization identifier.
@@ -152,9 +153,10 @@ func (v *OIDCVerifier) Verify(ctx context.Context, compact string) (VerifiedIden
 		return VerifiedIdentity{}, errors.New("identity token object ID is invalid")
 	}
 	return VerifiedIdentity{
-		TenantID:  claims.TenantID,
-		ObjectID:  claims.ObjectID,
-		LoginHint: validEntraLoginHint(claims.LoginHint),
+		ExpiresUnix: claims.Expires,
+		TenantID:    claims.TenantID,
+		ObjectID:    claims.ObjectID,
+		LoginHint:   validEntraLoginHint(claims.LoginHint),
 	}, nil
 }
 

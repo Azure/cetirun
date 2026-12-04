@@ -13,8 +13,18 @@ spec:
       group: gateway.networking.k8s.io
       kind: Gateway
       sectionName: acme-http
+    {{- if .Values.publicTLS.legacyDomain }}
+    - name: {{ .Values.publicTLS.gateway.name }}
+      namespace: {{ .Values.publicTLS.ingressNamespace }}
+      group: gateway.networking.k8s.io
+      kind: Gateway
+      sectionName: acme-http-legacy
+    {{- end }}
   hostnames:
     - {{ .Values.publicTLS.domain | quote }}
+    {{- with .Values.publicTLS.legacyDomain }}
+    - {{ . | quote }}
+    {{- end }}
   rules:
     - filters:
         - type: RequestRedirect

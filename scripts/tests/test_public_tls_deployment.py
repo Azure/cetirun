@@ -38,8 +38,9 @@ class BoundIngress(ingress_tests.SyntheticAPIIngress):
         super()._deploy_ingress(production)
         if production:
             namespace = self.config["ingress"]["namespace"]
-            self.cluster.objects[("secret", namespace, "cetirun-tls")] = {"name": "cetirun-tls", "uid": "cert-manager-cetirun-tls"}
-            self.cluster.keys[(namespace, "cetirun-tls")] = {"tls.crt", "tls.key"}
+            for name in ("cetirun-tls", "cetirun-apps-tls"):
+                self.cluster.objects[("secret", namespace, name)] = {"name": name, "uid": "cert-manager-" + name}
+                self.cluster.keys[(namespace, name)] = {"tls.crt", "tls.key"}
         # Keep the deployment fake's Helm view coherent with the independently
         # rendered certificate-only revision.
         self.cluster.installed.add(self.config["ingress"]["release"])
@@ -62,14 +63,38 @@ class PublicTLSDeploymentTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def deployment(self, *, mode="custom", registry=None, version=None):
+    def test_legacy_portal_is_one_authority_for_ingress_tls_and_portal(self):
+        cluster, ingress, _ = self.deployment(legacy="old.example.invalid")
+        self.assertEqual(ingress.config["legacyDomain"], "old.example.invalid")
+        self.assertEqual(cluster.values["platform"]["publicTLS"]["legacyDomain"], "old.example.invalid")
+        with patch.object(ingress_tests.INGRESS, "check_dns"):
+            cluster.execute()
+        self.assertTrue(ingress.route_ready())
         source = yaml.safe_load(full.FIXTURE.read_text())
+        source["legacyPortalDomain"] = "old.example.invalid"
+        config, values = full.DEPLOY.configuration(source)
+        self.assertEqual(values["istio"]["legacyPortalDomain"], source["legacyPortalDomain"])
+        self.assertEqual(values["platform"]["cetirun-portal"]["istio"]["legacyHost"], source["legacyPortalDomain"])
+        source["platform"]["values"].setdefault("cetirun-portal", {}).setdefault("istio", {})["legacyHost"] = "different.example.invalid"
+        with self.assertRaisesRegex(ValueError, "legacyHost conflicts"):
+            full.DEPLOY.configuration(source)
+
+    def deployment(self, *, mode="custom", registry=None, version=None, legacy=None):
+        source = yaml.safe_load(full.FIXTURE.read_text())
+        if legacy is not None:
+            source["legacyPortalDomain"] = legacy
         source["platform"]["values"]["cetirun-operator"]["cetiadmin"] = {"enabled": False}
         kubeconfig = self.root / "admin.kubeconfig"
         kubeconfig.write_text("synthetic")
         source["target"]["kubeconfig"] = str(kubeconfig)
         tls = {"enabled": True, "certManager": {"mode": "existing"},
-               "stateDirectory": str(self.root / "state")}
+               "stateDirectory": str(self.root / "state"),
+               "instanceDomainSuffix": "apps.example.com",
+               "instanceAzureDNS": {"subscriptionID": ingress_tests.SUBSCRIPTION,
+                                     "resourceGroupName": "dns-rg", "hostedZoneName": "example.com",
+                                     "managedIdentityClientID": "33333333-3333-3333-3333-333333333333",
+                                     "managedIdentityResourceID": "/subscriptions/" + ingress_tests.SUBSCRIPTION + "/resourceGroups/dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager",
+                                     "oidcIssuer": "https://oidc.example.invalid/cluster/"}}
         if mode == "custom":
             tls["dns"] = {"mode": "custom", "domain": source["domain"]}
         else:
@@ -113,8 +138,9 @@ class PublicTLSDeploymentTests(unittest.TestCase):
         cluster.seed_references()
         # This output must be created by cert-manager during the helper stage,
         # never accepted as a pre-existing deployment reference.
-        cluster.objects.pop(("secret", config["istio"]["ingressNamespace"], "cetirun-tls"), None)
-        cluster.keys.pop((config["istio"]["ingressNamespace"], "cetirun-tls"), None)
+        for name in ("cetirun-tls", "cetirun-apps-tls"):
+            cluster.objects.pop(("secret", config["istio"]["ingressNamespace"], name), None)
+            cluster.keys.pop((config["istio"]["ingressNamespace"], name), None)
         ingress = captured["ingress"]
         original_upgrade = cluster.upgrade
 

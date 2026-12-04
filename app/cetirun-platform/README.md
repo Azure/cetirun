@@ -67,7 +67,8 @@ The file contains these inputs:
 | `target` | Explicit kubeconfig context, its cluster name and HTTPS API server exactly as in the kubeconfig, and the `kube-system` namespace UID that you get independently |
 | `release` | Registry with any repository prefix, release version, full source Git SHA, and optionally `excludeImages` for declared optional images. Omitted registry/version use the public MCR prefix and source agent chart version. `make deploy` checks only the format of the Git SHA. Run it from the commit that built the artifacts |
 | `domain`, `identityRealm`, `ownerAlias` | Public hostname, Portal Chat identity realm, and the CetiAdmin owner's display/name prefix. The alias does not grant administrator access |
-| `publicTLS` | Optional Azure Public IP DNS or custom-DNS HTTP-01 certificate configuration. It derives the Helm release from `platform`, and the ingress namespace from `istio` |
+| `instanceDomainSuffix` | Required instance DNS suffix, such as `apps.example.com`, when `publicTLS` is absent. Keep the Portal hostname outside this suffix |
+| `publicTLS` | Optional Portal HTTP-01 and instance wildcard Azure DNS DNS-01 certificate configuration. It derives the Helm release from `platform`, and the ingress namespace from `istio` |
 | `identity` | Entra tenant, Portal, blueprint, authorization, and encryption client IDs, and the Key Vault key URL. Use the URL without a key version, for example `https://<vault>.vault.azure.net/keys/<key>`, so that new records use a rotated version |
 | `istio` | Separate release/namespace, the managed control plane and ingress identities that exist, mesh ConfigMap, and Istio Chart values |
 | `broker` | Separate credential namespace/release and Broker Chart values, for example, references to TLS Secrets that exist and references to provider credential Secrets. The helper stops if a provider Secret that the file names does not exist. Remove the providers that you do not register |
@@ -105,7 +106,7 @@ subscription; the helper does not get Key Vault secrets or change
 `current-context`. Every cluster operation uses `target.context`. Before a
 write, the helper examines the cluster name, API origin, and cluster UID.
 
-For one exact public hostname, add `publicTLS` to this same environment file.
+For managed Portal and instance wildcard certificates, add `publicTLS` to this same environment file. Set `publicTLS.instanceDomainSuffix` and the cert-manager Azure DNS Workload Identity settings.
 `make deploy` then configures the Azure Public IP DNS label or verifies custom
 DNS, installs or checks the separately managed cert-manager controller, and
 uses the platform chart's certificate-only mode to issue staging and production
@@ -765,7 +766,8 @@ helm upgrade --install cetirun-platform app/cetirun-platform \
   --timeout 15m \
   --values /path/to/platform-values.yaml \
   --set istio.enabled=true \
-  --set-string cetirun-operator.domainSuffix=cetirun.example.com \
+  --set-string cetirun-operator.domainSuffix=apps.example.com \
+  --set-string cetirun-portal.instanceDomainSuffix=apps.example.com \
   --set-string "cetirun-operator.istioRevision=${ISTIO_REVISION}" \
   --set-string cetirun-operator.istioGateway=aks-istio-ingress/cetirun-gateway \
   --set-string cetirun-operator.cetirun.helmValues.networkPolicy.istioIngressNamespace=aks-istio-ingress \

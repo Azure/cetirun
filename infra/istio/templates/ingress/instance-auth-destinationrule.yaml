@@ -1,0 +1,17 @@
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: cetirun-instance-auth-mtls
+  namespace: {{ .Values.gateway.namespace }}
+  labels:
+    {{- include "cetirun-istio.labels" . | nindent 4 }}
+spec:
+  host: {{ .Values.portalAuth.clusterHost }}
+  trafficPolicy:
+    portLevelSettings:
+      - port:
+          number: {{ .Values.portalAuth.clusterPort }}
+        tls:
+          mode: ISTIO_MUTUAL
+          subjectAltNames:
+            - {{ .Values.portalAuth.mtls.serverIdentity | quote }}

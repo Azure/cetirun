@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/handler"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/instanceauth"
 )
 
 // New creates and configures the HTTP server mux.
@@ -37,6 +38,13 @@ func New(
 	// Public config endpoint (no auth required — serves static portal configuration).
 	mux.HandleFunc("GET /api/v1/config", configHandler.GetConfig)
 
+	if instanceHandler.InstanceAuth != nil {
+		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"start", instanceHandler.InstanceAuth.Start)
+		mux.HandleFunc("GET "+instanceauth.AuthPrefix+"callback", instanceHandler.InstanceAuth.Callback)
+		mux.HandleFunc("GET /oauth2/sign_out", instanceHandler.InstanceAuth.SignOutPage)
+		mux.HandleFunc("POST "+instanceauth.LogoutPath, instanceHandler.InstanceAuth.Logout)
+	}
+
 	var toolConnectionsHandler *handler.ToolConnectionsHandler
 	if len(toolConnectionsHandlers) > 0 {
 		toolConnectionsHandler = toolConnectionsHandlers[0]
@@ -54,7 +62,11 @@ func New(
 
 	// Inside the authentication: each change writes an audit line that names
 	// the signed-in user.
-	mux.Handle("/api/", authMiddleware(handler.AuditChanges(api)))
+	var apiHandler http.Handler = handler.AuditChanges(api)
+	if instanceHandler.InstanceAuth != nil {
+		apiHandler = instanceHandler.InstanceAuth.ObservePortal(apiHandler)
+	}
+	mux.Handle("/api/", authMiddleware(portalBrowserBoundary(instanceHandler.Config.PortalOrigin, apiHandler)))
 
 	// Internal endpoint for Istio EnvoyFilter ownership check.
 	// Intentionally NOT registered here — served on a separate internal port (:8081)
@@ -80,6 +92,9 @@ func newAPI(
 	toolConnectionsHandler *handler.ToolConnectionsHandler,
 ) *handler.APIMux {
 	api := handler.NewAPIMux()
+	if instanceHandler.InstanceAuth != nil {
+		api.HandleFunc("GET "+instanceauth.AuthorizePath, instanceHandler.InstanceAuth.Authorize)
+	}
 	chatHandler := handler.NewChatHandler(instanceHandler)
 	api.HandleFunc("GET /api/v1/instances/{name}/chat", chatHandler.Describe)
 	api.HandleFunc("GET /api/v1/instances/{name}/chat/v1/models", chatHandler.Models)
@@ -200,5 +215,9 @@ func spaHandler(fileServer http.Handler, fsys fs.FS) http.Handler {
 func NewInternalMux(instanceHandler *handler.InstanceHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/auth", instanceHandler.InternalAuth)
+	if instanceHandler.InstanceAuth != nil {
+		mux.HandleFunc("/internal/instance-auth", instanceHandler.InstanceAuth.Check)
+		mux.HandleFunc("/internal/instance-auth/", instanceHandler.InstanceAuth.Check)
+	}
 	return mux
 }

@@ -895,7 +895,7 @@ PVC resourceVersion. Ordinary delayed binding, status updates, and
 PVC-protection finalization do not block first creation. Changed
 ownership/profile or lost claims are still rejected.
 
-Native owner access uses the current `/ui/<agent>/` route and authentication
+Native owner access uses the instance origin root and authentication
 deployment. An unauthenticated sign-in challenge alone is not an access test.
 For authenticated native ingress, the protected renderer replaces OpenClaw's
 `gateway.trustedProxies` with the sorted approved ingress addresses from the
@@ -1461,7 +1461,7 @@ used route that already exists is never adopted.
 
 `Publish` must have the exact Running ticket, current running-input checks and
 separate fresh guest-external enforcement evidence. It updates only the enrolled
-route UID and keeps the native `/ui/<agent>` redirect, HTTP and WebSocket
+route UID and keeps the native origin-root HTTP and WebSocket
 behavior. It does not expose terminal, desktop, sign-in helper or webhook
 routes. No new access URL, global Ready condition or runtime permission is
 written. Shared ingress gateway authentication and its continued enforcement
