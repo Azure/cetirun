@@ -788,6 +788,9 @@ const (
 	ConditionRegistryCredentialsReady = "RegistryCredentialsReady"
 	ConditionPolicyResolved           = "PolicyResolved"
 	ConditionPolicyApplied            = "PolicyApplied"
+	// ConditionKubernetesAPIReady reports whether the API server accepts the
+	// Kubernetes API token of CetiAdmin. Only the CetiAdmin Agent has it.
+	ConditionKubernetesAPIReady = "KubernetesAPIReady"
 )
 
 // AI Gateway virtual key lifecycle phases.

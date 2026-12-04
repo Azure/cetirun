@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -168,7 +169,12 @@ func RunHook(ctx context.Context, kube client.Client, options HookOptions) error
 				}
 				ready, err = hookInstallationStopped(ctx, kube, state)
 			} else {
-				ready, err = hookAgentReady(ctx, kube, source, config, state.Record)
+				var refusal string
+				ready, refusal, err = hookAgentReady(ctx, kube, source, config, state.Record)
+				if refusal != "" {
+					// An upgrade can still be applying another audience, so wait.
+					last = "waiting for the CetiAdmin Agent: " + refusal
+				}
 			}
 		} else {
 			last = "waiting for revoked access, stopped writers and resolved maintenance"
@@ -365,7 +371,9 @@ func hookAdmissionReady(ctx context.Context, kube client.Client, namespace, imag
 	return true, nil
 }
 
-func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.ConfigMap, config Config, record Record) (bool, error) {
+// hookAgentReady also returns the refusal that the KubernetesAPIReady condition
+// reports, so that a check that times out names it.
+func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.ConfigMap, config Config, record Record) (bool, string, error) {
 	observed := ObservedInstallation{Source: source, Agent: &api.Agent{}, Team: &api.Team{}, Namespace: &corev1.Namespace{}, ServiceAccount: &corev1.ServiceAccount{}}
 	for _, item := range []struct {
 		identity ObjectIdentity
@@ -374,28 +382,32 @@ func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.Conf
 		{record.Agent, observed.Agent}, {record.Team, observed.Team}, {record.Namespace, observed.Namespace}, {record.ServiceAccount, observed.ServiceAccount},
 	} {
 		if item.identity.Name == "" || item.identity.UID == "" {
-			return false, nil
+			return false, "", nil
 		}
 		if err := kube.Get(ctx, client.ObjectKey{Name: item.identity.Name, Namespace: item.identity.Namespace}, item.object); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return false, "", client.IgnoreNotFound(err)
 		}
 	}
 	if _, err := ResolveBinding(config, &record, observed); err != nil {
-		return false, err
+		return false, "", err
 	}
 	agent := observed.Agent
+	refusal := ""
+	if condition := apimeta.FindStatusCondition(agent.Status.Conditions, api.ConditionKubernetesAPIReady); condition != nil && condition.Status == metav1.ConditionFalse {
+		refusal = condition.Message
+	}
 	if agent.Spec.Suspended || agent.Generation < 1 || agent.Status.ObservedGeneration != agent.Generation || agent.Status.Phase != api.PhaseReady {
-		return false, nil
+		return false, refusal, nil
 	}
 	for _, condition := range agent.Status.Conditions {
 		// Ordinary Agent conditions use the enclosing status generation; newer
 		// producers may additionally stamp an individual condition generation.
 		if condition.Type == api.ConditionReady && condition.Status == metav1.ConditionTrue &&
 			(condition.ObservedGeneration == 0 || condition.ObservedGeneration == agent.Generation) {
-			return true, nil
+			return true, "", nil
 		}
 	}
-	return false, nil
+	return false, refusal, nil
 }
 
 // CheckMaintenanceResolved reads current handoffs, including orphaned namespace
