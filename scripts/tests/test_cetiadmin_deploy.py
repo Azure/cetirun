@@ -180,6 +180,26 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
         config, _ = self.configure(self.config)
         self.assertEqual(config["_cetiadminTargetInputs"], [])
 
+    def test_api_addresses_are_read_only_for_the_in_cluster_service(self):
+        # The addresses behind default/kubernetes need not include another API server origin.
+        target = self.config["target"]["server"]
+        for server in ("https://kubernetes.default.svc", "https://kubernetes.default.svc.cluster.local:443", "https://kubernetes.default", target):
+            with self.subTest(server=server), patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
+                config = copy.deepcopy(self.config)
+                access = config["platform"]["values"]["cetirun-operator"]["cetiadmin"]["kubernetes"]
+                access["apiServer"] = server
+                access.pop("apiEgressCIDRs")
+                if server != target:
+                    configured, _ = self.configure(config)
+                    self.assertEqual(configured["_cetiadminTargetInputs"], ["apiEgressCIDRs"])
+                    continue
+                with self.assertRaisesRegex(ValueError, "apiEgressCIDRs must list the addresses of cetiadmin.kubernetes.apiServer"):
+                    self.configure(copy.deepcopy(config))
+                access["apiEgressCIDRs"] = ["192.0.2.40/32"]
+                configured, values = self.configure(config)
+                self.assertEqual(configured["_cetiadminTargetInputs"], [])
+                self.assertEqual(values["platform"]["cetirun-operator"]["cetiadmin"]["kubernetes"]["apiEgressCIDRs"], ["192.0.2.40/32"])
+
     def test_fields_are_preserved_without_an_extra_chart_or_image(self):
         before = copy.deepcopy(self.config)
         with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
@@ -839,6 +859,19 @@ class CetiAdminDeploymentTests(full.DeploymentFixture, unittest.TestCase):
                     self.assertEqual(d.writes, [])
                 self.assertFalse(any("/.well-known/openid-configuration" in command for command in d.commands))
                 self.assertFalse(any(command[4:6] == ["get", "endpointslices"] for command in d.commands))
+
+    def test_without_client_schema_validation_the_review_uses_strict_server_validation(self):
+        self.config["release"]["clientOpenAPIValidation"] = False
+        d = self.enabled(name="raw-accepted", apiAudience=full.DELETE, apiEgressCIDRs=full.DELETE)
+        d.preflight()
+        reviews = [command[4:] for command in d.commands if any("tokenreviews" in part for part in command)]
+        self.assertEqual(reviews, [["create", "--raw", "/apis/authentication.k8s.io/v1/tokenreviews?fieldValidation=Strict", "-f", "-"]])
+        self.assertFalse(any(command[4:6] == ["create", "-f"] for command in d.commands))
+        d = self.enabled(name="raw-refused", apiAudience=full.DELETE, apiEgressCIDRs=full.DELETE)
+        d.api_audiences = {"https://kubernetes.default.svc.cluster.local"}
+        with self.assertRaisesRegex(ValueError, "issuer of the cluster"):
+            d.execute()
+        self.assertEqual(d.writes, [])
 
     def test_a_review_of_another_identity_is_a_refusal_and_the_token_is_not_shown(self):
         d = self.enabled(name="identity", apiAudience="api://explicit-audience")
