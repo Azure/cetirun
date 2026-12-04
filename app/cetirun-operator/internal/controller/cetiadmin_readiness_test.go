@@ -202,6 +202,34 @@ func TestCetiAdminAdmissionCheckRetriesOnlyIncompleteCalls(t *testing.T) {
 	}
 }
 
+// The dry-run PATCH of the namespace guard keeps the cause of a failed call, so
+// that the check tries a call that did not complete again. An allowed PATCH or
+// a denial by another check fails the guard at once.
+func TestCetiAdminNamespaceGuardKeepsTheCauseOfAFailedCall(t *testing.T) {
+	guarded := apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "platform-test",
+		errors.New(`ValidatingAdmissionPolicy '`+cetiadmin.NamespaceAdmissionGuardName+`' denied request`))
+	if err := namespaceGuardRefusal(guarded); err != nil {
+		t.Fatal("the guard's own denial was not accepted:", err)
+	}
+	for _, test := range []struct {
+		name       string
+		err        error
+		incomplete bool
+	}{
+		{"allowed", nil, false},
+		{"another denial", apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "platform-test", errors.New("denied by another policy")), false},
+		{"unavailable", apierrors.NewServiceUnavailable("the API server is briefly unavailable"), true},
+		{"dropped webhook call", cetiAdminDroppedWebhookCall, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := namespaceGuardRefusal(test.err)
+			if err == nil || incompleteAdmissionCall(err) != test.incomplete || (test.err != nil && !errors.Is(err, test.err)) {
+				t.Fatalf("error = %v, incomplete = %v; want a failed guard, incomplete %v", err, incompleteAdmissionCall(err), test.incomplete)
+			}
+		})
+	}
+}
+
 // The probe that the operator uses tries the whole check again after a call
 // that did not complete, and then reports the answer of the next attempt.
 func TestCetiAdminAdmissionProbeTriesAnIncompleteCallAgain(t *testing.T) {

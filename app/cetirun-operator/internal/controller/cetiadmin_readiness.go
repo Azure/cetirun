@@ -247,9 +247,8 @@ func (r *CetiAdminReconciler) CheckAdmissionReady(ctx context.Context) error {
 			namespace.Labels = map[string]string{}
 		}
 		namespace.Labels["control-plane"] = "true"
-		err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.DryRunAll)
-		if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), cetiadmin.NamespaceAdmissionGuardName) {
-			return fmt.Errorf("CetiAdmin namespace admission guard has not confirmed rejection of bypass labels: %v", err)
+		if err := namespaceGuardRefusal(r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}), client.DryRunAll)); err != nil {
+			return err
 		}
 	}
 	probe := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{GenerateName: "cetiadmin-admission-probe-", Namespace: r.Source.Namespace,
@@ -258,6 +257,20 @@ func (r *CetiAdminReconciler) CheckAdmissionReady(ctx context.Context) error {
 		return fmt.Errorf("CetiAdmin served admission dry-run failed: %w", err)
 	}
 	return nil
+}
+
+// namespaceGuardRefusal checks the answer to a dry-run PATCH that the namespace
+// admission guard must deny. An allowed PATCH, or a denial by another check,
+// fails the guard. A failed call keeps its cause, so that the check can tell a
+// call that did not complete.
+func namespaceGuardRefusal(err error) error {
+	switch {
+	case err == nil:
+		return fmt.Errorf("CetiAdmin namespace admission guard has not confirmed rejection of bypass labels: the dry run was allowed")
+	case apierrors.IsForbidden(err) && strings.Contains(err.Error(), cetiadmin.NamespaceAdmissionGuardName):
+		return nil
+	}
+	return fmt.Errorf("CetiAdmin namespace admission guard has not confirmed rejection of bypass labels: %w", err)
 }
 
 func validCetiAdminEndpoint(config admissionv1.WebhookClientConfig, failure *admissionv1.FailurePolicyType, namespace, path string) bool {
