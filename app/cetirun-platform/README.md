@@ -140,6 +140,13 @@ If the Operator must have registry credentials to pull the agent chart, set
 `kubernetes.io/dockerconfigjson` Secret in the platform namespace. The helper
 then stops if that Secret does not exist.
 
+For a private runtime chart, native Sandbox admission needs its own credential
+reference for explicit Hermes or OpenClaw image changes. Set
+`platform.values.cetirun-operator.sandboxAdmission.chartPullSecretName` to a
+chart-read-only registry Secret in the same namespace. Admission does not
+inherit `acrDockerSecret`. You can explicitly select the same read-only Secret
+for both. Public MCR charts do not need either credential.
+
 AKS managed Istio adds the revision to the names of the control plane
 Deployment, the ingress gateway Deployment, and the shared mesh ConfigMap. An
 example is `aks-istio-ingressgateway-external-asm-1-30`. The ingress

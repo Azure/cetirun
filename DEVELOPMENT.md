@@ -1386,8 +1386,10 @@ registries are equivalent.
 For governed Hermes and OpenClaw Agents, native admission checks a changed
 explicit image against the requested chart before the API stores the update.
 An unqualified pin is refused; the previous Agent generation remains in
-effect. A chart lookup failure refuses that update with a retryable dependency
-error. A version-only upgrade still uses the Operator's deployed-image check.
+effect. If the registry refuses access, admission names the credential setting
+to check. If the chart is missing, admission identifies the repository and
+version settings to check. A network failure still returns a retryable error.
+A version-only upgrade still uses the Operator's deployed-image check.
 Policy changes, suspension and deletion do not depend on this registry lookup.
 
 The admission Pods need HTTPS access to the configured runtime chart registry

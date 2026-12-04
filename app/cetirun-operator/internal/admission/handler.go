@@ -693,5 +693,12 @@ func decodeRequest(request admission.Request, mode string) (client.Object, clien
 
 func dependencyError(ctx context.Context, err error) admission.Response {
 	log.FromContext(ctx).Error(err, "Sandbox admission cannot verify current configuration")
-	return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("Sandbox admission dependencies are unavailable; retry without weakening policy"))
+	switch {
+	case errors.Is(err, agents.ErrImageProfileCredential):
+		return admission.Denied("Sandbox admission has no accepted credential for the runtime chart registry; check sandboxAdmission.chartPullSecretName and its chart pull permission")
+	case errors.Is(err, agents.ErrImageProfileNotFound):
+		return admission.Denied("the requested runtime chart was not found; check the configured chart repository and spec.helm.version")
+	default:
+		return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("Sandbox admission dependencies are unavailable; retry without weakening policy"))
+	}
 }
