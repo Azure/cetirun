@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -140,6 +141,34 @@ func TestCetiAdminAPITokenCheck(t *testing.T) {
 			t.Fatal("an operator without CetiAdmin checked a token")
 		}
 	})
+	// A check that could not run keeps the refusal of the same ServiceAccount
+	// and audience until a review accepts the token, but not the refusal of
+	// another audience.
+	t.Run("a check that could not run after a refusal", func(t *testing.T) {
+		r := &AgentReconciler{Client: (&apiTokenReviewer{status: authenticationv1.TokenReviewStatus{Error: refusedReview}}).client(t), CetiAdmin: provider}
+		instance := agent.DeepCopy()
+		refusal := r.checkCetiAdminAPIToken(context.Background(), instance)
+		refused := *meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady)
+		for _, failed := range []*apiTokenReviewer{{requestErr: errors.New("synthetic forbidden")}, {reviewErr: errors.New("synthetic unavailable")}} {
+			r.Client = failed.client(t)
+			kept := r.checkCetiAdminAPIToken(context.Background(), instance)
+			if condition := meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady); kept != refusal || *condition != refused {
+				t.Fatalf("refusal %q, condition %+v; want the earlier refusal %+v", kept, condition, refused)
+			}
+		}
+		other := instance.DeepCopy()
+		meta.FindStatusCondition(other.Status.Conditions, api.ConditionKubernetesAPIReady).Message = strings.Replace(refusal, "audience kubernetes-api", "audience api://other", 1)
+		r.Client = (&apiTokenReviewer{reviewErr: errors.New("synthetic unavailable")}).client(t)
+		if kept := r.checkCetiAdminAPIToken(context.Background(), other); kept != "" ||
+			meta.FindStatusCondition(other.Status.Conditions, api.ConditionKubernetesAPIReady).Status != metav1.ConditionUnknown {
+			t.Fatalf("the refusal of another audience was kept: %q", kept)
+		}
+		r.Client = (&apiTokenReviewer{status: authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: username}}}).client(t)
+		if kept := r.checkCetiAdminAPIToken(context.Background(), instance); kept != "" ||
+			!meta.IsStatusConditionTrue(instance.Status.Conditions, api.ConditionKubernetesAPIReady) {
+			t.Fatalf("an accepted token did not end the refusal: %q", kept)
+		}
+	})
 }
 
 // A running CetiAdmin whose API token the API server refuses is not Ready: the
@@ -186,5 +215,63 @@ func TestRefusedAPITokenFailsTheRunningCetiAdmin(t *testing.T) {
 	current := f.agent(t)
 	if current.Status.Phase != api.PhaseReady || !meta.IsStatusConditionTrue(current.Status.Conditions, api.ConditionReady) || checks != 3 {
 		t.Fatalf("an accepted token did not make the Agent Ready again: phase %s, checks %d", current.Status.Phase, checks)
+	}
+}
+
+// A CetiAdmin whose token the API server refuses again for the same
+// ServiceAccount and audience keeps its status for ten minutes, also when the
+// API server words its answer differently. Its own status event then does not
+// start the next check before the timer. A refusal of another audience is
+// written at once, with a Warning event.
+func TestARepeatedAPITokenRefusalKeepsTheStatus(t *testing.T) {
+	f := newDeployedAgent(t)
+	ctx := context.Background()
+	refusal, reviews := "The API server refuses the token of ServiceAccount cetirun-alice/cetirun-alice for audience kubernetes-api", 0
+	f.r.cetiAdminTokenCheck = func(_ context.Context, instance *api.Agent) string {
+		reviews++
+		message := fmt.Sprintf("%s%sreview %d", refusal, apiTokenReviewAnswer, reviews)
+		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", message)
+		return message
+	}
+	reconcile := func(step string) *api.Agent {
+		t.Helper()
+		if result, err := f.r.Reconcile(ctx, f.req); err != nil || result.RequeueAfter != 10*time.Minute {
+			t.Fatalf("%s: result = %+v, error = %v; want a check again in ten minutes", step, result, err)
+		}
+		return f.agent(t)
+	}
+	f.verificationDue(t)
+	failed := reconcile("first refusal")
+	if warnings := f.warnings(); failed.Status.Phase != api.PhaseFailed || len(warnings) != 1 {
+		t.Fatalf("phase %s, warning events %q; want Failed and one Warning event", failed.Status.Phase, warnings)
+	}
+	for pass := range 3 {
+		if current := reconcile(fmt.Sprintf("pass %d", pass)); current.ResourceVersion != failed.ResourceVersion {
+			t.Fatalf("pass %d: the repeated refusal changed the status from %+v to %+v", pass, failed.Status, current.Status)
+		}
+	}
+	// Ten minutes after the last status write, the latest answer is written once.
+	stale := f.agent(t)
+	stale.Status.LastReconcileTime = &metav1.Time{Time: time.Now().Add(-11 * time.Minute)}
+	if err := f.r.Status().Update(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	renewed := reconcile("ten minutes later")
+	ready := meta.FindStatusCondition(renewed.Status.Conditions, api.ConditionReady)
+	if time.Since(renewed.Status.LastReconcileTime.Time) > time.Minute || !strings.HasSuffix(ready.Message, fmt.Sprintf("review %d", reviews)) {
+		t.Fatalf("last reconcile %v, Ready %q; want the latest answer now", renewed.Status.LastReconcileTime, ready.Message)
+	}
+	if current := reconcile("after the renewal"); current.ResourceVersion != renewed.ResourceVersion {
+		t.Fatal("the renewed refusal changed the status again")
+	}
+	if warnings := f.warnings(); len(warnings) != 0 {
+		t.Fatalf("a repeated refusal recorded warning events %q", warnings)
+	}
+	refusal = strings.Replace(refusal, "audience kubernetes-api", "audience api://other", 1)
+	if current := reconcile("another audience"); !strings.HasPrefix(meta.FindStatusCondition(current.Status.Conditions, api.ConditionReady).Message, refusal) {
+		t.Fatal("the refusal of another audience was not written")
+	}
+	if warnings := f.warnings(); len(warnings) != 1 || !strings.Contains(warnings[0], "api://other") {
+		t.Fatalf("warning events %q; want one for the other audience", warnings)
 	}
 }
