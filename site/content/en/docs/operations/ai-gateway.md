@@ -193,8 +193,8 @@ chart that has the value.
 The operator reads from the AI Gateway if a model reasons
 (`supports_reasoning`). OpenClaw offers reasoning levels, and sends a reasoning
 effort, only for the models that reason. The AI Gateway removes the reasoning
-effort from a request when LiteLLM knows that no deployment that can answer the
-request takes it. This also applies to the requests that a router sends to its
+effort from a request to a deployment when LiteLLM knows that the deployment
+does not take it. This also applies to the requests that a router sends to its
 tiers.
 
 A model that reasons under a name that is not in the LiteLLM price table needs
