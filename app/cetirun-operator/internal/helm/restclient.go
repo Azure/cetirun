@@ -4,6 +4,8 @@
 package helm
 
 import (
+	"sync"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -17,6 +19,9 @@ import (
 type inClusterClientGetter struct {
 	restConfig *rest.Config
 	namespace  string
+	mu         sync.Mutex
+	discovery  discovery.CachedDiscoveryInterface
+	mapper     meta.RESTMapper
 }
 
 func restClientGetter(cfg *rest.Config, namespace string) *inClusterClientGetter {
@@ -28,20 +33,38 @@ func (g *inClusterClientGetter) ToRESTConfig() (*rest.Config, error) {
 }
 
 func (g *inClusterClientGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterface, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.discoveryClientLocked()
+}
+
+func (g *inClusterClientGetter) discoveryClientLocked() (discovery.CachedDiscoveryInterface, error) {
+	if g.discovery != nil {
+		return g.discovery, nil
+	}
 	dc, err := discovery.NewDiscoveryClientForConfig(g.restConfig)
 	if err != nil {
 		return nil, err
 	}
-	return memory.NewMemCacheClient(dc), nil
+	g.discovery = memory.NewMemCacheClient(dc)
+	return g.discovery, nil
 }
 
 func (g *inClusterClientGetter) ToRESTMapper() (meta.RESTMapper, error) {
-	dc, err := g.ToDiscoveryClient()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.mapper != nil {
+		return g.mapper, nil
+	}
+	dc, err := g.discoveryClientLocked()
 	if err != nil {
 		return nil, err
 	}
-	mapper := restmapper.NewDeferredDiscoveryRESTMapper(dc)
-	return mapper, nil
+	// Keep the discovery client and mapper tied to this getter. In particular,
+	// do not share either across Helm actions: rest.Config may wrap requests
+	// with an operation-specific context or authorization guard.
+	g.mapper = restmapper.NewDeferredDiscoveryRESTMapper(dc)
+	return g.mapper, nil
 }
 
 func (g *inClusterClientGetter) ToRawKubeConfigLoader() clientcmd.ClientConfig {
