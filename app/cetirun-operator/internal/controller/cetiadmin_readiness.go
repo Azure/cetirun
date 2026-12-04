@@ -6,7 +6,10 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,15 +25,22 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	kubeversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const cetiAdminAdmissionName = "cetirun-cetiadmin-admission"
+
+// cetiAdminAdmissionRetryWaits are the waits before the second and the third
+// attempt of the admission check. A failed reconciliation of the installation
+// stops CetiAdmin, and one webhook call that the network drops is not a refusal.
+var cetiAdminAdmissionRetryWaits = []time.Duration{time.Second, 2 * time.Second}
 
 func (r *CetiAdminReconciler) NewAdmissionProbe(config *rest.Config) (func(context.Context) error, error) {
 	if config == nil {
@@ -40,9 +50,7 @@ func (r *CetiAdminReconciler) NewAdmissionProbe(config *rest.Config) (func(conte
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
+	check := func(ctx context.Context) error {
 		var current version.Info
 		data, err := discoveryClient.RESTClient().Get().AbsPath("/version").Do(ctx).Raw()
 		if err != nil {
@@ -56,7 +64,52 @@ func (r *CetiAdminReconciler) NewAdmissionProbe(config *rest.Config) (func(conte
 			return fmt.Errorf("CetiAdmin admission requires Kubernetes >= 1.37")
 		}
 		return r.CheckAdmissionReady(ctx)
+	}
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return retryIncompleteAdmissionCheck(ctx, cetiAdminAdmissionRetryWaits, check)
 	}, nil
+}
+
+// retryIncompleteAdmissionCheck runs check again after each wait while check
+// fails without an answer, and returns the last error. An answer, for example a
+// webhook that denies the probe or a registration that changed, ends the check
+// at once.
+func retryIncompleteAdmissionCheck(ctx context.Context, waits []time.Duration, check func(context.Context) error) error {
+	err := check(ctx)
+	for attempt, wait := range waits {
+		if err == nil || !incompleteAdmissionCall(err) {
+			return err
+		}
+		log.FromContext(ctx).Info("CetiAdmin admission check did not complete, trying again", "attempt", attempt+1, "error", err.Error())
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		err = check(ctx)
+	}
+	return err
+}
+
+// incompleteAdmissionCall reports an error that is not an answer: a webhook call
+// that failed before the webhook answered, for example a connection that closed
+// (EOF), or an API request that timed out, was throttled, or lost its connection.
+// A webhook that cannot verify its certificate is a configuration error, not an
+// incomplete call.
+func incompleteAdmissionCall(err error) bool {
+	if apierrors.IsInternalError(err) {
+		message := err.Error()
+		return strings.Contains(message, "failed calling webhook") && !strings.Contains(message, "x509:")
+	}
+	var network net.Error
+	return apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTooManyRequests(err) || utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) ||
+		utilnet.IsProbableEOF(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &network) && network.Timeout())
 }
 
 // CheckAdmissionReady is the production installation prerequisite. The dry-run
