@@ -170,7 +170,8 @@ async function rejects(action, expected) { try { await action(); } catch (error)
             self.assertEqual(interval({"url": TARGET}, 5), 5)
             for config in ({"url": "https://other.example.invalid/mcp"}, {"command": "server"}, None):
                 self.assertEqual(interval(config, 300), 300)
-            later = self.hermes._LOADED + self.hermes.PLATFORM_STARTUP_SECONDS
+            # One second past the window: a large monotonic clock loses precision in the sum.
+            later = self.hermes._LOADED + self.hermes.PLATFORM_STARTUP_SECONDS + 1
             with mock.patch.object(self.hermes.time, "monotonic", return_value=later):
                 self.assertEqual(interval({"url": TARGET}, 300), 300)
         with mock.patch.dict(os.environ, {}, clear=True):
