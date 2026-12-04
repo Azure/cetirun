@@ -11,6 +11,7 @@ import (
 	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -77,11 +78,8 @@ func (c *Client) writeInstanceCredentials(ctx context.Context, instance *api.Age
 	// Keep the CREATE identity even if orphan GC removes its owner reference
 	// before this writer finishes. Persist it atomically with the drain receipt.
 	*namespaceUID = namespace.UID
-	for _, credential := range []struct{ name, key, value string }{
-		{"gateway-token", "OPENCLAW_GATEWAY_TOKEN", gatewayToken},
-		{"tailscale-auth", "TAILSCALE_AUTH_KEY", tailscaleAuthKey},
-	} {
-		if credential.value == "" {
+	for _, credential := range instanceinitialization.Credentials(gatewayToken, tailscaleAuthKey) {
+		if credential.Value == "" {
 			continue
 		}
 		if _, err := c.initializingInstance(ctx, instance); err != nil {
@@ -90,14 +88,14 @@ func (c *Client) writeInstanceCredentials(ctx context.Context, instance *api.Age
 		if _, err := c.initializingNamespace(ctx, namespace, instance); err != nil {
 			return err
 		}
-		secret, err := newCredentialSecret(namespace.Name, credential.name, map[string][]byte{
-			credential.key: []byte(credential.value),
+		secret, err := newCredentialSecret(namespace.Name, credential.Name, map[string][]byte{
+			credential.Key: []byte(credential.Value),
 		})
 		if err != nil {
 			return err
 		}
 		if err := create(secret); err != nil {
-			return fmt.Errorf("create %s secret: %w", credential.name, err)
+			return fmt.Errorf("create %s secret: %w", credential.Name, err)
 		}
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {

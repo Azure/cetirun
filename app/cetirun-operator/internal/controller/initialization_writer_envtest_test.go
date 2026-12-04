@@ -25,6 +25,7 @@ import (
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/controller"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -147,7 +148,10 @@ func initializationWriterNamespaceReuseAPI(t *testing.T, config *rest.Config, na
 	}
 	agentUID, namespaceUID := agent.UID, namespace.UID
 	agentKey, namespaceKey := client.ObjectKeyFromObject(agent), client.ObjectKeyFromObject(namespace)
-	credentialNames := []string{"gateway-token", "tailscale-auth"}
+	var credentialNames []string
+	for _, credential := range instanceinitialization.Credentials("", "") {
+		credentialNames = append(credentialNames, credential.Name)
+	}
 	newSecret := func(secretName string) *corev1.Secret {
 		return &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{

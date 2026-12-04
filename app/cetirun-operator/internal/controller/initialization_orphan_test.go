@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,6 +51,7 @@ func TestInitializationOrphanCleanupUsesNamespaceUID(t *testing.T) {
 			want := beforeNamespace.DeepCopy()
 			if scenario == "orphan" {
 				want.Finalizers = slices.DeleteFunc(want.Finalizers, func(f string) bool { return f == api.FinalizerInitializationWriter })
+				metav1.SetMetaDataAnnotation(&want.ObjectMeta, instanceinitialization.RetainedOwnerAnnotation, string(agent.UID))
 				want.ResourceVersion = current.ResourceVersion
 			}
 			if !reflect.DeepEqual(current, want) {
@@ -85,6 +87,7 @@ func TestInitializationTerminatingOrphanDrainsBeforeUnpin(t *testing.T) {
 	if err != nil || result.RequeueAfter == 0 {
 		t.Fatalf("late orphan credential cleanup must wait: %+v %v", result, err)
 	}
+
 	current := initializationWriterRead(t, storage, namespace).(*corev1.Namespace)
 	if !slices.Contains(current.Finalizers, api.FinalizerInitializationWriter) {
 		t.Fatal("terminating orphan was unpinned before late credential absence was observed")
@@ -100,4 +103,45 @@ func TestInitializationTerminatingOrphanDrainsBeforeUnpin(t *testing.T) {
 		!slices.Contains(current.Finalizers, initializationWriterOtherPin) {
 		t.Fatal("orphan cleanup did not release only the initialization pin")
 	}
+}
+
+func TestInitializationDrainedOrphanWaitsForGarbageCollection(t *testing.T) {
+	for _, progressed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "empty-status", true: "provisioning"}[progressed], func(t *testing.T) {
+			agent := initializationWriterAgent(true)
+			initializationWriterAcknowledge(agent)
+			agent.Finalizers = append(agent.Finalizers, metav1.FinalizerOrphanDependents)
+			if progressed {
+				agent.Status.Phase = api.PhaseProvisioning
+			}
+			namespace := initializationWriterNamespace(agent)
+			agent.Annotations[api.AnnotationInitializationNamespaceUID] = string(namespace.UID)
+			initializationWriterAssertWaitsAcrossRestarts(t, agent, namespace)
+		})
+	}
+}
+
+func TestInitializationIgnoresUnrelatedFinalizers(t *testing.T) {
+	const unrelated = "example.com/another-controller"
+	t.Run("failed initialization stays pending", func(t *testing.T) {
+		agent := initializationWriterAgent(false)
+		initializationWriterAcknowledge(agent)
+		agent.Finalizers = append(agent.Finalizers, unrelated)
+		initializationWriterAssertWaitsAcrossRestarts(t, agent, initializationWriterNamespace(agent))
+	})
+	t.Run("cleanup preserves other controller finalizer", func(t *testing.T) {
+		ctx := context.Background()
+		agent := initializationWriterAgent(true)
+		initializationWriterAcknowledge(agent)
+		agent.Finalizers = append(agent.Finalizers, unrelated)
+		storage := initializationWriterStorage(agent)
+		r := initializationWriterReconciler(storage, &fakeHelmClient{})
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}); err != nil {
+			t.Fatal(err)
+		}
+		current := initializationWriterRead(t, storage, agent).(*api.Agent)
+		if !slices.Equal(current.Finalizers, []string{unrelated}) || current.Annotations[api.AnnotationInitializationPending] != "true" {
+			t.Fatal("initialization cleanup consumed another controller's finalizer or restored provisioning")
+		}
+	})
 }

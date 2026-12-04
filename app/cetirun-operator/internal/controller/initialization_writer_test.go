@@ -126,7 +126,7 @@ func TestInitializationWriterGarbageCollectionPreservesActiveWrites(t *testing.T
 
 func TestInitializationWriterAcknowledgedCleanupWaitsForNamespace(t *testing.T) {
 	for _, terminating := range []bool{false, true} {
-		for _, gcFinalizer := range []string{"", metav1.FinalizerDeleteDependents, metav1.FinalizerOrphanDependents} {
+		for _, gcFinalizer := range []string{"", metav1.FinalizerDeleteDependents} {
 			t.Run(fmt.Sprintf("terminating=%t/gc=%s", terminating, gcFinalizer), func(t *testing.T) {
 				ctx := context.Background()
 				agent := initializationWriterAgent(true)
@@ -369,7 +369,7 @@ func TestInitializationWriterProgressedAcknowledgementRestoresAfterUnpin(t *test
 				if progress == "status" {
 					agent.Status.Phase = api.PhaseProvisioning
 				} else {
-					agent.Finalizers = append(agent.Finalizers, "example.com/legacy-lifecycle")
+					agent.Finalizers = append(agent.Finalizers, api.SandboxBootstrapFinalizer)
 				}
 				namespace := initializationWriterNamespace(agent)
 				storage := initializationWriterStorage(agent, namespace)

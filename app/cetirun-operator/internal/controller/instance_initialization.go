@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,6 +25,10 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 		instance.Annotations[api.AnnotationInitializationWritesDrained] != "true" {
 		log.FromContext(ctx).V(1).Info("Waiting for originating initialization writer acknowledgement", "name", instance.Name)
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	if !instance.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(instance, metav1.FinalizerOrphanDependents) {
+		log.FromContext(ctx).V(1).Info("Waiting for garbage collection to detach orphaned resources", "name", instance.Name)
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	progressed := initializationHasProgress(instance)
 	if !progressed && instance.DeletionTimestamp.IsZero() {
@@ -46,7 +51,9 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 	if progressed && err == nil && !owned && !orphaned {
 		return ctrl.Result{}, fmt.Errorf("cannot restore initialization with an unowned namespace")
 	}
-	if (owned || orphaned) && controllerutil.ContainsFinalizer(namespace, api.FinalizerInitializationWriter) {
+	retain := orphaned && namespace.DeletionTimestamp.IsZero()
+	if (owned || orphaned) && (controllerutil.ContainsFinalizer(namespace, api.FinalizerInitializationWriter) ||
+		retain && namespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] != string(instance.UID)) {
 		if !namespace.DeletionTimestamp.IsZero() {
 			wait, err := r.removeLateInitializationCredentials(ctx, namespace)
 			if err != nil {
@@ -58,6 +65,9 @@ func (r *AgentReconciler) reconcileInstanceInitialization(ctx context.Context, i
 		}
 		before := namespace.DeepCopy()
 		before.UID = ""
+		if retain {
+			metav1.SetMetaDataAnnotation(&namespace.ObjectMeta, instanceinitialization.RetainedOwnerAnnotation, string(instance.UID))
+		}
 		controllerutil.RemoveFinalizer(namespace, api.FinalizerInitializationWriter)
 		if err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, fmt.Errorf("release initialization namespace pin: %w", err)
@@ -104,9 +114,9 @@ func (r *AgentReconciler) removeLateInitializationCredentials(ctx context.Contex
 	// Namespace GC may already have cleared spec.finalizers after an empty
 	// scan while these admitted CREATEs were pending. A metadata unpin would
 	// then delete the namespace immediately, stranding credentials under its name.
-	for _, name := range []string{"gateway-token", "tailscale-auth"} {
+	for _, credential := range instanceinitialization.Credentials("", "") {
 		secret := &corev1.Secret{}
-		err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: name}, secret)
+		err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: credential.Name}, secret)
 		if apierrors.IsNotFound(err) {
 			continue
 		}
@@ -129,8 +139,8 @@ func initializationHasProgress(instance *api.Agent) bool {
 	}
 	for _, finalizer := range instance.Finalizers {
 		switch finalizer {
-		case api.Finalizer, api.FinalizerInitializationWriter, metav1.FinalizerDeleteDependents, metav1.FinalizerOrphanDependents:
-		default:
+		case api.SandboxPreparationFinalizer, api.SandboxBootstrapFinalizer, api.SandboxHoldFinalizer,
+			customOwnershipFinalizer:
 			return true
 		}
 	}

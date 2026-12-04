@@ -49,7 +49,8 @@ func TestInitializingDeletionIgnoresGarbageCollectionFinalizers(t *testing.T) {
 				t.Fatal(err)
 			}
 			if current.Annotations[api.AnnotationInitializationPending] != "true" ||
-				slices.Contains(current.Finalizers, api.Finalizer) || !slices.Contains(current.Finalizers, finalizer) {
+				slices.Contains(current.Finalizers, api.Finalizer) != (finalizer == metav1.FinalizerOrphanDependents) ||
+				!slices.Contains(current.Finalizers, finalizer) {
 				t.Fatal("garbage collection must not restore ordinary provisioning or cleanup")
 			}
 			currentNamespace := &corev1.Namespace{}

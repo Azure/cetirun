@@ -698,6 +698,16 @@ namespace's writer pin after drain. An active orphaned namespace and its content
 are retained, not adopted or deleted. A replacement namespace or one now owned by
 another resource is not modified.
 
+When orphan garbage collection is still pending, initialization cleanup waits
+without changing the namespace, even if writes have already drained. Before
+releasing an active orphan's pin, it atomically records the original Agent UID in
+`cetirun.microsoft.com/retained-initialization-owner` on the namespace. This
+receipt survives Agent deletion. New Portal creation, credential edits and
+ordinary Operator provisioning/deletion reject the retained namespace, including
+same-name Agents without supplied credentials and deployments without Broker
+storage. Use a different Agent name or explicitly remove the retained namespace
+after deciding its contents are no longer needed; it is never adopted implicitly.
+
 **Unknown outcomes deliberately hold cleanup indefinitely.** Process loss,
 an ambiguous CREATE, or an unconfirmed acknowledgement retains the barrier;
 deletion requests, restarts, cancellation, object observation, empty lists and
@@ -728,6 +738,10 @@ Pending initialization also blocks credential and configuration edits, sign-in
 operations, and namespace diagnostics. Agent metadata remains readable and
 deletion remains available. Kubernetes foreground and orphan garbage-collection
 finalizers do not indicate that runtime provisioning has started.
+Unrelated controller finalizers are preserved and do not release initialization
+pending; only recorded status or recognized Operator lifecycle finalizers can
+trigger the mixed-version recovery path. Initialization writes and late-write
+cleanup use the same credential inventory in `app/internal/instanceinitialization`.
 
 Deploy the matching Operator and admission handlers before the Portal to avoid
 initialization races during rollout. If an earlier Operator already started

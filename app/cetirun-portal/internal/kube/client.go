@@ -25,6 +25,7 @@ import (
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/configurationcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/agentconfig"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 )
 
 var ErrUnsupportedCustomUpdate = stderrors.New("Custom does not support Gateway Token, Tailscale, or Agent Identity without a governed Sandbox")
@@ -218,6 +219,14 @@ func (c *Client) CreateInstance(ctx context.Context, alias, ownerDisplayName, te
 	if identityEnabled && (optional[0].OwnerTenantID == "" || optional[0].OwnerObjectID == "") {
 		return nil, fmt.Errorf("verified owner identity is required for Agent Identity")
 	}
+	namespace := &corev1.Namespace{}
+	if err := c.client.Get(ctx, client.ObjectKey{Name: "cetirun-" + instanceName}, namespace); err != nil {
+		if !errors.IsNotFound(err) {
+			return nil, fmt.Errorf("inspect instance namespace before creation: %w", err)
+		}
+	} else if err := instanceinitialization.ValidateNamespace(namespace); err != nil {
+		return nil, err
+	}
 	sandboxRef := ""
 	if len(optional) > 0 {
 		sandboxRef = optional[0].SandboxRef
@@ -395,14 +404,21 @@ func (c *Client) createNamespace(ctx context.Context, ns, alias string) (*corev1
 	nsObj := &corev1.Namespace{}
 	err := c.client.Get(ctx, client.ObjectKey{Name: ns}, nsObj)
 	if err == nil {
-		return nil, nil
+		return nil, instanceinitialization.ValidateNamespace(nsObj)
 	}
 	if !errors.IsNotFound(err) {
 		return nil, fmt.Errorf("get namespace %s: %w", ns, err)
 	}
 	nsObj = newInstanceNamespace(ns, alias)
 	if err := c.client.Create(ctx, nsObj); err != nil {
-		return nil, client.IgnoreAlreadyExists(err)
+		if !errors.IsAlreadyExists(err) {
+			return nil, err
+		}
+		current := &corev1.Namespace{}
+		if err := c.client.Get(ctx, client.ObjectKey{Name: ns}, current); err != nil {
+			return nil, err
+		}
+		return nil, instanceinitialization.ValidateNamespace(current)
 	}
 	return nsObj, nil
 }

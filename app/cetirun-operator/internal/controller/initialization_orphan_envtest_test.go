@@ -17,6 +17,7 @@ import (
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/controller"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -346,10 +347,11 @@ func initializationWriterOrphanDeletionAPI(t *testing.T, config *rest.Config, na
 		t.Fatal("drained original namespace must remain active, orphaned, and unpinned")
 	}
 	expectedNamespace.Finalizers = nil
+	expectedNamespace.Annotations[instanceinitialization.RetainedOwnerAnnotation] = string(agent.UID)
 	expectedNamespace.ResourceVersion = currentNamespace.ResourceVersion
 	expectedNamespace.ManagedFields = currentNamespace.ManagedFields
 	if !reflect.DeepEqual(expectedNamespace, currentNamespace) {
-		t.Fatal("orphan cleanup changed namespace state beyond the metadata writer pin")
+		t.Fatal("orphan cleanup changed namespace state beyond the writer pin and retention receipt")
 	}
 	initializationOrphanDeleteNamespace(t, ctx, storage, apiReader, currentNamespace)
 }

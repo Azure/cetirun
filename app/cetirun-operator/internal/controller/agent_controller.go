@@ -51,6 +51,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 )
 
@@ -1420,9 +1421,14 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			if !errors.IsNotFound(err) {
 				return ctrl.Result{}, fmt.Errorf("read namespace ownership before cleanup: %w", err)
 			}
-		} else if len(namespace.OwnerReferences) != 0 {
-			if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+		} else {
+			if err := instanceinitialization.ValidateNamespace(namespace); err != nil {
 				return ctrl.Result{}, err
+			}
+			if len(namespace.OwnerReferences) != 0 {
+				if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 		}
 	}
@@ -1500,6 +1506,9 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			return ctrl.Result{}, fmt.Errorf("get namespace %s for deletion: %w", ns, err)
 		}
 	} else {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return ctrl.Result{}, err
+		}
 		if !reconciledSandbox && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, instance); err != nil {
 				return ctrl.Result{}, err
@@ -1751,6 +1760,9 @@ func (r *AgentReconciler) ensureNamespace(ctx context.Context, ns, alias string,
 	nsObj := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, nsObj)
 	if err == nil {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return err
+		}
 		if len(owner) > 0 && owner[0] != nil && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, owner[0]); err != nil {
 				return err
