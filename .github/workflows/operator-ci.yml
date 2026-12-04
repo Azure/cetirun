@@ -203,6 +203,9 @@ jobs:
       - name: Gate image on fixable high and critical CVEs
         run: python3 scripts/ci/scan_image.py --image cetirun-operator:validation
 
+      - name: Verify Go versions in shipped Operator binaries
+        run: python3 scripts/ci/check_operator_image.py --image cetirun-operator:validation --helm-smoke
+
   terminal-image:
     name: Terminal image CVEs
     runs-on: ubuntu-latest

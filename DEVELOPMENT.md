@@ -269,6 +269,23 @@ These CI checks have no `make check` equivalent: the image CVE scans, the
 `govulncheck` steps, CodeQL, and the dependency review. `make check` also runs
 the Connections MCP and Memory Context tests without `-race`.
 
+After building the Operator as `cetirun-operator:validation`, check its actual
+packaged binaries and scan the final image:
+
+```bash
+python3 -B scripts/ci/check_operator_image.py --image cetirun-operator:validation --helm-smoke
+python3 -B scripts/ci/scan_image.py --image cetirun-operator:validation
+```
+
+These checks use Docker and can download pinned inspection tools and the
+vulnerability database. The binary check reads Go build metadata from the
+manager, Skill Marketplace worker, telemetry program, and bundled Helm CLI.
+Every binary must match `.go-version`; a missing or unreadable binary fails
+the check. On the release architecture, `--helm-smoke` also runs only Helm's
+version command without network access and checks its release and source
+commit metadata. The scan blocks GO-2026-6809 / CVE-2026-111943 at every severity,
+in addition to the existing policy for fixable High and Critical findings.
+
 ## Run components locally
 
 These commands start processes on your workstation. The Portal backend and the
@@ -1158,6 +1175,13 @@ Other rules for checked-in files:
   builder uses the pinned digest.
 - A Go release upgrade changes `.go-version` and the `go` directive of every
   module. Grouped Docker updates do not change them.
+- The Operator builds its bundled Helm CLI from the checksum-pinned source in
+  `scripts/ci/tools.json`, using the same Go builder as its other binaries.
+  Update the Helm source archive checksum and commit together with its CLI
+  version. The build uses Helm's upstream build target to retain its version
+  and Kubernetes compatibility metadata. The development-tool installer still
+  downloads the upstream CLI; those precompiled binaries are not packaged in
+  the Operator image.
 - Do not commit binaries, `web/dist`, `node_modules`, Python caches or virtual
   environments, coverage output, rendered secrets, or local configuration.
 - Keep third-party copyright, license, and source attribution.
@@ -1231,6 +1255,11 @@ tags in the local Docker store. Use an explicit test registry prefix to keep
 them separate. `make deploy-plan` renders the source offline and does not check
 published artifacts. `make deploy` checks that the artifacts exist before it
 writes, and it prints the effective registry, the version, and their origins.
+
+Before promoting a release, the MCR pipeline checks the staged Operator image's
+Go build metadata and runs the image vulnerability gate above. A failed or
+unavailable check stops promotion. Source-module vulnerability checks alone do
+not cover tools bundled in a runtime image.
 
 Deployment needs a complete published release that matches the source. The
 source version alone does not show that the artifacts exist or that they are

@@ -240,6 +240,7 @@ jobs:
             trap 'rm -rf "${verify_dir}"' EXIT
 
             staged_images=()
+            operator_staged_digest=""
             # Resolve and validate staged digests before packaging. The chart is
             # therefore reproducible without consuming any final version tags.
             for artifact in "${image_artifacts[@]}"; do
@@ -250,6 +251,13 @@ jobs:
               if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
                 echo "ERROR: staged image verification returned an invalid digest for ${staged_image}." >&2
                 exit 1
+              fi
+              if [[ "${artifact}" == "cetirun-operator" ]]; then
+                checked_image="${registry}/${REPOSITORY_PREFIX}/staging/${BUILD_ID}/${artifact}@${digest}"
+                docker pull "${checked_image}"
+                python3 -B scripts/ci/check_operator_image.py --image "${checked_image}" --helm-smoke
+                python3 -B scripts/ci/scan_image.py --image "${checked_image}"
+                operator_staged_digest="${digest}"
               fi
               staged_images+=("${artifact}@${digest}")
             done
@@ -269,7 +277,6 @@ jobs:
             chart_digest_json="$(python3 -c 'import hashlib, json, pathlib, sys; directory=pathlib.Path(sys.argv[1]); version=sys.argv[-1]; names=sys.argv[2:-1]; values={name: "sha256:" + hashlib.sha256((directory / (name + "-" + version + ".tgz")).read_bytes()).hexdigest() for name in names}; print(json.dumps(values, sort_keys=True, separators=(",", ":")))' "${package_dir}" "${chart_artifacts[@]}" "${RELEASE_VERSION}")"
             image_digest_json="$(python3 -c 'import json, sys; names=sys.argv[1:-1]; values=dict(item.split("@", 1) for item in names if item.split("@", 1)[0] != "cetirun-operator"); print(json.dumps(values, sort_keys=True, separators=(",", ":")))' "${staged_images[@]}" "${RELEASE_VERSION}")"
             operator_staged_image="${registry}/${REPOSITORY_PREFIX}/staging/${BUILD_ID}/cetirun-operator:${RELEASE_VERSION}"
-            operator_staged_digest="$(az acr repository show --name "${ACR_NAME}" --image "${REPOSITORY_PREFIX}/staging/${BUILD_ID}/cetirun-operator:${RELEASE_VERSION}" --query digest --output tsv)"
             if [[ ! "${operator_staged_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "ERROR: staged operator image has an invalid digest." >&2
               exit 1
@@ -308,7 +315,7 @@ jobs:
                 staged_digest="${operator_wrapper_digest}"
               fi
               versioned_image="${registry}/${repository}:${RELEASE_VERSION}"
-              docker buildx imagetools create --prefer-index=false --tag "${versioned_image}" "${staged_image}"
+              docker buildx imagetools create --prefer-index=false --tag "${versioned_image}" "${staged_image}@${staged_digest}"
               docker buildx imagetools inspect "${versioned_image}" > /dev/null
               digest="$(az acr repository show --name "${ACR_NAME}" --image "${repository}:${RELEASE_VERSION}" --query digest --output tsv)"
               if [[ "${digest}" != "${staged_digest}" ]]; then

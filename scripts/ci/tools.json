@@ -33,6 +33,11 @@
   "helm": {
     "version": "3.22.0",
     "source": "https://github.com/helm/helm/releases/tag/v3.22.0",
+    "sourceArchive": {
+      "url": "https://github.com/helm/helm/archive/144ca65f8501953fa8b41cd1d37c7223051c85b7.tar.gz",
+      "sha256": "b418a3db1021d5ec9b4f906da1b0a97ce85fab319d89a7046842feef8e00eeba",
+      "gitCommit": "144ca65f8501953fa8b41cd1d37c7223051c85b7"
+    },
     "url": "https://get.helm.sh/helm-v3.22.0-linux-{arch}.tar.gz",
     "member": "linux-{arch}/helm",
     "sha256": {

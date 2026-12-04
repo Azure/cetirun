@@ -4,15 +4,34 @@
 ARG VERSION=dev
 ARG GIT_SHA=unknown
 
-# Package the target Helm CLI using the shared tool lock.
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/azurelinux/base/core:3.0@sha256:a333b3233076d8b47d63237760e7b36576c0fe47fbf670d5d3517d2fd6fe5030 AS cetiadmin-tools
-ARG TARGETARCH
+# Compile every shipped Go binary with the same fixed toolchain.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1@sha256:b77a6f88a35209bc77f807c963242b8b49cef2403dfb3a29ced302f1fadb1fd7 AS go-toolchain
+ENV GOTOOLCHAIN=local
+COPY .go-version /go-version
+RUN test "$(go env GOVERSION)" = "go$(cat /go-version)"
+
+# The upstream Helm binary can embed an older, vulnerable Go standard library.
+# Download checksum-pinned source, retaining the shared CLI version lock.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/azurelinux/base/core:3.0@sha256:a333b3233076d8b47d63237760e7b36576c0fe47fbf670d5d3517d2fd6fe5030 AS helm-source
 RUN tdnf install -y ca-certificates python3 && tdnf clean all
-COPY scripts/ci/install_tools.py scripts/ci/tools.json /tools/
-RUN python3 /tools/install_tools.py --arch "${TARGETARCH}" --bin-dir /out/bin helm
+COPY scripts/ci/install_tools.py scripts/ci/prepare_helm_source.py scripts/ci/tools.json /tools/
+RUN python3 /tools/prepare_helm_source.py --output-dir /out
+
+FROM go-toolchain AS helm-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY --from=helm-source /out/ /helm-source/
+RUN tar -xzf /helm-source/helm.tar.gz --strip-components=1 -C /src && \
+    go mod download
+# Use upstream's build target to preserve its Kubernetes version linker flags.
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    make build BINDIR=/out GOFLAGS=-mod=readonly \
+      VERSION="v$(cat /helm-source/version)" GIT_TAG="v$(cat /helm-source/version)" \
+      GIT_COMMIT="$(cat /helm-source/git-commit)" GIT_DIRTY=clean VERSION_METADATA=
 
 # Build stage
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1@sha256:b77a6f88a35209bc77f807c963242b8b49cef2403dfb3a29ced302f1fadb1fd7 AS builder
+FROM go-toolchain AS builder
 ARG VERSION
 ARG GIT_SHA
 ARG TARGETOS
@@ -59,7 +78,8 @@ WORKDIR /
 COPY --from=builder /manager /manager
 COPY --from=builder /skill-marketplace /skill-marketplace
 COPY --from=builder /telemetry /telemetry
-COPY --from=cetiadmin-tools --chmod=0755 /out/bin/helm /usr/local/share/cetirun/cetiadmin/bin/helm
+COPY --from=helm-build --chmod=0755 /out/helm /usr/local/share/cetirun/cetiadmin/bin/helm
+COPY --from=helm-build /src/LICENSE /licenses/helm.LICENSE
 
 # Chart is now pulled from OCI registry at runtime.
 # No bundled chart in the image.
