@@ -69,7 +69,7 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
         admin = values["platform"]["cetirun-operator"]["cetiadmin"]
         for field in ("scope", "teamNames", "targets", "accessHash"):
             self.assertNotIn(field, admin)
-        self.assertEqual(admin["platformReadNamespaces"], [])
+        self.assertEqual(admin["platformReadNamespaces"], ["cetirun-system", "cetirun-istio", "aks-istio-system", "aks-istio-ingress", "kube-system"])
 
     def test_instance_name_fits_helm_release_before_tools(self):
         for enabled in (True, False):
@@ -109,11 +109,61 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
         self.assertNotIn("scope", admin)
 
     def test_platform_diagnostics_require_namespace_labels(self):
-        for value in ("platform", None, [42], [""], ["Wrong_Name"], ["platform.example"], ["a" * 64]):
+        for value in ("platform", [42], [""], ["Wrong_Name"], ["platform.example"], ["a" * 64]):
             with self.subTest(value=value):
                 self.admin["platformReadNamespaces"] = value
                 with self.assertRaisesRegex(ValueError, "cetiadmin.platformReadNamespaces"):
                     self.configure(self.config)
+
+    def test_platform_read_namespaces_default_to_the_namespaces_of_the_deployment(self):
+        default = [self.config["platform"]["namespace"], self.config["istio"]["namespace"],
+                   self.config["istio"]["controlPlaneNamespace"], self.config["istio"]["ingressNamespace"], "kube-system"]
+        for supplied, expected in ((full.DELETE, default), (None, default), ([], []), (["observability"], ["observability"])):
+            with self.subTest(supplied=supplied):
+                config = copy.deepcopy(self.config)
+                admin = config["platform"]["values"]["cetirun-operator"]["cetiadmin"]
+                if supplied is full.DELETE:
+                    admin.pop("platformReadNamespaces")
+                else:
+                    admin["platformReadNamespaces"] = supplied
+                with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
+                    _, values = self.configure(config)
+                self.assertEqual(values["platform"]["cetirun-operator"]["cetiadmin"]["platformReadNamespaces"], expected)
+        # A namespace that the deployment uses twice is listed once.
+        config = copy.deepcopy(self.config)
+        config["istio"]["ingressNamespace"] = config["istio"]["controlPlaneNamespace"]
+        config["platform"]["values"]["cetirun-operator"]["cetiadmin"].pop("platformReadNamespaces")
+        _, values = self.configure(config)
+        self.assertEqual(values["platform"]["cetirun-operator"]["cetiadmin"]["platformReadNamespaces"],
+                         [name for name in default if name != self.config["istio"]["ingressNamespace"]])
+        # A disabled CetiAdmin keeps the chart default, and so the configuration hash of its confirmed disable.
+        self.admin.pop("platformReadNamespaces")
+        self.admin["enabled"] = False
+        _, values = self.configure(self.config)
+        self.assertEqual(values["platform"]["cetirun-operator"]["cetiadmin"]["platformReadNamespaces"], [])
+
+    def test_api_audience_and_addresses_that_are_left_out_are_read_from_the_target(self):
+        for audience, cidrs in ((full.DELETE, full.DELETE), ("", []), (None, None), (full.DELETE, ["192.0.2.10/32"]),
+                                ("api://explicit-audience", full.DELETE)):
+            with self.subTest(audience=audience, cidrs=cidrs):
+                config = copy.deepcopy(self.config)
+                access = config["platform"]["values"]["cetirun-operator"]["cetiadmin"]["kubernetes"]
+                for field, value in (("apiAudience", audience), ("apiEgressCIDRs", cidrs)):
+                    if value is full.DELETE:
+                        access.pop(field)
+                    else:
+                        access[field] = value
+                with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
+                    config, values = self.configure(config)
+                actual = values["platform"]["cetirun-operator"]["cetiadmin"]["kubernetes"]
+                expected = [field for field, value in (("apiAudience", audience), ("apiEgressCIDRs", cidrs)) if value in (full.DELETE, "", [], None)]
+                self.assertEqual(config["_cetiadminTargetInputs"], expected)
+                self.assertEqual(actual["apiAudience"], DEPLOY.CETIADMIN_TARGET_AUDIENCE if "apiAudience" in expected else audience)
+                self.assertEqual(actual["apiEgressCIDRs"], [DEPLOY.CETIADMIN_TARGET_CIDR] if "apiEgressCIDRs" in expected else cidrs)
+        self.admin["enabled"] = False
+        self.admin["kubernetes"].pop("apiAudience")
+        config, _ = self.configure(self.config)
+        self.assertEqual(config["_cetiadminTargetInputs"], [])
 
     def test_fields_are_preserved_without_an_extra_chart_or_image(self):
         before = copy.deepcopy(self.config)
@@ -127,8 +177,7 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
         self.assertEqual(set(DEPLOY.CHARTS), {"platform", "broker", "istio"})
 
     def test_owner_budget_and_api_inputs_are_required_before_tools(self):
-        for field in ("owner.alias", "owner.tenantID", "owner.objectID", "model.initialMonthlyBudgetUSD",
-                      "kubernetes.apiAudience", "kubernetes.apiEgressCIDRs"):
+        for field in ("owner.alias", "owner.tenantID", "owner.objectID", "model.initialMonthlyBudgetUSD"):
             with self.subTest(field=field):
                 config = copy.deepcopy(self.config)
                 parent = config["platform"]["values"]["cetirun-operator"]["cetiadmin"]
@@ -678,7 +727,8 @@ class CetiAdminDeploymentTests(full.DeploymentFixture, unittest.TestCase):
         self.assertEqual(set(plan["artifacts"]["images"]),
                          {entry["name"] for entry in json.loads((full.ROOT / "scripts/release-artifacts.json").read_text())["images"]})
         self.assertEqual(len(plan["artifacts"]["charts"]), 9)
-        self.assertEqual(plan["cetiadmin"], {"enabled": True, "operatorRemovalRequested": False, "stopConfirmed": False})
+        self.assertEqual(plan["cetiadmin"], {"enabled": True, "operatorRemovalRequested": False, "stopConfirmed": False,
+                                             "platformReadNamespaces": admin["platformReadNamespaces"], "readFromTarget": []})
         encoded = json.dumps(plan)
         for private in (admin["owner"]["objectID"], admin["monitor"]["slackSecretName"], admin["azureWorkloadIdentity"]["clientId"]):
             self.assertNotIn(private, encoded)
@@ -705,9 +755,106 @@ class CetiAdminDeploymentTests(full.DeploymentFixture, unittest.TestCase):
                                 cwd=full.ROOT, env=env, text=True, capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
-        self.assertEqual(plan["cetiadmin"], {"enabled": True, "operatorRemovalRequested": False, "stopConfirmed": False})
+        self.assertEqual(plan["cetiadmin"], {"enabled": True, "operatorRemovalRequested": False, "stopConfirmed": False,
+                                             "platformReadNamespaces": admin["platformReadNamespaces"], "readFromTarget": []})
         for private in (admin["owner"]["objectID"], admin["monitor"]["slackSecretName"], admin["azureWorkloadIdentity"]["clientId"]):
             self.assertNotIn(private, result.stdout + result.stderr)
+
+    def enabled(self, name="charts", **kubernetes):
+        admin = admin_values(self.config)
+        admin.pop("migrationSource")
+        for field, value in kubernetes.items():
+            if value is full.DELETE:
+                admin["kubernetes"].pop(field)
+            else:
+                admin["kubernetes"][field] = value
+        self.config["platform"]["values"]["cetirun-operator"]["cetiadmin"] = admin
+        return self.deployment(name=name)
+
+    def review_position(self, d):
+        """The position of the first TokenReview among the commands, and of the first write."""
+        review = next(index for index, command in enumerate(d.commands) if command[4:6] == ["create", "-f"])
+        first_write = d.commands.index(list(map(str, d.writes[0]))) if d.writes else len(d.commands)
+        return review, first_write
+
+    def test_api_inputs_that_are_left_out_are_read_and_verified_before_any_write(self):
+        d = self.enabled(apiAudience=full.DELETE, apiEgressCIDRs=full.DELETE)
+        self.assertEqual(d.plan()["cetiadmin"]["readFromTarget"], ["kubernetes.apiAudience", "kubernetes.apiEgressCIDRs"])
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            d.execute()
+        review, first_write = self.review_position(d)
+        self.assertLess(review, first_write)
+        self.assertIn("audience " + d.api_issuer, stdout.getvalue())
+        platform = [values for name, values, _ in d.applied if name == "platform"]
+        self.assertTrue(platform)
+        for values in platform:
+            access = values["cetirun-operator"]["cetiadmin"]["kubernetes"]
+            # The ready API server address only, and the issuer that the API server accepts.
+            self.assertEqual((access["apiAudience"], access["apiEgressCIDRs"]), (d.api_issuer, ["192.0.2.20/32"]))
+        source = next(doc for doc in d.documents["platform"] if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "cetirun-cetiadmin-config")
+        self.assertEqual(json.loads(source["data"]["config.json"])["kubernetes"]["apiAudience"], d.api_issuer)
+        for command in d.commands:
+            self.assertNotIn(DEPLOY.CETIADMIN_TARGET_AUDIENCE, " ".join(command))
+        # A repeated preflight keeps what it read, and checks the audience again.
+        reads = sum(command[4:7] == ["get", "--raw", "/.well-known/openid-configuration"] for command in d.commands)
+        d.preflight()
+        self.assertEqual(sum(command[4:7] == ["get", "--raw", "/.well-known/openid-configuration"] for command in d.commands), reads)
+
+    def test_an_issuer_that_the_api_server_refuses_stops_before_any_write(self):
+        d = self.enabled(apiAudience=full.DELETE, apiEgressCIDRs=full.DELETE)
+        d.api_audiences = {"https://kubernetes.default.svc.cluster.local"}
+        with self.assertRaisesRegex(ValueError, "issuer of the cluster, https://issuer.example.invalid/cluster/: token audiences .*"
+                                                "Set cetiadmin.kubernetes.apiAudience"):
+            d.execute()
+        self.assertEqual(d.writes, [])
+
+    def test_an_explicit_audience_is_verified_and_the_issuer_is_not_read(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                d = self.enabled(name=f"explicit-{accepted}", apiAudience="api://explicit-audience")
+                if accepted:
+                    d.api_audiences.add("api://explicit-audience")
+                    d.execute()
+                    self.assertLess(*self.review_position(d))
+                    applied = [values for name, values, _ in d.applied if name == "platform"][-1]
+                    self.assertEqual(applied["cetirun-operator"]["cetiadmin"]["kubernetes"]["apiAudience"], "api://explicit-audience")
+                else:
+                    with self.assertRaisesRegex(ValueError, "for cetiadmin.kubernetes.apiAudience: token audiences"):
+                        d.execute()
+                    self.assertEqual(d.writes, [])
+                self.assertFalse(any("/.well-known/openid-configuration" in command for command in d.commands))
+                self.assertFalse(any(command[4:6] == ["get", "endpointslices"] for command in d.commands))
+
+    def test_a_review_of_another_identity_is_a_refusal_and_the_token_is_not_shown(self):
+        d = self.enabled(name="identity", apiAudience="api://explicit-audience")
+        d.api_audiences.add("api://explicit-audience")
+        d.api_review_username = "system:serviceaccount:default:other"
+        with self.assertRaisesRegex(ValueError, "for cetiadmin.kubernetes.apiAudience$"):
+            d.execute()
+        self.assertEqual(d.writes, [])
+        d = self.enabled(name="echo", apiAudience="api://explicit-audience")
+        d.api_review_error = "invalid bearer token {token}"
+        with self.assertRaisesRegex(ValueError, "for cetiadmin.kubernetes.apiAudience$") as refused:
+            d.execute()
+        self.assertNotIn("synthetic-token", str(refused.exception))
+        self.assertEqual(d.writes, [])
+
+    def test_api_addresses_must_be_ready_and_routable(self):
+        for index, endpoints in enumerate(([], [{"addresses": ["192.0.2.30"], "conditions": {"ready": False}}],
+                                           [{"addresses": ["127.0.0.1"]}], [{"addresses": ["169.254.169.254"]}],
+                                           [{"addresses": ["not-an-address"]}])):
+            with self.subTest(endpoints=endpoints):
+                d = self.enabled(name=f"addresses-{index}", apiEgressCIDRs=full.DELETE)
+                d.api_endpoints = endpoints
+                with self.assertRaisesRegex(ValueError, "default/kubernetes Service .*set cetiadmin.kubernetes.apiEgressCIDRs"):
+                    d.execute()
+                self.assertEqual(d.writes, [])
+
+    def test_the_render_only_inputs_are_never_written(self):
+        d = self.enabled(apiAudience=full.DELETE, apiEgressCIDRs=full.DELETE)
+        with self.assertRaisesRegex(ValueError, "not read from the target"):
+            d.upgrade("platform")
+        self.assertEqual(d.writes, [])
 
     def test_disable_preserves_source_and_protection_during_normal_upgrade(self):
         admin = admin_values(self.config)
