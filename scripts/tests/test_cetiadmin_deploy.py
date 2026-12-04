@@ -44,11 +44,26 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
         self.admin = admin_values(self.config)
         self.config["platform"]["values"]["cetirun-operator"]["cetiadmin"] = self.admin
 
-    def test_published_environment_example_enables_cetiadmin(self):
-        config = full.yaml.safe_load(full.FIXTURE.read_text())
-        with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
-            _, values = self.configure(config)
-        self.assertIs(values["platform"]["cetirun-operator"]["cetiadmin"]["enabled"], True)
+    def test_published_environment_examples_leave_cluster_inputs_to_make_deploy(self):
+        example = full.yaml.safe_load(full.FIXTURE.read_text())
+        documented = copy.deepcopy(example)
+        readme = (full.ROOT / "app/cetirun-platform/README.md").read_text()
+        for block in re.findall(r"^```yaml\n(.*?)^```", readme, re.MULTILINE | re.DOTALL):
+            document = full.yaml.safe_load(block)
+            admin = document.get("platform", {}).get("values", {}).get("cetirun-operator", {}).get("cetiadmin") if isinstance(document, dict) else None
+            if admin:
+                documented["platform"]["values"]["cetirun-operator"]["cetiadmin"] = admin
+        self.assertNotEqual(documented, example)
+        istio = example["istio"]
+        namespaces = list(dict.fromkeys([example["platform"]["namespace"], istio["namespace"], istio["controlPlaneNamespace"],
+                                         istio["ingressNamespace"], "kube-system"]))
+        for name, config in (("example", example), ("README", documented)):
+            with self.subTest(name), patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
+                config, values = self.configure(config)
+                admin = values["platform"]["cetirun-operator"]["cetiadmin"]
+                self.assertIs(admin["enabled"], True)
+                self.assertEqual(config["_cetiadminTargetInputs"], ["apiAudience", "apiEgressCIDRs"])
+                self.assertEqual(admin["platformReadNamespaces"], namespaces)
 
     def test_legacy_scope_is_rejected_before_tools_even_when_disabled(self):
         for enabled in (True, False):

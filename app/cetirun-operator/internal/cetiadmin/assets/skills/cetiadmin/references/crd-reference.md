@@ -178,10 +178,13 @@ release. Custom ports and endpoint modes come from that target's explicit spec.
 
 ## Diagnostic coverage and write boundaries
 
-The bound installation selects managed Agent namespaces and explicit
-`platformReadNamespaces`. Platform components can live in differently named
-namespaces; examples such as `cetirun-system`, `cetirun-portal`,
-`aks-istio-system`, `aks-istio-ingress`, and `kube-system` are not implicit grants.
+The bound installation selects managed Agent namespaces, your own namespace,
+and explicit `platformReadNamespaces`. Unless the environment file sets that
+list, `make deploy` fills it with the platform namespace, the Istio namespaces,
+and `kube-system`. A chart installation without `make deploy` grants none.
+Platform components can live in differently named namespaces; examples such as
+`cetirun-system`, `cetirun-portal`, `aks-istio-system`, `aks-istio-ingress`, and
+`kube-system` are not implicit grants.
 
 | Diagnostic purpose | Read-only resource domains |
 | --- | --- |
@@ -205,6 +208,12 @@ no logs, and that is not a permission gap: when a Deployment has no available
 replicas and the Pod status gives the reason, for example `ImagePullBackOff`,
 the component is degraded. Report that reason, and list the missing logs
 separately.
+
+If every request of your `cetiadmin` context fails with `Unauthorized`, the API
+server refuses your token. That is not a permission gap. The Operator reports it
+in the `KubernetesAPIReady` condition of your Agent, and an administrator must
+set `cetiadmin.kubernetes.apiAudience` to an audience that the API server
+accepts.
 
 Allowed writes are limited to admitted Agent creation/updates, eligible ordinary
 Pod restart/exec, exact native-auth fields, confirmed PVC growth, target Events,
