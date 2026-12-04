@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Qualify the pinned Hermes MCP transport against an isolated TLS MCP server."""
+"""Qualify the pinned Hermes MCP transport and run loop against an isolated TLS MCP server."""
 
 import argparse
 import asyncio
@@ -152,6 +152,7 @@ async def qualify(source, directory):
             await refuses()
             assert seen and all(method == "POST" and path == "/mcp" for method, path, _ in seen)
         mode["status"] = 0
+        await qualify_parked_revival(source, directory, installer, auth, transport, mcp_tool, endpoint, mode)
         for bad_token in (None, token(time.time() - 1), "invalid"):
             if bad_token is None:
                 auth.TOKEN_PATH.unlink()
@@ -181,6 +182,69 @@ async def qualify(source, directory):
         listener.close()
 
 
+async def qualify_parked_revival(source, directory, installer, auth, transport, mcp_tool, endpoint, mode):
+    """A parked platform server probes again soon after its first connection; other servers keep
+    the pinned interval. The platform MCP refuses a starting Agent until it is Ready."""
+    server_run = types.ModuleType("cetirun_mcp_server_run")
+    path = source / "tools/mcp_tool_server_run.py"
+    server_run.__file__ = str(path)
+    exec(compile(installer.prepare_server_run_patch(path.read_bytes()), str(path), "exec"), server_run.__dict__)
+    waits = []
+
+    class Parked(server_run.MCPServerRunMixin, mcp_tool.MCPServerTask):
+        def _deregister_tools(self):
+            pass
+
+        async def _wait_for_reconnect_or_shutdown(self, timeout=None):
+            waits.append(timeout)
+            return "shutdown"
+
+    for url, expected in ((endpoint, auth.PLATFORM_PARKED_RETRY_SECONDS),
+                          ("https://127.0.0.1:9/other", mcp_tool._PARKED_RETRY_INTERVAL)):
+        parked = Parked("cetirun-parked")
+        parked._config = {"url": url}
+        assert await parked._park("qualification") is True
+        assert waits[-1] == expected, (url, waits)
+
+    # The real loop: refused, parked, then connected again within the shortened interval.
+    name = "cetirun-revival"
+    home = Path(os.environ["HERMES_HOME"])
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(f"mcp_servers:\n  {name}:\n    url: {endpoint}\n")
+    retries, interval = mcp_tool._MAX_INITIAL_CONNECT_RETRIES, auth.PLATFORM_PARKED_RETRY_SECONDS
+    mcp_tool._MAX_INITIAL_CONNECT_RETRIES, auth.PLATFORM_PARKED_RETRY_SECONDS = 0, 0.5
+    connected = asyncio.Event()
+
+    class Revival(server_run.MCPServerRunMixin, transport.MCPServerTransportMixin, mcp_tool.MCPServerTask):
+        async def _serve_transport(self, connection, label, timeout):
+            async with connection as streams:
+                async with mcp_tool.ClientSession(*streams[:2]) as session:
+                    await session.initialize()
+            connected.set()
+            self._shutdown_event.set()
+            return "complete"
+
+    mode["status"] = 401
+    revival = Revival(name)
+    running = asyncio.create_task(revival.run({"url": endpoint, "connect_timeout": 2, "skip_preflight": True}))
+    try:
+        for _ in range(500):
+            if revival._was_parked or running.done():
+                break
+            await asyncio.sleep(0.02)
+        assert revival._was_parked and not connected.is_set(), "a refused platform server was not parked"
+        mode["status"] = 0
+        started = time.monotonic()
+        await asyncio.wait_for(connected.wait(), 10)
+        assert time.monotonic() - started < 5, "the parked platform server did not probe again soon"
+        await asyncio.wait_for(running, 10)
+    finally:
+        mode["status"] = 0
+        mcp_tool._MAX_INITIAL_CONNECT_RETRIES, auth.PLATFORM_PARKED_RETRY_SECONDS = retries, interval
+        if not running.done():
+            running.cancel()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
@@ -190,7 +254,7 @@ def main():
         os.environ.update(HOME=temporary, HERMES_HOME=str(directory / ".hermes"),
                           HERMES_SKIP_AUTO_UPDATE="1", NO_PROXY="127.0.0.1,localhost")
         asyncio.run(qualify(args.source.resolve(), directory))
-    print("Pinned Hermes MCP TLS, rotation, redirect and transport checks passed")
+    print("Pinned Hermes MCP TLS, rotation, redirect, transport and parked revival checks passed")
 
 
 if __name__ == "__main__":
