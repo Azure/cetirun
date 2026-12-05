@@ -477,9 +477,9 @@ only if that cluster accepts it; it is not a universal value. While CetiAdmin
 runs, the operator reviews a token of its ServiceAccount about every ten
 minutes. When the API server refuses it, the CetiAdmin Agent is `Failed`, and
 its `KubernetesAPIReady` condition gives the audience and the answer. If a later
-check cannot run, the refusal stays until a review accepts the token. The
-post-install and post-upgrade checks then wait, and name the refusal if they
-time out.
+check cannot run, or the Pod restarts, the refusal stays until a review accepts
+the token. The post-install and post-upgrade checks then wait, and name the
+refusal if they time out.
 
 CetiAdmin automatically manages all standard Agents owned by this Operator,
 regardless of their Team. There is no Agent or Team allowlist. The

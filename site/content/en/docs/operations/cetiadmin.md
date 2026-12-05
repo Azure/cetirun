@@ -225,9 +225,10 @@ resolves to.
 While CetiAdmin runs, the operator does the same check about every ten minutes.
 When the API server refuses the token, the CetiAdmin Agent is `Failed`. Its
 `KubernetesAPIReady` condition gives the audience and the answer of the API
-server. If a later check cannot run, the refusal stays until a review accepts
-the token. The check of a Helm installation or upgrade then waits for CetiAdmin,
-and names the refusal if it times out. The configuration steps of a chart installation are in the
+server. If a later check cannot run, or the Pod restarts, the refusal stays
+until a review accepts the token. The check of a Helm installation or upgrade
+then waits for CetiAdmin, and names the refusal if it times out. The
+configuration steps of a chart installation are in the
 [platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
 
 ## Disable CetiAdmin
