@@ -139,9 +139,13 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
                 examples.append(admin)
         self.assertEqual(len(examples), 1)
         inputs = self.values()
-        inputs["cetiadmin"] = examples[0]
+        # The example leaves the API audience and addresses to make deploy,
+        # which reads them from the target.
+        example = copy.deepcopy(examples[0])
+        example["kubernetes"] = {**inputs["cetiadmin"]["kubernetes"], **example["kubernetes"]}
+        inputs["cetiadmin"] = example
         config = self.config(self.render(inputs))
-        self.assertEqual(config["platformReadNamespaces"], ["cetirun-system"])
+        self.assertEqual(config["platformReadNamespaces"], [])
         for field in ("scope", "teamNames", "targets", "accessHash"):
             self.assertNotIn(field, config)
 

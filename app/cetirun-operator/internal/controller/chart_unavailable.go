@@ -60,7 +60,9 @@ func (r *AgentReconciler) preparationFailed(ctx context.Context, instance *api.A
 	// The release stays as installed, but the workload's health does not wait
 	// for the registry: an Agent that loses its Pod stops being Ready, and is
 	// Ready again when its Pod recovers. Do not override a suspension, failure
-	// or provisioning wait for a different prerequisite.
+	// or provisioning wait for a different prerequisite. A CetiAdmin whose API
+	// token the API server refused stays Failed when its Pod recovers: only a
+	// check of the token, which this pass does not run, ends the refusal.
 	var observeErr error
 	ready := meta.FindStatusCondition(instance.Status.Conditions, api.ConditionReady)
 	workloadOnly := ready != nil && (ready.Status == metav1.ConditionTrue || ready.Reason == "PodNotReady")
@@ -70,6 +72,9 @@ func (r *AgentReconciler) preparationFailed(ctx context.Context, instance *api.A
 		workloadReady, _, observeErr = r.observeWorkload(ctx, instance)
 		if workloadOnly && isConditionTrue(instance.Status.Conditions, builtInPrerequisitesReady) {
 			setWorkloadReadiness(instance, workloadReady)
+			if workloadReady {
+				keepAPITokenRefusal(instance)
+			}
 		} else if workloadOnly && (!workloadReady || instance.Status.Phase == api.PhaseProvisioning) {
 			instance.Status.Phase = api.PhaseProvisioning
 			setCondition(&instance.Status.Conditions, api.ConditionReady,
