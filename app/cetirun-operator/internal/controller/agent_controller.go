@@ -134,7 +134,7 @@ type AgentReconciler struct {
 	aiGatewayClientFactory func(context.Context) (aiGatewayKeyClient, error)
 	// cetiAdminTokenCheck is test-only dependency injection. A nil check is
 	// checkCetiAdminAPIToken.
-	cetiAdminTokenCheck func(context.Context, *cetirunv1alpha1.Agent) string
+	cetiAdminTokenCheck func(context.Context, *cetirunv1alpha1.Agent) (string, error)
 	// aiGatewayCatalog is the operator's view of the Gateway's models, kept
 	// fresh by reconciles and the catalog publisher.
 	aiGatewayCatalog aiGatewayCatalog
@@ -1380,7 +1380,13 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	if r.cetiAdminTokenCheck != nil {
 		checkToken = r.cetiAdminTokenCheck
 	}
-	if refusal := checkToken(ctx, instance); refusal != "" {
+	refusal, err := checkToken(ctx, instance)
+	if err != nil {
+		// Without its binding, nothing tells whether an earlier refusal still
+		// holds, so the Agent is not published Ready.
+		return ctrl.Result{}, err
+	}
+	if refusal != "" {
 		refusedBefore := func(before *metav1.Condition, reason string) bool {
 			return before != nil && before.Status == metav1.ConditionFalse && before.Reason == reason && sameAPITokenRefusal(before.Message, refusal)
 		}
