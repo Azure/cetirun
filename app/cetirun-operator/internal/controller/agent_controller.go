@@ -1374,6 +1374,17 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return workloadResult, err
 	}
 
+	// A requeue calculated once serves the Ready path and the path of a refused
+	// CetiAdmin, so that a refusal of its API token does not delay an earlier
+	// pass that the AI Gateway or ingress mTLS needs.
+	requeueAfter := 10 * time.Minute
+	if controls, ok := prepared.Values["sandboxWorkload"].(map[string]any); ok && controls["ingressMTLS"] == true {
+		requeueAfter = 5 * time.Second
+	}
+	if aiGatewayRequeueAfter > 0 && aiGatewayRequeueAfter < requeueAfter {
+		requeueAfter = aiGatewayRequeueAfter
+	}
+
 	// 11a. A running CetiAdmin needs the API server to accept its API token.
 	apiBefore := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionKubernetesAPIReady).DeepCopy()
 	checkToken := r.checkCetiAdminAPIToken
@@ -1415,7 +1426,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "KubernetesAPITokenRefused", refusal)
 		}
 		// As for a Ready Agent: a change of the configuration reconciles at once.
-		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	// 12. Persist Ready after prerequisites and workload observation.
@@ -1431,13 +1442,6 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		r.EventRecorder.Event(instance, corev1.EventTypeNormal, "InstanceReady", "Agent fully operational")
 	}
 	logger.Info("Reconciliation complete", "alias", alias, "accessURL", accessURLPathBased(instance.Name, r.DomainSuffix))
-	requeueAfter := 10 * time.Minute
-	if controls, ok := prepared.Values["sandboxWorkload"].(map[string]any); ok && controls["ingressMTLS"] == true {
-		requeueAfter = 5 * time.Second
-	}
-	if aiGatewayRequeueAfter > 0 && aiGatewayRequeueAfter < requeueAfter {
-		requeueAfter = aiGatewayRequeueAfter
-	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 

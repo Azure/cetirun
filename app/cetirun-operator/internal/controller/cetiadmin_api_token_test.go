@@ -14,10 +14,13 @@ import (
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/cetiadmin"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
+	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,11 +32,13 @@ import (
 // check, and records what the operator asked. A request with audiences gets
 // "synthetic-token" and the review status; a request without audiences, for the
 // API server's own audiences, gets "synthetic-control-token" and the control
-// status, which authenticates the CetiAdmin ServiceAccount unless set.
+// status, which authenticates the CetiAdmin ServiceAccount unless set. The
+// reviews of a token first take the answers of statuses or controls, in order.
 type apiTokenReviewer struct {
 	requestErr, controlRequestErr, reviewErr error
 	status                                   authenticationv1.TokenReviewStatus
 	control                                  *authenticationv1.TokenReviewStatus
+	statuses, controls                       []authenticationv1.TokenReviewStatus
 	requested                                []*authenticationv1.TokenRequest
 	requestedFor                             client.ObjectKey
 	reviewed                                 []string
@@ -74,12 +79,16 @@ func (a *apiTokenReviewer) client(t *testing.T) client.Client {
 			}
 			a.reviewed = append(a.reviewed, review.Spec.Token)
 			switch {
+			case review.Spec.Token == "synthetic-control-token" && len(a.controls) > 0:
+				review.Status, a.controls = a.controls[0], a.controls[1:]
 			case review.Spec.Token == "synthetic-control-token" && a.control != nil:
 				review.Status = *a.control
 			case review.Spec.Token == "synthetic-control-token":
 				review.Status = authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: cetiAdminTestUsername}}
 			case a.reviewErr != nil:
 				return a.reviewErr
+			case len(a.statuses) > 0:
+				review.Status, a.statuses = a.statuses[0], a.statuses[1:]
 			default:
 				review.Status = a.status
 			}
@@ -96,30 +105,38 @@ func TestCetiAdminAPITokenCheck(t *testing.T) {
 	account := client.ObjectKey{Namespace: "cetirun-cetiadmin", Name: "cetirun-cetiadmin"}
 	refusedReview := `token audiences ["kubernetes-api"] is invalid for the target audiences ["https://issuer.example.invalid/"]`
 	unavailable := &authenticationv1.TokenReviewStatus{Error: "synthetic authenticator unavailable"}
+	accepted := authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: cetiAdminTestUsername}}
+	refusedTwice := []string{"synthetic-token", "synthetic-control-token", "synthetic-token", "synthetic-control-token"}
 	for _, c := range []struct {
 		name                                     string
 		requestErr, controlRequestErr, reviewErr error
 		status                                   authenticationv1.TokenReviewStatus
 		control                                  *authenticationv1.TokenReviewStatus
+		statuses, controls                       []authenticationv1.TokenReviewStatus
 		want                                     metav1.ConditionStatus
 		reason                                   string
 		reviewed                                 []string
 	}{
-		{name: "accepted", status: authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: cetiAdminTestUsername}},
-			want: metav1.ConditionTrue, reason: "APITokenAccepted", reviewed: []string{"synthetic-token"}},
+		{name: "accepted", status: accepted, want: metav1.ConditionTrue, reason: "APITokenAccepted", reviewed: []string{"synthetic-token"}},
 		{name: "refused", status: authenticationv1.TokenReviewStatus{Error: refusedReview}, want: metav1.ConditionFalse, reason: "APITokenRefused",
-			reviewed: []string{"synthetic-token", "synthetic-control-token"}},
-		{name: "refused without an answer", want: metav1.ConditionFalse, reason: "APITokenRefused",
-			reviewed: []string{"synthetic-token", "synthetic-control-token"}},
+			reviewed: refusedTwice},
+		{name: "refused without an answer", want: metav1.ConditionFalse, reason: "APITokenRefused", reviewed: refusedTwice},
 		{name: "another identity", status: authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: "system:serviceaccount:default:default"}},
 			want: metav1.ConditionFalse, reason: "APITokenRefused", reviewed: []string{"synthetic-token"}},
 		{name: "review echoes the token", status: authenticationv1.TokenReviewStatus{Error: "invalid bearer token synthetic-token"},
-			want: metav1.ConditionFalse, reason: "APITokenRefused", reviewed: []string{"synthetic-token", "synthetic-control-token"}},
+			want: metav1.ConditionFalse, reason: "APITokenRefused", reviewed: refusedTwice},
+		// The API server could not check tokens at the first review and can
+		// again at the control: the second review decides.
+		{name: "the API server can check tokens again before the second review", statuses: []authenticationv1.TokenReviewStatus{*unavailable, accepted},
+			want: metav1.ConditionTrue, reason: "APITokenAccepted", reviewed: []string{"synthetic-token", "synthetic-control-token", "synthetic-token"}},
+		{name: "the API server stops checking tokens after the control", status: authenticationv1.TokenReviewStatus{Error: refusedReview},
+			controls: []authenticationv1.TokenReviewStatus{accepted, *unavailable},
+			want:     metav1.ConditionUnknown, reason: "APITokenCheckFailed", reviewed: refusedTwice},
 		{name: "the API server cannot check tokens", status: authenticationv1.TokenReviewStatus{Error: refusedReview}, control: unavailable,
 			want: metav1.ConditionUnknown, reason: "APITokenCheckFailed", reviewed: []string{"synthetic-token", "synthetic-control-token"}},
 		{name: "the control token authenticates another identity", status: authenticationv1.TokenReviewStatus{Error: refusedReview},
 			control: &authenticationv1.TokenReviewStatus{Authenticated: true, User: authenticationv1.UserInfo{Username: "system:serviceaccount:default:default"}},
-			want: metav1.ConditionUnknown, reason: "APITokenCheckFailed", reviewed: []string{"synthetic-token", "synthetic-control-token"}},
+			want:    metav1.ConditionUnknown, reason: "APITokenCheckFailed", reviewed: []string{"synthetic-token", "synthetic-control-token"}},
 		{name: "control token request failed", status: authenticationv1.TokenReviewStatus{Error: refusedReview}, controlRequestErr: errors.New("synthetic forbidden"),
 			want: metav1.ConditionUnknown, reason: "APITokenCheckFailed", reviewed: []string{"synthetic-token"}},
 		{name: "token request failed", requestErr: errors.New("synthetic forbidden"), want: metav1.ConditionUnknown, reason: "APITokenCheckFailed"},
@@ -127,7 +144,8 @@ func TestCetiAdminAPITokenCheck(t *testing.T) {
 			reviewed: []string{"synthetic-token"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			reviewer := &apiTokenReviewer{requestErr: c.requestErr, controlRequestErr: c.controlRequestErr, reviewErr: c.reviewErr, status: c.status, control: c.control}
+			reviewer := &apiTokenReviewer{requestErr: c.requestErr, controlRequestErr: c.controlRequestErr, reviewErr: c.reviewErr, status: c.status, control: c.control,
+				statuses: c.statuses, controls: c.controls}
 			r := &AgentReconciler{Client: reviewer.client(t), CetiAdmin: provider}
 			instance := agent.DeepCopy()
 			refusal, err := r.checkCetiAdminAPIToken(context.Background(), instance)
@@ -158,23 +176,29 @@ func TestCetiAdminAPITokenCheck(t *testing.T) {
 			if c.name == "refused" && !strings.Contains(refusal, "target audiences") {
 				t.Fatalf("the refusal drops the answer of the review: %s", refusal)
 			}
-			if c.name == "the API server cannot check tokens" && !strings.Contains(condition.Message, "authenticator unavailable") {
+			if (c.control == unavailable || len(c.controls) > 0) && !strings.Contains(condition.Message, "authenticator unavailable") {
 				t.Fatalf("the condition drops the answer of the control review: %s", condition.Message)
 			}
 		})
 	}
+	// An Agent that CetiAdmin does not manage gets no check, and loses a
+	// condition from an earlier check, which nothing would end any more.
 	t.Run("other Agents", func(t *testing.T) {
 		reviewer := &apiTokenReviewer{}
 		r := &AgentReconciler{Client: reviewer.client(t), CetiAdmin: provider}
 		other := agent.DeepCopy()
 		other.UID = "ordinary-uid"
+		setCondition(&other.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", "an earlier refusal")
 		if refusal, err := r.checkCetiAdminAPIToken(context.Background(), other); refusal != "" || err != nil || reviewer.requested != nil ||
 			meta.FindStatusCondition(other.Status.Conditions, api.ConditionKubernetesAPIReady) != nil {
-			t.Fatal("an ordinary Agent got a token check")
+			t.Fatal("an ordinary Agent got a token check or kept the condition")
 		}
 		r.CetiAdmin = nil
-		if refusal, err := r.checkCetiAdminAPIToken(context.Background(), agent.DeepCopy()); refusal != "" || err != nil || reviewer.requested != nil {
-			t.Fatal("an operator without CetiAdmin checked a token")
+		instance := agent.DeepCopy()
+		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", "an earlier refusal")
+		if refusal, err := r.checkCetiAdminAPIToken(context.Background(), instance); refusal != "" || err != nil || reviewer.requested != nil ||
+			meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady) != nil {
+			t.Fatal("an operator without CetiAdmin checked a token or kept the condition")
 		}
 	})
 	// A binding that cannot be read is an error, so that the caller tries again
@@ -199,7 +223,8 @@ func TestCetiAdminAPITokenCheck(t *testing.T) {
 		refusal, _ := r.checkCetiAdminAPIToken(context.Background(), instance)
 		refused := *meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady)
 		for _, failed := range []*apiTokenReviewer{{requestErr: errors.New("synthetic forbidden")}, {reviewErr: errors.New("synthetic unavailable")},
-			{status: authenticationv1.TokenReviewStatus{Error: refusedReview}, control: unavailable}} {
+			{status: authenticationv1.TokenReviewStatus{Error: refusedReview}, control: unavailable},
+			{status: authenticationv1.TokenReviewStatus{Error: refusedReview}, controls: []authenticationv1.TokenReviewStatus{accepted, *unavailable}}} {
 			r.Client = failed.client(t)
 			kept, err := r.checkCetiAdminAPIToken(context.Background(), instance)
 			if condition := meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady); err != nil || kept != refusal || *condition != refused {
@@ -355,5 +380,93 @@ func TestAFailedBindingLookupDoesNotPublishACetiAdminReady(t *testing.T) {
 	}
 	if current := f.agent(t); current.Status.Phase != api.PhaseFailed || current.ResourceVersion != failed.ResourceVersion {
 		t.Fatalf("phase %s, resource version %s -> %s; want the Failed status unchanged", current.Status.Phase, failed.ResourceVersion, current.ResourceVersion)
+	}
+}
+
+// A refusal of the API token does not delay a pass that the AI Gateway needs
+// earlier: a refused CetiAdmin whose Gateway key cannot be read is tried again
+// after 30 seconds, as a Ready Agent is.
+func TestARefusedAPITokenKeepsTheGatewayRetry(t *testing.T) {
+	f := newDeployedAgent(t)
+	ctx := context.Background()
+	refusal := "The API server refuses the token of ServiceAccount cetirun-alice/cetirun-alice for audience kubernetes-api"
+	f.r.cetiAdminTokenCheck = func(_ context.Context, instance *api.Agent) (string, error) {
+		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", refusal)
+		return refusal, nil
+	}
+	f.gateway.getErr = errors.New("synthetic key API outage")
+	f.verificationDue(t)
+	if result, err := f.r.Reconcile(ctx, f.req); err != nil || result.RequeueAfter != 30*time.Second {
+		t.Fatalf("result = %+v, error = %v; want the retry of the AI Gateway after 30 seconds", result, err)
+	}
+	if phase := f.agent(t).Status.Phase; phase != api.PhaseFailed {
+		t.Fatalf("phase %s; want Failed for the refused token", phase)
+	}
+	f.gateway.getErr = nil
+	f.verificationDue(t)
+	if result, err := f.r.Reconcile(ctx, f.req); err != nil || result.RequeueAfter != 10*time.Minute {
+		t.Fatalf("after the outage: result = %+v, error = %v; want a check again in ten minutes", result, err)
+	}
+}
+
+// A pass that cannot download the chart observes only the workload. When the
+// Pod of a refused CetiAdmin is ready again in such a pass, the Agent stays
+// Failed: only a check that accepts the token makes it Ready.
+func TestARecoveredPodDoesNotEndAnAPITokenRefusal(t *testing.T) {
+	f := newDeployedAgent(t)
+	ctx := context.Background()
+	refusal, checks := "The API server refuses the token of ServiceAccount cetirun-alice/cetirun-alice for audience kubernetes-api", 0
+	f.r.cetiAdminTokenCheck = func(_ context.Context, instance *api.Agent) (string, error) {
+		checks++
+		if refusal == "" {
+			setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionTrue, "APITokenAccepted", "accepted")
+			return "", nil
+		}
+		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", refusal)
+		return refusal, nil
+	}
+	readyReplicas := func(replicas int32) {
+		t.Helper()
+		agent, sts := f.agent(t), &appsv1.StatefulSet{}
+		key := types.NamespacedName{Namespace: instanceNamespace(agent.Name), Name: instanceServiceName(agent.Name)}
+		if err := f.r.Get(ctx, key, sts); err != nil {
+			t.Fatal(err)
+		}
+		sts.Status.ReadyReplicas = replicas
+		if err := f.r.Status().Update(ctx, sts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile := func(step string) *api.Agent {
+		t.Helper()
+		f.verificationDue(t)
+		if _, err := f.r.Reconcile(ctx, f.req); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		return f.agent(t)
+	}
+	if current := reconcile("refusal"); current.Status.Phase != api.PhaseFailed {
+		t.Fatalf("phase %s; want Failed after the refusal", current.Status.Phase)
+	}
+	readyReplicas(0)
+	if current := reconcile("Pod not ready"); current.Status.Phase != api.PhaseProvisioning {
+		t.Fatalf("phase %s; want Provisioning while the Pod is not ready", current.Status.Phase)
+	}
+	f.warnings()
+	readyReplicas(1)
+	f.chart.err = &helm.ChartDownloadError{Version: "0.1.28", Err: errors.New("synthetic outage")}
+	current := reconcile("Pod ready while the chart is unavailable")
+	ready := meta.FindStatusCondition(current.Status.Conditions, api.ConditionReady)
+	if current.Status.Phase != api.PhaseFailed || ready == nil || ready.Reason != "KubernetesAPITokenRefused" || ready.Message != refusal || checks != 1 {
+		t.Fatalf("phase %s, Ready %+v, checks %d; want Failed with the refusal, without a check", current.Status.Phase, ready, checks)
+	}
+	for len(f.recorder.Events) > 0 {
+		if event := <-f.recorder.Events; strings.Contains(event, "InstanceReady") {
+			t.Fatalf("the refused CetiAdmin was reported ready: %s", event)
+		}
+	}
+	f.chart.err, refusal = nil, ""
+	if current := reconcile("token accepted"); current.Status.Phase != api.PhaseReady || checks != 2 {
+		t.Fatalf("phase %s, checks %d; want Ready after a check accepts the token", current.Status.Phase, checks)
 	}
 }

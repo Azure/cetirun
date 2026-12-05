@@ -371,8 +371,11 @@ func hookAdmissionReady(ctx context.Context, kube client.Client, namespace, imag
 	return true, nil
 }
 
-// hookAgentReady also returns the refusal that the KubernetesAPIReady condition
-// reports, so that a check that times out names it.
+// hookAgentReady reports whether the CetiAdmin Agent is ready. While its
+// KubernetesAPIReady condition reports a refusal of its API token, it is not,
+// even when its phase is Ready again: only a check of the token by the operator
+// ends the refusal. The refusal is returned, so that a check that times out
+// names it.
 func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.ConfigMap, config Config, record Record) (bool, string, error) {
 	observed := ObservedInstallation{Source: source, Agent: &api.Agent{}, Team: &api.Team{}, Namespace: &corev1.Namespace{}, ServiceAccount: &corev1.ServiceAccount{}}
 	for _, item := range []struct {
@@ -392,12 +395,11 @@ func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.Conf
 		return false, "", err
 	}
 	agent := observed.Agent
-	refusal := ""
 	if condition := apimeta.FindStatusCondition(agent.Status.Conditions, api.ConditionKubernetesAPIReady); condition != nil && condition.Status == metav1.ConditionFalse {
-		refusal = condition.Message
+		return false, condition.Message, nil
 	}
 	if agent.Spec.Suspended || agent.Generation < 1 || agent.Status.ObservedGeneration != agent.Generation || agent.Status.Phase != api.PhaseReady {
-		return false, refusal, nil
+		return false, "", nil
 	}
 	for _, condition := range agent.Status.Conditions {
 		// Ordinary Agent conditions use the enclosing status generation; newer
@@ -407,7 +409,7 @@ func hookAgentReady(ctx context.Context, kube client.Client, source *corev1.Conf
 			return true, "", nil
 		}
 	}
-	return false, refusal, nil
+	return false, "", nil
 }
 
 // CheckMaintenanceResolved reads current handoffs, including orphaned namespace

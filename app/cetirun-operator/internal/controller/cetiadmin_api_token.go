@@ -20,18 +20,24 @@ import (
 
 // checkCetiAdminAPIToken asks the API server whether it accepts the Kubernetes
 // API token of CetiAdmin, and reports the answer in KubernetesAPIReady. Other
-// Agents are left alone. The operator requests a ten-minute token of the
-// CetiAdmin ServiceAccount for the configured audience, as the kubelet does for
-// the Pod, and reviews it. A TokenReview without its own audiences checks the
-// token against the audiences of the API server, as a request with the token
-// does. The tokens are neither stored nor logged.
+// Agents do not have the condition. The operator requests a ten-minute token of
+// the CetiAdmin ServiceAccount for the configured audience, as the kubelet does
+// for the Pod, and reviews it. A TokenReview without its own audiences checks
+// the token against the audiences of the API server, as a request with the
+// token does. The tokens are neither stored nor logged.
 //
-// A refusal is established when the API server authenticates the token as
-// another identity, or when it does not authenticate the token but does
-// authenticate a token of the same ServiceAccount for its own audiences. A
-// review that establishes nothing, like a check that could not run, keeps an
-// earlier refusal of the same ServiceAccount and audience, because no review
-// has accepted the token since; otherwise it leaves the condition Unknown.
+// An API server that cannot check tokens also leaves a token unauthenticated.
+// When the token is not authenticated, the operator therefore requests a
+// control token of the same ServiceAccount for the audiences of the API server,
+// and has the API server review the control token, the token again, and the
+// control token again. A refusal is established when the API server
+// authenticates the token as another identity, or when it does not
+// authenticate the token in the second review although it authenticates the
+// control token in the reviews before and after it. A token that the second
+// review accepts is accepted. A check that establishes nothing, like a check
+// that could not run, keeps an earlier refusal of the same ServiceAccount and
+// audience, because no review has accepted the token since; otherwise it leaves
+// the condition Unknown.
 //
 // It returns the message of the refusal, or "" when the API server accepts the
 // token or no refusal is established. It returns an error when the binding of
@@ -39,10 +45,14 @@ import (
 // publishing Ready.
 func (r *AgentReconciler) checkCetiAdminAPIToken(ctx context.Context, instance *api.Agent) (string, error) {
 	if r.CetiAdmin == nil {
+		meta.RemoveStatusCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady)
 		return "", nil
 	}
 	binding, managed, err := r.CetiAdmin.BindingForAgent(ctx, instance)
 	if !managed {
+		// An Agent that CetiAdmin does not manage keeps no earlier answer: the
+		// condition holds a refusal only while the operator checks the token.
+		meta.RemoveStatusCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady)
 		return "", nil
 	}
 	if err != nil {
@@ -62,53 +72,90 @@ func (r *AgentReconciler) checkCetiAdminAPIToken(ctx context.Context, instance *
 		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionUnknown, "APITokenCheckFailed", message)
 		return ""
 	}
-	// review requests a ten-minute token of the ServiceAccount for audiences, or
-	// for the audiences of the API server when there are none, and reviews it.
-	review := func(audiences []string) (string, authenticationv1.TokenReviewStatus, error) {
+	// requestToken requests a ten-minute token of the ServiceAccount for
+	// audiences, or for the audiences of the API server when there are none.
+	requestToken := func(audiences []string) (string, error) {
 		request := &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
 			Audiences: audiences, ExpirationSeconds: ptr.To(cetiadmin.TokenExpirationSeconds)}}
 		if err := r.SubResource("token").Create(ctx, account, request); err != nil {
-			return "", authenticationv1.TokenReviewStatus{}, fmt.Errorf(
-				"The operator could not request a token of ServiceAccount %s/%s to check it: %v", account.Namespace, account.Name, err)
+			return "", fmt.Errorf("The operator could not request a token of ServiceAccount %s/%s to check it: %v", account.Namespace, account.Name, err)
 		}
-		tokenReview := &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: request.Status.Token}}
+		return request.Status.Token, nil
+	}
+	reviewToken := func(token string) (authenticationv1.TokenReviewStatus, error) {
+		tokenReview := &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: token}}
 		if err := r.Create(ctx, tokenReview); err != nil {
-			return "", authenticationv1.TokenReviewStatus{}, fmt.Errorf(
+			return authenticationv1.TokenReviewStatus{}, fmt.Errorf(
 				"The operator could not have the token of ServiceAccount %s/%s reviewed: %v", account.Namespace, account.Name, err)
 		}
-		return request.Status.Token, tokenReview.Status, nil
+		return tokenReview.Status, nil
 	}
-	token, status, err := review([]string{audience})
+	token, err := requestToken([]string{audience})
 	if err != nil {
 		return inconclusive(err.Error()), nil
+	}
+	status, err := reviewToken(token)
+	if err != nil {
+		return inconclusive(err.Error()), nil
+	}
+	if !status.Authenticated {
+		controlToken, err := requestToken(nil)
+		if err != nil {
+			return inconclusive(err.Error()), nil
+		}
+		// controlFailure reviews the control token. It returns why the API server
+		// cannot check the tokens of the ServiceAccount, or "" when it can.
+		controlFailure := func() string {
+			control, err := reviewToken(controlToken)
+			if err != nil {
+				return err.Error()
+			}
+			if control.Authenticated && control.User.Username == username {
+				return ""
+			}
+			message := fmt.Sprintf("The API server authenticates neither the token of ServiceAccount %s/%s for audience %s nor its token "+
+				"for the audiences of the API server, so the operator cannot check the audience", account.Namespace, account.Name, audience)
+			if detail := reviewAnswer(control.Error, controlToken); detail != "" {
+				message += apiTokenReviewAnswer + detail
+			}
+			return message
+		}
+		// The API server may have been unable to check the token only for a
+		// while, so the answer that counts is the one between two answers
+		// that show that it can check tokens.
+		if failure := controlFailure(); failure != "" {
+			return inconclusive(failure), nil
+		}
+		if status, err = reviewToken(token); err != nil {
+			return inconclusive(err.Error()), nil
+		}
+		if !status.Authenticated {
+			if failure := controlFailure(); failure != "" {
+				return inconclusive(failure), nil
+			}
+		}
 	}
 	if status.Authenticated && status.User.Username == username {
 		setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionTrue, "APITokenAccepted",
 			fmt.Sprintf("The API server accepts the token of ServiceAccount %s/%s for audience %s", account.Namespace, account.Name, audience))
 		return "", nil
 	}
-	answer := reviewAnswer(status.Error, token)
-	if !status.Authenticated {
-		// An API server that cannot check the token answers the same way. A token
-		// of the same ServiceAccount for its own audiences tells whether it can.
-		controlToken, control, err := review(nil)
-		if err != nil {
-			return inconclusive(err.Error()), nil
-		}
-		if !control.Authenticated || control.User.Username != username {
-			message := fmt.Sprintf("The API server authenticates neither the token of ServiceAccount %s/%s for audience %s nor its token "+
-				"for the audiences of the API server, so the operator cannot check the audience", account.Namespace, account.Name, audience)
-			if detail := reviewAnswer(control.Error, controlToken); detail != "" {
-				message += apiTokenReviewAnswer + detail
-			}
-			return inconclusive(message), nil
-		}
-	}
-	if answer != "" {
+	if answer := reviewAnswer(status.Error, token); answer != "" {
 		refusal += apiTokenReviewAnswer + answer
 	}
 	setCondition(&instance.Status.Conditions, api.ConditionKubernetesAPIReady, metav1.ConditionFalse, "APITokenRefused", refusal)
 	return refusal, nil
+}
+
+// keepAPITokenRefusal keeps a CetiAdmin Failed while KubernetesAPIReady reports
+// a refusal of its API token, in a pass that observes only its workload: a
+// ready Pod does not end the refusal, only a check that accepts the token does.
+func keepAPITokenRefusal(instance *api.Agent) {
+	condition := meta.FindStatusCondition(instance.Status.Conditions, api.ConditionKubernetesAPIReady)
+	if condition != nil && condition.Status == metav1.ConditionFalse {
+		instance.Status.Phase = api.PhaseFailed
+		setCondition(&instance.Status.Conditions, api.ConditionReady, metav1.ConditionFalse, "KubernetesAPITokenRefused", condition.Message)
+	}
 }
 
 // reviewAnswer is the error of a review on one line and at most 300 bytes

@@ -107,6 +107,7 @@ func TestChartDownloadFailureIsReportedWithAFixedMessage(t *testing.T) {
 type deployedAgent struct {
 	r        *AgentReconciler
 	chart    *failingPrepareHelm
+	gateway  *fakeAIGateway
 	recorder *record.FakeRecorder
 	req      ctrl.Request
 	// installEvents are the HelmInstalled events of the first install.
@@ -115,8 +116,8 @@ type deployedAgent struct {
 
 func newDeployedAgent(t *testing.T) *deployedAgent {
 	t.Helper()
-	r, agent, _ := legacyGatewayFixture(t)
-	f := &deployedAgent{r: r, chart: &failingPrepareHelm{}, recorder: record.NewFakeRecorder(100),
+	r, agent, gateway := legacyGatewayFixture(t)
+	f := &deployedAgent{r: r, chart: &failingPrepareHelm{}, gateway: gateway, recorder: record.NewFakeRecorder(100),
 		req: ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name}}}
 	r.HelmClient, r.EventRecorder = f.chart, f.recorder
 	sts := &appsv1.StatefulSet{
