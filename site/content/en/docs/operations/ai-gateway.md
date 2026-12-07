@@ -196,7 +196,15 @@ effort, only for the models that reason. The AI Gateway removes the reasoning
 effort from a request to a deployment when LiteLLM knows that the deployment
 does not take it. This also applies to the requests that a router sends to its
 tiers. A request or a deployment that allows the effort with
-`allowed_openai_params` keeps it.
+`allowed_openai_params` keeps it. A deployment that lists the levels that it
+takes in `model_info.reasoning_effort_levels` also keeps an effort that these
+levels take.
+
+The AI Gateway also removes the sampling parameters that LiteLLM refuses while a
+model reasons, such as `temperature: 0`. It judges each request as LiteLLM does
+for its endpoint, Chat Completions or the Responses API. For the rules, refer to
+the chart README's
+[The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
 
 A model that reasons under a name that is not in the LiteLLM price table needs
 one more setting. Set `model_info.base_model` on an `azure/` deployment, or

@@ -2424,16 +2424,32 @@ these actions:
   Copilot routes. The user did not see the failures. LiteLLM's own rule
   decides, and the AI Gateway logs a warning for each request that it changes.
 
-  The guard judges the model as LiteLLM does for the call. For an Azure
-  deployment, LiteLLM applies its Azure rules to the `base_model` of the
-  deployment, in `litellm_params` or else in `model_info`, and without one to
-  the name of the deployment. For an OpenAI deployment, LiteLLM judges the
-  model, whatever its `base_model`. An Agent's GitHub Copilot route is judged by
-  its model, as the Agent's Copilot proxy does. The guard does not change the
-  request for other providers, or for another LiteLLM proxy. For a model that
-  does not take the effort `none`, LiteLLM does not take `top_p`, `logprobs` or
-  `top_logprobs` at all. A request or a deployment can allow one of them with
-  `allowed_openai_params`, and then LiteLLM sends it, and the guard keeps it.
+  The guard judges the model as LiteLLM does for the call. On Chat
+  Completions, for an Azure deployment, LiteLLM applies its Azure rules to the
+  `base_model` of the deployment, in `litellm_params` or else in `model_info`,
+  and without one to the name of the deployment. For an OpenAI deployment,
+  LiteLLM judges the model, whatever its `base_model`. For an Azure AI Foundry
+  deployment (`azure_ai/`), LiteLLM applies OpenAI's rules to the model. An
+  Agent's GitHub Copilot route is judged by its model, as the Agent's Copilot
+  proxy does. The guard does not change the request for other providers, or for
+  another LiteLLM proxy. For a model that does not take the effort `none`,
+  LiteLLM does not take `top_p`, `logprobs` or `top_logprobs` at all. A request
+  or a deployment can allow one of them with `allowed_openai_params`, and then
+  LiteLLM sends it, and the guard keeps it.
+
+  The guard also judges the effort that LiteLLM sends. On Chat Completions,
+  LiteLLM rounds `reasoning_effort` to the levels in
+  `model_info.reasoning_effort_levels`, and sends no effort for `default`. Then
+  the model reasons at its default effort.
+
+  On the Responses API, LiteLLM's mapper of that API decides, and the guard
+  asks it for each call. The mapper judges the name of the deployment, also on
+  Azure, and the `reasoning` object. Without this object, it judges
+  `reasoning_effort`, which a deployment can also set in its `litellm_params`.
+  It refuses `temperature` other than 1 and `top_p` unless the effort resolves
+  to `none`, also when `allowed_openai_params` lists them. This also applies to
+  another LiteLLM proxy. When LiteLLM has no such mapper for a provider, it
+  sends the request through Chat Completions, and the guard judges that request.
 - It removes `reasoning_effort: none` from a Chat Completions request to an
   Azure deployment of the GPT-5 or GPT-6 series. This applies when LiteLLM's
   price table does not mark the model of the deployment as one that takes this
@@ -2466,10 +2482,15 @@ these actions:
   change the request for a GitHub Copilot route, or when LiteLLM does not know
   the model. It also keeps a reasoning parameter that the request or the
   deployment allows with `allowed_openai_params`, because LiteLLM then sends it
-  as it is. The AI Gateway logs a warning for each request that it changes. An
-  Azure deployment of a reasoning model under a name of your own needs
-  `base_model`, as [Reasoning models](#reasoning-models) tells. Without it, the
-  guard removes the effort, and the model reasons at its default effort.
+  as it is. A deployment that lists levels in `model_info.reasoning_effort_levels`
+  keeps an effort that these levels take, because LiteLLM then sends it at the
+  level that it rounds the effort to. On the Responses API, OpenAI's own API
+  still refuses the effort for a model that the price table says does not
+  reason, so the guard removes it there. The AI Gateway logs a warning for each
+  request that it changes. An Azure deployment of a reasoning model under a name
+  of your own needs `base_model`, as [Reasoning models](#reasoning-models) tells.
+  Without it, the guard removes the effort, and the model reasons at its default
+  effort.
 - It lets a request fail over from the deployment that its key is kept on.
   Refer to [A key stays on its deployment](#a-key-stays-on-its-deployment).
 - It removes fields that Azure OpenAI refuses from the items of a Responses
