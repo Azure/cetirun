@@ -66,7 +66,7 @@ jobs:
       - name: Start Valkey for the AI Gateway guard tests
         run: |
           docker run --detach --rm --name cetirun-test-valkey --publish 127.0.0.1:6379:6379 \
-            mcr.microsoft.com/azurelinux/base/valkey:8@sha256:1f9457e9e325de0301c85d0c18765777820e06290c03849545868b4d22781496 \
+            mcr.microsoft.com/azurelinux/base/valkey:8@sha256:7828fff0fb6a59e15e38d78c19e04befb22a68fad79155e5e98cbac55c9c9581 \
             valkey-server --protected-mode no --save "" --appendonly no
           for _ in $(seq 30); do
             if docker exec cetirun-test-valkey valkey-cli ping | grep -q PONG; then exit 0; fi

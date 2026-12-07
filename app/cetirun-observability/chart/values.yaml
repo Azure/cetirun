@@ -109,8 +109,8 @@ metrics:
 collector:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/collector
-    tag: v0.4.1
-    digest: sha256:a568d9b70403dc6b201f42fbd8947bb0988e74e1ba2b5e317f9144a64bbc8b1b
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:e173e342efedf05da0797eb8e5536f98331eea5362014ab52a4e77f994f48d41
     pullPolicy: IfNotPresent
   # -- Host directory of the collector's write-ahead log and log file
   # cursors. It outlives the Pod, so a new Pod continues where the previous
@@ -137,8 +137,8 @@ collector:
 ingestor:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/ingestor
-    tag: v0.4.1
-    digest: sha256:68f5bf83453ad5598886d2fe82337e568001fbd6c57267523a40206693bcca68
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:f2f53ac516d8f9b4234bb3e7fc1bf954d1c80325ee0d7bfd6fa4c0291a6f30c9
     pullPolicy: IfNotPresent
   replicas: 1
   serviceAccount:
@@ -177,8 +177,8 @@ ingestor:
 alerter:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/alerter
-    tag: v0.4.1
-    digest: sha256:e800d2f7992fe1b343f41ed6a0109a6f847fb645a976707334e49c3e5cfb62e6
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:7539482ecf9a5e883e6a1944eac45456a6d7422de5252e8a0546cde639f5d7dd
     pullPolicy: IfNotPresent
   # -- Base URL of the service that receives the alerts. The alerter posts each
   # alert as JSON to <endpoint>/alerts and counts only 201 Created as

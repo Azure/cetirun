@@ -361,7 +361,7 @@ postgresql:
     image:
       repository: mcr.microsoft.com/azurelinux/base/postgres
       tag: "16"
-      digest: sha256:704bb1636af09043b9fc4ae49b33188d6429405b87d28d227953152730f4db79
+      digest: sha256:bd9bb8be3ad1356239bc90d19206e37b005ae48941140eef1205bcc6e771993d
     # -- Persistent volume for the database
     persistence:
       # -- Volume size. The database keeps the spend log of every agent that
@@ -407,7 +407,7 @@ redis:
     image:
       repository: mcr.microsoft.com/azurelinux/base/valkey
       tag: "8"
-      digest: sha256:1f9457e9e325de0301c85d0c18765777820e06290c03849545868b4d22781496
+      digest: sha256:7828fff0fb6a59e15e38d78c19e04befb22a68fad79155e5e98cbac55c9c9581
     # -- Resource requests and limits of the Valkey container. Empty, so
     # nothing is reserved. See the README's Resources section.
     resources: {}
