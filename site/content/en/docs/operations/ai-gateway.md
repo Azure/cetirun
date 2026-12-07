@@ -195,7 +195,8 @@ The operator reads from the AI Gateway if a model reasons
 effort, only for the models that reason. The AI Gateway removes the reasoning
 effort from a request to a deployment when LiteLLM knows that the deployment
 does not take it. This also applies to the requests that a router sends to its
-tiers.
+tiers. A request or a deployment that allows the effort with
+`allowed_openai_params` keeps it.
 
 A model that reasons under a name that is not in the LiteLLM price table needs
 one more setting. Set `model_info.base_model` on an `azure/` deployment, or

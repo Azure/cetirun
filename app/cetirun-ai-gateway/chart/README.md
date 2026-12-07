@@ -2423,13 +2423,26 @@ these actions:
   time that model was a reasoning model, these tasks failed on both Azure and
   Copilot routes. The user did not see the failures. LiteLLM's own rule
   decides, and the AI Gateway logs a warning for each request that it changes.
+
+  The guard judges the model as LiteLLM does for the call. For an Azure
+  deployment, LiteLLM applies its Azure rules to the `base_model` of the
+  deployment, in `litellm_params` or else in `model_info`, and without one to
+  the name of the deployment. For an OpenAI deployment, LiteLLM judges the
+  model, whatever its `base_model`. An Agent's GitHub Copilot route is judged by
+  its model, as the Agent's Copilot proxy does. The guard does not change the
+  request for other providers, or for another LiteLLM proxy. For a model that
+  does not take the effort `none`, LiteLLM does not take `top_p`, `logprobs` or
+  `top_logprobs` at all. A request or a deployment can allow one of them with
+  `allowed_openai_params`, and then LiteLLM sends it, and the guard keeps it.
 - It removes `reasoning_effort: none` from a Chat Completions request to an
   Azure deployment of the GPT-5 or GPT-6 series. This applies when LiteLLM's
   price table does not mark the model of the deployment as one that takes this
-  value. LiteLLM refuses such a request with a 400 before it calls Azure.
-  Hermes sends side tasks with `none`. In a measurement on the e2e cluster, a
-  router sent one of these tasks to such a tier. The task failed, and the user
-  did not see the failure.
+  value, by the same `base_model` or name as above. LiteLLM refuses such a
+  request with a 400 before it calls Azure. A deployment that declares `none`
+  in `model_info.reasoning_effort_levels` keeps it, because LiteLLM takes the
+  declaration. Hermes sends side tasks with `none`. In a measurement on a test
+  cluster, a router sent one of these tasks to such a tier. The task failed, and
+  the user did not see the failure.
 
   The model then reasons at its default effort, which is the same result that
   LiteLLM's `drop_params` gives. The guard also removes the sampling
@@ -2451,7 +2464,9 @@ these actions:
   The guard decides for each call, by the deployment of the call. Under one
   model name, a deployment that reasons keeps the effort. The guard does not
   change the request for a GitHub Copilot route, or when LiteLLM does not know
-  the model. The AI Gateway logs a warning for each request that it changes. An
+  the model. It also keeps a reasoning parameter that the request or the
+  deployment allows with `allowed_openai_params`, because LiteLLM then sends it
+  as it is. The AI Gateway logs a warning for each request that it changes. An
   Azure deployment of a reasoning model under a name of your own needs
   `base_model`, as [Reasoning models](#reasoning-models) tells. Without it, the
   guard removes the effort, and the model reasons at its default effort.

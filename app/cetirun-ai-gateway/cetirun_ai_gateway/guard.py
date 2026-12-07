@@ -212,11 +212,14 @@ name.
 A request to a model of the GPT-5 or GPT-6 series that reasons, asked for by
 name or chosen by an auto router, loses its sampling parameters: temperature
 other than 1, top_p, logprobs and top_logprobs. LiteLLM, the Gateway's for an
-Azure deployment and the Copilot proxy's for a Copilot route, refuses such a
-request with 400 unless the reasoning effort resolves to none. Hermes sends its
-side tasks, such as a conversation title, with temperature 0 to the model the
-user chose or to auto; with a reasoning model each failed, out of the user's
-sight. LiteLLM's own rule decides, read from LiteLLM, and each change is logged.
+Azure or OpenAI deployment and the Copilot proxy's for a Copilot route, refuses
+such a request with 400 unless the reasoning effort resolves to none. Hermes
+sends its side tasks, such as a conversation title, with temperature 0 to the
+model the user chose or to auto; with a reasoning model each failed, out of the
+user's sight. LiteLLM's own rules decide, read from LiteLLM, for the model that
+LiteLLM judges for the call: for Azure, the call's base_model, else the name
+of the deployment; for OpenAI and for a Copilot route, the model. Each change
+is logged.
 
 The parameters that a deployment refuses are removed just before LiteLLM calls
 it, for each call, a retry or a fallback too, by that deployment alone: under a
@@ -224,10 +227,13 @@ model name whose deployments differ, a call keeps a parameter that its own
 deployment takes. A deployment that does not reason loses the reasoning
 parameters, by LiteLLM's own list of the parameters the model takes, and an
 Azure deployment of the GPT-5 or GPT-6 series loses a reasoning effort of none
-when LiteLLM's price table does not mark its model as taking it. A router's
-call to a decision model is shortened there too. LiteLLM 1.110.1 gives the
-filter of the deployments a copy of the request: what the guard removed there
-still reached the deployment, and LiteLLM refused the request with 400.
+when it does not declare none (reasoning_effort_levels in its model_info) and
+LiteLLM's price table does not mark its model as taking it. A parameter that
+the call allows (allowed_openai_params) stays where LiteLLM's check lets it
+through. A router's call to a decision model is shortened there too. LiteLLM
+1.110.1 gives the filter of the deployments a copy of the request: what the
+guard removed there still reached the deployment, and LiteLLM refused the
+request with 400.
 """
 
 import asyncio
@@ -361,6 +367,14 @@ SAMPLING_PARAMETERS = ("temperature", "top_p", "logprobs", "top_logprobs")
 # LiteLLM's modules with its rules for the GPT-5 and GPT-6 series, for OpenAI
 # and for Azure: the name LiteLLM 1.110.1 gives them, then the earlier name.
 REASONING_RULE_MODULES = ("gpt_reasoning_transformation", "gpt_5_transformation")
+# The parameters that a call allows LiteLLM to send as they are, in the
+# request or the deployment's litellm_params: LiteLLM's check of the parameters
+# lets them through.
+ALLOWED_PARAMETERS = "allowed_openai_params"
+# LiteLLM's module that reads the reasoning efforts a deployment declares in
+# its model_info (reasoning_effort_levels); LiteLLM takes a declared effort
+# that its price table does not mark for the model.
+EFFORT_CAPABILITY_MODULE = "litellm.litellm_core_utils.reasoning_effort_capability"
 # Where an auto router records its choice on a request, with its own name.
 ROUTING_DECISION = "routing_decision"
 ROUTER_NAME = "router_model_name"
@@ -1585,7 +1599,7 @@ def exercise_reasoning_rules():
     reasoning effort of none."""
     return (reasoning_rules("openai", "OpenAIGPT5Config") is not None
             and reasoning_rules("azure", "AzureOpenAIGPT5Config") is not None
-            and refuses_sampling("gpt-5", None)
+            and refused_sampling({"temperature": 0}, {"litellm_params": {"model": "openai/gpt-5"}}) == ["temperature"]
             and refuses_no_reasoning({"litellm_params": {"model": "azure/gpt-5"}}))
 
 
@@ -1605,7 +1619,10 @@ def exercise_call_changes():
     calls = ((deployment(f"{EXERCISE_MODEL}-no-reasoning", "openai/gpt-4o"), {"reasoning_effort": "low"}),
              (deployment(f"{EXERCISE_MODEL}-reasoning", "openai/gpt-5"), {"temperature": 0, "top_p": 0.5}),
              (deployment(f"{EXERCISE_MODEL}-azure", "azure/gpt-5", api_version="2025-04-01-preview"),
-              {"reasoning_effort": "none", "temperature": 0}))
+              {"reasoning_effort": "none", "temperature": 0}),
+             # A name of its own: LiteLLM judges Azure's rules by the call's base_model.
+             (deployment(f"{EXERCISE_MODEL}-azure-named", f"azure/{EXERCISE_MODEL}", base_model="azure/gpt-5",
+                         api_version="2025-04-01-preview"), {"temperature": 0}))
     router = importlib.import_module(ROUTER_MODULE).Router(model_list=[target for target, _ in calls])
 
     async def answers():
@@ -1817,17 +1834,6 @@ def routing_router(model, request_kwargs):
     return None
 
 
-def deployment_model_names(deployment):
-    """The model names a deployment is known by, without provider prefixes: its base_model and its model."""
-    names = []
-    for holder, key in (("model_info", "base_model"), ("litellm_params", "model")):
-        section = deployment.get(holder) if isinstance(deployment, dict) else None
-        value = section.get(key) if isinstance(section, dict) else None
-        if isinstance(value, str) and value:
-            names.append(value.split("/")[-1])
-    return names
-
-
 def requested_effort(request_kwargs):
     """The reasoning effort a request asks for, in the Chat Completions or the Responses API form, or None."""
     effort = request_kwargs.get("reasoning_effort")
@@ -1853,61 +1859,118 @@ def reasoning_rules(provider, name):
     return None
 
 
-def refuses_sampling(name, effort):
-    """Whether LiteLLM refuses sampling parameters for the model name at the reasoning effort.
+def call_reasoning_rules(deployment):
+    """LiteLLM's rules for the GPT-5 and GPT-6 series that apply to a call to the deployment, the model name that they
+    judge, and the deployment's provider; None when none of these rules apply.
 
-    LiteLLM's own rule for the GPT-5 and GPT-6 series: only temperature 1 and
-    no top_p or logprobs, unless the effort, asked for or the model's default,
-    resolves to none.
+    LiteLLM picks them for each call as follows. For the azure provider, it applies Azure's rules, which read the price
+    table's azure/ rows. They judge the call's base_model (from litellm_params, else from model_info), else the name of
+    the deployment. For the openai provider, it applies OpenAI's rules to the model, whatever its base_model. An Agent's
+    GitHub Copilot route reaches the Agent's Copilot proxy, whose LiteLLM applies OpenAI's rules to the model by its own
+    name. Other providers, and another LiteLLM proxy, which knows its own models, apply rules of their own.
     """
-    rules = reasoning_rules("openai", "OpenAIGPT5Config")
+    found = deployment_provider(deployment)
+    if found is None:
+        return None
+    name, provider, _ = found
+    if provider == "azure":
+        params = deployment.get("litellm_params") or {}
+        info = deployment.get("model_info") if isinstance(deployment.get("model_info"), dict) else {}
+        base = params.get("base_model") or info.get("base_model")
+        judged = base if isinstance(base, str) and base else name
+        rules = reasoning_rules("azure", "AzureOpenAIGPT5Config")
+    elif provider == "openai" or (provider == "litellm_proxy" and copilot_groups(deployment)):
+        judged, rules = name, reasoning_rules("openai", "OpenAIGPT5Config")
+    else:
+        return None
     if rules is None:
-        return False
+        return None
     try:
-        if not rules.is_model_gpt_5_model(name):
-            return False
-        return not (rules._supports_reasoning_effort_level(name, "none")
-                    and rules.effort_resolves_to_none(name, effort))
-    except Exception:  # noqa: BLE001
-        return True
+        series = bool(rules.is_model_gpt_5_model(judged))
+    except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
+        series = True
+    return (rules, judged, provider) if series else None
 
 
-def strip_sampling(request_kwargs, deployment):
-    """Remove the sampling parameters that the deployment's model refuses, in place; the names removed."""
+def refused_sampling(request_kwargs, deployment):
+    """The sampling parameters of a call that LiteLLM refuses for the deployment's model of the GPT-5 or GPT-6 series,
+    by the rules that LiteLLM applies to the call (call_reasoning_rules).
+
+    Such a model takes a temperature other than 1 only when it takes an effort of none and the call's effort, else
+    the model's default, resolves to none. The same applies to top_p, logprobs and top_logprobs for a model that
+    takes none. For a model that does not, LiteLLM's parameters for it lack them, unless the call allows them
+    (allowed_openai_params); then LiteLLM sends them. An Agent's Copilot proxy gets no such allowance from the call.
+    """
     present = [name for name in SAMPLING_PARAMETERS
                if request_kwargs.get(name) is not None and not (name == "temperature" and request_kwargs[name] == 1)]
     if not present:
         return []
-    effort = requested_effort(request_kwargs)
-    if not any(refuses_sampling(name, effort) for name in deployment_model_names(deployment)):
+    found = call_reasoning_rules(deployment)
+    if found is None:
         return []
-    for name in present:
+    rules, judged, provider = found
+    try:
+        takes_none = bool(rules._supports_reasoning_effort_level(judged, "none"))
+        if takes_none and rules.effort_resolves_to_none(judged, requested_effort(request_kwargs)):
+            return []
+    except Exception:  # noqa: BLE001
+        return present
+    if takes_none or provider not in ("openai", "azure") or present == ["temperature"]:
+        return present
+    supported = supported_parameters(deployment) or ()
+    allowed = allowed_parameters(request_kwargs)
+    return [name for name in present if name == "temperature" or (name not in supported and name not in allowed)]
+
+
+def strip_sampling(request_kwargs, deployment):
+    """Remove the sampling parameters that LiteLLM refuses for the call (refused_sampling), in place; the names
+    removed."""
+    refused = refused_sampling(request_kwargs, deployment)
+    for name in refused:
         request_kwargs.pop(name, None)
-    return present
+    return refused
+
+
+def allowed_parameters(request_kwargs):
+    """The parameters that a call allows LiteLLM to send as they are (allowed_openai_params).
+
+    LiteLLM adds them to the parameters that it takes for the model, so its check of the parameters lets them
+    through. The router makes a call with the request's list, else with the deployment's list.
+    """
+    allowed = request_kwargs.get(ALLOWED_PARAMETERS)
+    if not isinstance(allowed, (list, tuple)):
+        return frozenset()
+    return frozenset(name for name in allowed if isinstance(name, str))
+
+
+def declared_efforts(deployment):
+    """The reasoning efforts that the deployment declares in its model_info (reasoning_effort_levels), as LiteLLM reads
+    them (deployment_reasoning_effort_levels); empty without a declaration, or for a LiteLLM that reads none."""
+    info = deployment.get("model_info") if isinstance(deployment, dict) else None
+    if not isinstance(info, dict):
+        return frozenset()
+    try:
+        declared = importlib.import_module(EFFORT_CAPABILITY_MODULE).deployment_reasoning_effort_levels(info)
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(level for level in declared or () if isinstance(level, str))
 
 
 def refuses_no_reasoning(deployment):
-    """Whether LiteLLM refuses a reasoning effort of none for the deployment before calling it.
+    """Whether LiteLLM refuses a reasoning effort of none for the deployment before it calls it.
 
-    LiteLLM's own rule, for Chat Completions to Azure: a model of the GPT-5 or
-    GPT-6 series, by base_model or deployment name, takes none only when the
-    price table marks it as supporting none; otherwise LiteLLM answers 400.
-    Other providers take the request as it is. The Responses API's form,
-    reasoning.effort, is LiteLLM's to check: since 1.105.6 it answers a level
-    the table marks as unsupported with its own 400.
+    LiteLLM's own rule, for Chat Completions to Azure: a model of the GPT-5 or GPT-6 series, by the call's base_model,
+    else the deployment's name (call_reasoning_rules), takes none only when the deployment declares it
+    (reasoning_effort_levels in its model_info) or the price table marks the model as one that takes it. Otherwise
+    LiteLLM answers 400. Other providers take the request as it is. The Responses API's form, reasoning.effort, is
+    LiteLLM's to check: since 1.105.6, it answers a level that the table marks as unsupported with its own 400.
     """
-    params = deployment.get("litellm_params") if isinstance(deployment, dict) else None
-    model = params.get("model") if isinstance(params, dict) else None
-    if not isinstance(model, str) or not model.startswith("azure/"):
+    found = call_reasoning_rules(deployment)
+    if found is None or found[2] != "azure" or "none" in declared_efforts(deployment):
         return False
-    info = deployment.get("model_info")
-    base = params.get("base_model") or (info.get("base_model") if isinstance(info, dict) else None)
-    name = base if isinstance(base, str) and base else model[len("azure/"):]
-    rules = reasoning_rules("azure", "AzureOpenAIGPT5Config")
-    if rules is None:
-        return False
+    rules, judged, _ = found
     try:
-        return bool(rules.is_model_gpt_5_model(name)) and not rules._supports_reasoning_effort_level(name, "none")
+        return not rules._supports_reasoning_effort_level(judged, "none")
     except Exception:  # noqa: BLE001
         return True
 
@@ -1951,6 +2014,30 @@ def deployment_provider(deployment):
     return name, provider, base if isinstance(base, str) and base else None
 
 
+def supported_parameters(deployment):
+    """The OpenAI parameters that LiteLLM takes for a call to the deployment, or None when the guard does not know them.
+
+    LiteLLM's own list (get_supported_openai_params), for the deployment's model, provider and base_model. None when
+    LiteLLM does not know the model, cannot tell, or the provider signs in on a lookup or is another LiteLLM proxy (an
+    Agent's GitHub Copilot routes).
+    """
+    found = deployment_provider(deployment)
+    if found is None:
+        return None
+    name, provider, base = found
+    if provider in UNCHECKED_REASONING_PROVIDERS:
+        return None
+    try:
+        from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        supported = get_supported_openai_params(model=name, custom_llm_provider=provider, base_model=base)
+    except Exception:  # noqa: BLE001
+        return None
+    return supported if isinstance(supported, (list, tuple)) else None
+
+
 def refuses_reasoning(deployment):
     """Whether LiteLLM knows that the deployment takes no reasoning parameters.
 
@@ -1962,21 +2049,8 @@ def refuses_reasoning(deployment):
     Agent's GitHub Copilot routes), the deployment does not refuse: the request
     stays as the client sent it.
     """
-    found = deployment_provider(deployment)
-    if found is None:
-        return False
-    name, provider, base = found
-    if provider in UNCHECKED_REASONING_PROVIDERS:
-        return False
-    try:
-        from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
-    except Exception:  # noqa: BLE001
-        return False
-    try:
-        supported = get_supported_openai_params(model=name, custom_llm_provider=provider, base_model=base)
-    except Exception:  # noqa: BLE001
-        return False
-    return isinstance(supported, (list, tuple)) and "reasoning_effort" not in supported
+    supported = supported_parameters(deployment)
+    return supported is not None and "reasoning_effort" not in supported
 
 
 def strip_refused_reasoning(request_kwargs, deployment):
@@ -1984,9 +2058,11 @@ def strip_refused_reasoning(request_kwargs, deployment):
 
     reasoning_effort in the Chat Completions form, and the reasoning object in
     the Responses API form. This is what LiteLLM's drop_params does for these
-    parameters, without the other parameters drop_params drops.
+    parameters, without the other parameters drop_params drops. A parameter that
+    the call allows (allowed_openai_params) stays: LiteLLM sends it as it is.
     """
-    present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None]
+    allowed = allowed_parameters(request_kwargs)
+    present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None and name not in allowed]
     if not present or not refuses_reasoning(deployment):
         return []
     for name in present:
@@ -2797,8 +2873,7 @@ class Guard(CustomLogger):
         removed = strip_sampling(kwargs, deployment)
         if removed:
             verbose_proxy_logger.warning(
-                "CetiRun guard: removed %s from a request %s %s, which takes no sampling parameters while it "
-                "reasons.",
+                "CetiRun guard: removed %s from a request %s %s, which LiteLLM refuses while the model reasons.",
                 ", ".join(removed), target, model)
         return kwargs
 
