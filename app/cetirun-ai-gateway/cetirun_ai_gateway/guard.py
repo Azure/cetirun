@@ -217,13 +217,18 @@ Copilot route, refuses such a request with 400 unless the reasoning effort
 resolves to none. Hermes sends its side tasks, such as a conversation title,
 with temperature 0 to the model the user chose or to auto; with a reasoning
 model each failed, out of the user's sight. LiteLLM's own rules decide, read
-from LiteLLM, for the model that LiteLLM judges for the call and the effort
-that it sends. On Chat Completions: for Azure, the call's base_model, else the
-name of the deployment; for OpenAI, Foundry and a Copilot route, the model; the
-effort rounded to the levels that the deployment declares. On the Responses
-API, LiteLLM's mapper of that API for the provider decides, by the name of the
-deployment and the reasoning object that LiteLLM sends; it refuses temperature
-and top_p also when the call allows them. Each change is logged.
+from LiteLLM, for the provider through which LiteLLM calls the deployment, the
+model that it judges for the call and the effort that it sends. LiteLLM calls an
+Azure AI Foundry deployment of a model that OpenAI's catalogue lists through
+Azure, unless its api_base is Foundry's model inference endpoint. On Chat
+Completions: for Azure, the call's base_model, else the model; for OpenAI,
+Foundry and a Copilot route, the model; the effort rounded to the levels that
+the deployment declares. On the Responses API, LiteLLM's mapper of that API for
+the provider decides, by the name of the model and the reasoning object that
+LiteLLM sends; it refuses temperature and top_p, and the reasoning of a model
+that does not reason, also when the call allows them. A Responses API call that
+LiteLLM makes through Chat Completions (use_chat_completions_api, or a provider
+without that API) is judged as that call. Each change is logged.
 
 The parameters that a deployment refuses are removed just before LiteLLM calls
 it, for each call, a retry or a fallback too, by that deployment alone: under a
@@ -396,10 +401,15 @@ RESPONSES_CALL_TYPES = frozenset(("aresponses", "responses"))
 # while a model of the GPT-5 or GPT-6 series reasons.
 RESPONSES_SAMPLING_PARAMETERS = ("temperature", "top_p")
 # LiteLLM's modules that pick a provider's configuration of the Responses API
-# (ProviderConfigManager) and map the parameters of a call with it
-# (_provider_mapped_params).
-PROVIDER_CONFIGS_MODULE = "litellm.utils"
+# for a call, or make the call through Chat Completions instead
+# (_will_bridge_to_chat_completions), and map the parameters of a call with a
+# configuration (_provider_mapped_params).
+RESPONSES_MAIN_MODULE = "litellm.responses.main"
 RESPONSES_UTILS_MODULE = "litellm.responses.utils"
+# The litellm_params of a deployment that make LiteLLM call Chat Completions for
+# a Responses API call, and what responses_route answers for such a call.
+USE_CHAT_COMPLETIONS = "use_chat_completions_api"
+CHAT_COMPLETIONS = "chat_completions"
 # Where an auto router records its choice on a request, with its own name.
 ROUTING_DECISION = "routing_decision"
 ROUTER_NAME = "router_model_name"
@@ -1391,6 +1401,10 @@ def install_kept_upstream_limits():
 # A deployment ID and provider content to call the replaced functions with.
 EXERCISE_MODEL = "cetirun-exercise"
 EXERCISE_CONTENT = "gAAAAexercise"
+# An Azure OpenAI endpoint and an Azure AI Foundry model inference endpoint, by the form of their names; the
+# exercises never call them.
+EXERCISE_AZURE_OPENAI = "https://cetirun-exercise.openai.azure.com"
+EXERCISE_FOUNDRY = "https://cetirun-exercise.services.ai.azure.com/models"
 
 
 def exercise_mark_form():
@@ -1620,58 +1634,94 @@ def exercise_credentials_answer():
 
 def exercise_reasoning_rules():
     """Whether the guard finds LiteLLM's rules for the GPT-5 and GPT-6 series, for OpenAI, Azure and Azure AI Foundry,
-    LiteLLM's resolution of a call's reasoning effort, and its mapper of the Responses API, and they answer as LiteLLM's
-    own checks do. On Chat Completions, gpt-5 reasons, so it takes no sampling parameters, also on Foundry, and on
-    Azure it takes no reasoning effort of none; a deployment of gpt-4o that declares low and high gets high for medium,
-    which LiteLLM sends although the model does not reason. On the Responses API, LiteLLM refuses top_p for gpt-5
-    while it reasons, also when the call allows it, and judges an Azure deployment by its name, not its base_model."""
+    LiteLLM's resolution of the provider of a call and of its reasoning effort, its choice between the Responses API and
+    Chat Completions for a Responses API call, and its mapper of the Responses API, and they answer as LiteLLM's own
+    checks do. On Chat Completions, gpt-5 reasons, so it takes no sampling parameters, also on Foundry's model inference
+    endpoint, and on Azure it takes no reasoning effort of none; LiteLLM calls Foundry's deployment of gpt-4o on an Azure
+    OpenAI endpoint through Azure, whose rules judge the call's base_model; a deployment of gpt-4o that declares low and
+    high gets high for medium, which LiteLLM sends although the model does not reason, and a call that allows
+    reasoning_effort keeps it. On the Responses API, LiteLLM refuses top_p for gpt-5 while it reasons, and reasoning for
+    gpt-4o, also when the call allows them, judges an Azure deployment by its name, not its base_model, and makes the
+    call through Chat Completions when the deployment asks for that."""
     declared = {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"reasoning_effort_levels": ["low", "high"]}}
     named = {"litellm_params": {"model": f"azure/gpt-5-{EXERCISE_MODEL}", "base_model": "azure/gpt-4o"}}
+    gpt5, gpt4o = {"litellm_params": {"model": "openai/gpt-5"}}, {"litellm_params": {"model": "openai/gpt-4o"}}
+
+    def foundry(model, api_base, base_model=None):
+        params = {"model": f"azure_ai/{model}", "api_base": api_base}
+        return {"litellm_params": {**params, "base_model": base_model} if base_model else params}
+
     return (reasoning_rules("openai", "OpenAIGPT5Config") is not None
             and reasoning_rules("azure", "AzureOpenAIGPT5Config") is not None
             and foundry_rules() is not None
-            and refused_sampling({"temperature": 0}, {"litellm_params": {"model": "openai/gpt-5"}}) == ["temperature"]
-            and refused_sampling({"temperature": 0}, {"litellm_params": {"model": "azure_ai/gpt-5"}}) == ["temperature"]
+            and refused_sampling({"temperature": 0}, gpt5) == ["temperature"]
+            and refused_sampling({"temperature": 0}, foundry("gpt-5", EXERCISE_FOUNDRY)) == ["temperature"]
+            and refused_sampling({"temperature": 0}, foundry("gpt-4o", EXERCISE_FOUNDRY, "azure/gpt-5")) == []
+            and [refused_sampling({"temperature": 0}, foundry(model, EXERCISE_AZURE_OPENAI, base))
+                 for model, base in (("gpt-4o", "azure/gpt-5"), ("gpt-5", "azure/gpt-4o"))] == [["temperature"], []]
             and refuses_no_reasoning({"litellm_params": {"model": "azure/gpt-5"}})
             and chat_reasoning({"reasoning_effort": "medium"}, declared) == ("high", True)
             and strip_refused_reasoning({"reasoning_effort": "medium"}, declared) == []
-            and strip_refused_reasoning({"reasoning_effort": "medium"},
-                                        {"litellm_params": {"model": "openai/gpt-4o"}}) == ["reasoning_effort"]
-            and refused_sampling({"temperature": 0, "top_p": 0.5, "allowed_openai_params": ["top_p"],
-                                  "reasoning": {"effort": "high"}},
-                                 {"litellm_params": {"model": "openai/gpt-5"}}, responses=True) == ["temperature", "top_p"]
+            and strip_refused_reasoning({"reasoning_effort": "medium"}, gpt4o) == ["reasoning_effort"]
+            and strip_refused_reasoning({"reasoning_effort": "low", ALLOWED_PARAMETERS: ["reasoning_effort"]}, gpt4o) == []
+            and strip_refused_reasoning({"reasoning": {"effort": "low"}, ALLOWED_PARAMETERS: ["reasoning"]}, gpt4o,
+                                        responses=True) == ["reasoning"]
+            and refused_sampling({"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"],
+                                  "reasoning": {"effort": "high"}}, gpt5, responses=True) == ["temperature", "top_p"]
             and refused_sampling({"temperature": 0}, named) == []
-            and refused_sampling({"temperature": 0}, named, responses=True) == ["temperature"])
+            and refused_sampling({"temperature": 0}, named, responses=True) == ["temperature"]
+            and isinstance(responses_route({}, gpt5), tuple)
+            and responses_route({"use_chat_completions_api": True}, gpt5) == CHAT_COMPLETIONS
+            and responses_route({}, {"litellm_params": {"model": "openai/chat_completions/gpt-5"}}) == CHAT_COMPLETIONS
+            and responses_dispatch(foundry("gpt-5", EXERCISE_AZURE_OPENAI)) == ("azure_ai/gpt-5", "azure")
+            and responses_dispatch({"litellm_params": {**foundry("gpt-5", EXERCISE_AZURE_OPENAI)["litellm_params"],
+                                                       "custom_llm_provider": "azure_ai"}}) == ("gpt-5", "azure"))
 
 
 def exercise_call_changes():
     """Whether what the guard removes from a call to a deployment stays out of the call, which LiteLLM's router
-    makes as it does for the proxy. LiteLLM's own check refuses each of these Chat Completions calls
-    (UnsupportedParamsError) before it answers with the deployment's mock response, so a call answers only when LiteLLM
-    called the guard's deployment hook with the deployment and called the deployment with what the hook returned.
-    With LiteLLM 1.110.1, async_filter_deployments gets a copy of the request, and what the guard removed there
-    reached the call. A Responses API call answers with the mock response before LiteLLM checks it, so a later
-    deployment hook records what the guard left of it, with the call's type, by which the guard tells such a call."""
+    makes as it does for the proxy, and what LiteLLM sends on stays in it. LiteLLM's own check refuses each of the first
+    Chat Completions calls (UnsupportedParamsError) before it answers with the deployment's mock response, so such a
+    call answers only when LiteLLM called the guard's deployment hook with the deployment and called the deployment
+    with what the hook returned. With LiteLLM 1.110.1, async_filter_deployments gets a copy of the request, and what the
+    guard removed there reached the call. A later deployment hook records what the guard left of each call, with the
+    call's type, by which the guard tells a Responses API call: such a call answers with the mock response before
+    LiteLLM checks it, or makes the call through Chat Completions."""
 
     def deployment(name, model, **params):
         return {"model_name": name, "model_info": {"id": name},
                 "litellm_params": {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
                                    "mock_response": EXERCISE_CONTENT, **params}}
 
-    calls = ((deployment(f"{EXERCISE_MODEL}-no-reasoning", "openai/gpt-4o"), {"reasoning_effort": "low"}),
-             (deployment(f"{EXERCISE_MODEL}-reasoning", "openai/gpt-5"), {"temperature": 0, "top_p": 0.5}),
-             (deployment(f"{EXERCISE_MODEL}-azure", "azure/gpt-5", api_version="2025-04-01-preview"),
-              {"reasoning_effort": "none", "temperature": 0}),
-             # A name of its own: LiteLLM judges Azure's rules by the call's base_model.
-             (deployment(f"{EXERCISE_MODEL}-azure-named", f"azure/{EXERCISE_MODEL}", base_model="azure/gpt-5",
-                         api_version="2025-04-01-preview"), {"temperature": 0}),
-             # Azure AI Foundry: LiteLLM applies OpenAI's rules for the series there too.
-             (deployment(f"{EXERCISE_MODEL}-foundry", "azure_ai/gpt-5"), {"temperature": 0}))
-    # On the Responses API, LiteLLM's mapper judges Azure by the name of the deployment, not by its base_model.
-    responses_deployment = deployment(f"{EXERCISE_MODEL}-responses", f"azure/gpt-5-{EXERCISE_MODEL}",
-                                      base_model="azure/gpt-4o", api_version="2025-04-01-preview")
+    azure = {"api_version": "2025-04-01-preview"}
+    refused = ((deployment(f"{EXERCISE_MODEL}-no-reasoning", "openai/gpt-4o"), {"reasoning_effort": "low"}),
+               (deployment(f"{EXERCISE_MODEL}-reasoning", "openai/gpt-5"), {"temperature": 0, "top_p": 0.5}),
+               (deployment(f"{EXERCISE_MODEL}-azure", "azure/gpt-5", **azure), {"reasoning_effort": "none",
+                                                                                 "temperature": 0}),
+               # A name of its own: LiteLLM judges Azure's rules by the call's base_model.
+               (deployment(f"{EXERCISE_MODEL}-azure-named", f"azure/{EXERCISE_MODEL}", base_model="azure/gpt-5",
+                           **azure), {"temperature": 0}),
+               # Azure AI Foundry's model inference endpoint: LiteLLM applies OpenAI's rules for the series there too.
+               (deployment(f"{EXERCISE_MODEL}-foundry", "azure_ai/gpt-5", api_base=EXERCISE_FOUNDRY), {"temperature": 0}),
+               # On an Azure OpenAI endpoint, LiteLLM calls a Foundry deployment of a model that OpenAI's catalogue lists
+               # through Azure, whose rules judge the call's base_model.
+               (deployment(f"{EXERCISE_MODEL}-foundry-azure", "azure_ai/gpt-4o", api_base=EXERCISE_AZURE_OPENAI,
+                           base_model="azure/gpt-5", **azure), {"temperature": 0}))
+    kept = (deployment(f"{EXERCISE_MODEL}-foundry-azure-kept", "azure_ai/gpt-5", api_base=EXERCISE_AZURE_OPENAI,
+                       base_model="azure/gpt-4o", **azure), {"temperature": 0})
+    # The Responses API calls, and what the guard removes from each.
+    responses = (
+        # LiteLLM's mapper judges Azure by the name of the deployment, not by its base_model.
+        (deployment(f"{EXERCISE_MODEL}-responses", f"azure/gpt-5-{EXERCISE_MODEL}", base_model="azure/gpt-4o", **azure),
+         {"temperature": 0}, ("temperature",)),
+        # OpenAI's own API refuses reasoning for gpt-4o, also when the call allows it.
+        (deployment(f"{EXERCISE_MODEL}-responses-no-reasoning", "openai/gpt-4o"),
+         {"reasoning": {"effort": "low"}, ALLOWED_PARAMETERS: ["reasoning"]}, ("reasoning",)),
+        # LiteLLM makes this call through Chat Completions, which sends top_p that the call allows.
+        (deployment(f"{EXERCISE_MODEL}-responses-chat", "openai/gpt-5", use_chat_completions_api=True),
+         {"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"]}, ()))
     router = importlib.import_module(ROUTER_MODULE).Router(
-        model_list=[*(target for target, _ in calls), responses_deployment])
+        model_list=[*(target for target, _ in (*refused, kept)), *(target for target, _, _ in responses)])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -1687,21 +1737,30 @@ def exercise_call_changes():
 
     async def answers():
         found = []
-        for target, params in calls:
+        for target, params in (*refused, kept):
             response = await router.acompletion(
                 model=target["model_name"], messages=[{"role": "user", "content": EXERCISE_MODEL}], **params)
             found.append(response.choices[0].message.content)
-        await router.aresponses(model=responses_deployment["model_name"], input=EXERCISE_MODEL, temperature=0)
+        for target, params, _ in responses:
+            await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, **params)
         return found
 
     callbacks = litellm.callbacks
     litellm.callbacks = [*(callbacks if handler in callbacks else [*callbacks, handler]), recorder]
     try:
-        answered = asyncio.run(answers()) == [EXERCISE_CONTENT] * len(calls)
+        answered = asyncio.run(answers()) == [EXERCISE_CONTENT] * (len(refused) + 1)
     finally:
         litellm.callbacks = callbacks
-    judged = [kwargs for call_type, kwargs in recorder.calls if responses_call(call_type)]
-    return answered and len(judged) == 1 and "temperature" not in judged[0]
+    seen = {}
+    for call_type, kwargs in recorder.calls:
+        info = kwargs.get("model_info")
+        seen.setdefault((info.get("id") if isinstance(info, dict) else None, responses_call(call_type)), kwargs)
+    left = seen.get((kept[0]["model_name"], False))
+    judged = [(seen.get((target["model_name"], True)), params, removed) for target, params, removed in responses]
+    return (answered and left is not None and left.get("temperature") == 0
+            and all(call is not None and all((name not in call) if name in removed else call.get(name) == value
+                                             for name, value in params.items() if name != ALLOWED_PARAMETERS)
+                    for call, params, removed in judged))
 
 
 def exercise_patches():
@@ -2006,9 +2065,10 @@ def call_reasoning_rules(deployment):
     """LiteLLM's rules for the GPT-5 and GPT-6 series that apply to a Chat Completions call to the deployment, the
     model name that they judge, and the deployment's provider; None when none of these rules apply.
 
-    LiteLLM picks them for each call as follows. For the azure provider, it applies Azure's rules, which read the price
-    table's azure/ rows. They judge the call's base_model (from litellm_params, else from model_info), else the name of
-    the deployment. For the openai provider, it applies OpenAI's rules to the model, whatever its base_model. For the
+    LiteLLM picks them for each call by the provider that it resolves for the call (deployment_provider), as follows.
+    For the azure provider, also when LiteLLM calls an azure_ai deployment through it, it applies Azure's rules, which
+    read the price table's azure/ rows. They judge the call's base_model (from litellm_params, else from model_info),
+    else the model. For the openai provider, it applies OpenAI's rules to the model, whatever its base_model. For the
     azure_ai provider (Azure AI Foundry), it applies OpenAI's rules as Foundry's class states them, to the model. An
     Agent's GitHub Copilot route reaches the Agent's Copilot proxy, whose LiteLLM applies OpenAI's rules to the model by
     its own name. Other providers, and another LiteLLM proxy, which knows its own models, apply rules of their own. A
@@ -2084,28 +2144,71 @@ def refused_sampling(request_kwargs, deployment, responses=False):
     return refused
 
 
-def responses_mapped(request_kwargs, deployment):
-    """What LiteLLM's mapper of the Responses API keeps of a call's sampling parameters and its reasoning, for the
-    deployment, or None when LiteLLM has no such mapper for it or the guard cannot run it.
+def responses_dispatch(deployment):
+    """The model name and the provider of a Responses API call to the deployment, as LiteLLM's Responses API resolves
+    them, or None.
 
-    The mapper runs on a copy of them with LiteLLM's drop_params, so that it removes what it would refuse with 400.
-    LiteLLM picks the provider's configuration of the Responses API (ProviderConfigManager) by the deployment's
-    model, whatever its base_model, and the mapper judges the reasoning that LiteLLM sends (responses_reasoning). The
-    parameters that the call allows (allowed_openai_params) do not change what it refuses. Without a configuration,
-    LiteLLM makes the call through Chat Completions, and calls the deployment hook for that call too.
+    LiteLLM resolves the provider of the call (deployment_provider), and then the model for that provider
+    (resolved_provider): when the call names no provider (custom_llm_provider), an azure_ai deployment that LiteLLM calls
+    through the azure provider keeps its prefix, and the mapper reads the price table's azure_ai/ row of the model, where
+    the table has one. A responses/ prefix of the model goes.
     """
     found = deployment_provider(deployment)
     if found is None:
         return None
     name, provider, _ = found
+    params = deployment["litellm_params"]
+    if not (isinstance(params.get("custom_llm_provider"), str) and params["custom_llm_provider"]):
+        resolved = resolved_provider(params["model"], provider, params.get("api_base"))
+        name, provider = resolved if resolved is not None else (name, provider)
+    return name.removeprefix("responses/"), provider
+
+
+def responses_route(request_kwargs, deployment):
+    """How LiteLLM makes a Responses API call to the deployment: its configuration of that API for the provider and
+    the model name that the configuration's mapper judges; CHAT_COMPLETIONS when LiteLLM makes the call through Chat
+    Completions; None when the guard cannot tell.
+
+    LiteLLM's own choice, for the provider and the model that it resolves for the call (responses_dispatch): it makes
+    the call through Chat Completions when it has no configuration of the Responses API for the provider, or when the
+    deployment asks for that (use_chat_completions_api, or a model under openai/chat_completions/)
+    (_will_bridge_to_chat_completions). For such a call, it calls the deployment hook again with the call's type of
+    Chat Completions. Otherwise its configuration's mapper judges the model by that name
+    (_resolve_responses_api_provider_config).
+    """
+    dispatch = responses_dispatch(deployment)
+    if dispatch is None:
+        return None
+    name, provider = dispatch
+    params, info = deployment["litellm_params"], deployment.get("model_info")
+    api_base = params.get("api_base") if isinstance(params.get("api_base"), str) else None
+    chat = bool(request_kwargs.get(USE_CHAT_COMPLETIONS)) if isinstance(request_kwargs, dict) else False
     try:
-        configs = importlib.import_module(PROVIDER_CONFIGS_MODULE).ProviderConfigManager
-        config = configs.get_provider_responses_api_config(provider=provider, model=name,
-                                                           api_base=request_kwargs.get("api_base"))
+        responses_api = importlib.import_module(RESPONSES_MAIN_MODULE)
+        if responses_api._will_bridge_to_chat_completions(params["model"], provider, chat, info, api_base):
+            return CHAT_COMPLETIONS
+        config = responses_api._resolve_responses_api_provider_config(name, provider, info, api_base)
+    except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
+        return None
+    return (config, name) if config is not None else CHAT_COMPLETIONS
+
+
+def responses_mapped(request_kwargs, deployment):
+    """What LiteLLM's mapper of the Responses API keeps of a call's sampling parameters and its reasoning, for the
+    deployment, or None when LiteLLM makes the call through Chat Completions or the guard cannot run the mapper.
+
+    The mapper of the configuration that LiteLLM picks for the call (responses_route), which judges the model by its
+    name, whatever its base_model, and the reasoning that LiteLLM sends (responses_reasoning). It runs on a copy of them
+    with LiteLLM's drop_params, so that it removes what it would refuse with 400. The parameters that the call allows
+    (allowed_openai_params) do not change what it refuses.
+    """
+    route = responses_route(request_kwargs, deployment)
+    if not isinstance(route, tuple):
+        return None
+    config, name = route
+    try:
         map_params = importlib.import_module(RESPONSES_UTILS_MODULE)._provider_mapped_params
     except Exception:  # noqa: BLE001
-        return None
-    if config is None:
         return None
     params = {key: request_kwargs[key] for key in RESPONSES_SAMPLING_PARAMETERS if request_kwargs.get(key) is not None}
     reasoning = responses_reasoning(request_kwargs, deployment)[0]
@@ -2115,6 +2218,16 @@ def responses_mapped(request_kwargs, deployment):
         return dict(map_params(config, params, name, True, tuple(declared_efforts(deployment))))
     except Exception:  # noqa: BLE001
         return None
+
+
+def mapper_refuses_reasoning(request_kwargs, deployment):
+    """Whether LiteLLM's mapper of the Responses API refuses the reasoning that LiteLLM sends on the call
+    (responses_mapped). OpenAI's own API does for a model that LiteLLM's price table does not mark as one that reasons,
+    with 400 before LiteLLM calls the provider, also when the call allows the reasoning (allowed_openai_params)."""
+    if responses_reasoning(request_kwargs, deployment)[0] is None:
+        return False
+    mapped = responses_mapped(request_kwargs, deployment)
+    return mapped is not None and "reasoning" not in mapped
 
 
 def responses_refused_sampling(request_kwargs, deployment):
@@ -2201,28 +2314,52 @@ def strip_refused_no_reasoning(request_kwargs, deployment):
 
 
 def deployment_provider(deployment):
-    """The deployment's model without the provider prefix, its provider, and its base_model, or None.
+    """The model that LiteLLM calls for the deployment, the provider through which it calls it, and the deployment's
+    base_model, or None.
 
-    The provider is litellm_params.custom_llm_provider, else the prefix of
-    litellm_params.model. base_model comes from litellm_params or model_info,
-    without its provider prefix.
+    LiteLLM resolves the model and the provider of each call from litellm_params.model, custom_llm_provider and
+    api_base (resolved_provider), and judges the call by what it resolves. It calls an Azure AI Foundry (azure_ai)
+    deployment of a model that OpenAI's catalogue lists through the azure provider, for example, unless its api_base
+    is Foundry's model inference endpoint. Without LiteLLM's answer, the provider is custom_llm_provider, else the
+    prefix of the model. base_model comes from litellm_params or model_info, without its provider prefix.
     """
     params = deployment.get("litellm_params") if isinstance(deployment, dict) else None
     model = params.get("model") if isinstance(params, dict) else None
     if not isinstance(model, str) or not model:
         return None
     provider = params.get("custom_llm_provider")
-    if "/" in model:
+    provider = provider if isinstance(provider, str) and provider else None
+    resolved = resolved_provider(model, provider, params.get("api_base"))
+    if resolved is not None:
+        name, provider = resolved
+    elif "/" in model:
         prefix, name = model.split("/", 1)
-        provider = provider if isinstance(provider, str) and provider else prefix
+        provider = provider or prefix
     else:
         name = model
-    if not isinstance(provider, str) or not provider:
+    if provider is None:
         return None
     info = deployment.get("model_info")
     base = params.get("base_model") or (info.get("base_model") if isinstance(info, dict) else None)
     base = base.split("/", 1)[1] if isinstance(base, str) and "/" in base else base
     return name, provider, base if isinstance(base, str) and base else None
+
+
+def resolved_provider(model, provider, api_base):
+    """The model and the provider that LiteLLM resolves for a call (get_llm_provider), from the call's model,
+    custom_llm_provider and api_base, as LiteLLM's deployment hook does; None when LiteLLM cannot tell.
+
+    A provider that signs in on that lookup (github_copilot, chatgpt) is taken from the deployment, as LiteLLM's other
+    callers take it (declared_authenticating_provider): the lookup would start a sign-in in the Gateway.
+    """
+    try:
+        if importlib.import_module(PROVIDER_LOGIC_MODULE).declared_authenticating_provider(model, provider) is not None:
+            return None
+        name, found, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider,
+                                                     api_base=api_base if isinstance(api_base, str) else None)
+    except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
+        return None
+    return (name, found) if isinstance(name, str) and name and isinstance(found, str) and found else None
 
 
 def supported_parameters(deployment):
@@ -2270,15 +2407,11 @@ def declaration_takes_effort(request_kwargs, deployment, responses=False):
 
     On Chat Completions, LiteLLM then allows reasoning_effort for the call itself, at the level that it rounded to the
     declaration (chat_reasoning). On the Responses API, it sends the reasoning object unless its mapper of that API
-    refuses reasoning for the model (responses_mapped): OpenAI's own API does for a model that the price table says
-    does not reason. LiteLLM makes a Responses API call without such a mapper through Chat Completions.
+    refuses the reasoning (mapper_refuses_reasoning).
     """
     if not responses:
         return chat_reasoning(request_kwargs, deployment)[1]
-    if not responses_reasoning(request_kwargs, deployment)[1]:
-        return False
-    mapped = responses_mapped(request_kwargs, deployment)
-    return mapped is None or "reasoning" in mapped
+    return responses_reasoning(request_kwargs, deployment)[1] and not mapper_refuses_reasoning(request_kwargs, deployment)
 
 
 def strip_refused_reasoning(request_kwargs, deployment, responses=False):
@@ -2286,18 +2419,22 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False):
 
     reasoning_effort in the Chat Completions form, and the reasoning object in
     the Responses API form. This is what LiteLLM's drop_params does for these
-    parameters, without the other parameters drop_params drops. A parameter that
-    the call allows (allowed_openai_params) stays: LiteLLM sends it as it is. So
-    does the effort that the deployment's declared levels take
-    (declaration_takes_effort): reasoning_effort on Chat Completions, and the
-    effort in either form on the Responses API.
+    parameters, without the other parameters drop_params drops. The effort that
+    the deployment's declared levels take stays (declaration_takes_effort):
+    reasoning_effort on Chat Completions, and the effort in either form on the
+    Responses API. So does a parameter that the call allows
+    (allowed_openai_params): LiteLLM sends it as it is, unless its mapper of the
+    Responses API refuses the reasoning, which it does also when the call
+    allows it (mapper_refuses_reasoning).
     """
-    allowed = allowed_parameters(request_kwargs)
-    present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None and name not in allowed]
+    present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None]
     if not present or not refuses_reasoning(deployment):
         return []
     if declaration_takes_effort(request_kwargs, deployment, responses):
         present = [] if responses else [name for name in present if name != "reasoning_effort"]
+    if present and not (responses and mapper_refuses_reasoning(request_kwargs, deployment)):
+        allowed = allowed_parameters(request_kwargs)
+        present = [name for name in present if name not in allowed]
     for name in present:
         request_kwargs.pop(name, None)
     return present
@@ -2312,7 +2449,7 @@ def called_deployment(kwargs):
     if not isinstance(model, str) or not model:
         return None
     params = {"model": model}
-    for name in ("custom_llm_provider", "base_model"):
+    for name in ("custom_llm_provider", "base_model", "api_base"):
         value = kwargs.get(name)
         if isinstance(value, str) and value:
             params[name] = value
@@ -3075,11 +3212,13 @@ class Guard(CustomLogger):
         reasoning effort of none loses that effort. A call to a model that
         reasons loses the sampling parameters that the model refuses, by
         LiteLLM's rules for the call's endpoint: Chat Completions, or its
-        mapper of the Responses API for a Responses API call. A router's call to
-        a decision model to classify a request is shortened to fit the context
-        of the deployment. Each attempt is judged by its own deployment: a model
-        name with deployments that differ keeps a parameter for the deployments
-        that take it.
+        mapper of the Responses API for a Responses API call. A Responses API
+        call that LiteLLM makes through Chat Completions is left to the call
+        through Chat Completions, for which LiteLLM calls this hook again. A
+        router's call to a decision model to classify a request is shortened to
+        fit the context of the deployment. Each attempt is judged by its own
+        deployment: a model name with deployments that differ keeps a parameter
+        for the deployments that take it.
         """
         deployment = called_deployment(kwargs)
         if deployment is None:
@@ -3092,6 +3231,8 @@ class Guard(CustomLogger):
             verbose_proxy_logger.warning(
                 "CetiRun guard: shortened a router's request to the decision model %s from %d to %d bytes, to fit "
                 "its %d-token context; kept %s.", model, before, after, context, what)
+        if responses and responses_route(kwargs, deployment) == CHAT_COMPLETIONS:
+            return kwargs
         router = routing_router(model, kwargs)
         target = f"the router {router} sent to" if router else "for"
         # A model that does not reason refuses every reasoning parameter, so a
