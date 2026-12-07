@@ -15,6 +15,24 @@ from urllib.parse import urlsplit
 TOKEN_PATH = Path("/var/run/cetirun/connections/token")
 CA_PATH = Path("/var/run/cetirun/connections-ca/ca.crt")
 
+# The first connection of a starting Agent to the platform MCP fails: Hermes starts its gateway
+# only after MCP discovery, the Agent is Ready only after that, and the platform MCP serves only
+# Ready Agents. Hermes then parks the server and probes it again every five minutes. For the first
+# ten minutes after this module is loaded, which is the first platform connection, a parked
+# platform server probes again sooner.
+PLATFORM_PARKED_RETRY_SECONDS = 15
+PLATFORM_STARTUP_SECONDS = 600
+_LOADED = time.monotonic()
+
+
+def parked_retry_interval(config, default):
+    """The wait of a parked server before its next self-probe; ``default`` for other servers."""
+    target = os.environ.get("CETIRUN_CONNECTIONS_MCP_URL", "")
+    if (not target or not isinstance(config, dict) or config.get("url") != target
+            or time.monotonic() - _LOADED >= PLATFORM_STARTUP_SECONDS):
+        return default
+    return min(default, PLATFORM_PARKED_RETRY_SECONDS)
+
 
 def workload_tls(endpoint, existing=True):
     if endpoint != os.environ.get("CETIRUN_CONNECTIONS_MCP_URL", ""):
