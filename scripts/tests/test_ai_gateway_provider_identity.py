@@ -34,6 +34,18 @@ class ProviderIdentityChartTests(unittest.TestCase):
         self.assertEqual(deployment["spec"]["template"]["metadata"]["labels"]["azure.workload.identity/use"], "true")
         self.assertIn("enable_azure_ad_token_refresh: true", config_map["data"]["config.yaml"])
 
+    def test_rotating_provider_client_id_changes_pod_template(self):
+        def pod_template(client_id):
+            result = self.render("providerIdentity.enabled=true", f"providerIdentity.clientId={client_id}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(doc for doc in yaml.safe_load_all(result.stdout) if doc and doc["kind"] == "Deployment")
+            return deployment["spec"]["template"]
+
+        before = pod_template("11111111-1111-1111-1111-111111111111")
+        after = pod_template("22222222-2222-2222-2222-222222222222")
+        self.assertNotEqual(before["metadata"]["annotations"]["checksum/provider-identity"],
+                            after["metadata"]["annotations"]["checksum/provider-identity"])
+
     def test_zero_identity_and_conflicting_content_identity_fail(self):
         zero = self.render(
             "providerIdentity.enabled=true",
