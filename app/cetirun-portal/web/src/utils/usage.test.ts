@@ -57,6 +57,8 @@ describe("usage numbers", () => {
     expect(spendSentence({ ...metrics, spendUSD: 12.4, copilotSpendUSD: 0.4234 })).toBe("12.40 USD, of which 0.42 USD through GitHub Copilot");
     expect(formatSpend(0.0000092)).toBe("0.0000092");
     expect(formatSpend(0)).toBe("0.00");
+    // A sum of spends can leave a floating-point residue instead of 0.
+    expect(formatSpend(0.1 + 0.2 - 0.3)).toBe("0.00");
   });
 
   it("counts the cached tokens as part of the input tokens", () => {
