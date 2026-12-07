@@ -38,26 +38,28 @@ describe("InstanceListPage", () => {
     expect(screen.getAllByLabelText("Governance status")).toHaveLength(1);
   });
 
-  it("does not count CetiAdmin toward the limit of its owner", () => {
+  // CetiAdmin is under Admin → CetiAdmin: its owner's list neither shows nor counts it.
+  it("neither lists CetiAdmin nor counts it toward the limit of its owner", () => {
     mockFeatures.data = { maxInstancesPerUser: 1 };
     mockInstances.data = [cetiAdmin];
     const view = render(<MemoryRouter><InstanceListPage /></MemoryRouter>);
     expect(screen.getByText("0 of 1 agents")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New Agent" })).toBeEnabled();
-    const row = within(screen.getByRole("group", { name: "cetiadmin" }));
-    expect(row.getByText("CetiAdmin. The platform manages it. It does not count toward your limit of agents.")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "cetiadmin" })).not.toBeInTheDocument();
+    expect(screen.getByText(/You don.t have any agents yet/)).toBeInTheDocument();
 
     // An Agent of the owner counts.
     mockInstances.data = [cetiAdmin, research];
     view.rerender(<MemoryRouter><InstanceListPage /></MemoryRouter>);
     expect(screen.getByText("1 of 1 agents")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New Agent" })).toBeDisabled();
-    expect(within(screen.getByRole("group", { name: "research" })).queryByText(/CetiAdmin/)).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "research" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "cetiadmin" })).not.toBeInTheDocument();
 
-    // Without a limit, the list counts every Agent, and the note names no limit.
+    // Without a limit, the count leaves CetiAdmin out too.
     mockFeatures.data = { maxInstancesPerUser: 0 };
     view.rerender(<MemoryRouter><InstanceListPage /></MemoryRouter>);
-    expect(screen.getByText("2 agents")).toBeInTheDocument();
-    expect(screen.getByText("CetiAdmin. The platform manages it.")).toBeInTheDocument();
+    expect(screen.getByText("1 agent")).toBeInTheDocument();
+    expect(screen.queryByText(/CetiAdmin/)).not.toBeInTheDocument();
   });
 });

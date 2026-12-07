@@ -191,7 +191,9 @@ func TestPortalLeavesTheConfigurationOfCetiAdminToTheDeployment(t *testing.T) {
 	}
 }
 
-func TestTheAdministratorDetailMarksOnlyCetiAdmin(t *testing.T) {
+// The administrator's list and detail mark CetiAdmin, so that the Admin pages
+// find it, whatever its configured name is.
+func TestTheAdministratorListAndDetailMarkOnlyCetiAdmin(t *testing.T) {
 	ordinary := sampleInstance()
 	ordinary.Name, ordinary.UID = "alice-research", "ordinary-agent-uid"
 	admin := &AdminInstanceHandler{Kube: kube.NewClient(newFakeClient(cetiAdminInstance(), ordinary))}
@@ -208,6 +210,20 @@ func TestTheAdministratorDetailMarksOnlyCetiAdmin(t *testing.T) {
 		cetiAdmin, marked := detail["cetiAdmin"]
 		if want && cetiAdmin != true || !want && marked {
 			t.Errorf("%s: cetiAdmin=%v present=%v, want %v", name, cetiAdmin, marked, want)
+		}
+	}
+	w := httptest.NewRecorder()
+	admin.ListAllInstances(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/instances", nil))
+	var list struct {
+		Instances []map[string]any `json:"instances"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != http.StatusOK || len(list.Instances) != 2 {
+		t.Fatalf("list: %d %s", w.Code, w.Body.String())
+	}
+	for _, item := range list.Instances {
+		cetiAdmin, marked := item["cetiAdmin"]
+		if want := item["name"] == "cetiadmin"; want && cetiAdmin != true || !want && marked {
+			t.Errorf("list %v: cetiAdmin=%v present=%v", item["name"], cetiAdmin, marked)
 		}
 	}
 }

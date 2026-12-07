@@ -340,10 +340,11 @@ code `cetiadmin_managed`, also with a stale version:
 
 The owner can still restart, suspend, and resume it. The owner's
 `GET /api/v1/instances` and `GET /api/v1/instances/{name}`, and the
-administrator's `GET /api/v1/admin/instances/{name}`, mark it with
-`cetiAdmin: true`. The per-user limit of Agents
-(`features.maxInstancesPerUser`) does not count it. Refer to
-[CetiAdmin](../../operations/cetiadmin/).
+administrator's `GET /api/v1/admin/instances` and
+`GET /api/v1/admin/instances/{name}`, mark it with `cetiAdmin: true`. The
+per-user limit of Agents (`features.maxInstancesPerUser`) does not count it.
+The Portal does not show it in **My Agents**, but under **Admin → CetiAdmin**.
+Refer to [CetiAdmin](../../operations/cetiadmin/).
 
 The Agent responses also report the budget of the AI Gateway key of the Agent.
 The numbers are the ones that the operator last read from the AI Gateway:

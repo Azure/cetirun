@@ -45,6 +45,10 @@ type AdminInstanceSummary struct {
 	// AIGatewayBudget is the current period of the Agent key's budget, or nil
 	// before the operator has read it.
 	AIGatewayBudget *AIGatewayBudgetResponse `json:"aiGatewayBudget,omitempty"`
+	// CetiAdmin marks the Agent that the operator installed for CetiAdmin. The
+	// deployment configures it, so the Portal does not edit or delete it, and
+	// the Portal shows it under Admin, not among the Agents of its owner.
+	CetiAdmin bool `json:"cetiAdmin,omitempty"`
 }
 
 // ListAllInstances handles GET /api/v1/admin/instances.
@@ -86,6 +90,7 @@ func adminInstanceSummary(ins *cetirunv1alpha1.Agent) AdminInstanceSummary {
 		CreatedAt:   ins.CreationTimestamp.UTC().Format("2006-01-02T15:04:05Z"),
 
 		AIGatewayBudget: aiGatewayBudget(ins),
+		CetiAdmin:       kube.IsCetiAdmin(ins),
 	}
 }
 

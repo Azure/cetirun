@@ -103,8 +103,10 @@ function ConfigSummary({ detail }: { detail: AdminInstanceDetail }) {
   </dl>;
 }
 
-export function InstanceDetailPage() {
-  const { name } = useParams<{ name: string }>();
+/** instanceName overrides the name in the route, for the CetiAdmin page. */
+export function InstanceDetailPage({ instanceName }: { instanceName?: string } = {}) {
+  const params = useParams<{ name: string }>();
+  const name = instanceName ?? params.name;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const activeName = useRef(name);

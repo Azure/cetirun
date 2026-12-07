@@ -443,9 +443,13 @@ of identity. Owner access still uses SSO claims that match the assigned
 identity.
 
 When CetiAdmin is enabled, `make deploy` adds this owner's object ID to
-`cetirun-portal.admins.objectIDs`. Without CetiAdmin, configure Portal
-administrators explicitly under `platform.values.cetirun-portal.admins.objectIDs`.
-They must belong to `identity.tenantId`; `admins.aliases` is ignored.
+`cetirun-portal.admins.objectIDs`. The Portal shows CetiAdmin only under
+**Admin → CetiAdmin**, so its owner must be a Portal administrator. A direct
+install of the platform chart refuses a configuration that enables CetiAdmin
+and the Portal without the owner in that list. Without CetiAdmin, configure
+Portal administrators explicitly under
+`platform.values.cetirun-portal.admins.objectIDs`. They must belong to
+`identity.tenantId`; `admins.aliases` is ignored.
 
 Portal access requires verified owner identity, not only a matching alias.
 `make deploy` configures this. For component-chart installations, set the Portal's
@@ -746,7 +750,9 @@ The bundled Operator chart manages the four CetiRun CRDs as Helm templates. It
 also manages their schema upgrades. Use values that explicitly confirm the
 Istio prerequisites that are installed separately. Supply `cetirun-operator.cetiadmin`
 and the shared admission TLS inputs in an umbrella values file, not the
-deployment environment file. For a fresh installation without CetiAdmin, set
+deployment environment file. With CetiAdmin, also add its
+`owner.objectID` to `cetirun-portal.admins.objectIDs` in that file. For a fresh
+installation without CetiAdmin, set
 `cetirun-operator.cetiadmin.enabled: false` explicitly in that values file.
 
 After deployment is authorized, use that file with the chart:
