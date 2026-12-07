@@ -112,6 +112,23 @@ func incompleteAdmissionCall(err error) bool {
 		(errors.As(err, &network) && network.Timeout())
 }
 
+// admissionDeploymentServing checks that the admission Deployment serves the
+// handler of its current template: it observed its generation, no Pod of an
+// earlier template remains, and at least one replica is available. A replaced
+// Pod, for example during a node drain, leaves the other replica serving, so
+// it does not stop CetiAdmin. The Deployment keeps at least two replicas.
+func admissionDeploymentServing(deployment *appsv1.Deployment) error {
+	status := deployment.Status
+	if deployment.DeletionTimestamp != nil || ptr.Deref(deployment.Spec.Replicas, int32(1)) < 2 ||
+		status.ObservedGeneration < deployment.Generation || status.UpdatedReplicas != status.Replicas {
+		return fmt.Errorf("CetiAdmin admission Deployment has not completed its current rollout")
+	}
+	if status.AvailableReplicas < 1 {
+		return fmt.Errorf("CetiAdmin admission Deployment has no available replica")
+	}
+	return nil
+}
+
 // CheckAdmissionReady is the production installation prerequisite. The dry-run
 // reaches the served handler with API-server TLS verification but persists no
 // object. A Deployment merely existing is not sufficient to grant access.
@@ -155,10 +172,8 @@ func (r *CetiAdminReconciler) CheckAdmissionReady(ctx context.Context) error {
 	if err := r.reader().Get(ctx, key, deployment); err != nil {
 		return err
 	}
-	replicas := ptr.Deref(deployment.Spec.Replicas, int32(1))
-	if deployment.DeletionTimestamp != nil || replicas < 2 || deployment.Status.ObservedGeneration < deployment.Generation ||
-		deployment.Status.UpdatedReplicas != replicas || deployment.Status.ReadyReplicas < replicas || deployment.Status.AvailableReplicas < replicas {
-		return fmt.Errorf("CetiAdmin admission Deployment has not completed its current rollout")
+	if err := admissionDeploymentServing(deployment); err != nil {
+		return err
 	}
 	var serving *corev1.Container
 	for i := range deployment.Spec.Template.Spec.Containers {

@@ -30,6 +30,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -354,5 +355,51 @@ func TestCetiAdminRenderedAdmissionMeetsControllerContract(t *testing.T) {
 		if err := cetiadmin.ValidateNamespaceAdmissionGuard(guard, guardBinding, "platform-test", "cetirun-cetiadmin"); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The admission Deployment serves CetiAdmin while it runs its current template
+// and one replica is available. A replaced Pod, for example during a node
+// drain, does not stop CetiAdmin; an unfinished rollout, a Deployment without
+// an available replica, and a Deployment with one replica do.
+func TestCetiAdminAdmissionDeploymentServing(t *testing.T) {
+	deployment := func(replicas int32, status appsv1.DeploymentStatus) *appsv1.Deployment {
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 3}, Spec: appsv1.DeploymentSpec{Replicas: ptr.To(replicas)}, Status: status}
+	}
+	for _, c := range []struct {
+		name       string
+		deployment *appsv1.Deployment
+		want       string
+	}{
+		{name: "every replica available",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2})},
+		{name: "a replaced Pod starts",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 1, AvailableReplicas: 1})},
+		{name: "a deleted Pod is not replaced yet",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1})},
+		{name: "a Pod of the earlier template remains",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 3, UpdatedReplicas: 2, ReadyReplicas: 3, AvailableReplicas: 3}),
+			want:       "has not completed its current rollout"},
+		{name: "the new generation is not observed",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2}),
+			want:       "has not completed its current rollout"},
+		{name: "no replica available",
+			deployment: deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2}),
+			want:       "has no available replica"},
+		{name: "one replica",
+			deployment: deployment(1, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}),
+			want:       "has not completed its current rollout"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := admissionDeploymentServing(c.deployment)
+			if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+				t.Fatalf("error = %v, want %q", err, c.want)
+			}
+		})
+	}
+	deleting := deployment(2, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2})
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	if admissionDeploymentServing(deleting) == nil {
+		t.Fatal("a Deployment that is being deleted serves CetiAdmin")
 	}
 }

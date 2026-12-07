@@ -246,7 +246,7 @@ func TestCetiAdminInstallationAPIServer(t *testing.T) {
 		}
 		for range 2 {
 			_, err := h.installer.Reconcile(h.ctx, ctrl.Request{})
-			if err == nil || !strings.Contains(err.Error(), "has not completed its current rollout") {
+			if err == nil || !strings.Contains(err.Error(), "has no available replica") {
 				t.Fatalf("unready admission was not the installation blocker: %v", err)
 			}
 			state := h.state(t)

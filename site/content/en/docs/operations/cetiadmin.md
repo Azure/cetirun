@@ -56,6 +56,10 @@ its policy-bound Team. Refer to
   checks. It keeps the results in CetiAdmin, or it sends them to one Slack
   channel. `cetiadmin.monitor.model` can run it on another model than
   `model.default`; see [Model use and budget](#model-use-and-budget).
+- CetiAdmin needs the admission server. The operator stops CetiAdmin while no
+  replica of the admission Deployment is available, or while Pods of its
+  earlier version remain. It starts CetiAdmin again after that. One replaced
+  admission Pod, for example during a node drain, does not stop CetiAdmin.
 
 The `cetiadmin` Team supplies only context. Users can select this Team for
 their own Agents, but the Team gives these Agents no CetiAdmin access.
