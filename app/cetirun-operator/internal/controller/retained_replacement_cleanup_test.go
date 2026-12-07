@@ -468,12 +468,13 @@ func TestRetainedReplacementGatewayCleanup(t *testing.T) {
 }
 
 func TestRetainedReplacementRejectsExecutionHistory(t *testing.T) {
-	for _, suspended := range []bool{false, true} {
+	for _, observation := range []string{"none", "suspended", "suspension-acknowledged"} {
 		for _, mode := range []string{"namespace", "helm", "ready", "generation", "sandbox", "key-secret", "copilot",
 			"bootstrap-receipt", "preparation-receipt", "grant-journal", "custom-receipt", "receipt-read-failure", "no-reader",
 			"bootstrap-finalizer", "preparation-finalizer", "custom-finalizer",
 			"current-owner-marker", "malformed-marker", "namespace-owner", "namespace-uid-annotation", "writer-pin"} {
-			t.Run(mode+fmt.Sprint("/suspended=", suspended), func(t *testing.T) {
+			t.Run(mode+"/"+observation, func(t *testing.T) {
+				suspended := observation != "none"
 				var finalizers []string
 				if finalizer := map[string]string{
 					"bootstrap-finalizer": api.SandboxBootstrapFinalizer, "preparation-finalizer": api.SandboxPreparationFinalizer,
@@ -487,6 +488,9 @@ func TestRetainedReplacementRejectsExecutionHistory(t *testing.T) {
 				f := newRetainedReplacementFixture(t, api.AgentTypeHermes, finalizers...)
 				if suspended {
 					f.agent.Status.Phase = api.PhaseSuspended
+				}
+				if observation == "suspension-acknowledged" {
+					setRetainedReplacementSuspensionAcknowledgement(t, f, false)
 				}
 				var key client.ObjectKey
 				switch mode {
@@ -667,6 +671,7 @@ func TestRetainedReplacementExecutionReservation(t *testing.T) {
 	for _, mode := range []string{"absent", "original", "reserved", "stopping", "unavailable", "wrong-namespace"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRetainedReplacementFixture(t, api.AgentTypeHermes, api.SandboxHoldFinalizer)
+			setRetainedReplacementSuspensionAcknowledgement(t, f, false)
 			state, err := sandboxcoordination.NewState(f.r.OperatorNamespace, "coordination")
 			if err != nil {
 				t.Fatal(err)

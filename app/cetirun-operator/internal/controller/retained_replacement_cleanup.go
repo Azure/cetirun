@@ -13,6 +13,8 @@ import (
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -110,12 +112,12 @@ func (r *AgentReconciler) validateRetainedNamespaceReplacement(ctx context.Conte
 	// Cleanup helpers may change their local status. Only the persisted,
 	// uncached revision can prove the absence of an execution lifetime.
 	agent = current
-	// suspendRegistryBuiltin records Suspended with observedGeneration=0 even
-	// before provisioning; failed binding/bootstrap also persists a hold before
-	// creating receipts. Neither marker alone proves a prior runtime. Keep all
-	// runtime history and receipt checks, including positive readiness.
+	// Policy-denied suspension can acknowledge a generation before bootstrap.
+	// Recognize that acknowledgement without treating it as proof of execution;
+	// all independent runtime history and receipt checks still apply below.
 	if agent.Status.Namespace != "" || agent.Status.HelmReleaseName != "" || agent.Status.AccessURL != "" ||
-		agent.Status.ObservedGeneration != 0 || agent.Status.ObservedOperatorHash != "" || agent.Status.LastReconcileTime != nil ||
+		agent.Status.ObservedGeneration != 0 && !replacementSuspensionAcknowledged(agent) ||
+		agent.Status.ObservedOperatorHash != "" || agent.Status.LastReconcileTime != nil ||
 		agent.Status.HelmMaintenance != nil || agent.Status.Sandbox != nil || agent.Status.RegistryCredentials != nil ||
 		agent.Status.PlannedMigration != nil || agent.Status.ObservedRestartRequestID != "" ||
 		agent.Status.Phase == api.PhaseReady ||
@@ -172,4 +174,29 @@ func (r *AgentReconciler) validateRetainedNamespaceReplacement(ctx context.Conte
 		}
 	}
 	return nil
+}
+
+// This only identifies what observedGeneration acknowledges. Absence of an
+// execution lifetime must still be established by the surrounding cleanup proof.
+func replacementSuspensionAcknowledged(agent *api.Agent) bool {
+	generation := agent.Status.ObservedGeneration
+	if generation <= 0 || generation > agent.Generation {
+		return false
+	}
+	reason := "Suspended"
+	switch agent.Status.Phase {
+	case api.PhaseSuspended:
+	case api.PhasePending:
+		reason = "SuspensionPending"
+	default:
+		return false
+	}
+	for _, kind := range []string{api.ConditionReady, api.ConditionPodReady, api.ConditionSandboxReady, api.ConditionIngressReady} {
+		condition := meta.FindStatusCondition(agent.Status.Conditions, kind)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason ||
+			condition.ObservedGeneration != generation {
+			return false
+		}
+	}
+	return true
 }

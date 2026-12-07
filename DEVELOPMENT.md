@@ -715,6 +715,11 @@ cleanup, then removes only its lifecycle finalizer. Failed or unconfirmed cleanu
 keeps that finalizer. Unrelated finalizers remain for their owning controllers.
 An Agent can be marked `Suspended` or receive the Operator's hold finalizer
 before execution starts. These states alone do not prevent replacement cleanup.
+Policy-denied suspension can also set `status.observedGeneration` before bootstrap.
+Cleanup recognizes a suspension acknowledgement only when its Ready, PodReady,
+SandboxReady and IngressReady conditions are all false with matching suspension
+reasons and the same observed generation. That acknowledgement is not proof of
+an execution lifetime or permission to skip independent cleanup checks.
 The Operator still rejects recorded runtime history, positive readiness,
 bootstrap/preparation/ownership receipts, grants, or execution reservations.
 After confirmed UID-scoped cleanup, it removes its ordinary and pre-execution

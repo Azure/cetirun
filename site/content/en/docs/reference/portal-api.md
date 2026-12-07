@@ -105,6 +105,11 @@ runtime. After verifying that no execution lifetime exists and completing
 UID-scoped cleanup, the operator releases its ordinary and pre-execution hold
 finalizers. Unrelated finalizers remain for their owning controllers.
 
+When policy denies a suspended Agent before bootstrap, `observedGeneration` can
+acknowledge the suspension rather than a running workload. That acknowledgement
+alone does not block deletion of a replacement that never ran. The operator still
+verifies identity, execution records and cleanup for the replacement UID.
+
 ## Audit lines
 
 The Portal writes Agents, Teams, Sandboxes, Agent Policies, and Secrets with
