@@ -2,8 +2,20 @@
 // Licensed under the MIT License.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { getInstance, createInstance, deleteInstanceByName, updateInstance, upgradeInstance, restartInstanceByName, isRestartRequestRejected } from "./instance";
+import { getInstance, createInstance, deleteInstanceByName, fetchInstanceByName, updateInstance, upgradeInstance, restartInstanceByName, isRestartRequestRejected } from "./instance";
 import { PortalError } from "./fetch";
+
+describe("fetchInstanceByName", () => {
+  // The CetiAdmin page shows the details of another administrator only for a denial.
+  it("keeps the status of a refused request", async () => {
+    for (const [status, statusText] of [[403, "Forbidden"], [500, "Internal Server Error"]] as const) {
+      global.fetch = vi.fn().mockResolvedValue(new Response("forbidden", { status, statusText, headers: { "Content-Type": "text/plain" } }));
+      const error = await fetchInstanceByName("cetiadmin").catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(PortalError);
+      expect(error).toMatchObject({ status, message: `Failed to fetch instance cetiadmin: ${statusText}` });
+    }
+  });
+});
 
 describe("restartInstanceByName", () => {
   it("sends the same idempotency key and version on retries", async () => {

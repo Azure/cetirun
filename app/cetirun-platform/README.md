@@ -446,7 +446,9 @@ When CetiAdmin is enabled, `make deploy` adds this owner's object ID to
 `cetirun-portal.admins.objectIDs`. The Portal shows CetiAdmin only under
 **Admin → CetiAdmin**, so its owner must be a Portal administrator. A direct
 install of the platform chart refuses a configuration that enables CetiAdmin
-and the Portal without the owner in that list. Without CetiAdmin, configure
+and the Portal without the owner in that list. The Portal reads the list when it
+starts, so a Helm upgrade that changes the list restarts the Portal Pods.
+Without CetiAdmin, configure
 Portal administrators explicitly under
 `platform.values.cetirun-portal.admins.objectIDs`. They must belong to
 `identity.tenantId`; `admins.aliases` is ignored.

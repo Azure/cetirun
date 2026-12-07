@@ -930,7 +930,7 @@ For all values and their defaults, see
 | `istio.gateway` | `aks-istio-ingress/cetirun-gateway` |
 | `istio.gatewayNamespace`, `istio.gatewayServiceAccount` | `aks-istio-ingress`, `aks-istio-ingressgateway-external`. The access controls use them. |
 | `istio.sidecarInjection` | `true`. Injection must be enabled on the namespace. |
-| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. |
+| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. The Portal reads the list when it starts, so a Helm upgrade that changes it restarts the Portal Pods. |
 | `admins.aliases` | Legacy aliases, used only without a token verifier. Ignored in verified deployments. |
 | `features.tailscaleEnabled` | `false` |
 | `features.maxInstancesPerUser` | `1`. `0` means unlimited. |

@@ -3,7 +3,7 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useMe } from "../context/MeContext";
-import { isSessionExpiredError } from "../api/fetch";
+import { isSessionExpiredError, PortalError } from "../api/fetch";
 import {
   getInstance,
   createInstance,
@@ -226,6 +226,11 @@ export function useInstancesQuery() {
   });
 }
 
+/** An expired session, or a denial because the viewer does not own the Agent: asking again does not change it. */
+function finalInstanceError(error: Error | null | undefined) {
+  return !!error && (error.message.includes("Session expired") || (error instanceof PortalError && error.status === 403));
+}
+
 export function useInstanceByNameQuery(name: string | undefined) {
   const viewer = useViewerKey();
   return useQuery({
@@ -233,11 +238,11 @@ export function useInstanceByNameQuery(name: string | undefined) {
     queryFn: () => fetchInstanceByName(name!),
     enabled: !!name && Boolean(viewer),
     refetchInterval: (query) => {
-      if (query.state.error?.message.includes("Session expired")) return false;
+      if (finalInstanceError(query.state.error)) return false;
       const instance = query.state.data;
       return instance && (instance.phase === "Pending" || instance.phase === "Provisioning" || instance.phase === "Deleting" ||
         (instance.generation ?? 0) > (instance.observedGeneration ?? 0)) ? 5_000 : 30_000;
     },
-    retry: (count, error) => !error.message.includes("Session expired") && count < 1,
+    retry: (count, error) => !finalInstanceError(error) && count < 1,
   });
 }

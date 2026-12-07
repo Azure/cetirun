@@ -216,6 +216,15 @@ administrator. `make deploy` adds `owner.objectID` to the Portal's
 platform chart refuses a configuration that enables CetiAdmin and the Portal
 without it.
 
+The Portal reads `admins.objectIDs` only when it starts. A Helm upgrade that
+changes the list, for example the `make deploy` run that enables CetiAdmin,
+restarts the Portal Pods. If you change the ConfigMap of the list in another
+way, restart the Portal, so that the owner can open the **Admin** pages:
+
+```bash
+kubectl rollout restart deployment/cetirun-portal -n cetirun-system
+```
+
 The API audience is cluster-specific. Replace the example placeholder with an
 audience accepted by the target API server. Neither its DNS address nor an OIDC
 issuer URL is a portable default. The configuration and verification steps are
