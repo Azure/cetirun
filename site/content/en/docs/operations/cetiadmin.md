@@ -111,6 +111,12 @@ example the target Pod and the fields that CetiAdmin can change. They do not
 check reads. CetiAdmin gets no write access to itself, to the platform
 components, to the credential stores, or to a retained migration source.
 
+At least every 30 seconds, the operator checks the registration of these
+webhooks, and makes a server-side dry run to check that they answer. When a call
+fails before the webhooks answer, for example because the network drops it, the
+operator tries two more times. When the check fails, the operator withdraws the
+access of CetiAdmin and stops it until the check passes again.
+
 CetiAdmin can create an Agent only for an owner whom the platform already
 knows. A live Agent of that owner must have both owner annotations,
 `agentidentity.cetirun.microsoft.com/owner-tenant-id` and
