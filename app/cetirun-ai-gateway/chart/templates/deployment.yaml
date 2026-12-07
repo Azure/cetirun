@@ -15,6 +15,10 @@ spec:
       annotations:
         {{- /* Roll the pods when the generated configuration changes. */}}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if dig "enabled" false (.Values.providerIdentity | default dict) }}
+        {{- /* The webhook injects AZURE_CLIENT_ID only when the Pod is created. */}}
+        checksum/provider-identity: {{ .Values.providerIdentity.clientId | sha256sum | quote }}
+        {{- end }}
         {{- if and .Values.providerCredentials.inline (not .Values.providerCredentials.existingSecret) }}
         {{- /* Credentials reach the proxy as environment variables, read once at
         startup. Without this, changing an inline value updated the Secret while

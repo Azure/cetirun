@@ -156,9 +156,14 @@ platform:
             api_base: https://example.services.ai.azure.com/models
             api_key: os.environ/AZURE_DECISION_KEY
             api_version: 2024-05-01-preview
+            # For Decision-1.1, set both prices here to the deployment's USD/token rates:
+            # input_cost_per_token: 0.00001
+            # output_cost_per_token: 0.00002
           model_info:
             base_model: azure_ai/Microsoft-Decision-1
             mode: evaluation
+            # For azure_ai/Microsoft-Decision-1.1, set its actual limit here:
+            # max_input_tokens: 32768
         - model_name: auto
           litellm_params:
             model: auto_router/complexity_router

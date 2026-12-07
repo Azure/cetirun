@@ -407,6 +407,62 @@ class InfrastructureReviewContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provider Secret binding"):
             self.driver.check_model_routing()
 
+    def test_keyless_route_preserves_effective_provider_auth_mode(self):
+        import yaml
+        self.driver.config["modelRouting"] = {"mode": "preserve"}
+        omitted = self.routing_document()
+
+        def with_refresh(value):
+            document = copy.deepcopy(omitted)
+            config = yaml.safe_load(document["data"]["config.yaml"])
+            config["litellm_settings"] = {"enable_azure_ad_token_refresh": value}
+            document["data"]["config.yaml"] = yaml.safe_dump(config)
+            return document
+
+        self.driver.documents["platform"].append(omitted)
+        self.driver.kubectl.return_value = json.dumps(with_refresh(False))
+        self.driver.check_model_routing()
+        for live, candidate in ((with_refresh(True), omitted), (omitted, with_refresh(True))):
+            self.driver.kubectl.return_value = json.dumps(live)
+            self.driver.documents["platform"][-1] = candidate
+            with self.assertRaisesRegex(ValueError, "model routes"):
+                self.driver.check_model_routing()
+        for invalid in ("false", 0, []):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "token refresh"):
+                self.driver._model_routing(with_refresh(invalid))
+
+    def test_keyless_route_checks_workload_identity_without_a_provider_secret(self):
+        import yaml
+        self.driver.config["modelRouting"] = {"mode": "preserve"}
+        model = self.routing_document()
+        config = yaml.safe_load(model["data"]["config.yaml"])
+        config["litellm_settings"] = {"enable_azure_ad_token_refresh": True}
+        model["data"]["config.yaml"] = yaml.safe_dump(config)
+        use = "azure.workload.identity/use"
+        client = "azure.workload.identity/client-id"
+        tenant = "azure.workload.identity/tenant-id"
+        template = self.gateway_doc["spec"]["template"]
+        template["metadata"] = {"labels": {use: "true"}}
+        name = template["spec"]["serviceAccountName"]
+        annotations = {client: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", tenant: "11111111-1111-1111-1111-111111111111"}
+        account = {"kind": "ServiceAccount", "metadata": {"name": name, "annotations": annotations}}
+        self.driver.documents["platform"].extend([model, account])
+        live = copy.deepcopy(self.gateway_doc)
+        self.driver.kubectl.side_effect = lambda *args: json.dumps({"configmap": model, "deployment": live}[args[1]])
+        self.driver.resource = Mock(return_value=copy.deepcopy(account["metadata"]))
+        annotations[client] = annotations[client].upper()
+        self.driver.check_model_routing()
+        self.driver.resource.assert_called_once_with("ServiceAccount", name, "platform")
+        for obj, key, value in ((annotations, client, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+                                (annotations, tenant, "22222222-2222-2222-2222-222222222222"),
+                                (template["metadata"]["labels"], use, "false"),
+                                (template["spec"], "serviceAccountName", "different-account")):
+            with self.subTest(key=key), patch.dict(obj, {key: value}), self.assertRaisesRegex(ValueError, "Workload Identity"):
+                self.driver.check_model_routing()
+        self.driver.resource.return_value = None
+        with self.assertRaisesRegex(ValueError, "Workload Identity"):
+            self.driver.check_model_routing()
+
     def test_owned_gateway_secret_must_still_render_each_required_key(self):
         secret = {"kind": "Secret", "metadata": {"name": "gateway-auth"},
                   "data": {"master-key": "c3ludGhldGlj", "salt-key": "c3ludGhldGlj"}}

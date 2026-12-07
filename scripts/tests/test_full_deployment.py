@@ -178,6 +178,10 @@ class SyntheticCluster(DEPLOY.Deployment):
                 row = [DEPLOY.get_value(agent, field) for field in fields]
                 rows.append("\t".join(str(value).lower() if isinstance(value, bool) else str(value or "") for value in row))
             return "\n".join(rows)
+        if args[:3] in (["get", "gateways.networking.istio.io", "--namespace"], ["get", "services", "--namespace"]):
+            listed_kind = "gateway" if args[1] == "gateways.networking.istio.io" else "service"
+            return json.dumps({"items": [doc for (kind, ns, _), doc in self.live.items()
+                                         if kind == listed_kind and ns == namespace]})
         if args[0] == "get":
             kind, name = args[1].lower(), args[2]
             if kind == "gateways.networking.istio.io":
@@ -274,10 +278,10 @@ class DeploymentFixture:
         self.config = yaml.safe_load(FIXTURE.read_text())
         self.config["platform"]["values"]["cetirun-operator"]["cetiadmin"] = {"enabled": False}
 
-    def deployment(self, config=None, name="charts"):
+    def deployment(self, config=None, name="charts", *, internal_only=False):
         path = self.root / ("environment.json" if name == "charts" else f"{name}.json")
         path.write_text(json.dumps(self.config if config is None else config))
-        config, values = DEPLOY.configuration(path)
+        config, values = DEPLOY.configuration(path, internal_only=internal_only)
         deployment = SyntheticCluster(config, values, self.root / name)
         deployment.render()
         deployment.seed_references()
@@ -429,14 +433,25 @@ class DeploymentInputTests(DeploymentFixture, unittest.TestCase):
         config = copy.deepcopy(self.config)
         decision = config["platform"]["values"]["cetirun-ai-gateway"]["models"][2]
         decision["model_info"]["base_model"] = "azure_ai/Microsoft-Decision-1.1"
-        for invalid in ({}, {"max_input_tokens": True, "input_cost_per_token": 0, "output_cost_per_token": 0},
-                        {"max_input_tokens": 32768, "input_cost_per_token": float("nan"), "output_cost_per_token": 0}):
-            candidate = copy.deepcopy(config)
-            candidate["platform"]["values"]["cetirun-ai-gateway"]["models"][2]["model_info"].update(invalid)
-            with self.assertRaisesRegex(ValueError, "Decision-1.1"):
-                self.configure(candidate)
-        decision["model_info"].update(max_input_tokens=32768, input_cost_per_token=0.1, output_cost_per_token=0.2)
-        self.configure(config)
+        decision["model_info"]["max_input_tokens"] = 32768
+        decision["litellm_params"].update(input_cost_per_token=0, output_cost_per_token=0.00002)
+        DEPLOY.configuration(config)
+
+        for section, key, invalid_values in (
+                ("litellm_params", "input_cost_per_token", (DELETE, True, -1, float("nan"))),
+                ("litellm_params", "output_cost_per_token", (DELETE, "0", float("inf"))),
+                ("model_info", "max_input_tokens", (DELETE, True, 0, 1.5))):
+            for invalid in invalid_values:
+                with self.subTest(key=key, invalid=invalid):
+                    candidate = copy.deepcopy(config)
+                    entry = candidate["platform"]["values"]["cetirun-ai-gateway"]["models"][2]
+                    # A valid value in the wrong section must not mask the error.
+                    other = "model_info" if section == "litellm_params" else "litellm_params"
+                    entry[other][key] = entry[section].pop(key)
+                    if invalid is not DELETE:
+                        entry[section][key] = invalid
+                    with self.assertRaisesRegex(ValueError, re.escape(f"{section}.{key}")):
+                        DEPLOY.configuration(candidate)
 
     def test_auto_classifier_requires_explicit_decision_deployment_name(self):
         config = copy.deepcopy(self.config)
@@ -759,6 +774,29 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
         deployment.writes.clear()
         deployment.applied.clear()
         return deployment
+
+    def test_internal_only_external_istio_defers_public_checks(self):
+        self.config["istio"]["mode"] = "external"
+        deployment = self.deployment(internal_only=True)
+        deployment.mesh = None  # The public OAuth2 provider has not been configured yet.
+        deployment.preflight()
+        self.assertEqual(deployment.writes, [])
+        self.assertFalse(any("cetirun-tls" in cmd or "oauth2-proxy" in cmd for cmd in deployment.commands))
+
+        # The same cluster still cannot pass public deployment preflight.
+        deployment.config["_internalOnly"] = False
+        with self.assertRaisesRegex(ValueError, "External Istio is missing required"):
+            deployment.preflight()
+        self.assertEqual(deployment.writes, [])
+
+    def test_internal_only_external_istio_requires_managed_control_plane(self):
+        self.config["istio"]["mode"] = "external"
+        deployment = self.deployment(internal_only=True)
+        istio = deployment.config["istio"]
+        deployment.istio_deployments.remove((istio["controlPlaneNamespace"], istio["controlPlaneDeployment"]))
+        with self.assertRaisesRegex(ValueError, "controlPlaneDeployment.*does not exist"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
 
     def test_external_istio_missing_objects_fail_before_writes(self):
         for kind in ("AuthorizationPolicy", "Gateway", "EnvoyFilter", "VirtualService", "Deployment", "Service", "ServiceAccount"):

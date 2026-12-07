@@ -1294,18 +1294,15 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
                 or decision.get("model_info", {}).get("mode") != "evaluation"):
             raise ValueError("the classifier needs an explicit azure_ai/<deployment> or openai/<proxy-model>, a supported Microsoft-Decision base_model and evaluation mode. "
                              "LiteLLM prices the model only by that name, and the Operator does not offer an unpriced classifier to auto")
-        if decision.get("model_info", {}).get("base_model") == "azure_ai/Microsoft-Decision-1.1":
-            info = decision.get("model_info", {})
-            prices_valid = True
-            for key in ("input_cost_per_token", "output_cost_per_token"):
-                value = info.get(key)
-                if type(value) not in (int, float) or isinstance(value, bool):
-                    prices_valid = False
-                    break
-                prices_valid = prices_valid and math.isfinite(float(value)) and float(value) >= 0
-            if type(info.get("max_input_tokens")) is not int or info["max_input_tokens"] <= 0 or not prices_valid:
-                raise ValueError("Microsoft-Decision-1.1 requires explicit token limit and nonnegative finite input/output pricing")
         decision_params = decision["litellm_params"]
+        if decision["model_info"]["base_model"] == "azure_ai/Microsoft-Decision-1.1":
+            limit = decision["model_info"].get("max_input_tokens")
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("Microsoft-Decision-1.1 requires a positive integer model_info.max_input_tokens")
+            for key in ("input_cost_per_token", "output_cost_per_token"):
+                value = decision_params.get(key)
+                if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+                    raise ValueError(f"Microsoft-Decision-1.1 requires a finite nonnegative litellm_params.{key}")
         if not decision_model.split("/", 1)[1].strip("/ \t\r\n") or any(c.isspace() for c in decision_model):
             raise ValueError("decision-1 requires a real deployment or proxy model name")
         required(decision_params, "api_base")
@@ -1844,6 +1841,8 @@ class Deployment:
     def references(self):
         refs = set()
         for name, documents in self.documents.items():
+            if name == "istio" and self.config.get("_internalOnly"):
+                continue
             generated = {(doc["kind"], doc.get("metadata", {}).get("namespace", self.config[name]["namespace"]), doc["metadata"]["name"]) for doc in documents}
             for doc in documents:
                 if self.is_public_tls(doc):
@@ -2335,8 +2334,14 @@ class Deployment:
         strategy = router.get("routing_strategy", "simple-shuffle")
         if type(failover) is not bool or not isinstance(strategy, str) or not strategy:
             raise ValueError("Existing AI Gateway same-model failover settings are not usable")
+        settings = config.get("litellm_settings", {})
+        if not isinstance(settings, dict):
+            raise ValueError("Existing AI Gateway provider authentication settings are not usable")
+        refresh = settings.get("enable_azure_ad_token_refresh", False)
+        if type(refresh) is not bool:
+            raise ValueError("Existing AI Gateway provider token refresh setting is not usable")
         routes = {"model_list": models, "enable_weighted_failover": failover, "routing_strategy": strategy,
-                  "enable_health_check_routing": health_routing}
+                  "enable_health_check_routing": health_routing, "enable_azure_ad_token_refresh": refresh}
         def affinity_checks(value):
             checks = [] if value is None else value
             if not isinstance(checks, list) or not all(isinstance(item, str) and item for item in checks):
@@ -2387,14 +2392,44 @@ class Deployment:
         variables = {value.removeprefix("os.environ/") for model in routes["model_list"]
                      for item in walk(model.get("litellm_params", {})) for value in item.values()
                      if isinstance(value, str) and value.startswith("os.environ/")}
+        provider_identity = routes["enable_azure_ad_token_refresh"]
+        if not (variables or provider_identity):
+            return
+        gateway_doc, gateway_container = self.rendered_component("platform", "gateway")
+        current = json.loads(self.kubectl("get", "deployment", gateway_doc["metadata"]["name"],
+                                         "--namespace", namespace, "-o", "json"))
         if variables:
-            gateway_doc, gateway_container = self.rendered_component("platform", "gateway")
-            current = json.loads(self.kubectl("get", "deployment", gateway_doc["metadata"]["name"],
-                                            "--namespace", namespace, "-o", "json"))
             containers = [item for item in current.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
                           if item.get("name") == "gateway"]
             if len(containers) != 1 or self.provider_secret_binding(containers[0], variables) != self.provider_secret_binding(gateway_container, variables):
                 raise ValueError("Infrastructure deployment would change the Gateway provider Secret binding")
+        if provider_identity:
+            self.check_provider_identity_binding(current, gateway_doc, namespace)
+
+    def check_provider_identity_binding(self, current, rendered, namespace):
+        def service_account(deployment):
+            template = deployment.get("spec", {}).get("template", {})
+            name = template.get("spec", {}).get("serviceAccountName")
+            if (not resource_name(name) or
+                    template.get("metadata", {}).get("labels", {}).get("azure.workload.identity/use") != "true"):
+                raise ValueError("Gateway provider Workload Identity requires a labeled Pod and named ServiceAccount")
+            return name
+
+        def binding(metadata):
+            annotations = (metadata or {}).get("annotations", {})
+            client = annotations.get("azure.workload.identity/client-id")
+            tenant = annotations.get("azure.workload.identity/tenant-id")
+            if not nonzero_uuid(client) or (tenant is not None and not nonzero_uuid(tenant)):
+                raise ValueError("Gateway provider Workload Identity ServiceAccount binding is unavailable")
+            return client.lower(), tenant.lower() if tenant else None
+
+        name = service_account(rendered)
+        if service_account(current) != name:
+            raise ValueError("Infrastructure deployment would change the Gateway provider Workload Identity ServiceAccount")
+        accounts = [doc["metadata"] for doc in self.documents["platform"] if doc.get("kind") == "ServiceAccount"
+                    and doc["metadata"].get("name") == name and doc["metadata"].get("namespace", namespace) == namespace]
+        if len(accounts) != 1 or binding(accounts[0]) != binding(self.resource("ServiceAccount", name, namespace)):
+            raise ValueError("Infrastructure deployment would change the Gateway provider Workload Identity binding")
 
     @staticmethod
     def provider_secret_binding(container, variables):
@@ -2732,6 +2767,10 @@ class Deployment:
                         self.existing_releases.add(name)
                 else:
                     self.existing_releases.add(name)
+            # Keep the existing-release guard above, but the internal stage does
+            # not install or consume this release's public objects.
+            if name == "istio" and c.get("_internalOnly"):
+                continue
             # A resource of a kind that this release defines cannot exist before
             # its definition does, and its API cannot be read until then.
             defined = {(doc["spec"]["group"], doc["spec"]["names"]["kind"]): doc["metadata"]["name"]
@@ -2792,18 +2831,18 @@ class Deployment:
                 raise ValueError("The admission coordination ConfigMap UID does not match the configured authority")
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
-        self.check_mesh_configuration()
-        if (not c.get("_internalOnly") and c["istio"].get("mode", "manage") == "external"
-                and "istio" not in self.existing_releases):
-            raise ValueError("istio.mode=external requires the named existing CetiRun Istio release")
-        tls = self.resource("Secret", "cetirun-tls", c["istio"]["ingressNamespace"])
-        owner = (tls or {}).get("annotations", {})
-        owns_tls = (owner.get("meta.helm.sh/release-name"), owner.get("meta.helm.sh/release-namespace")) == (c["istio"]["release"], c["istio"]["namespace"])
-        if c["istio"].get("tlsMode", "external") == "retain":
-            if not owns_tls or "istio" not in self.existing_releases:
-                raise ValueError("tlsMode=retain requires the existing release's chart-owned cetirun-tls Secret")
-        elif owns_tls and c["istio"].get("mode", "manage") == "manage":
-            raise ValueError("The Istio release owns cetirun-tls; use tlsMode=retain or a separately approved ownership migration")
+        if not c.get("_internalOnly"):
+            self.check_mesh_configuration()
+            if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
+                raise ValueError("istio.mode=external requires the named existing CetiRun Istio release")
+            tls = self.resource("Secret", "cetirun-tls", c["istio"]["ingressNamespace"])
+            owner = (tls or {}).get("annotations", {})
+            owns_tls = (owner.get("meta.helm.sh/release-name"), owner.get("meta.helm.sh/release-namespace")) == (c["istio"]["release"], c["istio"]["namespace"])
+            if c["istio"].get("tlsMode", "external") == "retain":
+                if not owns_tls or "istio" not in self.existing_releases:
+                    raise ValueError("tlsMode=retain requires the existing release's chart-owned cetirun-tls Secret")
+            elif owns_tls and c["istio"].get("mode", "manage") == "manage":
+                raise ValueError("The Istio release owns cetirun-tls; use tlsMode=retain or a separately approved ownership migration")
         database = "cetirun-ai-gateway-postgresql"
         if (bundled_postgresql_enabled(self.values["platform"]["cetirun-ai-gateway"])
                 and self.resource("PersistentVolumeClaim", f"data-{database}-0", c["platform"]["namespace"])

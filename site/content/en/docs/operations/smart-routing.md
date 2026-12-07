@@ -118,6 +118,10 @@ does not work. The
 [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#pricing-a-deployment)
 shows how to set a price yourself.
 
+For `azure_ai/Microsoft-Decision-1.1`, configure the classifier's
+`max_input_tokens` in `model_info` and its explicit `input_cost_per_token` and
+`output_cost_per_token` in `litellm_params`, not in `model_info`.
+
 Each `api_key: os.environ/<NAME>` reads the key `<NAME>` of the provider-key
 Secret. Add each key to the Secret before the run. Then run `make deploy`, as
 in [Install CetiRun](../../getting-started/platform/#platform-chart). A change

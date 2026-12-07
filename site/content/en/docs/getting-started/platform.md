@@ -390,6 +390,12 @@ and its key to a provider Secret environment reference. Keep
 same contract. Verify that the proxy actually serves Decision-1; configuration
 validation alone does not make a model call.
 
+For Microsoft-Decision-1.1, keep the logical name `decision-1` and set
+`model_info.base_model` to `azure_ai/Microsoft-Decision-1.1`. Specify the
+deployment's positive integer `max_input_tokens` in `model_info` and both
+`input_cost_per_token` and `output_cost_per_token` in `litellm_params`.
+Prices are finite, nonnegative USD amounts per token.
+
 A subscription can have no quota for this model. Before you deploy it, find
 the entries of Microsoft-Decision-1 in the output of
 `az cognitiveservices usage list --location <region>`. If their limit is 0,
@@ -529,8 +535,8 @@ these inputs before the first run:
 - `platform.values.cetirun-ai-gateway.models` holds the shared models. It must
   contain callable models. The default `modelRouting.mode: auto` also requires
   the smart-routing model `auto`, which uses the decision model
-  `decision-1` as its classifier. The `base_model` of `decision-1` must be
-  `azure_ai/Microsoft-Decision-1`. Refer to
+  `decision-1` as its classifier. Set its `model_info.base_model` to
+  `azure_ai/Microsoft-Decision-1` or `azure_ai/Microsoft-Decision-1.1`. Refer to
   [Smart routing](../../operations/smart-routing/).
 - `platform.values.cetirun-ai-gateway.postgresql.bundled.persistence` sets the
   StorageClass and the size of the AI Gateway's database. A later run cannot
