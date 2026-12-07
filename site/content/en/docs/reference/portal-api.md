@@ -56,6 +56,60 @@ requirements.
 
 A successful save does not mean that the operator examined the new version.
 
+## Agent initialization
+
+`POST /api/v1/instances` and `POST /api/v1/instance` create the Agent before
+writing supplied gateway or Tailscale credentials. A name conflict writes no
+credentials. When credentials are supplied, the operator waits for initialization
+to finish before it provisions the runtime.
+
+These responses describe initialization and namespace ownership conflicts:
+
+| HTTP status | `error.code` | Meaning |
+| --- | --- | --- |
+| `500` | `initialization_failed` | The Agent was created, but a later initialization step failed. Read the recovery guidance in the response |
+| `500` | `initialization_unconfirmed` | The Agent CREATE outcome is uncertain. The Agent may exist; do not assume that repeating the request is safe |
+| `409` | `initialization_pending` | Initialization has not completed. The requested operation did not proceed |
+| `409` | `namespace_retained` | The namespace was retained after orphan deletion. Creation or credential editing cannot reuse it |
+| `409` | `instance_changed` | An edit's Agent or namespace identity, ownership, or version could not be confirmed |
+
+After authorization and version checks, pending initialization blocks owner and
+administrator edits, registry credential changes, GitHub Copilot sign-in
+operations, and namespace status requests. An idempotent create retry also
+returns `initialization_pending` before it saves registry credentials. Agent
+metadata reads and deletion requests remain available.
+
+A failed initialization can leave an Agent in `Pending`. When the response says
+that initialization writes are drained, delete the Agent and wait for deletion
+to finish before creating it again. When a write outcome is unconfirmed,
+deletion alone cannot release the protection: a platform administrator must
+first establish that the original writer and every submitted request have
+finished. Do not remove finalizers or reuse the name based on elapsed time or
+the absence of resources.
+
+Ordinary credential edits use an existing namespace bound to the Agent UID;
+they never create a namespace. Each edit pins the verified namespace UID for that
+request. A fresh edit can use a namespace that the operator recreated for the
+same Agent. It does not change the original namespace receipt used for
+initialization cleanup. A missing, deleting, ownerless, or foreign namespace,
+or a namespace replaced during the request, returns `instance_changed`.
+Metadata-only edits do not require a namespace. A retained namespace and its
+contents require an explicit administrator decision before removal or name reuse.
+
+A replacement Agent that never provisioned can still be deleted without removing
+the retained namespace. The operator first completes cleanup for the replacement
+UID. Failed or unconfirmed cleanup delays finalization; it does not authorize
+access to the previous Agent's retained contents.
+`Suspended` or a hold before execution starts does not by itself prove a prior
+runtime. After verifying that no execution lifetime exists and completing
+UID-scoped cleanup, the operator releases its ordinary and pre-execution hold
+finalizers. Unrelated finalizers remain for their owning controllers.
+
+When policy denies a suspended Agent before bootstrap, `observedGeneration` can
+acknowledge the suspension rather than a running workload. That acknowledgement
+alone does not block deletion of a replacement that never ran. The operator still
+verifies identity, execution records and cleanup for the replacement UID.
+
 ## Audit lines
 
 The Portal writes Agents, Teams, Sandboxes, Agent Policies, and Secrets with
@@ -111,8 +165,8 @@ A step can fail after the change of a request took effect. The answer is then
 an error, and the line has the outcome `succeeded` with the status and the
 error code of that answer. These are the cases:
 
-- An Agent create made the Agent, and then could not bind the namespace to it
-  or save its private registry credentials.
+- An Agent create made the Agent, and then could not complete credential
+  initialization or save its private registry credentials.
 - The API server accepted an update or a deletion of a Team, a Sandbox, or an
   Agent Policy, or the coordination confirmed it. Then the observation of its
   outcome, the release of its reservation, or the read of the updated object
@@ -121,14 +175,22 @@ error code of that answer. These are the cases:
   then found that the Agent changed meanwhile.
 
 A create with private registry credentials can be sent again with the same
-`Idempotency-Key`. The retry finds the Agent that the first request made and
-saves its credentials. Its line has the action `agent.create.retry`, so it
+`Idempotency-Key`. The retry checks the Agent and the original request identity.
+While initialization is pending, it returns `409 initialization_pending`
+without saving credentials. After initialization completes, it can resume the
+registry credential save. Its line has the action `agent.create.retry`, so it
 does not count as another creation.
 
-An Agent create or update writes the gateway token and the Tailscale key to
-Secrets before it writes the Agent. When the Agent write fails after them,
-the line keeps the outcome of the answer, and `applied_fields` names the
-fields whose Secrets were written.
+An Agent create reserves the Agent first. If the Agent CREATE fails, no
+credential Secret is written and `applied_fields` is empty. If a later
+initialization step fails, the answer is `initialization_failed`; the audit line
+records the creation with the Agent UID, `outcome: succeeded`, and the error
+status and code of the answer.
+
+An Agent update writes requested gateway and Tailscale credentials to Secrets
+before it updates the Agent. When the Agent update fails after those writes,
+the line keeps the outcome of the answer, and `applied_fields` names the fields
+whose Secrets were written.
 
 Registry credentials and GitHub Copilot sign-ins have parts that can take
 effect alone too. The answer is then the error, and the line keeps its

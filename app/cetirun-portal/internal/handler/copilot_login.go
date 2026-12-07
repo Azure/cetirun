@@ -184,6 +184,10 @@ func (h *InstanceHandler) copilotAgent(w http.ResponseWriter, r *http.Request, e
 		writeError(w, http.StatusConflict, "agent_deleting", "The agent is being deleted")
 		return nil, false
 	}
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return nil, false
+	}
 	if !aiGatewayRouted(instance) || instance.Status.AIGateway.Copilot == nil {
 		writeError(w, http.StatusConflict, "copilot_not_enabled", "GitHub Copilot is not enabled for this agent")
 		return nil, false

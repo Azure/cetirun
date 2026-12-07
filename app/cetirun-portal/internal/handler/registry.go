@@ -118,6 +118,10 @@ func (h *InstanceHandler) registryInstance(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusConflict, "instance_changed", "Instance changed; refresh before changing registry credentials")
 		return nil
 	}
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return nil
+	}
 	return instance
 }
 
@@ -253,6 +257,11 @@ func (h *InstanceHandler) resumeRegistryCreate(w http.ResponseWriter, r *http.Re
 	auditTarget(r, "", string(existing.UID))
 	// The first request created this Agent; this one saves its credentials.
 	auditAction(r, auditCreateRetried)
+	if kube.IsInstanceInitializationPending(existing) {
+		writeError(w, http.StatusConflict, "initialization_pending",
+			"Instance initialization has not completed. "+kube.InitializationRecoveryGuidance(existing))
+		return true
+	}
 	// A retry resumes the persisted Agent, whose explicit source switches can
 	// differ from today's defaults for the original request's omitted fields.
 	// Revalidate that actual configuration before writing its credentials.

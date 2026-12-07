@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,6 +45,9 @@ func (c *Client) GetInstanceEvents(ctx context.Context, instance *api.Agent) ([]
 // Legacy namespaces without ownership metadata retain the established naming
 // convention; namespaces with ownership metadata must identify this Agent.
 func (c *Client) GetInstanceDiagnosticNamespace(ctx context.Context, instance *api.Agent) (*DiagnosticNamespace, error) {
+	if IsInstanceInitializationPending(instance) {
+		return nil, ErrInstanceInitializationPending
+	}
 	ns := instance.Status.Namespace
 	if ns == "" {
 		return nil, nil
@@ -71,6 +75,9 @@ func (c *Client) GetInstanceDiagnosticNamespace(ctx context.Context, instance *a
 // VerifyInstanceDiagnosticNamespace confirms that a namespace remained the
 // verified incarnation while its diagnostics were listed.
 func (c *Client) VerifyInstanceDiagnosticNamespace(ctx context.Context, instance *api.Agent, namespace *DiagnosticNamespace) error {
+	if IsInstanceInitializationPending(instance) {
+		return ErrInstanceInitializationPending
+	}
 	if namespace == nil || namespace.Name == "" || namespace.UID == "" {
 		return fmt.Errorf("namespace diagnostic identity is required")
 	}
@@ -96,6 +103,9 @@ func (c *Client) VerifyInstanceDiagnosticNamespace(ctx context.Context, instance
 }
 
 func verifyDiagnosticNamespace(object *corev1.Namespace, instance *api.Agent) error {
+	if err := instanceinitialization.ValidateNamespace(object); err != nil {
+		return err
+	}
 	if instance.UID == "" {
 		return fmt.Errorf("Agent UID is required for namespace diagnostics")
 	}

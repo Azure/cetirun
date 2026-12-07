@@ -17,6 +17,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/agentconfig"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	strictjson "sigs.k8s.io/json"
@@ -259,6 +260,10 @@ func writeManagementError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &detail):
 		writeError(w, detail.status, detail.code, detail.message)
+	case errors.Is(err, kube.ErrInstanceInitializationPending):
+		writeError(w, http.StatusConflict, "initialization_pending", kube.ErrInstanceInitializationPending.Error())
+	case errors.Is(err, instanceinitialization.ErrNamespaceRetained):
+		writeError(w, http.StatusConflict, "namespace_retained", instanceinitialization.ErrNamespaceRetained.Error())
 	case errors.Is(err, kube.ErrInstanceChanged), apierrors.IsConflict(err):
 		writeError(w, http.StatusConflict, "instance_changed", kube.ErrInstanceChanged.Error())
 	case errors.Is(err, kube.ErrInstanceDeleting):

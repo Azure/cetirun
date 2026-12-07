@@ -140,6 +140,10 @@ func (h *AdminInstanceHandler) GetInstanceStatus(w http.ResponseWriter, r *http.
 		writeManagementError(w, err)
 		return
 	}
+	if kube.IsInstanceInitializationPending(instance) {
+		writeManagementError(w, kube.ErrInstanceInitializationPending)
+		return
+	}
 	resp := AdminInstanceStatus{UID: string(instance.UID), StatusResponse: StatusResponse{
 		Conditions: adminInstanceConditions(instance), Events: []EventItem{}, NsEvents: []EventItem{}, Pods: []PodStatus{},
 	}}
