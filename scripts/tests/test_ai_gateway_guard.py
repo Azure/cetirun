@@ -5923,6 +5923,17 @@ class GuardTest(unittest.TestCase):
                 self.assertIs(self.module.exercise_call_changes(), False)
         finally:
             self.module.remove_refused_effort = remove
+        # Nor one that leaves a default in extra_body as it is where it knows the levels: Azure's gpt-6-sol got max.
+        put = self.module.set_effort_value
+        self.module.set_effort_value = lambda request_kwargs, field, value: (
+            None if field == self.module.EXTRA_BODY_EFFORT and value is not None else put(request_kwargs, field, value))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.set_effort_value = put
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
 
     def test_a_litellm_without_the_answer_for_a_model_that_does_not_reason_fails_the_build(self):
         # Third review of #752: LiteLLM answers no level for a deployment whose model_info says that its model does not
