@@ -91,6 +91,9 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 			return nil
 		}
 		state.completedRevision = revision
+		if state.store == nil {
+			return nil
+		}
 		rel, err := state.store.Get(name, revision)
 		if err != nil {
 			return fmt.Errorf("read completed Helm revision: %w", err)
@@ -111,8 +114,16 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 	}, nil
 }
 
+// trackReleaseWrites records the revision that a write creates, and labels it
+// with the completion receipt when the write ends.
 func trackReleaseWrites(cfg *action.Configuration, state *releaseWriteState) {
 	state.store = cfg.Releases
+	trackCreatedRevision(cfg, state)
+}
+
+// trackCreatedRevision records only the revision that a write creates, as the
+// completed revision of this process when the write ends.
+func trackCreatedRevision(cfg *action.Configuration, state *releaseWriteState) {
 	cfg.Releases = storage.Init(&releaseWriteDriver{Driver: cfg.Releases.Driver, state: state})
 }
 
