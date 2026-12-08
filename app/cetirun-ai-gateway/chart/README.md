@@ -2672,11 +2672,12 @@ these actions:
   `temperature` that the model then refuses. The reasoning effort of each turn
   becomes a level that the deployment takes, as the next item tells, and the
   rest of the `reasoning` object stays. A parameter that the deployment allows
-  with `allowed_openai_params` stays. As the turn does not go through the
-  mapper, a deployment that declares levels in
-  `model_info.reasoning_effort_levels` keeps the reasoning of a turn that these
-  levels take, also under a name such as `openai/team/gpt-4o`. Over HTTP, the
-  mapper refuses that reasoning, and the guard removes it.
+  with `allowed_openai_params` stays, but not an effort that the deployment
+  does not take. As the turn does not go through the mapper, a deployment that
+  declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
+  of a turn that these levels take, also under a name such as
+  `openai/team/gpt-4o`. Over HTTP, the mapper refuses that reasoning, and the
+  guard removes it.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,

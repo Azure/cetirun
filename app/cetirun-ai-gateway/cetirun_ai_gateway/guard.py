@@ -2308,23 +2308,25 @@ def exercise_websocket_turns():
     gpt4o = connection("openai/gpt-4o")
     gpt5 = connection("openai/gpt-5")
     team = connection("openai/team/gpt-4o", {"reasoning_effort_levels": ["low", "high"]})
+    undeclared = connection("openai/gpt-5", {"reasoning_effort_levels": []}, allowed_openai_params=["reasoning"])
     create = {"type": "response.create", "input": EXERCISE_MODEL}
     none, high = {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}
     nested = {"type": "response.create", "response": {"input": EXERCISE_MODEL}}
     # A turn that sets neither gets the deployment's reasoning and temperature, which the model takes then; a turn's own
     # temperature stays; a turn that reasons loses the deployment's temperature, which the model refuses then; a model
     # that does not reason loses the reasoning of a turn, here in the nested form; gpt-5, which takes no effort of
-    # none, gets its weakest level, with the rest of the reasoning object; and a deployment that declares the level
-    # keeps it, although LiteLLM's mapper of the Responses API, which a turn does not go through, judges its name as
-    # that of a model that does not reason. Without the guard's defaults, LiteLLM would send each turn as it fills it
-    # in.
+    # none, gets its weakest level, with the rest of the reasoning object; a deployment that declares the level keeps
+    # it, although LiteLLM's mapper of the Responses API, which a turn does not go through, judges its name as that of
+    # a model that does not reason; and one that declares no level loses the effort, also when it allows the reasoning
+    # object. Without the guard's defaults, LiteLLM would send each turn as it fills it in.
     return (turn(gpt55, {**create}) == {**create, **none, "temperature": 0}
             and turn(gpt55, {**create, **none, "temperature": 0.5}) == {**create, **none, "temperature": 0.5}
             and turn(sampled, {**create, **high}) == {**create, **high}
             and turn(gpt4o, {**nested, "response": {**nested["response"], "reasoning": {"effort": "low"}}}) == nested
             and turn(gpt5, {**create, "reasoning": {"effort": "none", "summary": "auto"}})
             == {**create, "reasoning": {"effort": "minimal", "summary": "auto"}}
-            and turn(team, {**create, "reasoning": {"effort": "low"}}) == {**create, "reasoning": {"effort": "low"}})
+            and turn(team, {**create, "reasoning": {"effort": "low"}}) == {**create, "reasoning": {"effort": "low"}}
+            and turn(undeclared, {**create, **high}) == create)
 
 
 def exercise_unshared_effort_levels():

@@ -4034,6 +4034,29 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(any("removed reasoning from a turn of a Responses WebSocket for openai/team/gpt-4o," in line
                             for line in logs.output))
         self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Fourth review of #752: nor a guard that puts back each parameter that the deployment allows as the turn gave
+        # it, also an effort that the deployment does not take.
+        judged = self.module.judged_turn
+
+        def restoring(turn, deployment, model, allowed):
+            found = judged(turn, deployment, model, allowed)
+            return {**found, **{name: turn[name] for name in allowed if name in turn and name not in found}}
+
+        self.module.judged_turn = restoring
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.judged_turn = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that leaves out a level that the deployment does not take, where the deployment takes another one:
+        # gpt-5 lost none.
+        taken = self.module.taken_effort
+        self.module.taken_effort = lambda level, efforts, rounding=None: None
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.taken_effort = taken
+        self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
         main._aresponses_websocket = lambda *args, **kwargs: None
