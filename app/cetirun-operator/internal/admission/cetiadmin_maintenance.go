@@ -310,8 +310,12 @@ func cetiAdminMaintenanceIntent(request admission.Request) admission.Response {
 		}
 	}
 	if previous != nil && intent == nil {
-		if !next.Spec.Suspended || !cetiadmin.MaintenanceHeld(&old) {
-			return admission.Denied("ending maintenance requires the current Held handoff and continued suspension")
+		// The Operator ends the request from its own record: one that never
+		// reached Held is withdrawn, and a Held one is released. Its status
+		// must already name the request, so that the end cannot overtake the
+		// first observation that wrote the startup markers.
+		if !next.Spec.Suspended || status == nil || status.RequestID != previous.RequestID {
+			return admission.Denied("ending maintenance requires continued suspension and a request that the Operator has observed")
 		}
 		copy := next.Spec.DeepCopy()
 		copy.Helm.Maintenance = previous
