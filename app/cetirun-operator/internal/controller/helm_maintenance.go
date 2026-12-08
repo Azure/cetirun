@@ -1380,7 +1380,11 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	if err != nil {
 		return nil, err
 	}
-	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != agent.Spec.User.Alias ||
+	userID, err := aiGatewayUserID(agent)
+	if err != nil {
+		return nil, err
+	}
+	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != userID ||
 		!aigateway.KeyRoutesCurrent(key.AllowedRoutes) || !slices.Equal(sortedCopy(key.Models), sortedCopy(aiGatewayKeyModels(agent.Status.AIGateway.AccessGroups))) ||
 		len(key.Models) == 0 || slices.Contains(key.Models, aigateway.NoModels) {
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")
@@ -1433,7 +1437,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	values["memoryOptions"] = r.memoryOptions()
 	native := &corev1.Secret{}
 	if agent.Spec.GatewayTokenSecretRef == "" || r.customReader().Get(ctx, client.ObjectKey{Namespace: record.Target.Namespace.Name, Name: agent.Spec.GatewayTokenSecretRef}, native) != nil ||
-		!attributableRuntimeObject(native, agent, record.Target.Release) {
+		!maintenanceNativeAuthSecret(native, agent, record.Target.Release) {
 		return nil, fmt.Errorf("maintenance native authentication binding is unavailable")
 	}
 	values["agentRequest"].(map[string]any)["tailscaleEnabled"] = len(native.Data[api.TailscaleAuthKeyField]) > 0
@@ -1456,6 +1460,18 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	}
 	r.applyCopilotChartValues(values, agent, prepared)
 	return r.HelmClient.Refresh(prepared, values)
+}
+
+// maintenanceNativeAuthSecret also accepts the native authentication Secret in
+// the form that ensureGatewayToken creates it: Operator labels with the
+// owner's alias and no owner reference. Native auth rotation admission
+// identifies this Secret the same way.
+func maintenanceNativeAuthSecret(secret *corev1.Secret, agent *api.Agent, release string) bool {
+	if attributableRuntimeObject(secret, agent, release) {
+		return true
+	}
+	return secret.UID != "" && secret.DeletionTimestamp == nil && len(secret.OwnerReferences) == 0 &&
+		secret.Labels["app.kubernetes.io/managed-by"] == "cetirun-operator" && secret.Labels["app.kubernetes.io/instance"] == agent.Spec.User.Alias
 }
 
 func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {

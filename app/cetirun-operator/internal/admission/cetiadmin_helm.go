@@ -168,13 +168,22 @@ func (h *CetiAdminHandler) cetiAdminRevision(ctx context.Context, request admiss
 		} else {
 			delete(next.Labels, "modifiedAt")
 		}
+		// Helm's Secret driver labels a revision createdAt only when it
+		// creates the revision, and leaves the label out when it updates it.
+		if created, found := old.Labels["createdAt"]; found {
+			if _, kept := next.Labels["createdAt"]; !kept {
+				next.Labels["createdAt"] = created
+			}
+		}
 		next.ManagedFields = old.ManagedFields
 		if !reflect.DeepEqual(previous, payload) || !reflect.DeepEqual(next, old) {
 			return admission.Denied("existing Helm revisions may change status and description only; history and values are retained")
 		}
 		return admission.Allowed("conditional Helm revision status update")
 	}
-	if request.Operation != admissionv1.Create || revision != agent.Status.HelmMaintenance.Revision+1 || next.UID != "" || next.ResourceVersion != "" ||
+	// The API server sets metadata.uid and metadata.creationTimestamp of a new
+	// object before validating admission runs, so a create carries both.
+	if request.Operation != admissionv1.Create || revision != agent.Status.HelmMaintenance.Revision+1 || next.ResourceVersion != "" ||
 		len(next.OwnerReferences) != 0 || len(next.Finalizers) != 0 || len(next.Data) != 1 || len(next.StringData) != 0 ||
 		(next.Labels["status"] != "pending-upgrade" && next.Labels["status"] != "pending-rollback") {
 		return admission.Denied("maintenance creates only the next pending revision of the held release")
