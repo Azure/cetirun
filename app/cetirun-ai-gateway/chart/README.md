@@ -2612,7 +2612,11 @@ these actions:
   (`https://<resource>.services.ai.azure.com/models`). Then the Azure rules
   apply, with the `base_model`. On Chat Completions, a `base_url` takes the
   place of the `api_base` here, as LiteLLM sends the request there; the
-  Responses API uses the `api_base`. For other Foundry deployments, LiteLLM
+  Responses API uses the `api_base`. On Chat Completions, LiteLLM also calls a
+  deployment with `azure: true` through its Azure provider, and a deployment
+  with a `deployment_id` through its Azure provider, with that name as the
+  model. The guard judges the same model and provider. The Responses API reads
+  neither setting. For other Foundry deployments, LiteLLM
   applies OpenAI's rules to the model. An Agent's GitHub Copilot route is judged
   by its model, as the Agent's Copilot proxy does. The guard does not change the
   request for other providers, or for another LiteLLM proxy. For a model that
@@ -2668,7 +2672,11 @@ these actions:
   `temperature` that the model then refuses. The reasoning effort of each turn
   becomes a level that the deployment takes, as the next item tells, and the
   rest of the `reasoning` object stays. A parameter that the deployment allows
-  with `allowed_openai_params` stays.
+  with `allowed_openai_params` stays. As the turn does not go through the
+  mapper, a deployment that declares levels in
+  `model_info.reasoning_effort_levels` keeps the reasoning of a turn that these
+  levels take, also under a name such as `openai/team/gpt-4o`. Over HTTP, the
+  mapper refuses that reasoning, and the guard removes it.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,
