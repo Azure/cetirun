@@ -1770,9 +1770,9 @@ def exercise_reasoning_rules():
     a path by its last part: it refuses reasoning for openai/team/gpt-4o, which Chat Completions take reasoning_effort
     for. The guard asks it at a level that each model that reasons takes, so gpt-5 keeps its effort of none, which is
     LiteLLM's to judge; it refuses that reasoning also when the deployment declares levels that take it, or says that
-    its model reasons, but a turn of a native Responses WebSocket, which LiteLLM sends without the mapper, keeps it. It sends a Messages API call to
-    OpenAI's gpt-5 through another API, unless the deployment serves the Messages API itself, and to Anthropic as it
-    is."""
+    its model reasons, but a turn of a native Responses WebSocket, which LiteLLM sends without the mapper, keeps it. It
+    sends a Messages API call to OpenAI's gpt-5 through another API, unless the deployment serves the Messages API
+    itself, and to Anthropic as it is."""
     declared = {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"reasoning_effort_levels": ["low", "high"]}}
     named = {"litellm_params": {"model": f"azure/gpt-5-{EXERCISE_MODEL}", "base_model": "azure/gpt-4o"}}
     gpt5, gpt4o = {"litellm_params": {"model": "openai/gpt-5"}}, {"litellm_params": {"model": "openai/gpt-4o"}}
@@ -2016,8 +2016,8 @@ def exercise_websocket_turns():
     # temperature stays; a turn that reasons loses the deployment's temperature, which the model refuses then; a model
     # that does not reason loses the reasoning of a turn, here in the nested form; and a deployment that declares the
     # level, or says that its model reasons, keeps it, although LiteLLM's mapper of the Responses API, which a turn does
-    # not go through, judges its name as that of a model that does not reason. Without the guard's defaults, LiteLLM would send each turn as it fills it
-    # in.
+    # not go through, judges its name as that of a model that does not reason. Without the guard's defaults, LiteLLM
+    # would send each turn as it fills it in.
     return (turn(gpt55, {**create}) == {**create, **none, "temperature": 0}
             and turn(gpt55, {**create, **none, "temperature": 0.5}) == {**create, **none, "temperature": 0.5}
             and turn(sampled, {**create, **high}) == {**create, **high}
