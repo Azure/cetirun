@@ -236,7 +236,10 @@ in again to get the levels.
 
 The operator also reads the levels that each deployment takes: from LiteLLM for
 a shared model, and from GitHub Copilot for an Agent's Copilot model. OpenClaw
-then offers only the levels that every model behind a name takes. The AI
+then offers only the levels that every model behind a name takes. OpenClaw and
+Hermes use Chat Completions. For a model of the GPT-5 or GPT-6 series on OpenAI,
+Azure, or Azure AI Foundry, Chat Completions does not take `max`. So `xhigh` is
+the strongest level that they get for such a model. The AI
 Gateway sends each model a level that the model takes, where it knows the
 levels of the model. It also does this when `drop_params` is set. Where it does
 not know the levels, it removes only a level that LiteLLM refuses for the

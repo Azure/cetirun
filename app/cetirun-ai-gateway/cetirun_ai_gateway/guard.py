@@ -251,21 +251,28 @@ still reached the deployment, and LiteLLM refused the request with 400.
 A reasoning effort that the called deployment does not take is changed there,
 in the Chat Completions form (reasoning_effort) and the Responses API form
 (reasoning.effort), to one it takes: a stronger level, the weakest of those
-that are at least as strong, or else its strongest; for none, a model that
-cannot stop reasoning gets its weakest level. Removing none instead, as LiteLLM's
-drop_params does, would have the model reason at its default effort: more than
-the caller asked for. The guard sends that level also with drop_params. A
-request without an effort keeps none. The guard judges the effort that LiteLLM
-sends: not one that the call's additional_drop_params remove, and on the
-Responses API the reasoning object's, else reasoning_effort, which LiteLLM sends
-in its place. What a deployment takes is LiteLLM's own answer
+that are at least as strong, or else its strongest, or for a deployment that
+declares its levels as LiteLLM rounds it there (reasoning_effort_rounding); for
+none, a model that cannot stop reasoning gets its weakest level. Removing none
+instead, as LiteLLM's drop_params does, would have the model reason at its
+default effort: more than the caller asked for. The guard sends that level also
+with drop_params, and before it removes the effort of a model that does not
+reason. A request without an effort keeps none. The guard judges the effort
+that LiteLLM sends: not one that the call's additional_drop_params remove, and
+on the Responses API the reasoning object's, else reasoning_effort, which
+LiteLLM sends in its place; with a reasoning object that the guard removes, it
+removes reasoning_effort too. What a deployment takes is the levels that its own
+model_info lists (reasoning_effort_levels), none for an empty list, as LiteLLM
+rounds by them; LiteLLM's router copies them to the price table's entry of the
+model, where they are not another deployment's. Else it is LiteLLM's own answer
 (resolve_supported_reasoning_efforts, which its /model_group/info shows): the
-levels the deployment's model_info lists (reasoning_effort_levels), or else
-those the price table marks. A level that LiteLLM's own check refuses for the
-call is not among them, unless the deployment declares it: on Chat Completions
-by the rules that LiteLLM applies to the call as for the sampling parameters, so
-Azure OpenAI takes none only from a model that the price table marks for it; on
-the Responses API by LiteLLM's mapper of that API, for the model name that the
+levels that the price table lists or marks for the model. A level that LiteLLM's
+own check refuses for the call is not among them, unless the deployment
+declares it: on Chat Completions by the rules that LiteLLM applies to the call
+as for the sampling parameters, so Azure OpenAI takes none only from a model
+that the price table marks for it, and max, which these rules leave to the
+Responses API, only on a call that LiteLLM sends through that API; on the
+Responses API by LiteLLM's mapper of that API, for the model name that the
 Responses API dispatches, or else on the Chat Completions call through which
 LiteLLM makes it. For an Agent's
 GitHub Copilot route, it is the list GitHub gave the owner's sign-in for the
@@ -429,6 +436,24 @@ EFFORT_CAPABILITY_MODULE = "litellm.litellm_core_utils.reasoning_effort_capabili
 # efforts GitHub takes for its model, which the operator writes from the model
 # list that the owner's sign-in read.
 COPILOT_REASONING_EFFORTS = "cetirun_reasoning_efforts"
+# The reasoning efforts that a deployment declares in its model_info, and
+# LiteLLM's module with its catalog as loaded (GetModelCostMap), without what
+# its router copied onto an entry for the deployments of a model: a deployment's
+# declaration among them, which counts for that deployment only.
+DECLARED_EFFORTS = "reasoning_effort_levels"
+COST_MAP_MODULE = "litellm.litellm_core_utils.get_model_cost_map"
+# LiteLLM's module that rounds a level onto the levels that a deployment
+# declares (nearest_declared_reasoning_effort).
+EFFORT_STRENGTH_MODULE = "litellm.litellm_core_utils.reasoning_effort_strength"
+# LiteLLM's module that tells if it sends a Chat Completions call through its
+# Responses API (chat_completion_ends_in_responses_api), and the one that reads
+# the reasoning summary that a call asks for (peek_reasoning_summary_aliases).
+BRIDGE_CHECK_MODULE = "litellm.responses.bridge_check"
+PARAM_HELPER_MODULE = "litellm.litellm_core_utils.model_param_helper"
+# What the guard records for a reasoning_effort that it removes from a
+# Responses API call with the reasoning object that LiteLLM would have sent in
+# its place (send_taken_effort).
+IN_PLACE_OF_REASONING = "in place of reasoning"
 # LiteLLM's module with its rules for the GPT-5 and GPT-6 series on Azure AI
 # Foundry (AzureAIGPT5Config): OpenAI's rules, which read the price table's
 # azure_ai/ row of a model where the table has one.
@@ -1706,7 +1731,11 @@ def exercise_reasoning_rules():
     sends a reasoning_effort in place of a removed reasoning object, and reasoning to Azure's gpt-4.1; it judges an Azure
     deployment by its name, not its base_model, and makes the call through Chat Completions when the deployment asks for
     that. Its mapper there refuses an effort of none for gpt-5, which the price table marks as refused, and takes
-    medium. LiteLLM sends a Messages API call to OpenAI's gpt-5 through another API, and to Anthropic as it is."""
+    medium. LiteLLM sends a Messages API call to OpenAI's gpt-5 through another API, and to Anthropic as it is. Its rules
+    leave max to the route: Azure's gpt-6-sol takes it on the Responses API, and on a Chat Completions call that LiteLLM
+    sends through that API, as one with a function tool, and xhigh as its strongest level on another. A deployment that
+    declares no level takes none, one that rounds down gets low for medium as LiteLLM rounds it, and the catalog as
+    loaded declares levels for a model of its own."""
     azure_gpt5 = {"litellm_params": {"model": "azure/gpt-5"}, "model_info": {}}
     answer = catalog_efforts(azure_gpt5)
     azure = deployment_efforts(azure_gpt5)
@@ -1718,6 +1747,16 @@ def exercise_reasoning_rules():
     gpt51, gpt55 = {"litellm_params": {"model": "openai/gpt-5.1"}}, {"litellm_params": {"model": "openai/gpt-5.5"}}
     azure41 = {"litellm_params": {"model": "azure/gpt-4.1", "api_base": EXERCISE_AZURE_OPENAI}}
     sampled = {"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"], "reasoning": {"effort": "high"}}
+    sol = {"litellm_params": {"model": "azure/gpt-6-sol", "api_base": EXERCISE_AZURE_OPENAI}}
+    tool = [{"type": "function", "function": {"name": EXERCISE_MODEL, "parameters": {"type": "object"}}}]
+    rounded = {"litellm_params": {"model": "openai/gpt-5"},
+               "model_info": {DECLARED_EFFORTS: ["low", "high"], "reasoning_effort_rounding": "down"}}
+    try:
+        nearest = importlib.import_module(EFFORT_STRENGTH_MODULE).nearest_declared_reasoning_effort
+        loaded = importlib.import_module(COST_MAP_MODULE).GetModelCostMap.loaded_model_cost_map()
+    except Exception:  # noqa: BLE001
+        return False
+    listed = next((key for key, row in loaded.items() if isinstance(row.get(DECLARED_EFFORTS), list)), None)
 
     def foundry(model, api_base, base_model=None):
         params = {"model": f"azure_ai/{model}", "api_base": api_base}
@@ -1767,7 +1806,15 @@ def exercise_reasoning_rules():
             and responses_dispatch({"litellm_params": {**foundry("gpt-5", EXERCISE_AZURE_OPENAI)["litellm_params"],
                                                        "custom_llm_provider": "azure_ai"}}) == ("gpt-5", "azure")
             and messages_translated(gpt5)
-            and not messages_translated({"litellm_params": {"model": f"anthropic/{EXERCISE_MODEL}"}}))
+            and not messages_translated({"litellm_params": {"model": f"anthropic/{EXERCISE_MODEL}"}})
+            and "max" in (deployment_efforts(sol, True, {}) or ())
+            and "max" not in (deployment_efforts(sol) or ("max",)) and "xhigh" in (deployment_efforts(sol) or ())
+            and "max" in (deployment_efforts(sol, False, {"reasoning_effort": "max", "tools": tool}) or ())
+            and catalog_efforts({"litellm_params": {"model": "openai/gpt-5"}, "model_info": {DECLARED_EFFORTS: []}}) == ()
+            and effort_rounding(rounded) == "down"
+            and taken_effort("medium", ("low", "high"), effort_rounding(rounded)) == nearest("medium", ("low", "high"),
+                                                                                             "down") == "low"
+            and listed is not None and catalog_declaration(listed) == list(loaded[listed][DECLARED_EFFORTS]))
 
 
 def exercise_call_changes():
@@ -1780,7 +1827,9 @@ def exercise_call_changes():
     call's type, by which the guard tells a Responses API call: such a call answers with the mock response before
     LiteLLM checks it, or makes the call through Chat Completions. So does a Messages API call, which LiteLLM sends to
     OpenAI's gpt-5 through another API, and the guard leaves it to the call through that API. On the Responses API,
-    gpt-5, which takes no effort of none, gets its weakest level in the reasoning object, with the rest of the object."""
+    gpt-5, which takes no effort of none, gets its weakest level in the reasoning object, with the rest of the object.
+    On Chat Completions, a deployment that declares low and high gets low for none, before its drop_params have LiteLLM
+    drop none, and Azure's gpt-6-sol gets xhigh for max, which LiteLLM passes on for its Responses API only."""
 
     def deployment(name, model, **params):
         return {"model_name": name, "model_info": {"id": name},
@@ -1823,8 +1872,17 @@ def exercise_call_changes():
     # A Messages API call, which LiteLLM sends to gpt-5 through another API: the guard leaves it to the call through
     # that API, for which LiteLLM calls the deployment hook again. With the mock response, LiteLLM answers before.
     relayed = deployment(f"{EXERCISE_MODEL}-messages", "openai/gpt-5")
+    # Chat Completions calls that LiteLLM answers also without the guard, and the effort that the guard sends in each.
+    declared = deployment(f"{EXERCISE_MODEL}-declared", "openai/gpt-4o", drop_params=True)
+    declared["model_info"][DECLARED_EFFORTS] = ["low", "high"]
+    levels = (
+        # A deployment that declares low and high: low for none, before drop_params have LiteLLM drop none.
+        (declared, {"reasoning_effort": "none"}, "low"),
+        # LiteLLM passes max on for its Responses API, and Chat Completions refuses it: Azure's gpt-6-sol gets xhigh.
+        (deployment(f"{EXERCISE_MODEL}-sol", "azure/gpt-6-sol", **azure), {"reasoning_effort": "max"}, "xhigh"))
     router = importlib.import_module(ROUTER_MODULE).Router(
-        model_list=[*(target for target, _ in (*refused, kept)), *(target for target, _, _ in responses), relayed])
+        model_list=[*(target for target, _ in (*refused, kept)), *(target for target, _, _ in (*responses, *levels)),
+                    relayed])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -1848,6 +1906,9 @@ def exercise_call_changes():
             await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, **params)
         await router.aanthropic_messages(model=relayed["model_name"], max_tokens=16, temperature=0,
                                          messages=[{"role": "user", "content": EXERCISE_MODEL}])
+        for target, params, _ in levels:
+            await router.acompletion(model=target["model_name"], messages=[{"role": "user", "content": EXERCISE_MODEL}],
+                                     **params)
         return found
 
     def changed_as_expected(call, params, changed):
@@ -1874,9 +1935,11 @@ def exercise_call_changes():
         seen.setdefault((info.get("id") if isinstance(info, dict) else None, endpoint(call_type)), kwargs)
     left, sent = seen.get((kept[0]["model_name"], "chat")), seen.get((relayed["model_name"], "messages"))
     judged = [(seen.get((target["model_name"], "responses")), params, changed) for target, params, changed in responses]
+    efforts = [(seen.get((target["model_name"], "chat")) or {}).get("reasoning_effort") for target, _, _ in levels]
     return (answered and left is not None and left.get("temperature") == 0
             and sent is not None and sent.get("temperature") == 0
-            and all(call is not None and changed_as_expected(call, params, changed) for call, params, changed in judged))
+            and all(call is not None and changed_as_expected(call, params, changed) for call, params, changed in judged)
+            and efforts == [effort for _, _, effort in levels])
 
 
 def exercise_patches():
@@ -2546,21 +2609,58 @@ def catalog_row(deployment):
     return None
 
 
+def deployment_declaration(deployment):
+    """The reasoning efforts that the deployment's own model_info declares (reasoning_effort_levels), in LiteLLM's
+    order, as LiteLLM reads them (deployment_reasoning_effort_levels): () for an empty list; None without a
+    declaration, or for a LiteLLM that reads none. LiteLLM rounds a call's effort by this declaration alone."""
+    info = deployment.get("model_info") if isinstance(deployment, dict) else None
+    if not isinstance(info, dict):
+        return None
+    try:
+        declared = importlib.import_module(EFFORT_CAPABILITY_MODULE).deployment_reasoning_effort_levels(info)
+    except Exception:  # noqa: BLE001
+        return None
+    if declared is None:
+        return None
+    return tuple(effort for effort in REASONING_EFFORTS if effort in declared)
+
+
+def catalog_declaration(key):
+    """The reasoning efforts that LiteLLM's catalog as loaded declares for its entry (reasoning_effort_levels), or
+    None. LiteLLM's router copies the model info of each deployment onto the catalog's entry of the deployment's
+    backend model, its declaration included, where the other deployments of that model would read it; the catalog as
+    loaded (GetModelCostMap) has no such copy."""
+    try:
+        entry = importlib.import_module(COST_MAP_MODULE).GetModelCostMap.loaded_model_cost_map().get(key)
+    except Exception:  # noqa: BLE001
+        return None
+    declared = entry.get(DECLARED_EFFORTS) if hasattr(entry, "get") else None
+    return list(declared) if isinstance(declared, (list, tuple)) else None
+
+
 def catalog_efforts(deployment):
     """The reasoning efforts LiteLLM says the deployment takes, in LiteLLM's order, or None when it does not know.
 
-    LiteLLM's own answer (resolve_supported_reasoning_efforts), for the deployment's model info over the catalog's row
-    of its model: the levels the model info lists (reasoning_effort_levels), or else the levels the row marks. A
+    The deployment's own declaration (deployment_declaration), by which LiteLLM rounds a call's effort, also an empty
+    one, and also for a model that the catalog says does not reason. Else LiteLLM's own answer
+    (resolve_supported_reasoning_efforts), for the deployment's model info over the catalog's row of its model: the
+    levels that the row declares, as the catalog was loaded (catalog_declaration), or else the levels that it marks. A
     deployment whose model takes no effort at all is the other rule's, which goes by the parameters LiteLLM takes for
     the model (strip_refused_reasoning): the answer is None for it too.
     """
+    declared = deployment_declaration(deployment)
+    if declared is not None:
+        return declared
     try:
         capability = importlib.import_module(EFFORT_CAPABILITY_MODULE)
     except Exception:  # noqa: BLE001
         return None
     row = catalog_row(deployment)
+    copied = {name: value for name, value in (row or {}).items() if name != DECLARED_EFFORTS}
+    if row is not None and catalog_declaration(row.get("key")) is not None:
+        copied[DECLARED_EFFORTS] = catalog_declaration(row.get("key"))
     own = deployment.get("model_info") if isinstance(deployment.get("model_info"), dict) else {}
-    merged = {**(row or {}), **{name: value for name, value in own.items() if value is not None}}
+    merged = {**copied, **{name: value for name, value in own.items() if value is not None}}
     mapped = row is not None and row.get("mode") is not None and own.get("mode") is None
     try:
         efforts = capability.resolve_supported_reasoning_efforts(merged, deployment_is_mapped=mapped)
@@ -2571,21 +2671,49 @@ def catalog_efforts(deployment):
     return tuple(effort for effort in REASONING_EFFORTS if effort in efforts)
 
 
-def refuses_effort(deployment, level):
-    """Whether LiteLLM's own check refuses the reasoning effort for a call to the deployment, before it calls it.
+def refuses_effort(deployment, level, request_kwargs=None):
+    """Whether LiteLLM's own check refuses the reasoning effort for a call to the deployment, before it calls it, or
+    lets the provider refuse it.
 
     By the rules for the GPT-5 and GPT-6 series that LiteLLM applies to a Chat Completions call to an azure, openai or
     azure_ai deployment (call_reasoning_rules): a level that they refuse for the model they judge, unless the
     deployment declares it (reasoning_effort_levels in its model_info). Azure OpenAI's rules refuse none and xhigh for
-    a model that the price table does not mark as taking them. An Agent's Copilot route is the Copilot proxy's to
-    judge (copilot_proxy_refuses).
+    a model that the price table does not mark as taking them. A level that these rules leave to the route
+    (ROUTE_SPECIFIC_REASONING_EFFORTS: max) goes on, for the Responses API, which takes it; Chat Completions itself
+    refuses it, so it counts as refused unless LiteLLM sends the call through its Responses API (chat_ends_in_responses).
+    An Agent's Copilot route is the Copilot proxy's to judge (copilot_proxy_refuses).
     """
     found = call_reasoning_rules(deployment)
     if found is None or found[2] == "litellm_proxy" or level in declared_efforts(deployment):
         return False
     rules, judged, _ = found
+    if level in getattr(rules, "ROUTE_SPECIFIC_REASONING_EFFORTS", ()):
+        return not chat_ends_in_responses(request_kwargs, deployment)
     try:
         return bool(rules.refuses_reasoning_effort_level(judged, level))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def chat_ends_in_responses(request_kwargs, deployment):
+    """Whether LiteLLM sends a Chat Completions call to the deployment through its Responses API: its own answer
+    (chat_completion_ends_in_responses_api), from the deployment's model, provider, model_info and api_base, and the
+    call's tools, reasoning effort (also one in extra_body) and reasoning summary. LiteLLM does so for a model of the
+    GPT-5 or GPT-6 series that reasons with function tools, for example, and for a deployment that asks for it. False
+    when the guard cannot tell. The guard asks for a deployment of OpenAI, Azure or Azure AI Foundry only
+    (refuses_effort), none of which signs in on the lookup of a call's provider."""
+    params = deployment["litellm_params"]
+    kwargs = request_kwargs if isinstance(request_kwargs, dict) else {}
+    provider = params.get("custom_llm_provider")
+    provider = provider if isinstance(provider, str) and provider else None
+    api_base = params.get("api_base") if isinstance(params.get("api_base"), str) else None
+    try:
+        bridge = importlib.import_module(BRIDGE_CHECK_MODULE)
+        summary = importlib.import_module(PARAM_HELPER_MODULE).peek_reasoning_summary_aliases(kwargs)
+        return bool(bridge.chat_completion_ends_in_responses_api(
+            params["model"], provider, deployment.get("model_info"), tools=kwargs.get("tools"),
+            reasoning_effort=bridge.bridge_reasoning_effort(kwargs.get("reasoning_effort"), kwargs.get("extra_body")),
+            reasoning_summary=summary, api_base=api_base))
     except Exception:  # noqa: BLE001
         return False
 
@@ -2653,16 +2781,30 @@ def deployment_efforts(deployment, responses=False, request_kwargs=None):
         return None
     if responses:
         return tuple(effort for effort in efforts if not responses_refuses_effort(deployment, effort, request_kwargs))
-    return tuple(effort for effort in efforts if not refuses_effort(deployment, effort))
+    return tuple(effort for effort in efforts if not refuses_effort(deployment, effort, request_kwargs))
 
 
-def taken_effort(level, efforts):
+def effort_rounding(deployment):
+    """How LiteLLM rounds a level onto the levels that the deployment declares: its own reasoning_effort_rounding, else
+    LiteLLM's (litellm.reasoning_effort_rounding), else up, as LiteLLM reads them (_deployment_rounding). Up for a
+    deployment without a declaration, and for a LiteLLM without the setting."""
+    if deployment_declaration(deployment) is None:
+        return "up"
+    rounding = effort_capability("_deployment_rounding")
+    try:
+        found = rounding(deployment.get("model_info")) if rounding is not None else "up"
+    except Exception:  # noqa: BLE001
+        return "up"
+    return found if found in ("up", "down") else "up"
+
+
+def taken_effort(level, efforts, rounding="up"):
     """The effort to send for the level to a deployment that takes the efforts, or None to send none.
 
     The level itself when the deployment takes it. For none, the weakest level, as close to no reasoning as the model
-    goes. For another level, the weakest of those at least as strong, else the strongest: LiteLLM's own rounding of
-    a level onto the levels a deployment lists (nearest_declared_reasoning_effort, rounding up). None when the
-    deployment takes no level.
+    goes. For another level, rounded as LiteLLM rounds a level onto the levels that a deployment declares
+    (nearest_declared_reasoning_effort): up, the weakest of those at least as strong, else the strongest; down, the
+    strongest of those at most as strong, else the weakest. None when the deployment takes no level.
     """
     if level in efforts:
         return level
@@ -2672,6 +2814,8 @@ def taken_effort(level, efforts):
     if level == "none":
         return strengths[0]
     rank = EFFORT_STRENGTHS.index(level)
+    if rounding == "down":
+        return next((effort for effort in reversed(strengths) if EFFORT_STRENGTHS.index(effort) <= rank), strengths[0])
     return next((effort for effort in strengths if EFFORT_STRENGTHS.index(effort) >= rank), strengths[-1])
 
 
@@ -2681,11 +2825,13 @@ def send_taken_effort(request_kwargs, deployment, responses=False):
     with the efforts taken, or ([], None).
 
     A field that holds the effort with other settings, such as the summary of the reasoning object, keeps them in a
-    new object: the request's own may serve the calls to other deployments. A call to an Agent's GitHub Copilot route
-    with GitHub's list asks the Copilot proxy to pass the effort on (pass_effort_on). For a deployment whose efforts
-    the guard does not know, only a level that LiteLLM's own check refuses for the call goes (remove_refused_effort),
-    with None for the efforts. On the Responses API, LiteLLM sends reasoning_effort in place of a reasoning object
-    that goes, so the guard then judges that effort too.
+    new object: the request's own may serve the calls to other deployments. A level is rounded as LiteLLM rounds it
+    for the deployment (effort_rounding). A call to an Agent's GitHub Copilot route with GitHub's list asks the Copilot
+    proxy to pass the effort on (pass_effort_on). For a deployment whose efforts the guard does not know, only a level
+    that LiteLLM's own check refuses for the call goes (remove_refused_effort), with None for the efforts. On the
+    Responses API, LiteLLM sends reasoning_effort, which a deployment can set as a default, in place of a reasoning
+    object that goes. The reasoning object overrode it, so it goes too, recorded as sent IN_PLACE_OF_REASONING: the
+    model then reasons at its default effort, as LiteLLM's drop_params leaves it.
     """
     asked = requested_levels(request_kwargs, responses)
     if not asked:
@@ -2694,11 +2840,11 @@ def send_taken_effort(request_kwargs, deployment, responses=False):
     if efforts is None:
         changes = remove_refused_effort(request_kwargs, deployment, asked, responses)
     else:
-        changes = []
+        changes, rounding = [], effort_rounding(deployment)
         for field, level in asked.items():
             if level in efforts:
                 continue
-            sent = taken_effort(level, efforts)
+            sent = taken_effort(level, efforts, rounding)
             value = request_kwargs[field]
             if isinstance(value, dict):
                 rest = {name: item for name, item in value.items() if name != "effort"}
@@ -2713,9 +2859,11 @@ def send_taken_effort(request_kwargs, deployment, responses=False):
             else:
                 request_kwargs.pop(field, None)
             changes.append((field, level, sent))
-    if responses and "reasoning" in asked and request_kwargs.get("reasoning") is None:
-        changes = [*changes, *send_taken_effort(request_kwargs, deployment, responses)[0]]
-    elif efforts is not None:
+    shadowed = request_kwargs.get("reasoning_effort")
+    if responses and "reasoning" in asked and request_kwargs.get("reasoning") is None and shadowed is not None:
+        request_kwargs.pop("reasoning_effort", None)
+        changes = [*changes, ("reasoning_effort", effort_level(shadowed) or shadowed, IN_PLACE_OF_REASONING)]
+    if efforts is not None:
         pass_effort_on(request_kwargs, deployment, responses)
     return changes, efforts
 
@@ -2732,7 +2880,7 @@ def remove_refused_effort(request_kwargs, deployment, asked, responses=False):
     """
     if not responses:
         level = asked.get("reasoning_effort")
-        if level is None or not refuses_effort(deployment, level):
+        if level is None or not refuses_effort(deployment, level, request_kwargs):
             return []
         request_kwargs.pop("reasoning_effort", None)
         return [("reasoning_effort", level, None)]
@@ -3714,19 +3862,20 @@ class Guard(CustomLogger):
             return kwargs
         router = routing_router(model, kwargs)
         target = f"the router {router} sent to" if router else "for"
-        # A model that does not reason refuses every reasoning parameter, so a
-        # router's tier without reasoning answers too.
-        dropped = strip_refused_reasoning(kwargs, deployment, responses)
-        if dropped:
-            verbose_proxy_logger.warning(
-                "CetiRun guard: removed %s from a request %s %s, which does not reason.",
-                ", ".join(dropped), target, model)
-        # Then the effort: an effort of none that becomes a level makes the
-        # model reason, and the sampling parameters it then refuses go too.
+        # First the effort: one that the deployment does not take becomes one
+        # that it takes, also before the rule below judges a deployment that
+        # declares its levels by what it declares. An effort of none that
+        # becomes a level makes the model reason, and the sampling parameters
+        # it then refuses go too.
         changes, efforts = send_taken_effort(kwargs, deployment, responses)
         for field, asked, sent in changes:
             name = "reasoning.effort" if field == "reasoning" else field
-            if efforts is None:
+            if sent == IN_PLACE_OF_REASONING:
+                verbose_proxy_logger.warning(
+                    "CetiRun guard: removed %s %s from a request %s %s, which LiteLLM would send in place of the "
+                    "reasoning object that the guard removed; the model reasons at its default effort.",
+                    name, asked, target, model)
+            elif efforts is None:
                 verbose_proxy_logger.warning(
                     "CetiRun guard: removed %s %s from a request %s %s, which does not take it; the model reasons at "
                     "its default effort.", name, asked, target, model)
@@ -3738,6 +3887,13 @@ class Guard(CustomLogger):
                 verbose_proxy_logger.warning(
                     "CetiRun guard: sent %s %s as %s in a request %s %s, which takes %s.",
                     name, asked, sent, target, model, ", ".join(efforts))
+        # A model that does not reason refuses every reasoning parameter, so a
+        # router's tier without reasoning answers too.
+        dropped = strip_refused_reasoning(kwargs, deployment, responses)
+        if dropped:
+            verbose_proxy_logger.warning(
+                "CetiRun guard: removed %s from a request %s %s, which does not reason.",
+                ", ".join(dropped), target, model)
         removed = strip_sampling(kwargs, deployment, responses)
         if removed:
             verbose_proxy_logger.warning(

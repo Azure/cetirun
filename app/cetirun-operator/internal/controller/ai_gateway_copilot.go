@@ -891,6 +891,40 @@ func (r *AgentReconciler) aiGatewayRouterReasoningFolds(shared []aiGatewayCatalo
 	return folds
 }
 
+// aiGatewayRouterEffortFolds are the reasoning efforts that the routers
+// configured in the Gateway, among the given shared models, take for this
+// Agent where its own Copilot routes take part: a request the Agent sends
+// through such a router may reach its Copilot route registered under the name
+// of a model the router sends requests to answer, so the router takes only the
+// levels that such a route takes too, nil where they are not known. Only the
+// routers that send requests to such a name are listed; the configuration hash
+// covers the result (aiGatewayRevision), so a router whose models change
+// changes it too.
+func (r *AgentReconciler) aiGatewayRouterEffortFolds(shared []aiGatewayCatalogModel, routes []cetirunv1alpha1.AIGatewayCopilotRoute) map[string][]string {
+	routeEfforts := aiGatewayCopilotRouteEfforts(routes)
+	if len(routeEfforts) == 0 {
+		return nil
+	}
+	gatewayRouters := r.aiGatewayCatalog.sharedRouters().routers
+	folds := map[string][]string{}
+	for _, model := range shared {
+		router, isRouter := gatewayRouters[model.Name]
+		if !isRouter {
+			continue
+		}
+		levels, folded := model.ReasoningEfforts, false
+		for _, used := range router.Models {
+			if routeLevels, ok := routeEfforts[used.Name]; ok && used.Use != aigateway.RouterClassifier {
+				levels, folded = aigateway.IntersectEfforts(levels, routeLevels), true
+			}
+		}
+		if folded {
+			folds[model.Name] = levels
+		}
+	}
+	return folds
+}
+
 // aiGatewayCopilotRouteLimits are the limits of the Agent's registered
 // Copilot routes by the Gateway name each is registered under, the smallest
 // when several share a name. A request the Agent sends for that name may
@@ -995,7 +1029,7 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 			folds := r.aiGatewayRouterLimitFolds(instance, models, routes)
 			visionFolds := r.aiGatewayRouterVisionFolds(models, routes)
 			reasoningFolds := r.aiGatewayRouterReasoningFolds(models, routes)
-			gatewayRouters := r.aiGatewayCatalog.sharedRouters().routers
+			effortFolds := r.aiGatewayRouterEffortFolds(models, routes)
 			for _, model := range models {
 				entry := aiGatewayModelEntry{
 					ID: model.Name, Name: model.Name, ContextWindow: model.ContextWindow, MaxTokens: model.MaxOutputTokens,
@@ -1012,12 +1046,8 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 				}
 				// A router's request may reach the Agent's own Copilot route
 				// under the name of a model it sends requests to answer.
-				if router, isRouter := gatewayRouters[model.Name]; isRouter {
-					for _, used := range router.Models {
-						if levels, ok := routeEfforts[used.Name]; ok && used.Use != aigateway.RouterClassifier {
-							entry.ReasoningEfforts = aigateway.IntersectEfforts(entry.ReasoningEfforts, levels)
-						}
-					}
+				if levels, ok := effortFolds[model.Name]; ok {
+					entry.ReasoningEfforts = levels
 				}
 				sharedEntries = append(sharedEntries, entry)
 			}

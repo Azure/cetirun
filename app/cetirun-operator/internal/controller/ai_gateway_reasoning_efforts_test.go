@@ -356,6 +356,47 @@ func TestAIGatewayRevisionFollowsTheLevels(t *testing.T) {
 	}
 }
 
+// A router takes for an Agent only the levels that the Agent's Copilot route
+// under the name of one of its models takes too. When only the router's models
+// change, its levels for the Agent can change while those of the shared models
+// and the routes stay: the configuration hash covers them (first review of
+// #752), so OpenClaw gets the router's new levels.
+func TestAIGatewayRevisionFollowsTheLevelsOfARouterForTheAgent(t *testing.T) {
+	agent := aiGatewayTestAgent(testAIGatewayTeam)
+	r, kube, gateway := aiGatewayTestReconciler(t, agent, aiGatewayNamespace(), readyProxy(1))
+	gateway.shared = append(gateway.shared, sharedDeployment("team-gpt-a", "team-gpt", func(d *aigateway.Deployment) {
+		d.BaseModel, d.Reasoning, d.ReasoningEfforts = "openai/gpt-5.5", true, []string{"low", "medium"}
+	}), sharedDeployment("plain-a", "plain", func(d *aigateway.Deployment) {
+		d.Reasoning, d.ReasoningEfforts = true, []string{"low", "medium"}
+	}), gatewayRouter("auto-ab", tierModel("SIMPLE", "team-gpt")))
+	gateway.efforts = map[string]map[string]bool{"gpt-5.5": {"xhigh": true}}
+	allowTestPolicyModels(t, kube, "team-gpt", "plain", "auto-ab")
+	ctx := context.Background()
+	if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+		t.Fatal(err)
+	}
+	signIn(t, kube, agent, `[{"id":"gpt-5.5","reasoningEfforts":["high"]}]`)
+	if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+		t.Fatal(err)
+	}
+	before := r.aiGatewayRevision(agent)
+	if got := entryEfforts(t, r, agent); got["auto-ab"] != nil || !slices.Equal(got["plain"], []string{"low", "medium"}) {
+		t.Fatalf("before: %v", got)
+	}
+	if !strings.Contains(before, "|gateway-router-reasoning-efforts|auto-ab=") {
+		t.Fatalf("revision %s", before)
+	}
+	setRouter(t, gateway, "auto-ab", aigateway.Router{Models: []aigateway.RouterModel{tierModel("SIMPLE", "plain")}})
+	r.refreshAIGatewayCatalogWithin(ctx, gateway, 0)
+	after := r.aiGatewayRevision(agent)
+	if after == before || strings.Contains(after, "gateway-router-reasoning-efforts") {
+		t.Fatalf("revision %s, before %s", after, before)
+	}
+	if got := entryEfforts(t, r, agent)["auto-ab"]; !slices.Equal(got, []string{"low", "medium"}) {
+		t.Fatalf("after: %v", got)
+	}
+}
+
 // The levels reach a chart that takes them, and no other, for the models that
 // reason whose levels are known.
 func TestReasoningEffortsReachOnlyAChartThatTakesThem(t *testing.T) {

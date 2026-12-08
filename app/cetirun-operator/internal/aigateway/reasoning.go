@@ -18,6 +18,10 @@ var EffortLevels = []string{"none", "minimal", "low", "medium", "high", "xhigh",
 // model that reasons.
 var effortFlags = []string{"none", "minimal", "low", "xhigh", "max"}
 
+// seriesProviders are the providers whose Chat Completions configuration
+// applies LiteLLM's rules for the GPT-5 and GPT-6 series to such a model.
+var seriesProviders = []string{"openai", "azure", "azure_ai"}
+
 // deploymentEfforts is LiteLLM's answer to which reasoning efforts a
 // deployment whose model reasons takes (resolve_supported_reasoning_efforts,
 // which its /model_group/info shows), from the fields of the deployment's
@@ -30,7 +34,12 @@ var effortFlags = []string{"none", "minimal", "low", "xhigh", "max"}
 // mark that a prefixed entry leaves out from the entry's unprefixed twin, such
 // as gpt-5-mini for azure/gpt-5-mini. /model/info does not show those marks,
 // so for such an entry the levels here can differ from LiteLLM's; the Gateway
-// still sends the deployment a level it takes.
+// still sends the deployment a level it takes. For a model of the GPT-5 or
+// GPT-6 series on OpenAI, Azure or Azure AI Foundry, max is left out unless
+// the deployment lists it: LiteLLM's rules for the series leave max to the
+// route (ROUTE_SPECIFIC_REASONING_EFFORTS), its Responses API takes it, and
+// Chat Completions, which the Agents use, refuses it. The Gateway sends such a
+// model xhigh in its place there.
 func deploymentEfforts(fields map[string]any) []string {
 	if fields["supports_reasoning"] != true {
 		return nil
@@ -69,6 +78,9 @@ func deploymentEfforts(fields map[string]any) []string {
 		taken["none"] = set && none
 	} else {
 		taken["none"] = !set || none
+	}
+	if slices.Contains(seriesProviders, provider) && GPTReasoningSeries(key) {
+		taken["max"] = false
 	}
 	levels := []string{}
 	for _, level := range EffortLevels {

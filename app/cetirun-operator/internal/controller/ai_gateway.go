@@ -1767,6 +1767,20 @@ func (r *AgentReconciler) aiGatewayRevision(instance *cetirunv1alpha1.Agent) str
 			if reasoningFolds := r.aiGatewayRouterReasoningFolds(entitled, routes); len(reasoningFolds) > 0 {
 				parts = append(parts, "gateway-router-reasoning", strings.Join(slices.Sorted(maps.Keys(reasoningFolds)), ","))
 			}
+			// And the levels that the routers take for this Agent where its
+			// Copilot routes take part: a router whose models change can
+			// change them without a change above.
+			if effortFolds := r.aiGatewayRouterEffortFolds(entitled, routes); len(effortFolds) > 0 {
+				var levels []string
+				for _, name := range slices.Sorted(maps.Keys(effortFolds)) {
+					known := "?"
+					if effortFolds[name] != nil {
+						known = strings.Join(effortFolds[name], "+")
+					}
+					levels = append(levels, name+"="+known)
+				}
+				parts = append(parts, "gateway-router-reasoning-efforts", strings.Join(levels, ","))
+			}
 		}
 	}
 	if instance.Spec.Agent.Type == cetirunv1alpha1.AgentTypeCustom {

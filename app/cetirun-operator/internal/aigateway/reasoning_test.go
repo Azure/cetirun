@@ -27,10 +27,27 @@ func TestDeploymentEffortsFollowLiteLLM(t *testing.T) {
 		// No mark at all: LiteLLM does not know the levels.
 		{"no marks", `{"key":"claude-haiku-4-5","litellm_provider":"anthropic","supports_reasoning":true,
 			"supports_none_reasoning_effort":null,"supports_low_reasoning_effort":null,"reasoning_effort_levels":null}`, nil},
+		// LiteLLM's rules for the GPT-5 and GPT-6 series leave max to the
+		// Responses API; the Agents use Chat Completions, which refuses it.
 		{"gpt-6-sol", `{"key":"gpt-6-sol","litellm_provider":"openai","supports_reasoning":true,
 			"supports_none_reasoning_effort":true,"supports_minimal_reasoning_effort":false,"supports_low_reasoning_effort":null,
 			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
-			[]string{"none", "low", "medium", "high", "xhigh", "max"}},
+			[]string{"none", "low", "medium", "high", "xhigh"}},
+		{"azure gpt-6-sol", `{"key":"azure/gpt-6-sol","litellm_provider":"azure","supports_reasoning":true,
+			"supports_none_reasoning_effort":true,"supports_minimal_reasoning_effort":false,
+			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
+			[]string{"none", "low", "medium", "high", "xhigh"}},
+		{"foundry gpt-6-sol", `{"key":"azure_ai/gpt-6-sol","litellm_provider":"azure_ai","supports_reasoning":true,
+			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
+			[]string{"none", "minimal", "low", "medium", "high", "xhigh"}},
+		{"another proxy's gpt-6-sol", `{"key":"litellm_proxy/gpt-6-sol","litellm_provider":"litellm_proxy",
+			"supports_reasoning":true,"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
+			[]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+		{"foundry claude", `{"key":"azure_ai/claude-opus-5","litellm_provider":"azure_ai","supports_reasoning":true,
+			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
+			[]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+		{"declared max", `{"key":"gpt-6-sol","litellm_provider":"openai","supports_reasoning":true,
+			"supports_max_reasoning_effort":true,"reasoning_effort_levels":["low","max"]}`, []string{"low", "max"}},
 		{"gpt-5.4", `{"key":"gpt-5.4","litellm_provider":"openai","supports_reasoning":true,
 			"supports_none_reasoning_effort":true,"supports_minimal_reasoning_effort":false,
 			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":null}`,
@@ -38,7 +55,7 @@ func TestDeploymentEffortsFollowLiteLLM(t *testing.T) {
 		{"gpt-6-astra", `{"key":"gpt-6-astra","litellm_provider":"openai","supports_reasoning":true,
 			"supports_none_reasoning_effort":false,"supports_minimal_reasoning_effort":false,
 			"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
-			[]string{"low", "medium", "high", "xhigh", "max"}},
+			[]string{"low", "medium", "high", "xhigh"}},
 		{"claude", `{"key":"claude-sonnet-5","litellm_provider":"anthropic","supports_reasoning":true,
 			"supports_low_reasoning_effort":true,"supports_xhigh_reasoning_effort":true,"supports_max_reasoning_effort":true}`,
 			[]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
@@ -158,7 +175,7 @@ func TestListModelsReadsTheLevelsADeploymentTakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string][]string{"sol": {"none", "low", "medium", "high", "xhigh", "max"}, "unmarked": nil, "plain": nil, "no-info": nil}
+	want := map[string][]string{"sol": {"none", "low", "medium", "high", "xhigh"}, "unmarked": nil, "plain": nil, "no-info": nil}
 	if len(deployments) != len(want) {
 		t.Fatalf("got %d deployments", len(deployments))
 	}
