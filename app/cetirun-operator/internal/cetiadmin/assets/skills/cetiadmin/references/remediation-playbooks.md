@@ -125,12 +125,15 @@ only when no write was submitted. Do not clear the request or resume merely
 because a timeout elapsed. Another administrator can continue the same request
 after it reaches `Held`. A request that stays `Blocked` before `Held`, for
 example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
-be withdrawn after the requester confirms: clear only this request conditionally
-while preserving `suspended=true`. If the request never reached `Held`, the
-Operator removes its markers and record and clears `status.helmMaintenance`.
-The target stays suspended until a separate authorized resume. No running model
-is required. While a released target stays suspended, submit configuration
-changes with a fresh maintenance request, or resume first.
+be withdrawn after the requester confirms and `status.helmMaintenance` names
+the request: clear only this request conditionally while preserving
+`suspended=true`. If the request never reached `Held`, the Operator stops its
+workloads, then removes its markers and record and clears
+`status.helmMaintenance`. If it reached `Held`, the Operator releases it as
+usual, also when a failed check shows it as `Blocked`. The target stays
+suspended until a separate authorized resume. No running model is required.
+While a released target stays suspended, submit configuration changes with a
+fresh maintenance request, or resume first.
 
 The handoff does not add a human approval to an already-authorized autonomous
 fault rollback. Planned upgrades, proactive rollback, and new choices still

@@ -648,7 +648,7 @@ func TestCetiAdminMaintenanceEndsARequestBeforeHeld(t *testing.T) {
 		change func(*api.Agent)
 		want   bool
 	}{
-		{"not observed yet", nil, end, true},
+		{"not observed yet", nil, end, false},
 		{"requested", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseRequested}, end, true},
 		{"blocked", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseBlocked, Reason: "MaintenanceWriterUnconfirmed"}, end, true},
 		{"blocked, cleared and resumed", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseBlocked},

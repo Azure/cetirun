@@ -525,9 +525,21 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return r.completeHelmMaintenance(ctx, agent, current)
 		}
 	}
-	if current.Spec.Helm.Maintenance == nil && current.Spec.Suspended && (record == nil || record.Phase == api.HelmMaintenancePhaseRequested ||
-		(record.Phase == api.HelmMaintenancePhaseReleased && current.Status.HelmMaintenance != nil && current.Status.HelmMaintenance.RequestID != record.Request.RequestID)) {
-		return r.withdrawHelmMaintenance(ctx, agent, current, object, record, request)
+	if current.Spec.Helm.Maintenance == nil && current.Spec.Suspended {
+		status := current.Status.HelmMaintenance
+		granted := status != nil && (status.Phase == api.HelmMaintenancePhaseHeld || status.Phase == api.HelmMaintenancePhaseReapplying ||
+			status.Phase == api.HelmMaintenancePhaseReleased)
+		switch {
+		case record == nil && granted:
+			// The status shows a granted handoff whose record is gone. Only the
+			// record can restore its release, so the startup block stays.
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointLost", nil)
+		case record == nil || record.Phase == api.HelmMaintenancePhaseRequested ||
+			(record.Phase == api.HelmMaintenancePhaseReleased && status != nil && status.RequestID != record.Request.RequestID):
+			// The Operator saves the record before it grants Held, and only it
+			// deletes a record, so a request without one was never granted.
+			return r.withdrawHelmMaintenance(ctx, agent, current, object, record, request)
+		}
 	}
 	provider, ok := r.CetiAdmin.(helmMaintenanceTargets)
 	if !ok || provider == nil {
@@ -669,9 +681,10 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		return r.completeHelmMaintenance(ctx, agent, current)
 	}
 	if record.Phase == api.HelmMaintenancePhaseHeld {
-		if current.Generation != record.RequestGeneration+1 || current.Status.HelmMaintenance == nil ||
-			current.Status.HelmMaintenance.Phase != api.HelmMaintenancePhaseHeld || current.Status.HelmMaintenance.RequestID != request.RequestID ||
-			current.Status.HelmMaintenance.ObservedGeneration != record.RequestGeneration || current.Status.HelmMaintenance.Revision != request.ExpectedRevision {
+		// The record shows that the handoff reached Held. A check that failed
+		// after that, for example of the stopped workloads, may have rewritten
+		// the status to Blocked; the release still starts from the record.
+		if status := current.Status.HelmMaintenance; current.Generation != record.RequestGeneration+1 || status == nil || status.RequestID != request.RequestID {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceReleaseIntentInvalid", nil)
 		}
 		record.Phase = api.HelmMaintenancePhaseReapplying
@@ -727,6 +740,11 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 			namespace.Annotations[cetiadmin.MaintenanceRequestID] == "" || !slices.Contains(requests, namespace.Annotations[cetiadmin.MaintenanceRequestID]) {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStartupFenceUnconfirmed", nil)
 		}
+		// The startup block stays until the suspension holds: no workload of
+		// the namespace may still request replicas or run.
+		if stopped, err := r.stopWithdrawnWorkloads(ctx, current, namespace.Name); err != nil || !stopped {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", err)
+		}
 		before := namespace.DeepCopy()
 		for _, marker := range markers {
 			delete(namespace.Annotations, marker)
@@ -741,6 +759,58 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 		}
 	}
 	return r.completeHelmMaintenance(ctx, agent, current)
+}
+
+// stopWithdrawnWorkloads sets the replicas of the Agent's StatefulSets and
+// Deployments in the namespace to zero, as its suspension does, and reports
+// whether every workload there requests zero replicas and no compute runs. A
+// pass that changes replicas reports false, so that the next pass confirms
+// them with a fresh read.
+func (r *AgentReconciler) stopWithdrawnWorkloads(ctx context.Context, agent *api.Agent, namespace string) (bool, error) {
+	sets, deployments := &appsv1.StatefulSetList{}, &appsv1.DeploymentList{}
+	for _, list := range []client.ObjectList{sets, deployments} {
+		if err := r.customReader().List(ctx, list, client.InNamespace(namespace)); err != nil {
+			return false, err
+		}
+	}
+	var workloads []client.Object
+	for i := range sets.Items {
+		workloads = append(workloads, &sets.Items[i])
+	}
+	for i := range deployments.Items {
+		workloads = append(workloads, &deployments.Items[i])
+	}
+	changed := false
+	for _, object := range workloads {
+		before := object.DeepCopyObject().(client.Object)
+		switch workload := object.(type) {
+		case *appsv1.StatefulSet:
+			if workload.Spec.Replicas != nil && *workload.Spec.Replicas == 0 {
+				continue
+			}
+			workload.Spec.Replicas = ptr.To[int32](0)
+			if workload.Spec.PersistentVolumeClaimRetentionPolicy == nil {
+				workload.Spec.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType}
+			}
+			workload.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled = appsv1.RetainPersistentVolumeClaimRetentionPolicyType
+		case *appsv1.Deployment:
+			if workload.Spec.Replicas != nil && *workload.Spec.Replicas == 0 {
+				continue
+			}
+			workload.Spec.Replicas = ptr.To[int32](0)
+		}
+		if !attributableRuntimeObject(object, agent, helmReleaseName(agent.Name)) {
+			return false, fmt.Errorf("a workload that the Agent does not own requests replicas")
+		}
+		if err := r.Patch(ctx, object, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	if changed {
+		return false, nil
+	}
+	return maintenanceComputeStopped(ctx, r.customReader(), namespace)
 }
 
 func maintenanceReleaseSettled(rel *release.Release, target cetiadmin.TargetIdentity) bool {
