@@ -8,13 +8,21 @@ const usd = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFr
 const cents = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
 
 /**
+ * The AI Gateway keeps a spend as a floating-point sum, which can be a
+ * residue such as 7.1e-15 instead of 0. An amount under a billionth of a
+ * dollar is such a residue: the Portal shows it as 0.
+ */
+const RESIDUE_USD = 1e-9;
+
+/**
  * A USD amount of the AI Gateway, rounded to cents, or to two significant
  * digits under a cent. A value that is not a number is shown as the AI
  * Gateway reported it.
  */
 export function formatUSD(value: string): string {
-  const amount = Number(value);
-  if (value.trim() === "" || !Number.isFinite(amount)) return value;
+  const parsed = Number(value);
+  if (value.trim() === "" || !Number.isFinite(parsed)) return value;
+  const amount = Math.abs(parsed) < RESIDUE_USD ? 0 : parsed;
   if (amount > 0 && amount < 0.01) return cents.format(amount);
   return usd.format(amount);
 }
