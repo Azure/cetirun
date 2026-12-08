@@ -161,6 +161,9 @@ func CheckCapabilityProfile(capabilities Capabilities) field.ErrorList {
 	root := field.NewPath("registration")
 	switch capabilities.Profile {
 	case "":
+		if !capabilities.SkillsStorageSupported() {
+			return field.ErrorList{field.Forbidden(root.Child("skillsStorage"), "empty-only skills require the native single-start profile")}
+		}
 		return nil
 	case ProfileNativeSingleStart:
 	default:

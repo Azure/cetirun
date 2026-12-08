@@ -6,6 +6,7 @@ package sandbox
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -625,5 +626,48 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 	overrideInput.Agent.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
 	if _, err := Resolve(overrideInput); err == nil || !strings.Contains(err.Error(), "skillOverrides.add") {
 		t.Fatalf("expected skillOverrides.add rejection, got %v", err)
+	}
+
+	// A Kata pool with skillsStorage=false cannot pass compatibility or resolve when nativeExecution is off.
+	for _, tc := range []struct {
+		name    string
+		profile string
+	}{
+		{name: "qualified kata with skillsStorage false", profile: ""},
+		{name: "native kata with nativeExecution off", profile: ProfileNativeSingleStart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := poolFixture()
+			input.NativeExecution = false
+			kataCaps := flexCaps("kata-empty")
+			kataCaps.Profile = tc.profile
+			kataCaps.PerContainerResourceLimits = false
+			kataCaps.RequirePerContainerResourceLimits = false
+			if tc.profile == "" {
+				kataCaps.EnforcementObservation = true
+				kataCaps.RestrictiveFailure = true
+			}
+			input.Pools["kata-empty"] = PoolRegistration{
+				Type:                      cetirunv1alpha1.SandboxKata,
+				Registration:              Registration{Capabilities: kataCaps, Available: true},
+				AllowedHomeStorageClasses: []string{"nfs-site-a"},
+				AllowedTeams:              []string{"engineering"},
+			}
+			box := input.Resources.Sandboxes["standard"]
+			box.Spec.Type = cetirunv1alpha1.SandboxKata
+			box.Spec.Pool = "kata-empty"
+			if _, err := Resolve(input); err == nil {
+				t.Fatalf("expected Resolve failure for %s", tc.name)
+			}
+			report := TeamCompatibilityReportRegistry(input.Team, input.Resources, input.registry(), false)
+			if report.State != cetirunv1alpha1.CompatibilityIncompatible {
+				t.Fatalf("compatibility state = %s, want Incompatible", report.State)
+			}
+			if !slices.ContainsFunc(report.Issues, func(issue cetirunv1alpha1.CompatibilityIssue) bool {
+				return issue.Code == "execution_profile_unsupported"
+			}) {
+				t.Fatalf("issues = %+v, want execution_profile_unsupported", report.Issues)
+			}
+		})
 	}
 }

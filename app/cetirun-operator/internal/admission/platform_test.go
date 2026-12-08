@@ -836,4 +836,106 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 	flexAgentOverride := flexAgent.DeepCopy()
 	flexAgentOverride.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
 	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexAgentOverride, nil, "administrator")), false, "skillOverrides.add")
+
+	// Switching a Sandbox to an empty-only pool with the same HOME class must be rejected
+	// while a suspended Agent selecting that Sandbox still has spec.skillOverrides.add.
+	skillsOn := true
+	skillsCaps := flexCaps
+	skillsCaps.SkillsStorage = &skillsOn
+	doc.Pools["flex-skills-a"] = sandboxplatform.PoolConfiguration{
+		Type:                      api.SandboxContainer,
+		Registration:              sandbox.Registration{Available: true, Capabilities: skillsCaps},
+		Platform:                  flexPlatform,
+		AllowedHomeStorageClasses: []string{"nfs-site-a"},
+		AllowedTeams:              []string{"flex-team-a", "flex-switch-team"},
+	}
+	doc.Pools["flex-site-a"] = sandboxplatform.PoolConfiguration{
+		Type:                      api.SandboxContainer,
+		Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps},
+		Platform:                  flexPlatform,
+		AllowedHomeStorageClasses: []string{"nfs-site-a"},
+		AllowedTeams:              []string{"flex-team-a", "flex-switch-team"},
+	}
+	raw, err = json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
+	if err := f.client.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+
+	switchBox := flexBox.DeepCopy()
+	switchBox.Name, switchBox.UID, switchBox.ResourceVersion = "flex-switch-box", "flex-switch-box-uid", ""
+	switchBox.Spec.Pool = "flex-skills-a"
+	if err := f.client.Create(context.Background(), switchBox); err != nil {
+		t.Fatal(err)
+	}
+	switchTeam := &api.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-switch-team", UID: "flex-switch-team-uid"},
+		Spec:       api.TeamSpec{AgentPolicyRef: f.policy.Name, SandboxRefs: []string{switchBox.Name}, DefaultSandboxRef: switchBox.Name},
+	}
+	if err := f.client.Create(context.Background(), switchTeam); err != nil {
+		t.Fatal(err)
+	}
+	suspendedOverrideAgent := f.agent.DeepCopy()
+	suspendedOverrideAgent.Name, suspendedOverrideAgent.UID, suspendedOverrideAgent.ResourceVersion = "flex-suspended-override", "flex-suspended-override-uid", ""
+	suspendedOverrideAgent.Spec.Team, suspendedOverrideAgent.Spec.SandboxRef = switchTeam.Name, switchBox.Name
+	suspendedOverrideAgent.Spec.Suspended = true
+	suspendedOverrideAgent.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	stampFixtureAuthorization(t, fixture{agent: suspendedOverrideAgent, team: switchTeam, box: switchBox, policy: f.policy})
+	if err := f.client.Create(context.Background(), suspendedOverrideAgent); err != nil {
+		t.Fatal(err)
+	}
+
+	switchedToEmpty := switchBox.DeepCopy()
+	switchedToEmpty.Spec.Pool = "flex-site-a"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, switchedToEmpty, switchBox, "administrator")), false, "skillOverrides.add")
+
+	// Clearing the suspended Agent's override permits switching the Sandbox to the empty-only pool.
+	suspendedOverrideAgent.Spec.SkillOverrides.Add = nil
+	if err := f.client.Update(context.Background(), suspendedOverrideAgent); err != nil {
+		t.Fatal(err)
+	}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, switchedToEmpty, switchBox, "administrator")), true, "")
+
+	// When a referenced pool is temporarily missing or registered under the wrong type,
+	// adding Team skills or skillStorage must fail closed, while clearing existing skills remains allowed.
+	docMissingPool := doc
+	docMissingPool.Pools = map[string]sandboxplatform.PoolConfiguration{"flex-skills-a": doc.Pools["flex-skills-a"]}
+	raw, err = json.Marshal(docMissingPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
+	if err := f.client.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithSkills, flexTeam, "administrator")), false, "not registered")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithStorage, flexTeam, "administrator")), false, "not registered")
+	// Clearing existing skills/skillStorage on a Team whose pool is missing must remain possible.
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeam, flexTeamWithSkills, "administrator")), true, "")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeam, flexTeamWithStorage, "administrator")), true, "")
+
+	// Pool registered under the wrong type also rejects adding skills/skillStorage while permitting clear.
+	wrongTypePool := doc.Pools["flex-site-a"]
+	wrongTypePool.Type = api.SandboxKata
+	wrongTypePool.Registration.Capabilities.PerContainerResourceLimits = false
+	wrongTypePool.Registration.Capabilities.RequirePerContainerResourceLimits = false
+	docWrongType := doc
+	docWrongType.Pools = map[string]sandboxplatform.PoolConfiguration{
+		"flex-skills-a": doc.Pools["flex-skills-a"],
+		"flex-site-a":   wrongTypePool,
+	}
+	raw, err = json.Marshal(docWrongType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
+	if err := f.client.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithSkills, flexTeam, "administrator")), false, "does not match registered pool")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithStorage, flexTeam, "administrator")), false, "does not match registered pool")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeam, flexTeamWithSkills, "administrator")), true, "")
 }

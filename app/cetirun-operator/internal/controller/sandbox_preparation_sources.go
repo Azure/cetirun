@@ -58,6 +58,12 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 	if err := inputs.SkillsMode.ValidateIdentity(inputs.Skills); err != nil {
 		return err
 	}
+	if !attempt.resolution.Capabilities.SkillsStorageSupported() && inputs.SkillsMode != sandboxworkload.SkillsModeEmpty {
+		if len(inputs.PublicationSources) != 0 {
+			return fmt.Errorf("%w: Sandbox pool does not support retained skills storage; use a skills-capable pool or explicit handoff", sandboxworkload.ErrStorageTransitionRequired)
+		}
+		return fmt.Errorf("%w: Sandbox pool does not support skills storage, but this Agent requires a skills PVC", sandboxpolicy.ErrUnsupportedControl)
+	}
 	if inputs.SkillsMode == sandboxworkload.SkillsModeEmpty &&
 		(!config.NativeExecution || config.bootstrap == nil || len(inputs.PublicationSources) != 0 ||
 			sandboxSkillsMode(config.NativeExecution, agent, attempt.team) != inputs.SkillsMode) {

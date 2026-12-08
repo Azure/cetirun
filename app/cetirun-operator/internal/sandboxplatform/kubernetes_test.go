@@ -350,6 +350,17 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 				d.StorageClasses[name] = sandboxplatform.StoragePrerequisite{UID: types.UID(name + "-uid"), Provisioner: "nfs.csi.k8s.io"}
 			}
 		}},
+		{"non-native kata pool rejects skillsStorage false", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.Type = api.SandboxKata
+			p.Registration.Capabilities.Profile = ""
+			p.Registration.Capabilities.PerContainerResourceLimits = false
+			p.Registration.Capabilities.RequirePerContainerResourceLimits = false
+			p.Registration.Capabilities.EnforcementObservation = true
+			p.Registration.Capabilities.RestrictiveFailure = true
+			p.Platform.Adapter.Qualified = true
+			d.Pools["flex-site-a"] = p
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := validPoolDoc()
@@ -358,5 +369,16 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 				t.Fatalf("expected invalid v2 config %q to be rejected", tc.name)
 			}
 		})
+	}
+
+	// Native Kata pool with skillsStorage: false is accepted by platform configuration parsing.
+	nativeKataDoc := validPoolDoc()
+	kataPool := nativeKataDoc.Pools["flex-site-a"]
+	kataPool.Type = api.SandboxKata
+	kataPool.Registration.Capabilities.PerContainerResourceLimits = false
+	kataPool.Registration.Capabilities.RequirePerContainerResourceLimits = false
+	nativeKataDoc.Pools["flex-site-a"] = kataPool
+	if _, err := buildSource(nativeKataDoc).Snapshot(context.Background()); err != nil {
+		t.Fatalf("native Kata pool with skillsStorage: false was rejected: %v", err)
 	}
 }

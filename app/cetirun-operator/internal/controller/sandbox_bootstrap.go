@@ -273,6 +273,10 @@ func (r *AgentReconciler) bootstrapSandboxOwned(ctx context.Context, attempt *sa
 	home := attempt.resolution.Sandbox.Storage.Home
 	profile := runtimebindings.HomeClaim{StorageClass: home.StorageClassName, StorageSize: home.Size.String(), AccessMode: string(home.AccessMode)}
 	if receipt == nil {
+		if !attempt.resolution.Capabilities.SkillsStorageSupported() &&
+			sandboxSkillsMode(r.SandboxPreparation.NativeExecution, agent, attempt.team) != sandboxworkload.SkillsModeEmpty {
+			return fmt.Errorf("%w: Sandbox pool does not support skills storage", sandboxpolicy.ErrUnsupportedControl)
+		}
 		role, binding := r.operatorNamespaceRBAC(instanceNamespace(agent.Name))
 		receipt = &sandboxBootstrapReceipt{
 			Reconciled: attempt.reconciled,
@@ -359,6 +363,10 @@ func (r *AgentReconciler) bootstrapSandboxOwned(ctx context.Context, attempt *sa
 		if err := r.saveSandboxBootstrap(ctx, object, receipt); err != nil {
 			return err
 		}
+	}
+	if !attempt.resolution.Capabilities.SkillsStorageSupported() &&
+		(receipt.Skills != nil || (config.SkillsCatalogConfigMapName != "" && object.Annotations[sandboxBootstrapSkillsModeAnnotation] == "")) {
+		return fmt.Errorf("%w: Sandbox pool does not support retained skills storage; use a skills-capable pool or explicit handoff", sandboxworkload.ErrStorageTransitionRequired)
 	}
 	if receipt.Skills != nil {
 		if config.SkillsCatalogConfigMapName != receipt.Skills.Catalog.Name || config.SkillsClaimName != receipt.Objects[5].Name {

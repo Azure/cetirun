@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -539,5 +540,117 @@ func TestFlexMultiPoolContainerReconciliationAndIsolation(t *testing.T) {
 			}
 			_ = reconciledNetworkPolicyForTest(t, f)
 		})
+	}
+}
+
+func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testing.T) {
+	ctx := context.Background()
+	withSkillsPublicationOnPool := func(r *AgentReconciler, kube client.Client) {
+		var teams api.TeamList
+		if err := kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+			t.Fatal(err)
+		}
+		team := &teams.Items[0]
+		skillsOn := true
+		updateContainerPlatformForTest(t, r, kube, func(document *SandboxPlatformConfiguration) {
+			pool := document.Pools["flex-site-a"]
+			pool.Registration.Capabilities.SkillsStorage = &skillsOn
+			document.Pools["flex-skills-a"] = pool
+		})
+		rawCatalog, err := json.Marshal(map[string]any{
+			"version": "v1",
+			"teams": map[string]any{team.Name: map[string]any{
+				"teamUID":  team.UID,
+				"revision": "published-v1",
+				"source": map[string]any{
+					"resourceGroup": "skills-example", "storageAccount": "publishedskills",
+					"containerName": "skills-v1", "storageClassName": "azureblob-nfs-premium", "storageSize": "1Gi",
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "skills-catalog", Namespace: r.OperatorNamespace},
+			Data:       map[string]string{SandboxSkillsCatalogKey: string(rawCatalog)},
+		}
+		if err := kube.Create(ctx, catalog); err != nil {
+			t.Fatal(err)
+		}
+		r.SandboxPreparation.bootstrap.SkillsCatalogConfigMapName = catalog.Name
+		r.SandboxPreparation.Prerequisites.(*KubernetesSandboxPrerequisites).SkillsCatalogConfigMapName = catalog.Name
+
+		var boxes api.SandboxList
+		if err := kube.List(ctx, &boxes); err != nil || len(boxes.Items) != 1 {
+			t.Fatal(err)
+		}
+		boxes.Items[0].Spec.Pool = "flex-skills-a"
+		if err := kube.Update(ctx, &boxes.Items[0]); err != nil {
+			t.Fatal(err)
+		}
+		team.Spec.SkillStorage = &api.SkillStorageSpec{
+			ResourceGroup: "skills-example", StorageAccount: "publishedskills", ContainerName: "skills-v1",
+		}
+		if err := kube.Update(ctx, team); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, "openclaw", true, true,
+		withFlexMultiPoolRuntime(t, "flex-site-a"), withSkillsPublicationOnPool, withReconciledCoordination(t))
+
+	_, receiptBefore, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || receiptBefore.Skills == nil {
+		t.Fatalf("expected retained skills publication receipt, got receipt=%+v err=%v", receiptBefore, err)
+	}
+	skillsClaimBefore := &corev1.PersistentVolumeClaim{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Namespace: receiptBefore.Namespace, Name: receiptBefore.Objects[5].Name}, skillsClaimBefore); err != nil {
+		t.Fatal(err)
+	}
+	skillsPVBefore := &corev1.PersistentVolume{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: receiptBefore.Objects[6].Name}, skillsPVBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear Team skillStorage and move the Sandbox to the empty-only pool with the same HOME StorageClass.
+	var teams api.TeamList
+	if err := f.kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+		t.Fatal(err)
+	}
+	team := &teams.Items[0]
+	team.Spec.SkillStorage = nil
+	if err := f.kube.Update(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	box := &api.Sandbox{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: f.current(t).Spec.SandboxRef}, box); err != nil {
+		t.Fatal(err)
+	}
+	box.Spec.Pool = "flex-site-a"
+	if err := f.kube.Update(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both bootstrap and preparation must reject incompatible empty-only placement without discarding retained storage.
+	if err := f.r.bootstrapReconciledSandbox(ctx, f.current(t)); !errors.Is(err, w.ErrStorageTransitionRequired) {
+		t.Fatalf("bootstrapReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
+	}
+	if _, err := f.r.prepareReconciledSandbox(ctx, f.current(t), nil, map[string]any{}); !errors.Is(err, w.ErrStorageTransitionRequired) {
+		t.Fatalf("prepareReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
+	}
+
+	// Retained receipt, skills PVC, and skills PV must remain untouched.
+	_, receiptAfter, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || !equality.Semantic.DeepEqual(receiptBefore, receiptAfter) {
+		t.Fatalf("retained skills receipt changed or lost: before=%+v after=%+v err=%v", receiptBefore, receiptAfter, err)
+	}
+	skillsClaimAfter := &corev1.PersistentVolumeClaim{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Namespace: receiptBefore.Namespace, Name: receiptBefore.Objects[5].Name}, skillsClaimAfter); err != nil || skillsClaimAfter.UID != skillsClaimBefore.UID {
+		t.Fatalf("retained skills PVC changed or lost: err=%v", err)
+	}
+	skillsPVAfter := &corev1.PersistentVolume{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: receiptBefore.Objects[6].Name}, skillsPVAfter); err != nil || skillsPVAfter.UID != skillsPVBefore.UID {
+		t.Fatalf("retained skills PV changed or lost: err=%v", err)
 	}
 }

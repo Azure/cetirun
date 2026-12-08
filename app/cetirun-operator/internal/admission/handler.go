@@ -187,6 +187,10 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 				return admission.Denied(errs.ToAggregate().Error())
 			}
 		}
+		if response := h.checkReferencingTeams(ctx, candidate); !response.Allowed {
+			return response
+		}
+		return h.checkSandboxConsumers(ctx, candidate, normalized)
 	case *api.AgentPolicy:
 		if _, errs := sandbox.NormalizeAgentPolicy(candidate.Spec); len(errs) != 0 {
 			return admission.Denied(errs.ToAggregate().Error())
@@ -516,6 +520,39 @@ func (h *Handler) checkReferencingTeams(ctx context.Context, candidate client.Ob
 	})
 }
 
+func (h *Handler) checkSandboxConsumers(ctx context.Context, candidate *api.Sandbox, normalized api.SandboxSpec) admission.Response {
+	var agents api.AgentList
+	var registry sandbox.Registry
+	loaded := false
+	return h.checkPages(ctx, &agents, func() admission.Response {
+		for i := range agents.Items {
+			agent := &agents.Items[i]
+			if agent.Spec.SandboxRef != candidate.Name {
+				continue
+			}
+			if !loaded {
+				var err error
+				registry, err = h.platformRegistry(ctx)
+				if err != nil {
+					return dependencyError(ctx, err)
+				}
+				loaded = true
+			}
+			lookup := registry.Lookup(normalized.Type, normalized.Pool)
+			if !lookup.Found || lookup.TypeMismatch {
+				return admission.Denied(fmt.Sprintf("Sandbox %q change would invalidate referencing Agent %q because the runtime or pool is not registered", candidate.Name, agent.Name))
+			}
+			if !lookup.Registration.Capabilities.SkillsStorageSupported() && len(agent.Spec.SkillOverrides.Add) > 0 {
+				return admission.Denied(fmt.Sprintf("Sandbox %q pool does not support skills storage and would invalidate referencing Agent %q spec.skillOverrides.add; clear the Agent's skill overrides or rebind it first", candidate.Name, agent.Name))
+			}
+			if err := sandbox.CheckAgentProfile(lookup.Registration.Capabilities, agent.Spec.Agent.Type); err != nil {
+				return admission.Denied(fmt.Sprintf("Sandbox %q change would invalidate referencing Agent %q: %v", candidate.Name, agent.Name, err))
+			}
+		}
+		return admission.Allowed("Sandbox change preserves existing Agents")
+	})
+}
+
 func (h *Handler) checkTeamPoolSkills(ctx context.Context, team *api.Team) admission.Response {
 	resources, err := h.resources(ctx, team.Spec, sandbox.Resources{})
 	if err != nil {
@@ -525,23 +562,47 @@ func (h *Handler) checkTeamPoolSkills(ctx context.Context, team *api.Team) admis
 	if err != nil {
 		return dependencyError(ctx, err)
 	}
+	report := func() api.TeamCompatibilityStatus {
+		return sandbox.TeamCompatibilityReportRegistry(team, resources, registry, h.config.NativeExecution)
+	}
+	if len(team.Spec.SandboxRefs) == 0 {
+		return compatibilityDenied(
+			fmt.Sprintf("Team %q cannot verify skills support without at least one referenced Sandbox", team.Name),
+			report(),
+		)
+	}
 	for _, name := range team.Spec.SandboxRefs {
 		box := resources.Sandboxes[name]
 		if box == nil {
-			continue
+			return compatibilityDenied(
+				fmt.Sprintf("Team %q cannot verify skills support because referenced Sandbox %q was not found", team.Name, name),
+				report(),
+			)
 		}
 		normalized, errs := sandbox.NormalizeSandbox(box.Spec)
 		if len(errs) != 0 {
-			continue
+			return compatibilityDenied(
+				fmt.Sprintf("Team %q cannot verify skills support because referenced Sandbox %q is invalid: %v", team.Name, name, errs.ToAggregate()),
+				report(),
+			)
 		}
 		lookup := registry.Lookup(normalized.Type, normalized.Pool)
-		if !lookup.Found || lookup.TypeMismatch {
-			continue
+		if !lookup.Found {
+			return compatibilityDenied(
+				fmt.Sprintf("Team %q cannot verify skills support because Sandbox %q runtime or pool is not registered", team.Name, name),
+				report(),
+			)
+		}
+		if lookup.TypeMismatch {
+			return compatibilityDenied(
+				fmt.Sprintf("Team %q cannot verify skills support because Sandbox %q type %q does not match registered pool %q", team.Name, name, normalized.Type, normalized.Pool),
+				report(),
+			)
 		}
 		if !lookup.Registration.Capabilities.SkillsStorageSupported() {
 			return compatibilityDenied(
 				fmt.Sprintf("Team %q permits Sandbox %q whose pool does not support Team skills or skillStorage", team.Name, name),
-				sandbox.TeamCompatibilityReportRegistry(team, resources, registry, h.config.NativeExecution),
+				report(),
 			)
 		}
 	}
