@@ -274,6 +274,31 @@ func (c *Client) claimSettlement(ctx context.Context, cfg *action.Configuration,
 	return nil
 }
 
+// releaseSettlement gives up the claim of this Pod on a revision, so that a
+// handoff or another Pod need not wait until this Pod ends. It keeps a claim
+// that changed meanwhile.
+func (c *Client) releaseSettlement(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
+	secrets, err := c.releaseSecrets(cfg, namespace)
+	if err != nil {
+		return err
+	}
+	secret, err := secrets.Get(ctx, fmt.Sprintf("%s.%s.v%d", storage.HelmStorageType, rel.Name, rel.Version), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read the Helm revision %d: %w", rel.Version, err)
+	}
+	if settler, ok := settlerOf(&release.Release{Version: rel.Version, Labels: secret.Labels}); !ok || settler != c.writer {
+		return nil
+	}
+	released := secret.DeepCopy()
+	for _, label := range []string{settlerNamespaceLabel, settlerPodLabel, settlerUIDLabel, settlerRevisionLabel} {
+		delete(released.Labels, label)
+	}
+	if _, err := secrets.Update(ctx, released, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("release the claim of the Helm revision %d: %w", rel.Version, err)
+	}
+	return nil
+}
+
 func (c *Client) releaseSecrets(cfg *action.Configuration, namespace string) (typedcore.SecretInterface, error) {
 	if c.secrets != nil {
 		return c.secrets(cfg, namespace)
@@ -637,6 +662,15 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 	if settler, ok := settlerOf(current); ok && settler != c.writer && !c.podGone(ctx, settler) {
 		return fmt.Errorf("the Operator Pod %s/%s settles the Helm revision %d", settler.Namespace, settler.Name, current.Version)
 	}
+	if err := c.writerQuiescent(ctx, state, current); err != nil {
+		return err
+	}
+	return c.holdSettlement(ctx, namespace, current)
+}
+
+// writerQuiescent confirms that the writer of the current revision completed
+// or ended.
+func (c *Client) writerQuiescent(ctx context.Context, state *releaseWriteState, current *release.Release) error {
 	if c.writerEnded(ctx, current) {
 		state.completedRevision = current.Version
 		return nil
@@ -652,6 +686,32 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 		return fmt.Errorf("the Helm revision changed after its writer completed")
 	}
 	return nil
+}
+
+// holdSettlement makes a handoff hold the claim of the settlement of the
+// current revision from its quiescence through Held, when an ordinary upgrade
+// could settle that revision because it failed or is pending. Another Operator
+// Pod that claims the revision after the read above makes this conditional
+// update fail, and one that tries later finds this Pod settling it. An ordinary
+// upgrade that claims the revision once this Pod has ended finds the
+// maintenance request when it checks its intent.
+func (c *Client) holdSettlement(ctx context.Context, namespace string, current *release.Release) error {
+	if !c.writer.valid() || current.Info == nil || (current.Info.Status != release.StatusFailed && !current.Info.Status.IsPending()) {
+		return nil
+	}
+	if settler, ok := settlerOf(current); ok && settler == c.writer {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
+	defer cancel()
+	var cfg *action.Configuration
+	if c.secrets == nil {
+		var err error
+		if cfg, err = maintenanceActionConfig(ctx, namespace, nil); err != nil {
+			return err
+		}
+	}
+	return c.claimSettlement(ctx, cfg, namespace, current)
 }
 
 type releaseWriteDriver struct {

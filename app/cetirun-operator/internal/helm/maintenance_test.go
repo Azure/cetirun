@@ -1150,6 +1150,120 @@ spec:
 	}
 }
 
+// A handoff and an ordinary upgrade of another Operator Pod both find revision
+// v2, whose writer ended. The claim of its settlement excludes them from each
+// other over the whole transition of the handoff to Held.
+func TestHandoffAndSettlementExcludeEachOther(t *testing.T) {
+	const proxy = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	third := WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-klmno", UID: "2f8d4c11-6b3e-4a7f-9d21-5c0e8b7a3f44"}
+	// Both Operator Pods run; the writer of v2 ended.
+	pods := func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+		for _, pod := range []WriterIdentity{testWriter, third} {
+			if name == pod.Name {
+				return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(pod.UID)},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning}}, nil
+			}
+		}
+		return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)
+	}
+	type fixture struct {
+		p                 *PreparedRelease
+		cfg               *action.Configuration
+		kube              *sandboxActionKube
+		handoff, ordinary *Client
+		secrets           *releaseSecretView
+		proxy             string
+	}
+	setup := func(t *testing.T, status release.Status) fixture {
+		t.Helper()
+		var f fixture
+		f.p, f.cfg, f.kube, _ = maintenanceFixture(t, false)
+		deployed, err := f.cfg.Releases.Last(maintenanceReleaseName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revision := sandboxReleaseCopy(deployed)
+		revision.Version, revision.Info.Status, revision.Labels = 2, status, writerLabels(otherWriter, 2)
+		revision.Manifest += proxy
+		if err := f.cfg.Releases.Create(revision); err != nil {
+			t.Fatal(err)
+		}
+		object := &unstructured.Unstructured{}
+		object.SetAPIVersion("apps/v1")
+		object.SetKind("Deployment")
+		object.SetName("copilot-proxy")
+		object.SetNamespace(maintenanceNamespace)
+		object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+		object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+		object.SetUID("synthetic-copilot-proxy")
+		f.proxy = sandboxTestPath(object)
+		f.kube.objects[f.proxy] = object
+		f.handoff, f.ordinary = &Client{}, &Client{}
+		f.handoff.SetWriter(testWriter, pods)
+		f.ordinary.SetWriter(third, pods)
+		f.secrets = claimableRevisions(t, f.handoff, f.cfg)
+		f.ordinary.secrets = f.handoff.secrets
+		return f
+	}
+	quiescent := func(f fixture) error {
+		return f.handoff.maintenanceQuiescent(context.Background(), maintenanceNamespace, maintenanceReleaseName,
+			func(_ context.Context, _, name string) (*release.Release, error) { return f.cfg.Releases.Last(name) })
+	}
+	upgrade := func(f fixture) error {
+		return f.ordinary.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, f.p, func(string) (*action.Configuration, error) { return f.cfg, nil })
+	}
+	t.Run("a claim after the read of the handoff", func(t *testing.T) {
+		f := setup(t, release.StatusPendingUpgrade)
+		// The ordinary upgrade claims v2 between the read of the handoff and
+		// its claim.
+		f.secrets.read = func(secret *corev1.Secret) {
+			secret.Labels[settlerNamespaceLabel], secret.Labels[settlerPodLabel], secret.Labels[settlerUIDLabel] = third.Namespace, third.Name, third.UID
+			secret.Labels[settlerRevisionLabel] = "2"
+		}
+		if err := quiescent(f); err == nil {
+			t.Fatal("the handoff passed although another Pod claimed the settlement after its read")
+		}
+	})
+	for _, status := range []release.Status{release.StatusPendingUpgrade, release.StatusFailed} {
+		t.Run("the handoff holds the claim of a "+string(status)+" revision", func(t *testing.T) {
+			f := setup(t, status)
+			if err := quiescent(f); err != nil {
+				t.Fatal(err)
+			}
+			err := upgrade(f)
+			held, getErr := f.cfg.Releases.Get(maintenanceReleaseName, 2)
+			if err == nil || getErr != nil || held.Info.Status != status || len(f.kube.removed) != 0 || f.kube.objects[f.proxy] == nil {
+				t.Fatalf("another Pod settled the revision that a handoff holds: %v, removed %v", err, f.kube.removed)
+			}
+		})
+	}
+	t.Run("a maintenance request before the claim of the settlement", func(t *testing.T) {
+		f := setup(t, release.StatusPendingUpgrade)
+		// The ordinary upgrade read the Agent before the request.
+		f.p.GuardSettlement(func(context.Context) error { return errors.New("synthetic maintenance request") })
+		err := upgrade(f)
+		held, getErr := f.cfg.Releases.Get(maintenanceReleaseName, 2)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if _, claimed := settlerOf(held); err == nil || claimed || len(f.kube.removed) != 0 || f.kube.objects[f.proxy] == nil {
+			t.Fatalf("an upgrade whose intent changed settled or kept the claim: %v, removed %v", err, f.kube.removed)
+		}
+		if err := quiescent(f); err != nil {
+			t.Fatalf("the handoff waited for a claim that the upgrade gave up: %v", err)
+		}
+	})
+}
+
 // A revision that a running writer is still applying is not settled: Helm
 // refuses the upgrade until it ends.
 func TestOrdinaryUpgradeDoesNotSettleUnderAPendingRevision(t *testing.T) {

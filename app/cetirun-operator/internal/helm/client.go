@@ -412,6 +412,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			if err := c.claimSettlement(ctx, cfg, namespace, latest); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
+			// A maintenance request that came before the claim has its handoff
+			// hold the claim instead, so the write gives it up and stops.
+			if err := prepared.CheckSettlement(ctx); err != nil {
+				return errors.Join(fmt.Errorf("helm upgrade %s: %w", releaseName, err), c.releaseSettlement(ctx, cfg, namespace, latest))
+			}
 		}
 		previous, err := view.Releases.Deployed(releaseName)
 		if err != nil {

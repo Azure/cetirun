@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -20,7 +21,41 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 )
+
+// revisionSecret presents one revision as its release Secret, with a resource
+// version, for the claim of a settlement. An update of the Secret updates the
+// labels of the revision.
+type revisionSecret struct {
+	typedcore.SecretInterface
+	rel     *release.Release
+	version int
+}
+
+func heldRevisionSecret(c *Client, rel *release.Release) *revisionSecret {
+	secret := &revisionSecret{rel: rel}
+	c.secrets = func(*action.Configuration, string) (typedcore.SecretInterface, error) { return secret, nil }
+	return secret
+}
+
+func (s *revisionSecret) Get(_ context.Context, name string, _ metav1.GetOptions) (*corev1.Secret, error) {
+	labels := map[string]string{"owner": "helm", "name": s.rel.Name, "version": strconv.Itoa(s.rel.Version), "status": string(s.rel.Info.Status)}
+	maps.Copy(labels, s.rel.Labels)
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, ResourceVersion: strconv.Itoa(s.version)}}, nil
+}
+
+func (s *revisionSecret) Update(_ context.Context, secret *corev1.Secret, _ metav1.UpdateOptions) (*corev1.Secret, error) {
+	if secret.ResourceVersion != strconv.Itoa(s.version) {
+		return nil, apierrors.NewConflict(corev1.Resource("secrets"), secret.Name, errors.New("stale resource version"))
+	}
+	labels := maps.Clone(secret.Labels)
+	for _, system := range []string{"owner", "name", "version", "status"} {
+		delete(labels, system)
+	}
+	s.rel.Labels, s.version = labels, s.version+1
+	return secret, nil
+}
 
 func TestMaintenanceQuiescenceNeedsItsCompletedWriter(t *testing.T) {
 	c := &Client{}
@@ -302,6 +337,7 @@ func TestMaintenanceQuiescenceWaitsForASettlement(t *testing.T) {
 				Info: &release.Info{Status: release.StatusPendingUpgrade, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}
 			read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
 			c := &Client{}
+			heldRevisionSecret(c, current)
 			c.SetWriter(testWriter, func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
 				switch {
 				case name == testWriter.Name:
@@ -317,6 +353,10 @@ func TestMaintenanceQuiescenceWaitsForASettlement(t *testing.T) {
 			if (err == nil) != test.accepted {
 				t.Fatalf("quiescence %v, want accepted %v", err, test.accepted)
 			}
+			// An accepted handoff holds the claim of the settlement.
+			if settler, ok := settlerOf(current); test.accepted && (!ok || settler != testWriter) {
+				t.Fatalf("the handoff does not hold the claim: %v", current.Labels)
+			}
 		})
 	}
 }
@@ -328,6 +368,7 @@ func TestMaintenanceQuiescenceAcceptsARevisionWhoseWriterEnded(t *testing.T) {
 	gone := writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name))
 	fresh := &Client{}
 	fresh.SetWriter(testWriter, gone)
+	heldRevisionSecret(fresh, current)
 	if err := fresh.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
 		t.Fatalf("a fresh client did not accept a revision whose writer ended: %v", err)
 	}

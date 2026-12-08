@@ -194,7 +194,9 @@ that the Operator writes names the Operator Pod that wrote it. Once that Pod no
 longer exists or has terminated, the handoff reaches `Held`, and an ordinary
 upgrade of the Agent also recovers the revision by itself. The age of a
 revision is no such evidence, and a revision that names no Operator Pod, for
-example one written with the Helm CLI, stays pending. Do not run Helm writes
+example one written with the Helm CLI, stays pending. The request also waits
+while another Operator Pod cleans up after a failed or abandoned revision of
+the release, until that Pod has finished or ended. Do not run Helm writes
 outside the handoff; report a request that stays `Blocked` to an administrator.
 
 ## Release failed
