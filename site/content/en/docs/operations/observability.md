@@ -72,7 +72,7 @@ The chart uses three databases. Grant each one separately.
 | Database | Tables | Content |
 |---|---|---|
 | `CetiRunLogs` | `Platform`, `Gateway`, `Ingress`, `Telemetry`, `Kubelet`, `Containerd` | Logs of the platform namespaces, the AI Gateway, the ingress gateway, and the telemetry program; the node journal of the kubelet and containerd |
-| `CetiRunMetrics` | One table for each metric | Kubelet, kube-state-metrics, AI Gateway (LiteLLM), CetiRun operator and admission, ADX-Mon |
+| `CetiRunMetrics` | One table for each metric | Kubelet, kube-state-metrics, AI Gateway (LiteLLM), CetiRun operator and admission, ADX-Mon, and a Cilium agent with ADX-Mon annotations |
 | `CetiRunAgents` | `AgentLogs`, `CopilotProxy` | Output of every container of the Agent Pods, Custom terminals and GitHub Copilot proxies |
 
 Agent output contains conversation content. The session logger of the agent
@@ -241,6 +241,34 @@ ContainerFsUsageBytes
 The chart leaves out the network metrics of the kubelet. They repeat every
 interface of the node for each Pod on the host network, and the node reports
 the interface of every Pod.
+
+The chart also keeps five health metrics of the Cilium agent:
+`cilium_drop_count_total`, `cilium_endpoint_state`,
+`cilium_unreachable_nodes`, `cilium_unreachable_health_endpoints`, and
+`cilium_controllers_failing`. The collector scrapes only the Pods that have the
+annotation `adx-mon/scrape: "true"`. The Cilium that AKS manages for Azure CNI
+powered by Cilium does not have it, so its metrics are not collected. When you
+install Cilium with its Helm chart, for example on AKS Flex nodes, set these
+values of the Cilium chart:
+
+```yaml
+prometheus:
+  enabled: true
+podAnnotations:
+  adx-mon/scrape: "true"
+  adx-mon/port: "9962"
+```
+
+The agent then serves its metrics on port 9962 of each node, and the collector
+of the node scrapes them. For example, the nodes whose agent cannot reach other
+nodes:
+
+```kusto
+CiliumUnreachableNodes
+| where Timestamp > ago(10m)
+| summarize arg_max(Timestamp, Value) by Cluster, Host
+| where Value > 0
+```
 
 ## Attribution
 
