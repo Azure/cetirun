@@ -15,10 +15,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 func containerRuntimeClassForTest() *nodev1.RuntimeClass {
@@ -299,6 +301,66 @@ func TestContainerSandboxIngressMTLSRequiresApproval(t *testing.T) {
 			var workloads appsv1.StatefulSetList
 			if err := f.kube.List(context.Background(), &workloads); err != nil || len(workloads.Items) != 0 {
 				t.Fatal("unapproved mTLS created container compute:", err)
+			}
+		})
+	}
+}
+
+func withStorageProvisionerForTest(t *testing.T, provisioner string) func(*AgentReconciler, client.Client) {
+	t.Helper()
+	return func(r *AgentReconciler, kube client.Client) {
+		ctx := context.Background()
+		var classes storagev1.StorageClassList
+		if err := kube.List(ctx, &classes); err != nil || len(classes.Items) != 1 {
+			t.Fatalf("expected one StorageClass in fixture: len=%d err=%v", len(classes.Items), err)
+		}
+		sc := &classes.Items[0]
+		sc.Provisioner = provisioner
+		if err := kube.Update(ctx, sc); err != nil {
+			t.Fatal(err)
+		}
+		updateContainerPlatformForTest(t, r, kube, func(document *SandboxPlatformConfiguration) {
+			pin := document.StorageClasses[sc.Name]
+			pin.Provisioner = provisioner
+			document.StorageClasses[sc.Name] = pin
+		})
+	}
+}
+
+func TestContainerHermesNFSJournalMode(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provisioner string
+		wantMode    string
+	}{
+		{"nfs-csi", w.NFSStorageProvisioner, w.HermesNFSJournalMode},
+		{"azure-disk", "disk.csi.azure.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, "hermes", true, true,
+				withContainerRuntime(t), withStorageProvisionerForTest(t, tc.provisioner), withReconciledCoordination(t))
+			var configs corev1.ConfigMapList
+			if err := f.kube.List(context.Background(), &configs, client.InNamespace(instanceNamespace(f.current(t).Name))); err != nil {
+				t.Fatal(err)
+			}
+			var hermesRaw string
+			for _, cm := range configs.Items {
+				if data, ok := cm.Data["hermes-config.yaml"]; ok {
+					hermesRaw = data
+					break
+				}
+			}
+			if hermesRaw == "" {
+				t.Fatal("reconciled Hermes namespace missing hermes-config.yaml ConfigMap")
+			}
+			var parsed map[string]any
+			if err := yaml.Unmarshal([]byte(hermesRaw), &parsed); err != nil {
+				t.Fatal(err)
+			}
+			database, _ := parsed["database"].(map[string]any)
+			gotMode, _ := database["journal_mode"].(string)
+			if gotMode != tc.wantMode {
+				t.Fatalf("rendered hermes-config.yaml database.journal_mode = %q, want %q", gotMode, tc.wantMode)
 			}
 		})
 	}

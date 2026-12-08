@@ -179,7 +179,9 @@ def remove_home_overrides() -> None:
         current = document(path)
         before = json.dumps(current, sort_keys=True)
         if relative == "config.yaml":
-            apply.apply_gateway(current, document(CONFIG / "hermes-config.yaml"))
+            generated = document(CONFIG / "hermes-config.yaml")
+            apply.apply_gateway(current, generated)
+            apply.apply_database(current, generated)
         apply.reserve_ingress_listeners(current, {})
         dashboard = current.get("dashboard")
         if isinstance(dashboard, dict):

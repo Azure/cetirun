@@ -164,6 +164,18 @@ class WebappRuntimeTests(unittest.TestCase):
         self.assertEqual(actual["providers"], self.gateway["providers"])
         self.assertEqual(actual["preferences"], {"theme": "dark"})
 
+    def test_restart_restores_nfs_database_journal_mode(self):
+        generated = dict(self.gateway, database={"journal_mode": "delete"})
+        (self.config / "hermes-config.yaml").write_text(yaml.safe_dump(generated))
+        path = self.home / "config.yaml"
+        current = yaml.safe_load(path.read_text())
+        current["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
+        path.write_text(yaml.safe_dump(current))
+        runtime.remove_home_overrides()
+        actual = yaml.safe_load(path.read_text())
+        self.assertEqual(actual["database"], {"journal_mode": "delete", "busy_timeout": 5000})
+        self.assertEqual(actual["preferences"], {"theme": "dark"})
+
     def test_readiness_requires_live_socket_provider_and_private_persistent_token(self):
         os.environ["API_SERVER_PORT"] = "8080"
         dist = self.image / "apps/desktop/dist-webapp"

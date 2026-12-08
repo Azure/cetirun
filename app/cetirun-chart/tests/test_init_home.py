@@ -950,6 +950,44 @@ def test_hermes_on_the_gateway_with_another_key_variable(agent):
     assert "OPENAI_API_KEY" not in env_names(agent)
     assert read_config(agent)["providers"]["cetirun-gateway"]["key_env"] == "OPENAI_API_KEY"
 
+
+@pytest.mark.parametrize("agent", ["hermes"], indirect=True)
+def test_hermes_nfs_database_journal_mode_initial_and_restart(agent):
+    on_gateway(agent)
+    config = json.loads(json.dumps(GATEWAY_CONFIG))
+    config["database"] = {"journal_mode": "delete"}
+    (agent["config"] / "hermes-config.yaml").write_text(yaml.safe_dump(config))
+
+    # Initial boot on empty HOME writes database.journal_mode=delete before Hermes starts.
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["database"] == {"journal_mode": "delete"}
+
+    # Subsequent start restores journal_mode=delete if HOME drifted to wal, preserving other database keys.
+    saved = read_config(agent)
+    saved["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
+    agent["config_file"].write_text(yaml.safe_dump(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["database"] == {"journal_mode": "delete", "busy_timeout": 5000}
+
+    # Corrupted non-mapping database section in HOME is replaced cleanly.
+    saved = read_config(agent)
+    saved["database"] = "wal"
+    agent["config_file"].write_text(yaml.safe_dump(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["database"] == {"journal_mode": "delete"}
+
+    # When generated config omits database.journal_mode (non-NFS), HOME database preference stays untouched.
+    on_gateway(agent)
+    saved = read_config(agent)
+    saved["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
+    agent["config_file"].write_text(yaml.safe_dump(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["database"] == {"journal_mode": "wal", "busy_timeout": 5000}
+
 PORTAL_SIGN_IN = {
     "mode": "trusted-proxy",
     "trustedProxy": {"userHeader": "x-auth-request-email", "allowLoopback": True, "deviceAutoApprove": {"enabled": True}},

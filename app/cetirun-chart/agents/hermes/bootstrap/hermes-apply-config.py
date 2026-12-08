@@ -178,6 +178,18 @@ def apply_gateway(config: dict[str, Any], desired: dict[str, Any]) -> dict[str, 
     return config
 
 
+def apply_database(config: dict[str, Any], desired: dict[str, Any]) -> dict[str, Any]:
+    """Keep a generated SQLite journal mode (for example delete on NFS) authoritative."""
+    database = desired.get("database")
+    if not isinstance(database, dict) or "journal_mode" not in database:
+        return config
+    section = config.get("database")
+    updated = copy.deepcopy(section) if isinstance(section, dict) else {}
+    updated["journal_mode"] = copy.deepcopy(database["journal_mode"])
+    config["database"] = updated
+    return config
+
+
 def reserve_ingress_listeners(config: dict[str, Any], env: dict[str, str]) -> None:
     """Keep only the Pod's listener settings authoritative, not HOME overrides."""
     # The native loader merges all three YAML spellings over gateway.json.
@@ -296,6 +308,7 @@ def main() -> int:
             desired_config["platforms"] = {key: value for key, value in platforms.items() if key != "cetirun_teams"}
         reconcile_platform_lists(existing_config, generated, desired_config, root)
         desired_config = apply_gateway(desired_config, generated)
+        desired_config = apply_database(desired_config, generated)
         answer_shared_metrics(existing_config, desired_config)
         for key, value in generated_env.items():
             if value or key not in existing_env:

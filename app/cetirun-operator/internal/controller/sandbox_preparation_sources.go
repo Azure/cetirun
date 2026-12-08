@@ -115,7 +115,8 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 		Resolution: attempt.resolution, AgentName: agent.Name, AgentGeneration: agent.Generation,
 		AgentType: string(agent.Spec.Agent.Type), WorkloadName: instanceServiceName(agent.Name), ReleaseName: helmReleaseName(agent.Name),
 		Namespace: sandboxworkload.ObjectIdentity{Name: namespace.Name, UID: namespace.UID},
-		Home:      home, Skills: skills, SkillsMode: inputs.SkillsMode, RuntimeClass: runtimeClass,
+		Home:      home, HomeStorageProvisioner: storageClass.Provisioner,
+		Skills: skills, SkillsMode: inputs.SkillsMode, RuntimeClass: runtimeClass,
 		Helpers: inputs.Helpers, AuthorizedSecrets: []string{inputs.RuntimeSecret.Name},
 	}
 	if r.SkillMarketplace && attempt.reconciled && inputs.SkillsMode != sandboxworkload.SkillsModeEmpty {

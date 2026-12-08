@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	"sigs.k8s.io/yaml"
 )
 
 func TestHermesWebappRequiresCoordinatedRuntimeProfile(t *testing.T) {
@@ -60,5 +61,52 @@ func TestHermesReconciledAPIPortMatchesResolvedBinding(t *testing.T) {
 	}
 	if err := bundle.ValidateReconciledTemplate(template, prepared.Agent.Image, false, prepared.Agent.Port); err == nil {
 		t.Fatal("matching Pod environment and listener ports replaced the resolved API binding")
+	}
+}
+
+func TestHermesNFSJournalModeRenderedInChartConfigMap(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provisioner string
+		wantMode    string
+	}{
+		{"nfs-csi", w.NFSStorageProvisioner, w.HermesNFSJournalMode},
+		{"azure-disk", "disk.csi.azure.com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := gatewayHeldFixture("hermes")
+			fixture.Input.Reconciled = true
+			fixture.Input.HomeStorageProvisioner = tc.provisioner
+			bundle, err := w.Build(fixture.Input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := sampleInput("hermes", "openai", false)
+			input["secrets"].(map[string]any)["existingSecret"] = "runtime-secret"
+			prepared, err := PrepareSandboxChart(testChart(t), input, nil, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rendered := renderSnapshot(t, testChart(t), prepared.Values)
+			raw, ok := rendered.Native["hermes-config.yaml"]
+			if !ok {
+				t.Fatal("rendered ConfigMap missing hermes-config.yaml")
+			}
+			configMap, ok := raw.(map[string]any)
+			if !ok {
+				encoded, err := yaml.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := yaml.Unmarshal(encoded, &configMap); err != nil {
+					t.Fatal(err)
+				}
+			}
+			database, _ := configMap["database"].(map[string]any)
+			gotMode, _ := database["journal_mode"].(string)
+			if gotMode != tc.wantMode {
+				t.Fatalf("hermes-config.yaml database.journal_mode = %q, want %q (config=%#v)", gotMode, tc.wantMode, configMap)
+			}
+		})
 	}
 }
