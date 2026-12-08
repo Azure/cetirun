@@ -1499,14 +1499,8 @@ func TestHelmMaintenanceNeedsHistoryRoomForItsRelease(t *testing.T) {
 		f.h.historyFull = false
 		f.reach(api.HelmMaintenancePhaseHeld)
 	})
-	t.Run("the grant checks the room again", func(t *testing.T) {
+	t.Run("a first request stops the Agent before the grant checks the room", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)
-		if _, err := f.runMaintenance(); err != nil {
-			t.Fatal(err)
-		}
-		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseRequested {
-			t.Fatal("the request did not record itself", err)
-		}
 		f.h.historyFull = true
 		for range 4 {
 			_, _ = f.runMaintenance()
@@ -1514,6 +1508,14 @@ func TestHelmMaintenanceNeedsHistoryRoomForItsRelease(t *testing.T) {
 				t.Fatal("a handoff without room for its release reached Held")
 			}
 			f.observeStopped()
+		}
+		workload := &appsv1.StatefulSet{}
+		if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil ||
+			workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 || !f.marked() {
+			t.Fatal("the request did not stop the Agent and block its startup", err)
+		}
+		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseRequested {
+			t.Fatal("the request did not record itself", err)
 		}
 		if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceHistoryFull" {
 			t.Fatalf("the grant did not report the full history: %+v", status)

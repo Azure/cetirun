@@ -569,8 +569,10 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		}
 		// The reapply that releases a handoff adds one revision and prunes none.
 		// Without room for it, a Released record stays as it is, so that the
-		// Agent can still resume.
-		if maintenanceAvailable && backend != nil {
+		// Agent can still resume; its workload is already stopped and its
+		// startup is still blocked. A first request is stopped first, and the
+		// grant below checks the room.
+		if fresh && maintenanceAvailable && backend != nil {
 			if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
 				return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
 			}
