@@ -205,7 +205,8 @@ session logger's output that is described above and what Agents print
 themselves. This output can include conversation text. The collector
 recognizes an Agent Pod by the label `app.kubernetes.io/name: cetirun`. A
 standalone Agent release that `nameOverride` renames does not have this label,
-so a platform namespace that contains it copies its output into `CetiRunLogs`.
+so a platform namespace or the ingress namespace that contains it copies its
+output into `CetiRunLogs`.
 The collector reads container output from the node logs and does not copy
 container environment variables. It also reads the node journal of the
 kubelet and containerd into

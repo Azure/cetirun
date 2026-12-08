@@ -48,7 +48,9 @@ logs:
   # gateway or of the platform namespaces select keeps that route.
   platformPods: []
   # -- Namespace of the Istio ingress gateway, whose access log goes to the
-  # Ingress table. Empty leaves its logs out.
+  # Ingress table. Empty leaves its logs out. Its route collects every Pod of
+  # the namespace: keep a standalone Agent release that nameOverride renames
+  # out of it, or its conversations would go to the Ingress table.
   ingressNamespace: aks-istio-ingress
   agents:
     # -- Collect the logs of every Agent Pod, Custom terminal and GitHub
@@ -57,7 +59,8 @@ logs:
     # Pods, also when a platform namespace or platformPods selects them. The
     # routes recognize an Agent Pod by app.kubernetes.io/name: cetirun, which a
     # standalone release that nameOverride renames does not have: a platform
-    # namespace collects its output into the Platform table in both modes.
+    # namespace or the ingress namespace collects its output into the Platform
+    # or Ingress table in both modes.
     enabled: true
   node:
     # -- Collect the journal of the kubelet and of containerd on every node,

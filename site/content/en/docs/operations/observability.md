@@ -153,10 +153,11 @@ destination, and the collector reads nothing from Agent Pods.
 The Agent routes recognize an Agent Pod by the label
 `app.kubernetes.io/name: cetirun`, and a Custom terminal or a GitHub Copilot
 proxy by its own name. A standalone Agent release that `nameOverride` renames
-does not have this label. A platform namespace that contains such a release
-collects its output, conversations included, into the `Platform` table, also
-when `logs.agents.enabled` is `false`. Keep these releases out of the platform
-namespaces.
+does not have this label. The routes of the platform namespaces and of the
+ingress namespace collect every Pod of their namespace that no earlier route
+selects. They copy the output of such a release, conversations included, into
+the `Platform` or `Ingress` table, also when `logs.agents.enabled` is `false`.
+Keep these releases out of the platform namespaces and the ingress namespace.
 
 By default, the chart does not collect the logs of Pods in `kube-system` and in
 the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
