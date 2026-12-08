@@ -2580,9 +2580,11 @@ these actions:
   model that OpenAI's catalog lists through its Azure provider, unless its
   `api_base` is Foundry's model inference endpoint
   (`https://<resource>.services.ai.azure.com/models`). Then the Azure rules
-  apply, with the `base_model`. For other Foundry deployments, LiteLLM applies
-  OpenAI's rules to the model. An Agent's GitHub Copilot route is judged by its
-  model, as the Agent's Copilot proxy does. The guard does not change the
+  apply, with the `base_model`. On Chat Completions, a `base_url` takes the
+  place of the `api_base` here, as LiteLLM sends the request there; the
+  Responses API uses the `api_base`. For other Foundry deployments, LiteLLM
+  applies OpenAI's rules to the model. An Agent's GitHub Copilot route is judged
+  by its model, as the Agent's Copilot proxy does. The guard does not change the
   request for other providers, or for another LiteLLM proxy. For a model that
   does not take the effort `none`, LiteLLM does not take `top_p`, `logprobs` or
   `top_logprobs` at all. A request or a deployment can allow one of them with
@@ -2600,8 +2602,12 @@ these actions:
 
   On the Responses API, LiteLLM's mapper of that API decides, and the guard
   asks it for each call. The mapper judges the model by its name, also on
-  Azure, and the `reasoning` object. Without this object, it judges
-  `reasoning_effort`, which a deployment can also set in its `litellm_params`.
+  Azure, and the `reasoning` object. For a name with a path, such as
+  `openai/team/gpt-4o`, it reads the entry of the last part, `gpt-4o`, in the
+  price table, and refuses the reasoning of a model that does not reason, also
+  when Chat Completions take an effort for that name. Without this object, it
+  judges `reasoning_effort`, which a deployment can also set in its
+  `litellm_params`.
   LiteLLM first removes what `additional_drop_params` list, also a field such as
   `reasoning.effort`. The mapper refuses `temperature` other than 1 and `top_p`
   unless the effort resolves to `none`, also when `allowed_openai_params` lists
@@ -2614,7 +2620,19 @@ these actions:
   that Chat Completions request, with the rules of Chat Completions. LiteLLM
   sends an Anthropic Messages API request to an OpenAI or Azure OpenAI
   deployment through the Responses API or Chat Completions. The guard then
-  judges that request, not the Messages API request.
+  judges that request, not the Messages API request. A deployment that serves
+  the Messages API itself, with `/v1/messages` in
+  `model_info.supported_endpoints`, gets the request as LiteLLM formats it, with
+  its sampling parameters.
+
+  On a native Responses WebSocket (`/v1/responses` over WebSocket), LiteLLM
+  calls the deployment hook once, when the connection opens. Then it adds the
+  deployment's defaults to each turn's `response.create` frame, where the
+  frame does not set them, and sends the frame without its mapper. The guard
+  keeps the defaults, and judges each turn as a Responses API request. A turn
+  that sets its own value keeps it, and a turn that reasons loses a default
+  `temperature` that the model then refuses. A parameter that the deployment
+  allows with `allowed_openai_params` stays.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,
