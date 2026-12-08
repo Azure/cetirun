@@ -948,6 +948,23 @@ func TestHelmMaintenanceKnownPendingRepairHandoff(t *testing.T) {
 	}
 }
 
+func TestHelmMaintenanceRestoresAReleaseAfterAPendingRepair(t *testing.T) {
+	for _, phase := range []release.Status{release.StatusPendingUpgrade, release.StatusPendingRollback} {
+		t.Run(string(phase), func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.h.current.Info.Status = phase
+			f.reach(api.HelmMaintenancePhaseHeld)
+			// The repair helper of CetiAdmin marks the pending revision failed in Held.
+			f.h.current.Info.Status = release.StatusFailed
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReleased)
+			if f.h.applies != 1 || f.h.current.Info.Status != release.StatusDeployed {
+				t.Fatalf("the Operator did not restore the release after the repair: applies %d, status %s", f.h.applies, f.h.current.Info.Status)
+			}
+		})
+	}
+}
+
 func TestHelmMaintenanceFirstPendingInstallUsesOnlyActualObjects(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		t.Run(fmt.Sprint(missing), func(t *testing.T) {

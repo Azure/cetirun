@@ -534,6 +534,64 @@ class RepairHelmReleaseTests(unittest.TestCase):
         self.second_revision()
         self.assert_refused()
 
+    def at_revision(self, number, status):
+        self.arguments[self.arguments.index("--revision") + 1] = str(number)
+        self.state["requested_revision"] = number
+        self.state["agent"]["spec"]["helm"]["maintenance"]["expectedRevision"] = number
+        self.state["agent"]["status"]["helmMaintenance"]["revision"] = number
+        record = self.state["release_record"]
+        record["metadata"]["name"] = f"sh.helm.release.v1.{RELEASE}.v{number}"
+        record["metadata"]["labels"]["version"] = str(number)
+        record["metadata"]["labels"]["status"] = status
+        payload = json.loads(decoded_release(record))
+        payload["version"], payload["info"]["status"] = number, status
+        record["data"]["release"] = encoded_release(json.dumps(payload).encode())
+
+    def earlier_revision(self, number, status):
+        previous = copy.deepcopy(self.state["release_record"])
+        previous["metadata"]["name"] = f"sh.helm.release.v1.{RELEASE}.v{number}"
+        previous["metadata"]["uid"] = f"previous-secret-uid-{number}"
+        previous["metadata"]["labels"]["version"] = str(number)
+        previous["metadata"]["labels"]["status"] = status
+        return previous
+
+    def fresh_backups(self, name):
+        self.backups = self.root / name
+        self.arguments[self.arguments.index("--backup-dir") + 1] = str(self.backups)
+
+    def test_pending_upgrade_and_rollback_after_successful_history_are_repaired(self):
+        for status in ("pending-upgrade", "pending-rollback"):
+            for history in (("superseded", "deployed"), ("deployed", "failed"), ("failed",)):
+                with self.subTest(status=status, history=history):
+                    self.state = fixture()
+                    self.fresh_backups(f"{status}-{'-'.join(history)}")
+                    latest = len(history) + 1
+                    self.at_revision(latest, status)
+                    self.state["history"] = [self.earlier_revision(number, earlier) for number, earlier in enumerate(history, 1)]
+                    self.save()
+                    output = json.loads(self.run_cli().stdout)
+                    current = self.read_state()
+                    after = json.loads(decoded_release(current["release_record"]))
+                    self.assertEqual(output["status"], "repaired")
+                    self.assertEqual((current["release_record"]["metadata"]["labels"]["status"], after["info"]["status"]), ("failed", "failed"))
+                    self.assertEqual([item["metadata"]["labels"]["status"] for item in current["history"]], list(history))
+        # Helm prunes the oldest revisions; the remaining history is contiguous.
+        self.state = fixture()
+        self.fresh_backups("pruned")
+        self.at_revision(3, "pending-upgrade")
+        self.state["history"] = [self.earlier_revision(2, "deployed")]
+        self.save()
+        self.assertEqual(json.loads(self.run_cli().stdout)["status"], "repaired")
+
+    def test_pending_upgrade_needs_finished_and_contiguous_history(self):
+        for history in ({1: "pending-install"}, {1: "pending-upgrade"}, {1: "deployed", 2: "pending-rollback"}, {1: "uninstalled"},
+                        {1: "deployed", 3: "superseded"}):
+            with self.subTest(history=history):
+                self.state = fixture()
+                self.at_revision(max(history) + 1, "pending-upgrade")
+                self.state["history"] = [self.earlier_revision(number, status) for number, status in history.items()]
+                self.assert_refused()
+
     def test_bad_encoding_and_decompression_are_rejected_before_backup(self):
         raw = decoded_release(self.state["release_record"])
         double = lambda data: base64.b64encode(base64.b64encode(data)).decode()

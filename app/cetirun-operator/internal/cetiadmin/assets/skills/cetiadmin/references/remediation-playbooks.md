@@ -81,7 +81,7 @@ helm history "$CETIADMIN_TARGET_RELEASE" --namespace "$CETIADMIN_TARGET_NAMESPAC
 Inspect only necessary fields locally and keep recovery material private.
 Never include complete release Secrets or values in an Event or report.
 
-For direct Helm writes, complete this sequence for one ordinary target:
+For a stuck release, complete this sequence for one ordinary target:
 
 1. Determine the current Agent UID/RV, latest release revision, desired recovery
    Chart/image pair, and supported object set. Exclude CetiAdmin, platform
@@ -97,20 +97,19 @@ For direct Helm writes, complete this sequence for one ordinary target:
    writes, confirmed all HOME writers and old hooks stopped, and installed
    startup blocking for every workload creator. Do not rely only on an old
    `HelmMaintenanceReady=True` condition.
-4. Preflight both current and target manifests. Read all supported unchanged
-   objects that Helm needs, including SA, RBAC, network, admission, and storage
-   objects. Only bound runtime ConfigMaps, permitted existing workloads/Services,
-   and this release's revision Secrets can be written. A historical Chart that
-   changes forbidden GVKs, identity, storage ownership, or another namespace
-   requires administrator recovery, not wider CetiAdmin permission.
-5. Run one native maintenance action with hooks disabled, no Pod Ready wait,
-   and history pruning disabled. Keep the target stopped. Do not create new
-   workload types or replay historical hooks.
-6. After the command has a known outcome, read the actual revision. Clear only
-   this maintenance request conditionally while preserving `suspended=true`.
-   The Operator enters `Reapplying`, rejects further CetiAdmin Helm writes,
-   invalidates stale configuration, and reapplies authoritative Agent intent
-   with `DisableHooks=true`. `Wait=false` is not a substitute for no hooks.
+4. Do not run `helm rollback` or `helm upgrade` on the Agent release. A native
+   action also patches release objects that CetiAdmin cannot write, for example
+   the Istio `Sidecar` and the Agent's `ValidatingAdmissionPolicy`, so it fails
+   part way. The Operator applies its own release when the handoff ends, so the
+   result of a native action would not remain anyway.
+5. If the latest revision is `pending-install`, `pending-upgrade`, or
+   `pending-rollback`, mark it `failed` with the repair helper of the stuck
+   release branch. This is the only Helm write of CetiAdmin in `Held`.
+6. Clear only this maintenance request conditionally while preserving
+   `suspended=true`. The Operator enters `Reapplying`, rejects further
+   CetiAdmin Helm writes, invalidates stale configuration, and reapplies
+   authoritative Agent intent with `DisableHooks=true`. `Wait=false` is not a
+   substitute for no hooks.
 7. Wait for this request's `Released` state, current intended configuration,
    and zero runtime replicas. Startup remains blocked. Only then submit a
    separate authorized resume and verify this generation's Ready state. Do not
@@ -127,46 +126,40 @@ elapsed. Another administrator can continue the same request after it reaches
 submit configuration changes with a fresh maintenance request, or resume first.
 
 The handoff does not add a human approval to an already-authorized autonomous
-fault rollback. Planned upgrades, proactive rollback, and new choices still
+fault repair. Planned upgrades, proactive rollback, and new choices still
 require confirmation. Never reuse one request ID for a different recovery target.
 
 ## Release stuck in pending-upgrade or pending-install
 
 Read native status, history, revision metadata, and old-operation evidence.
-Do not read every Secret by prefix. If successful compatible history exists,
-choose the confirmed last known-good revision and use the maintenance handoff.
+Do not read every Secret by prefix. Use the maintenance handoff. If the target
+needs a known-good Chart or image, put it in the Agent intent of the request
+(step 2). The Operator remains the chart writer.
 
-Within matching `Held`, a fault rollback uses:
-
-```sh
-helm rollback "$CETIADMIN_TARGET_RELEASE" "$CETIADMIN_TARGET_REVISION" \
-  --namespace "$CETIADMIN_TARGET_NAMESPACE" --kube-context cetiadmin \
-  --no-hooks --wait=false --history-max=0
-```
-
-Helm 3.22 rollback otherwise prunes history at the default limit. The explicit
-`--history-max=0` preserves revision Secrets and does not require Secret delete
-permission. A native maintenance `helm upgrade` may reapply only the held
-revision's stored chart, values, manifest, and hooks, with the same no-hook,
-no-Ready-wait, and no-pruning rules. A rollback must retain those fields from
-one existing historical revision. Make configuration or version changes through
-the Agent fields after maintenance. The Operator remains the chart writer.
-Normal Operator history retention remains separate from maintenance and prior
-recovery archival.
-
-For `pending-install` with no successful history, use the shipped
-`/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration after the same
-handoff. Its job is to verify the exact latest revision Secret UID/RV, fixed
-Helm 3.22 encoding, pending status, and ended old operation, then mark both
-label and encoded status `failed`. It preserves values and history and never
-fabricates `deployed`. Save the original object only as a private, sensitive
-recovery artifact through that helper's supported interface.
+Within matching `Held`, use the shipped
+`/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration for the
+latest revision when it is `pending-install`, `pending-upgrade`, or
+`pending-rollback`. Its job is to verify the exact latest revision Secret
+UID/RV, fixed Helm 3.22 encoding, pending status, a finished history, and the
+ended old operation, then mark both label and encoded status `failed`. Before a
+`pending-install` revision, every revision must be `failed`. Before a
+`pending-upgrade` or `pending-rollback` revision, no other revision may be
+pending. The helper preserves values and history and never fabricates
+`deployed`. Save the original object only as a private, sensitive recovery
+artifact through that helper's supported interface. Then clear the request,
+and the Operator's restoration applies the release.
 
 The helper is supplied by the runtime integration, not by this Markdown skill.
 Read its shipped `--help` for finalized flags and supported input files. Do not
 invent a shell replacement, delete revision Secrets, or use `helm uninstall`
 when the helper is absent, incompatible, or cannot prove its preconditions.
 Finish with the handoff's Reapplying, Released, and separate resume checks.
+
+If the request stays `Blocked` with `MaintenanceWriterUnconfirmed`, the Operator
+cannot confirm that the writer of the pending revision has ended, for example
+after an Operator restart during an upgrade. Such a handoff cannot reach
+`Held`. Report it to an administrator; do not run Helm writes outside the
+handoff.
 
 ## Release failed
 
@@ -340,8 +333,8 @@ as degraded with that reason, and list the missing logs separately.
 | CrashLoopBackOff | Diagnose; one eligible ordinary-target restart | Persistent failure, config decision, unknown source, protected target |
 | OOMKilled | Diagnose; eligible restart | More than 3 in 1 hour or any limit change |
 | ImagePullBackOff | Read image and Events | Image or registry repair |
-| pending-upgrade | Known-good fault rollback after matching Held | Unknown writer, conflict, unsupported history, or failed rollback |
-| pending-install | Held, fixed-format status repair without history deletion | No compatible helper or uncertain preconditions |
+| pending-upgrade or pending-rollback | Held, fixed-format status repair without history deletion, then Operator restoration | Unknown writer, conflict, unsupported history, or no compatible helper |
+| pending-install | Held, fixed-format status repair without history deletion, then Operator restoration | No compatible helper or uncertain preconditions |
 | failed release | Inspect and report | Recovery decision outside the stuck-release branch |
 | Standard route drift | Recover through Operator intent/reconciliation | Nonstandard routing or infrastructure fault |
 | DNS failure | Read authorized DNS and endpoint state | Infrastructure repair |
