@@ -4,6 +4,7 @@
 package helm
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -17,7 +18,10 @@ import (
 	"helm.sh/helm/v3/pkg/storage/driver"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/cli-runtime/pkg/resource"
 )
 
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
@@ -97,14 +101,15 @@ func podEnded(pod *corev1.Pod) bool {
 }
 
 // recoverAbandonedRevision marks the latest revision failed when it is pending
-// and its writer has ended, so that the next upgrade starts from it. The caller
-// holds the writer lock of the release in this process.
+// and its writer has ended, so that the next upgrade starts from it. The
+// revision keeps a label until removeAbandonedObjects has removed what only it
+// created. The caller holds the writer lock of the release in this process.
 func (c *Client) recoverAbandonedRevision(ctx context.Context, cfg *action.Configuration, name string) error {
 	last, err := cfg.Releases.Last(name)
 	if err != nil || !c.writerEnded(ctx, last) {
 		return nil
 	}
-	return markRevisionFailed(cfg, last, "The writer of this revision ended; the CetiRun Operator marked it failed")
+	return markRevisionFailed(cfg, last, "The writer of this revision ended; the CetiRun Operator marked it failed", abandonedObjectsLabel)
 }
 
 // repairHeldRevision marks the latest revision failed when it is still the
@@ -118,17 +123,111 @@ func repairHeldRevision(cfg *action.Configuration, name string, revision int) er
 	if last == nil || last.Version != revision || last.Info == nil || !last.Info.Status.IsPending() {
 		return fmt.Errorf("the held Helm revision %d is no longer the pending latest revision", revision)
 	}
-	return markRevisionFailed(cfg, last, "The CetiRun Operator marked the held revision failed when it released the maintenance handoff")
+	return markRevisionFailed(cfg, last, "The CetiRun Operator marked the held revision failed when it released the maintenance handoff", "")
 }
 
-func markRevisionFailed(cfg *action.Configuration, rel *release.Release, description string) error {
+// markRevisionFailed changes only the status of a revision, and adds the given
+// label with the revision number.
+func markRevisionFailed(cfg *action.Configuration, rel *release.Release, description, label string) error {
 	failed, info := *rel, *rel.Info
 	info.Status, info.Description = release.StatusFailed, description
 	failed.Info = &info
+	if label != "" {
+		failed.Labels = maps.Clone(rel.Labels)
+		if failed.Labels == nil {
+			failed.Labels = make(map[string]string)
+		}
+		failed.Labels[label] = strconv.Itoa(rel.Version)
+	}
 	if err := cfg.Releases.Update(&failed); err != nil {
 		return fmt.Errorf("mark the Helm revision %d failed: %w", rel.Version, err)
 	}
 	return nil
+}
+
+// A revision that the Operator recovered keeps this label until the objects
+// that only it created are removed.
+const abandonedObjectsLabel = "cetirun.microsoft.com/abandoned-objects"
+
+// removeAbandonedObjects removes the objects of recovered revisions that the
+// deployed release does not contain. The upgrade after a recovery compares the
+// last deployed revision with the new one, so it does not remove an object
+// that only the abandoned revision created, for example the Copilot proxy of
+// an interrupted upgrade that enabled it. Only an object that still carries
+// the ownership of this release and no keep policy is removed, by its UID.
+// The label stays until every such object is gone, so a later write retries.
+func removeAbandonedObjects(cfg *action.Configuration, namespace, name string) error {
+	history, err := cfg.Releases.History(name)
+	if err != nil {
+		return err
+	}
+	var recovered []*release.Release
+	for _, rel := range history {
+		if rel.Info != nil && rel.Info.Status == release.StatusFailed && rel.Labels[abandonedObjectsLabel] == strconv.Itoa(rel.Version) {
+			recovered = append(recovered, rel)
+		}
+	}
+	if len(recovered) == 0 {
+		return nil
+	}
+	deployed, err := cfg.Releases.Deployed(name)
+	if err != nil {
+		return err
+	}
+	current, err := cfg.KubeClient.Build(bytes.NewBufferString(deployed.Manifest), false)
+	if err != nil {
+		return err
+	}
+	for _, rel := range recovered {
+		if rel.Version > deployed.Version {
+			continue
+		}
+		abandoned, err := cfg.KubeClient.Build(bytes.NewBufferString(rel.Manifest), false)
+		if err != nil {
+			return err
+		}
+		for _, info := range abandoned.Difference(current) {
+			if err := removeAbandonedObject(info, namespace, name); err != nil {
+				return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, rel.Version, err)
+			}
+		}
+		removed := *rel
+		removed.Labels = maps.Clone(rel.Labels)
+		delete(removed.Labels, abandonedObjectsLabel)
+		if err := cfg.Releases.Update(&removed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeAbandonedObject(info *resource.Info, namespace, name string) error {
+	helper := resource.NewHelper(info.Client, info.Mapping)
+	live, err := helper.Get(info.Namespace, info.Name)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	object, err := meta.Accessor(live)
+	if err != nil {
+		return err
+	}
+	annotations := object.GetAnnotations()
+	if annotations["meta.helm.sh/release-name"] != name || annotations["meta.helm.sh/release-namespace"] != namespace ||
+		annotations["helm.sh/resource-policy"] == "keep" || object.GetDeletionTimestamp() != nil || object.GetUID() == "" {
+		return nil
+	}
+	uid, propagation := object.GetUID(), metav1.DeletePropagationBackground
+	_, err = helper.DeleteWithOptions(info.Namespace, info.Name, &metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid}, PropagationPolicy: &propagation,
+	})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		// The object is gone, or another object replaced it.
+		return nil
+	}
+	return err
 }
 
 type releaseWriteState struct {

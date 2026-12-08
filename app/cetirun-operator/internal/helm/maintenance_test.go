@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
@@ -287,6 +288,108 @@ func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 			}
 			if err == nil || len(history) != 2 || statuses[2] != release.StatusPendingUpgrade {
 				t.Fatalf("a pending revision of a writer that may still run was replaced: %v %v", err, statuses)
+			}
+		})
+	}
+}
+
+// An interrupted upgrade that enabled the Copilot proxy created its objects;
+// the retry disabled it again. The last deployed revision and the new one both
+// lack the proxy, so Helm itself leaves it in place.
+func TestOrdinaryUpgradeRemovesTheObjectsOfAnAbandonedRevision(t *testing.T) {
+	const added = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kept-config
+  namespace: cetirun-example
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: foreign-config
+  namespace: cetirun-example
+`
+	owner := map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace}
+	for _, test := range []struct {
+		name      string
+		recovered bool
+	}{
+		{"a recovered revision", true},
+		{"a revision that failed by itself", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, false)
+			first, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			interrupted := sandboxReleaseCopy(first)
+			interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter)
+			interrupted.Manifest += added
+			if !test.recovered {
+				interrupted.Info.Status, interrupted.Labels = release.StatusFailed, nil
+			}
+			if err := cfg.Releases.Create(interrupted); err != nil {
+				t.Fatal(err)
+			}
+			seed := func(apiVersion, kind, name string, annotations map[string]string) string {
+				object := &unstructured.Unstructured{}
+				object.SetAPIVersion(apiVersion)
+				object.SetKind(kind)
+				object.SetName(name)
+				object.SetNamespace(maintenanceNamespace)
+				object.SetAnnotations(annotations)
+				object.SetUID(types.UID("synthetic-" + name))
+				key := sandboxTestPath(object)
+				kube.objects[key] = object
+				return key
+			}
+			proxy := seed("apps/v1", "Deployment", "copilot-proxy", owner)
+			kept := seed("v1", "ConfigMap", "kept-config", map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName,
+				"meta.helm.sh/release-namespace": maintenanceNamespace, "helm.sh/resource-policy": "keep"})
+			foreign := seed("v1", "ConfigMap", "foreign-config", map[string]string{"meta.helm.sh/release-name": "another-release",
+				"meta.helm.sh/release-namespace": maintenanceNamespace})
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			upgrade := func() error {
+				return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			}
+			if !test.recovered {
+				if err := upgrade(); err != nil || kube.objects[proxy] == nil || len(kube.removed) != 0 {
+					t.Fatalf("the Operator removed objects of a revision that it did not recover: %v %v", err, kube.removed)
+				}
+				return
+			}
+			kube.deleteError = errors.New("synthetic delete failure")
+			if err := upgrade(); err == nil || kube.objects[proxy] == nil {
+				t.Fatal("a recovery whose objects were not removed was reported complete")
+			}
+			kube.deleteError = nil
+			if err := upgrade(); err != nil {
+				t.Fatal(err)
+			}
+			if kube.objects[proxy] != nil || len(kube.removed) != 1 || kube.removed[0] != proxy {
+				t.Fatalf("the Operator did not remove exactly the object that only the abandoned revision created: %v", kube.removed)
+			}
+			if kube.objects[kept] == nil || kube.objects[foreign] == nil {
+				t.Fatal("an object with a keep policy or of another release was removed")
+			}
+			recovered, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+			if err != nil || recovered.Info.Status != release.StatusFailed || recovered.Labels[abandonedObjectsLabel] != "" {
+				t.Fatalf("the recovered revision still waits for the removal of its objects: %v", err)
+			}
+			if err := upgrade(); err != nil || len(kube.removed) != 1 {
+				t.Fatalf("a later upgrade removed objects again: %v %v", err, kube.removed)
 			}
 		})
 	}

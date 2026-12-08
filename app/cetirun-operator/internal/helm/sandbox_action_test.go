@@ -157,18 +157,20 @@ func (s *sandboxActionStorage) Query(labels map[string]string) ([]*release.Relea
 
 type sandboxActionKube struct {
 	kubefake.PrintingKubeClient
-	mu         sync.Mutex
-	objects    map[string]*unstructured.Unstructured
-	writes     []*unstructured.Unstructured
-	reads      int
-	failAt     int
-	readError  error
-	afterWrite func()
-	afterRead  func()
-	skipWrites bool
-	hooks      int
-	waits      int
-	deletes    int
+	mu          sync.Mutex
+	objects     map[string]*unstructured.Unstructured
+	writes      []*unstructured.Unstructured
+	reads       int
+	failAt      int
+	readError   error
+	afterWrite  func()
+	afterRead   func()
+	skipWrites  bool
+	hooks       int
+	waits       int
+	deletes     int
+	removed     []string
+	deleteError error
 }
 
 func sandboxActionConfig() (*action.Configuration, *sandboxActionKube, *sandboxActionStorage) {
@@ -260,6 +262,33 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 						k.afterWrite()
 					}
 					return sandboxSDKResponse(http.StatusOK, written)
+				}
+				if request.Method == http.MethodDelete {
+					if k.deleteError != nil {
+						return nil, k.deleteError
+					}
+					current := k.objects[request.URL.Path]
+					if current == nil {
+						return sandboxSDKStatus(http.StatusNotFound, metav1.StatusReasonNotFound)
+					}
+					var options metav1.DeleteOptions
+					if request.Body != nil {
+						raw, err := io.ReadAll(request.Body)
+						if err != nil {
+							return nil, err
+						}
+						if len(raw) != 0 {
+							if err := json.Unmarshal(raw, &options); err != nil {
+								return nil, err
+							}
+						}
+					}
+					if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != current.GetUID() {
+						return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonConflict)
+					}
+					delete(k.objects, request.URL.Path)
+					k.removed = append(k.removed, request.URL.Path)
+					return sandboxSDKResponse(http.StatusOK, current)
 				}
 				if request.Method != http.MethodGet {
 					return nil, fmt.Errorf("unexpected fake API request %s", request.Method)

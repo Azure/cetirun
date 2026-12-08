@@ -406,6 +406,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		if _, err := upgrade.RunWithContext(ctx, releaseName, chrt, values); err != nil {
 			return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 		}
+		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
+			if err := removeAbandonedObjects(cfg, namespace, releaseName); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
+		}
 	} else {
 		install := action.NewInstall(cfg)
 		install.Namespace = namespace
