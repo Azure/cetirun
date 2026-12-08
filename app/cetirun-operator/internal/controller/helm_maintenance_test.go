@@ -1361,6 +1361,125 @@ func TestHelmMaintenanceNewRequestWhileUserRemainsSuspended(t *testing.T) {
 	}
 }
 
+func TestHelmMaintenanceWithdrawsARequestBeforeHeld(t *testing.T) {
+	for _, state := range []string{"no record", "requested record", "after a released handoff"} {
+		t.Run(state, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			authority, applies := f.r.Runtime.CetiAdmin, 0
+			switch state {
+			case "no record":
+				// The request stops before the Operator records it.
+				f.r.Runtime.CetiAdmin = nil
+				_, _ = f.runMaintenance()
+			case "requested record":
+				// A revision that is not the current one stops the request after its record and markers.
+				f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance.ExpectedRevision = 2 })
+				for range 6 {
+					_, _ = f.runMaintenance()
+					if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceRevisionChanged" {
+						break
+					}
+					f.observeStopped()
+				}
+				if !f.marked() {
+					t.Fatal("the request did not mark its namespace")
+				}
+			case "after a released handoff":
+				f.reach(api.HelmMaintenancePhaseHeld)
+				f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+				f.reach(api.HelmMaintenancePhaseReleased)
+				applies = 1
+				f.updateAgent(func(a *api.Agent) {
+					a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: 2}
+				})
+				f.r.Runtime.CetiAdmin = nil
+				_, _ = f.runMaintenance()
+			}
+			if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Phase != api.HelmMaintenancePhaseBlocked {
+				t.Fatalf("the request did not stop before Held: %+v", status)
+			}
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if handled, err := f.runMaintenance(); handled || err != nil {
+				t.Fatalf("withdrawal: handled=%v error=%v status=%+v", handled, err, f.agentCurrent().Status.HelmMaintenance)
+			}
+			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if current := f.agentCurrent(); current.Status.HelmMaintenance != nil || !current.Spec.Suspended || f.marked() || err != nil || record != nil || f.h.applies != applies {
+				t.Fatalf("the withdrawn request left state: status %+v, suspended %v, marked %v, record %+v %v, applies %d",
+					current.Status.HelmMaintenance, current.Spec.Suspended, f.marked(), record, err, f.h.applies)
+			}
+			// A new request starts from the current release.
+			f.r.Runtime.CetiAdmin = authority
+			f.updateAgent(func(a *api.Agent) {
+				a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-three", ExpectedRevision: int64(f.h.current.Version)}
+			})
+			f.reach(api.HelmMaintenancePhaseHeld)
+		})
+	}
+}
+
+func TestHelmMaintenanceWithdrawalKeepsForeignMarkers(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance.ExpectedRevision = 2 })
+	for range 6 {
+		_, _ = f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceRevisionChanged" {
+			break
+		}
+		f.observeStopped()
+	}
+	namespace := &corev1.Namespace{}
+	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: f.target.Namespace.Name}, namespace); err != nil {
+		t.Fatal(err)
+	}
+	namespace.Annotations[cetiadmin.MaintenanceRequestID] = "maintenance-foreign-request"
+	if err := f.kube.Update(f.ctx, namespace); err != nil {
+		t.Fatal(err)
+	}
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	handled, _ := f.runMaintenance()
+	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStartupFenceUnconfirmed" ||
+		!f.marked() || err != nil || record == nil {
+		t.Fatalf("a withdrawal removed markers of another request: handled %v, status %+v, record %+v %v", handled, status, record, err)
+	}
+}
+
+func TestHelmMaintenanceKeepsAHandoffAcrossAnOperatorUpdate(t *testing.T) {
+	for _, operator := range []string{"current", "earlier"} {
+		t.Run(operator, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.reach(api.HelmMaintenancePhaseHeld)
+			if operator == "earlier" {
+				// An earlier Operator also hashed its platform settings.
+				object, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+				if err != nil || record == nil || !strings.HasPrefix(record.IntentHash, maintenanceAgentIntent) {
+					t.Fatalf("the handoff did not record the Agent's intent: %+v %v", record, err)
+				}
+				if record.IntentHash, err = f.r.Runtime.maintenanceIntentHash(f.ctx, f.agentCurrent(), "earlier"); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.r.Runtime.saveMaintenance(f.ctx, f.agentCurrent(), object, record); err != nil {
+					t.Fatal(err)
+				}
+				if _, _ = f.runMaintenance(); !cetiadmin.MaintenanceHeld(f.agentCurrent()) {
+					t.Fatalf("the record of an earlier Operator did not keep its check: %+v", f.agentCurrent().Status.HelmMaintenance)
+				}
+			}
+			f.r.Runtime.AgentIdentityBrokerURL, f.r.Runtime.ConnectionsMCPAudience = "https://broker.example.com", "api://connections.example.com"
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if operator == "current" {
+				f.reach(api.HelmMaintenancePhaseReleased)
+				return
+			}
+			_, _ = f.runMaintenance()
+			if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
+				status.Reason != "MaintenanceIntentChanged" || f.h.applies != 0 {
+				t.Fatalf("the record of an earlier Operator lost its check: %+v, applies %d", status, f.h.applies)
+			}
+		})
+	}
+}
+
 func TestHelmMaintenanceRejectsRequestAndConfigurationChanges(t *testing.T) {
 	for _, mutation := range []string{"request id", "revision", "spec", "metadata", "early resume"} {
 		t.Run(mutation, func(t *testing.T) {

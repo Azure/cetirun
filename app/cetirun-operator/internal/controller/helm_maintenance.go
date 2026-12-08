@@ -280,7 +280,14 @@ func (r *AgentReconciler) saveMaintenance(ctx context.Context, agent *api.Agent,
 	return nil
 }
 
-func (r *AgentReconciler) maintenanceIntentHash(ctx context.Context, agent *api.Agent) (string, error) {
+// maintenanceAgentIntent prefixes a hash of only the Agent's own intent: its
+// spec, annotations, labels, and Team. The platform settings of the Operator
+// are applied when the handoff is released, as an upgrade applies them, so an
+// Operator update leaves a handoff in progress usable. Records of earlier
+// Operator versions hashed those settings too, and keep that check.
+const maintenanceAgentIntent = "agent:"
+
+func (r *AgentReconciler) maintenanceIntentHash(ctx context.Context, agent *api.Agent, recorded string) (string, error) {
 	copy := agent.DeepCopy()
 	copy.Spec.Suspended, copy.Spec.Helm.Maintenance = true, nil
 	var team *api.Team
@@ -295,20 +302,24 @@ func (r *AgentReconciler) maintenanceIntentHash(ctx context.Context, agent *api.
 		team.ResourceVersion, team.Generation, team.Status = "", 0, api.TeamStatus{}
 		team.ManagedFields, team.CreationTimestamp = nil, metav1.Time{}
 	}
-	customRevision := ""
-	if provider, ok := r.CustomBindings.(*KubernetesCustomBindings); ok && copy.Spec.Agent.Type == api.AgentTypeCustom {
-		customRevision = provider.revision
+	intent, prefix := []any{copy.Spec, copy.Annotations, copy.Labels, team}, maintenanceAgentIntent
+	if recorded != "" && !strings.HasPrefix(recorded, maintenanceAgentIntent) {
+		customRevision := ""
+		if provider, ok := r.CustomBindings.(*KubernetesCustomBindings); ok && copy.Spec.Agent.Type == api.AgentTypeCustom {
+			customRevision = provider.revision
+		}
+		intent, prefix = append(intent,
+			r.CetiRunHelmValues, r.ChartRegistry, r.ChartVersion, r.DomainSuffix, r.SkillsStorageAccount, r.DefaultModel,
+			r.AIGateway, r.MemoryEnabled, r.MemoryImage, r.MemoryRegistry, r.ChatAccess, customRevision,
+			r.AgentIdentityEnabled, r.AgentIdentityTenantID, r.AgentIdentityBrokerURL, r.ConnectionsMCPURL,
+			r.ConnectionsMCPAudience, r.ConnectionsMCPCASecretName, r.ConnectionsMCPRuntimeTypes), ""
 	}
-	data, err := json.Marshal([]any{copy.Spec, copy.Annotations, copy.Labels, team,
-		r.CetiRunHelmValues, r.ChartRegistry, r.ChartVersion, r.DomainSuffix, r.SkillsStorageAccount, r.DefaultModel,
-		r.AIGateway, r.MemoryEnabled, r.MemoryImage, r.MemoryRegistry, r.ChatAccess, customRevision,
-		r.AgentIdentityEnabled, r.AgentIdentityTenantID, r.AgentIdentityBrokerURL, r.ConnectionsMCPURL,
-		r.ConnectionsMCPAudience, r.ConnectionsMCPCASecretName, r.ConnectionsMCPRuntimeTypes})
+	data, err := json.Marshal(intent)
 	if err != nil {
 		return "", fmt.Errorf("Helm maintenance intent cannot be hashed")
 	}
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return prefix + hex.EncodeToString(sum[:]), nil
 }
 
 func maintenanceMarkersMatch(namespace *corev1.Namespace, record *helmMaintenanceRecord) bool {
@@ -412,7 +423,7 @@ func (r *AgentReconciler) maintenanceGuard(ctx context.Context, expected *api.Ag
 		target.Runtime != record.Target.Runtime || target.Team != record.Target.Team || target.Protected {
 		return fmt.Errorf("Helm maintenance target identity or scope changed")
 	}
-	intent, err := r.maintenanceIntentHash(ctx, current)
+	intent, err := r.maintenanceIntentHash(ctx, current, record.IntentHash)
 	if err != nil {
 		return err
 	}
@@ -514,6 +525,10 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return r.completeHelmMaintenance(ctx, agent, current)
 		}
 	}
+	if current.Spec.Helm.Maintenance == nil && current.Spec.Suspended && (record == nil || record.Phase == api.HelmMaintenancePhaseRequested ||
+		(record.Phase == api.HelmMaintenancePhaseReleased && current.Status.HelmMaintenance != nil && current.Status.HelmMaintenance.RequestID != record.Request.RequestID)) {
+		return r.withdrawHelmMaintenance(ctx, agent, current, object, record, request)
+	}
 	provider, ok := r.CetiAdmin.(helmMaintenanceTargets)
 	if !ok || provider == nil {
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceScopeUnavailable", nil)
@@ -543,7 +558,7 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			current.Status.HelmMaintenance.Phase != api.HelmMaintenancePhaseBlocked {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointLost", nil)
 		}
-		intent, err := r.maintenanceIntentHash(ctx, current)
+		intent, err := r.maintenanceIntentHash(ctx, current, "")
 		if err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceIntentUnavailable", err)
 		}
@@ -684,6 +699,48 @@ func (r *AgentReconciler) completeHelmMaintenance(ctx context.Context, agent, cu
 	// just persisted, not the Released checkpoint it originally read.
 	*agent = *current
 	return ctrl.Result{}, false, nil
+}
+
+// withdrawHelmMaintenance ends a request that never reached Held: the Operator
+// has no record of it, its record is still Requested, or the record is that of
+// an earlier Released handoff. CetiAdmin never had Helm write access for it, so
+// there is nothing to restore. The Operator removes its startup markers and its
+// record, and the Agent stays suspended until a normal resume.
+func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, current *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, request api.HelmMaintenanceRequest) (ctrl.Result, bool, error) {
+	namespace := &corev1.Namespace{}
+	key := client.ObjectKey{Name: instanceNamespace(current.Name)}
+	requests := []string{request.RequestID}
+	if record != nil {
+		key.Name = record.Target.Namespace.Name
+		requests = append(requests, record.Request.RequestID, record.PreviousRequestID)
+	}
+	if err := r.customReader().Get(ctx, key, namespace); err != nil {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceNamespaceUnavailable", err)
+	}
+	if record != nil && !identityMatches(record.Target.Namespace, namespace) {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceNamespaceUnavailable", nil)
+	}
+	markers := []string{cetiadmin.MaintenanceAgentName, cetiadmin.MaintenanceAgentUID, cetiadmin.MaintenanceRequestID}
+	if slices.ContainsFunc(markers, func(marker string) bool { return namespace.Annotations[marker] != "" }) {
+		// Only this Agent's markers of these requests are removed.
+		if namespace.Annotations[cetiadmin.MaintenanceAgentName] != current.Name || namespace.Annotations[cetiadmin.MaintenanceAgentUID] != string(current.UID) ||
+			namespace.Annotations[cetiadmin.MaintenanceRequestID] == "" || !slices.Contains(requests, namespace.Annotations[cetiadmin.MaintenanceRequestID]) {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStartupFenceUnconfirmed", nil)
+		}
+		before := namespace.DeepCopy()
+		for _, marker := range markers {
+			delete(namespace.Annotations, marker)
+		}
+		if err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
+		}
+	}
+	if object != nil {
+		if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
+		}
+	}
+	return r.completeHelmMaintenance(ctx, agent, current)
 }
 
 func maintenanceReleaseSettled(rel *release.Release, target cetiadmin.TargetIdentity) bool {

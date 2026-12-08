@@ -120,11 +120,17 @@ If the handoff is absent or fails, do not issue native writes. A timeout,
 disconnect, unknown command result, incomplete old writer, revision conflict,
 or incompatible immutable field leaves the target stopped for inspection.
 `Blocked` records missing or conflicting completion evidence. It does not permit
-aborting the handoff. The Operator retries a failed preflight only when no write
-was submitted. Do not clear the request or resume merely because a timeout
-elapsed. Another administrator can continue the same request after it reaches
-`Held`. No running model is required. While a released target stays suspended,
-submit configuration changes with a fresh maintenance request, or resume first.
+aborting a handoff that reached `Held`. The Operator retries a failed preflight
+only when no write was submitted. Do not clear the request or resume merely
+because a timeout elapsed. Another administrator can continue the same request
+after it reaches `Held`. A request that stays `Blocked` before `Held`, for
+example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
+be withdrawn after the requester confirms: clear only this request conditionally
+while preserving `suspended=true`. If the request never reached `Held`, the
+Operator removes its markers and record and clears `status.helmMaintenance`.
+The target stays suspended until a separate authorized resume. No running model
+is required. While a released target stays suspended, submit configuration
+changes with a fresh maintenance request, or resume first.
 
 The handoff does not add a human approval to an already-authorized autonomous
 fault rollback. Planned upgrades, proactive rollback, and new choices still
