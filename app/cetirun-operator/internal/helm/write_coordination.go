@@ -21,9 +21,10 @@ import (
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
 
 // abandonedRevisionAfter bounds how long an Operator write keeps its revision
-// pending: the Operator applies releases without waiting for readiness. A
-// revision that stays pending longer was left by a writer that stopped, for
-// example an Operator Pod that ended during an upgrade.
+// pending: the Operator applies releases without waiting for readiness, and the
+// hook Job of the Agent chart has a deadline of 120 seconds. A revision that
+// stays pending longer was left by a writer that stopped, for example an
+// Operator Pod that ended during an upgrade.
 const abandonedRevisionAfter = 30 * time.Minute
 
 // abandonedRevision reports a pending revision whose writer has ended: the
