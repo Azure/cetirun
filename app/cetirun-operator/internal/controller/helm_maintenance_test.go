@@ -1502,25 +1502,63 @@ func TestHelmMaintenanceNeedsHistoryRoomForItsRelease(t *testing.T) {
 	t.Run("a first request stops the Agent before the grant checks the room", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)
 		f.h.historyFull = true
-		for range 4 {
-			_, _ = f.runMaintenance()
-			if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Phase == api.HelmMaintenancePhaseHeld {
-				t.Fatal("a handoff without room for its release reached Held")
-			}
-			f.observeStopped()
-		}
-		workload := &appsv1.StatefulSet{}
-		if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil ||
-			workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 || !f.marked() {
-			t.Fatal("the request did not stop the Agent and block its startup", err)
-		}
-		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseRequested {
-			t.Fatal("the request did not record itself", err)
-		}
-		if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceHistoryFull" {
-			t.Fatalf("the grant did not report the full history: %+v", status)
-		}
+		f.requireStoppedBeforeTheRoomCheck("maintenance-request-one")
 	})
+	t.Run("a request after a resume stops the Agent before the grant checks the room", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+		if handled, err := f.runMaintenance(); err != nil || handled {
+			t.Fatal("the handoff did not resume", handled, err)
+		}
+		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || !record.Resumed {
+			t.Fatal("the resumed handoff left no resumed record", err)
+		}
+		// The ordinary reconciliation runs the Agent again.
+		workload := &appsv1.StatefulSet{}
+		if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil {
+			t.Fatal(err)
+		}
+		workload.Spec.Replicas = ptr.To[int32](1)
+		if err := f.kube.Update(f.ctx, workload); err != nil {
+			t.Fatal(err)
+		}
+		f.gateway.keys[f.token].Blocked = false
+		f.h.historyFull = true
+		f.updateAgent(func(a *api.Agent) {
+			a.Spec.Suspended = true
+			a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+		})
+		f.requireStoppedBeforeTheRoomCheck("maintenance-request-two")
+	})
+}
+
+// requireStoppedBeforeTheRoomCheck checks that a request on a running Agent
+// stops it and blocks its startup and Gateway key, and that the grant then
+// refuses Held without history room.
+func (f *maintenanceFixture) requireStoppedBeforeTheRoomCheck(requestID string) {
+	f.t.Helper()
+	for range 4 {
+		_, _ = f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Phase == api.HelmMaintenancePhaseHeld {
+			f.t.Fatal("a handoff without room for its release reached Held")
+		}
+		f.observeStopped()
+	}
+	workload := &appsv1.StatefulSet{}
+	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil ||
+		workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 || !f.marked() || !f.gateway.keys[f.token].Blocked {
+		f.t.Fatal("the request did not stop the Agent and block its startup and Gateway key", err)
+	}
+	if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil ||
+		record.Phase != api.HelmMaintenancePhaseRequested || record.Request.RequestID != requestID {
+		f.t.Fatal("the request did not record itself", err)
+	}
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceHistoryFull" {
+		f.t.Fatalf("the grant did not report the full history: %+v", status)
+	}
 }
 
 func TestHelmMaintenanceRejectsRequestAndConfigurationChanges(t *testing.T) {
