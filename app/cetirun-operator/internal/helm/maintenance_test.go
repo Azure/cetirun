@@ -384,6 +384,68 @@ func TestMaintenanceGuardFailureAtPreflightAndWriteBoundaries(t *testing.T) {
 	}
 }
 
+func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
+	configure := func(cfg *action.Configuration) func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
+		return func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
+			return cfg, nil
+		}
+	}
+	quiescent := func(c *Client, cfg *action.Configuration) error {
+		return c.maintenanceQuiescent(context.Background(), maintenanceNamespace, maintenanceReleaseName,
+			func(context.Context, string, string) (*release.Release, error) {
+				return cfg.Releases.Last(maintenanceReleaseName)
+			})
+	}
+	t.Run("verified revision", func(t *testing.T) {
+		p, cfg, _, _ := maintenanceFixture(t, true)
+		c := &Client{}
+		// An earlier write of this process completed the first revision.
+		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completedRevision = 1
+		if err := c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, allowMaintenance, configure(cfg)); err != nil {
+			t.Fatal(err)
+		}
+		if err := quiescent(c, cfg); err != nil {
+			t.Fatalf("the next handoff did not accept the maintenance revision: %v", err)
+		}
+		last, err := cfg.Releases.Last(maintenanceReleaseName)
+		if err != nil || last.Version != 2 || last.Info.Status != release.StatusDeployed || last.Labels[completedRevisionLabel] != "" {
+			t.Fatalf("unexpected maintenance revision: %v", err)
+		}
+	})
+	t.Run("revision without a recorded result", func(t *testing.T) {
+		p, cfg, _, store := maintenanceFixture(t, true)
+		c := &Client{}
+		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completedRevision = 1
+		failure, calls := errors.New("synthetic withdrawn maintenance authority"), 0
+		err := c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, func(context.Context) error {
+			calls++
+			if calls == 4 {
+				return failure
+			}
+			return nil
+		}, configure(cfg))
+		if !errors.Is(err, failure) || errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 1 {
+			t.Fatalf("the guard did not stop the write after its pending revision: %v", err)
+		}
+		if err := quiescent(c, cfg); err != nil {
+			t.Fatalf("the pending revision of an ended maintenance write was not accepted: %v", err)
+		}
+	})
+	t.Run("another active writer", func(t *testing.T) {
+		p, cfg, kube, store := maintenanceFixture(t, true)
+		c := &Client{}
+		_, done, err := c.beginReleaseWrite(maintenanceNamespace, maintenanceReleaseName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = done() }()
+		err = c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, allowMaintenance, configure(cfg))
+		if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(kube.writes) != 0 {
+			t.Fatalf("maintenance wrote beside an active writer: %v", err)
+		}
+	})
+}
+
 func TestMaintenanceGuardCannotChangePreparedValues(t *testing.T) {
 	p, cfg, kube, store := maintenanceFixture(t, false)
 	err := maintenanceApply(context.Background(), p, cfg, 1, func(context.Context) error { p.Values["replicaCount"] = 1; return nil })
