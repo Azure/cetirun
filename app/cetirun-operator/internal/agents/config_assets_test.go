@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"text/template"
+
+	"sigs.k8s.io/yaml"
 )
 
 func TestEmptySkillsBindingRequiresNativeConsistentInputs(t *testing.T) {
@@ -143,5 +146,55 @@ func TestNativeConfigAssetsUseRegisteredFunctions(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestHermesReasoningFlagJoinsTheOverrideThatHermesTakes(t *testing.T) {
+	// Hermes takes the override of a model's exact name, else the first map of a name that differs in case only, and
+	// a _default only for a model without one. With the operator's functions, the flag joins that entry, and a new
+	// entry starts from the provider's _default, else the global one.
+	asset, err := os.ReadFile(filepath.Join("..", "..", "..", "cetirun-chart", "agents", "hermes", "config", "native.tpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := Bindings{
+		NativeSandbox: true, ReconciledSandbox: true, NoSignInHelper: true, ConfigTemplate: string(asset),
+		NativeConfig: map[string]any{"model_overrides": map[string]any{
+			"_default": map[string]any{"context_window": 4096},
+			"custom": map[string]any{"Team-Model": map[string]any{"context_window": 8192},
+				"_default": map[string]any{"context_window": 16384}},
+			"cetirun-gateway": map[string]any{"OTHER": "ignored", "Other": map[string]any{"context_window": 2048}},
+		}},
+		Model: ModelBinding{
+			Provider: "openai", Name: "team-model", BaseURL: "http://127.0.0.1:65530/v1", Gateway: true,
+			GatewayKeyEnv:          "CETIRUN_GATEWAY_API_KEY",
+			GatewayModels:          []GatewayModel{{ID: "team-model", Name: "team-model"}, {ID: "other", Name: "other"}},
+			GatewayReasoningModels: []string{"team-model"},
+		},
+		Skills: SkillsBinding{Empty: true, MountPath: "/home/vibe/.aks/skills"},
+	}
+	rendered, err := RenderConfig(ResolvedAgent{Type: "hermes"}, bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := yaml.Unmarshal([]byte(rendered), &config); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"_default": map[string]any{"context_window": float64(4096)},
+		"custom": map[string]any{
+			"_default":   map[string]any{"context_window": float64(16384)},
+			"Team-Model": map[string]any{"context_window": float64(8192), "supports_reasoning": true},
+			"other":      map[string]any{"context_window": float64(16384), "supports_reasoning": false},
+		},
+		"cetirun-gateway": map[string]any{
+			"OTHER":      "ignored",
+			"Other":      map[string]any{"context_window": float64(2048), "supports_reasoning": false},
+			"team-model": map[string]any{"context_window": float64(4096), "supports_reasoning": true},
+		},
+	}
+	if got := config["model_overrides"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("model_overrides = %v, want %v", got, want)
 	}
 }

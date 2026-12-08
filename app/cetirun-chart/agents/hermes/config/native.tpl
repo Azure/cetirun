@@ -49,30 +49,33 @@ Licensed under the MIT License.
    order; and the provider's _default, else the global one, only for a model
    without an entry, as these providers have no catalog. So the flag joins
    the entry that Hermes would take, and a new entry starts from that
-   _default. */}}
+   _default. A range over a map visits its names in sorted order. */}}
 {{- $reasoningModels := dig "reasoningModels" (list) $gateway }}
 {{- $overrides := dig "model_overrides" (dict) $config }}
 {{- range $provider := list "custom" "cetirun-gateway" }}
 {{- $section := dig $provider (dict) $overrides }}
-{{- $default := get $overrides "_default" }}
-{{- if kindIs "map" (get $section "_default") }}
-{{- $default = get $section "_default" }}
+{{- if not (kindIs "map" $section) }}
+{{- $section = dict }}
+{{- end }}
+{{- $default := index $section "_default" }}
+{{- if not (kindIs "map" $default) }}
+{{- $default = dig "_default" (dict) $overrides }}
 {{- end }}
 {{- range (dig "models" (list) $gateway) }}
 {{- $id := printf "%v" .id }}
 {{- $key := "" }}
-{{- if kindIs "map" (get $section $id) }}
+{{- if kindIs "map" (index $section $id) }}
 {{- $key = $id }}
 {{- else }}
-{{- range $name := keys $section | sortAlpha }}
-{{- if and (not $key) (ne $name "_default") (eq (lower $name) (lower $id)) (kindIs "map" (get $section $name)) }}
+{{- range $name, $entry := $section }}
+{{- if and (not $key) (ne $name "_default") (eq (lower $name) (lower $id)) (kindIs "map" $entry) }}
 {{- $key = $name }}
 {{- end }}
 {{- end }}
 {{- end }}
 {{- $override := dict }}
 {{- if $key }}
-{{- $override = get $section $key }}
+{{- $override = index $section $key }}
 {{- else }}
 {{- $key = $id }}
 {{- if kindIs "map" $default }}

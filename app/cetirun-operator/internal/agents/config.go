@@ -49,7 +49,7 @@ func nativeTemplateFunctions() template.FuncMap {
 	funcs := template.FuncMap{}
 	for _, name := range []string{
 		"deepCopy", "default", "dict", "list", "dig", "set", "int", "replace",
-		"append", "concat", "uniq", "has", "hasKey", "unset",
+		"append", "concat", "uniq", "has", "hasKey", "unset", "kindIs", "lower",
 	} {
 		funcs[name] = available[name]
 	}
