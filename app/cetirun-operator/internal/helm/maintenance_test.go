@@ -384,6 +384,24 @@ func TestMaintenanceGuardFailureAtPreflightAndWriteBoundaries(t *testing.T) {
 	}
 }
 
+func TestMaintenanceHistoryRoomMatchesTheReapply(t *testing.T) {
+	for _, count := range []int{maintenanceHistoryLimit - 1, maintenanceHistoryLimit} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			p, cfg, _, _ := maintenanceFixture(t, false)
+			maintenanceSeedHistory(t, cfg, count)
+			history, err := readReleaseHistory(context.Background(), cfg, maintenanceNamespace, maintenanceReleaseName, maintenanceHistoryLimit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			room := maintenanceHistoryRoom(history) == nil
+			applied := maintenanceApply(context.Background(), p, cfg, count, allowMaintenance) == nil
+			if room != (count < maintenanceHistoryLimit) || applied != room {
+				t.Fatalf("%d revisions: room %v, reapply %v", count, room, applied)
+			}
+		})
+	}
+}
+
 func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
 	configure := func(cfg *action.Configuration) func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
 		return func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {

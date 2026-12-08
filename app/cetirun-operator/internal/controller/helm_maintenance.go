@@ -48,6 +48,7 @@ import (
 // manager's confirmation that its prior release writer has finished.
 type helmMaintenanceClient interface {
 	CurrentRelease(context.Context, string, string) (*release.Release, error)
+	MaintenanceHistoryRoom(context.Context, string, string) error
 	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error) error
 }
 
@@ -566,6 +567,14 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		if err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceManifestUnavailable", err)
 		}
+		// The reapply that releases a handoff adds one revision and prunes none.
+		// Without room for it, a Released record stays as it is, so that the
+		// Agent can still resume.
+		if maintenanceAvailable && backend != nil {
+			if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
+				return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
+			}
+		}
 		record = &helmMaintenanceRecord{Version: 1, Target: target, Request: request, RequestGeneration: current.Generation,
 			IntentHash: intent, Phase: api.HelmMaintenancePhaseRequested, PreviousRequestID: previousID}
 		if err := r.ensureMaintenanceMarkers(ctx, record); err != nil {
@@ -624,6 +633,9 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		}
 		if int64(rel.Version) != request.ExpectedRevision {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceRevisionChanged", nil)
+		}
+		if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
 		}
 		restoration, err := r.maintenanceHandoffManifest(ctx, rel, record.Target)
 		if err != nil {
