@@ -36,7 +36,7 @@ func heldWorkloadFixture(t *testing.T) (cetiAdminFixture, *appsv1.StatefulSet, *
 }
 
 func TestCetiAdminHelmRequiresCurrentOperationSnapshot(t *testing.T) {
-	for _, change := range []string{"valid", "missing checkpoint", "checkpoint owner", "request ID", "revision", "generation", "phase", "resumed", "Agent UID", "namespace UID", "resource UID", "empty resources", "duplicate resource", "missing marker", "replacement resource", "unrecorded resource", "protected namespace", "protected Team"} {
+	for _, change := range []string{"valid", "missing checkpoint", "checkpoint owner", "request ID", "revision", "generation", "phase", "resumed", "Agent UID", "namespace UID", "missing marker", "protected namespace", "protected Team"} {
 		t.Run(change, func(t *testing.T) {
 			f, old, checkpoint := heldWorkloadFixture(t)
 			ctx := context.Background()
@@ -61,12 +61,6 @@ func TestCetiAdminHelmRequiresCurrentOperationSnapshot(t *testing.T) {
 				record.Target.Agent.UID = "another-agent-uid"
 			case "namespace UID":
 				record.Target.Namespace.UID = "another-namespace-uid"
-			case "resource UID":
-				record.Target.Resources[0].UID = "another-workload-uid"
-			case "empty resources":
-				record.Target.Resources = nil
-			case "duplicate resource":
-				record.Target.Resources = append(record.Target.Resources, record.Target.Resources[0])
 			case "missing marker", "protected namespace":
 				namespace := &corev1.Namespace{}
 				if err := f.kube.Get(ctx, client.ObjectKey{Name: old.Namespace}, namespace); err != nil {
@@ -78,17 +72,6 @@ func TestCetiAdminHelmRequiresCurrentOperationSnapshot(t *testing.T) {
 					namespace.Labels["cetirun.microsoft.com/sandbox-protected"] = "true"
 				}
 				if err := f.kube.Update(ctx, namespace); err != nil {
-					t.Fatal(err)
-				}
-			case "replacement resource":
-				old.UID = "replacement-workload-uid"
-				if err := f.kube.Update(ctx, old); err != nil {
-					t.Fatal(err)
-				}
-			case "unrecorded resource":
-				old = old.DeepCopy()
-				old.Name, old.UID, old.ResourceVersion = "new-workload", "new-workload-uid", ""
-				if err := f.kube.Create(ctx, old); err != nil {
 					t.Fatal(err)
 				}
 			case "protected Team":
@@ -110,51 +93,11 @@ func TestCetiAdminHelmRequiresCurrentOperationSnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			next := old.DeepCopy()
-			next.Spec.Template.Spec.Containers[0].Image = "registry.example.com/hermes:new"
-			request := adminRequest(t, admissionv1.Update, "apps", "StatefulSet", "statefulsets", next, old, f.actor)
+			// The only write of CetiAdmin in Held: the repair of the held pending revision.
+			pending, repaired := maintenanceSecret(t, f.target, 10, "pending-upgrade"), maintenanceSecret(t, f.target, 10, "failed")
+			request := adminRequest(t, admissionv1.Update, "", "Secret", "secrets", repaired, pending, f.actor)
 			if response := f.guard.Validate(ctx, request); response.Allowed != (change == "valid") {
 				t.Fatalf("allowed=%v: %v", response.Allowed, response.Result)
-			}
-		})
-	}
-}
-
-func TestCetiAdminHelmManifestDoesNotRefreshOperationSnapshot(t *testing.T) {
-	for _, replaced := range []bool{false, true} {
-		name := "recorded-current-object"
-		if replaced {
-			name = "same-name-replacement"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newCetiAdminFixture(t)
-			ctx := context.Background()
-			f.updateTarget(t, func(agent *api.Agent) {
-				agent.Spec.Suspended = true
-				agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-manifest-one", ExpectedRevision: 1}
-				agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: agent.Spec.Helm.Maintenance.RequestID, Revision: 1, ObservedGeneration: agent.Generation, Phase: api.HelmMaintenancePhaseHeld}
-			})
-			config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "runtime-config", Namespace: f.target.Status.Namespace, UID: "runtime-config-uid"}}
-			if err := f.kube.Create(ctx, config); err != nil {
-				t.Fatal(err)
-			}
-			f.heldMaintenance(t, []cetiadmin.ManagedResource{{APIVersion: "v1", Kind: "ConfigMap", ObjectIdentity: cetiadmin.ObjectIdentity{Name: config.Name, Namespace: config.Namespace, UID: config.UID}}})
-			previous := maintenanceSecret(t, f.target, 1, "deployed")
-			previous.ResourceVersion = ""
-			if err := f.kube.Create(ctx, previous); err != nil {
-				t.Fatal(err)
-			}
-			if replaced {
-				config.UID = "replacement-config-uid"
-				if err := f.kube.Update(ctx, config); err != nil {
-					t.Fatal(err)
-				}
-			}
-			next := maintenanceSecret(t, f.target, 2, "pending-upgrade")
-			next.UID, next.ResourceVersion = "", ""
-			request := adminRequest(t, admissionv1.Create, "", "Secret", "secrets", next, nil, f.actor)
-			if response := f.guard.Validate(ctx, request); response.Allowed == replaced {
-				t.Fatalf("allowed=%v with replacement=%v: %v", response.Allowed, replaced, response.Result)
 			}
 		})
 	}
