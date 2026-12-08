@@ -74,6 +74,48 @@ class ObservabilityChartTests(unittest.TestCase):
         documented = re.search(r"        platformNamespaces:\n((?:          - [\w-]+\n)+)```", observability)[1]
         self.assertEqual(re.findall(r"- ([\w-]+)", documented), namespaces)
 
+    def test_platform_pods_add_only_the_selected_pods_of_a_namespace(self):
+        # As the observability page shows: the Cilium agent and operator, and csi-driver-nfs, without the rest of kube-system.
+        observability = (ROOT / "site/content/en/docs/operations/observability.md").read_text()
+        example = next(block for block in re.findall(r"```yaml\n(.*?)```", observability, re.S) if "platformPods:" in block)
+        pods = yaml.safe_load(example)["platform"]["values"]["cetirun-observability"]["logs"]["platformPods"]
+        self.assertEqual(pods, [{"namespace": "kube-system", "labels": {"k8s-app": "cilium"}},
+                                {"namespace": "kube-system", "labels": {"io.cilium/app": "operator"}},
+                                {"namespace": "kube-system", "labels": {"app.kubernetes.io/name": "csi-driver-nfs"}}])
+
+        def routes(*extra):
+            targets = self.collector_config(self.render(*extra))["host-log"][0]["static-pod-target"]
+            return [(target.get("namespace", ""), target.get("label-targets", {}), target["destination"]) for target in targets]
+
+        default = routes()
+        selected = routes("--set-json", "logs.platformPods=" + json.dumps(pods))
+        # The other routes keep their order and come first: a Pod that one of them selects keeps its route.
+        self.assertEqual(selected[:len(default)], default)
+        self.assertEqual(selected[len(default):], [(pod["namespace"], pod["labels"], "CetiRunLogs:Platform") for pod in pods])
+        self.assertNotIn("kube-system", {namespace for namespace, labels, _ in selected if not labels})
+
+    def test_platform_pods_are_checked(self):
+        cases = [
+            ('{"namespace": "kube-system", "labels": {"k8s-app": "cilium"}}', "logs.platformPods must be a list"),
+            ('["kube-system"]', "logs.platformPods[0] must have a namespace and labels"),
+            ('[{"namespace": "kube-system", "selector": {"k8s-app": "cilium"}}]',
+             "logs.platformPods[0].selector is not a value of a platform Pod"),
+            ('[{"labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "Kube_System", "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "kube-system"}]', "logs.platformPods[0].labels must have at least one label"),
+            ('[{"namespace": "kube-system", "labels": {}}]', "logs.platformPods[0].labels must have at least one label"),
+            ('[{"namespace": "kube-system", "labels": {"k8s app": "cilium"}}]', 'logs.platformPods[0].labels has "k8s app"'),
+            # ADX-Mon compares each value with the Pod's label, which is empty when the Pod does not have the label: an
+            # empty value would also select the Pods of the namespace without it.
+            ('[{"namespace": "kube-system", "labels": {"k8s-app": ""}}]',
+             "logs.platformPods[0].labels.k8s-app must be a label value that is not empty"),
+        ]
+        for value, message in cases:
+            result = subprocess.run(["helm", "template", "observability", str(CHART), *BASE, "--set-json", f"logs.platformPods={value}"],
+                                    env=OFFLINE, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn(message, result.stderr, value)
+
     def test_collector_has_no_write_endpoint_and_keeps_only_listed_metrics(self):
         config = self.collector_config(self.render())
         for section in ("otel-log", "otel-metric", "prometheus-remote-write", "kubelet-discovery"):

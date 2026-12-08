@@ -1040,6 +1040,7 @@ procedure, see [Monitoring and logs](../../operations/observability/).
 | `collector.image`, `ingestor.image`, `alerter.image` | The ADX-Mon images on MCR, `mcr.microsoft.com/aks/ai-runtime/adx-mon/<program>`, pinned by tag and digest. CetiRun does not build them. For a mirror, set their `repository`, `tag`, and `digest`. |
 | `global.registry`, `global.version` | Empty. With a registry, the telemetry program's image is `<registry>/cetirun-operator`. Its tag is `telemetry.image.tag`, then `global.version`, then the `appVersion` of the chart. The other images stay as pinned. |
 | `logs.platformNamespaces` | `cetirun-credentials`, `cetirun-istio`, `aks-istio-system`. The release namespace is always included. |
+| `logs.platformPods` | Empty. Pods of other namespaces whose logs go to the `Platform` table. Each entry has a `namespace` and `labels`, and selects the Pods of that namespace that have all these labels, such as `k8s-app: cilium` for the Cilium agent. |
 | `logs.ingressNamespace` | `aks-istio-ingress`. Empty leaves out the ingress gateway's access log. |
 | `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. |
 | `logs.node.enabled` | `true`. The journal of the kubelet and containerd on every node, into the `Kubelet` and `Containerd` tables of the logs database. |

@@ -31,11 +31,19 @@ logs:
   # -- Namespaces of the platform, whose Pods' logs go to the Platform table.
   # The release namespace is always included. kube-system is left out, as in
   # Container Insights by default; add it, with the namespaces below, to
-  # collect the logs of CoreDNS, the CSI drivers and Cilium.
+  # collect the logs of CoreDNS, the CSI drivers and Cilium, or select some of
+  # its Pods in platformPods.
   platformNamespaces:
     - cetirun-credentials
     - cetirun-istio
     - aks-istio-system
+  # -- Pods of the platform in other namespaces, whose logs go to the Platform
+  # table. Each entry has a namespace and labels, and selects the Pods of that
+  # namespace that have all these labels: for example, the Pods of the Cilium
+  # agent in kube-system have the label k8s-app: cilium. A Pod that the routes
+  # of Agents, of the ingress gateway or of the platform namespaces select
+  # keeps that route.
+  platformPods: []
   # -- Namespace of the Istio ingress gateway, whose access log goes to the
   # Ingress table. Empty leaves its logs out.
   ingressNamespace: aks-istio-ingress

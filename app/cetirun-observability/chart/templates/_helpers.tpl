@@ -81,6 +81,37 @@ names the value to set.
 {{- if lt (int .Values.metrics.scrapeInterval) 10 }}
 {{- fail "metrics.scrapeInterval must be at least 10 seconds" }}
 {{- end }}
+{{- $pods := .Values.logs.platformPods | default list }}
+{{- if not (kindIs "slice" $pods) }}
+{{- fail "logs.platformPods must be a list of Pods of the platform, each with a namespace and labels" }}
+{{- end }}
+{{- range $index, $pod := $pods }}
+{{- $name := printf "logs.platformPods[%d]" $index }}
+{{- if not (kindIs "map" $pod) }}
+{{- fail (printf "%s must have a namespace and labels, such as namespace: kube-system and labels: {k8s-app: cilium}" $name) }}
+{{- end }}
+{{- range $key, $_ := $pod }}
+{{- if not (has $key (list "namespace" "labels")) }}
+{{- fail (printf "%s.%s is not a value of a platform Pod: its values are namespace and labels" $name $key) }}
+{{- end }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($pod.namespace | toString)) }}
+{{- fail (printf "%s.namespace must be a namespace: lowercase letters, digits and hyphens, at most 63 characters" $name) }}
+{{- end }}
+{{- if not (and (kindIs "map" $pod.labels) $pod.labels) }}
+{{- fail (printf "%s.labels must have at least one label of the Pods, such as k8s-app: cilium" $name) }}
+{{- end }}
+{{- range $label, $value := $pod.labels }}
+{{- if not (regexMatch "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $label) }}
+{{- fail (printf "%s.labels has %q, which is not the name of a Kubernetes label" $name $label) }}
+{{- end }}
+{{- /* ADX-Mon compares each value with the Pod's label, which is empty when
+   the Pod does not have the label. */}}
+{{- if not (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" ($value | toString)) }}
+{{- fail (printf "%s.labels.%s must be a label value that is not empty: an empty value also selects the Pods without the label" $name $label) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if hasKey .Values "image" }}
 {{- fail "image is replaced by collector.image and ingestor.image: the chart runs the ADX-Mon images on MCR" }}
 {{- end }}
@@ -199,8 +230,10 @@ A TOML string: JSON string escapes are valid TOML basic string escapes.
 The log routes, in order: the first route that matches a Pod decides where all
 its containers' logs go. Agent routes come first and match by Pod label in any
 namespace, so an Agent's logs always reach the Agent logs database. Platform
-routes match the release namespace and the configured platform namespaces.
-Pods that match no route are not collected; kube-system is not collected.
+routes match the release namespace and the configured platform namespaces, and
+then the platform Pods that logs.platformPods selects by namespace and labels.
+Pods that match no route are not collected; by default, kube-system is not
+collected.
 */}}
 {{- define "cetirun-observability.logRoutes" -}}
 {{- $logs := .Values.adx.databases.logs -}}
@@ -218,6 +251,9 @@ Pods that match no route are not collected; kube-system is not collected.
 {{- end }}
 {{- range (prepend .Values.logs.platformNamespaces .Release.Namespace | uniq) }}
 {{- $routes = append $routes (dict "namespace" . "destination" (printf "%s:Platform" $logs)) -}}
+{{- end }}
+{{- range .Values.logs.platformPods }}
+{{- $routes = append $routes (dict "namespace" .namespace "labels" .labels "destination" (printf "%s:Platform" $logs)) -}}
 {{- end }}
 {{- toJson $routes -}}
 {{- end }}

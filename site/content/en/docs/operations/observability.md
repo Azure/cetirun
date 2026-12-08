@@ -183,6 +183,38 @@ the current log file of each `kube-system` container already holds. On that
 cluster, these were about 470,000 lines and 100 MB from the two days before,
 and they reached ADX within two minutes.
 
+To collect the logs of only some Pods of a namespace, select the Pods by their
+labels in `logs.platformPods`. Each entry has a namespace and labels. It selects
+the Pods of that namespace that have all these labels, and their logs go to the
+`Platform` table. For example, these entries select the Cilium agent, the Cilium
+operator, and csi-driver-nfs in `kube-system`:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      logs:
+        platformPods:
+          - namespace: kube-system
+            labels:
+              k8s-app: cilium
+          - namespace: kube-system
+            labels:
+              io.cilium/app: operator
+          - namespace: kube-system
+            labels:
+              app.kubernetes.io/name: csi-driver-nfs
+```
+
+AKS and the Cilium Helm chart give the Cilium agent and operator the same
+labels. To see the labels of the Pods, run
+`kubectl get pods -n kube-system --show-labels`.
+
+The routes of Agents, of the ingress gateway, and of the platform namespaces
+come first. A Pod that one of them selects keeps that route. As with a
+namespace, the collector also reads what the current log file of each selected
+container already holds when the route starts.
+
 ADX-Mon also reads `adx-mon/` annotations on a Pod. An Agent's values cannot
 set Pod annotations that start with `adx-mon/`. The operator refuses them for
 built-in, Custom and Sandbox Agents.
