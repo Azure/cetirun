@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 	ktesting "k8s.io/client-go/testing"
 )
 
@@ -249,12 +250,16 @@ func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 		install   bool
 		labels    map[string]string
 		pod       *corev1.Pod
+		anonymous bool
 		recovered bool
 	}{
-		{"its writer ended", false, writerLabels(otherWriter, 2), nil, true},
-		{"the writer of an install ended", true, writerLabels(otherWriter, 1), nil, true},
-		{"its writer still runs", false, writerLabels(otherWriter, 2), runningWriter(), false},
-		{"an unknown writer", false, nil, nil, false},
+		{"its writer ended", false, writerLabels(otherWriter, 2), nil, false, true},
+		{"the writer of an install ended", true, writerLabels(otherWriter, 1), nil, false, true},
+		{"its writer still runs", false, writerLabels(otherWriter, 2), runningWriter(), false, false},
+		{"an unknown writer", false, nil, nil, false, false},
+		// Its writer ended, but a process that cannot claim the revision
+		// leaves it to an Operator Pod.
+		{"a process without a Pod identity", false, map[string]string{completedRevisionLabel: "2"}, nil, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p, cfg, _, _ := maintenanceFixture(t, false)
@@ -281,9 +286,10 @@ func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 			c := &Client{}
 			if test.pod != nil {
 				c.SetWriter(testWriter, writerPods(test.pod, nil))
-			} else {
+			} else if !test.anonymous {
 				c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
 			}
+			claimableRevisions(t, c, cfg)
 			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
 			history, historyErr := cfg.Releases.History(maintenanceReleaseName)
 			if historyErr != nil {
@@ -429,6 +435,7 @@ metadata:
 			}
 			c := &Client{}
 			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			claimableRevisions(t, c, cfg)
 			upgrade := func() error {
 				return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
 			}
@@ -473,6 +480,132 @@ metadata:
 			}
 			if old != "" && kube.objects[old] != nil {
 				t.Fatal("the upgrade kept an object of the deployed revision that the new release does not contain")
+			}
+		})
+	}
+}
+
+// claimableRevisions keeps the revisions of cfg also as the API Secrets of the
+// Secrets driver, so that the recovery can claim an abandoned revision.
+func claimableRevisions(t *testing.T, c *Client, cfg *action.Configuration) *kubefake.Clientset {
+	t.Helper()
+	api := kubefake.NewClientset()
+	history, err := cfg.Releases.History(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range history {
+		labels := map[string]string{"owner": "helm", "name": rel.Name, "version": fmt.Sprint(rel.Version), "status": string(rel.Info.Status)}
+		for key, value := range rel.Labels {
+			labels[key] = value
+		}
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("sh.helm.release.v1.%s.v%d", rel.Name, rel.Version),
+			Namespace: maintenanceNamespace, Labels: labels}}
+		if _, err := api.CoreV1().Secrets(maintenanceNamespace).Create(context.Background(), secret, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.secrets = func(*action.Configuration, string) (typedcore.SecretInterface, error) {
+		return api.CoreV1().Secrets(maintenanceNamespace), nil
+	}
+	// In the Secrets driver, the release and its Secret are one object.
+	api.PrependReactor("update", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		secret := action.(ktesting.UpdateAction).GetObject().(*corev1.Secret)
+		var version int
+		if _, err := fmt.Sscanf(secret.Labels["version"], "%d", &version); err != nil {
+			return true, nil, err
+		}
+		rel, err := cfg.Releases.Get(maintenanceReleaseName, version)
+		if err != nil {
+			return true, nil, err
+		}
+		rel.Labels = map[string]string{}
+		for key, value := range secret.Labels {
+			if key != "owner" && key != "name" && key != "version" && key != "status" {
+				rel.Labels[key] = value
+			}
+		}
+		return false, nil, cfg.Releases.Update(rel)
+	})
+	return api
+}
+
+// Two Operator Pods can both find a revision abandoned, for example while
+// leader election is off. Only the one that claims it plans the upgrade and
+// removes objects.
+func TestOrdinaryUpgradeClaimsAnAbandonedRevision(t *testing.T) {
+	const added = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	third := WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-klmno", UID: "2f8d4c11-6b3e-4a7f-9d21-5c0e8b7a3f44"}
+	for _, test := range []string{"claimed", "claimed by another Operator Pod", "a concurrent claim"} {
+		t.Run(test, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, false)
+			first, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := sandboxReleaseCopy(first)
+			pending.Version, pending.Info.Status, pending.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+			pending.Manifest += added
+			if err := cfg.Releases.Create(pending); err != nil {
+				t.Fatal(err)
+			}
+			object := &unstructured.Unstructured{}
+			object.SetAPIVersion("apps/v1")
+			object.SetKind("Deployment")
+			object.SetName("copilot-proxy")
+			object.SetNamespace(maintenanceNamespace)
+			object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+			object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+			object.SetUID("synthetic-copilot-proxy")
+			proxy := sandboxTestPath(object)
+			kube.objects[proxy] = object
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			api := claimableRevisions(t, c, cfg)
+			secrets := api.CoreV1().Secrets(maintenanceNamespace)
+			key := "sh.helm.release.v1." + maintenanceReleaseName + ".v2"
+			switch test {
+			case "claimed by another Operator Pod":
+				// The other claim lands after this Pod read the revision.
+				secret, err := secrets.Get(context.Background(), key, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for label, value := range writerLabels(third, 2) {
+					secret.Labels[label] = value
+				}
+				if err := api.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, maintenanceNamespace); err != nil {
+					t.Fatal(err)
+				}
+			case "a concurrent claim":
+				api.PrependReactor("update", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewConflict(corev1.Resource("secrets"), key, errors.New("synthetic concurrent claim"))
+				})
+			}
+			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			held, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if test == "claimed" {
+				secret, readErr := secrets.Get(context.Background(), key, metav1.GetOptions{})
+				if err != nil || readErr != nil || secret.Labels[writerUIDLabel] != testWriter.UID || secret.Labels[writerRevisionLabel] != "2" ||
+					kube.objects[proxy] != nil || held.Info.Status.IsPending() {
+					t.Fatalf("the claimed revision was not recovered: %v %v", err, readErr)
+				}
+				return
+			}
+			if err == nil || len(kube.removed) != 0 || kube.objects[proxy] == nil || !held.Info.Status.IsPending() {
+				t.Fatalf("a revision that this Pod did not claim was recovered: %v, removed %v", err, kube.removed)
 			}
 		})
 	}

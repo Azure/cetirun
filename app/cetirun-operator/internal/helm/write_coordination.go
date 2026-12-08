@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/cli-runtime/pkg/resource"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
@@ -106,14 +107,83 @@ func podEnded(pod *corev1.Pod) bool {
 }
 
 // abandonedRevision returns the latest revision when it is pending and its
-// writer has ended, so that the next upgrade can start from it. The caller
-// holds the writer lock of the release in this process.
+// writer has ended, so that the next upgrade can start from it. Only a Pod that
+// can claim the revision recovers it. The caller holds the writer lock of the
+// release in this process.
 func (c *Client) abandonedRevision(ctx context.Context, cfg *action.Configuration, name string) *release.Release {
+	if !c.writer.valid() {
+		return nil
+	}
 	last, err := cfg.Releases.Last(name)
 	if err != nil || !c.writerEnded(ctx, last) {
 		return nil
 	}
 	return last
+}
+
+// claimAbandonedRevision makes this Pod the writer of an abandoned revision
+// before the recovery changes anything. It relabels the release Secret of the
+// revision with an update that is conditional on the version of the Secret that
+// still shows the revision as it was read. Another Operator Pod that also found
+// the revision abandoned, for example while leader election is off, fails to
+// claim it and then finds this Pod as its running writer, so only one of them
+// plans the upgrade and removes objects.
+func (c *Client) claimAbandonedRevision(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
+	writerLabels := []string{writerNamespaceLabel, writerPodLabel, writerUIDLabel, writerRevisionLabel}
+	claim := map[string]string{writerNamespaceLabel: c.writer.Namespace, writerPodLabel: c.writer.Name, writerUIDLabel: c.writer.UID,
+		writerRevisionLabel: strconv.Itoa(rel.Version)}
+	if claimedBy(rel.Labels, claim, writerLabels) {
+		// This Pod already is the writer of the revision.
+		return nil
+	}
+	secrets, err := c.releaseSecrets(cfg, namespace)
+	if err != nil {
+		return err
+	}
+	secret, err := secrets.Get(ctx, fmt.Sprintf("%s.%s.v%d", storage.HelmStorageType, rel.Name, rel.Version), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read the abandoned Helm revision %d: %w", rel.Version, err)
+	}
+	current := secret.Labels
+	if current["owner"] != "helm" || current["name"] != rel.Name || current["version"] != strconv.Itoa(rel.Version) || current["status"] != string(rel.Info.Status) {
+		return fmt.Errorf("the abandoned Helm revision %d changed", rel.Version)
+	}
+	for _, label := range append(writerLabels, completedRevisionLabel) {
+		if current[label] != rel.Labels[label] {
+			return fmt.Errorf("the abandoned Helm revision %d changed", rel.Version)
+		}
+	}
+	claimed := secret.DeepCopy()
+	maps.Copy(claimed.Labels, claim)
+	if _, err := secrets.Update(ctx, claimed, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("claim the abandoned Helm revision %d: %w", rel.Version, err)
+	}
+	rel.Labels = maps.Clone(rel.Labels)
+	if rel.Labels == nil {
+		rel.Labels = make(map[string]string)
+	}
+	maps.Copy(rel.Labels, claim)
+	return nil
+}
+
+func claimedBy(labels, claim map[string]string, keys []string) bool {
+	for _, key := range keys {
+		if labels[key] != claim[key] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) releaseSecrets(cfg *action.Configuration, namespace string) (typedcore.SecretInterface, error) {
+	if c.secrets != nil {
+		return c.secrets(cfg, namespace)
+	}
+	client, err := cfg.KubernetesClientSet()
+	if err != nil {
+		return nil, err
+	}
+	return client.CoreV1().Secrets(namespace), nil
 }
 
 // repairHeldRevision marks the latest revision failed when it is still the

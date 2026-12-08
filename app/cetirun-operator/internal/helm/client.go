@@ -23,6 +23,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
 	corev1 "k8s.io/api/core/v1"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -64,6 +65,7 @@ type Client struct {
 	writes     map[string]*releaseWriteState
 	writer     WriterIdentity
 	pods       func(context.Context, string, string) (*corev1.Pod, error)
+	secrets    func(*action.Configuration, string) (typedcore.SecretInterface, error)
 	chartsMu   sync.Mutex
 	charts     map[string]cachedChart
 	inflight   map[chartLoadKey]*chartLoad
@@ -392,6 +394,9 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		}
 		view := cfg
 		if abandoned != nil {
+			if err := c.claimAbandonedRevision(ctx, cfg, namespace, abandoned); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
 			view = heldRevisionView(cfg, abandoned.Version)
 		}
 		previous, err := view.Releases.Deployed(releaseName)
