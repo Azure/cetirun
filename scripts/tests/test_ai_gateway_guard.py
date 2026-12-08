@@ -4175,6 +4175,18 @@ class GuardTest(unittest.TestCase):
         finally:
             self.module.declares_reasoning = declares
         self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that keeps it only by such a model_info, not by the declared levels.
+        declaration = self.module.declaration_takes_effort
+        self.module.declaration_takes_effort = lambda kwargs, deployment, responses=False, mapped=True: (
+            self.module.declares_reasoning(deployment) if responses and not mapped
+            else declaration(kwargs, deployment, responses, mapped))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
         main._aresponses_websocket = lambda *args, **kwargs: None
