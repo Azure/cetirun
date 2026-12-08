@@ -62,13 +62,12 @@ func cetiAdminRevisionRepair(request admission.Request, agent *api.Agent) admiss
 	for _, object := range []map[string]any{payload, previous} {
 		info, _ := object["info"].(map[string]any)
 		delete(info, "status")
-		delete(info, "description")
 	}
 	next.Data["release"] = old.Data["release"]
 	next.Labels["status"] = old.Labels["status"]
 	next.ManagedFields = old.ManagedFields
 	if !reflect.DeepEqual(previous, payload) || !reflect.DeepEqual(next, old) {
-		return admission.Denied("the repair of a Helm revision may change only its status and description")
+		return admission.Denied("the repair of a Helm revision may change only its status")
 	}
 	return admission.Allowed("the held pending Helm revision is marked failed")
 }

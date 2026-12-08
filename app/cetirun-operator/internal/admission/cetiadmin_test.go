@@ -716,6 +716,8 @@ func TestCetiAdminHeldWritesOnlyRepairTheHeldRevision(t *testing.T) {
 	deployed, pending := maintenanceSecret(t, f.target, 1, "deployed"), maintenanceSecret(t, f.target, 2, "pending-upgrade")
 	next := maintenanceSecret(t, f.target, 3, "pending-rollback")
 	next.UID, next.ResourceVersion = "", ""
+	labeled := maintenanceSecret(t, f.target, 2, "failed")
+	labeled.Labels["cetirun.microsoft.com/completed-helm-revision"] = "2"
 	for _, test := range []struct {
 		name           string
 		operation      admissionv1.Operation
@@ -728,6 +730,14 @@ func TestCetiAdminHeldWritesOnlyRepairTheHeldRevision(t *testing.T) {
 		{"change its values", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "failed", func(payload map[string]any) {
 			payload["config"] = map[string]any{"retained": "different"}
 		}), pending, false},
+		{"change its description", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "failed", func(payload map[string]any) {
+			payload["info"].(map[string]any)["description"] = "different"
+		}), pending, false},
+		{"change its labels", admissionv1.Update, "Secret", "secrets", labeled, pending, false},
+		{"mark the held revision failed when it is not pending", admissionv1.Update, "Secret", "secrets",
+			maintenanceSecret(t, f.target, 2, "failed"), maintenanceSecret(t, f.target, 2, "deployed"), false},
+		{"mark another pending revision failed", admissionv1.Update, "Secret", "secrets",
+			maintenanceSecret(t, f.target, 3, "failed"), maintenanceSecret(t, f.target, 3, "pending-upgrade"), false},
 		{"supersede an older revision", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 1, "superseded"), deployed, false},
 		{"create the next revision", admissionv1.Create, "Secret", "secrets", next, nil, false},
 		{"update a bound runtime object", admissionv1.Update, "ConfigMap", "configmaps", changed, config, false},
