@@ -29,11 +29,15 @@ import (
 
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
 
-// The Operator Pod that creates a revision labels it with its identity.
+// The Operator Pod that creates a revision labels it with its identity and
+// the number of that revision. Helm copies the labels of a revision into the
+// next one, so a label names the writer of a revision only together with its
+// number.
 const (
 	writerNamespaceLabel = "cetirun.microsoft.com/helm-writer-namespace"
 	writerPodLabel       = "cetirun.microsoft.com/helm-writer-pod"
 	writerUIDLabel       = "cetirun.microsoft.com/helm-writer-uid"
+	writerRevisionLabel  = "cetirun.microsoft.com/helm-writer-revision"
 )
 
 // WriterIdentity names the Operator Pod that writes Helm revisions.
@@ -69,7 +73,7 @@ func (c *Client) writerEnded(ctx context.Context, rel *release.Release) bool {
 		return true
 	}
 	writer := WriterIdentity{Namespace: rel.Labels[writerNamespaceLabel], Name: rel.Labels[writerPodLabel], UID: rel.Labels[writerUIDLabel]}
-	if !writer.valid() {
+	if !writer.valid() || rel.Labels[writerRevisionLabel] != strconv.Itoa(rel.Version) {
 		return false
 	}
 	if writer == c.writer {
@@ -333,6 +337,7 @@ func (d *releaseWriteDriver) Create(key string, rel *release.Release) error {
 			rel.Labels = make(map[string]string)
 		}
 		rel.Labels[writerNamespaceLabel], rel.Labels[writerPodLabel], rel.Labels[writerUIDLabel] = writer.Namespace, writer.Name, writer.UID
+		rel.Labels[writerRevisionLabel] = strconv.Itoa(rel.Version)
 	}
 	if err := d.Driver.Create(key, rel); err != nil {
 		return err

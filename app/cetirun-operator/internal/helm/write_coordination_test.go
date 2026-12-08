@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -174,8 +175,9 @@ var (
 	otherWriter = WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-fghij", UID: "9c2e1f33-8d47-4b8e-a0c4-62f5d1e0b922"}
 )
 
-func writerLabels(writer WriterIdentity) map[string]string {
-	return map[string]string{writerNamespaceLabel: writer.Namespace, writerPodLabel: writer.Name, writerUIDLabel: writer.UID}
+func writerLabels(writer WriterIdentity, revision int) map[string]string {
+	return map[string]string{writerNamespaceLabel: writer.Namespace, writerPodLabel: writer.Name, writerUIDLabel: writer.UID,
+		writerRevisionLabel: strconv.Itoa(revision)}
 }
 
 func writerPods(pod *corev1.Pod, err error) func(context.Context, string, string) (*corev1.Pod, error) {
@@ -217,15 +219,16 @@ func TestWriterEnded(t *testing.T) {
 		{"an old pending revision of an unknown writer", revision(release.StatusPendingUpgrade, nil), nil, gone, false},
 		{"its completion receipt", revision(release.StatusPendingUpgrade, map[string]string{completedRevisionLabel: "7"}), nil, nil, true},
 		{"the receipt of another revision", revision(release.StatusPendingUpgrade, map[string]string{completedRevisionLabel: "6"}), nil, gone, false},
-		{"this Pod", revision(release.StatusPendingInstall, writerLabels(testWriter)), nil, nil, true},
-		{"a running Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), runningWriter(), nil, false},
-		{"a deleted Operator Pod", revision(release.StatusPendingRollback, writerLabels(otherWriter)), nil, gone, true},
-		{"a replaced Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), replaced, nil, true},
-		{"a terminated Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), terminated, nil, true},
-		{"a Pod on a lost node", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), lost, nil, false},
-		{"a container in an unknown state", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), unknown, nil, false},
-		{"an unreadable Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter)), nil, errors.New("synthetic read failure"), false},
-		{"a deployed revision", revision(release.StatusDeployed, writerLabels(otherWriter)), nil, gone, false},
+		{"this Pod", revision(release.StatusPendingInstall, writerLabels(testWriter, 7)), nil, nil, true},
+		{"a running Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), runningWriter(), nil, false},
+		{"a deleted Operator Pod", revision(release.StatusPendingRollback, writerLabels(otherWriter, 7)), nil, gone, true},
+		{"a replaced Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), replaced, nil, true},
+		{"a terminated Operator Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), terminated, nil, true},
+		{"a Pod on a lost node", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), lost, nil, false},
+		{"a container in an unknown state", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), unknown, nil, false},
+		{"an unreadable Pod", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7)), nil, errors.New("synthetic read failure"), false},
+		{"a deployed revision", revision(release.StatusDeployed, writerLabels(otherWriter, 7)), nil, gone, false},
+		{"the writer labels of an earlier revision", revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 6)), nil, gone, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := &Client{}
@@ -235,7 +238,7 @@ func TestWriterEnded(t *testing.T) {
 			}
 		})
 	}
-	if (&Client{}).writerEnded(context.Background(), revision(release.StatusPendingUpgrade, writerLabels(otherWriter))) {
+	if (&Client{}).writerEnded(context.Background(), revision(release.StatusPendingUpgrade, writerLabels(otherWriter, 7))) {
 		t.Fatal("a client that reads no Pods accepted the revision of another writer")
 	}
 }
@@ -266,7 +269,7 @@ func TestReleaseWritesCarryTheirWriter(t *testing.T) {
 	named.SetWriter(testWriter, nil)
 	rel := write(named, 1)
 	if rel.Labels[writerNamespaceLabel] != testWriter.Namespace || rel.Labels[writerPodLabel] != testWriter.Name ||
-		rel.Labels[writerUIDLabel] != testWriter.UID || rel.Labels[completedRevisionLabel] != "1" {
+		rel.Labels[writerUIDLabel] != testWriter.UID || rel.Labels[writerRevisionLabel] != "1" || rel.Labels[completedRevisionLabel] != "1" {
 		t.Fatalf("the revision does not name its writer: %v", rel.Labels)
 	}
 	rel = write(&Client{}, 2)
@@ -276,7 +279,7 @@ func TestReleaseWritesCarryTheirWriter(t *testing.T) {
 }
 
 func TestMaintenanceQuiescenceAcceptsARevisionWhoseWriterEnded(t *testing.T) {
-	current := &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: writerLabels(otherWriter),
+	current := &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: writerLabels(otherWriter, 8),
 		Info: &release.Info{Status: release.StatusPendingUpgrade, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}
 	read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
 	gone := writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name))

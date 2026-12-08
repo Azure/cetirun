@@ -251,9 +251,9 @@ func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 		pod       *corev1.Pod
 		recovered bool
 	}{
-		{"its writer ended", false, writerLabels(otherWriter), nil, true},
-		{"the writer of an install ended", true, writerLabels(otherWriter), nil, true},
-		{"its writer still runs", false, writerLabels(otherWriter), runningWriter(), false},
+		{"its writer ended", false, writerLabels(otherWriter, 2), nil, true},
+		{"the writer of an install ended", true, writerLabels(otherWriter, 1), nil, true},
+		{"its writer still runs", false, writerLabels(otherWriter, 2), runningWriter(), false},
 		{"an unknown writer", false, nil, nil, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -383,7 +383,7 @@ metadata:
 				t.Fatal(err)
 			}
 			interrupted := sandboxReleaseCopy(deployed)
-			interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter)
+			interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
 			interrupted.Manifest += added
 			if !test.pending {
 				interrupted.Info.Status, interrupted.Labels = release.StatusFailed, nil
