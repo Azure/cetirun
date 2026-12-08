@@ -372,6 +372,7 @@ metadata:
 		{"a retry without the proxy", false, true, false},
 		{"a retry with the proxy", false, true, true},
 		{"an install without a deployed revision", true, true, false},
+		// Helm leaves the objects of a revision that failed by itself too.
 		{"a revision that failed by itself", false, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -439,31 +440,27 @@ metadata:
 			upgrade := func() error {
 				return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
 			}
-			// The recovery removes every object of the abandoned revision that
+			// The upgrade removes every object of the unsettled revision that
 			// the retry lacks, in the order of its manifest.
 			var want []string
-			if test.pending {
-				if old != "" {
-					want = append(want, old)
-				}
-				if !test.proxy {
-					want = append(want, proxy)
+			if old != "" {
+				want = append(want, old)
+			}
+			if !test.proxy {
+				want = append(want, proxy)
+			}
+			// Removals that keep failing create no revision, which could prune
+			// the revision that lists the objects.
+			kube.deleteError = errors.New("synthetic delete failure")
+			for attempt := 1; attempt <= 12; attempt++ {
+				err := upgrade()
+				history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+				held, getErr := cfg.Releases.Get(maintenanceReleaseName, interrupted.Version)
+				if err == nil || historyErr != nil || getErr != nil || len(history) != interrupted.Version || held.Info.Status != interrupted.Info.Status || kube.objects[proxy] == nil {
+					t.Fatalf("attempt %d gave up the unsettled revision or added a revision: %v, %d revisions", attempt, err, len(history))
 				}
 			}
-			if test.pending {
-				// Removals that keep failing create no revision, which could
-				// prune the pending revision that lists the objects.
-				kube.deleteError = errors.New("synthetic delete failure")
-				for attempt := 1; attempt <= 12; attempt++ {
-					err := upgrade()
-					history, historyErr := cfg.Releases.History(maintenanceReleaseName)
-					held, getErr := cfg.Releases.Get(maintenanceReleaseName, interrupted.Version)
-					if err == nil || historyErr != nil || getErr != nil || len(history) != interrupted.Version || !held.Info.Status.IsPending() || kube.objects[proxy] == nil {
-						t.Fatalf("attempt %d gave up the abandoned revision or added a revision: %v, %d revisions", attempt, err, len(history))
-					}
-				}
-				kube.deleteError = nil
-			}
+			kube.deleteError = nil
 			if err := upgrade(); err != nil {
 				t.Fatal(err)
 			}
@@ -594,55 +591,84 @@ spec:
 	}
 }
 
-// claimableRevisions keeps the revisions of cfg also as the API Secrets of the
-// Secrets driver, so that the recovery can claim an abandoned revision.
-func claimableRevisions(t *testing.T, c *Client, cfg *action.Configuration) *kubefake.Clientset {
-	t.Helper()
-	api := kubefake.NewClientset()
-	history, err := cfg.Releases.History(maintenanceReleaseName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, rel := range history {
-		labels := map[string]string{"owner": "helm", "name": rel.Name, "version": fmt.Sprint(rel.Version), "status": string(rel.Info.Status)}
-		for key, value := range rel.Labels {
-			labels[key] = value
-		}
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("sh.helm.release.v1.%s.v%d", rel.Name, rel.Version),
-			Namespace: maintenanceNamespace, Labels: labels}}
-		if _, err := api.CoreV1().Secrets(maintenanceNamespace).Create(context.Background(), secret, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c.secrets = func(*action.Configuration, string) (typedcore.SecretInterface, error) {
-		return api.CoreV1().Secrets(maintenanceNamespace), nil
-	}
-	// In the Secrets driver, the release and its Secret are one object.
-	api.PrependReactor("update", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
-		secret := action.(ktesting.UpdateAction).GetObject().(*corev1.Secret)
-		var version int
-		if _, err := fmt.Sscanf(secret.Labels["version"], "%d", &version); err != nil {
-			return true, nil, err
-		}
-		rel, err := cfg.Releases.Get(maintenanceReleaseName, version)
-		if err != nil {
-			return true, nil, err
-		}
-		rel.Labels = map[string]string{}
-		for key, value := range secret.Labels {
-			if key != "owner" && key != "name" && key != "version" && key != "status" {
-				rel.Labels[key] = value
-			}
-		}
-		return false, nil, cfg.Releases.Update(rel)
-	})
-	return api
+// releaseSecretView presents the revisions of cfg as the release Secrets of
+// the Secrets driver, with resource versions, for the claim of a settlement.
+// The release and its Secret are one object there, so an update of its labels
+// changes the labels of the release.
+type releaseSecretView struct {
+	typedcore.SecretInterface
+	cfg      *action.Configuration
+	versions map[string]int
+	// read changes a Secret as it is read, for a claim that lands after the
+	// release was read; conflict fails an update.
+	read     func(*corev1.Secret)
+	conflict error
 }
 
-// Two Operator Pods can both find a revision abandoned, for example while
-// leader election is off. Only the one that claims it plans the upgrade and
-// removes objects.
-func TestOrdinaryUpgradeClaimsAnAbandonedRevision(t *testing.T) {
+func claimableRevisions(t *testing.T, c *Client, cfg *action.Configuration) *releaseSecretView {
+	t.Helper()
+	view := &releaseSecretView{cfg: cfg, versions: map[string]int{}}
+	c.secrets = func(*action.Configuration, string) (typedcore.SecretInterface, error) { return view, nil }
+	return view
+}
+
+func (v *releaseSecretView) revision(name string) (*release.Release, error) {
+	var version int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(name, "sh.helm.release.v1."+maintenanceReleaseName+"."), "v%d", &version); err != nil {
+		return nil, err
+	}
+	rel, err := v.cfg.Releases.Get(maintenanceReleaseName, version)
+	if err != nil {
+		return nil, apierrors.NewNotFound(corev1.Resource("secrets"), name)
+	}
+	return rel, nil
+}
+
+func (v *releaseSecretView) Get(_ context.Context, name string, _ metav1.GetOptions) (*corev1.Secret, error) {
+	rel, err := v.revision(name)
+	if err != nil {
+		return nil, err
+	}
+	labels := map[string]string{"owner": "helm", "name": rel.Name, "version": fmt.Sprint(rel.Version), "status": string(rel.Info.Status)}
+	for key, value := range rel.Labels {
+		labels[key] = value
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: maintenanceNamespace, Labels: labels,
+		ResourceVersion: fmt.Sprint(v.versions[name])}}
+	if v.read != nil {
+		v.read(secret)
+	}
+	return secret, nil
+}
+
+func (v *releaseSecretView) Update(_ context.Context, secret *corev1.Secret, _ metav1.UpdateOptions) (*corev1.Secret, error) {
+	if v.conflict != nil {
+		return nil, v.conflict
+	}
+	if secret.ResourceVersion != fmt.Sprint(v.versions[secret.Name]) {
+		return nil, apierrors.NewConflict(corev1.Resource("secrets"), secret.Name, errors.New("stale resource version"))
+	}
+	rel, err := v.revision(secret.Name)
+	if err != nil {
+		return nil, err
+	}
+	rel.Labels = map[string]string{}
+	for key, value := range secret.Labels {
+		if key != "owner" && key != "name" && key != "version" && key != "status" {
+			rel.Labels[key] = value
+		}
+	}
+	if err := v.cfg.Releases.Update(rel); err != nil {
+		return nil, err
+	}
+	v.versions[secret.Name]++
+	return secret, nil
+}
+
+// Two Operator Pods can both settle a release, for example while leader
+// election is off. Only the one that claims the latest revision plans the
+// upgrade and changes objects.
+func TestOrdinaryUpgradeClaimsTheSettlement(t *testing.T) {
 	const added = `
 ---
 apiVersion: apps/v1
@@ -654,17 +680,44 @@ spec:
   replicas: 1
 `
 	third := WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-klmno", UID: "2f8d4c11-6b3e-4a7f-9d21-5c0e8b7a3f44"}
-	for _, test := range []string{"claimed", "claimed by another Operator Pod", "a concurrent claim"} {
-		t.Run(test, func(t *testing.T) {
+	settledBy := func(pod WriterIdentity, revision int) map[string]string {
+		return map[string]string{settlerNamespaceLabel: pod.Namespace, settlerPodLabel: pod.Name, settlerUIDLabel: pod.UID,
+			settlerRevisionLabel: fmt.Sprint(revision)}
+	}
+	for _, test := range []struct {
+		name    string
+		pending bool
+		settler map[string]string
+		// runs keeps the third Pod running.
+		runs    bool
+		claimed bool
+	}{
+		{"an abandoned revision", true, nil, false, true},
+		{"a failed revision", false, nil, false, true},
+		{"a revision that this Pod settles", false, settledBy(testWriter, 2), false, true},
+		{"a revision whose settler ended", false, settledBy(third, 2), false, true},
+		{"the settler labels of an earlier revision", false, settledBy(third, 1), true, true},
+		{"an abandoned revision that another running Pod settles", true, settledBy(third, 2), true, false},
+		{"a failed revision that another running Pod settles", false, settledBy(third, 2), true, false},
+		{"a claim that lands after the read", true, nil, true, false},
+		{"a concurrent claim", false, nil, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			p, cfg, kube, _ := maintenanceFixture(t, false)
 			first, err := cfg.Releases.Last(maintenanceReleaseName)
 			if err != nil {
 				t.Fatal(err)
 			}
-			pending := sandboxReleaseCopy(first)
-			pending.Version, pending.Info.Status, pending.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
-			pending.Manifest += added
-			if err := cfg.Releases.Create(pending); err != nil {
+			unsettled := sandboxReleaseCopy(first)
+			unsettled.Version, unsettled.Info.Status, unsettled.Labels = 2, release.StatusFailed, map[string]string{}
+			if test.pending {
+				unsettled.Info.Status, unsettled.Labels = release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+			}
+			for key, value := range test.settler {
+				unsettled.Labels[key] = value
+			}
+			unsettled.Manifest += added
+			if err := cfg.Releases.Create(unsettled); err != nil {
 				t.Fatal(err)
 			}
 			object := &unstructured.Unstructured{}
@@ -678,45 +731,238 @@ spec:
 			proxy := sandboxTestPath(object)
 			kube.objects[proxy] = object
 			c := &Client{}
-			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
-			api := claimableRevisions(t, c, cfg)
-			secrets := api.CoreV1().Secrets(maintenanceNamespace)
-			key := "sh.helm.release.v1." + maintenanceReleaseName + ".v2"
-			switch test {
-			case "claimed by another Operator Pod":
-				// The other claim lands after this Pod read the revision.
-				secret, err := secrets.Get(context.Background(), key, metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
+			c.SetWriter(testWriter, func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+				switch {
+				case namespace == otherWriter.Namespace && name == otherWriter.Name, namespace == third.Namespace && name == third.Name && !test.runs:
+					return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)
+				case namespace == third.Namespace && name == third.Name:
+					return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(third.UID)},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning}}, nil
 				}
-				for label, value := range writerLabels(third, 2) {
-					secret.Labels[label] = value
-				}
-				if err := api.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, maintenanceNamespace); err != nil {
-					t.Fatal(err)
+				return nil, fmt.Errorf("unexpected Pod read %s/%s", namespace, name)
+			})
+			secrets := claimableRevisions(t, c, cfg)
+			switch test.name {
+			case "a claim that lands after the read":
+				secrets.read = func(secret *corev1.Secret) {
+					for key, value := range settledBy(third, 2) {
+						secret.Labels[key] = value
+					}
 				}
 			case "a concurrent claim":
-				api.PrependReactor("update", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
-					return true, nil, apierrors.NewConflict(corev1.Resource("secrets"), key, errors.New("synthetic concurrent claim"))
-				})
+				secrets.conflict = apierrors.NewConflict(corev1.Resource("secrets"), "release", errors.New("synthetic concurrent claim"))
 			}
 			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
-			held, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
+			settled, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
 			if getErr != nil {
 				t.Fatal(getErr)
 			}
-			if test == "claimed" {
-				secret, readErr := secrets.Get(context.Background(), key, metav1.GetOptions{})
-				if err != nil || readErr != nil || secret.Labels[writerUIDLabel] != testWriter.UID || secret.Labels[writerRevisionLabel] != "2" ||
-					kube.objects[proxy] != nil || held.Info.Status.IsPending() {
-					t.Fatalf("the claimed revision was not recovered: %v %v", err, readErr)
+			if test.claimed {
+				if err != nil || settled.Labels[settlerUIDLabel] != testWriter.UID || settled.Labels[settlerRevisionLabel] != "2" ||
+					kube.objects[proxy] != nil || settled.Info.Status.IsPending() {
+					t.Fatalf("the claimed revision was not settled: %v %v", err, settled.Labels)
 				}
 				return
 			}
-			if err == nil || len(kube.removed) != 0 || kube.objects[proxy] == nil || !held.Info.Status.IsPending() {
-				t.Fatalf("a revision that this Pod did not claim was recovered: %v, removed %v", err, kube.removed)
+			if err == nil || len(kube.removed) != 0 || kube.objects[proxy] == nil || settled.Info.Status.IsPending() != test.pending ||
+				settled.Labels[settlerUIDLabel] == testWriter.UID {
+				t.Fatalf("a revision that this Pod did not claim was settled: %v, removed %v", err, kube.removed)
 			}
 		})
+	}
+}
+
+// An interrupted upgrade enabled the Copilot proxy. A retry that keeps the
+// proxy fails at its pre-upgrade hook, and the next retry disables the proxy:
+// neither the last deployed revision nor the new one contains it.
+func TestOrdinaryUpgradeSettlesARetryThatFailed(t *testing.T) {
+	const proxyTemplate = `{{- if .Values.proxy }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+{{- end }}
+`
+	const added = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	// The pre-upgrade hook of this chart fails.
+	p, cfg, kube, _ := maintenanceFixture(t, true)
+	p.chart.Templates = append(p.chart.Templates, &chart.File{Name: "templates/proxy.yaml", Data: []byte(proxyTemplate)})
+	first, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned := sandboxReleaseCopy(first)
+	abandoned.Version, abandoned.Info.Status, abandoned.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+	abandoned.Manifest += added
+	if err := cfg.Releases.Create(abandoned); err != nil {
+		t.Fatal(err)
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("apps/v1")
+	object.SetKind("Deployment")
+	object.SetName("copilot-proxy")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-copilot-proxy")
+	proxy := sandboxTestPath(object)
+	kube.objects[proxy] = object
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	upgrade := func() error {
+		return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	}
+	statuses := func() map[int]release.Status {
+		t.Helper()
+		history, err := cfg.Releases.History(maintenanceReleaseName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := map[int]release.Status{}
+		for _, rel := range history {
+			result[rel.Version] = rel.Info.Status
+		}
+		return result
+	}
+	p.Values["proxy"] = true
+	if err := upgrade(); err == nil || kube.objects[proxy] == nil || len(kube.removed) != 0 {
+		t.Fatalf("the retry that keeps the proxy did not fail at its hook, or removed the proxy: %v, removed %v", err, kube.removed)
+	}
+	if got := statuses(); got[2] != release.StatusFailed || got[3] != release.StatusFailed {
+		t.Fatalf("revisions %v, want the abandoned and the retry failed", got)
+	}
+	delete(p.Values, "proxy")
+	if err := upgrade(); err == nil {
+		t.Fatal("the hooks of the next retry did not fail")
+	}
+	if kube.objects[proxy] != nil || !slices.Equal(kube.removed, []string{proxy}) {
+		t.Fatalf("the proxy of the abandoned revision outlived a failed retry: removed %v", kube.removed)
+	}
+}
+
+// Revisions that were written without the settlement, for example by an
+// earlier Operator: the first failed revision enabled the Copilot proxy, which
+// the second one lacks, and the second one added a key to the runtime
+// ConfigMap. Neither the last deployed revision nor the new one contains them.
+func TestOrdinaryUpgradeSettlesEveryRevisionAfterTheDeployedOne(t *testing.T) {
+	const added = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxied := sandboxReleaseCopy(deployed)
+	proxied.Version, proxied.Info.Status = 2, release.StatusFailed
+	proxied.Manifest += added
+	retry := sandboxReleaseCopy(deployed)
+	retry.Version, retry.Info.Status = 3, release.StatusFailed
+	if !strings.Contains(retry.Manifest, `  message: "original"`) {
+		t.Fatal("the deployed manifest has no message")
+	}
+	retry.Manifest = strings.Replace(retry.Manifest, `  message: "original"`, "  message: \"retry\"\n  extra: \"from-the-retry\"", 1)
+	for _, rel := range []*release.Release{proxied, retry} {
+		if err := cfg.Releases.Create(rel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("apps/v1")
+	object.SetKind("Deployment")
+	object.SetName("copilot-proxy")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-copilot-proxy")
+	proxy := sandboxTestPath(object)
+	kube.objects[proxy] = object
+	config := &unstructured.Unstructured{}
+	config.SetAPIVersion("v1")
+	config.SetKind("ConfigMap")
+	config.SetName("runtime-config")
+	config.SetNamespace(maintenanceNamespace)
+	configPath := sandboxTestPath(config)
+	if kube.objects[configPath] == nil {
+		t.Fatal("the fixture did not install the runtime ConfigMap")
+	}
+	kube.objects[configPath].Object["data"] = map[string]any{"message": "retry", "extra": "from-the-retry"}
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	if err := c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if kube.objects[proxy] != nil || !slices.Equal(kube.removed, []string{proxy}) {
+		t.Fatalf("the proxy of an earlier failed revision outlived the upgrade: removed %v", kube.removed)
+	}
+	patched := kube.patched[configPath]
+	if patched == nil {
+		t.Fatal("the ConfigMap kept the data of the last failed revision")
+	}
+	if data, _, _ := unstructured.NestedStringMap(patched.Object, "data"); data["message"] != "desired" || data["extra"] != "" {
+		t.Fatalf("the ConfigMap kept the data of the last failed revision: %v", data)
+	}
+	latest, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil || latest.Version != 4 || latest.Info.Status != release.StatusDeployed {
+		t.Fatal("the upgrade did not deploy after the failed revisions", err)
+	}
+}
+
+// A revision that a running writer is still applying is not settled: Helm
+// refuses the upgrade until it ends.
+func TestOrdinaryUpgradeDoesNotSettleUnderAPendingRevision(t *testing.T) {
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	first, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := sandboxReleaseCopy(first)
+	failed.Version, failed.Info.Status = 2, release.StatusFailed
+	failed.Manifest += "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: failed-config\n  namespace: cetirun-example\n"
+	pending := sandboxReleaseCopy(failed)
+	pending.Version, pending.Info.Status, pending.Labels = 3, release.StatusPendingUpgrade, writerLabels(otherWriter, 3)
+	for _, rel := range []*release.Release{failed, pending} {
+		if err := cfg.Releases.Create(rel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("v1")
+	object.SetKind("ConfigMap")
+	object.SetName("failed-config")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-failed-config")
+	kube.objects[sandboxTestPath(object)] = object
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(runningWriter(), nil))
+	claimableRevisions(t, c, cfg)
+	err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	latest, getErr := cfg.Releases.Last(maintenanceReleaseName)
+	if err == nil || getErr != nil || latest.Version != 3 || !latest.Info.Status.IsPending() || len(kube.removed) != 0 || latest.Labels[settlerUIDLabel] != "" {
+		t.Fatalf("the Operator settled a release whose writer still runs: %v, removed %v", err, kube.removed)
 	}
 }
 

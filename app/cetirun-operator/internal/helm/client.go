@@ -385,19 +385,32 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 
 	if exists {
 		// An Agent's ordinary upgrade starts again from a revision whose
-		// writer ended while it was pending. It reads that revision as failed,
-		// removes the objects that only that revision created, and then marks
-		// it failed.
+		// writer ended while it was pending, which it reads as failed. After
+		// revisions that failed, it first settles their objects, and it marks
+		// an abandoned revision failed only afterwards.
+		ordinary := prepared.maintenance == nil && prepared.sandboxReconcile == nil
 		var abandoned *release.Release
-		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
+		if ordinary {
 			abandoned = c.abandonedRevision(ctx, cfg, releaseName)
 		}
 		view := cfg
 		if abandoned != nil {
-			if err := c.claimAbandonedRevision(ctx, cfg, namespace, abandoned); err != nil {
+			view = heldRevisionView(cfg, abandoned.Version)
+		}
+		var unsettled []*release.Release
+		if ordinary && c.writer.valid() {
+			if unsettled, err = unsettledRevisions(view, releaseName); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
-			view = heldRevisionView(cfg, abandoned.Version)
+		}
+		if len(unsettled) > 0 {
+			latest := abandoned
+			if latest == nil {
+				latest = unsettled[len(unsettled)-1]
+			}
+			if err := c.claimSettlement(ctx, cfg, namespace, latest); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
 		}
 		previous, err := view.Releases.Deployed(releaseName)
 		if err != nil {
@@ -417,10 +430,12 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		if pullOnly && prepared.sandboxReconcile == nil {
 			ensureObject(values, "runtime")["preserveRunningPod"] = true
 		}
-		if abandoned != nil {
-			if err := settleAbandonedRevision(ctx, view, namespace, releaseName, abandoned, chrt, values); err != nil {
+		if len(unsettled) > 0 {
+			if err := settleRevisions(ctx, view, namespace, releaseName, unsettled, chrt, values); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
+		}
+		if abandoned != nil {
 			if err := markRevisionFailed(cfg, abandoned, "The writer of this revision ended; the CetiRun Operator marked it failed"); err != nil {
 				return err
 			}

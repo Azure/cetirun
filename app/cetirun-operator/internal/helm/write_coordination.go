@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,16 @@ const (
 	writerPodLabel       = "cetirun.microsoft.com/helm-writer-pod"
 	writerUIDLabel       = "cetirun.microsoft.com/helm-writer-uid"
 	writerRevisionLabel  = "cetirun.microsoft.com/helm-writer-revision"
+)
+
+// The Operator Pod that settles the release from its latest revision labels
+// that revision with its identity and, as the writer does, the number of the
+// revision.
+const (
+	settlerNamespaceLabel = "cetirun.microsoft.com/helm-settler-namespace"
+	settlerPodLabel       = "cetirun.microsoft.com/helm-settler-pod"
+	settlerUIDLabel       = "cetirun.microsoft.com/helm-settler-uid"
+	settlerRevisionLabel  = "cetirun.microsoft.com/helm-settler-revision"
 )
 
 // WriterIdentity names the Operator Pod that writes Helm revisions.
@@ -82,20 +93,23 @@ func (c *Client) writerEnded(ctx context.Context, rel *release.Release) bool {
 	if !writer.valid() || rel.Labels[writerRevisionLabel] != strconv.Itoa(rel.Version) {
 		return false
 	}
-	if writer == c.writer {
-		return true
-	}
+	return writer == c.writer || c.podGone(ctx, writer)
+}
+
+// podGone reports an Operator Pod that no longer exists, was replaced by
+// another Pod of its name, or has terminated.
+func (c *Client) podGone(ctx context.Context, pod WriterIdentity) bool {
 	if c.pods == nil {
 		return false
 	}
-	pod, err := c.pods(ctx, writer.Namespace, writer.Name)
+	current, err := c.pods(ctx, pod.Namespace, pod.Name)
 	if apierrors.IsNotFound(err) {
 		return true
 	}
-	if err != nil || pod == nil {
+	if err != nil || current == nil {
 		return false
 	}
-	return string(pod.UID) != writer.UID || podEnded(pod)
+	return string(current.UID) != pod.UID || podEnded(current)
 }
 
 // podEnded reports a Pod whose containers have all terminated for good. A lost
@@ -115,7 +129,7 @@ func podEnded(pod *corev1.Pod) bool {
 
 // abandonedRevision returns the latest revision when it is pending and its
 // writer has ended, so that the next upgrade can start from it. Only a Pod that
-// can claim the revision recovers it. The caller holds the writer lock of the
+// can claim the settlement recovers it. The caller holds the writer lock of the
 // release in this process.
 func (c *Client) abandonedRevision(ctx context.Context, cfg *action.Configuration, name string) *release.Release {
 	if !c.writer.valid() {
@@ -128,20 +142,56 @@ func (c *Client) abandonedRevision(ctx context.Context, cfg *action.Configuratio
 	return last
 }
 
-// claimAbandonedRevision makes this Pod the writer of an abandoned revision
-// before the recovery changes anything. It relabels the release Secret of the
-// revision with an update that is conditional on the version of the Secret that
-// still shows the revision as it was read. Another Operator Pod that also found
-// the revision abandoned, for example while leader election is off, fails to
-// claim it and then finds this Pod as its running writer, so only one of them
-// plans the upgrade and removes objects.
-func (c *Client) claimAbandonedRevision(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
-	writerLabels := []string{writerNamespaceLabel, writerPodLabel, writerUIDLabel, writerRevisionLabel}
-	claim := map[string]string{writerNamespaceLabel: c.writer.Namespace, writerPodLabel: c.writer.Name, writerUIDLabel: c.writer.UID,
-		writerRevisionLabel: strconv.Itoa(rel.Version)}
-	if claimedBy(rel.Labels, claim, writerLabels) {
-		// This Pod already is the writer of the revision.
-		return nil
+// unsettledRevisions returns the revisions after the last deployed one, oldest
+// first, when the latest of them, as view reads it, failed. Helm compares only
+// the last deployed revision, or without one the latest, with the next
+// revision, so objects and fields that these revisions changed can stay live
+// although no revision that Helm compares contains them.
+func unsettledRevisions(view *action.Configuration, name string) ([]*release.Release, error) {
+	history, err := view.Releases.History(name)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(history, func(a, b *release.Release) int { return a.Version - b.Version })
+	deployed := 0
+	for _, rel := range history {
+		if rel.Info != nil && rel.Info.Status == release.StatusDeployed {
+			deployed = rel.Version
+		}
+	}
+	var unsettled []*release.Release
+	for _, rel := range history {
+		if rel.Version > deployed {
+			unsettled = append(unsettled, rel)
+		}
+	}
+	if len(unsettled) == 0 || unsettled[len(unsettled)-1].Info == nil || unsettled[len(unsettled)-1].Info.Status != release.StatusFailed {
+		return nil, nil
+	}
+	return unsettled, nil
+}
+
+func settlerOf(rel *release.Release) (WriterIdentity, bool) {
+	settler := WriterIdentity{Namespace: rel.Labels[settlerNamespaceLabel], Name: rel.Labels[settlerPodLabel], UID: rel.Labels[settlerUIDLabel]}
+	return settler, settler.valid() && rel.Labels[settlerRevisionLabel] == strconv.Itoa(rel.Version)
+}
+
+// claimSettlement makes this Pod the only one that settles the release from
+// its latest revision, before it plans the upgrade or changes objects. It
+// labels the release Secret of that revision with an update that is
+// conditional on the version of the Secret that still shows the revision as it
+// was read. Another Operator Pod that also settles the release, for example
+// while leader election is off, fails to claim it, or finds this Pod settling
+// it while that Pod runs, so only one of them plans the upgrade and changes
+// objects.
+func (c *Client) claimSettlement(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
+	if settler, ok := settlerOf(rel); ok {
+		if settler == c.writer {
+			return nil
+		}
+		if !c.podGone(ctx, settler) {
+			return fmt.Errorf("the Operator Pod %s/%s settles the Helm revision %d", settler.Namespace, settler.Name, rel.Version)
+		}
 	}
 	secrets, err := c.releaseSecrets(cfg, namespace)
 	if err != nil {
@@ -149,21 +199,24 @@ func (c *Client) claimAbandonedRevision(ctx context.Context, cfg *action.Configu
 	}
 	secret, err := secrets.Get(ctx, fmt.Sprintf("%s.%s.v%d", storage.HelmStorageType, rel.Name, rel.Version), metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("read the abandoned Helm revision %d: %w", rel.Version, err)
+		return fmt.Errorf("read the Helm revision %d: %w", rel.Version, err)
 	}
 	current := secret.Labels
 	if current["owner"] != "helm" || current["name"] != rel.Name || current["version"] != strconv.Itoa(rel.Version) || current["status"] != string(rel.Info.Status) {
-		return fmt.Errorf("the abandoned Helm revision %d changed", rel.Version)
+		return fmt.Errorf("the Helm revision %d changed", rel.Version)
 	}
-	for _, label := range append(writerLabels, completedRevisionLabel) {
+	for _, label := range []string{settlerNamespaceLabel, settlerPodLabel, settlerUIDLabel, settlerRevisionLabel,
+		writerNamespaceLabel, writerPodLabel, writerUIDLabel, writerRevisionLabel, completedRevisionLabel} {
 		if current[label] != rel.Labels[label] {
-			return fmt.Errorf("the abandoned Helm revision %d changed", rel.Version)
+			return fmt.Errorf("the Helm revision %d changed", rel.Version)
 		}
 	}
+	claim := map[string]string{settlerNamespaceLabel: c.writer.Namespace, settlerPodLabel: c.writer.Name, settlerUIDLabel: c.writer.UID,
+		settlerRevisionLabel: strconv.Itoa(rel.Version)}
 	claimed := secret.DeepCopy()
 	maps.Copy(claimed.Labels, claim)
 	if _, err := secrets.Update(ctx, claimed, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("claim the abandoned Helm revision %d: %w", rel.Version, err)
+		return fmt.Errorf("claim the Helm revision %d: %w", rel.Version, err)
 	}
 	rel.Labels = maps.Clone(rel.Labels)
 	if rel.Labels == nil {
@@ -171,15 +224,6 @@ func (c *Client) claimAbandonedRevision(ctx context.Context, cfg *action.Configu
 	}
 	maps.Copy(rel.Labels, claim)
 	return nil
-}
-
-func claimedBy(labels, claim map[string]string, keys []string) bool {
-	for _, key := range keys {
-		if labels[key] != claim[key] {
-			return false
-		}
-	}
-	return true
 }
 
 func (c *Client) releaseSecrets(cfg *action.Configuration, namespace string) (typedcore.SecretInterface, error) {
@@ -217,56 +261,67 @@ func markRevisionFailed(cfg *action.Configuration, rel *release.Release, descrip
 	return nil
 }
 
-// settleAbandonedRevision brings the objects of an abandoned revision to the
-// planned revision. Helm compares the last deployed revision with the new
-// one, so it would leave an object that only the abandoned revision created,
-// for example the Copilot proxy of an interrupted upgrade that enabled it, and
-// a field that the abandoned revision changed or added where the deployed and
-// the planned revision agree: for a custom resource such as the Istio Sidecar
-// Helm does not read the live object at all. Helm also only logs a deletion
-// that fails, also when it compares the abandoned revision itself because none
-// was deployed. So the recovery removes every object of the abandoned revision
-// that the plan lacks, and patches every object that both contain where the
-// abandoned revision differs from the baseline of the upgrade, as an upgrade
-// from the abandoned revision would. The caller plans in view, which reads the
-// abandoned revision as failed, and marks the revision failed only afterwards:
-// until then the pending revision keeps the inventory, Helm creates no other
-// revision that could prune it, and the next write retries. Only an object
-// that carries the ownership of this release is changed, conditional on its
-// version, and only one without a keep policy is removed.
-func settleAbandonedRevision(ctx context.Context, view *action.Configuration, namespace, name string, abandoned *release.Release,
+// settleRevisions brings the objects of the unsettled revisions to the planned
+// revision, as an upgrade from the latest of them would. Helm compares the last
+// deployed revision with the new one, so it would leave an object that only an
+// unsettled revision created, for example the Copilot proxy of an interrupted
+// upgrade that enabled it, and a field that such a revision changed or added
+// where the deployed and the planned revision agree: for a custom resource
+// such as the Istio Sidecar, Helm does not read the live object at all. Helm
+// also only logs a deletion that fails, also when it compares the latest
+// revision because none was deployed. So the Operator removes every object of
+// these revisions that the plan lacks, and patches every object that the plan
+// keeps where their newest version differs from the baseline of the upgrade.
+// It settles before Helm creates the next revision. An object that the plan
+// keeps is therefore in that revision too, if the upgrade fails, and the next
+// write settles it again; the unsettled revisions keep that obligation until a
+// revision is deployed, and history pruning cannot drop it. Until the removal
+// succeeds, an abandoned revision stays pending. Only an object that carries
+// the ownership of this release is changed, conditional on its version, and
+// only one without a keep policy is removed.
+func settleRevisions(ctx context.Context, view *action.Configuration, namespace, name string, unsettled []*release.Release,
 	chrt *chart.Chart, values map[string]any,
 ) error {
+	latest := unsettled[len(unsettled)-1]
 	plan := action.NewUpgrade(view)
 	plan.Namespace, plan.ReuseValues, plan.DisableHooks = namespace, false, true
 	plan.DryRun, plan.DryRunOption = true, "client"
 	planned, err := plan.RunWithContext(ctx, name, chrt, values)
 	if err != nil {
-		return fmt.Errorf("plan the upgrade after the abandoned Helm revision %d: %w", abandoned.Version, err)
+		return fmt.Errorf("plan the upgrade after the Helm revision %d: %w", latest.Version, err)
 	}
-	created, err := view.KubeClient.Build(bytes.NewBufferString(abandoned.Manifest), false)
-	if err != nil {
-		return err
+	// The newest version of each object of the unsettled revisions.
+	var created kube.ResourceList
+	for i := len(unsettled) - 1; i >= 0; i-- {
+		objects, err := view.KubeClient.Build(bytes.NewBufferString(unsettled[i].Manifest), false)
+		if err != nil {
+			return err
+		}
+		for _, info := range objects {
+			if created.Get(info) == nil {
+				created.Append(info)
+			}
+		}
 	}
 	next, err := view.KubeClient.Build(bytes.NewBufferString(planned.Manifest), false)
 	if err != nil {
 		return err
 	}
 	for _, info := range created.Difference(next) {
-		if err := removeAbandonedObject(info, namespace, name); err != nil {
-			return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, abandoned.Version, err)
+		if err := removeUnsettledObject(info, namespace, name); err != nil {
+			return fmt.Errorf("remove %s %s after the Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, latest.Version, err)
 		}
 	}
-	deployed, err := view.Releases.Deployed(name)
+	// The baseline of the upgrade: the last deployed revision, or without one
+	// the latest revision.
+	compared, err := view.Releases.Deployed(name)
 	if errors.Is(err, driver.ErrNoDeployedReleases) {
-		// Without a deployed revision, the upgrade compares the abandoned
-		// revision itself with the new one.
-		return nil
+		compared, err = latest, nil
 	}
 	if err != nil {
 		return err
 	}
-	baseline, err := view.KubeClient.Build(bytes.NewBufferString(deployed.Manifest), false)
+	baseline, err := view.KubeClient.Build(bytes.NewBufferString(compared.Manifest), false)
 	if err != nil {
 		return err
 	}
@@ -275,8 +330,8 @@ func settleAbandonedRevision(ctx context.Context, view *action.Configuration, na
 		if old == nil {
 			continue
 		}
-		// Helm compares an object that the deployed revision lacks with its
-		// planned version.
+		// Helm compares an object that the baseline lacks with its planned
+		// version.
 		base := baseline.Get(target)
 		if base == nil {
 			base = target
@@ -284,18 +339,18 @@ func settleAbandonedRevision(ctx context.Context, view *action.Configuration, na
 		if sameJSON(old.Object, base.Object) {
 			continue
 		}
-		if err := patchAbandonedObject(target, old, namespace, name); err != nil {
-			return fmt.Errorf("patch %s %s of the abandoned Helm revision %d: %w", target.Mapping.GroupVersionKind.Kind, target.Name, abandoned.Version, err)
+		if err := patchUnsettledObject(target, old, namespace, name); err != nil {
+			return fmt.Errorf("patch %s %s after the Helm revision %d: %w", target.Mapping.GroupVersionKind.Kind, target.Name, latest.Version, err)
 		}
 	}
 	return nil
 }
 
-// patchAbandonedObject applies the patch of an upgrade from the abandoned
+// patchUnsettledObject applies the patch of an upgrade from the unsettled
 // version of an object to its planned version, as a three-way merge with the
 // live object: a JSON merge patch for a custom resource, as kubectl apply
 // computes it, and the strategic merge patch of Helm for other kinds.
-func patchAbandonedObject(target, abandoned *resource.Info, namespace, name string) error {
+func patchUnsettledObject(target, unsettled *resource.Info, namespace, name string) error {
 	helper := resource.NewHelper(target.Client, target.Mapping)
 	live, err := helper.Get(target.Namespace, target.Name)
 	if apierrors.IsNotFound(err) {
@@ -313,7 +368,7 @@ func patchAbandonedObject(target, abandoned *resource.Info, namespace, name stri
 	if annotations["meta.helm.sh/release-name"] != name || annotations["meta.helm.sh/release-namespace"] != namespace || object.GetDeletionTimestamp() != nil {
 		return nil
 	}
-	original, err := json.Marshal(abandoned.Object)
+	original, err := json.Marshal(unsettled.Object)
 	if err != nil {
 		return err
 	}
@@ -365,7 +420,7 @@ func patchAbandonedObject(target, abandoned *resource.Info, namespace, name stri
 	return err
 }
 
-func removeAbandonedObject(info *resource.Info, namespace, name string) error {
+func removeUnsettledObject(info *resource.Info, namespace, name string) error {
 	helper := resource.NewHelper(info.Client, info.Mapping)
 	live, err := helper.Get(info.Namespace, info.Name)
 	if apierrors.IsNotFound(err) {
