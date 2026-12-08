@@ -3901,11 +3901,13 @@ class GuardTest(unittest.TestCase):
                 self.assertIs(self.module.exercise_websocket_turns(), False)
         self.with_responses_websocket()
         self.assertIs(self.module.exercise_websocket_turns(), True)
-        # Nor a guard that judges a turn without the rule of the sampling, or of a model that does not reason.
-        for rule in ("strip_sampling", "strip_refused_reasoning"):
+        # Nor a guard that judges a turn without the rule of the sampling, or of a model that does not reason, or
+        # without the effort that the deployment takes (second review of #752: gpt-5 got none).
+        for rule in ("strip_sampling", "strip_refused_reasoning", "send_taken_effort"):
             with self.subTest(rule=rule):
                 judged = getattr(self.module, rule)
-                setattr(self.module, rule, lambda *args, **kwargs: [])
+                setattr(self.module, rule, (lambda *args, **kwargs: ([], None)) if rule == "send_taken_effort"
+                        else (lambda *args, **kwargs: []))
                 try:
                     self.assertIs(self.module.exercise_websocket_turns(), False)
                 finally:
@@ -5841,6 +5843,14 @@ class GuardTest(unittest.TestCase):
         self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
                                   lambda *args, reasoning_effort=None, **kwargs: reasoning_effort not in (None, "none")
                                   and bridge(*args, reasoning_effort=reasoning_effort, **kwargs))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", bridge)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # First review of #752: nor one that sends no call to Azure's gpt-6-sol through its Responses API: the guard
+        # would remove max, which that API takes, from such a call with a function tool.
+        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
+                                  lambda model, *args, **kwargs: not model.startswith("azure/")
+                                  and bridge(model, *args, **kwargs))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", bridge)
         self.assertIs(self.module.exercise_reasoning_rules(), True)
