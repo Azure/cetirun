@@ -1402,55 +1402,86 @@ func (r *AgentReconciler) maintenanceApplied(ctx context.Context, rel *release.R
 		return false, err
 	}
 	for i := range objects {
-		want := &objects[i]
-		// Native credentials are validated by their capability owners. Neither
-		// their plaintext nor the Helm Secret payload enters the checkpoint.
-		if want.GetKind() == "Secret" {
-			continue
-		}
-		if typed, err := r.Scheme.New(want.GroupVersionKind()); err == nil {
-			// Typed serialization normalizes quantities (8000m == 8) and
-			// omitted zero values just as the API does, without discarding fields.
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
-				return false, fmt.Errorf("maintenance desired object cannot be decoded")
-			}
-			normalized, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
-			if err != nil {
-				return false, err
-			}
-			want.Object = normalized
-		}
-		actual := &unstructured.Unstructured{}
-		actual.SetGroupVersionKind(want.GroupVersionKind())
-		if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), actual); err != nil {
+		if applied, err := r.maintenanceObjectApplied(ctx, &objects[i], target); err != nil || !applied {
 			return false, err
-		}
-		ref, _ := maintenanceResource(target, want)
-		if !identityMatches(ref.ObjectIdentity, actual) {
-			return false, fmt.Errorf("Helm maintenance object identity changed during readback")
-		}
-		// Compare declarative fields, allowing API defaults. Server status and
-		// unrelated metadata remain owned by their existing writers.
-		for key, value := range want.Object {
-			if key == "metadata" || key == "status" || key == "apiVersion" || key == "kind" {
-				continue
-			}
-			if !equality.Semantic.DeepDerivative(value, actual.Object[key]) {
-				return false, nil
-			}
-		}
-		for key, value := range want.GetLabels() {
-			if actual.GetLabels()[key] != value {
-				return false, nil
-			}
-		}
-		for key, value := range want.GetAnnotations() {
-			if actual.GetAnnotations()[key] != value {
-				return false, nil
-			}
 		}
 	}
 	return maintenanceWritersStopped(ctx, r.customReader(), target.Namespace.Name)
+}
+
+// maintenanceObjectApplied compares an object of a release with its live
+// object, as the readback of the restoration does.
+func (r *AgentReconciler) maintenanceObjectApplied(ctx context.Context, want *unstructured.Unstructured, target cetiadmin.TargetIdentity) (bool, error) {
+	// Native credentials are validated by their capability owners. Neither
+	// their plaintext nor the Helm Secret payload enters the checkpoint.
+	if want.GetKind() == "Secret" {
+		return true, nil
+	}
+	if typed, err := r.Scheme.New(want.GroupVersionKind()); err == nil {
+		// Typed serialization normalizes quantities (8000m == 8) and
+		// omitted zero values just as the API does, without discarding fields.
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
+			return false, fmt.Errorf("maintenance desired object cannot be decoded")
+		}
+		normalized, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+		if err != nil {
+			return false, err
+		}
+		want.Object = normalized
+	}
+	actual := &unstructured.Unstructured{}
+	actual.SetGroupVersionKind(want.GroupVersionKind())
+	if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), actual); err != nil {
+		return false, err
+	}
+	ref, _ := maintenanceResource(target, want)
+	if !identityMatches(ref.ObjectIdentity, actual) {
+		return false, fmt.Errorf("Helm maintenance object identity changed during readback")
+	}
+	// Compare declarative fields, allowing API defaults. Server status and
+	// unrelated metadata remain owned by their existing writers.
+	for key, value := range want.Object {
+		if key == "metadata" || key == "status" || key == "apiVersion" || key == "kind" {
+			continue
+		}
+		if !equality.Semantic.DeepDerivative(value, actual.Object[key]) {
+			return false, nil
+		}
+	}
+	for key, value := range want.GetLabels() {
+		if actual.GetLabels()[key] != value {
+			return false, nil
+		}
+	}
+	for key, value := range want.GetAnnotations() {
+		if actual.GetAnnotations()[key] != value {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// maintenanceUnwrittenObjects checks before Held that the objects that the
+// restoration keeps as they are already match the planned release: the
+// restoration writes only workloads, ConfigMaps, and Services, and its readback
+// compares the other objects too.
+func (r *AgentReconciler) maintenanceUnwrittenObjects(ctx context.Context, manifest string, target cetiadmin.TargetIdentity) error {
+	objects, err := maintenanceManifest(manifest, target.Namespace.Name)
+	if err != nil {
+		return err
+	}
+	for i := range objects {
+		object := &objects[i]
+		if helm.MaintenanceWrites(object.GetAPIVersion(), object.GetKind()) {
+			continue
+		}
+		if applied, err := r.maintenanceObjectApplied(ctx, object, target); err != nil {
+			return err
+		} else if !applied {
+			return fmt.Errorf("the live %s %s differs from the planned release, which the restoration does not write", object.GetKind(), object.GetName())
+		}
+	}
+	return nil
 }
 
 func (r *AgentReconciler) resumeHelmMaintenance(ctx context.Context, agent *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, backend helmMaintenanceClient) (ctrl.Result, bool, error) {
@@ -1559,7 +1590,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 // helmMaintenancePlanner plans the restoration of a handoff before Held.
 type helmMaintenancePlanner interface {
 	PrepareHeld(string, map[string]any, string, int) (*helm.PreparedRelease, error)
-	MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) error
+	MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) (string, error)
 }
 
 // maintenanceRestorationPlan prepares, before Held, the stopped release that
@@ -1580,7 +1611,11 @@ func (r *AgentReconciler) maintenanceRestorationPlan(ctx context.Context, agent 
 	if err != nil {
 		return "MaintenanceConfigurationUnavailable", err
 	}
-	if err := planner.MaintenancePreflight(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, revision); err != nil {
+	manifest, err := planner.MaintenancePreflight(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, revision)
+	if err != nil {
+		return "MaintenanceRestorationIncompatible", err
+	}
+	if err := r.maintenanceUnwrittenObjects(ctx, manifest, record.Target); err != nil {
 		return "MaintenanceRestorationIncompatible", err
 	}
 	return "", nil

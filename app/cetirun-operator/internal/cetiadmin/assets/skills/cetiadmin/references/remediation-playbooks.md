@@ -155,10 +155,12 @@ Before it grants `Held`, the Operator prepares that stopped release from the
 current Agent intent and platform settings, plans it against the held revision
 as the restoration will once that revision is marked `failed`, and runs the
 checks of the restoration: the objects and hooks of the release, the fields
-that it may change, and the live objects that it binds. If the restoration
-could not release the handoff, the request stays `Blocked` before `Held`, for
-example with `MaintenanceRestorationIncompatible`, `MaintenanceManifestUnbound`,
-or `MaintenanceConfigurationUnavailable`. Withdraw it as described above. The
+that it may change, the live objects that it binds, and the live state of the
+objects that it does not write, such as NetworkPolicies, which must already
+match the release. If the restoration could not release the handoff, the
+request stays `Blocked` before `Held`, for example with
+`MaintenanceRestorationIncompatible`, `MaintenanceManifestUnbound`, or
+`MaintenanceConfigurationUnavailable`. Withdraw it as described above. The
 Operator marks a pending revision `failed` in the next ordinary upgrade of the
 Agent once the Operator Pod that wrote it has ended. Report anything else to an
 administrator.

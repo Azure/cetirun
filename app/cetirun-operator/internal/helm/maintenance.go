@@ -310,9 +310,9 @@ var errMaintenancePreflightWrite = errors.New("the maintenance preflight writes 
 // can still be withdrawn, that the restoration can apply the prepared stopped
 // release later. It runs the planning and the checks of
 // InstallOrUpgradeMaintenance against the held revision, which it reads as the
-// failed revision that the repair of a pending revision leaves. It writes
-// nothing.
-func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) error {
+// failed revision that the repair of a pending revision leaves, and returns
+// the planned manifest. It writes nothing.
+func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) (string, error) {
 	return maintenancePreflight(ctx, namespace, name, prepared, heldRevision, func(ctx context.Context, namespace string) (*action.Configuration, error) {
 		return maintenanceActionConfig(ctx, namespace, func(context.Context) error { return errMaintenancePreflightWrite })
 	})
@@ -320,25 +320,27 @@ func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name strin
 
 func maintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int,
 	configure func(context.Context, string) (*action.Configuration, error),
-) error {
+) (string, error) {
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
-		return err
+		return "", err
 	}
 	if !maintenancePreparationBound(namespace, name, prepared, heldRevision) {
-		return configurationError(fmt.Errorf("the maintenance preflight requires a bound ordinary zero-replica preparation and a held revision"))
+		return "", configurationError(fmt.Errorf("the maintenance preflight requires a bound ordinary zero-replica preparation and a held revision"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
 	cfg, err := configure(ctx, namespace)
 	if err != nil {
-		return err
+		return "", err
 	}
 	planned := heldRevisionView(cfg, heldRevision)
 	copy := *prepared
 	mode := &maintenanceMode{ctx: ctx, guard: func(context.Context) error { return nil }, source: prepared, input: prepared.inputDigest(),
 		namespace: namespace, name: name, revision: heldRevision}
-	_, err = mode.prepare(planned, &copy)
-	return err
+	if _, err := mode.prepare(planned, &copy); err != nil {
+		return "", err
+	}
+	return mode.manifest, nil
 }
 
 // heldRevisionView reads a pending revision of the given version as the failed
@@ -428,6 +430,7 @@ type maintenanceMode struct {
 	objects                map[string]*unstructured.Unstructured
 	mutable                map[string]bool
 	hooks                  []*release.Hook
+	manifest               string
 	mu                     sync.Mutex
 	err                    error
 	writeAttempted         bool
@@ -551,7 +554,7 @@ func (m *maintenanceMode) prepare(cfg *action.Configuration, p *PreparedRelease)
 	for key, obj := range m.objects {
 		m.mutable[key] = maintenanceMutable(obj)
 	}
-	m.hooks = planned.Hooks
+	m.hooks, m.manifest = planned.Hooks, planned.Manifest
 	var frozen bytes.Buffer
 	frozen.WriteString(planned.Manifest)
 	for _, hook := range planned.Hooks {
@@ -640,7 +643,13 @@ func maintenanceObjectKey(obj *unstructured.Unstructured, namespace string) stri
 }
 
 func maintenanceMutable(obj *unstructured.Unstructured) bool {
-	switch obj.GetAPIVersion() + "/" + obj.GetKind() {
+	return MaintenanceWrites(obj.GetAPIVersion(), obj.GetKind())
+}
+
+// MaintenanceWrites tells whether the restoration of a handoff writes objects
+// of a kind. It keeps the other objects of the release as they are.
+func MaintenanceWrites(apiVersion, kind string) bool {
+	switch apiVersion + "/" + kind {
 	case "apps/v1/StatefulSet", "apps/v1/Deployment", "v1/ConfigMap", "v1/Service":
 		return true
 	default:

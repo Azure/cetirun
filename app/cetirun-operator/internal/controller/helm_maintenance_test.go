@@ -29,10 +29,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,13 +84,13 @@ func (h *maintenanceTestHelm) PrepareHeld(_ string, values map[string]any, versi
 
 // MaintenancePreflight plans the restoration like the real client: it may not
 // add or remove release objects or hooks.
-func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int) error {
+func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int) (string, error) {
 	h.preflights++
 	if h.preflightErr != nil {
-		return h.preflightErr
+		return "", h.preflightErr
 	}
 	if h.current == nil || h.current.Version != revision || h.current.Namespace != namespace || h.current.Name != name {
-		return errors.New("synthetic held revision mismatch")
+		return "", errors.New("synthetic held revision mismatch")
 	}
 	planned := h.render(prepared, revision+1)
 	objects := func(manifest string) []string {
@@ -113,9 +115,9 @@ func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace,
 		return keys
 	}
 	if !slices.Equal(objects(h.current.Manifest), objects(planned.Manifest)) || !slices.Equal(hooks(h.current.Hooks), hooks(planned.Hooks)) {
-		return errors.New("synthetic restoration changes the release objects or hooks")
+		return "", errors.New("synthetic restoration changes the release objects or hooks")
 	}
-	return nil
+	return planned.Manifest, nil
 }
 
 func (h *maintenanceTestHelm) load(values map[string]any, version string) (*helm.PreparedRelease, error) {
@@ -1104,6 +1106,32 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		if status := f.agentCurrent().Status.HelmMaintenance; status != nil || f.marked() || f.h.applies != 0 || f.h.heldRepairs != 0 {
 			t.Fatalf("the refused request was not withdrawn: %+v", status)
 		}
+	})
+	t.Run("live change of an object that the restoration does not write", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		policies := &networkingv1.NetworkPolicyList{}
+		if err := f.kube.List(f.ctx, policies, client.InNamespace(f.target.Namespace.Name)); err != nil {
+			t.Fatal(err)
+		}
+		changed := false
+		for i := range policies.Items {
+			for j := range policies.Items[i].Spec.Ingress {
+				for k := range policies.Items[i].Spec.Ingress[j].Ports {
+					if port := policies.Items[i].Spec.Ingress[j].Ports[k].Port; port != nil && !changed {
+						policies.Items[i].Spec.Ingress[j].Ports[k].Port = ptr.To(intstr.FromInt32(port.IntVal + 1))
+						if err := f.kube.Update(f.ctx, &policies.Items[i]); err != nil {
+							t.Fatal(err)
+						}
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			t.Fatal("the runtime fixture has no NetworkPolicy with an ingress port")
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
 	})
 	t.Run("missing object of the held revision", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)

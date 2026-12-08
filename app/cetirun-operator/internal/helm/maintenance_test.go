@@ -1189,10 +1189,13 @@ func TestMaintenancePreflightPlansTheRepairedHeldRevision(t *testing.T) {
 			if test.change != nil {
 				test.change(p)
 			}
-			err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, test.revision,
+			manifest, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, test.revision,
 				func(context.Context, string) (*action.Configuration, error) { return cfg, nil })
 			if (err == nil) != test.compatible {
 				t.Fatalf("preflight error %v, want compatible %t", err, test.compatible)
+			}
+			if test.compatible && (!strings.Contains(manifest, "name: readonly") || !strings.Contains(manifest, "message: \"desired\"")) {
+				t.Fatalf("the preflight did not return the planned manifest: %q", manifest)
 			}
 			held, err := cfg.Releases.Get(maintenanceReleaseName, 2)
 			if err != nil || held.Info.Status != release.StatusPendingUpgrade || store.writes != 0 || len(kube.writes) != 0 || kube.deletes != 0 || kube.hooks != 0 {
@@ -1277,7 +1280,7 @@ func TestMaintenanceCustomPreparationReadsTheHeldRevisionAsRepaired(t *testing.T
 	}
 	next.namespace, next.apiValidated = maintenanceNamespace, true
 	kube.writes = nil
-	if err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, next, 2,
+	if _, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, next, 2,
 		func(context.Context, string) (*action.Configuration, error) { return cfg, nil }); err != nil {
 		t.Fatal(err)
 	}
