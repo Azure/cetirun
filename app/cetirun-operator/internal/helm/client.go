@@ -361,6 +361,13 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 	}
 
 	if exists {
+		// An Agent's ordinary upgrade starts again from a revision whose
+		// writer ended while it was pending.
+		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
+			if err := recoverAbandonedRevision(cfg, releaseName, time.Now()); err != nil {
+				return err
+			}
+		}
 		previous, err := cfg.Releases.Deployed(releaseName)
 		if err != nil {
 			previous, err = cfg.Releases.Last(releaseName)

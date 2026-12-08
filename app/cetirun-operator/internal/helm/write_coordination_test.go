@@ -6,11 +6,13 @@ package helm
 import (
 	"context"
 	"testing"
+	"time"
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	helmtime "helm.sh/helm/v3/pkg/time"
 )
 
 func TestMaintenanceQuiescenceNeedsItsCompletedWriter(t *testing.T) {
@@ -158,5 +160,53 @@ func TestMaintenanceQuiescenceRecoversCompletedPendingWriter(t *testing.T) {
 	other := &Client{}
 	if err := other.maintenanceQuiescent(context.Background(), "test", "example", read); err == nil {
 		t.Fatal("a pending revision inherited an older revision's completion receipt")
+	}
+}
+
+func TestAbandonedRevision(t *testing.T) {
+	now := time.Now()
+	revision := func(status release.Status, started time.Time, labels map[string]string) *release.Release {
+		return &release.Release{Name: "example", Namespace: "test", Version: 7, Labels: labels,
+			Info: &release.Info{Status: status, LastDeployed: helmtime.Time{Time: started}}}
+	}
+	for _, test := range []struct {
+		name string
+		rel  *release.Release
+		want bool
+	}{
+		{"pending upgrade at the limit", revision(release.StatusPendingUpgrade, now.Add(-abandonedRevisionAfter), nil), true},
+		{"old pending rollback", revision(release.StatusPendingRollback, now.Add(-time.Hour), nil), true},
+		{"old pending install", revision(release.StatusPendingInstall, now.Add(-time.Hour), nil), true},
+		{"recent pending upgrade", revision(release.StatusPendingUpgrade, now.Add(-time.Minute), nil), false},
+		{"pending upgrade without a start", revision(release.StatusPendingUpgrade, time.Time{}, nil), false},
+		{"recent revision with its completion receipt", revision(release.StatusPendingUpgrade, now, map[string]string{completedRevisionLabel: "7"}), true},
+		{"receipt of another revision", revision(release.StatusPendingUpgrade, now, map[string]string{completedRevisionLabel: "6"}), false},
+		{"old deployed revision", revision(release.StatusDeployed, now.Add(-time.Hour), nil), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := abandonedRevision(test.rel, now); got != test.want {
+				t.Fatalf("abandoned=%v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestMaintenanceQuiescenceAcceptsAnAbandonedRevision(t *testing.T) {
+	current := &release.Release{Name: "example", Namespace: "test", Version: 8,
+		Info: &release.Info{Status: release.StatusPendingUpgrade, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}
+	read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
+	if err := (&Client{}).maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+		t.Fatalf("a fresh client did not accept an abandoned revision: %v", err)
+	}
+	completed := &Client{}
+	completed.releaseWrite("test", "example").completedRevision = 7
+	if err := completed.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+		t.Fatalf("a client whose last write was the previous revision did not accept an abandoned revision: %v", err)
+	}
+	current.Info.LastDeployed = helmtime.Time{Time: time.Now()}
+	recent := &Client{}
+	recent.releaseWrite("test", "example").completedRevision = 7
+	if recent.maintenanceQuiescent(context.Background(), "test", "example", read) == nil {
+		t.Fatal("a recent revision of an unknown writer was accepted")
 	}
 }

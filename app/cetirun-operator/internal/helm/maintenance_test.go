@@ -21,6 +21,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	helmtime "helm.sh/helm/v3/pkg/time"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -200,6 +201,42 @@ func TestMaintenanceSDKDisablesHooksKeepsHistoryAndOnlyUpdatesStoppedRuntime(t *
 	}
 	if p.maintenance != nil || len(p.manifest) != 0 || len(p.chart.Templates) != 2 {
 		t.Fatal("maintenance mutated the caller's prepared release")
+	}
+}
+
+func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
+	for _, age := range []time.Duration{time.Hour, time.Minute} {
+		t.Run(age.String(), func(t *testing.T) {
+			p, cfg, _, _ := maintenanceFixture(t, false)
+			first, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := sandboxReleaseCopy(first)
+			pending.Version, pending.Info.Status = 2, release.StatusPendingUpgrade
+			pending.Info.LastDeployed = helmtime.Time{Time: time.Now().Add(-age)}
+			if err := cfg.Releases.Create(pending); err != nil {
+				t.Fatal(err)
+			}
+			err = (&Client{}).installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+			if historyErr != nil {
+				t.Fatal(historyErr)
+			}
+			statuses := map[int]release.Status{}
+			for _, rel := range history {
+				statuses[rel.Version] = rel.Info.Status
+			}
+			if age == time.Hour {
+				if err != nil || statuses[2] != release.StatusFailed || statuses[3] != release.StatusDeployed {
+					t.Fatalf("an abandoned revision blocked the upgrade: %v %v", err, statuses)
+				}
+				return
+			}
+			if err == nil || len(history) != 2 || statuses[2] != release.StatusPendingUpgrade {
+				t.Fatalf("a recent pending revision was replaced: %v %v", err, statuses)
+			}
+		})
 	}
 }
 

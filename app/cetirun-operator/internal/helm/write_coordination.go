@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/release"
@@ -18,6 +19,42 @@ import (
 )
 
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
+
+// abandonedRevisionAfter bounds how long an Operator write keeps its revision
+// pending: the Operator applies releases without waiting for readiness. A
+// revision that stays pending longer was left by a writer that stopped, for
+// example an Operator Pod that ended during an upgrade.
+const abandonedRevisionAfter = 30 * time.Minute
+
+// abandonedRevision reports a pending revision whose writer has ended: the
+// revision carries the Operator's completion receipt, or its operation started
+// more than abandonedRevisionAfter ago.
+func abandonedRevision(rel *release.Release, now time.Time) bool {
+	if rel == nil || rel.Info == nil || !rel.Info.Status.IsPending() {
+		return false
+	}
+	if rel.Labels[completedRevisionLabel] == strconv.Itoa(rel.Version) {
+		return true
+	}
+	return !rel.Info.LastDeployed.IsZero() && now.Sub(rel.Info.LastDeployed.Time) >= abandonedRevisionAfter
+}
+
+// recoverAbandonedRevision marks the latest revision failed when it is pending
+// and abandoned, so that the next upgrade starts from it. The caller holds the
+// writer lock of the release in this process.
+func recoverAbandonedRevision(cfg *action.Configuration, name string, now time.Time) error {
+	last, err := cfg.Releases.Last(name)
+	if err != nil || !abandonedRevision(last, now) {
+		return nil
+	}
+	failed, info := *last, *last.Info
+	info.Status, info.Description = release.StatusFailed, "The writer of this revision ended; the CetiRun Operator marked it failed"
+	failed.Info = &info
+	if err := cfg.Releases.Update(&failed); err != nil {
+		return fmt.Errorf("mark the abandoned Helm revision %d failed: %w", last.Version, err)
+	}
+	return nil
+}
 
 type releaseWriteState struct {
 	mu                sync.Mutex
@@ -96,6 +133,10 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 	}
 	if current == nil || current.Version < 1 {
 		return fmt.Errorf("the current Helm revision is unavailable")
+	}
+	if abandonedRevision(current, time.Now()) {
+		state.completedRevision = current.Version
+		return nil
 	}
 	if state.completedRevision < 1 {
 		terminal := current.Info != nil && (current.Info.Status == release.StatusDeployed || current.Info.Status == release.StatusFailed)
