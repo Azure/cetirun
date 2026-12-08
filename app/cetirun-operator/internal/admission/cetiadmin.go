@@ -162,7 +162,7 @@ func serviceAccountUsername(identity cetiadmin.ObjectIdentity) string {
 func (h *CetiAdminHandler) Validate(ctx context.Context, request admission.Request) admission.Response {
 	ctx, cancel := context.WithTimeout(ctx, DefaultPodRequestTimeout)
 	defer cancel()
-	if response, handled := h.protectSource(request); handled {
+	if response, handled := h.protectSource(ctx, request); handled {
 		return response
 	}
 	snapshot, err := h.snapshot(ctx)
@@ -250,7 +250,7 @@ func (h *Handler) cetiAdminMember(ctx context.Context, request admission.Request
 	return err == nil && guard.validateCetiAdminAgent(ctx, request, binding, snapshot.state).Allowed
 }
 
-func (h *CetiAdminHandler) protectSource(request admission.Request) (admission.Response, bool) {
+func (h *CetiAdminHandler) protectSource(ctx context.Context, request admission.Request) (admission.Response, bool) {
 	config := h.config.CetiAdmin
 	if request.Resource.Group != "" || request.Resource.Resource != "configmaps" || request.Namespace != config.Namespace {
 		return admission.Response{}, false
@@ -264,6 +264,12 @@ func (h *CetiAdminHandler) protectSource(request admission.Request) (admission.R
 		return admission.Denied("CetiAdmin configuration has no writable subresource"), true
 	}
 	controller := authenticated(request.UserInfo) && request.UserInfo.Username == h.config.ControllerUsername
+	if maintenance && !controller {
+		if request.Operation == admissionv1.Delete && h.maintenanceRecordOrphaned(ctx, request) {
+			return admission.Allowed("the Agent of this Helm maintenance record is gone or being deleted"), true
+		}
+		return admission.Denied("only the Operator writes Helm maintenance records"), true
+	}
 	if request.Name == stateName || maintenance {
 		if !controller {
 			return admission.Denied("only the Operator writes the CetiAdmin installation record"), true

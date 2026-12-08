@@ -579,6 +579,105 @@ func TestCetiAdminProtectsMaintenanceCheckpointAndExecBinding(t *testing.T) {
 	}
 }
 
+func TestCetiAdminMaintenanceRecordGoesWithItsAgent(t *testing.T) {
+	collector := authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:generic-garbage-collector", Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+	for _, test := range []struct {
+		name    string
+		change  func(context.Context, cetiAdminFixture) error
+		ownerOf types.UID
+		want    bool
+	}{
+		{"Agent exists", nil, "", false},
+		{"record of another Agent UID", func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }, "other-uid", false},
+		{"Agent being deleted", func(ctx context.Context, f cetiAdminFixture) error {
+			current := &api.Agent{}
+			if err := f.kube.Get(ctx, client.ObjectKeyFromObject(f.target), current); err != nil {
+				return err
+			}
+			current.Finalizers = []string{"cetirun.microsoft.com/finalizer"}
+			if err := f.kube.Update(ctx, current); err != nil {
+				return err
+			}
+			return f.kube.Delete(ctx, current)
+		}, "", true},
+		{"Agent gone", func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }, "", true},
+		{"Agent replaced", func(ctx context.Context, f cetiAdminFixture) error {
+			if err := f.kube.Delete(ctx, f.target); err != nil {
+				return err
+			}
+			return f.kube.Create(ctx, &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: f.target.Name, UID: "replacement-uid"}, Spec: f.target.Spec})
+		}, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			ctx := context.Background()
+			uid := f.target.UID
+			if test.ownerOf != "" {
+				uid = test.ownerOf
+			}
+			hash := sha256.Sum256([]byte(uid))
+			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16]), Namespace: f.source.Namespace, UID: "record-uid", ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Agent", Name: f.target.Name, UID: f.target.UID, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)}}},
+				Data: map[string]string{"maintenance.json": "{}"}}
+			if test.change != nil {
+				if err := test.change(ctx, f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			response := f.guard.Validate(ctx, adminRequest(t, admissionv1.Delete, "", "ConfigMap", "configmaps", nil, record, collector))
+			if response.Allowed != test.want {
+				t.Fatalf("delete allowed=%v: %v", response.Allowed, response.Result)
+			}
+			if !test.want && !strings.Contains(response.Result.Message, "Helm maintenance records") {
+				t.Fatalf("denial does not name the maintenance record: %v", response.Result.Message)
+			}
+			next := record.DeepCopy()
+			next.Data["maintenance.json"] = `{"version":1}`
+			if f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "ConfigMap", "configmaps", next, record, collector)).Allowed {
+				t.Fatal("a record update by another identity was allowed")
+			}
+			if !f.guard.Validate(ctx, adminRequest(t, admissionv1.Delete, "", "ConfigMap", "configmaps", nil, record, authenticationv1.UserInfo{Username: testController})).Allowed {
+				t.Fatal("the operator could not delete its record")
+			}
+		})
+	}
+}
+
+func TestCetiAdminMaintenanceLetsADeletingAgentFinish(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	old := f.target.DeepCopy()
+	old.Finalizers = []string{"cetirun.microsoft.com/finalizer"}
+	old.Annotations = map[string]string{registryauth.ExecAdminBindingAnnotation: "{}"}
+	old.Spec.Suspended = true
+	old.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-123456", ExpectedRevision: 6}
+	old.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: old.Spec.Helm.Maintenance.RequestID, ObservedGeneration: old.Generation,
+		Phase: api.HelmMaintenancePhaseBlocked, Reason: "MaintenanceWriterUnconfirmed"}
+	for _, deleting := range []bool{false, true} {
+		if deleting {
+			old.DeletionTimestamp = ptr.To(metav1.Now())
+		}
+		for _, test := range []struct {
+			name   string
+			change func(*api.Agent)
+			want   bool
+		}{
+			{"remove finalizer", func(a *api.Agent) { a.Finalizers = nil }, true},
+			{"revoke exec binding", func(a *api.Agent) { a.Annotations = nil }, true},
+			{"change intent", func(a *api.Agent) { a.Spec.Model = "other" }, false},
+			{"end maintenance before Held", func(a *api.Agent) { a.Spec.Helm.Maintenance = nil }, false},
+		} {
+			t.Run(fmt.Sprintf("deleting=%t/%s", deleting, test.name), func(t *testing.T) {
+				next := old.DeepCopy()
+				test.change(next)
+				response := cetiAdminMaintenanceIntent(adminRequest(t, admissionv1.Update, api.GroupVersion.Group, "Agent", "agents", next, old, authenticationv1.UserInfo{Username: testController}))
+				if response.Allowed != test.want {
+					t.Fatalf("allowed=%v: %v", response.Allowed, response.Result)
+				}
+			})
+		}
+	}
+}
+
 func TestCetiAdminNativeAuthFields(t *testing.T) {
 	for _, runtimeType := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeOpenClaw} {
 		for _, corruption := range []string{"", "model key", "identity", "wrong marker", "Hermes env", "unchanged key"} {

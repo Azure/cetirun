@@ -13,8 +13,11 @@ import (
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/cetiadmin"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 type cetiAdminMaintenanceRecord struct {
@@ -59,6 +62,37 @@ func (h *CetiAdminHandler) readCetiAdminMaintenance(ctx context.Context, agent *
 func sameCetiAdminMaintenanceTarget(saved, current cetiadmin.TargetIdentity) bool {
 	saved.Resources, current.Resources = nil, nil
 	return reflect.DeepEqual(saved, current)
+}
+
+// maintenanceRecordOrphaned reports whether the Agent of a Helm maintenance
+// record is gone or being deleted. Such a record no longer authorizes a Helm
+// write, so the garbage collector may remove it.
+func (h *CetiAdminHandler) maintenanceRecordOrphaned(ctx context.Context, request admission.Request) bool {
+	var record corev1.ConfigMap
+	if decodeJSON(request.OldObject.Raw, &record, false) != nil {
+		return false
+	}
+	var owner *metav1.OwnerReference
+	for i := range record.OwnerReferences {
+		if ref := &record.OwnerReferences[i]; ref.APIVersion == api.GroupVersion.String() && ref.Kind == "Agent" {
+			if owner != nil {
+				return false
+			}
+			owner = ref
+		}
+	}
+	if owner == nil || owner.Name == "" || owner.UID == "" {
+		return false
+	}
+	hash := sha256.Sum256([]byte(owner.UID))
+	if record.Name != "cetiadmin-maintenance-"+hex.EncodeToString(hash[:16]) {
+		return false
+	}
+	agent := &api.Agent{}
+	if err := h.reader.Get(ctx, client.ObjectKey{Name: owner.Name}, agent); err != nil {
+		return apierrors.IsNotFound(err)
+	}
+	return agent.UID != owner.UID || agent.DeletionTimestamp != nil
 }
 
 func (h *CetiAdminHandler) heldMaintenanceTarget(ctx context.Context, agent *api.Agent, target cetiadmin.TargetIdentity) (cetiadmin.TargetIdentity, error) {
