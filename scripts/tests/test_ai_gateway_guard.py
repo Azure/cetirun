@@ -5845,6 +5845,11 @@ class GuardTest(unittest.TestCase):
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
         callbacks = self.module.litellm.callbacks
+        missing = object()
+        previous = getattr(self.module.litellm, "model_alias_map", missing)
+        self.module.litellm.model_alias_map = renames = {"openai/elsewhere": "openai/gpt-4o"}
+        self.addCleanup(lambda: delattr(self.module.litellm, "model_alias_map") if previous is missing
+                        else setattr(self.module.litellm, "model_alias_map", previous))
         with self.assertLogs(LOGGER, "WARNING") as logs:
             self.assertIs(self.module.exercise_call_changes(), True)
         # gpt-4o's effort; gpt-5's sampling; gpt-5 on Azure: none as its weakest level, then the sampling; the
@@ -5898,6 +5903,9 @@ class GuardTest(unittest.TestCase):
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
+        # So are the exercise's names in LiteLLM's model_alias_map.
+        self.assertIs(self.module.litellm.model_alias_map, renames)
+        self.assertEqual(renames, {"openai/elsewhere": "openai/gpt-4o"})
 
     def test_the_build_needs_the_effort_of_extra_body_judged_where_the_levels_are_not_known(self):
         # Fourth review of #752: a guard that judged only a call's own reasoning_effort for a deployment whose levels it
