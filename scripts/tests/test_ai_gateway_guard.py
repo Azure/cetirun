@@ -2360,9 +2360,10 @@ class GuardTest(unittest.TestCase):
         (chat_completion_ends_in_responses_api), where the guard asks it: for a model of the GPT-5 or GPT-6 series with
         a function tool that reasons, by an effort other than none, or without an effort on an endpoint that refuses
         function tools on Chat Completions while the model reasons (Azure, or OpenAI's own, the default without an
-        api_base), and for a deployment pinned to that API (mode: responses); its effort of a call, also from
-        extra_body (bridge_reasoning_effort); and its reader of a call's reasoning summary
-        (peek_reasoning_summary_aliases). The calls asked about, as (model, provider, tools, effort, summary, api_base).
+        api_base), for such a model on OpenAI or Azure with an effort and a reasoning summary, and for a deployment
+        pinned to that API (mode: responses); its effort of a call, also from extra_body (bridge_reasoning_effort); and
+        its reader of a call's reasoning summary (peek_reasoning_summary_aliases). The calls asked about, as (model,
+        provider, tools, effort, summary, api_base).
         """
         asked = []
 
@@ -2377,7 +2378,9 @@ class GuardTest(unittest.TestCase):
             enforcing = provider == "azure" or urllib.parse.urlparse(api_base or "https://api.openai.com/v1").hostname \
                 == "api.openai.com"
             reasons = effort != "none" if effort is not None else enforcing
-            return ("gpt-5" in model or "gpt-6" in model) and function and reasons
+            series = "gpt-5" in model or "gpt-6" in model
+            summarized = provider in ("openai", "azure") and effort is not None and reasoning_summary is not None
+            return series and ((function and reasons) or summarized)
 
         def bridge_reasoning_effort(reasoning_effort, extra_body):
             if reasoning_effort is not None or not isinstance(extra_body, dict):
@@ -3009,6 +3012,54 @@ class GuardTest(unittest.TestCase):
             with self.subTest(drop=drop), self.assertNoLogs(LOGGER, level="WARNING"):
                 self.assertEqual(self.called(self.routed(additional_drop_params=[drop]), sol)["extra_body"],
                                  extra_body)
+        # Fourth review of #752: a deployment whose levels the catalog does not give loses that max on a plain Chat
+        # Completions call too, as it loses a call's own, from a new extra_body: the deployment's default serves other
+        # attempts. A call with a function tool, which LiteLLM sends through its Responses API, keeps it.
+        unknown = self.model_deployment("gpt-6-custom", "azure/gpt-6-custom")
+        unknown["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(), unknown)
+        self.assertEqual(call["extra_body"], {"metadata_tag": "x"})
+        self.assertEqual(extra_body, {"reasoning_effort": "max", "metadata_tag": "x"})
+        self.assertIn("removed extra_body.reasoning_effort max from a request the router auto sent to gpt-6-custom",
+                      logs.output[0])
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(tools=tools), unknown)["extra_body"], extra_body)
+            call = self.called(self.routed(reasoning_effort="high"), unknown)
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", extra_body))
+
+    def test_a_summary_that_additional_drop_params_remove_sends_no_call_through_the_responses_api(self):
+        # Fourth review of #752: LiteLLM asks whether a Chat Completions call goes through its Responses API with the
+        # reasoning summary and the extra_body that the call's additional_drop_params leave. With
+        # extra_body.reasoningSummary the only reason, and extra_body or the summary dropped, the guard kept max for
+        # Azure's gpt-6-sol, and LiteLLM sent it to plain Chat Completions, which refuse it.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        self.with_nested_drops()
+        asked = self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        summarized = {"reasoning_effort": "max", "extra_body": {"reasoningSummary": "auto"}}
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(**summarized), sol)["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][4], "auto")
+        for drops in (["extra_body"], ["extra_body.reasoningSummary"]):
+            with self.subTest(drops=drops), self.assertLogs(LOGGER, level="WARNING"):
+                call = self.called(self.routed(**summarized, additional_drop_params=drops), sol)
+            self.assertEqual(call["reasoning_effort"], "xhigh")
+            self.assertEqual(asked[-1][4], None)
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", reasoning_summary="auto",
+                                           additional_drop_params=["reasoning_summary"]), sol)
+        self.assertEqual(call["reasoning_effort"], "xhigh")
+        # The tools are the call's own: LiteLLM's answer reads them as the call gives them, also where
+        # additional_drop_params remove them from what it sends.
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", tools=tools, additional_drop_params=["tools"]), sol)
+        self.assertEqual(call["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][2:4], (tools, "max"))
 
     def test_none_goes_where_a_level_would_send_a_call_with_tools_through_the_responses_api(self):
         # Second review of #752: a Chat Completions call with a function tool to gpt-5.4 on an OpenAI-compatible
@@ -5726,14 +5777,15 @@ class GuardTest(unittest.TestCase):
         # reasoning that the call allows, the reasoning of gpt-4o under a path, and none as gpt-5's weakest level;
         # then, on Chat Completions, low for none to the deployment that declares low and high, xhigh for max to
         # Azure's gpt-6-sol, none that goes from a call with a function tool to gpt-5.4 on an endpoint of its own, and
-        # low for none where the deployment lists the Responses API, and xhigh for the default max in the extra_body of
-        # another deployment of Azure's gpt-6-sol; then, for the Responses API calls that LiteLLM makes through Chat
+        # low for none where the deployment lists the Responses API, xhigh for the default max in the extra_body of
+        # another deployment of Azure's gpt-6-sol, and that max gone for a model of the series whose levels are not
+        # known; then, for the Responses API calls that LiteLLM makes through Chat
         # Completions, kept off its Responses API, max that goes from the Chat Completions call to a model of the GPT-6
         # series whose levels are not known, and low for none to a deployment that declares low and high before its
         # drop_params drop none. Nothing from the deployments that LiteLLM calls through Azure for gpt-4o, from the
         # other Responses API calls that LiteLLM makes through Chat Completions or to Foundry's
         # api_base, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 23)
+        self.assertEqual(len(logs.output), 24)
         self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
@@ -5756,13 +5808,32 @@ class GuardTest(unittest.TestCase):
                       logs.output[19])
         self.assertIn("sent extra_body.reasoning_effort max as xhigh in a request for cetirun-exercise-sol-default",
                       logs.output[20])
+        self.assertIn("removed extra_body.reasoning_effort max from a request for cetirun-exercise-unknown-default",
+                      logs.output[21])
         self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
-                      "take it", logs.output[21])
+                      "take it", logs.output[22])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
-                      logs.output[22])
+                      logs.output[23])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
+
+    def test_the_build_needs_the_effort_of_extra_body_judged_where_the_levels_are_not_known(self):
+        # Fourth review of #752: a guard that judged only a call's own reasoning_effort for a deployment whose levels it
+        # does not know left max in the deployment's extra_body, which plain Chat Completions refuse.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        remove = self.module.remove_refused_effort
+        self.module.remove_refused_effort = lambda request_kwargs, deployment, asked, responses=False: remove(
+            request_kwargs, deployment,
+            {field: level for field, level in asked.items() if field != self.module.EXTRA_BODY_EFFORT}, responses)
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.remove_refused_effort = remove
 
     def test_a_litellm_without_the_answer_for_a_model_that_does_not_reason_fails_the_build(self):
         # Third review of #752: LiteLLM answers no level for a deployment whose model_info says that its model does not
@@ -6219,6 +6290,17 @@ class GuardTest(unittest.TestCase):
                                   lambda level, declared, rounding="up": declared[-1])
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_effort_strength()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Fourth review of #752: nor a guard that asks LiteLLM whether a call goes through its Responses API with the
+        # reasoning summary that the call's additional_drop_params remove.
+        ends = self.module.chat_ends_in_responses
+        self.module.chat_ends_in_responses = lambda kwargs, deployment: ends(
+            {name: value for name, value in kwargs.items() if name != self.module.ADDITIONAL_DROPS}
+            if isinstance(kwargs, dict) else kwargs, deployment)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.chat_ends_in_responses = ends
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Nor a guard that sends gpt-5 on Azure, which takes no none, none or no level for none.
         self.addCleanup(setattr, self.module, "taken_effort", self.module.taken_effort)

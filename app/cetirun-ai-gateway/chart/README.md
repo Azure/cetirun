@@ -523,7 +523,10 @@ whose entry does not mark them. LiteLLM's rules for the GPT-5 and GPT-6 series
 let `max` through, because its Responses API takes it. Chat Completions refuses
 it, so the guard leaves out `max` on a Chat Completions request, unless LiteLLM
 sends the request through its Responses API. LiteLLM does so, for example, for
-a request with function tools and a reasoning effort. For `gpt-6-sol`, `max`
+a request with function tools and a reasoning effort, and for one with a
+reasoning effort and a reasoning summary, such as
+`extra_body.reasoningSummary`, unless `additional_drop_params` remove the
+summary. For `gpt-6-sol`, `max`
 then becomes `xhigh`. On the Responses API, LiteLLM's mapper of that
 API refuses a level that the price table entry for the model's name marks as
 refused, also on Azure. When LiteLLM sends a Responses API request through Chat
@@ -538,7 +541,9 @@ takes it.
 For a deployment whose levels LiteLLM does not know, the guard sends the effort
 as it is, unless LiteLLM's own check refuses the level for the call. Then the
 guard removes the effort, as LiteLLM's `drop_params` does, and the model
-reasons at its default effort. On the Responses API, the rest of the
+reasons at its default effort. On Chat Completions, this also applies to the
+default effort in the deployment's `extra_body`, which the guard removes from a
+copy of `extra_body`. On the Responses API, the rest of the
 `reasoning` object stays. For example, an Azure deployment `azure/gpt-5-prod`
 without `base_model` gets no `none` on Chat Completions. The guard does not
 change the effort for another LiteLLM proxy. The AI Gateway logs a warning for
