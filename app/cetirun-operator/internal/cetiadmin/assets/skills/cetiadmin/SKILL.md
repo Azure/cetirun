@@ -133,8 +133,9 @@ inside the granted targets; output filtering does not remove that trust.
 Do not delete Agent CRs, namespaces, PVCs, PVs, release history, or arbitrary
 Secrets. Do not force-delete Pods, strip finalizers, modify RBAC or admission,
 relax NetworkPolicy, or push to registries. Do not use `helm uninstall` as
-repair. Create instances through Agent CRs; execute Helm writes only after the
-documented maintenance handoff for that exact release.
+repair. Create instances through Agent CRs. The only Helm write of CetiAdmin is
+the repair of a pending revision inside the documented maintenance handoff for
+that exact release.
 
 Never expose tokens, complete Secrets, private endpoints, user conversations,
 or complete diagnostic logs in chat, Events, or Slack. Do not change Gateway
