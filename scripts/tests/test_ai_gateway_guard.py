@@ -763,8 +763,9 @@ class CallingRouter(CooldownRouter):
     sampling parameters for gpt-5 unless its effort is none, and an effort of none for gpt-5 on Azure, where the call's
     base_model names the model when it has one. It calls an azure_ai deployment of gpt-4o or gpt-5 through Azure, as
     LiteLLM does, unless its endpoint, the first of endpoints that the call sets (its base_url over its api_base), is
-    Foundry's model inference endpoint. And it answers with the deployment's mock response. A Responses API call
-    answers with the mock response before any check, as LiteLLM's does, and so does a Messages API call."""
+    Foundry's model inference endpoint; a call with the azure flag through Azure; and a call with a deployment_id through
+    Azure, to the model that the deployment_id names. And it answers with the deployment's mock response. A Responses
+    API call answers with the mock response before any check, as LiteLLM's does, and so does a Messages API call."""
 
     litellm = None
     uses_the_answer = True
@@ -794,10 +795,14 @@ class CallingRouter(CooldownRouter):
 
     async def acompletion(self, model, messages, **params):
         kwargs = await self.hooked(model, "acompletion", messages=messages, **params)
-        provider, name = kwargs["model"].split("/", 1)
+        provider, name = kwargs["model"].split("/", 1) if "/" in kwargs["model"] else ("openai", kwargs["model"])
         host = urllib.parse.urlparse(next(filter(None, map(kwargs.get, self.endpoints)), "")).hostname or ""
         if provider == "azure_ai" and name in ("gpt-4o", "gpt-5") and not host.endswith(".services.ai.azure.com"):
             provider = "azure"
+        if kwargs.get("azure") is True:
+            provider = "azure"
+        if kwargs.get("deployment_id") is not None:
+            provider, name = "azure", kwargs["deployment_id"]
         if provider == "azure" and kwargs.get("base_model"):
             name = kwargs["base_model"].split("/")[-1]
         effort = kwargs.get("reasoning_effort")
@@ -2085,15 +2090,18 @@ class GuardTest(unittest.TestCase):
         """LiteLLM's resolution of the model and the provider of a call (get_llm_provider), where it changes the
         provider: it calls an azure_ai deployment of a model that OpenAI's catalogue lists through the azure provider,
         unless its api_base is Foundry's model inference endpoint (a host under services.ai.azure.com, outside
-        /openai/deployments; without foundry_endpoint, also then). With custom_llm_provider, the model keeps the prefix
-        of another provider (unless keeps_prefix is off). And LiteLLM's helper that names a provider that signs in on that
-        lookup (declared_authenticating_provider). The lookups, as (model, custom_llm_provider, api_base)."""
+        /openai/deployments; without foundry_endpoint, also then), and such a model without a provider through openai.
+        With custom_llm_provider, the model keeps the prefix of another provider (unless keeps_prefix is off). And
+        LiteLLM's helper that names a provider that signs in on that lookup (declared_authenticating_provider). The
+        lookups, as (model, custom_llm_provider, api_base)."""
         asked = []
 
         def get_llm_provider(model, custom_llm_provider=None, api_base=None, api_key=None, litellm_params=None):
             asked.append((model, custom_llm_provider, api_base))
             if custom_llm_provider and model.split("/", 1)[0] != custom_llm_provider:
                 model = f"{custom_llm_provider}/{model}" if keeps_prefix else f"{custom_llm_provider}/{model.split('/')[-1]}"
+            if "/" not in model and model in catalogued:
+                model = f"openai/{model}"
             if "/" not in model:
                 raise ValueError(f"synthetic BadRequestError: LLM Provider NOT provided for {model}")
             provider, name = model.split("/", 1)
@@ -2949,6 +2957,84 @@ class GuardTest(unittest.TestCase):
         self.assertIn("removed reasoning from a turn of a Responses WebSocket for gpt-4o, which does not reason.",
                       logs.output[0])
 
+    def test_a_responses_websocket_turn_keeps_the_reasoning_that_the_deployment_declares(self):
+        # Sixth review of #729: an OpenAI-compatible backend under openai/team/gpt-4o that declares and takes low and
+        # high lost the reasoning of every turn of its native Responses WebSocket: LiteLLM's mapper of the Responses
+        # API judges gpt-4o, which does not reason, but LiteLLM sends a turn without that mapper. A turn now keeps
+        # the reasoning that the declared levels take; the mapper still judges a Responses API call over HTTP.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        team = self.model_deployment("team", "openai/team/gpt-4o")
+        team["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        create = {"type": "response.create", "input": "hi"}
+        _, defaults = self.opened_websocket(team, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}})
+        self.assertEqual(turn, {**create, "reasoning": {"effort": "low"}})
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, team))
+        # Without the declaration, a turn loses it, as the mapper judges a model that does not reason.
+        _, defaults = self.opened_websocket(self.model_deployment("team", "openai/team/gpt-4o"), opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+
+    def test_an_azure_chat_completions_call_is_judged_by_its_deployment_id(self):
+        # Sixth review of #729: LiteLLM's Chat Completions take a call's deployment_id over its model, with the azure
+        # provider (litellm.completion). With model azure/gpt-4o and deployment_id gpt-5, the guard judged gpt-4o:
+        # it kept temperature 0, which LiteLLM then refused for gpt-5 with 400; the other way round, a temperature that
+        # LiteLLM takes went. The Responses API reads the model.
+        self.with_litellms_rules()
+        gpt5 = self.model_deployment("azure", "azure/gpt-4o")
+        gpt5["litellm_params"]["deployment_id"] = "gpt-5"
+        gpt4o = self.model_deployment("azure", "azure/gpt-5")
+        gpt4o["litellm_params"]["deployment_id"] = "gpt-4o"
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt5))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+            self.assertEqual(self.called({"reasoning_effort": "low"}, gpt5)["reasoning_effort"], "low")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.responses({"temperature": 0}, gpt4o))
+        # A deployment_id names the model on Azure, also for a deployment of another provider.
+        deployment = self.module.called_deployment(
+            {"model": "openai/gpt-4o", "deployment_id": "gpt-5", "base_model": "azure/gpt-5.1"}, chat=True)
+        self.assertEqual(deployment["litellm_params"],
+                         {"model": "gpt-5", "custom_llm_provider": "azure", "base_model": "azure/gpt-5.1"})
+        self.assertEqual(self.module.called_deployment({"model": "azure/gpt-4o", "deployment_id": "gpt-5"})
+                         ["litellm_params"], {"model": "azure/gpt-4o"})
+        # An empty one too, as LiteLLM takes any that is set: it calls a model that it does not know, and sends
+        # temperature to it.
+        unnamed = self.model_deployment("azure", "azure/gpt-5")
+        unnamed["litellm_params"]["deployment_id"] = ""
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, unnamed)["temperature"], 0)
+
+    def test_a_chat_completions_call_with_the_azure_flag_is_judged_on_azure(self):
+        # Sixth review of #729: LiteLLM's Chat Completions call a deployment with the azure flag through Azure
+        # (litellm.completion), whose rules judge the call's base_model: gpt-4o backed by azure/gpt-5 refuses
+        # temperature 0 there. Without the flag, LiteLLM calls OpenAI's gpt-4o, which takes it; and the Responses API
+        # does not read the flag.
+        self.with_litellms_rules()
+        flagged = self.model_deployment("azure", "gpt-4o", base_model="azure/gpt-5")
+        flagged["litellm_params"]["azure"] = True
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, flagged))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, self.model_deployment(
+                "azure", "gpt-4o", base_model="azure/gpt-5"))["temperature"], 0)
+            self.assertEqual(self.responses({"temperature": 0}, flagged)["temperature"], 0)
+        self.assertEqual(self.module.called_deployment({"model": "openai/gpt-4o", "azure": True}, chat=True)
+                         ["litellm_params"], {"model": "openai/gpt-4o", "custom_llm_provider": "azure"})
+        self.assertEqual(self.module.called_deployment({"model": "gpt-4o", "azure": "true"}, chat=True)
+                         ["litellm_params"], {"model": "gpt-4o"})
+        # The Responses API judges the call by the provider of its model: OpenAI's mapper refuses the reasoning of
+        # gpt-4o, also when the call allows it, which Azure's takes.
+        flagged4o = self.model_deployment("azure", "openai/gpt-4o")
+        flagged4o["litellm_params"]["azure"] = True
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses(
+                {"reasoning": {"effort": "low"}, "allowed_openai_params": ["reasoning"]}, flagged4o))
+
     def test_a_responses_websocket_turn_is_judged_as_litellm_sends_it(self):
         # LiteLLM sends a turn without its mapper: drop settings in a frame do not drop anything, and go on as they
         # are; a parameter that the deployment allows stays, as LiteLLM's Responses API sends it with drop_params.
@@ -3064,6 +3150,19 @@ class GuardTest(unittest.TestCase):
                 finally:
                     setattr(self.module, rule, judged)
         self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Sixth review of #729: nor a guard that judges the reasoning of a turn by LiteLLM's mapper of the Responses
+        # API, which a turn does not go through: it removed the reasoning that the deployment's declared levels take.
+        judged = self.module.strip_refused_reasoning
+        self.module.strip_refused_reasoning = lambda request, deployment, responses=False, mapped=True: judged(
+            request, deployment, responses)
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.strip_refused_reasoning = judged
+        self.assertTrue(any("removed reasoning from a turn of a Responses WebSocket for openai/team/gpt-4o," in line
+                            for line in logs.output))
+        self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
         main._aresponses_websocket = lambda *args, **kwargs: None
@@ -3131,8 +3230,8 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual(self.module.deployment_provider({"litellm_params": {"model": model}})[:2],
                                  tuple(reversed(model.split("/", 1))))
         self.assertEqual(asked, [])
-        self.assertEqual(self.module.deployment_provider({"litellm_params": {"model": "gpt-5"}}), None)
-        self.assertEqual(asked, [("gpt-5", None, None)])
+        self.assertEqual(self.module.deployment_provider({"litellm_params": {"model": "team-model"}}), None)
+        self.assertEqual(asked, [("team-model", None, None)])
 
     def test_without_litellms_configurations_the_responses_api_is_not_judged(self):
         # As in a LiteLLM whose modules the guard does not find: the call goes on as it is, for LiteLLM to judge.
@@ -4252,18 +4351,20 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_call_changes(), True)
         # gpt-4o's effort; gpt-5's sampling; gpt-5 on Azure: its effort of none, then its sampling; the sampling of
         # the Azure deployment with a name of its own, of gpt-5 on Foundry, of the Foundry deployment that LiteLLM
-        # calls through Azure, and of the one whose base_url names Azure's endpoint; then the sampling of the Responses
-        # API call, which LiteLLM's mapper judges by the deployment's name, gpt-4o's reasoning that the call allows,
-        # and the reasoning of gpt-4o under a path. Nothing from the Foundry deployments that LiteLLM calls through
-        # Azure with base_model gpt-4o, from the Responses API call that LiteLLM makes through Chat Completions, or
-        # from the Messages API calls.
-        self.assertEqual(len(logs.output), 11)
+        # calls through Azure, of the one whose base_url names Azure's endpoint, of the Azure deployment whose
+        # deployment_id names gpt-5, and of the one with the azure flag; then the sampling of the Responses API call,
+        # which LiteLLM's mapper judges by the deployment's name, gpt-4o's reasoning that the call allows, and the
+        # reasoning of gpt-4o under a path. Nothing from the deployments that LiteLLM calls through Azure for gpt-4o,
+        # from the Responses API call that LiteLLM makes through Chat Completions, or from the Messages API calls.
+        self.assertEqual(len(logs.output), 13)
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-base-url,", logs.output[7])
-        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[8])
-        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[9])
-        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[10])
+        self.assertIn("removed temperature from a request for cetirun-exercise-azure-deployment-id,", logs.output[8])
+        self.assertIn("removed temperature from a request for cetirun-exercise-azure-flag,", logs.output[9])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[10])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[11])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[12])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -4329,6 +4430,41 @@ class GuardTest(unittest.TestCase):
         self.install_router_modules(self.calling_router(endpoints=("api_base", "base_url")))
         with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
             self.module.exercise_call_changes()
+
+    def test_the_build_needs_the_model_and_the_provider_that_chat_completions_call(self):
+        # Sixth review of #729: a guard that judged an Azure Chat Completions call by its model, and not by its
+        # deployment_id, which LiteLLM calls, left temperature 0 for azure/gpt-4o with deployment_id gpt-5, which
+        # LiteLLM refuses, and removed it for azure/gpt-5 with deployment_id gpt-4o, which LiteLLM sends. One that did
+        # not take the azure flag left temperature 0 for gpt-4o backed by azure/gpt-5, which LiteLLM refuses on Azure,
+        # and removed it for gpt-5 backed by azure/gpt-4o, which LiteLLM sends there.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        deployment = self.module.called_deployment
+
+        def without(name, model=None):
+            return lambda kwargs, chat=False: deployment(
+                {key: value for key, value in kwargs.items()
+                 if key != name or model not in (None, kwargs.get("model"))}, chat)
+
+        try:
+            for name in ("deployment_id", "azure"):
+                self.module.called_deployment = without(name)
+                with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                    self.module.exercise_call_changes()
+            self.module.called_deployment = without("deployment_id", "azure/gpt-5")
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-azure-deployment-id-kept,"
+                                in line for line in logs.output))
+            self.module.called_deployment = without("azure", "gpt-5")
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-azure-flag-kept,"
+                                in line for line in logs.output))
+        finally:
+            self.module.called_deployment = deployment
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
 
     def test_the_build_needs_a_messages_api_call_left_to_the_call_that_litellm_sends_it_through(self):
         # Fourth and fifth reviews of #729: a guard that judged a Messages API call by the rules of Chat Completions
@@ -4510,6 +4646,27 @@ class GuardTest(unittest.TestCase):
         finally:
             self.module.allowed_parameters, self.module.chat_reasoning = allowed, reasoning
             self.module.mapper_refuses_reasoning, self.module.mapper_refuses_any_reasoning = refuses, any_level
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Sixth review of #729: nor a guard that keeps the reasoning that the declared levels take on a Responses API
+        # call over HTTP, which the mapper refuses for openai/team/gpt-4o, or that removes it from a turn of a native
+        # Responses WebSocket, which LiteLLM sends without the mapper.
+        declaration = self.module.declaration_takes_effort
+        try:
+            for mapped in (True, False):
+                with self.subTest(mapped=mapped):
+                    self.module.declaration_takes_effort = (
+                        lambda kwargs, deployment, responses=False, given=True, forced=mapped:
+                        declaration(kwargs, deployment, responses, forced))
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM whose Chat Completions know openai/team/gpt-4o as a model that does not reason: the guard's rules
+        # for a model name with a path would not be LiteLLM's.
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",),
+                                   unlisted=("team/gpt-4o",))
         self.assertIs(self.module.exercise_reasoning_rules(), True)
 
     # ----- how the proxy answers the refusal of the Gateway's credentials -----
