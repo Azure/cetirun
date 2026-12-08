@@ -186,7 +186,8 @@ def check_stopped(args):
     for resource, kind in (("pods", "Pod"), ("jobs.batch", "Job")):
         objects, _ = get_json(resource, namespace=args.namespace)
         objects = mapping(objects)
-        require(objects.get("kind") == kind + "List" and isinstance(objects.get("items"), list)
+        # kubectl get -o json wraps the items in a v1 List; the API returns a typed list.
+        require(objects.get("kind") in ("List", kind + "List") and isinstance(objects.get("items"), list)
                 and not mapping(objects.get("metadata", {})).get("continue"), "incomplete_writer_inventory")
         for obj in objects["items"]:
             meta = metadata(obj, kind, "v1" if kind == "Pod" else "batch/v1")

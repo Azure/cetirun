@@ -83,8 +83,9 @@ def fixture():
                                               "kind": "Agent", "name": AGENT, "uid": AGENT_UID}]},
             "status": {"phase": "Active"},
         },
-        "pods": {"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []},
-        "jobs": {"apiVersion": "batch/v1", "kind": "JobList", "metadata": {}, "items": []},
+        # kubectl get -o json returns a v1 List, not a PodList or JobList.
+        "pods": {"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": ""}, "items": []},
+        "jobs": {"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": ""}, "items": []},
         "release_record": {
             "apiVersion": "v1", "kind": "Secret", "type": "helm.sh/release.v1",
             "metadata": {"name": RELEASE_RECORD_NAME, "namespace": NAMESPACE, "uid": "release-secret-uid-001",
@@ -591,6 +592,18 @@ class RepairHelmReleaseTests(unittest.TestCase):
                 self.at_revision(max(history) + 1, "pending-upgrade")
                 self.state["history"] = [self.earlier_revision(number, status) for number, status in history.items()]
                 self.assert_refused()
+
+    def test_writer_inventory_accepts_the_lists_of_kubectl_and_of_the_api(self):
+        for kind, accepted in (("List", True), ("PodList", True), ("ConfigMapList", False)):
+            with self.subTest(kind=kind):
+                self.state = fixture()
+                self.fresh_backups(f"inventory-{kind}")
+                self.state["pods"]["kind"] = kind
+                if accepted:
+                    self.save()
+                    self.assertEqual(json.loads(self.run_cli().stdout)["status"], "repaired")
+                else:
+                    self.assert_refused()
 
     def test_bad_encoding_and_decompression_are_rejected_before_backup(self):
         raw = decoded_release(self.state["release_record"])
