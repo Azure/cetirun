@@ -359,12 +359,14 @@ metadata:
 	owner := map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace}
 	for _, test := range []struct {
 		name    string
+		install bool
 		pending bool
 		proxy   bool
 	}{
-		{"a retry without the proxy", true, false},
-		{"a retry with the proxy", true, true},
-		{"a revision that failed by itself", false, false},
+		{"a retry without the proxy", false, true, false},
+		{"a retry with the proxy", false, true, true},
+		{"an install without a deployed revision", true, true, false},
+		{"a revision that failed by itself", false, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p, cfg, kube, _ := maintenanceFixture(t, false)
@@ -376,20 +378,32 @@ metadata:
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The deployed revision has an object that the retry no longer
-			// contains; the upgrade removes that one itself.
-			deployed.Manifest += retired
-			if err := cfg.Releases.Update(deployed); err != nil {
-				t.Fatal(err)
-			}
-			interrupted := sandboxReleaseCopy(deployed)
-			interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
-			interrupted.Manifest += added
-			if !test.pending {
-				interrupted.Info.Status, interrupted.Labels = release.StatusFailed, nil
-			}
-			if err := cfg.Releases.Create(interrupted); err != nil {
-				t.Fatal(err)
+			interrupted := deployed
+			if test.install {
+				// Without a deployed revision, the upgrade itself compares the
+				// abandoned install with the new revision, and Helm removes the
+				// other objects of that install by its own rules.
+				interrupted.Info.Status, interrupted.Labels = release.StatusPendingInstall, writerLabels(otherWriter, 1)
+				interrupted.Manifest += added[:strings.Index(added, "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kept-config")]
+				if err := cfg.Releases.Update(interrupted); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// The deployed revision has an object that the retry no longer
+				// contains.
+				deployed.Manifest += retired
+				if err := cfg.Releases.Update(deployed); err != nil {
+					t.Fatal(err)
+				}
+				interrupted = sandboxReleaseCopy(deployed)
+				interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+				interrupted.Manifest += added
+				if !test.pending {
+					interrupted.Info.Status, interrupted.Labels = release.StatusFailed, nil
+				}
+				if err := cfg.Releases.Create(interrupted); err != nil {
+					t.Fatal(err)
+				}
 			}
 			seed := func(apiVersion, kind, name string, annotations map[string]string) string {
 				object := &unstructured.Unstructured{}
@@ -409,22 +423,35 @@ metadata:
 				"meta.helm.sh/release-namespace": maintenanceNamespace, "helm.sh/resource-policy": "keep"})
 			foreign := seed("v1", "ConfigMap", "foreign-config", map[string]string{"meta.helm.sh/release-name": "another-release",
 				"meta.helm.sh/release-namespace": maintenanceNamespace})
-			old := seed("v1", "ConfigMap", "retired-config", owner)
+			old := ""
+			if !test.install {
+				old = seed("v1", "ConfigMap", "retired-config", owner)
+			}
 			c := &Client{}
 			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
 			upgrade := func() error {
 				return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
 			}
-			removed := test.pending && !test.proxy
-			if removed {
+			// The recovery removes every object of the abandoned revision that
+			// the retry lacks, in the order of its manifest.
+			var want []string
+			if test.pending {
+				if old != "" {
+					want = append(want, old)
+				}
+				if !test.proxy {
+					want = append(want, proxy)
+				}
+			}
+			if test.pending {
 				// Removals that keep failing create no revision, which could
 				// prune the pending revision that lists the objects.
 				kube.deleteError = errors.New("synthetic delete failure")
 				for attempt := 1; attempt <= 12; attempt++ {
 					err := upgrade()
 					history, historyErr := cfg.Releases.History(maintenanceReleaseName)
-					held, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
-					if err == nil || historyErr != nil || getErr != nil || len(history) != 2 || held.Info.Status != release.StatusPendingUpgrade || kube.objects[proxy] == nil {
+					held, getErr := cfg.Releases.Get(maintenanceReleaseName, interrupted.Version)
+					if err == nil || historyErr != nil || getErr != nil || len(history) != interrupted.Version || !held.Info.Status.IsPending() || kube.objects[proxy] == nil {
 						t.Fatalf("attempt %d gave up the abandoned revision or added a revision: %v, %d revisions", attempt, err, len(history))
 					}
 				}
@@ -434,17 +461,17 @@ metadata:
 				t.Fatal(err)
 			}
 			latest, err := cfg.Releases.Last(maintenanceReleaseName)
-			abandoned, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
-			if err != nil || getErr != nil || latest.Version != 3 || latest.Info.Status != release.StatusDeployed || abandoned.Info.Status != release.StatusFailed {
+			abandoned, getErr := cfg.Releases.Get(maintenanceReleaseName, interrupted.Version)
+			if err != nil || getErr != nil || latest.Version != interrupted.Version+1 || latest.Info.Status != release.StatusDeployed || abandoned.Info.Status.IsPending() {
 				t.Fatalf("the upgrade did not start again from the abandoned revision: %v %v", err, getErr)
 			}
-			if (kube.objects[proxy] == nil) != removed || (removed && !slices.Equal(kube.removed, []string{proxy})) || (!removed && len(kube.removed) != 0) {
-				t.Fatalf("removed %v, want only the proxy removed: %t", kube.removed, removed)
+			if !slices.Equal(kube.removed, want) || (kube.objects[proxy] == nil) != slices.Contains(want, proxy) {
+				t.Fatalf("removed %v, want %v", kube.removed, want)
 			}
-			if kube.objects[kept] == nil || kube.objects[foreign] == nil {
+			if !test.install && (kube.objects[kept] == nil || kube.objects[foreign] == nil) {
 				t.Fatal("an object with a keep policy or of another release was removed")
 			}
-			if kube.objects[old] != nil {
+			if old != "" && kube.objects[old] != nil {
 				t.Fatal("the upgrade kept an object of the deployed revision that the new release does not contain")
 			}
 		})

@@ -6,7 +6,6 @@ package helm
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -15,7 +14,6 @@ import (
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
-	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
@@ -142,27 +140,20 @@ func markRevisionFailed(cfg *action.Configuration, rel *release.Release, descrip
 	return nil
 }
 
-// removeAbandonedObjects removes the objects that only an abandoned revision
-// created. The upgrade after it compares the last deployed revision with the
-// new one, so Helm would leave an object that is in neither, for example the
-// Copilot proxy of an interrupted upgrade that enabled it. The caller plans in
-// view, which reads the abandoned revision as failed, and marks the revision
-// failed only after this removal: until then the pending revision keeps the
-// inventory, Helm creates no other revision that could prune it, and the next
-// write retries a failed removal. Only an object that still carries the
-// ownership of this release and no keep policy is removed, by its UID.
+// removeAbandonedObjects removes the objects of an abandoned revision that the
+// planned revision does not contain. Helm compares the last deployed revision
+// with the new one, so it would leave an object that only the abandoned
+// revision created, for example the Copilot proxy of an interrupted upgrade
+// that enabled it; and Helm only logs a deletion that fails, also when it
+// compares the abandoned revision itself because none was deployed. The caller
+// plans in view, which reads the abandoned revision as failed, and marks the
+// revision failed only after this removal: until then the pending revision
+// keeps the inventory, Helm creates no other revision that could prune it, and
+// the next write retries a failed removal. Only an object that still carries
+// the ownership of this release and no keep policy is removed, by its UID.
 func removeAbandonedObjects(ctx context.Context, view *action.Configuration, namespace, name string, abandoned *release.Release,
 	chrt *chart.Chart, values map[string]any,
 ) error {
-	deployed, err := view.Releases.Deployed(name)
-	if errors.Is(err, driver.ErrNoDeployedReleases) {
-		// Without a deployed revision, the upgrade compares the abandoned
-		// revision itself with the new one.
-		return nil
-	}
-	if err != nil {
-		return err
-	}
 	plan := action.NewUpgrade(view)
 	plan.Namespace, plan.ReuseValues, plan.DisableHooks = namespace, false, true
 	plan.DryRun, plan.DryRunOption = true, "client"
@@ -170,13 +161,15 @@ func removeAbandonedObjects(ctx context.Context, view *action.Configuration, nam
 	if err != nil {
 		return fmt.Errorf("plan the upgrade after the abandoned Helm revision %d: %w", abandoned.Version, err)
 	}
-	var lists [3]kube.ResourceList
-	for i, manifest := range []string{abandoned.Manifest, deployed.Manifest, planned.Manifest} {
-		if lists[i], err = view.KubeClient.Build(bytes.NewBufferString(manifest), false); err != nil {
-			return err
-		}
+	created, err := view.KubeClient.Build(bytes.NewBufferString(abandoned.Manifest), false)
+	if err != nil {
+		return err
 	}
-	for _, info := range lists[0].Difference(lists[1]).Difference(lists[2]) {
+	next, err := view.KubeClient.Build(bytes.NewBufferString(planned.Manifest), false)
+	if err != nil {
+		return err
+	}
+	for _, info := range created.Difference(next) {
 		if err := removeAbandonedObject(info, namespace, name); err != nil {
 			return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, abandoned.Version, err)
 		}
