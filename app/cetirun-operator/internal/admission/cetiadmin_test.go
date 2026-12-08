@@ -801,6 +801,64 @@ func TestCetiAdminHelmRevisionPreservesTrustedHistory(t *testing.T) {
 	}
 }
 
+func TestCetiAdminHelmRevisionAcceptsTheLabelsOfTheHelmDriver(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	ctx := context.Background()
+	f.updateTarget(t, func(agent *api.Agent) {
+		agent.Spec.Suspended = true
+		agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-driver-labels", ExpectedRevision: 1}
+		agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: agent.Spec.Helm.Maintenance.RequestID, Revision: 1, ObservedGeneration: agent.Generation, Phase: api.HelmMaintenancePhaseHeld}
+	})
+	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "runtime-config", Namespace: f.target.Status.Namespace, UID: "runtime-config-uid"}}
+	if err := f.kube.Create(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	f.heldMaintenance(t, []cetiadmin.ManagedResource{{APIVersion: "v1", Kind: "ConfigMap", ObjectIdentity: cetiadmin.ObjectIdentity{Name: config.Name, Namespace: config.Namespace, UID: config.UID}}})
+	historical := func(payload map[string]any) {
+		payload["chart"] = map[string]any{"metadata": map[string]any{"name": "runtime", "version": "1.0.0"}}
+	}
+	previous := maintenanceSecret(t, f.target, 1, "deployed", historical)
+	previous.ResourceVersion = ""
+	if err := f.kube.Create(ctx, previous); err != nil {
+		t.Fatal(err)
+	}
+	revision := func(status, description string, labels map[string]string) *corev1.Secret {
+		secret := maintenanceSecret(t, f.target, 2, status, historical, func(payload map[string]any) {
+			payload["info"].(map[string]any)["description"] = description
+		})
+		for key, value := range labels {
+			secret.Labels[key] = value
+		}
+		return secret
+	}
+	// Helm's Secret driver labels a revision createdAt when it creates it,
+	created := revision("pending-rollback", "Rollback to 1", map[string]string{"createdAt": "1796701186"})
+	created.UID, created.ResourceVersion = "", ""
+	if result := f.guard.Validate(ctx, adminRequest(t, admissionv1.Create, "", "Secret", "secrets", created, nil, f.actor)); !result.Allowed {
+		t.Fatalf("the next revision was not created: %v", result.Result)
+	}
+	created.UID, created.ResourceVersion = "revision-2", "2"
+	// and leaves createdAt out and sets modifiedAt when it records the result.
+	for _, test := range []struct {
+		name, status, description string
+		labels                    map[string]string
+		allowed                   bool
+	}{
+		{"deployed", "deployed", "Rollback to 1", map[string]string{"modifiedAt": "1796701190"}, true},
+		{"failed", "failed", `Rollback "synthetic" failed: synthetic error`, map[string]string{"modifiedAt": "1796701190"}, true},
+		{"createdAt kept", "deployed", "Rollback to 1", map[string]string{"createdAt": "1796701186", "modifiedAt": "1796701190"}, true},
+		{"createdAt changed", "deployed", "Rollback to 1", map[string]string{"createdAt": "1796700000", "modifiedAt": "1796701190"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := revision(test.status, test.description, test.labels)
+			next.UID, next.ResourceVersion = created.UID, created.ResourceVersion
+			if result := f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "Secret", "secrets", next, created, f.actor)); result.Allowed != test.allowed {
+				t.Fatalf("allowed=%v: %v", result.Allowed, result.Result)
+			}
+		})
+	}
+}
+
 func TestCetiAdminHelmRevisionRepair(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	f.updateTarget(t, func(agent *api.Agent) {

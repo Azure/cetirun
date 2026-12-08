@@ -168,6 +168,13 @@ func (h *CetiAdminHandler) cetiAdminRevision(ctx context.Context, request admiss
 		} else {
 			delete(next.Labels, "modifiedAt")
 		}
+		// Helm's Secret driver labels a revision createdAt only when it
+		// creates the revision, and leaves the label out when it updates it.
+		if created, found := old.Labels["createdAt"]; found {
+			if _, kept := next.Labels["createdAt"]; !kept {
+				next.Labels["createdAt"] = created
+			}
+		}
 		next.ManagedFields = old.ManagedFields
 		if !reflect.DeepEqual(previous, payload) || !reflect.DeepEqual(next, old) {
 			return admission.Denied("existing Helm revisions may change status and description only; history and values are retained")
