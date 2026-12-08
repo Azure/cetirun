@@ -1548,13 +1548,15 @@ def judged_turn(turn, deployment, model, allowed):
     reasoning of a model that does not reason goes; and so do the sampling parameters that the model refuses while it
     reasons, by LiteLLM's mapper of the Responses API. LiteLLM sends the turn as it is, without its mapper, so the drop
     settings of a call do not apply to it, and the provider gets what the mapper would refuse. A parameter that the
-    deployment allows (allowed_openai_params) and that the guard removed comes back, as LiteLLM's Responses API sends
-    it with drop_params. The turn keeps its model: the connection's deployment decides."""
+    deployment allows (allowed_openai_params) and that those two rules removed comes back as the effort left it, as
+    LiteLLM's Responses API sends it with drop_params; an effort that the deployment does not take stays out, as on a
+    call over HTTP. The turn keeps its model: the connection's deployment decides."""
     judged = {name: value for name, value in turn.items() if name not in LITELLM_CALL_SETTINGS}
     changes, efforts = send_taken_effort(judged, deployment, True)
+    taken = dict(judged)
     dropped = [name for name in strip_refused_reasoning(judged, deployment, True) if name not in allowed]
     removed = [name for name in strip_sampling(judged, deployment, True) if name not in allowed]
-    judged.update({name: turn[name] for name in allowed if name in turn and name not in judged})
+    judged.update({name: taken[name] for name in allowed if name in taken and name not in judged})
     judged.update({name: turn[name] for name in LITELLM_CALL_SETTINGS if name in turn})
     place = f"a turn of a Responses WebSocket for {model}"
     log_effort_changes(changes, efforts, place)

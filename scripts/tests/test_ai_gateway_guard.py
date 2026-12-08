@@ -3817,6 +3817,28 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertEqual(self.websocket_turn(defaults, create)["reasoning"], {"effort": "minimal"})
 
+    def test_a_responses_websocket_turn_keeps_out_an_effort_that_the_deployment_does_not_take(self):
+        # Fourth review of #752: with reasoning_effort_levels [] and allowed_openai_params [reasoning], a turn with only
+        # reasoning {effort: high} lost the object to the empty declaration, and the guard then put the turn's object
+        # back as one that the deployment allows: the turn kept high, which a call over HTTP loses. With a summary, the
+        # object stayed without its effort. Only what the rules for a model that does not reason or for the sampling
+        # removed comes back, as the effort left it.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        declared = self.model_deployment("gpt-5", "openai/gpt-5")
+        declared["model_info"]["reasoning_effort_levels"] = []
+        declared["litellm_params"]["allowed_openai_params"] = ["reasoning", "temperature"]
+        _, defaults = self.opened_websocket(declared, opened)
+        create = {"type": "response.create", "input": "hi"}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high", "summary": "auto"}}),
+                             {**create, "reasoning": {"summary": "auto"}})
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "high"}}, declared))
+            # The sampling that the model refuses while it reasons, which the deployment allows, still comes back.
+            self.assertEqual(self.websocket_turn(defaults, {**create, "temperature": 0, "reasoning": {"effort": "high"}}),
+                             {**create, "temperature": 0})
+
     def test_a_responses_websocket_turn_goes_as_it_is_when_the_guard_cannot_judge_it(self):
         self.with_litellms_rules()
         opened = self.with_responses_websocket()
