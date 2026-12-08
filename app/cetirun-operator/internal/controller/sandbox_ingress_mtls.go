@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/ingressmtls"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"github.com/Azure/CetiRun/app/internal/terminalpolicy"
 	istioapi "istio.io/api/networking/v1beta1"
 	istio "istio.io/client-go/pkg/apis/networking/v1beta1"
@@ -118,11 +119,15 @@ func (r *AgentReconciler) sandboxIngressMTLSInputs(ctx context.Context, attempt 
 	if !ref.Matches(gateway.UID, gateway.ResourceVersion) || !gateway.DeletionTimestamp.IsZero() {
 		return ref.Stale("Gateway", "its UID or pinned resourceVersion changed, or it is terminating")
 	}
+	host, err := browserorigin.Host(attempt.agent.Name, string(attempt.agent.UID), r.DomainSuffix)
+	if err != nil {
+		return fmt.Errorf("mTLS requires a valid UID-bound browser origin: %w", err)
+	}
 	https := false
 	for _, server := range gateway.Spec.Servers {
 		https = https || server.Port != nil && server.Port.Number == 443 && server.Port.Protocol == "HTTPS" &&
 			server.Tls != nil && server.Tls.Mode == istioapi.ServerTLSSettings_SIMPLE &&
-			server.Tls.CredentialName != "" && slices.Contains(server.Hosts, r.DomainSuffix)
+			server.Tls.CredentialName != "" && (slices.Contains(server.Hosts, host) || slices.Contains(server.Hosts, "*."+r.DomainSuffix))
 	}
 	if !https || len(platform.Topology.Ingress) == 0 {
 		return fmt.Errorf("mTLS must retain the shared browser HTTPS Gateway")
@@ -278,8 +283,22 @@ func (r *AgentReconciler) restrictMTLSRoute(ctx context.Context, agent *api.Agen
 	if !hasTLS || len(ports) == 0 {
 		return fmt.Errorf("mTLS publication requires its TLS destination policy and Service")
 	}
-	desktopPath, terminalPath := "/"+agent.Name+"/desktop", "/"+agent.Name+"/term"
+	desktopPath, terminalPath := "/desktop", "/term"
+	portalHost := r.PortalServiceHost
+	if portalHost == "" {
+		portalHost = "cetirun-portal.cetirun-system.svc.cluster.local"
+	}
 	route.Spec.Http = slices.DeleteFunc(route.Spec.Http, func(http *istioapi.HTTPRoute) bool {
+		// The platform handoff stays on the exact instance host but terminates
+		// at Portal over mesh mTLS, not at a workload's native TLS port.
+		if len(http.Match) == 1 && len(http.Route) == 1 {
+			match, destination := http.Match[0], http.Route[0].Destination
+			if match.Uri != nil && match.Method.GetExact() == "GET" &&
+				(match.Uri.GetExact() == "/_cetirun/auth/start" || match.Uri.GetExact() == "/_cetirun/auth/callback") &&
+				destination != nil && destination.Host == portalHost && destination.Port.GetNumber() == 8080 {
+				return false
+			}
+		}
 		for _, match := range http.Match {
 			if agent.Spec.Agent.Type != api.AgentTypeCustom && match.Uri != nil &&
 				((!ports[serviceHost][novncPort] && (match.Uri.GetExact() == desktopPath || match.Uri.GetPrefix() == desktopPath)) ||

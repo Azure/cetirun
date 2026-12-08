@@ -243,7 +243,7 @@ func (r *AgentReconciler) reconcileCustom(ctx context.Context, instance *api.Age
 		}
 	}
 	values["agentType"] = "custom"
-	desktop := map[string]any{"novncPathPrefix": instance.Name + "/desktop/"}
+	desktop := map[string]any{"novncPathPrefix": "desktop/"}
 	if r.ChartRegistry != "" {
 		desktop["image"] = map[string]any{"repository": r.ChartRegistry + "/cetirun-desktop"}
 		values["ttyd"] = deepMerge(values["ttyd"], map[string]any{

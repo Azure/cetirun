@@ -346,7 +346,9 @@ openclaw:
       trustedProxies:
         - "127.0.0.6"
       controlUi:
-        dangerouslyAllowHostHeaderOriginFallback: true
+        # Require the gateway-provided exact Origin; never trust Host as a
+        # browser-origin fallback.
+        dangerouslyAllowHostHeaderOriginFallback: false
     logging:
       level: "info"
     # -- Disable startup version check (prevents network call at launch)
@@ -444,7 +446,7 @@ hermes:
     API_SERVER_PORT: "8642"
     API_SERVER_KEY: ""
     API_SERVER_CORS_ORIGINS: ""
-    # -- Operator-owned external Webapp URL, including its /ui/<instance> prefix.
+    # -- Operator-owned external Webapp URL at the instance origin root.
     HERMES_WEBAPP_PUBLIC_URL: ""
   gateway:
     enabled: true

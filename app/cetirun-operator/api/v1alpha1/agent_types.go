@@ -243,7 +243,7 @@ type AgentStatus struct {
 	Phase string `json:"phase,omitempty"`
 
 	// AccessURL is the HTTPS endpoint for the instance's native agent UI.
-	// Example: "https://cetirun.example.com/ui/alice/"
+	// Example: "https://alice-01234567-89ab-cdef-0123-456789abcdef.apps.example.com/"
 	// +optional
 	AccessURL string `json:"accessUrl,omitempty"`
 

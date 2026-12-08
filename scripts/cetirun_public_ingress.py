@@ -40,6 +40,7 @@ CERT_CRDS = ("certificates.cert-manager.io", "certificaterequests.cert-manager.i
 CLUSTER_KINDS = {"Namespace", "CustomResourceDefinition", "ClusterRole", "ClusterRoleBinding",
                  "MutatingWebhookConfiguration", "ValidatingWebhookConfiguration", "GatewayClass"}
 CERTIFICATES = {"staging": "cetirun-tls-staging", "production": "cetirun-tls"}
+INSTANCE_CERTIFICATES = {"staging": "cetirun-apps-tls-staging", "production": "cetirun-apps-tls"}
 
 
 class IngressError(ValueError):
@@ -76,6 +77,17 @@ def dns_name(value):
             and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in value.split(".")))
 
 
+def validate_legacy_domain(legacy, domain, instance_suffix=""):
+    require(isinstance(legacy, str), "legacyDomain must be a hostname string or empty")
+    if not legacy:
+        return
+    require(dns_name(legacy) and not re.fullmatch(r"[0-9.]+", legacy),
+            "legacyDomain must be one lowercase DNS hostname without a wildcard or IP address")
+    require(legacy != domain and (not instance_suffix or
+            (legacy != instance_suffix and not legacy.endswith("." + instance_suffix))),
+            "legacyDomain must differ from domain and be outside instanceDomainSuffix")
+
+
 def label(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value))
 
@@ -87,7 +99,8 @@ def absolute_path(value, name):
 
 
 def normalize(data):
-    keys(data, {"target", "ingress", "dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds"}, "configuration")
+    keys(data, {"target", "ingress", "dns", "azure", "certManager", "acme", "stateDirectory", "timeoutSeconds",
+                "instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"}, "configuration")
     c = copy.deepcopy(data)
     target = c.setdefault("target", {})
     keys(target, {"kubeconfig", "context", "cluster", "server", "clusterUID"}, "target")
@@ -146,6 +159,20 @@ def normalize(data):
     require(isinstance(acme["email"], str) and (not acme["email"] or bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", acme["email"]))), "acme.email must be empty or an email address")
     c.setdefault("timeoutSeconds", 600)
     require(type(c["timeoutSeconds"]) is int and 30 <= c["timeoutSeconds"] <= 1800, "timeoutSeconds must be an integer from 30 to 1800")
+    if c.get("instanceDomainSuffix"):
+        require(dns_name(c["instanceDomainSuffix"]), "instanceDomainSuffix must be a DNS hostname")
+        dns_config = c.get("instanceAzureDNS")
+        require(isinstance(dns_config, dict), "instanceAzureDNS is required with instanceDomainSuffix")
+        keys(dns_config, {"subscriptionID", "resourceGroupName", "hostedZoneName", "managedIdentityClientID", "managedIdentityResourceID", "oidcIssuer"}, "instanceAzureDNS")
+        for field in ("subscriptionID", "resourceGroupName", "hostedZoneName", "managedIdentityClientID", "managedIdentityResourceID", "oidcIssuer"):
+            text_field(dns_config.get(field), "instanceAzureDNS." + field)
+        require(dns_name(dns_config["hostedZoneName"]), "instanceAzureDNS.hostedZoneName must be a DNS hostname")
+        suffix = c["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns_config["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within instanceAzureDNS.hostedZoneName")
+    c.setdefault("legacyDomain", "")
+    validate_legacy_domain(c["legacyDomain"], dns.get("domain", ""), c.get("instanceDomainSuffix", ""))
     absolute_path(c.get("stateDirectory"), "stateDirectory")
     state = Path(c["stateDirectory"]).resolve()
     require(state != ROOT and ROOT not in state.parents, "stateDirectory must be outside the repository")
@@ -154,12 +181,28 @@ def normalize(data):
 
 def chart_values(c, domain, production=False, bootstrap=True):
     i = c["ingress"]
+    validate_legacy_domain(c.get("legacyDomain", ""), domain, c.get("instanceDomainSuffix", ""))
     values = {"publicTLS": {"enabled": True, "bootstrapOnly": bootstrap,
-              "domain": domain, "ingressNamespace": i["namespace"],
+              "domain": domain, "legacyDomain": c.get("legacyDomain", ""), "ingressNamespace": i["namespace"],
               "ingressServiceHostname": f"{i['service']}.{i['namespace']}.svc.cluster.local",
               "gateway": {"name": i["gatewayName"]},
               "acme": {"email": c["acme"]["email"], "stagingCertificateEnabled": True,
                        "productionCertificateEnabled": production}}}
+    if c.get("instanceDomainSuffix"):
+        values["publicTLS"]["instanceDomainSuffix"] = c["instanceDomainSuffix"]
+        dns = c.get("instanceAzureDNS", {})
+        values["publicTLS"]["acme"].update({
+            "instanceStagingCertificateEnabled": True,
+            "instanceProductionCertificateEnabled": production,
+            "azureDNS": {
+                "subscriptionID": dns.get("subscriptionID", ""),
+                "resourceGroupName": dns.get("resourceGroupName", ""),
+                "hostedZoneName": dns.get("hostedZoneName", ""),
+                "managedIdentityClientID": dns.get("managedIdentityClientID", ""),
+                "managedIdentityResourceID": dns.get("managedIdentityResourceID", ""),
+                "oidcIssuer": dns.get("oidcIssuer", ""),
+            },
+        })
     if bootstrap:
         values.update({name: {"enabled": False} for name in
                        ("cetirun-operator", "cetirun-portal", "cetirun-ai-gateway", "cetirun-connections-mcp")})
@@ -245,6 +288,12 @@ def check_dns(domain, ip):
                 "Public DNS must resolve only to the IPv4 ingress address, without an AAAA record")
 
 
+def check_instance_dns(domain_suffix, ip):
+    # Query a concrete instance hostname; wildcard records are not returned by
+    # querying the zone apex itself.
+    check_dns("probe." + domain_suffix, ip)
+
+
 def service_identity(service):
     spec = service.get("spec", {})
     addresses = service.get("status", {}).get("loadBalancer", {}).get("ingress", [])
@@ -274,6 +323,22 @@ class Ingress:
         self.support.mkdir(parents=True)
         for filename in ("images.lock.json", "cert-manager-values.yaml"):
             shutil.copyfile(SUPPORT / filename, self.support / filename)
+        # Azure DNS DNS-01 uses cert-manager's workload identity. Keep the
+        # identity binding in the rendered Helm values so the controller
+        # ServiceAccount and Pod template are covered by the same pinned
+        # release receipt as the rest of cert-manager.
+        if config.get("instanceDomainSuffix"):
+            cm_values_path = self.support / "cert-manager-values.yaml"
+            cm_values = load_yaml(cm_values_path)
+            client_id = config["instanceAzureDNS"]["managedIdentityClientID"]
+            cm_values.setdefault("serviceAccount", {})["name"] = "cert-manager"
+            cm_values.setdefault("serviceAccount", {}).setdefault("annotations", {})[
+                "azure.workload.identity/client-id"] = client_id
+            cm_values.setdefault("podLabels", {})["azure.workload.identity/use"] = "true"
+            # The wildcard solver is a namespace-scoped Issuer. cert-manager
+            # disables ambient credentials for Issuers unless explicitly enabled.
+            cm_values.setdefault("extraArgs", []).append("--issuer-ambient-credentials=true")
+            cm_values_path.write_text(yaml.safe_dump(cm_values, sort_keys=False))
         digest = hashlib.sha256()
         for path in sorted([*self.chart.rglob("*"), *self.support.rglob("*")]):
             if path.is_file():
@@ -319,6 +384,10 @@ class Ingress:
 
     def az(self, *args):
         return json.loads(self.run(["az", *args, "--subscription", self.config["azure"]["subscriptionId"], "--output", "json"]))
+
+    def az_for_instance_dns(self, *args):
+        subscription = self.config["instanceAzureDNS"]["subscriptionID"]
+        return json.loads(self.run(["az", *args, "--subscription", subscription, "--output", "json"]))
 
     def get(self, kind, name, namespace=None, *, metadata_only=False):
         args = ["get", kind, name, "--ignore-not-found", "-o", "jsonpath={.metadata}" if metadata_only else "json"]
@@ -381,8 +450,14 @@ class Ingress:
                 raise IngressError("Cannot read prior ingress state") from None
         coordinates = {k: self.config.get(k) for k in ("target", "ingress", "dns", "azure")}
         coordinates["certManager"] = {k: self.config["certManager"][k] for k in ("namespace", "release")}
+        # Keep receipts without these optional features compatible, while binding
+        # every instance DNS/solver coordinate before any journaled mutation.
+        for key in ("instanceDomainSuffix", "instanceAzureDNS", "legacyDomain"):
+            if self.config.get(key):
+                coordinates[key] = self.config[key]
         fingerprint = hashlib.sha256(json.dumps(coordinates, sort_keys=True).encode()).hexdigest()
-        require(not self.state or self.state.get("identity") == fingerprint, "Private state belongs to a different target, domain or ingress")
+        require(not self.state or self.state.get("identity") == fingerprint,
+                "Private state belongs to a different target, domain, ingress or DNS solver; review the prior receipt before using a new stateDirectory")
         self.state.setdefault("identity", fingerprint)
 
     def archive_check(self):
@@ -494,6 +569,78 @@ class Ingress:
         if self.state.get("publicIPId"):
             require(ip["id"].lower() == self.state["publicIPId"].lower(), "Azure Public IP resource changed")
         self.state["publicIPId"] = ip["id"]
+
+    def instance_dns_identity_check(self):
+        """Verify the supplied UAMI federation and DNS-zone write role.
+
+        This is deliberately read-only. Provisioning the identity, federated
+        credential, and role assignment belongs to the environment bootstrap;
+        a connected preparation refuses to proceed when any binding is absent.
+        """
+        if not self.config.get("instanceDomainSuffix"):
+            return
+        dns = self.config["instanceAzureDNS"]
+        suffix = self.config["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within the configured Azure DNS zone")
+        identity = self.az_for_instance_dns("identity", "show", "--ids", dns["managedIdentityResourceID"])
+        require(identity.get("clientId") == dns["managedIdentityClientID"],
+                "Azure DNS managed identity resource does not match managedIdentityClientID")
+        zone_id = (f"/subscriptions/{dns['subscriptionID']}/resourceGroups/{dns['resourceGroupName']}"
+                   f"/providers/Microsoft.Network/dnsZones/{dns['hostedZoneName']}")
+        assignments = self.az_for_instance_dns("role", "assignment", "list", "--scope", zone_id,
+                                               "--assignee", dns["managedIdentityClientID"])
+        require(any("DNS Zone Contributor" in str(item.get("roleDefinitionName", "")) for item in assignments),
+                "Managed identity lacks DNS Zone Contributor on the configured Azure DNS zone")
+        federated = self.az_for_instance_dns("rest", "--method", "get", "--url",
+                                             dns["managedIdentityResourceID"] +
+                                             "/federatedIdentityCredentials?api-version=2023-01-31").get("value", [])
+        expected_subject = f"system:serviceaccount:{self.config['certManager']['namespace']}:cert-manager"
+        issuer = ""
+        if self.config.get("azure", {}).get("tenantId"):
+            # The issuer is checked against the AKS OIDC issuer when the
+            # cluster is Azure-managed; an empty issuer is never accepted.
+            try:
+                aks = self.az("aks", "show", "--resource-group", self.config["azure"]["resourceGroup"],
+                               "--name", self.config["azure"]["clusterName"])
+                issuer = (aks.get("oidcIssuerProfile") or {}).get("issuerUrl", "")
+            except (KeyError, IngressError):
+                issuer = ""
+        issuer = issuer or dns.get("oidcIssuer", "")
+        require(issuer and any((item.get("properties") or {}).get("subject") == expected_subject
+                               and (item.get("properties") or {}).get("issuer") == issuer
+                               and "api://AzureADTokenExchange" in (item.get("properties") or {}).get("audiences", [])
+                    for item in federated),
+                "Managed identity has no matching issuer, subject, or audience for the cert-manager ServiceAccount")
+
+    def ensure_instance_dns(self):
+        if not self.config.get("instanceDomainSuffix"):
+            return
+        dns = self.config["instanceAzureDNS"]
+        suffix = self.config["instanceDomainSuffix"].lower().rstrip(".")
+        zone = dns["hostedZoneName"].lower().rstrip(".")
+        require(suffix == zone or suffix.endswith("." + zone),
+                "instanceDomainSuffix must be within the configured Azure DNS zone")
+        relative = suffix[:-len(zone)].rstrip(".") if suffix != zone else ""
+        record_name = "*." + relative if relative else "*"
+        listed = self.az_for_instance_dns("network", "dns", "record-set", "a", "list",
+                                          "--resource-group", dns["resourceGroupName"],
+                                          "--zone-name", dns["hostedZoneName"])
+        require(isinstance(listed, list), "Azure DNS A record listing returned an invalid response")
+        existing = next((item for item in listed if item.get("name", "").lower().rstrip(".") == record_name), None)
+        records = {item.get("ipv4Address") for item in (existing or {}).get("aRecords", [])}
+        if records == {self.service["ip"]}:
+            return
+        require(not records, "Existing wildcard DNS record does not point only to the ingress address")
+        self.mutate("instance-wildcard-dns", lambda: (
+            self.az_for_instance_dns("network", "dns", "record-set", "a", "create",
+                                     "--resource-group", dns["resourceGroupName"], "--zone-name", dns["hostedZoneName"],
+                                     "--name", record_name, "--ttl", "300"),
+            self.az_for_instance_dns("network", "dns", "record-set", "a", "add-record",
+                                     "--resource-group", dns["resourceGroupName"], "--zone-name", dns["hostedZoneName"],
+                                     "--name", record_name, "--ipv4-address", self.service["ip"])))
+        check_instance_dns(self.config["instanceDomainSuffix"], self.service["ip"])
 
     def resource_check(self, doc, release, namespace):
         group = doc["apiVersion"].split("/")[0] if "/" in doc["apiVersion"] else ""
@@ -778,7 +925,20 @@ class Ingress:
                     if container["image"].split("@")[-1] == self.lock[role]["digest"]:
                         found.add(role)
                         if role == "controller":
+                            if self.config.get("instanceDomainSuffix"):
+                                template = dep["spec"]["template"]
+                                require(template["spec"].get("serviceAccountName") == "cert-manager",
+                                        "cert-manager controller must use the federated cert-manager ServiceAccount")
+                                require(template.get("metadata", {}).get("labels", {}).get("azure.workload.identity/use") == "true",
+                                        "cert-manager controller must enable Azure Workload Identity on its Pod template")
+                                account = self.get("serviceaccount", "cert-manager", cm["namespace"], metadata_only=True)
+                                annotations = (account or {}).get("metadata", {}).get("annotations", {})
+                                require(annotations.get("azure.workload.identity/client-id") == self.config["instanceAzureDNS"]["managedIdentityClientID"],
+                                        "cert-manager ServiceAccount must bind the configured Azure DNS managed identity")
                             args = container.get("args", [])
+                            if self.config.get("instanceDomainSuffix"):
+                                require(option(args, "--issuer-ambient-credentials") == "true",
+                                        "cert-manager must enable --issuer-ambient-credentials=true for the Azure DNS Issuer")
                             require(option(args, "--acme-http01-solver-image") == self.lock["acmesolver"]["image"],
                                     "cert-manager HTTP-01 solver must use the supported pinned image")
                             enabled = False
@@ -828,6 +988,12 @@ class Ingress:
             ("cert-manager.io/v1", "Issuer", "cetirun-letsencrypt-production"),
             ("cert-manager.io/v1", "Certificate", "cetirun-tls-staging"),
         }
+        if self.config.get("instanceDomainSuffix"):
+            expected.update({
+                ("cert-manager.io/v1", "Issuer", "cetirun-apps-letsencrypt-staging"),
+                ("cert-manager.io/v1", "Issuer", "cetirun-apps-letsencrypt-production"),
+                ("cert-manager.io/v1", "Certificate", "cetirun-apps-tls-staging"),
+            })
         actual = []
         for doc in documents:
             metadata = doc.get("metadata", {})
@@ -836,7 +1002,10 @@ class Ingress:
                     "Certificate bootstrap contains unexpected namespaces or hooks")
             actual.append((doc.get("apiVersion"), doc.get("kind"), metadata.get("name")))
         prod = ("cert-manager.io/v1", "Certificate", "cetirun-tls")
-        allowed = (expected | {prod},) if production else (expected, expected | {prod})
+        prod_set = {prod}
+        if self.config.get("instanceDomainSuffix"):
+            prod_set.add(("cert-manager.io/v1", "Certificate", "cetirun-apps-tls"))
+        allowed = (expected | prod_set,) if production else (expected, expected | prod_set)
         require(len(actual) == len(set(actual)) and set(actual) in allowed,
                 "Certificate bootstrap contains application or unexpected resources; refusing downgrade")
 
@@ -904,9 +1073,12 @@ class Ingress:
         # release's Certificate has not yet been created.
         if self.api_groups.issuperset({"certificates.cert-manager.io"}):
             certificates = json.loads(self.kube("get", "certificates.cert-manager.io", "--namespace", i["namespace"], "-o", "json"))["items"]
+            managed_certificates = set(CERTIFICATES.values())
+            if self.config.get("instanceDomainSuffix"):
+                managed_certificates.update(INSTANCE_CERTIFICATES.values())
             for cert in certificates:
-                if cert["spec"].get("secretName") in CERTIFICATES.values():
-                    require(cert["metadata"]["name"] in CERTIFICATES.values()
+                if cert["spec"].get("secretName") in managed_certificates:
+                    require(cert["metadata"]["name"] in managed_certificates
                             and metadata_owned(cert, i["release"], i["releaseNamespace"]), "Another Certificate already writes the target TLS Secret")
 
     def preflight(self):
@@ -914,6 +1086,7 @@ class Ingress:
         self.target_check()
         if self.config["dns"]["mode"] == "azure-public-ip":
             self.azure_check()
+        self.instance_dns_identity_check()
         self.render(self.domain)
         self.cert_manager_check()
         self.ingress_ownership_check()
@@ -921,6 +1094,8 @@ class Ingress:
             require(not self.state.get("domain") or self.state["domain"] == self.domain, "Public hostname changed since preparation")
         if self.config["dns"]["mode"] == "custom":
             check_dns(self.domain, self.service["ip"])
+        if self.config.get("legacyDomain"):
+            check_dns(self.config["legacyDomain"], self.service["ip"])
 
     def assign_dns(self):
         if not self.public_ip:
@@ -1034,15 +1209,19 @@ class Ingress:
     def route_ready(self):
         i = self.config["ingress"]
         route = self.get("httproute.gateway.networking.k8s.io", "cetirun-http-redirect", i["namespace"]) or {}
+        sections = {"acme-http"}
+        if self.config.get("legacyDomain"):
+            sections.add("acme-http-legacy")
+        ready = set()
         for parent in route.get("status", {}).get("parents", []):
             ref = parent.get("parentRef", {})
             if (ref.get("name") == i["gatewayName"] and ref.get("namespace", i["namespace"]) == i["namespace"]
                     and ref.get("group", "gateway.networking.k8s.io") == "gateway.networking.k8s.io"
-                    and ref.get("kind", "Gateway") == "Gateway" and ref.get("sectionName") == "acme-http" and parent.get("controllerName") == "istio.io/gateway-controller"):
+                    and ref.get("kind", "Gateway") == "Gateway" and ref.get("sectionName") in sections and parent.get("controllerName") == "istio.io/gateway-controller"):
                 observed = {"metadata": route.get("metadata", {}), "status": parent}
                 if condition(observed, "Accepted") and condition(observed, "ResolvedRefs"):
-                    return True
-        return False
+                    ready.add(ref["sectionName"])
+        return ready == sections
 
     def preserve_service(self):
         i = self.config["ingress"]
@@ -1052,11 +1231,21 @@ class Ingress:
     def certificate_ready(self, stage):
         name = CERTIFICATES[stage]
         certificate = self.get("certificate.cert-manager.io", name, self.config["ingress"]["namespace"])
-        return bool(certificate and condition(certificate, "Ready"))
+        if not (certificate and condition(certificate, "Ready")):
+            return False
+        if self.config.get("instanceDomainSuffix"):
+            instance = self.get("certificate.cert-manager.io", INSTANCE_CERTIFICATES[stage], self.config["ingress"]["namespace"])
+            return bool(instance and condition(instance, "Ready"))
+        return True
 
     def issuer_ready(self, stage):
         issuer = self.get("issuer.cert-manager.io", "cetirun-letsencrypt-" + stage, self.config["ingress"]["namespace"])
-        return bool(issuer and condition(issuer, "Ready"))
+        if not (issuer and condition(issuer, "Ready")):
+            return False
+        if self.config.get("instanceDomainSuffix"):
+            instance = self.get("issuer.cert-manager.io", "cetirun-apps-letsencrypt-" + stage, self.config["ingress"]["namespace"])
+            return bool(instance and condition(instance, "Ready"))
+        return True
 
     def renewal_check(self, certificate):
         status = certificate.get("status", {})
@@ -1088,10 +1277,49 @@ class Ingress:
         leaf.write_text(chain[0] + "\n")
         intermediates.write_text("\n".join(chain[1:]) + "\n")
         self.run(["openssl", "x509", "-in", str(leaf), "-noout", "-checkend", "0"])
-        command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", self.domain]
+        for hostname in (self.domain, self.config.get("legacyDomain", "")):
+            if not hostname:
+                continue
+            command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", hostname]
+            if len(chain) > 1:
+                command += ["-untrusted", str(intermediates)]
+            self.run([*command, str(leaf)])
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0])).hexdigest()
+
+    def instance_certificate(self, *, check_served=True):
+        """Verify the wildcard Secret and that ingress serves it for an instance host."""
+        if not self.config.get("instanceDomainSuffix"):
+            return None
+        i = self.config["ingress"]
+        name = INSTANCE_CERTIFICATES["production"]
+        cert = self.get("certificate.cert-manager.io", name, i["namespace"])
+        require(cert and condition(cert, "Ready"), "Instance production wildcard Certificate is not Ready")
+        self.renewal_check(cert)
+        self.certificate_secret_check(cert)
+        secret_name = "cetirun-apps-tls"
+        encoded = self.kube("get", "secret", secret_name, "--namespace", i["namespace"], "-o", r"jsonpath={.data.tls\.crt}")
+        try:
+            pem = base64.b64decode(encoded, validate=True).decode("ascii")
+        except (ValueError, UnicodeError):
+            raise IngressError("Instance wildcard TLS Secret has no usable public certificate") from None
+        chain = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S)
+        require(chain, "Instance wildcard TLS Secret has no public certificate chain")
+        leaf = self.scratch / "instance-leaf.pem"
+        leaf.write_text(chain[0] + "\n")
+        probe = "probe." + self.config["instanceDomainSuffix"]
+        self.run(["openssl", "x509", "-in", str(leaf), "-noout", "-checkend", "0"])
+        intermediates = self.scratch / "instance-chain.pem"
+        intermediates.write_text("\n".join(chain[1:]) + "\n")
+        command = ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", probe]
         if len(chain) > 1:
             command += ["-untrusted", str(intermediates)]
         self.run([*command, str(leaf)])
+        if check_served:
+            with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
+                with tls_context().wrap_socket(raw, server_hostname=probe) as tls:
+                    require(hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() ==
+                            hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0])).hexdigest(),
+                            "Ingress is not serving the current instance wildcard certificate")
         return hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0])).hexdigest()
 
     def prepare(self, resolved=None, complete=None):
@@ -1123,6 +1351,7 @@ class Ingress:
             self.state["publicIPId"] = self.public_ip["id"]
         self.save()
         self.assign_dns()
+        self.ensure_instance_dns()
         self.state["domain"] = self.domain
         self.save()
         self.render(self.domain)
@@ -1137,8 +1366,13 @@ class Ingress:
         self.apply_stage(True)
         self.until(lambda: self.certificate_ready("production"), "Production certificate did not become Ready; inspect Certificate/Order/Challenge status")
         fingerprint = self.public_certificate()
+        # The public TLS bootstrap runs before the Istio release is installed;
+        # the wildcard Secret can be checked here, while served-SNI verification
+        # is deferred to the post-platform read-only verify command.
+        instance_fingerprint = self.instance_certificate(check_served=False)
         self.preserve_service()
-        self.state.update(domain=self.domain, certificateSHA256=fingerprint, prepared=True)
+        self.state.update(domain=self.domain, certificateSHA256=fingerprint,
+                          instanceCertificateSHA256=instance_fingerprint, prepared=True)
         self.save()
         if complete:
             self.mutate("full-platform-upgrade", complete)
@@ -1146,9 +1380,10 @@ class Ingress:
                 "oauthCallback": f"https://{self.domain}/oauth2/callback",
                 "brokerCallback": f"https://{self.domain}/api/v1/connections/callback"}
 
-    def http(self, path, secure=True):
-        connection = (http.client.HTTPSConnection(self.domain, timeout=15, context=tls_context())
-                      if secure else http.client.HTTPConnection(self.domain, timeout=15))
+    def http(self, path, secure=True, *, domain=None):
+        hostname = domain or self.domain
+        connection = (http.client.HTTPSConnection(hostname, timeout=15, context=tls_context())
+                      if secure else http.client.HTTPConnection(hostname, timeout=15))
         try:
             connection.request("GET", path)
             response = connection.getresponse()
@@ -1162,6 +1397,10 @@ class Ingress:
         self.preflight()
         require(self.domain, "Azure Public IP does not have its configured DNS label")
         check_dns(self.domain, self.service["ip"])
+        if self.config.get("legacyDomain"):
+            check_dns(self.config["legacyDomain"], self.service["ip"])
+        if self.config.get("instanceDomainSuffix"):
+            check_instance_dns(self.config["instanceDomainSuffix"], self.service["ip"])
         i = self.config["ingress"]
         require(condition(self.get("gateway.gateway.networking.k8s.io", i["gatewayName"], i["namespace"]) or {}, "Programmed"),
                 "ACME Gateway is not Programmed at its current generation")
@@ -1169,11 +1408,28 @@ class Ingress:
         for stage in ("staging", "production"):
             require(self.issuer_ready(stage), "ACME Issuer is not Ready: " + stage)
         expected = self.public_certificate()
-        with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
-            with tls_context().wrap_socket(raw, server_hostname=self.domain) as tls:
-                require(hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() == expected, "Ingress is not serving the current cert-manager certificate")
+        instance_expected = self.instance_certificate(check_served=True)
+        for hostname in (self.domain, self.config.get("legacyDomain", "")):
+            if not hostname:
+                continue
+            with socket.create_connection((self.service["ip"], 443), timeout=15) as raw:
+                with tls_context().wrap_socket(raw, server_hostname=hostname) as tls:
+                    require(hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() == expected, "Ingress is not serving the current cert-manager certificate")
+        legacy = self.config.get("legacyDomain")
+        if legacy:
+            status, location, _ = self.http("/", secure=False, domain=legacy)
+            require(status == 301 and location == f"https://{legacy}/",
+                    "Legacy HTTP listener must redirect to its HTTPS hostname")
+            status, location, _ = self.http("/oauth2/callback?code=synthetic", domain=legacy)
+            require(status == 301 and location == f"https://{self.domain}/",
+                    "Legacy Portal must redirect to the current root without forwarding callback data")
         status, location, _ = self.http("/", secure=False)
         require(status == 301 and location == f"https://{self.domain}/", "Ordinary HTTP must redirect to HTTPS")
+        if instance_expected:
+            # A cert-manager renewal legitimately rotates the leaf. The served
+            # certificate was already checked against the current Secret above;
+            # do not mutate the preparation receipt during read-only verify.
+            pass
         status, location, _ = self.http("/")
         redirect = urlsplit(location or "")
         require(status in (302, 303) and redirect.scheme == "https" and redirect.hostname == "login.microsoftonline.com",

@@ -113,8 +113,8 @@ func TestToInstanceResponse(t *testing.T) {
 	if resp.Phase != "Pending" {
 		t.Errorf("Phase = %q, want %q", resp.Phase, "Pending")
 	}
-	if resp.AccessURL != "https://alice.cetirun.example.com" {
-		t.Errorf("AccessURL = %q, want %q", resp.AccessURL, "https://alice.cetirun.example.com")
+	if resp.AccessURL != "" {
+		t.Errorf("Pending instance advertised access: %q", resp.AccessURL)
 	}
 	if resp.CreatedAt != "2024-01-15T10:00:00Z" {
 		t.Errorf("CreatedAt = %q, want %q", resp.CreatedAt, "2024-01-15T10:00:00Z")
@@ -710,6 +710,8 @@ func TestCreateInstance_WithTailscaleAuthKey(t *testing.T) {
 
 func TestToInstanceResponse_WithTailscaleAuthKey(t *testing.T) {
 	instance := sampleInstance()
+	instance.UID = "00000000-0000-4000-8000-000000000001"
+	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue})
 	instance.Status.Phase = "Ready"
 	instance.Spec.GatewayTokenSecretRef = "gateway-token"
 	instance.Spec.Tailscale = &cetirunv1alpha1.TailscaleSpec{
@@ -731,6 +733,7 @@ func TestToInstanceResponse_WithTailscaleAuthKey(t *testing.T) {
 		Kube: kube.NewClient(fc),
 	}
 
+	h.Config.InstanceDomainSuffix = "apps.example.com"
 	resp, err := h.toInstanceResponse(context.Background(), instance)
 	if err != nil {
 		t.Fatalf("toInstanceResponse() error = %v", err)
@@ -739,8 +742,8 @@ func TestToInstanceResponse_WithTailscaleAuthKey(t *testing.T) {
 		t.Errorf("GatewayToken = %q, want %q", resp.GatewayToken, "gw-token-val")
 	}
 	// AccessURL must remain exactly as the instance status (no token appended).
-	if resp.AccessURL != "https://alice.cetirun.example.com" {
-		t.Errorf("AccessURL = %q, want %q", resp.AccessURL, "https://alice.cetirun.example.com")
+	if resp.AccessURL != "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/" {
+		t.Errorf("AccessURL = %q, want %q", resp.AccessURL, "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/")
 	}
 	if resp.TailscaleAuthKey != "tskey-auth-xxx" {
 		t.Errorf("TailscaleAuthKey = %q, want %q", resp.TailscaleAuthKey, "tskey-auth-xxx")
@@ -779,39 +782,14 @@ func TestToInstanceResponse_HermesAPIServerKey(t *testing.T) {
 	}
 }
 
-func TestCustomAccessService(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		desktop  metav1.ConditionStatus
-		terminal metav1.ConditionStatus
-		want     string
-	}{
-		{"legacy desktop", "", "", "desktop"},
-		{"terminal only", metav1.ConditionFalse, metav1.ConditionTrue, "term"},
-		{"both ready", metav1.ConditionTrue, metav1.ConditionTrue, "desktop"},
-		{"both disabled", metav1.ConditionFalse, metav1.ConditionFalse, ""},
-		{"terminal pending", metav1.ConditionFalse, metav1.ConditionUnknown, ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var conditions []metav1.Condition
-			if test.desktop != "" {
-				conditions = append(conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionDesktopConfigured, Status: test.desktop})
-			}
-			if test.terminal != "" {
-				conditions = append(conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionTerminalConfigured, Status: test.terminal})
-			}
-			if got := customAccessService(conditions, true); got != test.want {
-				t.Fatalf("service=%q, want %q", got, test.want)
-			}
-		})
-	}
-}
-
 func TestToInstanceResponse_CustomDesktopWithoutNativeCredentials(t *testing.T) {
 	instance := sampleInstance()
+	instance.UID = "00000000-0000-4000-8000-000000000001"
+	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue})
 	instance.Spec.Agent.Type = cetirunv1alpha1.AgentTypeCustom
 	instance.Spec.GatewayTokenSecretRef = "native-secret"
 	instance.Status.AccessURL = ""
+	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionDesktopConfigured, Status: metav1.ConditionTrue})
 	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{
 		Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue,
 	})
@@ -828,11 +806,12 @@ func TestToInstanceResponse_CustomDesktopWithoutNativeCredentials(t *testing.T) 
 			{Name: "manager", Args: []string{"--chart-version=1.0.0", "--domain-suffix=platform.example.com"}},
 		}}}}}
 	h := &InstanceHandler{Kube: kube.NewClient(newFakeClient(instance, secret, operator))}
+	h.Config.InstanceDomainSuffix = "apps.example.com"
 	resp, err := h.toInstanceResponse(context.Background(), instance)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.AccessURL != "https://platform.example.com/alice/desktop/" || resp.Agent.Type != "custom" || instance.Status.AccessURL != "" {
+	if resp.AccessURL != "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/" || resp.DesktopURL != "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/" || resp.Agent.Type != "custom" || instance.Status.AccessURL != "" {
 		t.Fatal("Custom platform access was lost")
 	}
 	if resp.GatewayToken != "" || resp.APIServerKey != "" {
@@ -903,6 +882,8 @@ func TestToInstanceResponse_TailscaleSecretMissing(t *testing.T) {
 
 func TestToInstanceResponse_NoTailscale(t *testing.T) {
 	instance := sampleInstance()
+	instance.UID = "00000000-0000-4000-8000-000000000001"
+	instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{Type: cetirunv1alpha1.ConditionIngressReady, Status: metav1.ConditionTrue})
 	instance.Status.Phase = "Ready"
 	instance.Spec.GatewayTokenSecretRef = "gateway-token"
 	// Tailscale is nil (not enabled).
@@ -917,6 +898,7 @@ func TestToInstanceResponse_NoTailscale(t *testing.T) {
 		Kube: kube.NewClient(fc),
 	}
 
+	h.Config.InstanceDomainSuffix = "apps.example.com"
 	resp, err := h.toInstanceResponse(context.Background(), instance)
 	if err != nil {
 		t.Fatalf("toInstanceResponse() error = %v", err)
@@ -925,8 +907,8 @@ func TestToInstanceResponse_NoTailscale(t *testing.T) {
 		t.Errorf("GatewayToken = %q, want %q", resp.GatewayToken, "gw-token-val")
 	}
 	// AccessURL must remain exactly as the instance status (no token appended).
-	if resp.AccessURL != "https://alice.cetirun.example.com" {
-		t.Errorf("AccessURL = %q, want %q", resp.AccessURL, "https://alice.cetirun.example.com")
+	if resp.AccessURL != "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/" {
+		t.Errorf("AccessURL = %q, want %q", resp.AccessURL, "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com/")
 	}
 	// TailscaleAuthKey should be empty when Tailscale is not configured.
 	if resp.TailscaleAuthKey != "" {

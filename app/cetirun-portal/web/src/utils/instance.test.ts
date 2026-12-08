@@ -18,47 +18,29 @@ describe("agentTypeLabel", () => {
   });
 });
 
-describe("Custom platform access", () => {
-  const instance: Pick<Instance, "agent" | "instanceName" | "accessUrl" | "conditions"> = {
-    agent: { type: "custom" },
-    instanceName: "alice",
-    accessUrl: "https://gateway.example.com/alice/term/",
-    conditions: [
-      { type: "IngressReady", status: "True", reason: "", message: "" },
-      { type: "DesktopConfigured", status: "False", reason: "", message: "" },
-      { type: "TerminalConfigured", status: "True", reason: "", message: "" },
-    ],
+describe("Instance browser endpoints", () => {
+  const origin = "https://alice-00000000-0000-4000-8000-000000000001.apps.example.com";
+  const instance: Pick<Instance, "agent" | "instanceName" | "accessUrl" | "webUIUrl" | "terminalUrl" | "desktopUrl"> = {
+    agent: { type: "custom" }, instanceName: "alice", accessUrl: `${origin}/`, terminalUrl: `${origin}/term/`,
   };
-
-  it("enables only the configured terminal and does not invent a native UI", () => {
-    expect(terminalUrl(instance)).toBe("https://gateway.example.com/alice/term");
+  it("uses only endpoints explicitly supplied by the backend", () => {
+    expect(terminalUrl(instance)).toBe(`${origin}/term/`);
     expect(desktopUrl(instance)).toBeUndefined();
     expect(agentUIUrl(instance)).toBeUndefined();
+    expect(terminalUrl({ ...instance, terminalUrl: undefined })).toBeUndefined();
   });
-
-  it("keeps an unready or unconfigured Custom terminal disabled", () => {
-    expect(terminalUrl({ ...instance, conditions: [] })).toBeUndefined();
-    expect(terminalUrl({
-      ...instance,
-      conditions: instance.conditions?.map((condition) => condition.type === "TerminalConfigured"
-        ? { ...condition, status: "False" as const } : condition),
-    })).toBeUndefined();
-  });
-
-  it("does not expose the terminal after ingress removal", () => {
-    expect(terminalUrl({
-      ...instance,
-      conditions: instance.conditions?.filter((condition) => condition.type !== "IngressReady"),
-    })).toBeUndefined();
-  });
-
-  it("keeps declared Web UI and platform terminal links separate", () => {
-    const editor = { ...instance, agent: { type: "custom" as const, port: 8080, webUI: true }, webUIUrl: "https://gateway.example.com/ui/alice/" };
-    expect(agentUIUrl(editor)).toBe("https://gateway.example.com/ui/alice/");
-    expect(terminalUrl(editor)).toBe("https://gateway.example.com/alice/term");
-    expect(desktopUrl(editor)).toBeUndefined();
-    expect(agentUIUrl({ ...instance, webUIUrl: editor.webUIUrl })).toBeUndefined();
+  it("keeps application and platform service links separate", () => {
+    const editor = { ...instance, agent: { type: "custom" as const, webUI: true }, webUIUrl: `${origin}/`, desktopUrl: `${origin}/desktop/` };
+    expect(agentUIUrl(editor)).toBe(`${origin}/`);
+    expect(terminalUrl(editor)).toBe(`${origin}/term/`);
+    expect(desktopUrl(editor)).toBe(`${origin}/desktop/`);
     expect(agentUIUrl({ ...editor, webUIUrl: undefined })).toBeUndefined();
-    expect(agentUIUrl({ ...editor, webUIUrl: "javascript:alert(1)" })).toBeUndefined();
+  });
+  it.each(["javascript:alert(1)", "http://apps.example.com/", `${origin}/ui/alice/`, `${origin}/?token=secret`, `https://user:password@${new URL(origin).host}/`])("rejects unsafe or obsolete UI addresses: %s", (webUIUrl) => {
+    expect(agentUIUrl({ ...instance, agent: { type: "hermes" }, webUIUrl })).toBeUndefined();
+  });
+  it("does not fall back to shared-domain service paths", () => {
+    expect(terminalUrl({ ...instance, terminalUrl: "https://portal.example.com/alice/term" })).toBeUndefined();
+    expect(desktopUrl({ ...instance, desktopUrl: "https://portal.example.com/alice/desktop/" })).toBeUndefined();
   });
 });

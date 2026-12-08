@@ -310,7 +310,6 @@ func (p *customProvider) Complete(_ context.Context, outcome controller.CustomAp
 
 func customFixture(name string, port *int32) (*api.Agent, runtimebindings.Custom, []client.Object) {
 	cr := newCR(name, api.PhasePending, nil, 1, 0, "")
-	cr.UID = types.UID(name + "-agent-uid")
 	cr.Spec.User.Alias = "same-user"
 	image := "registry.example.com/agent@sha256:" + strings.Repeat("a", 64)
 	cr.Spec.Agent = api.HarnessSpec{Type: api.AgentTypeCustom, Image: ptr.To(image), Username: ptr.To("worker"), Port: port}

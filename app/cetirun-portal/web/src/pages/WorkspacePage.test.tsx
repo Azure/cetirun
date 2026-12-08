@@ -12,7 +12,7 @@ import { signInToHermes } from "../api/hermes";
 vi.mock("../api/hermes", () => ({ signInToHermes: vi.fn() }));
 
 const mockInstance: Instance = {
-  uid: "test-agent-uid",
+  uid: "00000000-0000-4000-8000-000000000001",
   resourceVersion: "1",
   instanceName: "testuser",
   agent: { type: "openclaw" },
@@ -20,7 +20,10 @@ const mockInstance: Instance = {
   alias: "testuser",
   team: "aks",
   phase: "Ready",
-  accessUrl: "https://example.com/ui/testuser/",
+  accessUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/",
+  webUIUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/",
+  terminalUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/term/",
+  desktopUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/",
   gatewayToken: "tok-abc",
   upgradeAvailable: false,
   createdAt: "2026-01-01T00:00:00Z",
@@ -95,6 +98,7 @@ describe("WorkspacePage", () => {
     mockChatError = undefined;
     mockCetiAdmin = false;
     vi.mocked(signInToHermes).mockReset();
+    Object.assign(mockInstance, { accessUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/", webUIUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/", terminalUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/term/", desktopUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/" });
   });
   it("sends the owner of CetiAdmin to its page under Admin", () => {
     mockCetiAdmin = true;
@@ -253,11 +257,11 @@ describe("WorkspacePage", () => {
     );
     expect(screen.getByRole("link", { name: "Terminal" })).toHaveAttribute(
       "href",
-      "https://example.com/testuser/term",
+      "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/term/",
     );
     expect(screen.getByRole("link", { name: "Desktop" })).toHaveAttribute(
       "href",
-      "https://example.com/testuser/desktop",
+      "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/",
     );
   });
 
@@ -277,7 +281,10 @@ describe("WorkspacePage", () => {
   it("keeps Custom desktop access without inventing a native UI or terminal", () => {
     const previousConditions = mockInstance.conditions;
     mockInstance.agent.type = "custom";
-    mockInstance.accessUrl = "https://gateway.example.com/testuser/desktop/";
+    mockInstance.accessUrl = "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/";
+    mockInstance.desktopUrl = "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/";
+    mockInstance.terminalUrl = undefined;
+    mockInstance.webUIUrl = undefined;
     mockInstance.conditions = [
       {
         type: "IngressReady",
@@ -290,7 +297,7 @@ describe("WorkspacePage", () => {
       renderAt("/instances/testuser/overview");
       expect(screen.getByRole("link", { name: "Desktop" })).toHaveAttribute(
         "href",
-        "https://gateway.example.com/testuser/desktop",
+        "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/desktop/",
       );
       expect(screen.getByText("Agent UI").closest("a")).not.toHaveAttribute(
         "href",
@@ -300,7 +307,7 @@ describe("WorkspacePage", () => {
       );
     } finally {
       mockInstance.agent.type = "openclaw";
-      mockInstance.accessUrl = "https://example.com/ui/testuser/";
+      mockInstance.accessUrl = "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/";
       mockInstance.conditions = previousConditions;
     }
   });
@@ -326,7 +333,10 @@ describe("WorkspacePage", () => {
   it("enables the owned Custom terminal without enabling native UI or desktop", () => {
     const previous = { ...mockInstance, agent: { ...mockInstance.agent } };
     mockInstance.agent.type = "custom";
-    mockInstance.accessUrl = "https://gateway.example.com/testuser/term/";
+    mockInstance.accessUrl = "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/";
+    mockInstance.terminalUrl = "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/term/";
+    mockInstance.desktopUrl = undefined;
+    mockInstance.webUIUrl = undefined;
     mockInstance.conditions = [
       { type: "IngressReady", status: "True", reason: "", message: "" },
       { type: "TerminalConfigured", status: "True", reason: "", message: "" },
@@ -336,7 +346,7 @@ describe("WorkspacePage", () => {
       renderAt("/instances/testuser/overview");
       expect(screen.getByRole("link", { name: "Terminal" })).toHaveAttribute(
         "href",
-        "https://gateway.example.com/testuser/term",
+        "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/term/",
       );
       expect(screen.getByText("Agent UI").closest("a")).not.toHaveAttribute(
         "href",
@@ -355,7 +365,9 @@ describe("WorkspacePage", () => {
     Object.assign(mockInstance, {
       agent: { type: "custom", port: 8080, webUI: true },
       accessUrl: undefined,
-      webUIUrl: "https://example.com/ui/testuser/",
+      desktopUrl: undefined,
+      terminalUrl: undefined,
+      webUIUrl: "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/",
       conditions: [
         {
           type: "IngressReady",
@@ -368,7 +380,7 @@ describe("WorkspacePage", () => {
     try {
       renderAt("/instances/testuser/overview");
       const link = screen.getByRole("link", { name: "Web UI" });
-      expect(link).toHaveAttribute("href", "https://example.com/ui/testuser/");
+      expect(link).toHaveAttribute("href", "https://testuser-00000000-0000-4000-8000-000000000001.apps.example.com/");
       expect(link).toHaveAttribute("target", "_blank");
       expect(link).toHaveAttribute("rel", "noopener noreferrer");
       expect(screen.getByText("Desktop").closest("a")).not.toHaveAttribute(

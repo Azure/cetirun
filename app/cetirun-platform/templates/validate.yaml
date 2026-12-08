@@ -34,6 +34,9 @@
 {{- if and $publicTLSEnabled (not (and $publicTLS.acme.stagingCertificateEnabled $publicTLS.acme.productionCertificateEnabled)) }}
 {{- fail "full publicTLS deployments require both staging and production Certificates" }}
 {{- end }}
+{{- if and $publicTLSEnabled $publicTLS.instanceDomainSuffix (not (and $publicTLS.acme.instanceStagingCertificateEnabled $publicTLS.acme.instanceProductionCertificateEnabled)) }}
+{{- fail "full publicTLS deployments with instanceDomainSuffix require both instance staging and production Certificates" }}
+{{- end }}
 {{- if not .Values.istio.enabled }}
 {{- fail "istio.enabled must be true: install and verify the separate cetirun-istio release first" }}
 {{- end }}

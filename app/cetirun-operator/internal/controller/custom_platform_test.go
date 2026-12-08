@@ -33,7 +33,7 @@ func TestCustomWebUIAccessAndSuspension(t *testing.T) {
 	if err := s.step(); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.current().Status.AccessURL; got != "https://platform.example.com/ui/completion/" {
+	if got := s.current().Status.AccessURL; got != "https://completion-"+string(s.agent.UID)+".platform.example.com/" {
 		t.Fatalf("wrong Web UI URL: %q", got)
 	}
 	route := &istiov1beta1.VirtualService{}
@@ -41,7 +41,13 @@ func TestCustomWebUIAccessAndSuspension(t *testing.T) {
 	if err := s.client.Get(context.Background(), key, route); err != nil {
 		t.Fatal(err)
 	}
-	for _, rule := range route.Spec.Http {
+	for i, rule := range route.Spec.Http {
+		if i < 2 {
+			if rule.Route[0].Destination.Host != "cetirun-portal.cetirun-system.svc.cluster.local" || rule.Route[0].Destination.Port.Number != 8080 {
+				t.Fatal("platform handoff destination changed")
+			}
+			continue
+		}
 		for _, destination := range rule.Route {
 			if destination.Destination.Port.Number != 8088 {
 				t.Fatal("Web UI exposed an unrelated service")
@@ -82,7 +88,13 @@ func TestCustomDesktopAccessAndSuspension(t *testing.T) {
 	if len(route.OwnerReferences) != 1 || route.OwnerReferences[0].UID != s.agent.UID {
 		t.Fatal("desktop route lost Agent ownership")
 	}
-	for _, rule := range route.Spec.Http {
+	for i, rule := range route.Spec.Http {
+		if i < 2 {
+			if rule.Route[0].Destination.Host != "cetirun-portal.cetirun-system.svc.cluster.local" || rule.Route[0].Destination.Port.Number != 8080 {
+				t.Fatal("platform handoff destination changed")
+			}
+			continue
+		}
 		for _, destination := range rule.Route {
 			if destination.Destination.Port.Number != 6080 {
 				t.Fatal("Custom published an Agent, native auth or ttyd endpoint")
@@ -158,8 +170,8 @@ func TestCustomWebUIAndTerminalCanBeDisabledIndependently(t *testing.T) {
 			foundUI, foundTerminal := false, false
 			for _, rule := range route.Spec.Http {
 				for _, match := range rule.Match {
-					foundUI = foundUI || match.Uri.GetPrefix() == "/ui/completion/"
-					foundTerminal = foundTerminal || match.Uri.GetPrefix() == "/completion/term/"
+					foundUI = foundUI || match.Uri.GetPrefix() == "/"
+					foundTerminal = foundTerminal || match.Uri.GetPrefix() == "/term/"
 				}
 			}
 			if foundUI != (disable != "webUI") || foundTerminal != (disable != "terminal") ||

@@ -3,13 +3,12 @@
 
 import http from "node:http";
 import { pipeline } from "node:stream";
-import { scopeBrowserStorage } from "./browser-storage.mjs";
 
 const MAX_HTML = 4 * 1024 * 1024;
 const VS_CODE_COOKIES = new Set(["vscode-cli-secret-half", "vscode-secret-key-path", "vscode-tkn", "vscode.nls.locale"]);
 
 export function validateConfig({ basePath, instance, port }) {
-  if (!/^\/ui\/[a-z0-9][a-z0-9-]*\/$/.test(basePath) || !/^[a-zA-Z0-9-]{1,80}$/.test(instance) ||
+  if (basePath !== "/" || !/^[a-zA-Z0-9-]{1,80}$/.test(instance) ||
       !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid platform Web UI binding");
 }
 
@@ -19,7 +18,7 @@ export function scopedCookie(cookie, basePath) {
   return [...parts.filter((part, i) => i === 0 || !/^(path|domain)=/i.test(part)), `Path=${basePath}`].join("; ");
 }
 
-export function adaptHTML(body, storagePath, defaults) {
+export function adaptHTML(body, defaults) {
   body = body.replace(/(<meta\s+id="vscode-workbench-web-configuration"\s+data-settings=")([^"]*)"/i, (_, before, attribute) => {
     const decode = { "&quot;": '"', "&#39;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" };
     const configuration = JSON.parse(attribute.replace(/&quot;|&#39;|&lt;|&gt;|&amp;/g, (entity) => decode[entity]));
@@ -27,12 +26,10 @@ export function adaptHTML(body, storagePath, defaults) {
     const encoded = JSON.stringify(configuration).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     return before + encoded + '"';
   });
-  return body.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}<script src="${storagePath}"></script>`);
+  return body;
 }
 
 export function createProxy({ basePath, instance, upstreamPort, defaults = {}, healthy = () => true }) {
-  const storagePath = `${basePath}_cetirun/storage.js`;
-  const bootstrap = `(${scopeBrowserStorage.toString()})(${JSON.stringify(instance)});`;
   const sockets = new Set();
   function targetHeaders(request) {
     const headers = { ...request.headers, "accept-encoding": "identity" };
@@ -59,11 +56,6 @@ export function createProxy({ basePath, instance, upstreamPort, defaults = {}, h
       return;
     }
     if (!allowed(request)) { response.writeHead(404); response.end(); return; }
-    if (request.url === storagePath && request.method === "GET") {
-      response.writeHead(200, { "Content-Type": "application/javascript", "Cache-Control": "no-store" });
-      response.end(bootstrap);
-      return;
-    }
     const upstream = http.request({ host: "127.0.0.1", port: upstreamPort, method: request.method,
       path: request.url, headers: targetHeaders(request) }, async (result) => {
       const headers = { ...result.headers };
@@ -86,16 +78,14 @@ export function createProxy({ basePath, instance, upstreamPort, defaults = {}, h
         }
         let body = Buffer.concat(chunks).toString("utf8");
         if (html) {
-          body = adaptHTML(body, storagePath, defaults);
-        } else {
-          body = bootstrap + "\n" + body;
+          body = adaptHTML(body, defaults);
         }
         delete headers["content-encoding"];
         delete headers["transfer-encoding"];
         delete headers.etag;
         headers["content-length"] = Buffer.byteLength(body);
         headers["cache-control"] = "no-store";
-        if (worker) headers["service-worker-allowed"] = basePath;
+        if (worker) headers["service-worker-allowed"] = "/";
         response.writeHead(result.statusCode, headers);
         response.end(body);
       } catch {

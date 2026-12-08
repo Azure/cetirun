@@ -691,7 +691,7 @@ them.
 | Create an Agent in the Portal | `kubectl get agents.cetirun.microsoft.com <agent>` shows the phase `Ready` |
 | Read the `Ready` and `IngressReady` conditions of the Agent | Both are `True`. `Ready` alone does not show that the route works |
 | Open the Agent UI | The UI loads |
-| Open `https://<domain>/ui/<agent>/` with the second account | `403` |
+| Open the Agent's UID-bound instance URL with the second account | `403` |
 | Write a file in HOME, then select **Restart Agent** | The file is still in HOME after the restart |
 | Select **Sign out**, and then open the Portal again | A redirect through Microsoft sign-in, then the Portal. **Sign out** ends only the Portal session, so Entra can sign the user in without a prompt |
 | Connect a provider account, if you registered a provider | The connection shows in the Portal |

@@ -92,7 +92,7 @@ func newAccessFixture(t *testing.T, authenticated bool, ingressNamespaces ...str
 			Selector: map[string]string{"app": "synthetic-gateway"},
 			Servers: []*istioapi.Server{{
 				Port:  &istioapi.Port{Name: "https", Number: 443, Protocol: "HTTPS"},
-				Hosts: []string{"example.com"},
+				Hosts: []string{"*.example.com"},
 				Tls:   &istioapi.ServerTLSSettings{Mode: istioapi.ServerTLSSettings_SIMPLE, CredentialName: "synthetic-tls"},
 			}},
 		},
@@ -283,14 +283,24 @@ func TestSandboxAccessPublishesOnlyNativeUIAfterEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := f.route(t)
-	if current.UID != slot.UID || current.ResourceVersion == slot.ResourceVersion || len(current.Spec.Http) != 3 {
+	if current.UID != slot.UID || current.ResourceVersion == slot.ResourceVersion || len(current.Spec.Http) != 4 {
 		t.Fatal("publication did not conditionally update the enrolled slot")
 	}
-	path := "/ui/" + f.intent.Agent.Name
-	for _, route := range current.Spec.Http {
+	wantHost := f.intent.Agent.Name + "-" + string(f.intent.Agent.UID) + ".example.com"
+	if !slices.Equal(current.Spec.Hosts, []string{wantHost}) || f.intent.Access.Host != wantHost {
+		t.Fatal("publication lost its exact UID-bound host")
+	}
+	for i, route := range current.Spec.Http {
+		if i < 2 {
+			if route.Match[0].Method.GetExact() != "GET" || !strings.HasPrefix(route.Match[0].Uri.GetExact(), "/_cetirun/auth/") ||
+				route.Route[0].Destination.Host != "cetirun-portal.cetirun-system.svc.cluster.local" || route.Route[0].Destination.Port.Number != 8080 {
+				t.Fatal("handoff escaped the Portal or lost precedence")
+			}
+			continue
+		}
 		for _, match := range route.Match {
-			if match.Uri.GetExact() != path && match.Uri.GetPrefix() != path+"/" {
-				t.Fatal("native route exposed another path, helper or anonymous webhook")
+			if match.Uri.GetExact() != "/" && match.Uri.GetPrefix() != "/" {
+				t.Fatal("native route exposed an unqualified helper")
 			}
 		}
 		for _, destination := range route.Route {
@@ -300,6 +310,7 @@ func TestSandboxAccessPublishesOnlyNativeUIAfterEvidence(t *testing.T) {
 			}
 		}
 	}
+
 	if !reflect.DeepEqual(before, f.current(t)) {
 		t.Fatal("route publication changed Agent status or access readiness")
 	}

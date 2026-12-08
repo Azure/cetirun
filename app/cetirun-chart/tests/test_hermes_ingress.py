@@ -79,7 +79,7 @@ class HermesIngressTests(unittest.TestCase):
         self.process_env = dict(
             os.environ, CETIRUN_INGRESS_MTLS="true", API_SERVER_ENABLED="true",
             API_SERVER_HOST="127.0.0.1", API_SERVER_PORT="8642",
-            HERMES_WEBAPP_PUBLIC_URL="https://example.com/ui/example",
+            HERMES_WEBAPP_PUBLIC_URL="https://example.apps.example.com/",
         )
 
     def run_apply(self, *arguments, environment=None):

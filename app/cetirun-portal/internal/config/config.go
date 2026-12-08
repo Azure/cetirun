@@ -54,9 +54,15 @@ type Config struct {
 	PortalClientID string
 	AzureCloud     string
 	// AgentToolsBrokerURL is an internal cluster URL, never browser-visible.
-	AgentToolsBrokerURL         string
-	PortalOrigin                string
-	RegistryCredentialNamespace string
+	AgentToolsBrokerURL          string
+	PortalOrigin                 string
+	InstanceDomainSuffix         string
+	OAuth2ProxyURL               string
+	InstanceGatewayAddress       string
+	InstanceSessionRedisURL      string
+	InstanceSessionRedisUser     string
+	InstanceSessionRedisPassword string
+	RegistryCredentialNamespace  string
 	// AIGatewayEnabled exposes the platform AI Gateway choices: the model
 	// sources of new OpenClaw Agents, the GitHub Copilot sign-in and the
 	// Agent's model list. Agents then require a Team.
@@ -122,6 +128,12 @@ func Load() Config {
 		AzureCloud:                         envOrDefault("AZURE_CLOUD", "AzureCloud"),
 		AgentToolsBrokerURL:                envOrDefault("AGENT_TOOLS_BROKER_URL", "http://cetirun-agent-broker.cetirun-credentials.svc.cluster.local:8080"),
 		PortalOrigin:                       envOrDefault("PORTAL_ORIGIN", ""),
+		InstanceDomainSuffix:               os.Getenv("INSTANCE_DOMAIN_SUFFIX"),
+		OAuth2ProxyURL:                     os.Getenv("OAUTH2_PROXY_URL"),
+		InstanceGatewayAddress:             os.Getenv("INSTANCE_GATEWAY_ADDRESS"),
+		InstanceSessionRedisURL:            os.Getenv("INSTANCE_SESSION_REDIS_URL"),
+		InstanceSessionRedisUser:           os.Getenv("INSTANCE_SESSION_REDIS_USERNAME"),
+		InstanceSessionRedisPassword:       os.Getenv("INSTANCE_SESSION_REDIS_PASSWORD"),
 		RegistryCredentialNamespace:        envOrDefault("REGISTRY_CREDENTIAL_NAMESPACE", "cetirun-registry-credentials"),
 		AIGatewayEnabled:                   os.Getenv("FEATURE_AI_GATEWAY_ENABLED") == "true",
 		AIGatewayCatalogNamespace:          envOrDefault("AI_GATEWAY_CATALOG_NAMESPACE", "cetirun-system"),

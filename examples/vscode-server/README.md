@@ -81,7 +81,7 @@ kubectl --context <cluster-context> apply -f examples/vscode-server/agent.yaml
 ```
 
 The manifest sets `webUI: true` and `port: 8080`. These settings publish the
-editor at `/ui/vscode-example/`. Platform Desktop and Terminal are disabled
+editor at the instance origin root. Platform Desktop and Terminal are disabled
 because VS Code has its own terminal. The image runs as UID/GID 1024 with
 `HOME=/home/vibe`. Let the platform provision its namespace and storage.
 

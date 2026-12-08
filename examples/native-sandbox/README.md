@@ -967,7 +967,7 @@ before you continue. Do not retry creation or delete by name.
    destinations must accept only the approved ingress peers.
 
    For a native Hermes Agent, the destinations must include its API port,
-   `8642`, and its Webapp port, `9120`. The Portal routes `/ui/<agent>/` to
+   `8642`, and its Webapp port, `9120`. The instance origin routes `/` to
    this Webapp port. Without these ports, the Hermes UI times out at the
    ingress.
 

@@ -158,8 +158,13 @@ func TestSandboxAccessAPIServer(t *testing.T) {
 					t.Fatal(err)
 				}
 				published := read()
-				if published.UID != route.UID || published.ResourceVersion == route.ResourceVersion || len(published.Spec.Http) != 3 {
+				if published.UID != route.UID || published.ResourceVersion == route.ResourceVersion || len(published.Spec.Http) != 4 {
 					t.Fatal("real API did not persist publication on the enrolled UID")
+				}
+				if !reflect.DeepEqual(published.Spec.Hosts, []string{f.intent.Access.Host}) ||
+					published.Spec.Http[0].Match[0].Uri.GetExact() != "/_cetirun/auth/start" ||
+					published.Spec.Http[1].Match[0].Uri.GetExact() != "/_cetirun/auth/callback" {
+					t.Fatal("real API did not persist the UID-bound host and handoff routes")
 				}
 				if !reflect.DeepEqual(published.Spec.Gateways, []string{"gateway-system/native-gateway"}) ||
 					!reflect.DeepEqual(published.Spec.ExportTo, []string{workloadNamespace}) {

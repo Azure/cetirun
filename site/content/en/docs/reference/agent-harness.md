@@ -48,7 +48,7 @@ spec:
 | `registrySecretRef` | An optional reference to a Portal-managed source Secret. The reference contains only `name`. |
 | `username` | A non-root user that exists in the image. The default is `vibe`, and HOME is at `/home/<username>`. It is immutable. |
 | `port` | HTTP port, 1–65535. When `webUI` is true, Custom serves its Web UI on this port. Otherwise, Custom serves the Chat API. If the port is omitted, the Agent is headless. Built-ins keep qualified native defaults. Platform desktop and terminal access are independent of this field. |
-| `webUI` | Boolean, default false. When it is true, Custom must set `port` and serve a browser application on that port instead of the Chat API. The application is published at `/ui/<instance>/` through platform authentication. |
+| `webUI` | Boolean, default false. When it is true, Custom must set `port` and serve a browser application on that port instead of the Chat API. The application is published at `/` on its UID-bound instance origin through platform authentication. |
 
 `spec.agent` is still necessary. `agent: {}` selects Hermes. `spec.model`,
 ownership, Team, skills, storage, resources, Helm settings and lifecycle stay
@@ -363,7 +363,7 @@ Custom uses a separate `cetirun-terminal` Deployment and Service from the
 agent chart. The dedicated image is built with
 `app/cetirun-operator/Dockerfile.terminal`. It does not reuse the Operator
 image. The Service uses `ttyd.port` (7681 by default). But the browser keeps the
-authenticated `/<instance>/term/` path.
+authenticated `/term/` path on the instance origin.
 
 There is no terminal port field in the Agent CRD. To disable the terminal of an
 Agent, set `spec.helm.values.ttyd.enabled: false`. Charts from before this
@@ -896,11 +896,11 @@ spec:
 ```
 
 The platform supplies `PORT`, `CETIRUN_WEB_BASE_PATH` and
-`CETIRUN_WEB_INSTANCE`. The base path is `/ui/<instance>/`. The instance value
-is the Agent UID, which is stable across Pod replacements. The application must
-keep this prefix in assets, WebSockets and callbacks. It must also scope browser
-storage and cookies per Agent. Paths on one origin are not a browser security
-boundary.
+`CETIRUN_WEB_INSTANCE`. The base path is `/`. The instance value is the Agent
+UID, which is stable across Pod replacements. Assets, WebSockets and callbacks
+use the instance origin. Keep application cookies host-only and do not use
+reserved `__Host-cetirun_` cookie names or `/_cetirun/` routes. Recreating the
+Agent changes its origin and does not carry browser storage into the new Agent.
 
 The Operator publishes the route only through the platform's authenticated
 ingress gateway and the Agent ownership check. NetworkPolicy must stay enabled.

@@ -63,7 +63,7 @@ type HarnessSpec struct {
 	Port *int32 `json:"port,omitempty"`
 
 	// WebUI declares that Port serves a browser application instead of Chat.
-	// Custom-only; the platform publishes it at /ui/<instance>/ with authentication.
+	// Custom-only; the platform publishes it at the instance origin root with authentication.
 	// +kubebuilder:default=false
 	// +optional
 	WebUI bool `json:"webUI,omitempty"`

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Header } from "../Header";
+import * as Session from "../../api/session";
 import * as MeContext from "../../context/MeContext";
 import * as ThemeContext from "../../context/ThemeContext";
 
@@ -84,5 +85,17 @@ describe("Header theme", () => {
     const setThemeMode = renderHeader("/", "light");
     fireEvent.click(screen.getByRole("radio", { name: label }));
     expect(setThemeMode).toHaveBeenCalledExactlyOnceWith(mode);
+  });
+});
+
+
+describe("Header sign-out", () => {
+  it("shows a retry when instance sign-out fails even without local history", async () => {
+    vi.spyOn(Session, "signOutPlatform").mockRejectedValue(new Error("unavailable"));
+    renderHeader("/");
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign-out could not complete");
+    expect(screen.getByRole("button", { name: "Retry sign out" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Sign out without clearing" })).not.toBeInTheDocument();
   });
 });

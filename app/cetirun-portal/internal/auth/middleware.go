@@ -88,6 +88,7 @@ func Middleware(admins AdminSet, verifiers ...*OIDCVerifier) func(http.Handler) 
 				}
 				claims.TenantID = identity.TenantID
 				claims.ObjectID = identity.ObjectID
+				claims.ExpiresUnix = identity.ExpiresUnix
 				claims.IsAdmin = admins.Contains(identity.ObjectID)
 				if identity.LoginHint != "" {
 					claims.LoginHint = identity.LoginHint

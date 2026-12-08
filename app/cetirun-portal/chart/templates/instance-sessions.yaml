@@ -1,0 +1,123 @@
+{{- $settings := .Values.instanceSessions -}}
+{{- $name := printf "%s-instance-sessions" (include "cetirun-portal.fullname" .) -}}
+{{- if and $settings.redisURL $settings.bundled.enabled -}}
+{{- fail "instanceSessions.redisURL requires bundled.enabled=false" -}}
+{{- end -}}
+{{- if and (not $settings.bundled.enabled) (or (not $settings.redisURL) (not $settings.existingSecret)) -}}
+{{- fail "External instance sessions require redisURL and existingSecret" -}}
+{{- end -}}
+{{- if $settings.bundled.enabled -}}
+{{- if $settings.username -}}
+{{- fail "The isolated bundled instance store uses its default Redis user" -}}
+{{- end -}}
+{{- if not $settings.existingSecret -}}
+{{- $password := randAlphaNum 64 | b64enc -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name -}}
+{{- if $existing -}}
+{{- $password = required "Existing instance session Secret is missing its password" (get ($existing.data | default dict) $settings.passwordKey) -}}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  {{ $settings.passwordKey }}: {{ $password | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+  ports:
+    - name: tcp-redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: valkey
+          image: {{ $settings.bundled.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: AZMON_COLLECT_ENV
+              value: "False"
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default $name $settings.existingSecret }}
+                  key: {{ $settings.passwordKey }}
+          # A restart intentionally invalidates all sessions and handoffs. Do
+          # not restore a snapshot that could resurrect consumed authorization
+          # codes or a revoked family. Exhaustion denies new sessions.
+          args: [valkey-server, --requirepass, "$(VALKEY_PASSWORD)", --save, "", --appendonly, "no", --maxmemory, 256mb, --maxmemory-policy, noeviction]
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: redis
+          livenessProbe:
+            tcpSocket:
+              port: redis
+          resources:
+            {{- toYaml $settings.bundled.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cetirun-portal.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: 6379
+          protocol: TCP
+{{- end }}

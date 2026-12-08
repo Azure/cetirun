@@ -12,19 +12,19 @@ import (
 )
 
 func TestCustomWebUIRoutePreservesPrefixAndExcludesDesktop(t *testing.T) {
-	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "editor"}, Spec: api.AgentSpec{Agent: api.HarnessSpec{
+	agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "editor", UID: "11111111-1111-1111-1111-111111111111"}, Spec: api.AgentSpec{Agent: api.HarnessSpec{
 		Type: api.AgentTypeCustom, Port: ptr.To[int32](8088), WebUI: true,
 	}}}
 	vs := buildVirtualService(agent, "example.com", "", customAccess{})
 	found := false
 	for _, route := range vs.Spec.Http {
 		for _, match := range route.Match {
-			if match.Uri.GetPrefix() == "/editor/desktop/" {
+			if match.Uri.GetPrefix() == "/desktop/" {
 				t.Fatal("disabled desktop has a route")
 			}
-			if match.Uri.GetPrefix() == "/ui/editor/" {
+			if match.Uri.GetPrefix() == "/" {
 				found = true
-				if route.Rewrite.Uri != "/ui/editor/" || route.Route[0].Destination.Port.Number != 8088 || route.Retries != nil || route.Timeout != nil {
+				if route.Rewrite.Uri != "/" || route.Route[0].Destination.Port.Number != 8088 || route.Retries != nil || route.Timeout != nil {
 					t.Fatal("browser prefix or long-lived WebSocket contract changed")
 				}
 			}
@@ -44,11 +44,7 @@ func TestCustomWebUIRoutePreservesPrefixAndExcludesDesktop(t *testing.T) {
 	}
 	agent.Spec.Agent.WebUI = false
 	vs = buildVirtualService(agent, "example.com", "", customAccess{})
-	for _, route := range vs.Spec.Http {
-		for _, destination := range route.Route {
-			if destination.Destination.Port.Number == 8088 {
-				t.Fatal("disabling Web UI exposed the private Chat port")
-			}
-		}
+	if vs != nil {
+		t.Fatal("disabled Web UI without platform services should not publish a workload route")
 	}
 }

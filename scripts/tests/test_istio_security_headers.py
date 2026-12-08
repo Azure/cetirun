@@ -18,9 +18,9 @@ class IstioSecurityHeadersTests(unittest.TestCase):
         cls.source = TEMPLATE.read_text(encoding="utf-8")
         cls.request, cls.response = cls.source.split("function envoy_on_response(handle)")
 
-    def test_ui_csp_delegation_has_a_complete_instance_path(self):
+    def test_legacy_ui_csp_delegation_has_a_complete_instance_path(self):
         self.assertIn('path = path:match("^([^?]*)") or ""', self.response)
-        self.assertIn('local is_ui_path = path:match("^/ui/[^/]+/") ~= nil', self.response)
+        self.assertIn('local is_ui_path = is_instance_host or path:match("^/ui/[^/]+/") ~= nil', self.response)
         for path, expected in {
             "/ui/editor/": True,
             "/ui/editor/callback?code=synthetic": True,
@@ -39,7 +39,9 @@ class IstioSecurityHeadersTests(unittest.TestCase):
 
     def test_ui_preserves_application_csp_before_legacy_iframe_rules(self):
         ui_branch = self.response.split("if is_ui_path then", 1)[1].split("elseif is_iframe_path then", 1)[0]
-        self.assertNotIn("content-security-policy", ui_branch)
+        self.assertNotIn('replace("content-security-policy"', ui_branch)
+        self.assertNotIn('remove("content-security-policy"', ui_branch)
+        self.assertIn('add("content-security-policy", "frame-ancestors \'none\'")', ui_branch)
         self.assertIn('replace("x-frame-options", "{{ .Values.securityHeaders.xFrameOptions }}")', ui_branch)
         self.assertNotIn("content-security-policy-report-only", self.source)
         self.assertIn('replace("content-security-policy", "{{ .Values.securityHeaders.contentSecurityPolicy }}")', self.response)

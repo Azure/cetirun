@@ -77,7 +77,7 @@ def contract() -> dict:
     parsed = urlsplit(public_url)
     require(parsed.scheme == "https" and bool(parsed.hostname) and parsed.port != 0 and not parsed.username
             and not parsed.password and not parsed.query and not parsed.fragment
-            and bool(re.fullmatch(r"/ui/[a-z0-9][a-z0-9-]*", parsed.path)), "WebappPublicURLInvalid")
+            and parsed.path in ("", "/"), "WebappPublicURLInvalid")
     expected = {"enabled": True, "host": host, "port": 9120, "public_url": public_url}
     expected_managed = {"webapp": expected}
     if host == "0.0.0.0":
@@ -211,6 +211,13 @@ def bundle(full: bool = False) -> None:
         require(source_product_current(ROOT, "webapp", dist), "WebappReceiptInvalid")
 
 
+def validate_effective_webapp(web, expected: dict) -> None:
+    # Hermes removes the trailing slash from its configured public URL. The
+    # contract above accepts only an origin, with an optional root slash.
+    require(web.enabled is True and web.reason is None and web.host == expected["host"]
+            and web.port == 9120 and web.public_url == expected["public_url"].rstrip("/"), "EffectiveWebappInvalid")
+
+
 def effective(expected: dict) -> None:
     validate_home_secret_sources()
     from hermes_cli.env_loader import load_hermes_dotenv
@@ -232,8 +239,7 @@ def effective(expected: dict) -> None:
     require(api is not None and api.enabled and listen_address(api.extra) == (expected["host"], api_port())
             and api.extra.get("key") == os.environ["API_SERVER_KEY"], "EffectiveAPIInvalid")
     web = webapp_settings(HOME)
-    require(web.enabled is True and web.reason is None and web.host == expected["host"]
-            and web.port == 9120 and web.public_url == expected["public_url"], "EffectiveWebappInvalid")
+    validate_effective_webapp(web, expected)
     config = load_config_readonly()
     validate_secret_sources(config)
     generated = document(CONFIG / "hermes-config.yaml")

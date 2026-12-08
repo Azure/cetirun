@@ -17,7 +17,7 @@ func TestWebUIIsNotChat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bindings := agents.Bindings{ContextRevision: "context-1", Model: agents.ModelBinding{BaseURL: "https://gateway.example.com/v1", CredentialSlot: "model", Revision: "gateway-key"}, WebBasePath: "/ui/editor/", WebInstance: "uid-1"}
+	bindings := agents.Bindings{ContextRevision: "context-1", Model: agents.ModelBinding{BaseURL: "https://gateway.example.com/v1", CredentialSlot: "model", Revision: "gateway-key"}, WebBasePath: "/", WebInstance: "uid-1"}
 	c, err := (Harness{}).Build(agent, bindings)
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +29,7 @@ func TestWebUIIsNotChat(t *testing.T) {
 	if !reflect.DeepEqual(c.Environment, []agents.EnvironmentValue{
 		{Name: "HOME", Value: "/home/vibe"}, {Name: "OPENAI_BASE_URL", Value: "https://gateway.example.com/v1"}, {Name: "OPENAI_API_KEY", CredentialSlot: "model"},
 		{Name: GatewayModelLimitsEnvironment, Value: `{"version":1,"models":[]}`}, {Name: "PORT", Value: "8080"},
-		{Name: "CETIRUN_WEB_BASE_PATH", Value: "/ui/editor/"}, {Name: "CETIRUN_WEB_INSTANCE", Value: "uid-1"},
+		{Name: "CETIRUN_WEB_BASE_PATH", Value: "/"}, {Name: "CETIRUN_WEB_INSTANCE", Value: "uid-1"},
 	}) {
 		t.Fatalf("browser port or platform environment changed: %#v", c.Environment)
 	}
@@ -37,7 +37,7 @@ func TestWebUIIsNotChat(t *testing.T) {
 	if _, err := agents.ResolveCustom(request); err == nil {
 		t.Fatal("Web UI without a port accepted")
 	}
-	bindings.WebBasePath = "/ui/editor/../other/"
+	bindings.WebBasePath = "/ui/editor/"
 	if _, err := (Harness{}).Build(agent, bindings); err == nil {
 		t.Fatal("unsafe browser prefix accepted")
 	}
@@ -50,7 +50,7 @@ func TestWebUIFlagSelectsHTTPContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bindings := agents.Bindings{ContextRevision: "context-1", Model: agents.ModelBinding{BaseURL: "https://gateway.example.com/v1", CredentialSlot: "model", Revision: "gateway-key"}, WebBasePath: "/ui/editor/", WebInstance: "uid-1"}
+		bindings := agents.Bindings{ContextRevision: "context-1", Model: agents.ModelBinding{BaseURL: "https://gateway.example.com/v1", CredentialSlot: "model", Revision: "gateway-key"}, WebBasePath: "/", WebInstance: "uid-1"}
 		c, err := (Harness{}).Build(agent, bindings)
 		if err != nil || c.Agent.WebUI != enabled || (c.HTTP.ChatPath == "") != enabled || (c.HTTP.ModelsPath == "") != enabled {
 			t.Fatalf("webUI=%v selected the wrong protocol: %#v, %v", enabled, c, err)

@@ -30,7 +30,7 @@ helm template cetirun app/cetirun-chart \
   --set-string secrets.model=example-model \
   --set-string aiGateway.keySecretName=example-model-key \
   --set-string secrets.apiBase=http://gateway.example.com/v1 \
-  --set-string hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://example.com/ui/cetirun
+  --set-string hermes.env.HERMES_WEBAPP_PUBLIC_URL=https://cetirun.apps.example.com/
 ```
 
 All values are render-only placeholders. For the values that the chart must

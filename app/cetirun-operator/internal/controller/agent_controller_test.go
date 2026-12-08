@@ -321,6 +321,13 @@ func testScheme() *runtime.Scheme {
 	return s
 }
 
+// fixtureAgentUID mirrors the canonical UUID shape assigned by Kubernetes.
+func fixtureAgentUID(name string) types.UID {
+	hash := sha256.Sum256([]byte(name))
+	value := hex.EncodeToString(hash[:16])
+	return types.UID(value[:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:])
+}
+
 // newCR builds a minimal Agent for tests. The finalizer is pre-set
 // so the reconciler does not spend a loop adding it. Runtime pins describe a
 // previously prepared Agent; pinning itself is tested separately.
@@ -330,7 +337,7 @@ func newCR(alias string, phase string, conditions []metav1.Condition, generation
 	cr := &cetirunv1alpha1.Agent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       alias,
-			UID:        types.UID("agent-" + alias),
+			UID:        fixtureAgentUID(alias),
 			Generation: generation,
 			Finalizers: []string{cetirunv1alpha1.Finalizer},
 		},
@@ -379,7 +386,7 @@ func instanceNamespace(alias string) *corev1.Namespace {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "cetirun-" + alias,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: types.UID("agent-" + alias),
+				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: fixtureAgentUID(alias),
 			}},
 		},
 	}
@@ -397,7 +404,7 @@ func statefulSetFull(alias string, readyReplicas, updatedReplicas int32, generat
 			Namespace:  "cetirun-" + alias,
 			Generation: generation,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: types.UID("agent-" + alias),
+				APIVersion: cetirunv1alpha1.GroupVersion.String(), Kind: "Agent", Name: alias, UID: fixtureAgentUID(alias),
 			}},
 		},
 		Spec: appsv1.StatefulSetSpec{
@@ -1093,53 +1100,6 @@ func TestReconcile_ReadyInstanceBackfillsCetiRunAuthKey(t *testing.T) {
 	}
 	if got := string(updatedSecret.Data["CETIRUN_AUTH_KEY"]); got == "" {
 		t.Fatal("CETIRUN_AUTH_KEY was not backfilled")
-	}
-}
-
-func TestReconcile_RejectsReservedUIInstance(t *testing.T) {
-	alias := "ui"
-	cr := newCR(alias, cetirunv1alpha1.PhaseReady, nil, 1, 1, "")
-	vs := &istiov1beta1.VirtualService{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "cetirun-ui",
-			Namespace: "cetirun-ui",
-		},
-	}
-
-	s := testScheme()
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(cr, vs).
-		WithStatusSubresource(cr).
-		Build()
-	helmFake := &fakeHelmClient{useHarness: true}
-	r := &controller.AgentReconciler{
-		Client:            fakeClient,
-		Scheme:            s,
-		EventRecorder:     record.NewFakeRecorder(10),
-		HelmClient:        helmFake,
-		OperatorNamespace: "cetirun-system",
-		OperatorSAName:    "cetirun-operator-controller-manager",
-		ChartVersion:      "0.1.28",
-		DomainSuffix:      "example.com",
-	}
-
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: alias}}); err == nil {
-		t.Fatal("expected reconcile to reject the reserved instance name")
-	}
-	if helmFake.installCalled {
-		t.Fatal("reserved instance must not run Helm deployment")
-	}
-	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "cetirun-ui", Namespace: "cetirun-ui"}, &istiov1beta1.VirtualService{}); err == nil {
-		t.Fatal("VirtualService for reserved instance was not deleted")
-	}
-
-	updated := &cetirunv1alpha1.Agent{}
-	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: alias}, updated); err != nil {
-		t.Fatalf("get reserved instance: %v", err)
-	}
-	if updated.Status.Phase != cetirunv1alpha1.PhaseFailed {
-		t.Fatalf("phase = %q, want Failed", updated.Status.Phase)
 	}
 }
 

@@ -6,7 +6,7 @@ import copy
 import json
 import shutil
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.tests.test_full_deployment import DEPLOY, DeploymentFixture
 
@@ -40,6 +40,58 @@ class ToolchainTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("helm"), "requires existing Helm")
 class ArtifactPreflightTests(DeploymentFixture, unittest.TestCase):
+    def test_source_upgrade_pins_existing_release_revision(self):
+        deployment = self.deployment()
+        with patch.object(deployment, "helm") as helm:
+            deployment.upgrade("broker", expected_revision=5)
+        args = helm.call_args.args
+        self.assertEqual(args[0], "upgrade")
+        self.assertNotIn("--install", args)
+        self.assertIn("--post-renderer", args)
+        self.assertTrue(args[args.index("--post-renderer") + 1].endswith("/helm_revision_guard.py"))
+        pin = args.index("--post-renderer-args=--expected-revision")
+        self.assertEqual(args[pin + 1], "--post-renderer-args=5")
+        for invalid in (True, 0, -1, "5"):
+            with self.subTest(revision=invalid), patch.object(deployment, "helm") as helm:
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    deployment.upgrade("broker", expected_revision=invalid)
+                helm.assert_not_called()
+
+    def test_source_retain_tls_does_not_replace_a_callers_revision_pin(self):
+        deployment = self.deployment()
+        deployment.config["istio"]["tlsMode"] = "retain"
+        tls = ({"tls": {"crt": "synthetic", "key": "synthetic"}}, {"uid": "tls-uid", "resourceVersion": "42"})
+        with patch.object(deployment, "retained_tls_values", return_value=tls):
+            with patch.object(deployment, "helm", return_value=json.dumps([{"status": "deployed", "revision": 6}])) as helm:
+                with self.assertRaisesRegex(ValueError, "release revision changed"):
+                    deployment.upgrade("istio", expected_revision=5)
+                self.assertEqual([call.args[0] for call in helm.call_args_list], ["history"])
+            for expected in (None, 5):
+                with self.subTest(expected=expected), patch.object(deployment, "helm", side_effect=[
+                        json.dumps([{"status": "deployed", "revision": 5}]), ""]) as helm:
+                    deployment.upgrade("istio", expected_revision=expected)
+                    args = helm.call_args.args
+                    pin = args.index("--post-renderer-args=--expected-revision")
+                    self.assertEqual(args[pin + 1], "--post-renderer-args=5")
+                    self.assertIn("--post-renderer-args=--tls-secret-resource-version", args)
+                    if expected is not None:
+                        self.assertNotIn("--install", args)
+
+    def test_source_execute_passes_observed_revisions_to_the_writer(self):
+        deployment = self.deployment()
+        deployment.enforced = True
+        deployment.namespaces = {deployment.config[name]["namespace"]: {
+            "labels": {"istio.io/rev": deployment.config["istio"]["revision"]}} for name in deployment.chart_specs}
+        revisions = {"istio": 3, "broker": 4, "platform": 5}
+        before = Mock(side_effect=lambda name, values: revisions[name])
+        with patch.object(deployment, "preflight"), patch.object(deployment, "kubectl"), \
+             patch.object(deployment, "resource", return_value=None), \
+             patch.object(deployment, "ready"), patch.object(deployment, "run"), patch.object(deployment, "upgrade") as upgrade:
+            deployment.execute_platform(before_upgrade=before)
+        self.assertEqual([call.args[0] for call in upgrade.call_args_list], list(revisions))
+        for call in upgrade.call_args_list:
+            self.assertEqual(call.kwargs, {"expected_revision": revisions[call.args[0]]})
+
     def test_infrastructure_retains_private_approvals_without_requiring_registry_access(self):
         deployment = self.deployment()
         deployment.execute()  # Seed only the synthetic cluster's installed state.

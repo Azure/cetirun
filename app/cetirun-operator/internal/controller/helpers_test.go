@@ -111,7 +111,7 @@ func TestConfigHashInvalidatesPreRuntimeAgentIdentityWiring(t *testing.T) {
 // newTestInstance returns a minimal Agent for use in tests.
 func newTestInstance(alias, displayName, team, gatewaySecret string) *cetirunv1alpha1.Agent {
 	return &cetirunv1alpha1.Agent{
-		ObjectMeta: metav1.ObjectMeta{Name: alias},
+		ObjectMeta: metav1.ObjectMeta{Name: alias, UID: "01234567-89ab-cdef-0123-456789abcdef"},
 		Spec: cetirunv1alpha1.AgentSpec{
 			Agent: cetirunv1alpha1.HarnessSpec{Type: cetirunv1alpha1.AgentTypeOpenClaw},
 			User: cetirunv1alpha1.UserSpec{
@@ -396,7 +396,7 @@ func TestBuildHelmValues_OpenClawControlUIBasePath(t *testing.T) {
 	instance := newTestInstance("alice", "Alice Smith", "example-team", "gateway-token")
 	instance.Name = "alice-work"
 	instance.Spec.Helm.Values["openclaw"] = runtime.RawExtension{
-		Raw: []byte(`{"config":{"gateway":{"controlUi":{"basePath":"/user-value"}}}}`),
+		Raw: []byte(`{"config":{"gateway":{"controlUi":{"basePath":"/user-value","allowedOrigins":["https://other.example.com"],"dangerouslyAllowHostHeaderOriginFallback":true}}}}`),
 	}
 
 	values, err := buildHelmValues(instance, nil, "example.com", "", nil, "")
@@ -407,8 +407,12 @@ func TestBuildHelmValues_OpenClawControlUIBasePath(t *testing.T) {
 	config := openclaw["config"].(map[string]interface{})
 	gateway := config["gateway"].(map[string]interface{})
 	controlUI := gateway["controlUi"].(map[string]interface{})
-	if got := controlUI["basePath"]; got != "/ui/alice-work" {
-		t.Errorf("controlUi.basePath = %q, want %q", got, "/ui/alice-work")
+	if got := controlUI["basePath"]; got != "/" {
+		t.Errorf("controlUi.basePath = %q, want %q", got, "/")
+	}
+	if controlUI["dangerouslyAllowHostHeaderOriginFallback"] != false ||
+		!reflect.DeepEqual(controlUI["allowedOrigins"], []interface{}{"https://alice-work-01234567-89ab-cdef-0123-456789abcdef.example.com"}) {
+		t.Fatal("native origin policy accepted a user override")
 	}
 }
 
@@ -443,7 +447,7 @@ func TestBuildHelmValues_HermesWebappPublicURL(t *testing.T) {
 	}
 	hermes := values["hermes"].(map[string]interface{})
 	env := hermes["env"].(map[string]interface{})
-	if got := env["HERMES_WEBAPP_PUBLIC_URL"]; got != "https://example.com/ui/alice-work" {
+	if got := env["HERMES_WEBAPP_PUBLIC_URL"]; got != "https://alice-work-01234567-89ab-cdef-0123-456789abcdef.example.com/" {
 		t.Fatalf("Webapp public URL = %v", got)
 	}
 	applyGatewayValuesForRender(t, instance, values)
@@ -471,7 +475,7 @@ func TestBuildHelmValues_HermesWebappPublicURL(t *testing.T) {
 	}
 	for _, entry := range workload.Spec.Template.Spec.Containers[0].Env {
 		if entry.Name == "API_SERVER_CORS_ORIGINS" {
-			if entry.Value != "https://example.com" || entry.ValueFrom != nil {
+			if entry.Value != "https://alice-work-01234567-89ab-cdef-0123-456789abcdef.example.com" || entry.ValueFrom != nil {
 				t.Fatalf("rendered API CORS origin = %+v", entry)
 			}
 			return
@@ -724,101 +728,6 @@ func TestBuildHelmValues_TailscaleServeOverriddenByHelmValues(t *testing.T) {
 	}
 }
 
-// TestBuildVirtualService_Routes verifies that buildVirtualService produces the
-// expected HTTP routes for the OpenClaw branch:
-// /ui/<instanceName> WebSocket Upgrade → OpenClaw Gateway (port 18789),
-// /ui/<instanceName> HTTP → canonical trailing slash redirect,
-// /<instanceName>/desktop → noVNC (port 6080, rewrite to /desktop),
-// /<instanceName>/term → ttyd (port 7681, rewrite to /term),
-// /ui/<instanceName>/ → OpenClaw Gateway (port 18789, URI preserved for basePath).
-func TestBuildVirtualService_Routes(t *testing.T) {
-	instance := newTestInstance("alice", "Alice Smith", "example-team", "gateway-token")
-	instance.Name = "alice"
-	domainSuffix := "example.com"
-
-	vs := buildVirtualService(instance, domainSuffix, DefaultIstioGateway)
-
-	// VS must bind to the apex domain, not a subdomain
-	if len(vs.Spec.Hosts) != 1 || vs.Spec.Hosts[0] != domainSuffix {
-		t.Fatalf("VS hosts = %v, want [%q]", vs.Spec.Hosts, domainSuffix)
-	}
-
-	// Routes: 1 exact-path WebSocket route for the OpenClaw Control UI
-	//       + 3 redirects (instance root, desktop, term without trailing slash)
-	//       + 3 proxy routes (desktop, term, native Control UI)
-	if len(vs.Spec.Http) != 7 {
-		t.Fatalf("expected 7 HTTP routes, got %d", len(vs.Spec.Http))
-	}
-
-	// Route 0: the Control UI removes the trailing slash when constructing its
-	// WebSocket URL. The Upgrade request must reach the gateway rather than the
-	// canonical HTTP redirect because browsers do not follow WebSocket redirects.
-	r1 := vs.Spec.Http[0]
-	if exact := r1.Match[0].GetUri().GetExact(); exact != "/ui/alice" {
-		t.Errorf("route 1: URI exact = %q, want /ui/alice", exact)
-	}
-	if upgrade := r1.Match[0].Headers["upgrade"].GetExact(); upgrade != "websocket" {
-		t.Errorf("route 1: Upgrade header match = %q, want websocket", upgrade)
-	}
-	if port := r1.Route[0].Destination.Port.Number; port != openclawPort {
-		t.Errorf("route 1: destination port = %d, want %d", port, openclawPort)
-	}
-
-	// Routes 1-3: trailing-slash redirects
-	for i, path := range []string{"/ui/alice", "/alice/desktop", "/alice/term"} {
-		r := vs.Spec.Http[i+1]
-		if exact := r.Match[0].GetUri().GetExact(); exact != path {
-			t.Errorf("route %d: URI exact = %q, want %q", i+1, exact, path)
-		}
-		if r.Redirect == nil {
-			t.Errorf("route %d: expected redirect", i+1)
-		}
-	}
-
-	// Route 4: /alice/desktop → noVNC with rewrite to /desktop
-	r6 := vs.Spec.Http[4]
-	if prefix := r6.Match[0].GetUri().GetPrefix(); prefix != "/alice/desktop" {
-		t.Errorf("route 4: URI prefix = %q, want %q", prefix, "/alice/desktop")
-	}
-	if r6.Rewrite == nil || r6.Rewrite.Uri != "/desktop" {
-		t.Errorf("route 4: rewrite = %v, want /desktop", r6.Rewrite)
-	}
-	if port := r6.Route[0].Destination.Port.Number; port != novncPort {
-		t.Errorf("route 4: destination port = %d, want %d", port, novncPort)
-	}
-
-	// Route 5: /alice/term → ttyd with rewrite to /term
-	r7 := vs.Spec.Http[5]
-	if prefix := r7.Match[0].GetUri().GetPrefix(); prefix != "/alice/term" {
-		t.Errorf("route 5: URI prefix = %q, want %q", prefix, "/alice/term")
-	}
-	if r7.Rewrite == nil || r7.Rewrite.Uri != "/term" {
-		t.Errorf("route 5: rewrite = %v, want /term", r7.Rewrite)
-	}
-	if port := r7.Route[0].Destination.Port.Number; port != ttydPort {
-		t.Errorf("route 5: destination port = %d, want %d", port, ttydPort)
-	}
-
-	// Route 6: /ui/alice/ → OpenClaw Control UI. The URI remains prefixed because
-	// the gateway is configured with controlUi.basePath=/ui/alice.
-	r8 := vs.Spec.Http[6]
-	if prefix := r8.Match[0].GetUri().GetPrefix(); prefix != "/ui/alice/" {
-		t.Errorf("route 6: URI prefix = %q, want %q", prefix, "/ui/alice/")
-	}
-	if r8.Rewrite != nil {
-		t.Errorf("route 6: rewrite = %v, want nil", r8.Rewrite)
-	}
-	if port := r8.Route[0].Destination.Port.Number; port != openclawPort {
-		t.Errorf("route 6: destination port = %d, want %d", port, openclawPort)
-	}
-	if r8.Timeout == nil {
-		t.Error("route 6: expected Timeout to be set")
-	}
-	if r8.Retries == nil {
-		t.Error("route 6: expected Retries to be set")
-	}
-}
-
 func TestBuildVirtualService_UsesConfiguredGateway(t *testing.T) {
 	instance := newTestInstance("alice", "Alice Smith", "example-team", "gateway-token")
 	configuredGateway := "custom-namespace/custom-gateway"
@@ -829,61 +738,26 @@ func TestBuildVirtualService_UsesConfiguredGateway(t *testing.T) {
 	}
 }
 
-func TestBuildVirtualService_HermesRoutes(t *testing.T) {
-	instance := newTestInstance("alice", "Alice Smith", "example-team", "gateway-token")
-	instance.Name = "alice"
-	instance.Spec.Agent.Type = cetirunv1alpha1.AgentTypeHermes
-
-	vs := buildVirtualService(instance, "example.com", DefaultIstioGateway)
-
-	// 3 redirects (root, desktop, term) + 5 proxy routes (v1, health,
-	// desktop, term, catch-all webapp).
-	if len(vs.Spec.Http) != 8 {
-		t.Fatalf("expected 8 HTTP routes, got %d", len(vs.Spec.Http))
+func TestBuildVirtualService_InstanceAuthRoutesPrecedeWorkload(t *testing.T) {
+	instance := newTestInstance("alice", "Alice", "", "gateway-token")
+	vs := buildVirtualServiceWithPortal(instance, "apps.example.com", DefaultIstioGateway, "portal.cetirun-system.svc.cluster.local")
+	if got, want := vs.Spec.Hosts[0], "alice-01234567-89ab-cdef-0123-456789abcdef.apps.example.com"; got != want {
+		t.Fatalf("host = %q, want %q", got, want)
 	}
-
-	for i, path := range []string{"/ui/alice", "/alice/desktop", "/alice/term"} {
-		r := vs.Spec.Http[i]
-		if exact := r.Match[0].GetUri().GetExact(); exact != path {
-			t.Errorf("route %d: URI exact = %q, want %q", i, exact, path)
+	if len(vs.Spec.Http) < 3 {
+		t.Fatalf("expected auth routes and workload catchall, got %d routes", len(vs.Spec.Http))
+	}
+	for i, path := range []string{"/_cetirun/auth/start", "/_cetirun/auth/callback"} {
+		route := vs.Spec.Http[i]
+		if got := route.Match[0].Uri.GetExact(); got != path || route.Match[0].Method.GetExact() != "GET" {
+			t.Fatalf("route %d = %q/%q, want %q/GET", i, got, route.Match[0].Method.GetExact(), path)
 		}
-		if r.Redirect == nil {
-			t.Errorf("route %d: expected redirect", i)
+		if got := route.Route[0].Destination.Host; got != "portal.cetirun-system.svc.cluster.local" {
+			t.Fatalf("route %d destination = %q", i, got)
 		}
-	}
-	// /v1 → Hermes API
-	if port := vs.Spec.Http[3].Route[0].Destination.Port.Number; port != hermesAPIPort {
-		t.Errorf("v1 route port = %d, want %d", port, hermesAPIPort)
-	}
-	// /health → Hermes API
-	if port := vs.Spec.Http[4].Route[0].Destination.Port.Number; port != hermesAPIPort {
-		t.Errorf("health route port = %d, want %d", port, hermesAPIPort)
-	}
-	// /desktop → noVNC
-	if port := vs.Spec.Http[5].Route[0].Destination.Port.Number; port != novncPort {
-		t.Errorf("desktop route port = %d, want %d", port, novncPort)
-	}
-	// /term → ttyd
-	if port := vs.Spec.Http[6].Route[0].Destination.Port.Number; port != ttydPort {
-		t.Errorf("term route port = %d, want %d", port, ttydPort)
-	}
-	// catch-all → native Webapp.
-	catchAll := vs.Spec.Http[7]
-	if prefix := catchAll.Match[0].GetUri().GetPrefix(); prefix != "/ui/alice/" {
-		t.Errorf("catch-all prefix = %q, want /ui/alice/", prefix)
-	}
-	if rewrite := catchAll.Rewrite.GetUri(); rewrite != "/" {
-		t.Errorf("catch-all rewrite = %q, want /", rewrite)
-	}
-	if port := catchAll.Route[0].Destination.Port.Number; port != hermesWebappPort {
-		t.Errorf("catch-all (webapp) port = %d, want %d", port, hermesWebappPort)
-	}
-	if got := catchAll.Headers.GetRequest().GetSet()["x-forwarded-prefix"]; got != "/ui/alice" {
-		t.Errorf("catch-all x-forwarded-prefix = %q, want /ui/alice", got)
 	}
 }
 
-// TestSecretContentHash verifies determinism, uniqueness, and empty-data handling.
 func TestSecretContentHash(t *testing.T) {
 	t.Run("empty data returns empty string", func(t *testing.T) {
 		if got := secretContentHash(nil); got != "" {
@@ -1408,86 +1282,6 @@ func TestInstanceKey(t *testing.T) {
 	}
 }
 
-func TestAccessURLPathBased(t *testing.T) {
-	got := accessURLPathBased("myinstance", "cetirun.example.com")
-	want := "https://cetirun.example.com/ui/myinstance/"
-	if got != want {
-		t.Errorf("accessURLPathBased() = %q, want %q", got, want)
-	}
-}
-
-func TestBuildVirtualServicePathBased(t *testing.T) {
-	instance := &cetirunv1alpha1.Agent{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "alice-work",
-		},
-		Spec: cetirunv1alpha1.AgentSpec{
-			Agent: cetirunv1alpha1.HarnessSpec{Type: cetirunv1alpha1.AgentTypeOpenClaw},
-			User:  cetirunv1alpha1.UserSpec{Alias: "alice"},
-		},
-	}
-	domain := "cetirun.example.com"
-	vs := buildVirtualService(instance, domain, DefaultIstioGateway)
-
-	// VS must bind to the apex domain, not a subdomain
-	if len(vs.Spec.Hosts) != 1 || vs.Spec.Hosts[0] != domain {
-		t.Errorf("VS hosts = %v, want [%q]", vs.Spec.Hosts, domain)
-	}
-
-	// Must have exactly 7 HTTP routes: 1 exact-path WebSocket route, 3
-	// trailing-slash redirects, and 3 proxy routes.
-	if len(vs.Spec.Http) != 7 {
-		t.Fatalf("VS http routes = %d, want 7", len(vs.Spec.Http))
-	}
-
-	// Route 0: /ui/alice-work with Upgrade: websocket routes directly to the gateway.
-	r1 := vs.Spec.Http[0]
-	if r1.Match[0].Uri.GetExact() != "/ui/alice-work" || r1.Match[0].Headers["upgrade"].GetExact() != "websocket" {
-		t.Errorf("route[1] must match WebSocket upgrades for /ui/alice-work")
-	}
-
-	// Routes 1-3: trailing-slash redirects for the native UI, desktop, and terminal.
-	for i, path := range []string{"/ui/alice-work", "/alice-work/desktop", "/alice-work/term"} {
-		r := vs.Spec.Http[i+1]
-		if r.Match[0].Uri.GetExact() != path {
-			t.Errorf("redirect route[%d] exact = %q, want %q", i+1, r.Match[0].Uri.GetExact(), path)
-		}
-		if r.Redirect == nil {
-			t.Errorf("redirect route[%d] missing Redirect", i+1)
-		}
-	}
-
-	// Route 4: /alice-work/desktop → novnc
-	r5 := vs.Spec.Http[4]
-	if r5.Match[0].Uri.GetPrefix() != "/alice-work/desktop" {
-		t.Errorf("route[4] prefix = %q, want %q", r5.Match[0].Uri.GetPrefix(), "/alice-work/desktop")
-	}
-	if r5.Route[0].Destination.Port.Number != novncPort {
-		t.Errorf("route[4] port = %d, want %d", r5.Route[0].Destination.Port.Number, novncPort)
-	}
-
-	// Route 5: /alice-work/term → ttyd
-	r6 := vs.Spec.Http[5]
-	if r6.Match[0].Uri.GetPrefix() != "/alice-work/term" {
-		t.Errorf("route[5] prefix = %q, want %q", r6.Match[0].Uri.GetPrefix(), "/alice-work/term")
-	}
-	if r6.Route[0].Destination.Port.Number != ttydPort {
-		t.Errorf("route[5] port = %d, want %d", r6.Route[0].Destination.Port.Number, ttydPort)
-	}
-
-	// Route 6: /ui/alice-work/ → native OpenClaw Control UI, with the URI preserved.
-	r7 := vs.Spec.Http[6]
-	if r7.Match[0].Uri.GetPrefix() != "/ui/alice-work/" {
-		t.Errorf("route[6] prefix = %q, want %q", r7.Match[0].Uri.GetPrefix(), "/ui/alice-work/")
-	}
-	if r7.Rewrite != nil {
-		t.Errorf("route[6] rewrite = %v, want nil", r7.Rewrite)
-	}
-	if r7.Route[0].Destination.Port.Number != openclawPort {
-		t.Errorf("route[6] port = %d, want %d", r7.Route[0].Destination.Port.Number, openclawPort)
-	}
-}
-
 func TestInstanceNamespaceByName(t *testing.T) {
 	got := instanceNamespace("alice-work")
 	want := "cetirun-alice-work"
@@ -1792,5 +1586,64 @@ func TestBuildHelmValues_WithTeam_Hermes(t *testing.T) {
 	secrets := vals["secrets"].(map[string]interface{})
 	if secrets["provider"] != "openai" {
 		t.Errorf("provider = %v, want openai", secrets["provider"])
+	}
+}
+
+func TestBuildVirtualService_NativeOrigins(t *testing.T) {
+	for _, typ := range []cetirunv1alpha1.AgentType{cetirunv1alpha1.AgentTypeOpenClaw, cetirunv1alpha1.AgentTypeHermes} {
+		t.Run(string(typ), func(t *testing.T) {
+			instance := newTestInstance("alice", "Alice", "example-team", "gateway-token")
+			instance.Spec.Agent.Type = typ
+			instance.Spec.Agent.Port = nil
+			vs := buildVirtualService(instance, "apps.example.com", DefaultIstioGateway)
+			if vs == nil || !reflect.DeepEqual(vs.Spec.Hosts, []string{"alice-01234567-89ab-cdef-0123-456789abcdef.apps.example.com"}) {
+				t.Fatal("native routes lost the UID-bound host")
+			}
+			ports := map[string]uint32{"cetirun-instance-auth-start": 8080, "cetirun-instance-auth-callback": 8080,
+				"cetirun-instance-desktop": novncPort, "cetirun-instance-terminal": ttydPort}
+			if typ == cetirunv1alpha1.AgentTypeHermes {
+				ports["cetirun-instance-hermes-api"], ports["cetirun-instance-hermes-health"], ports["cetirun-instance-root"] = hermesAPIPort, hermesAPIPort, hermesWebappPort
+			} else {
+				ports["cetirun-instance-openclaw-ws"], ports["cetirun-instance-root"] = openclawPort, openclawPort
+			}
+			if len(vs.Spec.Http) != len(ports) {
+				t.Fatalf("unexpected routes: %d", len(vs.Spec.Http))
+			}
+			seen := map[string]bool{}
+			for _, route := range vs.Spec.Http {
+				port, exists := ports[route.Name]
+				if !exists || seen[route.Name] || len(route.Route) != 1 || route.Route[0].Destination.Port.Number != port || route.Redirect != nil {
+					t.Fatalf("route lost its stable name, destination or direct forwarding: %s", route.Name)
+				}
+				seen[route.Name] = true
+				if route.Name == "cetirun-instance-openclaw-ws" && (route.Match[0].Uri.GetExact() != "/" || route.Match[0].Headers["upgrade"].GetExact() != "websocket") {
+					t.Fatal("WebSocket root changed")
+				}
+				for _, match := range route.Match {
+					if strings.Contains(match.Uri.GetExact()+match.Uri.GetPrefix(), "/ui/") {
+						t.Fatal("legacy path route retained")
+					}
+				}
+			}
+			if vs.Spec.Http[len(vs.Spec.Http)-1].Match[0].Uri.GetPrefix() != "/" {
+				t.Fatal("root catch-all must be last")
+			}
+		})
+	}
+}
+
+func TestAccessURLBoundToFullUID(t *testing.T) {
+	instance := newTestInstance("alice", "Alice", "", "")
+	first := accessURLForAgent(instance.Name, instance.UID, "apps.example.com")
+	if first != "https://alice-01234567-89ab-cdef-0123-456789abcdef.apps.example.com/" {
+		t.Fatalf("unexpected root: %s", first)
+	}
+	instance.UID = "00000000-0000-4000-8000-000000000001"
+	if first == accessURLForAgent(instance.Name, instance.UID, "apps.example.com") {
+		t.Fatal("recreated instance reused browser origin")
+	}
+	instance.UID = "invalid"
+	if accessURLForAgent(instance.Name, instance.UID, "apps.example.com") != "" || buildVirtualService(instance, "apps.example.com", DefaultIstioGateway) != nil {
+		t.Fatal("invalid UID received an origin")
 	}
 }

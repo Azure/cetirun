@@ -20,9 +20,11 @@ import (
 	istioapiv1beta1 "istio.io/api/networking/v1beta1"
 	istiov1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents/builtin"
+	"github.com/Azure/CetiRun/app/internal/browserorigin"
 	"github.com/Azure/CetiRun/app/internal/terminalpolicy"
 )
 
@@ -70,26 +72,26 @@ func instanceServiceName(alias string) string {
 	return strings.TrimRight(name, "-")
 }
 
-// accessURL returns the HTTPS URL for the given instance alias.
-func accessURL(alias, domainSuffix string) string {
-	return fmt.Sprintf("https://%s.%s", alias, domainSuffix)
+func instanceOrigin(instanceName string, uid types.UID, domainSuffix string) string {
+	origin, err := browserorigin.Origin(instanceName, string(uid), domainSuffix)
+	if err != nil {
+		return ""
+	}
+	return origin
 }
 
-// externalHostname returns the external hostname for the given alias.
-func externalHostname(alias, domainSuffix string) string {
-	return fmt.Sprintf("%s.%s", alias, domainSuffix)
+func accessURLForAgent(instanceName string, uid types.UID, domainSuffix string) string {
+	origin := instanceOrigin(instanceName, uid, domainSuffix)
+	if origin == "" {
+		return ""
+	}
+	return origin + "/"
 }
 
 // instanceKey returns the primary key used to derive all resource names for an instance.
 // It is the instanceName from the CRD spec.
 func instanceKey(instanceName string) string {
 	return instanceName
-}
-
-// accessURLPathBased returns the canonical native UI URL for an instance.
-// e.g. "https://cetirun.example.com/ui/alice-work/"
-func accessURLPathBased(instanceName, domainSuffix string) string {
-	return fmt.Sprintf("https://%s/ui/%s/", domainSuffix, instanceName)
 }
 
 // virtualServiceName returns the Istio VirtualService name for a given alias.
@@ -414,21 +416,29 @@ func buildHelmValuesCore(instance *cetirunv1alpha1.Agent, team *cetirunv1alpha1.
 	// platform routing and must not be overridden by user Helm values.
 	h, _ := builtin.NewRegistry().Lookup(string(agentType))
 	if h.Describe().PreserveUIPrefix {
+		origin := instanceOrigin(instance.Name, instance.UID, domainSuffix)
 		values[string(agentType)] = deepMerge(values[string(agentType)], map[string]interface{}{
 			"config": map[string]interface{}{
 				"gateway": map[string]interface{}{
 					"controlUi": map[string]interface{}{
-						"basePath": "/ui/" + instance.Name,
+						"basePath":       "/",
+						"allowedOrigins": []interface{}{origin},
+						"dangerouslyAllowHostHeaderOriginFallback": false,
 					},
 				},
 			},
 		})
 	}
 	if agentType == cetirunv1alpha1.AgentTypeHermes && domainSuffix != "" {
+		origin := instanceOrigin(instance.Name, instance.UID, domainSuffix)
+		publicURL := ""
+		if origin != "" {
+			publicURL = origin + "/"
+		}
 		values["hermes"] = deepMerge(values["hermes"], map[string]interface{}{
 			"env": map[string]interface{}{
-				"HERMES_WEBAPP_PUBLIC_URL": fmt.Sprintf("https://%s/ui/%s", domainSuffix, instance.Name),
-				"API_SERVER_CORS_ORIGINS":  hermesCORSOrigins(domainSuffix),
+				"HERMES_WEBAPP_PUBLIC_URL": publicURL,
+				"API_SERVER_CORS_ORIGINS":  origin,
 			},
 		})
 	}
@@ -558,7 +568,7 @@ func platformRuntimeDefaults(name string) map[string]any {
 		"networkPolicy": map[string]any{
 			"istioNamespace": "aks-istio-system", "istioIngressNamespace": "aks-istio-ingress",
 		},
-		"desktop": map[string]any{"novncPathPrefix": name + "/desktop/"},
+		"desktop": map[string]any{"novncPathPrefix": "desktop/"},
 	}
 }
 
@@ -679,22 +689,41 @@ func classifySkills(skills []string) (npm []string, clawHub []string, err error)
 	return
 }
 
-// buildVirtualService builds the Istio VirtualService
-// It exposes native agent UIs below /ui/<instanceName>. OpenClaw's native Control UI
-// retains that UI prefix through its gateway.controlUi.basePath setting;
-// the Terminal, Desktop, Hermes, and in-pod auth routes use their own rewrites.
-//
-// The instance name is not used as a top-level native UI route, which keeps it isolated
-// from Portal SPA routes such as /instances/<name>.
+// buildVirtualService binds native applications and their platform handoff
+// routes to one immutable instance origin.
 func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway string, access ...customAccess) *istiov1beta1.VirtualService {
+	return buildVirtualServiceWithPortal(instance, domainSuffix, gateway, "cetirun-portal.cetirun-system.svc.cluster.local", access...)
+}
+
+func routeName(path string) string {
+	switch path {
+	case "/_cetirun/auth/start":
+		return "cetirun-instance-auth-start"
+	case "/_cetirun/auth/callback":
+		return "cetirun-instance-auth-callback"
+	case "/term", "/term/":
+		return "cetirun-instance-terminal"
+	case "/desktop", "/desktop/":
+		return "cetirun-instance-desktop"
+	case "/v1":
+		return "cetirun-instance-hermes-api"
+	case "/health", "/healthz", "/readyz":
+		return "cetirun-instance-hermes-health"
+	default:
+		return "cetirun-instance-root"
+	}
+}
+
+func buildVirtualServiceWithPortal(instance *cetirunv1alpha1.Agent, domainSuffix, gateway, portalServiceHost string, access ...customAccess) *istiov1beta1.VirtualService {
 	if gateway == "" {
 		gateway = DefaultIstioGateway
 	}
 	name := instance.Name
 	ns := instanceNamespace(name)
 	svcHost := fmt.Sprintf("%s.%s.svc.cluster.local", instanceServiceName(name), ns)
-	instancePrefix := "/" + name
-	uiPrefix := "/ui/" + name
+	// Each Agent owns an origin, so routes are rooted at / and do not need an
+	// instance path prefix. The gateway reserves /_cetirun/auth/ for platform
+	// authentication before this workload VirtualService is selected.
 	agentType := instance.Spec.Agent.Type
 	h, err := builtin.NewRegistry().Lookup(string(agentType))
 	if err != nil {
@@ -709,6 +738,7 @@ func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway 
 
 	makeRoute := func(matchPrefix, rewriteURI string, port uint32, timeoutSecs int64) *istioapiv1beta1.HTTPRoute {
 		route := &istioapiv1beta1.HTTPRoute{
+			Name: routeName(matchPrefix),
 			Match: []*istioapiv1beta1.HTTPMatchRequest{
 				{Uri: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Prefix{Prefix: matchPrefix}}},
 			},
@@ -726,19 +756,9 @@ func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway 
 		}
 		return route
 	}
-	makeRedirect := func(exactPath string) *istioapiv1beta1.HTTPRoute {
-		return &istioapiv1beta1.HTTPRoute{
-			Match: []*istioapiv1beta1.HTTPMatchRequest{
-				{Uri: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Exact{Exact: exactPath}}},
-			},
-			Redirect: &istioapiv1beta1.HTTPRedirect{
-				Uri:          exactPath + "/",
-				RedirectCode: 301,
-			},
-		}
-	}
 	makeWebSocketRoute := func(exactPath string, port uint32) *istioapiv1beta1.HTTPRoute {
 		return &istioapiv1beta1.HTTPRoute{
+			Name: "cetirun-instance-openclaw-ws",
 			Match: []*istioapiv1beta1.HTTPMatchRequest{
 				{
 					Uri: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Exact{Exact: exactPath}},
@@ -758,66 +778,72 @@ func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway 
 		}
 	}
 
-	routes := []*istioapiv1beta1.HTTPRoute{
-		makeRedirect(uiPrefix),
-		makeRedirect(instancePrefix + "/desktop"),
-		makeRedirect(instancePrefix + "/term"),
+	routes := []*istioapiv1beta1.HTTPRoute{}
+	if portalServiceHost == "" {
+		portalServiceHost = "cetirun-portal.cetirun-system.svc.cluster.local"
+	}
+	for _, path := range []string{"/_cetirun/auth/start", "/_cetirun/auth/callback"} {
+		routes = append(routes, &istioapiv1beta1.HTTPRoute{
+			Name: routeName(path),
+			Match: []*istioapiv1beta1.HTTPMatchRequest{{
+				Uri:    &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Exact{Exact: path}},
+				Method: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Exact{Exact: "GET"}},
+			}},
+			Route: []*istioapiv1beta1.HTTPRouteDestination{{Destination: &istioapiv1beta1.Destination{
+				Host: portalServiceHost,
+				Port: &istioapiv1beta1.PortSelector{Number: 8080},
+			}}},
+		})
 	}
 	if agentType == cetirunv1alpha1.AgentTypeCustom {
+		authRoutes := routes
 		services := customAccess{desktop: true}
 		if len(access) > 0 {
 			services = access[0]
 		}
-		routes = nil
+		routes = authRoutes
 		if services.desktop {
-			routes = append(routes,
-				makeRedirect(instancePrefix+"/desktop"),
-				makeRoute(instancePrefix+"/desktop/", "/desktop/", novncPort, 0))
+			routes = append(routes, makeRoute("/desktop/", "/desktop/", novncPort, 0))
 		}
 		if services.terminal {
 			port := services.terminalPort
 			if port == 0 {
 				port = ttydPort
 			}
-			route := makeRoute(instancePrefix+"/term/", "/term/", port, 0)
+			route := makeRoute("/term/", "/term/", port, 0)
 			route.Route[0].Destination.Host = fmt.Sprintf("%s.%s.svc.cluster.local",
 				terminalpolicy.WorkloadName(instanceServiceName(name)), ns)
-			routes = append(routes,
-				makeRedirect(instancePrefix+"/term"),
-				route)
+			routes = append(routes, route)
 		}
 		if instance.Spec.Agent.WebUI && instance.Spec.Agent.Port != nil {
-			routes = append(routes, makeRedirect(uiPrefix), makeRoute(uiPrefix+"/", uiPrefix+"/", primaryPort, 0))
+			routes = append(routes, makeRoute("/", "/", primaryPort, 0))
+		}
+		if len(routes) == len(authRoutes) {
+			return nil
 		}
 	} else if descriptor.WebappPort != 0 {
 		routes = append(routes,
-			makeRoute(uiPrefix+"/v1", "/v1", primaryPort, 300),
-			makeRoute(uiPrefix+descriptor.HealthPath, descriptor.HealthPath, primaryPort, 0),
+			makeRoute("/v1", "/v1", primaryPort, 300),
+			makeRoute(descriptor.HealthPath, descriptor.HealthPath, primaryPort, 0),
 		)
 		routes = append(routes,
-			makeRoute(instancePrefix+"/desktop", "/desktop", novncPort, 0),
-			makeRoute(instancePrefix+"/term", "/term", ttydPort, 0),
+			makeRoute("/desktop", "/desktop", novncPort, 0),
+			makeRoute("/term", "/term", ttydPort, 0),
 		)
-		webappRoute := makeRoute(uiPrefix+"/", "/", uint32(descriptor.WebappPort), 0)
-		webappRoute.Headers = &istioapiv1beta1.Headers{
-			Request: &istioapiv1beta1.Headers_HeaderOperations{
-				Set: map[string]string{"x-forwarded-prefix": uiPrefix},
-			},
-		}
+		webappRoute := makeRoute("/", "/", uint32(descriptor.WebappPort), 0)
 		routes = append(routes, webappRoute)
 	} else {
-		// OpenClaw's Control UI normalizes controlUi.basePath by removing the
-		// trailing slash before constructing its WebSocket URL. Preserve the
-		// canonical HTTP redirect for /ui/<instance>, but route an Upgrade request
-		// on that exact path directly to the gateway because WebSockets cannot
-		// follow a 301 redirect.
-		routes = append([]*istioapiv1beta1.HTTPRoute{makeWebSocketRoute(uiPrefix, primaryPort)}, routes...)
+		// OpenClaw serves its Control UI at the instance origin root. Keep an
+		// explicit websocket route before the catch-all root route.
+		authRoutes := routes
+		routes = append(authRoutes, makeWebSocketRoute("/", primaryPort))
 		routes = append(routes,
-			makeRoute(instancePrefix+"/desktop", "/desktop", novncPort, 0),
-			makeRoute(instancePrefix+"/term", "/term", ttydPort, 0),
+			makeRoute("/desktop", "/desktop", novncPort, 0),
+			makeRoute("/term", "/term", ttydPort, 0),
 			&istioapiv1beta1.HTTPRoute{
+				Name: "cetirun-instance-root",
 				Match: []*istioapiv1beta1.HTTPMatchRequest{{
-					Uri: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Prefix{Prefix: uiPrefix + "/"}},
+					Uri: &istioapiv1beta1.StringMatch{MatchType: &istioapiv1beta1.StringMatch_Prefix{Prefix: "/"}},
 				}},
 				Route: []*istioapiv1beta1.HTTPRouteDestination{{Destination: &istioapiv1beta1.Destination{
 					Host: svcHost,
@@ -829,6 +855,10 @@ func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway 
 		)
 	}
 
+	host, err := browserorigin.Host(name, string(instance.UID), domainSuffix)
+	if err != nil {
+		return nil
+	}
 	desired := &istiov1beta1.VirtualService{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      virtualServiceName(name),
@@ -839,7 +869,7 @@ func buildVirtualService(instance *cetirunv1alpha1.Agent, domainSuffix, gateway 
 			},
 		},
 		Spec: istioapiv1beta1.VirtualService{
-			Hosts:    []string{domainSuffix},
+			Hosts:    []string{host},
 			Gateways: []string{gateway},
 			ExportTo: []string{"*"},
 			Http:     routes,

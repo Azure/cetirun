@@ -116,7 +116,10 @@ def _ensure_provider(mesh_text: str, add_missing: bool, service=None) -> tuple[s
         raise RuntimeError("oauth2-proxy extension provider was not resolved exactly")
     if not matches:
         providers.append(_oauth2_proxy_provider(service) if service else _oauth2_proxy_provider())
-        return _dump_mesh(mesh), True
+        changed = True
+        matches = [providers[-1]]
+    else:
+        changed = False
 
     ext_authz = matches[0].get("envoyExtAuthzHttp")
     if not isinstance(ext_authz, dict):
@@ -129,7 +132,6 @@ def _ensure_provider(mesh_text: str, add_missing: bool, service=None) -> tuple[s
         ext_authz["headersToUpstreamOnAllow"] = headers
     if not isinstance(headers, list) or not all(isinstance(item, str) for item in headers):
         raise RuntimeError("oauth2-proxy upstream header configuration is invalid")
-    changed = False
     if "authorization" not in headers:
         headers.append("authorization")
         changed = True

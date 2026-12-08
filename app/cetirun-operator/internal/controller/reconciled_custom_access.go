@@ -64,7 +64,7 @@ func (r *AgentReconciler) configureReconciledCustomRuntime(ctx context.Context, 
 	}
 	instance.Status.AccessURL = ""
 	if instance.Spec.Agent.WebUI {
-		instance.Status.AccessURL = accessURLPathBased(instance.Name, r.DomainSuffix)
+		instance.Status.AccessURL = accessURLForAgent(instance.Name, instance.UID, r.DomainSuffix)
 	}
 	setCondition(&instance.Status.Conditions, api.ConditionIngressReady, metav1.ConditionTrue,
 		"PlatformServicesConfigured", "Approved Custom Web UI and terminal routes are configured")

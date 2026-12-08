@@ -55,7 +55,7 @@ func TestDesktopNativeIngressMTLS(t *testing.T) {
 		"--security-opt=no-new-privileges", "--user=1024:1024", "--workdir=/work",
 		"--tmpfs=/work:rw,mode=0700,uid=1024,gid=1024", "--tmpfs=/home/vibe:rw,mode=0700,uid=1024,gid=1024",
 		"-e", "HOME=/home/vibe", "-e", "TMPDIR=/work/run", "-e", "PYTHONDONTWRITEBYTECODE=1",
-		"-e", "CETIRUN_INGRESS_MTLS=true", "-e", "NOVNC_PATH_PREFIX=example/desktop/",
+		"-e", "CETIRUN_INGRESS_MTLS=true", "-e", "NOVNC_PATH_PREFIX=desktop/",
 		"-e", "VNC_PORT=5901", "-e", "NOVNC_PORT=6081"}
 	for _, mount := range [][2]string{
 		{absolute(binary), "/opt/envoy"},

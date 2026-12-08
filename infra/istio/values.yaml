@@ -17,8 +17,16 @@ cookieSecret: ""
 # release namespace always takes precedence. Empty disables the legacy lookup.
 cookieSecretLegacyNamespace: istio-system
 
-# Apex domain for the Portal and path-based CetiRun instances.
+# Portal hostname. Instances are served from exact hosts below
+# `instanceDomainSuffix` and never from paths on this host.
 domain: example.com
+# -- Optional previous Portal hostname. Its certificate must cover both names.
+# Requests redirect to the current Portal root without forwarding query data.
+legacyPortalDomain: ""
+
+# Dedicated origin suffix for instance hosts (for example, apps.example.com).
+# The suffix must be a DNS hostname and must not equal `domain`.
+instanceDomainSuffix: apps.example.com
 
 # Allowed email domain for OAuth2 Proxy. Use "*" to allow any email domain.
 emailDomain: "*"
@@ -31,10 +39,15 @@ tls:
   cert: ""
   key: ""
 
+# Secret containing the wildcard certificate for instance origins. The
+# platform chart/cert-manager owns this Secret in managed deployments.
+instanceTLS:
+  secretName: cetirun-apps-tls
+
 # Istio ingress gateway namespace and selector.
 gateway:
   namespace: aks-istio-ingress
-  # Keep legacy instance subdomains reachable. Set false for apex-only routing.
+  # Include the exact Portal host and the instance wildcard host.
   includeWildcardHost: true
   selector:
     istio: aks-istio-ingressgateway-external
@@ -69,7 +82,7 @@ securityHeaders:
   xContentTypeOptions: "nosniff"
   xFrameOptions: "DENY"
   referrerPolicy: "strict-origin-when-cross-origin"
-  # Applies outside /ui/<instance>/. Agent UIs retain their own CSP, if any.
+  # Portal policy. Instance origins retain their application's CSP, if any.
   contentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss:; img-src 'self' data:; font-src 'self'"
 
 # Internal portal auth endpoint for instance ownership check
@@ -78,10 +91,9 @@ portalAuth:
   # deployment overrides this to cetirun-system through infra/istio/deploy.sh.
   clusterHost: "cetirun-portal.cetirun-portal.svc.cluster.local"
   clusterPort: 8081
-  path: "/internal/auth"
-  # Use a TLS-only cluster to send the trusted ID token to Portal. Disabling
-  # mTLS selects legacy alias/email-only ownership, which cannot verify
-  # identity-bound Agents. Keep this aligned with Portal's internalAuthMTLS.
+  path: "/internal/instance-auth"
+  # Use a TLS-only cluster for host-bound instance-session checks. Disabling
+  # mTLS denies instance access. Keep this aligned with Portal's internalAuthMTLS.
   mtls:
     enabled: true
     # Required when enabled. This is compared as an exact URI SAN.

@@ -35,6 +35,13 @@ publicTLS:
   # One exact public hostname. Wildcard certificates and DNS-01 are outside
   # this HTTP-01 mode.
   domain: ""
+  # -- Optional previous Portal hostname sharing the same Certificate and Secret.
+  # Prepare both HTTP-01 listeners and verify both SANs before a domain cutover.
+  legacyDomain: ""
+  # Optional wildcard certificate for per-instance origins. The Portal domain
+  # above remains the exact public hostname; this suffix is used only by the
+  # instance Gateway and must be backed by Azure DNS DNS-01.
+  instanceDomainSuffix: ""
   ingressNamespace: aks-istio-ingress
   ingressServiceHostname: aks-istio-ingressgateway-external.aks-istio-ingress.svc.cluster.local
   gateway:
@@ -51,6 +58,21 @@ publicTLS:
     productionCertificateEnabled: false
     productionCertificateName: cetirun-tls
     productionSecretName: cetirun-tls
+    instanceStagingCertificateEnabled: false
+    instanceStagingIssuerName: cetirun-apps-letsencrypt-staging
+    instanceStagingCertificateName: cetirun-apps-tls-staging
+    instanceStagingSecretName: cetirun-apps-tls-staging
+    instanceProductionCertificateEnabled: false
+    instanceProductionIssuerName: cetirun-apps-letsencrypt-production
+    instanceProductionCertificateName: cetirun-apps-tls
+    instanceProductionSecretName: cetirun-apps-tls
+    azureDNS:
+      subscriptionID: ""
+      resourceGroupName: ""
+      hostedZoneName: ""
+      managedIdentityClientID: ""
+      managedIdentityResourceID: ""
+      oidcIssuer: ""
 
 cetirun-connections-mcp:
   enabled: false
@@ -99,6 +121,9 @@ cetirun-operator:
 
 cetirun-portal:
   enabled: true
+  # Per-instance browser origins (for example apps.example.com). The Portal
+  # host remains cetirun-portal.istio.host.
+  instanceDomainSuffix: apps.example.com
   istio:
     host: ""
     # Gateway and source identity used by the portal's VirtualService and

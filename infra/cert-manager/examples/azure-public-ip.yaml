@@ -2,6 +2,14 @@
 # `target.kubeconfig` must be an absolute private file when this mode is enabled.
 publicTLS:
   enabled: true
+  instanceDomainSuffix: apps.example.com
+  instanceAzureDNS:
+    subscriptionID: 22222222-2222-2222-2222-222222222222
+    resourceGroupName: example-dns-rg
+    hostedZoneName: example.com
+    managedIdentityClientID: 44444444-4444-4444-4444-444444444444
+    managedIdentityResourceID: /subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/example-dns-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cetirun-cert-manager
+    oidcIssuer: https://oidc.example.invalid/cluster/
   dns:
     mode: azure-public-ip
     label: example-cetirun
