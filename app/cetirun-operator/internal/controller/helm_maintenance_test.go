@@ -51,6 +51,7 @@ type maintenanceTestHelm struct {
 	readErr       error
 	quiescenceErr error
 	historyFull   bool
+	heldRepairs   int
 	appliedValues map[string]any
 	created       []cetiadmin.ManagedResource
 }
@@ -83,6 +84,15 @@ func (h *maintenanceTestHelm) CurrentRelease(context.Context, string, string) (*
 
 func (h *maintenanceTestHelm) MaintenanceQuiescent(context.Context, string, string) error {
 	return h.quiescenceErr
+}
+
+func (h *maintenanceTestHelm) RepairHeldRevision(_ context.Context, _, _ string, revision int) error {
+	h.heldRepairs++
+	if h.current == nil || h.current.Version != revision || h.current.Info == nil || !h.current.Info.Status.IsPending() {
+		return errors.New("synthetic held revision mismatch")
+	}
+	h.current.Info.Status = release.StatusFailed
+	return nil
 }
 
 func (h *maintenanceTestHelm) MaintenanceHistoryRoom(context.Context, string, string) error {
@@ -982,6 +992,23 @@ func TestHelmMaintenanceRestoresAReleaseAfterAPendingRepair(t *testing.T) {
 			f.reach(api.HelmMaintenancePhaseReleased)
 			if f.h.applies != 1 || f.h.current.Info.Status != release.StatusDeployed {
 				t.Fatalf("the Operator did not restore the release after the repair: applies %d, status %s", f.h.applies, f.h.current.Info.Status)
+			}
+		})
+	}
+}
+
+func TestHelmMaintenanceRestoresAHeldRevisionThatWasNotRepaired(t *testing.T) {
+	for _, phase := range []release.Status{release.StatusPendingUpgrade, release.StatusPendingRollback} {
+		t.Run(string(phase), func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.h.current.Info.Status = phase
+			f.reach(api.HelmMaintenancePhaseHeld)
+			// The request is cleared before CetiAdmin marked the held revision failed.
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReleased)
+			if f.h.heldRepairs != 1 || f.h.applies != 1 || f.h.current.Info.Status != release.StatusDeployed {
+				t.Fatalf("the Operator did not repair and restore the held revision: repairs %d, applies %d, status %s",
+					f.h.heldRepairs, f.h.applies, f.h.current.Info.Status)
 			}
 		})
 	}

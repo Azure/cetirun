@@ -48,11 +48,29 @@ func recoverAbandonedRevision(cfg *action.Configuration, name string, now time.T
 	if err != nil || !abandonedRevision(last, now) {
 		return nil
 	}
-	failed, info := *last, *last.Info
-	info.Status, info.Description = release.StatusFailed, "The writer of this revision ended; the CetiRun Operator marked it failed"
+	return markRevisionFailed(cfg, last, "The writer of this revision ended; the CetiRun Operator marked it failed")
+}
+
+// repairHeldRevision marks the latest revision failed when it is still the
+// pending revision of the given version. The caller holds the writer lock of
+// the release in this process.
+func repairHeldRevision(cfg *action.Configuration, name string, revision int) error {
+	last, err := cfg.Releases.Last(name)
+	if err != nil {
+		return err
+	}
+	if last == nil || last.Version != revision || last.Info == nil || !last.Info.Status.IsPending() {
+		return fmt.Errorf("the held Helm revision %d is no longer the pending latest revision", revision)
+	}
+	return markRevisionFailed(cfg, last, "The CetiRun Operator marked the held revision failed when it released the maintenance handoff")
+}
+
+func markRevisionFailed(cfg *action.Configuration, rel *release.Release, description string) error {
+	failed, info := *rel, *rel.Info
+	info.Status, info.Description = release.StatusFailed, description
 	failed.Info = &info
 	if err := cfg.Releases.Update(&failed); err != nil {
-		return fmt.Errorf("mark the abandoned Helm revision %d failed: %w", last.Version, err)
+		return fmt.Errorf("mark the Helm revision %d failed: %w", rel.Version, err)
 	}
 	return nil
 }

@@ -72,6 +72,28 @@ func maintenanceHistoryRoom(history []*release.Release) error {
 	return nil
 }
 
+// RepairHeldRevision marks the latest revision failed when it is still the
+// pending revision that a handoff held. The handoff confirmed before Held that
+// the writer of that revision had ended, and CetiAdmin, which may make only
+// this repair in Held, did not make it.
+func (c *Client) RepairHeldRevision(ctx context.Context, namespace, name string, revision int) (err error) {
+	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
+		return err
+	}
+	_, done, err := c.beginReleaseWrite(namespace, name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, done()) }()
+	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
+	defer cancel()
+	cfg, err := maintenanceActionConfig(ctx, namespace, nil)
+	if err != nil {
+		return err
+	}
+	return repairHeldRevision(cfg, name, revision)
+}
+
 // ReleaseHistory returns newest first, with at most limit entries. Inspection
 // fails rather than truncating an unknown inventory beyond 100 stored revisions.
 func (c *Client) ReleaseHistory(ctx context.Context, namespace, name string, limit int) ([]*release.Release, error) {

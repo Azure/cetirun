@@ -108,7 +108,8 @@ For a stuck release, complete this sequence for one ordinary target:
    `suspended=true`. The Operator enters `Reapplying`, rejects further
    CetiAdmin Helm writes, invalidates stale configuration, and reapplies
    authoritative Agent intent with `DisableHooks=true`. `Wait=false` is not a
-   substitute for no hooks.
+   substitute for no hooks. If the held revision is still pending then, the
+   Operator marks it `failed` itself before it reapplies.
 7. Wait for this request's `Released` state, current intended configuration,
    and zero runtime replicas. Startup remains blocked. Only then submit a
    separate authorized resume and verify this generation's Ready state. Do not

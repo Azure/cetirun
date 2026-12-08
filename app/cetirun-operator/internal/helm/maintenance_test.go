@@ -204,6 +204,42 @@ func TestMaintenanceSDKDisablesHooksKeepsHistoryAndOnlyUpdatesStoppedRuntime(t *
 	}
 }
 
+func TestRepairHeldRevisionMarksOnlyThePendingHeldRevisionFailed(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		pending  bool
+		revision int
+		repaired bool
+	}{
+		{"pending held revision", true, 2, true},
+		{"another revision", true, 3, false},
+		{"deployed latest revision", false, 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, cfg, _, _ := maintenanceFixture(t, false)
+			if test.pending {
+				first, err := cfg.Releases.Last(maintenanceReleaseName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pending := sandboxReleaseCopy(first)
+				pending.Version, pending.Info.Status = 2, release.StatusPendingUpgrade
+				if err := cfg.Releases.Create(pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := repairHeldRevision(cfg, maintenanceReleaseName, test.revision)
+			last, readErr := cfg.Releases.Last(maintenanceReleaseName)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if (err == nil) != test.repaired || (last.Info.Status == release.StatusFailed) != test.repaired {
+				t.Fatalf("repair error %v, latest revision %d %s", err, last.Version, last.Info.Status)
+			}
+		})
+	}
+}
+
 func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 	for _, age := range []time.Duration{time.Hour, time.Minute} {
 		t.Run(age.String(), func(t *testing.T) {

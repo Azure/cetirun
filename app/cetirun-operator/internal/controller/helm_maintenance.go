@@ -56,6 +56,12 @@ type helmMaintenanceQuiescence interface {
 	MaintenanceQuiescent(context.Context, string, string) error
 }
 
+// helmMaintenanceRepair marks a held revision failed that is still pending
+// when its handoff is released.
+type helmMaintenanceRepair interface {
+	RepairHeldRevision(context.Context, string, string, int) error
+}
+
 func (r *AgentReconciler) maintenanceQuiescent(ctx context.Context, target cetiadmin.TargetIdentity) error {
 	agent := &api.Agent{}
 	if err := r.customReader().Get(ctx, client.ObjectKey{Name: target.Agent.Name}, agent); err != nil {
@@ -1230,6 +1236,20 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceConfigurationUnavailable", err)
 	}
 	rel, err := backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
+	if err == nil && record.ApplyRevision == 0 && record.Phase == api.HelmMaintenancePhaseReapplying && rel != nil && rel.Info != nil &&
+		rel.Info.Status.IsPending() && int64(rel.Version) == request.ExpectedRevision {
+		// Held confirmed that the writer of the held revision had ended. When
+		// CetiAdmin did not mark that revision failed, the Operator does, so
+		// that the release can go on.
+		repair, ok := backend.(helmMaintenanceRepair)
+		if !ok {
+			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", nil)
+		}
+		if err := repair.RepairHeldRevision(ctx, record.Target.Namespace.Name, record.Target.Release, rel.Version); err != nil {
+			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
+		}
+		rel, err = backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
+	}
 	if err != nil || !maintenanceReleaseSettled(rel, record.Target) {
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
 	}
