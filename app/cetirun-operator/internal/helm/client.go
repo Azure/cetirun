@@ -418,7 +418,7 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			ensureObject(values, "runtime")["preserveRunningPod"] = true
 		}
 		if abandoned != nil {
-			if err := removeAbandonedObjects(ctx, view, namespace, releaseName, abandoned, chrt, values); err != nil {
+			if err := settleAbandonedRevision(ctx, view, namespace, releaseName, abandoned, chrt, values); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
 			if err := markRevisionFailed(cfg, abandoned, "The writer of this revision ended; the CetiRun Operator marked it failed"); err != nil {

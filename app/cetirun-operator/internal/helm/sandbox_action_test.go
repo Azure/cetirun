@@ -171,6 +171,10 @@ type sandboxActionKube struct {
 	deletes     int
 	removed     []string
 	deleteError error
+	// patched keeps the result of each API patch; patchInvalid rejects a
+	// patch of a path as invalid.
+	patched      map[string]*unstructured.Unstructured
+	patchInvalid map[string]bool
 }
 
 func sandboxActionConfig() (*action.Configuration, *sandboxActionKube, *sandboxActionStorage) {
@@ -243,6 +247,9 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					if current == nil {
 						return sandboxSDKStatus(http.StatusNotFound, metav1.StatusReasonNotFound)
 					}
+					if k.patchInvalid[request.URL.Path] {
+						return sandboxSDKStatus(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid)
+					}
 					raw, err := io.ReadAll(request.Body)
 					if err != nil {
 						return nil, err
@@ -258,6 +265,10 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					if err != nil {
 						return nil, err
 					}
+					if k.patched == nil {
+						k.patched = map[string]*unstructured.Unstructured{}
+					}
+					k.patched[request.URL.Path] = written.DeepCopy()
 					if k.afterWrite != nil {
 						k.afterWrite()
 					}

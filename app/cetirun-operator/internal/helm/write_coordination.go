@@ -6,6 +6,8 @@ package helm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -14,6 +16,7 @@ import (
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
+	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
@@ -21,6 +24,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/jsonmergepatch"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/cli-runtime/pkg/resource"
 	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -210,18 +217,24 @@ func markRevisionFailed(cfg *action.Configuration, rel *release.Release, descrip
 	return nil
 }
 
-// removeAbandonedObjects removes the objects of an abandoned revision that the
-// planned revision does not contain. Helm compares the last deployed revision
-// with the new one, so it would leave an object that only the abandoned
-// revision created, for example the Copilot proxy of an interrupted upgrade
-// that enabled it; and Helm only logs a deletion that fails, also when it
-// compares the abandoned revision itself because none was deployed. The caller
-// plans in view, which reads the abandoned revision as failed, and marks the
-// revision failed only after this removal: until then the pending revision
-// keeps the inventory, Helm creates no other revision that could prune it, and
-// the next write retries a failed removal. Only an object that still carries
-// the ownership of this release and no keep policy is removed, by its UID.
-func removeAbandonedObjects(ctx context.Context, view *action.Configuration, namespace, name string, abandoned *release.Release,
+// settleAbandonedRevision brings the objects of an abandoned revision to the
+// planned revision. Helm compares the last deployed revision with the new
+// one, so it would leave an object that only the abandoned revision created,
+// for example the Copilot proxy of an interrupted upgrade that enabled it, and
+// a field that the abandoned revision changed or added where the deployed and
+// the planned revision agree: for a custom resource such as the Istio Sidecar
+// Helm does not read the live object at all. Helm also only logs a deletion
+// that fails, also when it compares the abandoned revision itself because none
+// was deployed. So the recovery removes every object of the abandoned revision
+// that the plan lacks, and patches every object that both contain where the
+// abandoned revision differs from the baseline of the upgrade, as an upgrade
+// from the abandoned revision would. The caller plans in view, which reads the
+// abandoned revision as failed, and marks the revision failed only afterwards:
+// until then the pending revision keeps the inventory, Helm creates no other
+// revision that could prune it, and the next write retries. Only an object
+// that carries the ownership of this release is changed, conditional on its
+// version, and only one without a keep policy is removed.
+func settleAbandonedRevision(ctx context.Context, view *action.Configuration, namespace, name string, abandoned *release.Release,
 	chrt *chart.Chart, values map[string]any,
 ) error {
 	plan := action.NewUpgrade(view)
@@ -244,7 +257,112 @@ func removeAbandonedObjects(ctx context.Context, view *action.Configuration, nam
 			return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, abandoned.Version, err)
 		}
 	}
+	deployed, err := view.Releases.Deployed(name)
+	if errors.Is(err, driver.ErrNoDeployedReleases) {
+		// Without a deployed revision, the upgrade compares the abandoned
+		// revision itself with the new one.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	baseline, err := view.KubeClient.Build(bytes.NewBufferString(deployed.Manifest), false)
+	if err != nil {
+		return err
+	}
+	for _, target := range next {
+		old := created.Get(target)
+		if old == nil {
+			continue
+		}
+		// Helm compares an object that the deployed revision lacks with its
+		// planned version.
+		base := baseline.Get(target)
+		if base == nil {
+			base = target
+		}
+		if sameJSON(old.Object, base.Object) {
+			continue
+		}
+		if err := patchAbandonedObject(target, old, namespace, name); err != nil {
+			return fmt.Errorf("patch %s %s of the abandoned Helm revision %d: %w", target.Mapping.GroupVersionKind.Kind, target.Name, abandoned.Version, err)
+		}
+	}
 	return nil
+}
+
+// patchAbandonedObject applies the patch of an upgrade from the abandoned
+// version of an object to its planned version, as a three-way merge with the
+// live object: a JSON merge patch for a custom resource, as kubectl apply
+// computes it, and the strategic merge patch of Helm for other kinds.
+func patchAbandonedObject(target, abandoned *resource.Info, namespace, name string) error {
+	helper := resource.NewHelper(target.Client, target.Mapping)
+	live, err := helper.Get(target.Namespace, target.Name)
+	if apierrors.IsNotFound(err) {
+		// The upgrade creates it.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	object, err := meta.Accessor(live)
+	if err != nil {
+		return err
+	}
+	annotations := object.GetAnnotations()
+	if annotations["meta.helm.sh/release-name"] != name || annotations["meta.helm.sh/release-namespace"] != namespace || object.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	original, err := json.Marshal(abandoned.Object)
+	if err != nil {
+		return err
+	}
+	modified, err := json.Marshal(target.Object)
+	if err != nil {
+		return err
+	}
+	current, err := json.Marshal(live)
+	if err != nil {
+		return err
+	}
+	var patch []byte
+	patchType := types.MergePatchType
+	versioned := kube.AsVersioned(target)
+	if _, custom := versioned.(runtime.Unstructured); custom {
+		patch, err = jsonmergepatch.CreateThreeWayJSONMergePatch(original, modified, current)
+	} else {
+		var schema strategicpatch.LookupPatchMeta
+		if schema, err = strategicpatch.NewPatchMetaFromStruct(versioned); err == nil {
+			patchType = types.StrategicMergePatchType
+			patch, err = strategicpatch.CreateThreeWayMergePatch(original, modified, current, schema, true)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(patch, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	metadata, _ := fields["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["resourceVersion"] = object.GetResourceVersion()
+	fields["metadata"] = metadata
+	if patch, err = json.Marshal(fields); err != nil {
+		return err
+	}
+	_, err = helper.Patch(target.Namespace, target.Name, patchType, patch, nil)
+	if apierrors.IsInvalid(err) && target.Mapping.GroupVersionKind.Kind == "StatefulSet" {
+		// An immutable field: the pre-upgrade hook of the chart replaces the
+		// StatefulSet for such a change.
+		return nil
+	}
+	return err
 }
 
 func removeAbandonedObject(info *resource.Info, namespace, name string) error {

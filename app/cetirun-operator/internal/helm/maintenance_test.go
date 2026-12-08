@@ -485,6 +485,115 @@ metadata:
 	}
 }
 
+// An interrupted upgrade changed the gateway namespace in the Istio Sidecar and
+// a key of a ConfigMap, and added another key; the retry has the values of the
+// deployed revision again. Helm compares the deployed revision with the new
+// one, so it would leave these changes.
+func TestOrdinaryUpgradeRestoresTheFieldsThatAnAbandonedRevisionChanged(t *testing.T) {
+	const sidecar = `
+---
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: runtime
+  namespace: cetirun-example
+spec:
+  egress:
+    - hosts:
+        - "gateway-a/*"
+`
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	p.chart.Templates = append(p.chart.Templates, &chart.File{Name: "templates/sidecar.yaml", Data: []byte(strings.TrimPrefix(sidecar, "\n---\n"))},
+		// A Sidecar that the abandoned revision created, which Helm adopts with
+		// its planned version as the baseline.
+		&chart.File{Name: "templates/egress.yaml", Data: []byte(strings.Replace(strings.TrimPrefix(sidecar, "\n---\n"), "name: runtime", "name: egress", 1))})
+	// The retry also changes a Role that the abandoned revision left as it was
+	// deployed: that change is the upgrade's own.
+	p.Values["permission"] = "list"
+	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployed.Manifest += sidecar
+	if err := cfg.Releases.Update(deployed); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := sandboxReleaseCopy(deployed)
+	interrupted.Version, interrupted.Info.Status, interrupted.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+	for _, change := range [][2]string{
+		{"gateway-a/*", "gateway-b/*"},
+		{`  message: "original"`, "  message: \"abandoned\"\n  extra: \"from-the-abandoned-revision\""},
+		{"storage: 1Gi", "storage: 2Gi"},
+	} {
+		if !strings.Contains(interrupted.Manifest, change[0]) {
+			t.Fatalf("the deployed manifest has no %q", change[0])
+		}
+		interrupted.Manifest = strings.Replace(interrupted.Manifest, change[0], change[1], 1)
+	}
+	interrupted.Manifest += strings.Replace(strings.Replace(sidecar, "name: runtime", "name: egress", 1), "gateway-a/*", "gateway-b/*", 1)
+	if err := cfg.Releases.Create(interrupted); err != nil {
+		t.Fatal(err)
+	}
+	path := func(apiVersion, kind, name string) string {
+		object := &unstructured.Unstructured{}
+		object.SetAPIVersion(apiVersion)
+		object.SetKind(kind)
+		object.SetName(name)
+		object.SetNamespace(maintenanceNamespace)
+		return sandboxTestPath(object)
+	}
+	// What the interrupted write left live.
+	live := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "networking.istio.io/v1", "kind": "Sidecar",
+		"spec": map[string]any{"egress": []any{map[string]any{"hosts": []any{"gateway-b/*"}}}}}}
+	live.SetName("runtime")
+	live.SetNamespace(maintenanceNamespace)
+	live.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	live.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	live.SetUID("synthetic-sidecar")
+	egress := live.DeepCopy()
+	egress.SetName("egress")
+	egress.SetUID("synthetic-egress")
+	sidecarPath, configPath := path("networking.istio.io/v1", "Sidecar", "runtime"), path("v1", "ConfigMap", "runtime-config")
+	egressPath := path("networking.istio.io/v1", "Sidecar", "egress")
+	kube.objects[egressPath] = egress
+	setPath, rolePath := path("apps/v1", "StatefulSet", "runtime"), path("rbac.authorization.k8s.io/v1", "Role", "readonly")
+	kube.objects[sidecarPath] = live
+	config := kube.objects[configPath]
+	if config == nil || kube.objects[setPath] == nil || kube.objects[rolePath] == nil {
+		t.Fatal("the fixture did not install the runtime objects")
+	}
+	config.Object["data"] = map[string]any{"message": "abandoned", "extra": "from-the-abandoned-revision"}
+	// A change of the claim template is invalid in place; the pre-upgrade
+	// hook replaces the StatefulSet for it.
+	kube.patchInvalid = map[string]bool{setPath: true}
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	if err := c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, sidecar := range []string{sidecarPath, egressPath} {
+		if kube.patched[sidecar] == nil {
+			t.Fatalf("the Sidecar %s kept the gateway of the abandoned revision", sidecar)
+		}
+		hosts, _, _ := unstructured.NestedSlice(kube.patched[sidecar].Object, "spec", "egress")
+		if len(hosts) != 1 || fmt.Sprint(hosts[0]) != "map[hosts:[gateway-a/*]]" {
+			t.Fatalf("the Sidecar %s kept the gateway of the abandoned revision: %v", sidecar, hosts)
+		}
+	}
+	data, _, _ := unstructured.NestedStringMap(kube.patched[configPath].Object, "data")
+	if kube.patched[configPath] == nil || data["message"] != "desired" || data["extra"] != "" {
+		t.Fatalf("the ConfigMap kept the data of the abandoned revision: %v", data)
+	}
+	if kube.patched[setPath] != nil || kube.patched[rolePath] != nil {
+		t.Fatal("the recovery patched an object that the abandoned revision did not change, or an invalid change")
+	}
+	latest, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil || latest.Version != 3 || latest.Info.Status != release.StatusDeployed {
+		t.Fatal("the upgrade did not start again from the abandoned revision", err)
+	}
+}
+
 // claimableRevisions keeps the revisions of cfg also as the API Secrets of the
 // Secrets driver, so that the recovery can claim an abandoned revision.
 func claimableRevisions(t *testing.T, c *Client, cfg *action.Configuration) *kubefake.Clientset {
