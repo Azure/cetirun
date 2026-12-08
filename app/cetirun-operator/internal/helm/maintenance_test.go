@@ -23,6 +23,7 @@ import (
 	"helm.sh/helm/v3/pkg/storage/driver"
 	helmtime "helm.sh/helm/v3/pkg/time"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -241,20 +242,35 @@ func TestRepairHeldRevisionMarksOnlyThePendingHeldRevisionFailed(t *testing.T) {
 }
 
 func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
-	for _, age := range []time.Duration{time.Hour, time.Minute} {
-		t.Run(age.String(), func(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		labels    map[string]string
+		pod       *corev1.Pod
+		recovered bool
+	}{
+		{"its writer ended", writerLabels(otherWriter), nil, true},
+		{"its writer still runs", writerLabels(otherWriter), runningWriter(), false},
+		{"an unknown writer", nil, nil, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			p, cfg, _, _ := maintenanceFixture(t, false)
 			first, err := cfg.Releases.Last(maintenanceReleaseName)
 			if err != nil {
 				t.Fatal(err)
 			}
 			pending := sandboxReleaseCopy(first)
-			pending.Version, pending.Info.Status = 2, release.StatusPendingUpgrade
-			pending.Info.LastDeployed = helmtime.Time{Time: time.Now().Add(-age)}
+			pending.Version, pending.Info.Status, pending.Labels = 2, release.StatusPendingUpgrade, test.labels
+			pending.Info.LastDeployed = helmtime.Time{Time: time.Now().Add(-24 * time.Hour)}
 			if err := cfg.Releases.Create(pending); err != nil {
 				t.Fatal(err)
 			}
-			err = (&Client{}).installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			c := &Client{}
+			if test.pod != nil {
+				c.SetWriter(testWriter, writerPods(test.pod, nil))
+			} else {
+				c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			}
+			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
 			history, historyErr := cfg.Releases.History(maintenanceReleaseName)
 			if historyErr != nil {
 				t.Fatal(historyErr)
@@ -263,14 +279,14 @@ func TestOrdinaryUpgradeRecoversAnAbandonedRevision(t *testing.T) {
 			for _, rel := range history {
 				statuses[rel.Version] = rel.Info.Status
 			}
-			if age == time.Hour {
+			if test.recovered {
 				if err != nil || statuses[2] != release.StatusFailed || statuses[3] != release.StatusDeployed {
 					t.Fatalf("an abandoned revision blocked the upgrade: %v %v", err, statuses)
 				}
 				return
 			}
 			if err == nil || len(history) != 2 || statuses[2] != release.StatusPendingUpgrade {
-				t.Fatalf("a recent pending revision was replaced: %v %v", err, statuses)
+				t.Fatalf("a pending revision of a writer that may still run was replaced: %v %v", err, statuses)
 			}
 		})
 	}

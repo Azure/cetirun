@@ -301,7 +301,14 @@ func main() {
 	}
 
 	helmClient := helmclient.NewClient(chartRef)
-
+	// The revisions that this Pod writes carry its identity. Another Operator
+	// Pod recovers such a revision when it stays pending after this Pod ended.
+	apiReader := mgr.GetAPIReader()
+	helmClient.SetWriter(helmclient.WriterIdentity{Namespace: os.Getenv("OPERATOR_NAMESPACE"), Name: os.Getenv("OPERATOR_POD_NAME"), UID: os.Getenv("OPERATOR_POD_UID")},
+		func(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+			pod := &corev1.Pod{}
+			return pod, apiReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod)
+		})
 	customConfig, err := controller.ParseCustomRuntimeConfig(os.Getenv("CETIRUN_CUSTOM_RUNTIME"))
 	if err != nil {
 		setupLog.Error(err, "invalid Custom runtime configuration")

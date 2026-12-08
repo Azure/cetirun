@@ -166,9 +166,9 @@ cannot render that release, so before you request the handoff for a
 If one of them does not hold, for example after a change of a claim template,
 a selector, the set of objects or hooks, or the Istio `Sidecar`, do not request
 a handoff: the Agent would stay suspended without reaching `Released`. The
-Operator marks a pending revision whose writer ended `failed` in the next
-ordinary upgrade of the Agent, at the latest 30 minutes after its operation
-started. Report anything else to an administrator.
+Operator marks a pending revision `failed` in the next ordinary upgrade of the
+Agent once the Operator Pod that wrote it has ended. Report anything else to an
+administrator.
 
 Within matching `Held`, use the shipped
 `/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration for the
@@ -193,12 +193,13 @@ when the helper is absent, incompatible, or cannot prove its preconditions.
 Finish with the handoff's Reapplying, Released, and separate resume checks.
 
 If the request stays `Blocked` with `MaintenanceWriterUnconfirmed`, the Operator
-cannot yet confirm that the writer of the pending revision has ended, for
-example after an Operator restart during an upgrade. The Operator treats a
-pending revision as abandoned 30 minutes after its operation started, and the
-handoff then reaches `Held`. An ordinary upgrade of the Agent also recovers
-such a revision by itself. Do not run Helm writes outside the handoff; report a
-request that stays `Blocked` longer to an administrator.
+cannot yet confirm that the writer of the pending revision has ended. A revision
+that the Operator writes names the Operator Pod that wrote it. Once that Pod no
+longer exists or has terminated, the handoff reaches `Held`, and an ordinary
+upgrade of the Agent also recovers the revision by itself. The age of a
+revision is no such evidence, and a revision that names no Operator Pod, for
+example one written with the Helm CLI, stays pending. Do not run Helm writes
+outside the handoff; report a request that stays `Blocked` to an administrator.
 
 ## Release failed
 

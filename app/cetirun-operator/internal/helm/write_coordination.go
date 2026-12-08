@@ -10,42 +10,98 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const completedRevisionLabel = "cetirun.microsoft.com/completed-helm-revision"
 
-// abandonedRevisionAfter bounds how long an Operator write keeps its revision
-// pending: the Operator applies releases without waiting for readiness, and the
-// hook Job of the Agent chart has a deadline of 120 seconds. A revision that
-// stays pending longer was left by a writer that stopped, for example an
-// Operator Pod that ended during an upgrade.
-const abandonedRevisionAfter = 30 * time.Minute
+// The Operator Pod that creates a revision labels it with its identity.
+const (
+	writerNamespaceLabel = "cetirun.microsoft.com/helm-writer-namespace"
+	writerPodLabel       = "cetirun.microsoft.com/helm-writer-pod"
+	writerUIDLabel       = "cetirun.microsoft.com/helm-writer-uid"
+)
 
-// abandonedRevision reports a pending revision whose writer has ended: the
-// revision carries the Operator's completion receipt, or its operation started
-// more than abandonedRevisionAfter ago.
-func abandonedRevision(rel *release.Release, now time.Time) bool {
+// WriterIdentity names the Operator Pod that writes Helm revisions.
+type WriterIdentity struct {
+	Namespace string
+	Name      string
+	UID       string
+}
+
+func (w WriterIdentity) valid() bool {
+	return w.Namespace != "" && w.Name != "" && w.UID != "" && len(validation.IsValidLabelValue(w.Namespace)) == 0 &&
+		len(validation.IsValidLabelValue(w.Name)) == 0 && len(validation.IsValidLabelValue(w.UID)) == 0
+}
+
+// SetWriter names the Operator Pod of this process and reads other Pods. The
+// revisions that this process creates carry its identity, so that another
+// Operator Pod can tell when their writer has ended.
+func (c *Client) SetWriter(writer WriterIdentity, pods func(context.Context, string, string) (*corev1.Pod, error)) {
+	c.writer, c.pods = writer, pods
+}
+
+// writerEnded reports a pending revision whose writer has ended. The age of a
+// revision is no such evidence. The writer has ended when it recorded its
+// completion receipt, when it is this Pod, or when its Pod no longer exists
+// or has terminated. The caller holds the writer lock of the release in this
+// process, so no other write of this process is running, and an earlier
+// container of this Pod has exited.
+func (c *Client) writerEnded(ctx context.Context, rel *release.Release) bool {
 	if rel == nil || rel.Info == nil || !rel.Info.Status.IsPending() {
 		return false
 	}
 	if rel.Labels[completedRevisionLabel] == strconv.Itoa(rel.Version) {
 		return true
 	}
-	return !rel.Info.LastDeployed.IsZero() && now.Sub(rel.Info.LastDeployed.Time) >= abandonedRevisionAfter
+	writer := WriterIdentity{Namespace: rel.Labels[writerNamespaceLabel], Name: rel.Labels[writerPodLabel], UID: rel.Labels[writerUIDLabel]}
+	if !writer.valid() {
+		return false
+	}
+	if writer == c.writer {
+		return true
+	}
+	if c.pods == nil {
+		return false
+	}
+	pod, err := c.pods(ctx, writer.Namespace, writer.Name)
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	if err != nil || pod == nil {
+		return false
+	}
+	return string(pod.UID) != writer.UID || podEnded(pod)
+}
+
+// podEnded reports a Pod whose containers have all terminated for good. A lost
+// node or an unknown container state is no such evidence.
+func podEnded(pod *corev1.Pod) bool {
+	if (pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed) || pod.Status.Reason == "NodeLost" ||
+		len(pod.Spec.Containers) == 0 || len(pod.Status.ContainerStatuses) != len(pod.Spec.Containers) {
+		return false
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if terminated := status.State.Terminated; terminated == nil || terminated.FinishedAt.IsZero() || terminated.Reason == "ContainerStatusUnknown" {
+			return false
+		}
+	}
+	return true
 }
 
 // recoverAbandonedRevision marks the latest revision failed when it is pending
-// and abandoned, so that the next upgrade starts from it. The caller holds the
-// writer lock of the release in this process.
-func recoverAbandonedRevision(cfg *action.Configuration, name string, now time.Time) error {
+// and its writer has ended, so that the next upgrade starts from it. The caller
+// holds the writer lock of the release in this process.
+func (c *Client) recoverAbandonedRevision(ctx context.Context, cfg *action.Configuration, name string) error {
 	last, err := cfg.Releases.Last(name)
-	if err != nil || !abandonedRevision(last, now) {
+	if err != nil || !c.writerEnded(ctx, last) {
 		return nil
 	}
 	return markRevisionFailed(cfg, last, "The writer of this revision ended; the CetiRun Operator marked it failed")
@@ -80,6 +136,7 @@ type releaseWriteState struct {
 	seen              atomic.Int64
 	completedRevision int
 	store             *storage.Storage
+	writer            WriterIdentity
 }
 
 func (c *Client) releaseWrite(namespace, name string) *releaseWriteState {
@@ -102,6 +159,7 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 	}
 	state.seen.Store(0)
 	state.store = nil
+	state.writer = c.writer
 	return state, func() error {
 		defer state.mu.Unlock()
 		revision := int(state.seen.Load())
@@ -164,7 +222,7 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 	if current == nil || current.Version < 1 {
 		return fmt.Errorf("the current Helm revision is unavailable")
 	}
-	if abandonedRevision(current, time.Now()) {
+	if c.writerEnded(ctx, current) {
 		state.completedRevision = current.Version
 		return nil
 	}
@@ -189,6 +247,14 @@ type releaseWriteDriver struct {
 func (d *releaseWriteDriver) Create(key string, rel *release.Release) error {
 	if rel == nil || rel.Version < 1 {
 		return fmt.Errorf("invalid Helm writer revision")
+	}
+	if writer := d.state.writer; writer.valid() {
+		// Helm keeps these labels when it later records the outcome.
+		rel.Labels = maps.Clone(rel.Labels)
+		if rel.Labels == nil {
+			rel.Labels = make(map[string]string)
+		}
+		rel.Labels[writerNamespaceLabel], rel.Labels[writerPodLabel], rel.Labels[writerUIDLabel] = writer.Namespace, writer.Name, writer.UID
 	}
 	if err := d.Driver.Create(key, rel); err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,6 +97,7 @@ func TestSandboxStageDigestIsReadOnlyAndDetectsReleaseDrift(t *testing.T) {
 
 // Unlike driver.Memory's pointer storage, API-backed Helm storage serializes
 // releases. Copies also make final-status write failures observable in tests.
+// The Secrets driver keeps the labels of a release apart from its payload.
 type sandboxActionStorage struct {
 	driver.Driver
 	writes        int
@@ -116,6 +118,7 @@ func sandboxReleaseCopy(rel *release.Release) *release.Release {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		panic(err)
 	}
+	out.Labels = maps.Clone(rel.Labels)
 	return &out
 }
 

@@ -22,6 +22,7 @@ import (
 	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -61,6 +62,8 @@ type Client struct {
 	chartRef   ChartReference
 	writesMu   sync.Mutex
 	writes     map[string]*releaseWriteState
+	writer     WriterIdentity
+	pods       func(context.Context, string, string) (*corev1.Pod, error)
 	chartsMu   sync.Mutex
 	charts     map[string]cachedChart
 	inflight   map[chartLoadKey]*chartLoad
@@ -364,7 +367,7 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		// An Agent's ordinary upgrade starts again from a revision whose
 		// writer ended while it was pending.
 		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
-			if err := recoverAbandonedRevision(cfg, releaseName, time.Now()); err != nil {
+			if err := c.recoverAbandonedRevision(ctx, cfg, releaseName); err != nil {
 				return err
 			}
 		}
