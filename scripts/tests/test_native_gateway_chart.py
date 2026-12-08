@@ -881,6 +881,48 @@ class OpenClawGatewayProviderTests(unittest.TestCase):
                 "gpt-5.4-nano": {"supports_reasoning": True}, "gpt-4.1-mini": {"supports_reasoning": False},
             })
 
+    def test_hermes_keeps_the_overrides_that_it_would_take_for_each_model(self):
+        # Second review of #752: Hermes takes the entry of a model's exact name, else of a name that differs in case
+        # only, and the provider's _default, else the global one, only for a model without an entry. A new entry of
+        # the exact name with the flag alone hid Team-Model's context window, and the _default's settings.
+        values = reasoning_values()
+        values["agentType"] = "hermes"
+        values["aiGateway"]["models"].append({"id": "team-model", "name": "team-model"})
+        values["aiGateway"]["reasoningModels"].append("team-model")
+        values.setdefault("hermes", {}).setdefault("config", {})["model_overrides"] = {
+            "_default": {"context_window": 4096, "supports_vision": True},
+            "custom": {"Team-Model": {"context_window": 8192}, "_default": {"context_window": 16384}},
+        }
+        objects = render(RUNTIME_CHART, values)
+        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        self.assertEqual(overrides["custom"], {
+            "_default": {"context_window": 16384},
+            "Team-Model": {"context_window": 8192, "supports_reasoning": True},
+            "gpt-5.4-nano": {"context_window": 16384, "supports_reasoning": True},
+            "gpt-4.1-mini": {"context_window": 16384, "supports_reasoning": False},
+        })
+        self.assertEqual(overrides["cetirun-gateway"], {
+            "team-model": {"context_window": 4096, "supports_vision": True, "supports_reasoning": True},
+            "gpt-5.4-nano": {"context_window": 4096, "supports_vision": True, "supports_reasoning": True},
+            "gpt-4.1-mini": {"context_window": 4096, "supports_vision": True, "supports_reasoning": False},
+        })
+        self.assertEqual(overrides["_default"], {"context_window": 4096, "supports_vision": True})
+        # Of two names that differ in case only, Hermes takes the first in the file's order, which is sorted.
+        values["hermes"]["config"]["model_overrides"] = {"custom": {"team-MODEL": {}, "Team-model": {"x": 1}}}
+        objects = render(RUNTIME_CHART, values)
+        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        self.assertEqual(overrides["custom"]["Team-model"], {"x": 1, "supports_reasoning": True})
+        self.assertEqual(overrides["custom"]["team-MODEL"], {})
+        self.assertNotIn("team-model", overrides["custom"])
+        # A model whose name differs from _default in case only gets an entry of its own, as Hermes takes _default for
+        # no model by name, and _default stays.
+        values["aiGateway"]["models"].append({"id": "_DEFAULT", "name": "_DEFAULT"})
+        values["hermes"]["config"]["model_overrides"] = {"custom": {"_default": {"context_window": 16384}}}
+        objects = render(RUNTIME_CHART, values)
+        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        self.assertEqual(overrides["custom"]["_default"], {"context_window": 16384})
+        self.assertEqual(overrides["custom"]["_DEFAULT"], {"context_window": 16384, "supports_reasoning": False})
+
 
 def reasoning_values():
     # gpt-5.4-nano reasons and gpt-4.1-mini does not, as the operator reads

@@ -44,15 +44,43 @@ Licensed under the MIT License.
    does, and its Webapp offers reasoning levels only for those. Hermes reads
    the request's value under its runtime provider, custom, and the Webapp's
    under the provider's name. An effort the owner sets reaches any model;
-   the Gateway sends each a level it takes. */}}
+   the Gateway sends each a level it takes. Hermes takes the entry of a
+   model's exact name, else of a name that differs in case only, first in
+   order; and the provider's _default, else the global one, only for a model
+   without an entry, as these providers have no catalog. So the flag joins
+   the entry that Hermes would take, and a new entry starts from that
+   _default. */}}
 {{- $reasoningModels := dig "reasoningModels" (list) $gateway }}
 {{- $overrides := dig "model_overrides" (dict) $config }}
 {{- range $provider := list "custom" "cetirun-gateway" }}
 {{- $section := dig $provider (dict) $overrides }}
+{{- $default := get $overrides "_default" }}
+{{- if kindIs "map" (get $section "_default") }}
+{{- $default = get $section "_default" }}
+{{- end }}
 {{- range (dig "models" (list) $gateway) }}
-{{- $override := dig (printf "%v" .id) (dict) $section }}
+{{- $id := printf "%v" .id }}
+{{- $key := "" }}
+{{- if kindIs "map" (get $section $id) }}
+{{- $key = $id }}
+{{- else }}
+{{- range $name := keys $section | sortAlpha }}
+{{- if and (not $key) (ne $name "_default") (eq (lower $name) (lower $id)) (kindIs "map" (get $section $name)) }}
+{{- $key = $name }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $override := dict }}
+{{- if $key }}
+{{- $override = get $section $key }}
+{{- else }}
+{{- $key = $id }}
+{{- if kindIs "map" $default }}
+{{- $override = deepCopy $default }}
+{{- end }}
+{{- end }}
 {{- $_ := set $override "supports_reasoning" (has .id $reasoningModels) }}
-{{- $_ := set $section (printf "%v" .id) $override }}
+{{- $_ := set $section $key $override }}
 {{- end }}
 {{- $_ := set $overrides $provider $section }}
 {{- end }}

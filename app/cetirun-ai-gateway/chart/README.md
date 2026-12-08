@@ -464,8 +464,9 @@ takes:
   more, than the weakest level.
 - A request without an effort stays without one.
 - A deployment that takes no level gets no effort. So does a deployment that
-  lists no level (`reasoning_effort_levels: []`). On the Responses API, the
-  rest of the `reasoning` object stays.
+  lists no level (`reasoning_effort_levels: []`), and one whose `model_info`
+  says that its model does not reason (`supports_reasoning: false`). On the
+  Responses API, the rest of the `reasoning` object stays.
 
 The guard changes the effort that LiteLLM sends. An effort that
 `additional_drop_params` remove stays as it is, because LiteLLM removes it. On
@@ -473,7 +474,11 @@ the Responses API, LiteLLM sends the `reasoning` object, or else
 `reasoning_effort` in its place, so the guard changes the one that LiteLLM
 sends. When the guard removes the `reasoning` object, it removes
 `reasoning_effort` too, because LiteLLM would send it in place of the object.
-The model then reasons at its default effort. The guard sends a level that the
+The model then reasons at its default effort. On Chat Completions, a deployment
+can set a default effort in `litellm_params.extra_body.reasoning_effort`.
+LiteLLM sends it as it is to a request without its own `reasoning_effort`, so
+the guard changes that default in the same way. A request's own
+`reasoning_effort` replaces the default. The guard sends a level that the
 deployment takes also with `drop_params`. With `drop_params` alone, LiteLLM
 drops a level that the model does not take, and the model reasons at its
 default effort. The guard sends that level before it removes the effort from a
@@ -481,14 +486,35 @@ deployment whose model does not reason. So a deployment that lists levels in
 `reasoning_effort_levels` gets one of them, also for a model that the price
 table says does not reason.
 
+LiteLLM sends a Chat Completions request with function tools to a model of the
+GPT-5.4 series or later through its Responses API when the request asks for an
+effort that makes the model reason. An OpenAI-compatible endpoint of your own
+might not serve the Responses API. So when a level in place of `none` makes
+LiteLLM change the API of such a request, and LiteLLM sends the request with
+`none` or without an effort through Chat Completions, the guard removes `none`.
+The model then reasons at its default effort. To get the level instead, list
+`/v1/responses` in the deployment's `model_info.supported_endpoints`.
+
 The guard reads the levels of a deployment from its own
 `model_info.reasoning_effort_levels`, as LiteLLM does to round an effort.
-LiteLLM's router copies this list to the price table entry of the deployment's
-model, where another deployment of the model would find it. The guard does not
-read a list there, unless the price table states it for the model. Without a
-list, the guard reads the levels with LiteLLM's own function
-(`resolve_supported_reasoning_efforts`), for the price table entry of the model
-and the deployment's `model_info`. It leaves out a level that LiteLLM's own
+LiteLLM's router copies the `model_info` of each deployment, with this list and
+the marks of the levels, to the price table entry of the deployment's model.
+Another deployment of the model would find them there. So without a list of its
+own, the guard reads the levels with LiteLLM's own function
+(`resolve_supported_reasoning_efforts`), for the deployment's `model_info` and
+the price table entry of the model as LiteLLM loaded the table. For an entry of
+a provider, such as `azure/gpt-5.1`, LiteLLM reads the marks that the entry
+does not have from the entry without the prefix, `gpt-5.1`. The guard reads
+them from that entry as LiteLLM loaded it too. `/model/info` also shows a
+deployment the levels and marks of the entry as LiteLLM loaded it, under the
+deployment's own. The operator reads the levels of each deployment there. A
+mark that another deployment sets still reaches LiteLLM's own check of a
+request, as the next paragraph tells. For example, when a deployment of
+`gpt-5.1` sets `supports_low_reasoning_effort: false`, LiteLLM refuses `low` for
+every deployment of `gpt-5.1`. The guard then sends the level that it rounds
+`low` to.
+
+The guard leaves out a level that LiteLLM's own
 check refuses for the call. On Chat Completions, this check uses the same rules
 as the check of the sampling parameters above: for Azure, the `base_model` of
 the call or else the name of the deployment, with the Azure entries of the
@@ -501,7 +527,11 @@ a request with function tools and a reasoning effort. For `gpt-6-sol`, `max`
 then becomes `xhigh`. On the Responses API, LiteLLM's mapper of that
 API refuses a level that the price table entry for the model's name marks as
 refused, also on Azure. When LiteLLM sends a Responses API request through Chat
-Completions, the check of Chat Completions applies to it. A level that the
+Completions, the check of Chat Completions applies to it. LiteLLM sends that
+Chat Completions request through Chat Completions, also with
+`route_all_chat_openai_to_responses`. With `drop_params`, LiteLLM can drop a
+level as it builds that request, so the guard already sends the Responses API
+request a level that the deployment takes on Chat Completions. A level that the
 deployment lists in `model_info.reasoning_effort_levels` stays, because LiteLLM
 takes it.
 
@@ -2598,7 +2628,11 @@ these actions:
   `additional_drop_params` that list `reasoning_effort` remove the effort, and
   with `drop_params` LiteLLM drops a level that its rules refuse. The model then
   reasons at the default effort that the price table states for it, for
-  example `none` for `gpt-5.1`.
+  example `none` for `gpt-5.1`. On Chat Completions, LiteLLM removes a field
+  that `additional_drop_params` name by a path, such as
+  `reasoning_effort.effort`, only after its check. That check refuses the value
+  of the field first. So the guard removes such a field before the check, and a
+  parameter that has nothing left goes.
 
   On the Responses API, LiteLLM's mapper of that API decides, and the guard
   asks it for each call. The mapper judges the model by its name, also on
@@ -2631,8 +2665,10 @@ these actions:
   frame does not set them, and sends the frame without its mapper. The guard
   keeps the defaults, and judges each turn as a Responses API request. A turn
   that sets its own value keeps it, and a turn that reasons loses a default
-  `temperature` that the model then refuses. A parameter that the deployment
-  allows with `allowed_openai_params` stays.
+  `temperature` that the model then refuses. The reasoning effort of each turn
+  becomes a level that the deployment takes, as the next item tells, and the
+  rest of the `reasoning` object stays. A parameter that the deployment allows
+  with `allowed_openai_params` stays.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,
