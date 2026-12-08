@@ -163,10 +163,10 @@ Autonomous work includes bounded diagnosis, a normal restart of an eligible
 ordinary Pod on a healthy source, allowed native-auth rotation, exact temporary
 file cleanup, and standard route recovery through Operator reconciliation.
 Stuck Helm fault recovery remains autonomous after the matching maintenance
-`Held` handoff: the version-matched repair helper marks a pending revision
-`failed` inside that handoff, and the Operator restores the release when the
-handoff ends. Never run a native Helm rollback or upgrade, an uninstall, or a
-revision deletion.
+`Held` handoff, once the checks of the stuck-release branch hold: the
+version-matched repair helper marks a pending revision `failed` inside that
+handoff, and the Operator restores the release when the handoff ends. Never
+run a native Helm rollback or upgrade, an uninstall, or a revision deletion.
 
 Do not blindly delete every non-Running Pod. Pending scheduling, missing
 dependencies, storage waiting for a consumer, an unavailable source node,

@@ -83,15 +83,14 @@ Never include complete release Secrets or values in an Event or report.
 
 For a stuck release, complete this sequence for one ordinary target:
 
-1. Determine the current Agent UID/RV, latest release revision, desired recovery
-   Chart/image pair, and supported object set. Exclude CetiAdmin, platform
-   releases, protected Sandbox, deleting targets, and active migration. Prove
-   that an old Helm writer or hook is no longer running; a fixed delay is not
-   that proof.
-2. Conditionally submit `spec.suspended=true`, the agreed target Chart/image
-   intent, and `spec.helm.maintenance` containing a stable `requestID` and
-   `expectedRevision`. Save the previous suspension state. Suspension alone
-   is not permission to run Helm writes.
+1. Determine the current Agent UID/RV, latest release revision, and supported
+   object set. Exclude CetiAdmin, platform releases, protected Sandbox,
+   deleting targets, and active migration. Prove that an old Helm writer or
+   hook is no longer running; a fixed delay is not that proof.
+2. Conditionally submit `spec.suspended=true` and `spec.helm.maintenance`
+   containing a stable `requestID` and `expectedRevision`, without other
+   changes of the Agent intent. Save the previous suspension state. Suspension
+   alone is not permission to run Helm writes.
 3. Wait for matching `status.helmMaintenance` phase `Held`, request ID, observed
    generation, and revision. Verify that the Operator stopped normal release
    writes, confirmed all HOME writers and old hooks stopped, and installed
@@ -141,22 +140,34 @@ require confirmation. Never reuse one request ID for a different recovery target
 ## Release stuck in pending-upgrade or pending-install
 
 Read native status, history, revision metadata, and old-operation evidence.
-Do not read every Secret by prefix. Use the maintenance handoff. If the target
-needs a known-good Chart or image, put it in the Agent intent of the request
-(step 2). The Operator remains the chart writer.
+Do not read every Secret by prefix. Use the maintenance handoff. The Operator
+remains the chart writer.
 
-Before you request the handoff for a `pending-upgrade` or `pending-rollback`
-revision, compare its manifest and hooks with those of the last deployed
-revision locally, with `helm get manifest --revision` and
-`helm get hooks --revision`. The Operator's restoration must match both
-revisions. Between them it accepts only changes of a workload's Pod template,
-except its volumes, ServiceAccount, pull Secrets, security settings, and
-container mounts, privileges, and credential references; of replicas and
-rollout settings; of ConfigMap data; and of Service ports. If the revisions
-differ in anything else, for example a claim template, a selector, the set of
-objects or hooks, or the Istio `Sidecar`, do not request a handoff, because the
-Agent would stay suspended without reaching `Released`. Report the difference
-to an administrator instead.
+The Operator's restoration renders the current Agent intent with zero replicas
+and must match both the pending revision and the last deployed one. CetiAdmin
+cannot render that release, so before you request the handoff for a
+`pending-upgrade` or `pending-rollback` revision, confirm all of these:
+
+- The request keeps the Agent intent. Do not put another image or Chart in it:
+  the hook Job of the Agent chart runs the Agent image, and the restoration
+  cannot change hooks. A recovery that needs another image or Chart is a
+  planned change; report it.
+- The Agent's `status.observedGeneration` equals its `metadata.generation`, so
+  that its intent is the one that the Operator last applied.
+- The manifests and hooks of the pending revision and the last deployed one,
+  read locally with `helm get manifest --revision` and
+  `helm get hooks --revision`, differ only in what the restoration accepts:
+  changes of a workload's Pod template, except its volumes, ServiceAccount,
+  pull Secrets, security settings, and container mounts, privileges, and
+  credential references; of replicas and rollout settings; of ConfigMap data;
+  and of Service ports.
+
+If one of them does not hold, for example after a change of a claim template,
+a selector, the set of objects or hooks, or the Istio `Sidecar`, do not request
+a handoff: the Agent would stay suspended without reaching `Released`. The
+Operator marks a pending revision whose writer ended `failed` in the next
+ordinary upgrade of the Agent, at the latest 30 minutes after its operation
+started. Report anything else to an administrator.
 
 Within matching `Held`, use the shipped
 `/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration for the
@@ -166,12 +177,13 @@ UID/RV, fixed Helm 3.22 encoding, pending status, a finished history, and the
 ended old operation, then mark both label and encoded status `failed`. Before a
 `pending-install` revision, every revision must be `failed`. Before a
 `pending-upgrade` or `pending-rollback` revision, no other revision may be
-pending, and the history must be contiguous, except for a deployed revision
-that Helm kept when it pruned the failed revisions after it. The helper
-preserves values and history and never fabricates `deployed`. Save the original
-object only as a private, sensitive recovery artifact through that helper's
-supported interface. Then clear the request, and the Operator's restoration
-applies the release.
+pending, and the history must be contiguous, except for the last deployed
+revision, which Helm keeps when it prunes the failed revisions after it; a
+success that stopped between its two status writes leaves that revision
+`superseded`. The helper preserves values and history and never fabricates
+`deployed`. Save the original object only as a private, sensitive recovery
+artifact through that helper's supported interface. Then clear the request,
+and the Operator's restoration applies the release.
 
 The helper is supplied by the runtime integration, not by this Markdown skill.
 Read its shipped `--help` for finalized flags and supported input files. Do not
