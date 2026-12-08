@@ -200,15 +200,20 @@ tiers.
 A request or a deployment that allows the effort with `allowed_openai_params`
 keeps it, because LiteLLM then sends it. The Responses API is an exception: for
 an OpenAI model that does not reason, LiteLLM refuses the effort, also when it is
-allowed. The AI Gateway removes it there. A deployment that lists the levels
-that it takes in `model_info.reasoning_effort_levels` also keeps an effort that
-these levels take.
+allowed. The AI Gateway removes it there, unless `drop_params` is set: LiteLLM
+then sends what is allowed. On the Responses API, LiteLLM sends the effort in
+the `reasoning` parameter, so allow `reasoning` there. A deployment that lists
+the levels that it takes in `model_info.reasoning_effort_levels` also keeps an
+effort that these levels take.
 
 The AI Gateway also removes the sampling parameters that LiteLLM refuses while a
 model reasons, such as `temperature: 0`. It judges each request as LiteLLM does.
 It uses the provider that LiteLLM resolves for the request, and the rules of its
-endpoint, Chat Completions or the Responses API. For the rules, refer to the
-chart README's
+endpoint, Chat Completions or the Responses API. It also uses the effort and the
+parameters that are left after `drop_params` and `additional_drop_params`.
+LiteLLM sends an Anthropic Messages API request to an OpenAI deployment through
+another endpoint. The AI Gateway judges the request on that endpoint. For the
+rules, refer to the chart README's
 [The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
 
 A model that reasons under a name that is not in the LiteLLM price table needs
@@ -233,8 +238,9 @@ The operator also reads the levels that each deployment takes: from LiteLLM for
 a shared model, and from GitHub Copilot for an Agent's Copilot model. OpenClaw
 then offers only the levels that every model behind a name takes. The AI
 Gateway sends each model a level that the model takes, where it knows the
-levels of the model. Where it does not, it removes only a level that LiteLLM
-refuses for the model. This also applies to Hermes and to the tiers of a router.
+levels of the model. It also does this when `drop_params` is set. Where it does
+not know the levels, it removes only a level that LiteLLM refuses for the
+model. This also applies to Hermes and to the tiers of a router.
 For the rules, refer to the chart README's
 [Reasoning effort levels]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#reasoning-effort-levels).
 
