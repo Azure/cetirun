@@ -50,7 +50,8 @@ logs:
   agents:
     # -- Collect the logs of every Agent Pod, Custom terminal and GitHub
     # Copilot proxy into the Agent logs database. Agent logs can hold
-    # conversation content.
+    # conversation content. With false, the collector reads nothing from these
+    # Pods, also when a platform namespace or platformPods selects them.
     enabled: true
   node:
     # -- Collect the journal of the kubelet and of containerd on every node,

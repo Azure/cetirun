@@ -1042,7 +1042,7 @@ procedure, see [Monitoring and logs](../../operations/observability/).
 | `logs.platformNamespaces` | `cetirun-credentials`, `cetirun-istio`, `aks-istio-system`. The release namespace is always included. |
 | `logs.platformPods` | Empty. Pods of other namespaces whose logs go to the `Platform` table. Each entry has a `namespace` and `labels`, and selects the Pods of that namespace that have all these labels, such as `k8s-app: cilium` for the Cilium agent. |
 | `logs.ingressNamespace` | `aks-istio-ingress`. Empty leaves out the ingress gateway's access log. |
-| `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. |
+| `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. With `false`, the collector reads nothing from these Pods, also when a platform namespace or `logs.platformPods` selects them. |
 | `logs.node.enabled` | `true`. The journal of the kubelet and containerd on every node, into the `Kubelet` and `Containerd` tables of the logs database. |
 | `metrics.scrapeInterval`, `metrics.keep`, `metrics.drop` | `60` seconds; the regular expressions of the metric names that are kept, and of those that are dropped even when kept. Every other metric is dropped. By default, `metrics.drop` drops the series that ADX-Mon reports for each table, and the buckets of its histograms. |
 | `collector.maxDiskUsage`, `collector.hostPath` | `2147483648` bytes; `/var/lib/cetirun-adx-mon`. The write-ahead log and the log file positions on each node. |

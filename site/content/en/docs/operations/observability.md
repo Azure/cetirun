@@ -147,6 +147,8 @@ It uses its own identity, and ADX-Mon has no access to this database. With
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
 Agent Pods come first, so an Agent's output never reaches the platform tables.
+When `logs.agents.enabled` is `false`, these routes stay first without a
+destination, and the collector reads nothing from Agent Pods.
 By default, the chart does not collect the logs of Pods in `kube-system` and in
 the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
 and Warning events cover all namespaces.

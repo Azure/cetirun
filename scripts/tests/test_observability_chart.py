@@ -105,6 +105,12 @@ class ObservabilityChartTests(unittest.TestCase):
             ('[{"namespace": "kube-system"}]', "logs.platformPods[0].labels must have at least one label"),
             ('[{"namespace": "kube-system", "labels": {}}]', "logs.platformPods[0].labels must have at least one label"),
             ('[{"namespace": "kube-system", "labels": {"k8s app": "cilium"}}]', 'logs.platformPods[0].labels has "k8s app"'),
+            # The routes keep each value as YAML reads it: a namespace that is false or 0 would leave its route without
+            # a namespace, so that the route matches the labels in every namespace.
+            ('[{"namespace": false, "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": 0, "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "kube-system", "labels": {"k8s-app": true}}]',
+             "logs.platformPods[0].labels.k8s-app must be a label value"),
             # ADX-Mon compares each value with the Pod's label, which is empty when the Pod does not have the label: an
             # empty value would also select the Pods of the namespace without it.
             ('[{"namespace": "kube-system", "labels": {"k8s-app": ""}}]',
@@ -115,6 +121,45 @@ class ObservabilityChartTests(unittest.TestCase):
                                     env=OFFLINE, capture_output=True, text=True, timeout=60)
             self.assertNotEqual(result.returncode, 0, value)
             self.assertIn(message, result.stderr, value)
+
+    def test_platform_namespaces_are_checked(self):
+        # A namespace that YAML reads as false or 0, or an empty one, would leave its route without a namespace: the
+        # route would send the logs of every Pod that no earlier route selects to the Platform table.
+        for value in ('[false]', '[0]', '[""]', '["Kube_System"]'):
+            result = subprocess.run(["helm", "template", "observability", str(CHART), *BASE,
+                                     "--set-json", f"logs.platformNamespaces={value}"],
+                                    env=OFFLINE, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn("logs.platformNamespaces[0] must be a namespace", result.stderr, value)
+
+    def test_agent_pods_stay_out_of_the_platform_routes_also_without_agent_logs(self):
+        # ADX-Mon gives a Pod the destination of the first route that matches it: the namespace of the route, if it
+        # names one, and each of its labels must be the Pod's. It collects nothing from a Pod whose destination is empty.
+        def destination(targets, namespace, labels):
+            for target in targets:
+                if target.get("namespace", namespace) == namespace and all(
+                        labels.get(key) == value for key, value in target.get("label-targets", {}).items()):
+                    return target["destination"]
+            return None
+
+        selectors = {
+            "platform Pods": ["--set-json", 'logs.platformPods=[{"namespace": "cetirun-example", '
+                                            '"labels": {"app.kubernetes.io/instance": "example"}}]'],
+            "platform namespaces": ["--set-json", 'logs.platformNamespaces=["cetirun-example"]'],
+        }
+        workloads = ("cetirun", "cetirun-terminal", "cetirun-copilot-proxy")
+        labels = lambda name: {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": "example"}
+        for selector, extra in selectors.items():
+            for enabled, expected in (("true", ["CetiRunAgents:AgentLogs", "CetiRunAgents:AgentLogs", "CetiRunAgents:CopilotProxy"]),
+                                      ("false", ["", "", ""])):
+                with self.subTest(selector=selector, agents=enabled):
+                    config = self.collector_config(self.render("--set", f"logs.agents.enabled={enabled}", *extra))
+                    targets = config["host-log"][0]["static-pod-target"]
+                    self.assertEqual([destination(targets, "cetirun-example", labels(name)) for name in workloads], expected)
+                    # A Pod of the namespace that is not an Agent workload is still collected.
+                    self.assertEqual(destination(targets, "cetirun-example", labels("example-tool")), "CetiRunLogs:Platform")
+                    if enabled == "false":
+                        self.assertNotIn("CetiRunAgents", json.dumps(targets))
 
     def test_collector_has_no_write_endpoint_and_keeps_only_listed_metrics(self):
         config = self.collector_config(self.render())
