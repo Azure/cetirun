@@ -110,6 +110,12 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 	if storage.UID != storageClass.UID || storage.Provisioner != storageClass.Provisioner || !storageClass.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("Sandbox StorageClass approval changed")
 	}
+	if attempt.resolution.Sandbox.Pool != "" {
+		lookup, _, _ := attempt.configuration.Lookup(attempt.resolution.Sandbox.Type, attempt.resolution.Sandbox.Pool)
+		if !slices.Contains(lookup.AllowedHomeStorageClasses, storageClass.Name) {
+			return fmt.Errorf("Sandbox StorageClass is not allowed for the selected pool")
+		}
+	}
 	attempt.input = sandboxworkload.Input{
 		Reconciled: attempt.reconciled, Suspended: attempt.reconciled && agent.Spec.Suspended,
 		Resolution: attempt.resolution, AgentName: agent.Name, AgentGeneration: agent.Generation,
@@ -356,7 +362,7 @@ func (r *AgentReconciler) publishSandboxExpectation(ctx context.Context, attempt
 			APIVersion: object.GetAPIVersion(), Kind: object.GetKind(), Namespace: object.GetNamespace(), Name: object.GetName(),
 		})
 	}
-	for _, grant := range attempt.configuration.Platforms[attempt.resolution.Sandbox.Type].Grants {
+	for _, grant := range attempt.platform().Grants {
 		if grant.PolicyUID == attempt.resolution.Binding.AgentPolicyUID {
 			candidates = append(candidates, sandboxworkload.SourceReference{
 				APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole", Name: grant.RoleRef.Name,

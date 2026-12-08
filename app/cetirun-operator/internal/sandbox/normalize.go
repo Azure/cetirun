@@ -39,6 +39,11 @@ func NormalizeSandbox(spec v1alpha1.SandboxSpec) (v1alpha1.SandboxSpec, field.Er
 	default:
 		errs = append(errs, field.NotSupported(path.Child("type"), normalized.Type, []string{"kata", "gvisor", "container"}))
 	}
+	if normalized.Pool != "" {
+		if messages := validation.IsDNS1123Label(normalized.Pool); len(messages) != 0 {
+			errs = append(errs, field.Invalid(path.Child("pool"), normalized.Pool, strings.Join(messages, "; ")))
+		}
+	}
 
 	errs = append(errs, normalizeContainerResources(&normalized.Resources.Agent, path.Child("resources", "agent"))...)
 	errs = append(errs, normalizeContainerResources(&normalized.Resources.Helpers, path.Child("resources", "helpers"))...)

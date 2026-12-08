@@ -42,13 +42,96 @@ type Capabilities struct {
 	MutualTLS                         bool                                `json:"mutualTLS"`
 	KubernetesAccess                  bool                                `json:"kubernetesAccess"`
 	EntraID                           bool                                `json:"entraID"`
+	SkillsStorage                     *bool                               `json:"skillsStorage,omitempty"`
 	EnforcementObservation            bool                                `json:"enforcementObservation"`
 	RestrictiveFailure                bool                                `json:"restrictiveFailure"`
+}
+
+// SkillsStorageSupported reports whether this registration supports mounting
+// Team skills or shared skill storage. Omitted defaults to true for backward
+// compatibility with v1 registrations; explicit false marks an empty-only pool.
+func (c Capabilities) SkillsStorageSupported() bool {
+	return c.SkillsStorage == nil || *c.SkillsStorage
 }
 
 type Registration struct {
 	Capabilities Capabilities
 	Available    bool
+}
+
+// PoolRegistration registers one named Sandbox pool for a single SandboxType.
+// AllowedHomeStorageClasses restricts reachable HOME StorageClasses for this
+// pool. AllowedTeams restricts Team workload placement only; it does not
+// authorize Portal user-to-Team selection.
+type PoolRegistration struct {
+	Type                      cetirunv1alpha1.SandboxType
+	Registration              Registration
+	AllowedHomeStorageClasses []string
+	AllowedTeams              []string
+}
+
+// Registry indexes default per-type registrations and optional named pools.
+// Empty Sandbox.spec.pool resolves against Types; non-empty spec.pool resolves
+// strictly against Pools with exact Type matching and never falls back to Types.
+type Registry struct {
+	Types map[cetirunv1alpha1.SandboxType]Registration
+	Pools map[string]PoolRegistration
+}
+
+type LookupResult struct {
+	Registration              Registration
+	Pool                      string
+	AllowedHomeStorageClasses []string
+	AllowedTeams              []string
+	Found                     bool
+	TypeMismatch              bool
+}
+
+// Lookup resolves a (SandboxType, pool) pair without fallback between named
+// pools and default per-type registrations.
+func (r Registry) Lookup(kind cetirunv1alpha1.SandboxType, pool string) LookupResult {
+	if pool == "" {
+		registration, ok := r.Types[kind]
+		return LookupResult{Registration: registration, Found: ok}
+	}
+	entry, ok := r.Pools[pool]
+	if !ok {
+		return LookupResult{Pool: pool}
+	}
+	if entry.Type != kind {
+		return LookupResult{Pool: pool, Found: true, TypeMismatch: true}
+	}
+	return LookupResult{
+		Registration:              entry.Registration,
+		Pool:                      pool,
+		AllowedHomeStorageClasses: entry.AllowedHomeStorageClasses,
+		AllowedTeams:              entry.AllowedTeams,
+		Found:                     true,
+	}
+}
+
+// ValidateSandboxPool checks that a normalized Sandbox matches its registered
+// named pool (type, HOME StorageClass, and HOME access mode). Sandboxes without
+// a pool return no errors here.
+func ValidateSandboxPool(spec cetirunv1alpha1.SandboxSpec, registry Registry) field.ErrorList {
+	if spec.Pool == "" {
+		return nil
+	}
+	lookup := registry.Lookup(spec.Type, spec.Pool)
+	if !lookup.Found {
+		return field.ErrorList{field.NotFound(field.NewPath("spec", "pool"), spec.Pool)}
+	}
+	if lookup.TypeMismatch {
+		return field.ErrorList{field.Invalid(field.NewPath("spec", "type"), spec.Type, fmt.Sprintf("does not match registered pool %q", spec.Pool))}
+	}
+	var errs field.ErrorList
+	if !slices.Contains(lookup.AllowedHomeStorageClasses, spec.Storage.Home.StorageClassName) {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "storage", "home", "storageClassName"), spec.Storage.Home.StorageClassName, fmt.Sprintf("is not allowed for pool %q", spec.Pool)))
+	}
+	if !slices.Contains(lookup.Registration.Capabilities.HomeAccessModes, spec.Storage.Home.AccessMode) {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "storage", "home", "accessMode"), spec.Storage.Home.AccessMode, fmt.Sprintf("is not supported by pool %q", spec.Pool)))
+	}
+	return errs
 }
 
 // CheckExecutionProfile prevents a native-only registration from authorizing
@@ -320,5 +403,9 @@ func canonicalCapabilities(input Capabilities) Capabilities {
 	input.Protocols = slices.Clone(input.Protocols)
 	slices.Sort(input.Protocols)
 	input.Protocols = slices.Compact(input.Protocols)
+	if input.SkillsStorage != nil {
+		value := *input.SkillsStorage
+		input.SkillsStorage = &value
+	}
 	return input
 }

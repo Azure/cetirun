@@ -154,9 +154,17 @@ func TestGeneratedSchemaDefaultTypes(t *testing.T) {
 func TestGeneratedSandboxSchemaShapes(t *testing.T) {
 	sandbox := apiContractCRD(t, "sandboxes").Spec.Versions[0].Schema.OpenAPIV3Schema
 	spec := sandbox.Properties["spec"]
-	requireSchemaProperties(t, spec, "resources", "storage", "type")
+	requireSchemaProperties(t, spec, "pool", "resources", "storage", "type")
 	if !slices.Contains(sandbox.Required, "spec") || !slices.Contains(spec.Required, "resources") || !slices.Contains(spec.Required, "storage") {
 		t.Fatal("Sandbox spec, resources and storage must be required")
+	}
+	if slices.Contains(spec.Required, "pool") {
+		t.Fatal("Sandbox spec.pool must remain optional")
+	}
+	poolSchema := spec.Properties["pool"]
+	if poolSchema.Type != "string" || poolSchema.MinLength == nil || *poolSchema.MinLength != 1 ||
+		poolSchema.MaxLength == nil || *poolSchema.MaxLength != 63 || poolSchema.Pattern == "" {
+		t.Fatalf("Sandbox spec.pool lost DNS label constraints: %+v", poolSchema)
 	}
 	requireSchemaDefault(t, spec.Properties["type"], `"kata"`)
 	resources := spec.Properties["resources"]

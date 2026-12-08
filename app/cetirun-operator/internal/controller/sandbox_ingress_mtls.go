@@ -52,11 +52,11 @@ func (r *AgentReconciler) enqueueIngressMTLSSource(ctx context.Context, object c
 		return nil
 	}
 	var requests []reconcile.Request
-	for _, platform := range snapshot.Platforms {
-		if platform.IngressMTLS == nil {
+	for _, target := range snapshot.Targets() {
+		if !target.HasPlatform || target.Platform.IngressMTLS == nil {
 			continue
 		}
-		for _, binding := range platform.IngressMTLS.Bindings {
+		for _, binding := range target.Platform.IngressMTLS.Bindings {
 			for _, ref := range append([]ingressmtls.Reference{binding.ServerSecret, binding.Gateway}, binding.ClientSecrets()...) {
 				if ref.Namespace != object.GetNamespace() || ref.Name != object.GetName() {
 					continue
@@ -81,7 +81,7 @@ func (r *AgentReconciler) sandboxIngressMTLSInputs(ctx context.Context, attempt 
 	if !attempt.resolution.AgentPolicy.Network.Ingress.RequireMTLS {
 		return nil
 	}
-	platform := attempt.configuration.Platforms[attempt.resolution.Sandbox.Type]
+	platform := attempt.platform()
 	if !attempt.reconciled || platform.IngressMTLS == nil {
 		return fmt.Errorf("mTLS requires current common-executor certificate registration")
 	}

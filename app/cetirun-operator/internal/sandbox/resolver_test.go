@@ -482,3 +482,148 @@ func TestDefaultSandboxChangeDoesNotReselectExistingAgent(t *testing.T) {
 		t.Fatalf("unregistered observed-SNI blocking must fail explicitly: %v", err)
 	}
 }
+
+func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
+	skillsOff := false
+	flexCaps := func(runtimeClass string) Capabilities {
+		return Capabilities{
+			Profile: ProfileNativeSingleStart, RuntimeClassName: runtimeClass, Revision: "pool-rev",
+			HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+			ReadOnlyRootFilesystem: true,
+			HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod, corev1.ReadWriteOnce},
+			IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+			Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+			GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+			AuthenticatedIngress: true, DisabledIngress: true,
+			SkillsStorage: &skillsOff,
+		}
+	}
+	poolFixture := func() ResolveInput {
+		input := resolverFixture()
+		input.NativeExecution = true
+		input.Registrations = map[cetirunv1alpha1.SandboxType]Registration{}
+		input.Pools = map[string]PoolRegistration{
+			"flex-site-a": {
+				Type:                      cetirunv1alpha1.SandboxContainer,
+				Registration:              Registration{Capabilities: flexCaps("flex-site-a"), Available: true},
+				AllowedHomeStorageClasses: []string{"nfs-site-a"},
+				AllowedTeams:              []string{"engineering"},
+			},
+			"flex-site-b": {
+				Type:                      cetirunv1alpha1.SandboxContainer,
+				Registration:              Registration{Capabilities: flexCaps("flex-site-b"), Available: true},
+				AllowedHomeStorageClasses: []string{"nfs-site-b"},
+				AllowedTeams:              []string{"other-team"},
+			},
+		}
+		box := input.Resources.Sandboxes["standard"]
+		box.Spec.Type = cetirunv1alpha1.SandboxContainer
+		box.Spec.Pool = "flex-site-a"
+		box.Spec.Storage.Home.StorageClassName = "nfs-site-a"
+		return input
+	}
+
+	resolvedA := mustResolve(t, poolFixture())
+	if resolvedA.Capabilities.RuntimeClassName != "flex-site-a" || resolvedA.Sandbox.Pool != "flex-site-a" {
+		t.Fatalf("resolved pool A = %+v", resolvedA)
+	}
+	// Changing pool must change the effective revision hash even if runtimeClass/revision match.
+	inputB := poolFixture()
+	inputB.Pools["flex-site-b"] = PoolRegistration{
+		Type:                      cetirunv1alpha1.SandboxContainer,
+		Registration:              Registration{Capabilities: flexCaps("flex-site-a"), Available: true},
+		AllowedHomeStorageClasses: []string{"nfs-site-a"},
+		AllowedTeams:              []string{"engineering"},
+	}
+	inputB.Resources.Sandboxes["standard"].Spec.Pool = "flex-site-b"
+	resolvedB := mustResolve(t, inputB)
+	if resolvedB.Revision == resolvedA.Revision {
+		t.Fatal("Sandbox.spec.pool did not change the effective revision hash")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*ResolveInput)
+		wantCode string
+	}{
+		{
+			name: "missing pool never falls back to default type",
+			mutate: func(i *ResolveInput) {
+				i.Registrations = map[cetirunv1alpha1.SandboxType]Registration{
+					cetirunv1alpha1.SandboxContainer: {Capabilities: flexCaps("default-container"), Available: true},
+				}
+				i.Resources.Sandboxes["standard"].Spec.Pool = "missing-pool"
+			},
+			wantCode: "pool_not_registered",
+		},
+		{
+			name: "pool type mismatch rejected",
+			mutate: func(i *ResolveInput) {
+				i.Resources.Sandboxes["standard"].Spec.Type = cetirunv1alpha1.SandboxKata
+			},
+			wantCode: "pool_type_mismatch",
+		},
+		{
+			name: "disallowed Team rejected",
+			mutate: func(i *ResolveInput) {
+				i.Resources.Sandboxes["standard"].Spec.Pool = "flex-site-b"
+				i.Resources.Sandboxes["standard"].Spec.Storage.Home.StorageClassName = "nfs-site-b"
+			},
+			wantCode: "pool_team_not_allowed",
+		},
+		{
+			name: "wrong site HOME StorageClass rejected",
+			mutate: func(i *ResolveInput) {
+				i.Resources.Sandboxes["standard"].Spec.Storage.Home.StorageClassName = "nfs-site-b"
+			},
+			wantCode: "home_storage_class_unsupported",
+		},
+		{
+			name: "Team.spec.skills rejected on skillsStorage=false pool",
+			mutate: func(i *ResolveInput) {
+				i.Team.Spec.Skills = []string{"pdf-tools"}
+			},
+			wantCode: "skills_storage_unsupported",
+		},
+		{
+			name: "Team.spec.skillStorage rejected on skillsStorage=false pool",
+			mutate: func(i *ResolveInput) {
+				i.Team.Spec.SkillStorage = &cetirunv1alpha1.SkillStorageSpec{
+					ResourceGroup: "rg", StorageAccount: "acct", ContainerName: "skills",
+				}
+			},
+			wantCode: "skills_storage_unsupported",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := poolFixture()
+			tc.mutate(&input)
+			if _, err := Resolve(input); err == nil {
+				t.Fatalf("expected resolution failure for %s", tc.name)
+			}
+			report := TeamCompatibilityReportRegistry(input.Team, input.Resources, input.registry(), input.NativeExecution)
+			if report.State != cetirunv1alpha1.CompatibilityIncompatible {
+				t.Fatalf("compatibility state = %s, want Incompatible", report.State)
+			}
+			foundCode := false
+			for _, issue := range report.Issues {
+				if !issue.Valid() {
+					t.Fatalf("invalid compatibility issue contract: %+v", issue)
+				}
+				if issue.Code == tc.wantCode {
+					foundCode = true
+				}
+			}
+			if !foundCode {
+				t.Fatalf("issues = %+v, want code %q", report.Issues, tc.wantCode)
+			}
+		})
+	}
+
+	// Agent-level skillOverrides.add must be rejected on skillsStorage=false pools.
+	overrideInput := poolFixture()
+	overrideInput.Agent.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	if _, err := Resolve(overrideInput); err == nil || !strings.Contains(err.Error(), "skillOverrides.add") {
+		t.Fatalf("expected skillOverrides.add rejection, got %v", err)
+	}
+}

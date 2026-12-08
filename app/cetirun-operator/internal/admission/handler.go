@@ -43,6 +43,7 @@ type Handler struct {
 	profileReads      chan struct{}
 	config            Config
 	registrations     map[api.SandboxType]sandbox.Registration
+	pools             map[string]sandbox.PoolRegistration
 	platformSource    sandboxplatform.Source
 	platformSnapshot  *sandboxplatform.Snapshot
 	nativeGrantChecks []nativePolicyGrantCheck
@@ -114,13 +115,22 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 	if team, ok := object.(*api.Team); ok && request.Operation == admissionv1.Update {
 		previous := old.(*api.Team)
 		if sameTeamPolicy(team.Spec, previous.Spec) {
-			if sandbox.TeamPolicyConfigured(team) && !slices.Equal(team.Spec.Skills, previous.Spec.Skills) {
-				policy := &api.AgentPolicy{}
-				if err := h.reader.Get(ctx, client.ObjectKey{Name: team.Spec.AgentPolicyRef}, policy); err != nil {
-					return dependencyError(ctx, err)
+			skillsChanged := !slices.Equal(team.Spec.Skills, previous.Spec.Skills)
+			skillStorageChanged := !equality.Semantic.DeepEqual(team.Spec.SkillStorage, previous.Spec.SkillStorage)
+			if sandbox.TeamPolicyConfigured(team) && (skillsChanged || skillStorageChanged) {
+				if skillsChanged {
+					policy := &api.AgentPolicy{}
+					if err := h.reader.Get(ctx, client.ObjectKey{Name: team.Spec.AgentPolicyRef}, policy); err != nil {
+						return dependencyError(ctx, err)
+					}
+					if err := teamSkillsAllowed(team, policy); err != nil {
+						return admission.Denied(err.Error())
+					}
 				}
-				if err := teamSkillsAllowed(team, policy); err != nil {
-					return admission.Denied(err.Error())
+				if len(team.Spec.Skills) > 0 || team.Spec.SkillStorage != nil {
+					if response := h.checkTeamPoolSkills(ctx, team); !response.Allowed {
+						return response
+					}
 				}
 			}
 			return admission.Allowed("Team policy is unchanged")
@@ -149,23 +159,33 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 		if err != nil {
 			return dependencyError(ctx, err)
 		}
-		registrations, err := h.platformRegistrations(ctx)
+		registry, err := h.platformRegistry(ctx)
 		if err != nil {
 			return dependencyError(ctx, err)
 		}
-		if errs := sandbox.ValidateTeamConfiguration(candidate.Spec, resources, registrations); len(errs) != 0 {
-			return compatibilityDenied(errs.ToAggregate().Error(), sandbox.TeamCompatibilityReport(candidate, resources, registrations, h.config.NativeExecution))
+		if errs := sandbox.ValidateTeamConfigurationRegistry(candidate.Name, candidate.Spec, resources, registry); len(errs) != 0 {
+			return compatibilityDenied(errs.ToAggregate().Error(), sandbox.TeamCompatibilityReportRegistry(candidate, resources, registry, h.config.NativeExecution))
 		}
-		if err := h.checkTeamExecutionProfiles(ctx, candidate.Spec, resources, registrations); err != nil {
-			return compatibilityDenied(err.Error(), h.executionCompatibilityReport(ctx, candidate, resources, registrations))
+		if err := h.checkTeamExecutionProfiles(ctx, candidate.Spec, resources, registry); err != nil {
+			return compatibilityDenied(err.Error(), h.executionCompatibilityReport(ctx, candidate, resources, registry))
 		}
 		if err := teamSkillsAllowed(candidate, resources.AgentPolicies[candidate.Spec.AgentPolicyRef]); err != nil {
 			return admission.Denied(err.Error())
 		}
 		return h.checkTeamConsumers(ctx, candidate, false)
 	case *api.Sandbox:
-		if _, errs := sandbox.NormalizeSandbox(candidate.Spec); len(errs) != 0 {
+		normalized, errs := sandbox.NormalizeSandbox(candidate.Spec)
+		if len(errs) != 0 {
 			return admission.Denied(errs.ToAggregate().Error())
+		}
+		if normalized.Pool != "" {
+			registry, err := h.platformRegistry(ctx)
+			if err != nil {
+				return dependencyError(ctx, err)
+			}
+			if errs := sandbox.ValidateSandboxPool(normalized, registry); len(errs) != 0 {
+				return admission.Denied(errs.ToAggregate().Error())
+			}
 		}
 	case *api.AgentPolicy:
 		if _, errs := sandbox.NormalizeAgentPolicy(candidate.Spec); len(errs) != 0 {
@@ -351,25 +371,32 @@ func (h *Handler) agentAuthorizationResources(ctx context.Context, operation adm
 	if err != nil {
 		return sandbox.Resources{}, dependencyError(ctx, err)
 	}
-	registrations, err := h.platformRegistrations(ctx)
+	registry, err := h.platformRegistry(ctx)
 	if err != nil {
 		return sandbox.Resources{}, dependencyError(ctx, err)
 	}
-	if errs := sandbox.ValidateTeam(team, resources, registrations); len(errs) != 0 {
+	if errs := sandbox.ValidateTeamRegistry(team, resources, registry); len(errs) != 0 {
 		return sandbox.Resources{}, admission.Denied(errs.ToAggregate().Error())
 	}
 	selected, errs := sandbox.NormalizeSandbox(resources.Sandboxes[spec.SandboxRef].Spec)
 	if len(errs) != 0 {
 		return sandbox.Resources{}, admission.Denied(errs.ToAggregate().Error())
 	}
-	if err := sandbox.CheckExecutionProfile(registrations[selected.Type].Capabilities, h.config.NativeExecution); err != nil {
+	lookup := registry.Lookup(selected.Type, selected.Pool)
+	if !lookup.Found || lookup.TypeMismatch {
+		return sandbox.Resources{}, admission.Denied("selected Sandbox runtime or pool is not registered")
+	}
+	if !lookup.Registration.Capabilities.SkillsStorageSupported() && len(agent.Spec.SkillOverrides.Add) > 0 {
+		return sandbox.Resources{}, admission.Denied(fmt.Sprintf("Agent spec.skillOverrides.add is not supported by Sandbox %q without skills storage", spec.SandboxRef))
+	}
+	if err := sandbox.CheckExecutionProfile(lookup.Registration.Capabilities, h.config.NativeExecution); err != nil {
 		return sandbox.Resources{}, admission.Denied(err.Error())
 	}
-	if err := sandbox.CheckAgentProfile(registrations[selected.Type].Capabilities, spec.Agent.Type); err != nil {
+	if err := sandbox.CheckAgentProfile(lookup.Registration.Capabilities, spec.Agent.Type); err != nil {
 		return sandbox.Resources{}, admission.Denied(err.Error())
 	}
-	if err := h.checkNativePolicyBinding(ctx, selected.Type, resources.AgentPolicies[team.Spec.AgentPolicyRef],
-		registrations[selected.Type].Capabilities); err != nil {
+	if err := h.checkNativePolicyBinding(ctx, selected.Type, selected.Pool, resources.AgentPolicies[team.Spec.AgentPolicyRef],
+		lookup.Registration.Capabilities); err != nil {
 		return sandbox.Resources{}, admission.Denied(err.Error())
 	}
 	return resources, admission.Allowed("")
@@ -469,15 +496,15 @@ func (h *Handler) checkReferencingTeams(ctx context.Context, candidate client.Ob
 			if err != nil {
 				return dependencyError(ctx, err)
 			}
-			registrations, err := h.platformRegistrations(ctx)
+			registry, err := h.platformRegistry(ctx)
 			if err != nil {
 				return dependencyError(ctx, err)
 			}
-			if errs := sandbox.ValidateTeam(team, resources, registrations); len(errs) != 0 {
-				return compatibilityDenied(fmt.Sprintf("configuration %q would invalidate referencing Team %q: %v", candidate.GetName(), team.Name, errs.ToAggregate()), sandbox.TeamCompatibilityReport(team, resources, registrations, h.config.NativeExecution))
+			if errs := sandbox.ValidateTeamRegistry(team, resources, registry); len(errs) != 0 {
+				return compatibilityDenied(fmt.Sprintf("configuration %q would invalidate referencing Team %q: %v", candidate.GetName(), team.Name, errs.ToAggregate()), sandbox.TeamCompatibilityReportRegistry(team, resources, registry, h.config.NativeExecution))
 			}
-			if err := h.checkTeamExecutionProfiles(ctx, team.Spec, resources, registrations); err != nil {
-				return compatibilityDenied(err.Error(), h.executionCompatibilityReport(ctx, team, resources, registrations))
+			if err := h.checkTeamExecutionProfiles(ctx, team.Spec, resources, registry); err != nil {
+				return compatibilityDenied(err.Error(), h.executionCompatibilityReport(ctx, team, resources, registry))
 			}
 			if _, ok := candidate.(*api.AgentPolicy); ok {
 				if err := teamSkillsAllowed(team, resources.AgentPolicies[team.Spec.AgentPolicyRef]); err != nil {
@@ -487,6 +514,38 @@ func (h *Handler) checkReferencingTeams(ctx context.Context, candidate client.Ob
 		}
 		return admission.Allowed("configuration is valid for its referencing Teams")
 	})
+}
+
+func (h *Handler) checkTeamPoolSkills(ctx context.Context, team *api.Team) admission.Response {
+	resources, err := h.resources(ctx, team.Spec, sandbox.Resources{})
+	if err != nil {
+		return dependencyError(ctx, err)
+	}
+	registry, err := h.platformRegistry(ctx)
+	if err != nil {
+		return dependencyError(ctx, err)
+	}
+	for _, name := range team.Spec.SandboxRefs {
+		box := resources.Sandboxes[name]
+		if box == nil {
+			continue
+		}
+		normalized, errs := sandbox.NormalizeSandbox(box.Spec)
+		if len(errs) != 0 {
+			continue
+		}
+		lookup := registry.Lookup(normalized.Type, normalized.Pool)
+		if !lookup.Found || lookup.TypeMismatch {
+			continue
+		}
+		if !lookup.Registration.Capabilities.SkillsStorageSupported() {
+			return compatibilityDenied(
+				fmt.Sprintf("Team %q permits Sandbox %q whose pool does not support Team skills or skillStorage", team.Name, name),
+				sandbox.TeamCompatibilityReportRegistry(team, resources, registry, h.config.NativeExecution),
+			)
+		}
+	}
+	return admission.Allowed("Team skills are supported by all permitted Sandboxes")
 }
 
 // teamSkillsAllowed refuses a Team that selects a skill that its AgentPolicy

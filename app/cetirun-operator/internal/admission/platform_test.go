@@ -708,3 +708,132 @@ func TestPlatformAdmissionConcurrentRequestsDoNotShareSnapshots(t *testing.T) {
 		t.Fatal("request snapshot escaped to the shared handler")
 	}
 }
+
+func TestPlatformAdmissionNamedPools(t *testing.T) {
+	f, cm := newPlatformFixture(t)
+	f.handler.config.NativeExecution = true
+	skillsOff := false
+	var doc sandboxplatform.Configuration
+	if err := json.Unmarshal([]byte(cm.Data[sandboxplatform.ConfigurationKey]), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc.Version = "v2"
+	doc.RuntimeClasses["flex-site-a"] = sandboxplatform.RuntimePrerequisite{UID: "rc-flex-a", Handler: "runc"}
+	doc.StorageClasses["nfs-site-a"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-a", Provisioner: "nfs.csi.k8s.io"}
+	doc.StorageClasses["nfs-site-b"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-b", Provisioner: "nfs.csi.k8s.io"}
+	flexPlatform := doc.Platforms[api.SandboxKata]
+	flexPlatform.Adapter = sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "1.20.5", Available: true}
+	flexCaps := sandbox.Capabilities{
+		Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: "flex-site-a", Revision: "flex-rev",
+		HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+		ReadOnlyRootFilesystem: true,
+		HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+		IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+		Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+		GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+		AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
+	}
+	doc.Pools = map[string]sandboxplatform.PoolConfiguration{
+		"flex-site-a": {
+			Type:                      api.SandboxContainer,
+			Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps},
+			Platform:                  flexPlatform,
+			AllowedHomeStorageClasses: []string{"nfs-site-a"},
+			AllowedTeams:              []string{"flex-team-a"},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
+	if err := f.client.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []client.Object{
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-flex-a"}, Handler: "runc"},
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-nfs-a"}, Provisioner: "nfs.csi.k8s.io"},
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b", UID: "sc-nfs-b"}, Provisioner: "nfs.csi.k8s.io"},
+	} {
+		if err := f.client.Create(context.Background(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.policy.Spec.Skills.Allowed = []string{"pdf-tools"}
+	if err := f.client.Update(context.Background(), f.policy); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sandbox admission validates pool existence, exact type, allowed StorageClass, and access mode.
+	flexBox := f.box.DeepCopy()
+	flexBox.Name, flexBox.UID, flexBox.ResourceVersion = "flex-box-a", "flex-box-a-uid", ""
+	flexBox.Spec.Type = api.SandboxContainer
+	flexBox.Spec.Pool = "flex-site-a"
+	flexBox.Spec.Storage.Home.StorageClassName = "nfs-site-a"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexBox, nil, "administrator")), true, "")
+
+	badPool := flexBox.DeepCopy()
+	badPool.Spec.Pool = "unregistered-pool"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, badPool, nil, "administrator")), false, "Not found")
+
+	badType := flexBox.DeepCopy()
+	badType.Spec.Type = api.SandboxKata
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, badType, nil, "administrator")), false, "does not match registered pool")
+
+	badSC := flexBox.DeepCopy()
+	badSC.Spec.Storage.Home.StorageClassName = "nfs-site-b"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, badSC, nil, "administrator")), false, "not allowed for pool")
+
+	badMode := flexBox.DeepCopy()
+	badMode.Spec.Storage.Home.AccessMode = corev1.ReadWriteOnce
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, badMode, nil, "administrator")), false, "not supported by pool")
+
+	if err := f.client.Create(context.Background(), flexBox); err != nil {
+		t.Fatal(err)
+	}
+
+	// Team admission enforces allowedTeams and Team-level skillsStorage: false on create and post-Agent update.
+	wrongTeam := &api.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-b", UID: "flex-team-b-uid"},
+		Spec:       api.TeamSpec{AgentPolicyRef: f.policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
+	}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, wrongTeam, nil, "administrator")), false, "not permitted")
+
+	flexTeam := &api.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-a", UID: "flex-team-a-uid"},
+		Spec:       api.TeamSpec{AgentPolicyRef: f.policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
+	}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexTeam, nil, "administrator")), true, "")
+
+	flexTeamWithSkills := flexTeam.DeepCopy()
+	flexTeamWithSkills.Spec.Skills = []string{"pdf-tools"}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexTeamWithSkills, nil, "administrator")), false, "does not support Team skills")
+
+	flexTeamWithStorage := flexTeam.DeepCopy()
+	flexTeamWithStorage.Spec.SkillStorage = &api.SkillStorageSpec{ResourceGroup: "rg", StorageAccount: "acct", ContainerName: "skills"}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexTeamWithStorage, nil, "administrator")), false, "does not support Team skillStorage")
+
+	if err := f.client.Create(context.Background(), flexTeam); err != nil {
+		t.Fatal(err)
+	}
+
+	// Post-Agent Team update that only modifies skills or skillStorage (sameTeamPolicy == true) must be rejected.
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithSkills, flexTeam, "administrator")), false, "does not support Team skills")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, flexTeamWithStorage, flexTeam, "administrator")), false, "does not support Team skills")
+
+	// Dedicated AKS Kata Team keeps skills working on the same cluster.
+	aksTeamWithSkills := f.team.DeepCopy()
+	aksTeamWithSkills.Spec.Skills = []string{"pdf-tools"}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Update, aksTeamWithSkills, f.team, "administrator")), true, "")
+
+	// Agent creation on skillsStorage=false pool rejects non-empty skillOverrides.add and permits empty overrides.
+	flexAgent := f.agent.DeepCopy()
+	flexAgent.Name, flexAgent.UID, flexAgent.ResourceVersion = "flex-agent", "flex-agent-uid", ""
+	flexAgent.Spec.Team, flexAgent.Spec.SandboxRef = flexTeam.Name, flexBox.Name
+	stampFixtureAuthorization(t, fixture{agent: flexAgent, team: flexTeam, box: flexBox, policy: f.policy})
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexAgent, nil, "administrator")), true, "")
+
+	flexAgentOverride := flexAgent.DeepCopy()
+	flexAgentOverride.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, flexAgentOverride, nil, "administrator")), false, "skillOverrides.add")
+}

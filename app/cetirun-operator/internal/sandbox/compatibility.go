@@ -16,6 +16,12 @@ import (
 // configuration. Callers remain responsible for current platform observations
 // and for runtime authorization and enforcement.
 func TeamCompatibilityReport(team *api.Team, resources Resources, registrations map[api.SandboxType]Registration, nativeExecution bool) api.TeamCompatibilityStatus {
+	return TeamCompatibilityReportRegistry(team, resources, Registry{Types: registrations}, nativeExecution)
+}
+
+// TeamCompatibilityReportRegistry evaluates persisted Team, Policy and Sandbox
+// configuration against default per-type registrations and named pools.
+func TeamCompatibilityReportRegistry(team *api.Team, resources Resources, registry Registry, nativeExecution bool) api.TeamCompatibilityStatus {
 	report := api.TeamCompatibilityStatus{
 		State: api.CompatibilityCompatible,
 		Team:  compatibilityReference(team.Name, string(team.UID), team.Generation),
@@ -71,10 +77,40 @@ func TeamCompatibilityReport(team *api.Team, resources Resources, registrations 
 		} else if normalized, errs := NormalizeSandbox(box.Spec); len(errs) != 0 {
 			status.State, status.Reason = api.CompatibilityIncompatible, "SandboxInvalid"
 			status.Issues = append(status.Issues, compatibilityIssue("sandbox_invalid", "spec.sandboxRefs", "The selected Sandbox is invalid.", &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
-		} else if registration, found := registrations[normalized.Type]; !found {
-			status.State, status.Reason = api.CompatibilityIncompatible, "RuntimeNotRegistered"
-			status.Issues = append(status.Issues, compatibilityIssue("runtime_not_registered", "spec.sandboxRefs", "The Sandbox runtime is not registered by the platform.", &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+		} else if lookup := registry.Lookup(normalized.Type, normalized.Pool); !lookup.Found {
+			if normalized.Pool != "" {
+				status.State, status.Reason = api.CompatibilityIncompatible, "PoolNotRegistered"
+				message, _ := api.CompatibilityIssueMessage("pool_not_registered")
+				status.Issues = append(status.Issues, compatibilityIssue("pool_not_registered", "spec.sandboxRefs", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+			} else {
+				status.State, status.Reason = api.CompatibilityIncompatible, "RuntimeNotRegistered"
+				status.Issues = append(status.Issues, compatibilityIssue("runtime_not_registered", "spec.sandboxRefs", "The Sandbox runtime is not registered by the platform.", &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+			}
+		} else if lookup.TypeMismatch {
+			status.State, status.Reason = api.CompatibilityIncompatible, "PoolTypeMismatch"
+			message, _ := api.CompatibilityIssueMessage("pool_type_mismatch")
+			status.Issues = append(status.Issues, compatibilityIssue("pool_type_mismatch", "spec.sandboxRefs", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
 		} else {
+			registration := lookup.Registration
+			if len(lookup.AllowedTeams) > 0 && (team.Name == "" || !slices.Contains(lookup.AllowedTeams, team.Name)) {
+				status.State, status.Reason = api.CompatibilityIncompatible, "PoolTeamNotAllowed"
+				message, _ := api.CompatibilityIssueMessage("pool_team_not_allowed")
+				status.Issues = append(status.Issues, compatibilityIssue("pool_team_not_allowed", "spec.sandboxRefs", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+			}
+			if normalized.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, normalized.Storage.Home.StorageClassName) {
+				status.State, status.Reason = api.CompatibilityIncompatible, "HomeStorageClassUnsupported"
+				message, _ := api.CompatibilityIssueMessage("home_storage_class_unsupported")
+				status.Issues = append(status.Issues, compatibilityIssue("home_storage_class_unsupported", "spec.storage.home.storageClassName", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+			}
+			if !registration.Capabilities.SkillsStorageSupported() && (len(team.Spec.Skills) > 0 || team.Spec.SkillStorage != nil) {
+				status.State, status.Reason = api.CompatibilityIncompatible, "SkillsStorageUnsupported"
+				fieldPath := "spec.skills"
+				if len(team.Spec.Skills) == 0 {
+					fieldPath = "spec.skillStorage"
+				}
+				message, _ := api.CompatibilityIssueMessage("skills_storage_unsupported")
+				status.Issues = append(status.Issues, compatibilityIssue("skills_storage_unsupported", fieldPath, message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
+			}
 			if err := CheckExecutionProfile(registration.Capabilities, nativeExecution); err != nil {
 				status.State, status.Reason = api.CompatibilityIncompatible, "ExecutionProfileUnsupported"
 				status.Issues = append(status.Issues, compatibilityIssue("execution_profile_unsupported", "spec.sandboxRefs", "The Sandbox execution profile is not enabled by this platform.", &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))

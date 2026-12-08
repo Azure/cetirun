@@ -613,6 +613,7 @@ spec:
 
 | Field | Type | Default | Validation | Description |
 | --- | --- | --- | --- | --- |
+| `pool` | string |  | Pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`. 1 to 63 characters. | Pool optionally selects a named pool registered in platform configuration. Empty uses the default registration for Type. |
 | `resources` | object |  | Required. | Resource budgets of the Agent and its helper containers. |
 | `resources.agent` | object |  | Required. Rule: resource requests must not exceed their limits. | Requests and limits of the main Agent container. |
 | `resources.agent.limits` | map[string]quantity |  | Required. Exactly 3 keys. Rule: exactly cpu, memory and ephemeral-storage are required. Rule: resource quantities must be positive. | Limits of `cpu`, `memory`, and `ephemeral-storage`. |

@@ -5,6 +5,7 @@ package sandboxplatform_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -13,12 +14,17 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
 )
@@ -171,7 +177,7 @@ func TestKubernetesSourceFailuresHaveFixedReasons(t *testing.T) {
 		}, sandboxpolicy.ErrOwnership, "Agent-owned platform configuration is not trusted"},
 		{"unsupported version", func(cm *corev1.ConfigMap) {
 			cm.Data[sandboxplatform.ConfigurationKey] = document(canary, "", "")
-		}, sandboxpolicy.ErrUnavailable, "platform version v1 and all four inventory maps are required"},
+		}, sandboxpolicy.ErrUnavailable, "platform version v1 or v2 and all four inventory maps are required"},
 		{"unsupported registration key", func(cm *corev1.ConfigMap) {
 			cm.Data[sandboxplatform.ConfigurationKey] = document("v1", `"`+canary+`":{"Capabilities":{},"Available":false}`, "")
 		}, sandboxpolicy.ErrUnsupportedControl, "unsupported Sandbox registration key"},
@@ -199,6 +205,157 @@ func TestKubernetesSourceFailuresHaveFixedReasons(t *testing.T) {
 				if strings.Contains(err.Error(), "canary") {
 					t.Fatalf("the failure quoted the configuration: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestKubernetesSourceV2NamedPools(t *testing.T) {
+	skillsOff := false
+	validPoolDoc := func() sandboxplatform.Configuration {
+		return sandboxplatform.Configuration{
+			Version:       "v2",
+			Registrations: map[api.SandboxType]sandbox.Registration{},
+			Platforms:     map[api.SandboxType]sandboxpolicy.Platform{},
+			RuntimeClasses: map[string]sandboxplatform.RuntimePrerequisite{
+				"flex-site-a": {UID: "rc-a-uid", Handler: "runc"},
+			},
+			StorageClasses: map[string]sandboxplatform.StoragePrerequisite{
+				"nfs-site-a": {UID: "sc-a-uid", Provisioner: "nfs.csi.k8s.io"},
+			},
+			Pools: map[string]sandboxplatform.PoolConfiguration{
+				"flex-site-a": {
+					Type: api.SandboxContainer,
+					Registration: sandbox.Registration{
+						Available: true,
+						Capabilities: sandbox.Capabilities{
+							Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: "flex-site-a", Revision: "initial-rev",
+							HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+							ReadOnlyRootFilesystem: true,
+							HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod, corev1.ReadWriteOnce},
+							IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+							Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+							GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+							AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
+						},
+					},
+					Platform: sandboxpolicy.Platform{
+						Adapter: sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "cilium-1.20.5", Available: true},
+						Topology: sandboxpolicy.Topology{
+							Revision: "flex-a-topo", ManagedPeersComplete: true,
+							PodCIDRs: []string{"10.83.0.0/16"}, ServiceCIDRs: []string{"10.84.0.0/16"},
+							NodeCIDRs: []string{"10.81.0.0/16", "10.82.0.0/16"}, ManagementCIDRs: []string{"10.90.0.0/24"},
+							MetadataCIDRs: []string{"169.254.169.254/32"}, DNSResolverIPs: []string{"10.84.0.10"},
+							DNS: []sandboxpolicy.Peer{{Name: "coredns", Namespace: "kube-system", UID: "dns-uid", IPs: []string{"10.84.0.10"}}},
+							Gateway: []sandboxpolicy.Destination{{
+								Peer:  sandboxpolicy.Peer{Name: "gateway", Namespace: "cetirun-system", UID: "gw-uid", IPs: []string{"10.84.1.10"}},
+								Ports: []api.AgentPolicyPort{{Port: 4000, Protocol: corev1.ProtocolTCP}},
+							}},
+							Ingress: []sandboxpolicy.Destination{{
+								Peer:  sandboxpolicy.Peer{Name: "ingress", Namespace: "aks-istio-ingress", UID: "ing-uid", IPs: []string{"10.84.1.20"}},
+								Ports: []api.AgentPolicyPort{{Port: 8080, Protocol: corev1.ProtocolTCP}},
+							}},
+						},
+					},
+					AllowedHomeStorageClasses: []string{"nfs-site-a"},
+					AllowedTeams:              []string{"team-a"},
+				},
+			},
+		}
+	}
+
+	buildSource := func(doc sandboxplatform.Configuration) *sandboxplatform.KubernetesSource {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scheme := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, nodev1.AddToScheme, storagev1.AddToScheme} {
+			if err := add(scheme); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "platform-system", Name: "sandbox-platform", UID: "cm-uid", ResourceVersion: "1"},
+			Data:       map[string]string{sandboxplatform.ConfigurationKey: string(raw)},
+		}
+		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-a-uid", ResourceVersion: "1"}, Handler: "runc"}
+		sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-a-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"}
+		return &sandboxplatform.KubernetesSource{
+			APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, rc, sc).Build(),
+			Namespace: cm.Namespace, Name: cm.Name,
+			Now: func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) },
+		}
+	}
+
+	snapshot, err := buildSource(validPoolDoc()).Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("valid v2 document failed: %v", err)
+	}
+	lookup, platform, ok := snapshot.Lookup(api.SandboxContainer, "flex-site-a")
+	if !ok || !lookup.Found || lookup.TypeMismatch || platform.Topology.Revision != "flex-a-topo" {
+		t.Fatalf("unexpected v2 Lookup: lookup=%+v ok=%v", lookup, ok)
+	}
+	if lookup.Registration.Capabilities.Revision == "initial-rev" || lookup.Registration.Capabilities.Revision == "" {
+		t.Fatalf("v2 pool revision was not stamped with snapshot digest: %q", lookup.Registration.Capabilities.Revision)
+	}
+	if lookup.Registration.Capabilities.SkillsStorageSupported() {
+		t.Fatal("skillsStorage: false was not preserved on pool capabilities")
+	}
+	if _, _, ok := snapshot.Lookup(api.SandboxKata, "flex-site-a"); ok {
+		t.Fatal("pool lookup accepted mismatched SandboxType")
+	}
+	if len(snapshot.Targets()) != 1 || snapshot.Targets()[0].Pool != "flex-site-a" {
+		t.Fatalf("unexpected targets: %+v", snapshot.Targets())
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*sandboxplatform.Configuration)
+	}{
+		{"v1 rejects pools", func(d *sandboxplatform.Configuration) { d.Version = "v1" }},
+		{"v3 rejected fail-closed", func(d *sandboxplatform.Configuration) { d.Version = "v3" }},
+		{"invalid pool name", func(d *sandboxplatform.Configuration) {
+			d.Pools["Bad_Pool"] = d.Pools["flex-site-a"]
+			delete(d.Pools, "flex-site-a")
+		}},
+		{"empty allowedHomeStorageClasses", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.AllowedHomeStorageClasses = nil
+			d.Pools["flex-site-a"] = p
+		}},
+		{"unpinned pool StorageClass", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.AllowedHomeStorageClasses = []string{"nfs-unpinned"}
+			d.Pools["flex-site-a"] = p
+		}},
+		{"duplicate pool StorageClass", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.AllowedHomeStorageClasses = []string{"nfs-site-a", "nfs-site-a"}
+			d.Pools["flex-site-a"] = p
+		}},
+		{"duplicate allowedTeams", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.AllowedTeams = []string{"team-a", "team-a"}
+			d.Pools["flex-site-a"] = p
+		}},
+		{"unpinned pool RuntimeClass", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.Registration.Capabilities.RuntimeClassName = "missing-rc"
+			d.Pools["flex-site-a"] = p
+		}},
+		{"exceeds 128 objects across pools", func(d *sandboxplatform.Configuration) {
+			for i := range 128 {
+				name := fmt.Sprintf("sc-%d", i)
+				d.StorageClasses[name] = sandboxplatform.StoragePrerequisite{UID: types.UID(name + "-uid"), Provisioner: "nfs.csi.k8s.io"}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := validPoolDoc()
+			tc.mutate(&doc)
+			if _, err := buildSource(doc).Snapshot(context.Background()); err == nil {
+				t.Fatalf("expected invalid v2 config %q to be rejected", tc.name)
 			}
 		})
 	}
