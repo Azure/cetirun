@@ -32,7 +32,9 @@ logs:
   # The release namespace is always included. kube-system is left out, as in
   # Container Insights by default; add it, with the namespaces below, to
   # collect the logs of CoreDNS, the CSI drivers and Cilium, or select some of
-  # its Pods in platformPods.
+  # its Pods in platformPods. Keep a standalone Agent release that nameOverride
+  # renames out of these namespaces: the Agent routes do not recognize its
+  # Pods, so its conversations would go to the Platform table.
   platformNamespaces:
     - cetirun-credentials
     - cetirun-istio
@@ -52,7 +54,10 @@ logs:
     # -- Collect the logs of every Agent Pod, Custom terminal and GitHub
     # Copilot proxy into the Agent logs database. Agent logs can hold
     # conversation content. With false, the collector reads nothing from these
-    # Pods, also when a platform namespace or platformPods selects them.
+    # Pods, also when a platform namespace or platformPods selects them. The
+    # routes recognize an Agent Pod by app.kubernetes.io/name: cetirun, which a
+    # standalone release that nameOverride renames does not have: a platform
+    # namespace collects its output into the Platform table in both modes.
     enabled: true
   node:
     # -- Collect the journal of the kubelet and of containerd on every node,

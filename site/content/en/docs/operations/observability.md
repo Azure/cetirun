@@ -146,9 +146,18 @@ It uses its own identity, and ADX-Mon has no access to this database. With
 [Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer).
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
-Agent Pods come first, so an Agent's output never reaches the platform tables.
+Agent Pods come first, so an Agent's output does not reach the platform tables.
 When `logs.agents.enabled` is `false`, these routes stay first without a
 destination, and the collector reads nothing from Agent Pods.
+
+The Agent routes recognize an Agent Pod by the label
+`app.kubernetes.io/name: cetirun`, and a Custom terminal or a GitHub Copilot
+proxy by its own name. A standalone Agent release that `nameOverride` renames
+does not have this label. A platform namespace that contains such a release
+collects its output, conversations included, into the `Platform` table, also
+when `logs.agents.enabled` is `false`. Keep these releases out of the platform
+namespaces.
+
 By default, the chart does not collect the logs of Pods in `kube-system` and in
 the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
 and Warning events cover all namespaces.
