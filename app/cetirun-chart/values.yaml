@@ -117,8 +117,17 @@ aiGateway:
   # -- Ids of the models in models that reason, supplied by the Operator.
   # OpenClaw offers its reasoning levels for these models and sends the level
   # the owner picks as the reasoning effort. For other models, OpenClaw offers
-  # only the level off. Hermes does not read this value.
+  # only the level off. Hermes sends its default effort, medium, only to these
+  # models; to the others it sends an effort only when the owner sets one.
   reasoningModels: []
+  # -- The reasoning efforts that each model of reasoningModels takes, by its
+  # id, where the Operator knows them: none, minimal, low, medium, high, xhigh
+  # and max, which it reads from the Gateway's model information and, for a
+  # GitHub Copilot model, from GitHub at sign-in. OpenClaw offers only these
+  # levels for the model: no off when the model cannot stop reasoning, and
+  # xhigh or max where the model takes them. The Gateway sends a model one of
+  # its levels for any other.
+  reasoningEfforts: {}
   # -- Hermes on the Gateway: the environment variable that carries the
   # Agent's key to Hermes' Gateway provider. The chart sets it from the key
   # Secret, so the key is in neither Hermes' configuration nor its .env file;

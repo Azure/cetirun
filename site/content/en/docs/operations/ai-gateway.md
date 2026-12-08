@@ -194,7 +194,7 @@ The operator reads from the AI Gateway if a model reasons
 (`supports_reasoning`). OpenClaw offers reasoning levels, and sends a reasoning
 effort, only for the models that reason. The AI Gateway removes the reasoning
 effort from a request to a deployment when LiteLLM knows that the deployment
-does not take it. This also applies to the requests that a router sends to its
+does not reason. This also applies to the requests that a router sends to its
 tiers.
 
 A request or a deployment that allows the effort with `allowed_openai_params`
@@ -222,14 +222,28 @@ When the Copilot route of an Agent has the same name, that route must also
 reason. A router reasons only when every model that it sends requests to
 reasons.
 
-A GitHub Copilot model reasons only when the LiteLLM price table says so and it
-is a Claude or GPT model. The Copilot proxy refuses a reasoning effort for the
-other models, such as Gemini and Grok.
+A GitHub Copilot model reasons when GitHub Copilot takes a reasoning effort for
+it. The CetiRun Portal reads the levels that GitHub Copilot takes for each
+model when the owner signs in. A sign-in from an earlier version did not read
+the levels. For such a sign-in, a GitHub Copilot model reasons only when it is
+a Claude or GPT model that reasons by the LiteLLM price table. The owner signs
+in again to get the levels.
+
+The operator also reads the levels that each deployment takes: from LiteLLM for
+a shared model, and from GitHub Copilot for an Agent's Copilot model. OpenClaw
+then offers only the levels that every model behind a name takes. The AI
+Gateway sends each model a level that the model takes, where it knows the
+levels of the model. Where it does not, it removes only a level that LiteLLM
+refuses for the model. This also applies to Hermes and to the tiers of a router.
+For the rules, refer to the chart README's
+[Reasoning effort levels]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#reasoning-effort-levels).
 
 The configuration of an Agent lists the models that reason
-(`aiGateway.reasoningModels` of the agent chart). Hermes does not read this
-value. An agent chart without this value configures OpenClaw as before. An
-Agent gets the value when you upgrade it to a chart that has the value.
+(`aiGateway.reasoningModels` of the agent chart) and their levels
+(`aiGateway.reasoningEfforts`). Hermes sends its default effort only to the
+models that reason. An agent chart without these values configures the Agent
+as before. An Agent gets the values when you upgrade it to a chart that has
+them.
 
 ### When model changes reach Agents
 

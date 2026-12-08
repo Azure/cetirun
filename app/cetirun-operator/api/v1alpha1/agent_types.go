@@ -595,13 +595,25 @@ type AIGatewayCopilotRoute struct {
 	Vision bool `json:"vision,omitempty"`
 
 	// Reasoning reports that the Agent can set a reasoning effort for the
-	// model: the Gateway's price table says that the entry the route is
-	// billed as reasons, and the Agent's GitHub Copilot proxy passes a
-	// reasoning effort on for the model, which it does for Claude and GPT
-	// models only. The Agent is configured to set a reasoning effort for Name
-	// only when every model behind Name reasons.
+	// model: GitHub Copilot takes one of ReasoningEfforts for it. For a
+	// model list read before CetiRun read the efforts, it reports that the
+	// Gateway's price table says that the entry the route is billed as
+	// reasons, and the Agent's GitHub Copilot proxy passes a reasoning effort
+	// on for the model, which it then does for Claude and GPT models only.
+	// The Agent is configured to set a reasoning effort for Name only when
+	// every model behind Name reasons.
 	// +optional
 	Reasoning bool `json:"reasoning,omitempty"`
+
+	// ReasoningEfforts are the reasoning efforts the Agent can set for the
+	// model, in the order of ReasoningEffortLevels: those GitHub Copilot
+	// takes for it, by the model list the owner's sign-in read, that the
+	// Agent's GitHub Copilot proxy passes on. The Gateway sends the model one
+	// of these for any other. Absent when the model takes none, or when the
+	// sign-in did not read them.
+	// +listType=atomic
+	// +optional
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
 }
 
 // GitHub Copilot proxy phases.
@@ -677,7 +689,18 @@ type CopilotModel struct {
 	// Responses API, not chat completions. The Copilot proxy bridges chat
 	// requests for it.
 	ResponsesOnly bool `json:"responsesOnly,omitempty"`
+	// ReasoningEfforts are the reasoning efforts GitHub Copilot takes for the
+	// model, in the order of ReasoningEffortLevels: the capabilities in the
+	// model list that the owner's sign-in read. Empty for a model that takes
+	// none. Absent when the sign-in that wrote the list was made before
+	// CetiRun read the efforts: they are then not known.
+	ReasoningEfforts *[]string `json:"reasoningEfforts,omitempty"`
 }
+
+// ReasoningEffortLevels are the reasoning efforts that CetiRun knows, in the
+// order of LiteLLM's: none, which stops a model from reasoning, then the
+// levels by strength, the weakest first.
+var ReasoningEffortLevels = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 // The catalog the operator publishes for the Portal: a ConfigMap in the
 // operator namespace listing the model sources new Agents can use, with the
@@ -751,6 +774,12 @@ type AIGatewayCatalogModel struct {
 	// supports_reasoning in its model info, and for a router, every model it
 	// sends requests to answer does.
 	Reasoning bool `json:"reasoning,omitempty"`
+	// ReasoningEfforts are, for a model that reasons, the reasoning efforts
+	// that every deployment behind the name takes by LiteLLM's model info,
+	// and for a router, those that every model it sends requests to answer
+	// takes; in the order of ReasoningEffortLevels. Empty when they are not
+	// known.
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
 }
 
 // SandboxStatus records the binding and revision last verified for an Agent.

@@ -257,10 +257,13 @@ The Agent sends images to a router only when every model that the router sends
 requests to accepts images. Refer to [Images](../ai-gateway/#images).
 
 In the same way, OpenClaw offers reasoning levels for a router only when every
-model that the router sends requests to reasons. Refer to
-[Reasoning](../ai-gateway/#reasoning). For a Team's router, the Team's
-`status.modelRouters[].nonReasoningModels` lists the tier models that do not
-reason. The Team page in the Portal shows them with the router.
+model that the router sends requests to reasons. For an AI Gateway router, it
+offers only the levels that all of these models take. The AI Gateway sends
+each tier a level that the tier takes, where it knows the levels of the tier.
+Refer to [Reasoning](../ai-gateway/#reasoning).
+For a Team's router, the Team's `status.modelRouters[].nonReasoningModels`
+lists the tier models that do not reason. The Team page in the Portal shows
+them with the router.
 
 ## 5. Check where requests go
 

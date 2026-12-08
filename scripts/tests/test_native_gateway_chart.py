@@ -845,6 +845,42 @@ class OpenClawGatewayProviderTests(unittest.TestCase):
         values["aiGateway"]["reasoningModels"] = [""]
         render(RUNTIME_CHART, values, error="reasoningModels")
 
+    def test_models_that_reason_offer_the_levels_they_take(self):
+        # The operator knows the levels of gpt-5.4-nano: OpenClaw offers those
+        # only, xhigh too, and neither off nor minimal, which it does not take.
+        # The levels of a model that does not reason change nothing.
+        values = reasoning_values()
+        values["aiGateway"]["reasoningEfforts"] = {
+            "gpt-5.4-nano": ["low", "medium", "high", "xhigh"], "gpt-4.1-mini": ["low"],
+        }
+        provider = rendered_openclaw_config(values)["models"]["providers"]["cetirun"]
+        models = {model["id"]: model for model in provider["models"]}
+        self.assertEqual(models["gpt-5.4-nano"]["compat"], {
+            "supportsReasoningEffort": True, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"],
+        })
+        self.assertEqual(models["gpt-5.4-nano"]["thinkingLevelMap"], {"off": None, "minimal": None})
+        self.assertIs(models["gpt-4.1-mini"]["reasoning"], False)
+        self.assertNotIn("compat", models["gpt-4.1-mini"])
+        self.assertNotIn("thinkingLevelMap", models["gpt-4.1-mini"])
+
+    def test_reasoning_efforts_must_be_known_levels(self):
+        for efforts in ({"gpt-5.4-nano": ["ultra"]}, {"gpt-5.4-nano": ["low", "low"]}, {"gpt-5.4-nano": "low"}):
+            values = reasoning_values()
+            values["aiGateway"]["reasoningEfforts"] = efforts
+            render(RUNTIME_CHART, values, error="reasoningEfforts")
+
+    def test_hermes_sends_its_default_effort_to_the_models_that_reason(self):
+        # Hermes reads whether a model reasons under its runtime provider,
+        # custom, and its Webapp under the provider's name.
+        values = reasoning_values()
+        values["agentType"] = "hermes"
+        objects = render(RUNTIME_CHART, values)
+        config = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])
+        for provider in ("custom", "cetirun-gateway"):
+            self.assertEqual(config["model_overrides"][provider], {
+                "gpt-5.4-nano": {"supports_reasoning": True}, "gpt-4.1-mini": {"supports_reasoning": False},
+            })
+
 
 def reasoning_values():
     # gpt-5.4-nano reasons and gpt-4.1-mini does not, as the operator reads

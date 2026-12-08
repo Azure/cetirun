@@ -89,9 +89,11 @@ type fakeAIGateway struct {
 	shared            []aigateway.Deployment
 	priced            map[string]bool
 	// vision are the price table's names whose models accept images, and
-	// reasoning those whose models reason.
+	// reasoning those whose models reason; efforts the reasoning efforts each
+	// name's entry marks one by one.
 	vision    map[string]bool
 	reasoning map[string]bool
+	efforts   map[string]map[string]bool
 	listCalls int
 	// listErr fails ListModels, and priceErr fails PriceTable.
 	listErr  error
@@ -311,7 +313,7 @@ func (f *fakeAIGateway) PriceTable(context.Context) (aigateway.PriceTable, error
 	if f.priceErr != nil {
 		return aigateway.PriceTable{}, f.priceErr
 	}
-	return aigateway.PriceTable{Priced: f.priced, Vision: f.vision, Reasoning: f.reasoning}, nil
+	return aigateway.PriceTable{Priced: f.priced, Vision: f.vision, Reasoning: f.reasoning, Efforts: f.efforts}, nil
 }
 
 func (f *fakeAIGateway) BlockUnpricedModels(context.Context) (bool, error) {

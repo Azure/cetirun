@@ -39,6 +39,24 @@ Licensed under the MIT License.
       "models" $models) }}
 {{- $_ := set $config "providers" $providers }}
 {{- $_ := set $config "model" (dict "default" $model "provider" "cetirun-gateway") }}
+{{- /* Whether each Gateway model reasons, from aiGateway.reasoningModels:
+   Hermes sends its default reasoning effort, medium, only to a model that
+   does, and its Webapp offers reasoning levels only for those. Hermes reads
+   the request's value under its runtime provider, custom, and the Webapp's
+   under the provider's name. An effort the owner sets reaches any model;
+   the Gateway sends each a level it takes. */}}
+{{- $reasoningModels := dig "reasoningModels" (list) $gateway }}
+{{- $overrides := dig "model_overrides" (dict) $config }}
+{{- range $provider := list "custom" "cetirun-gateway" }}
+{{- $section := dig $provider (dict) $overrides }}
+{{- range (dig "models" (list) $gateway) }}
+{{- $override := dig (printf "%v" .id) (dict) $section }}
+{{- $_ := set $override "supports_reasoning" (has .id $reasoningModels) }}
+{{- $_ := set $section (printf "%v" .id) $override }}
+{{- end }}
+{{- $_ := set $overrides $provider $section }}
+{{- end }}
+{{- $_ := set $config "model_overrides" $overrides }}
 {{- /* Ends a turn at the AI Gateway's answer that a provider refused its
    credentials, which Hermes would otherwise retry for minutes. */}}
 {{- $plugins := dig "plugins" (dict) $config }}

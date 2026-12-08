@@ -421,6 +421,105 @@ a name of your own needs `base_model` for this too. With only
 `supports_reasoning: true`, OpenClaw sends the effort on Chat Completions, and
 the guard removes it. The model then reasons at its default effort.
 
+### Reasoning effort levels
+
+A reasoning effort is one of `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, and `max`. Many models take only some of these levels, and a model
+that cannot stop reasoning does not take `none`. For a level that a model does
+not take, LiteLLM or the provider refuses the request with a 400. The
+deployments of one model name, and the tiers of a router, can take different
+levels, but a request asks for one level.
+
+LiteLLM knows the levels of a deployment from `model_info.reasoning_effort_levels`
+or, without this list, from the marks of the price table entry
+(`supports_<level>_reasoning_effort`). Its `/model_group/info` shows the levels
+of each model name as `supported_reasoning_efforts`. To give a deployment its
+levels, set the list:
+
+```yaml
+models:
+  - model_name: kimi-k3
+    litellm_params:
+      model: openai/kimi-k3
+      api_base: https://models.example.com/v1
+      api_key: os.environ/EXAMPLE_MODEL_KEY
+    model_info:
+      supports_reasoning: true
+      reasoning_effort_levels: [low, high, max]
+```
+
+Immediately before each call, the guard sends the deployment a level that it
+takes:
+
+- A level that the deployment takes stays as it is.
+- Another level becomes the weakest level of the deployment that is at least as
+  strong. If the deployment has no such level, the level becomes its strongest
+  level. LiteLLM rounds a level in the same way for a deployment with
+  `reasoning_effort_levels`.
+- `none` becomes the weakest level of a deployment that does not take `none`.
+  The guard does not remove the effort, because a model without an effort
+  reasons at its default effort. That effort is usually stronger, and costs
+  more, than the weakest level.
+- A request without an effort stays without one.
+- A deployment that takes no level gets no effort.
+
+The guard reads the levels of a deployment with LiteLLM's own function
+(`resolve_supported_reasoning_efforts`), for the price table entry of the model
+and the deployment's `model_info`. It leaves out a level that LiteLLM's own
+check refuses for the call. On Chat Completions, this check uses the same rules
+as the check of the sampling parameters above: for Azure, the `base_model` of
+the call or else the name of the deployment, with the Azure entries of the
+price table. For example, Azure's rules refuse `none` and `xhigh` for a model
+whose entry does not mark them. On the Responses API, LiteLLM's mapper of that
+API refuses a level that the price table entry for the model's name marks as
+refused, also on Azure. When LiteLLM sends a Responses API request through Chat
+Completions, the check of Chat Completions applies to it. A level that the
+deployment lists in `model_info.reasoning_effort_levels` stays, because LiteLLM
+takes it.
+
+For a deployment whose levels LiteLLM does not know, the guard sends the effort
+as it is, unless LiteLLM's own check refuses the level for the call. Then the
+guard removes the effort, as LiteLLM's `drop_params` does, and the model
+reasons at its default effort. On the Responses API, the rest of the
+`reasoning` object stays. For example, an Azure deployment `azure/gpt-5-prod`
+without `base_model` gets no `none` on Chat Completions. The guard does not
+change the effort for another LiteLLM proxy. The AI Gateway logs a warning for
+each request that it changes, with the levels of the deployment when it knows
+them.
+
+To send a deployment levels that its price table entry does not mark, list them
+in `model_info.reasoning_effort_levels`. `allowed_openai_params` does not do
+this: it lets LiteLLM send a parameter for a model whose parameters do not
+include it, but LiteLLM still refuses a level by its rules for the model.
+
+For an Agent's GitHub Copilot route, the levels are those that GitHub Copilot
+takes for the model. GitHub lists them in its model list, which the CetiRun
+Portal reads when the owner signs in. The operator registers the route with
+them (`model_info.cetirun_reasoning_efforts`). LiteLLM in the Agent's Copilot
+proxy takes a reasoning effort only for Claude and GPT models: it refuses the
+request for other models, such as Gemini, with a 400, and it leaves the effort
+out of a request to a Claude model. Thus the guard tells the proxy to send
+the effort to GitHub as it is (`allowed_openai_params`). For a GPT model of the
+GPT-5 or GPT-6 series, the proxy also refuses the levels that the price table
+entry of the model refuses, so the guard leaves these levels out too.
+
+A route that was registered from an earlier sign-in has no levels. The guard
+does not change its requests, as before. To get the levels, the owner signs in
+to GitHub Copilot again.
+
+On a test installation with LiteLLM 1.110.1 and an earlier version of the
+guard, which did not change the levels:
+
+- Gemini models through GitHub Copilot refused every effort with LiteLLM's 400.
+- Claude models through GitHub Copilot answered every effort, because the proxy
+  left the effort out of the request.
+- GPT models refused `minimal`, and some of them `none` too, with LiteLLM's
+  400.
+
+With the effort sent to GitHub as it is, GitHub refused a level that it does
+not take with a 400. For the Claude and Gemini models, the message listed the
+levels of the model. A Claude model at `max` reasoned also on a trivial prompt.
+
 ### Images
 
 LiteLLM reports for each deployment if its model accepts images, as
@@ -1736,7 +1835,9 @@ and images also worked on each tier.
 
 On the same cluster, the Copilot route of the Gemini model refused every
 `reasoning_effort` value. The Copilot route of the Grok model refused `none`.
-A router sends such a request to its next tier, after the failed call.
+A router sends such a request to its next tier, after the failed call. Now the
+guard sends each tier a level that it takes, also a Copilot route of an owner
+who signed in again. Refer to [Reasoning effort levels](#reasoning-effort-levels).
 
 #### Measuring the routers
 
@@ -2128,15 +2229,27 @@ context compaction model must reason. The operator logs the routers configured
 in the AI Gateway whose models only partly reason. OpenClaw offers no reasoning
 levels for a router whose configuration the operator cannot read completely.
 
-A Copilot route reasons when the price table entry that it is billed as reports
-`supports_reasoning`, and its model is a Claude or GPT model. The Agent's
-Copilot proxy uses LiteLLM's `github_copilot` provider, which takes a reasoning
-effort only for Claude and GPT models. For the other models, such as Gemini and
-Grok, it refuses the request with a 400 (`UnsupportedParamsError`), also when
-the table says that they reason. For each Team router, the Team status lists
-the tiers that do not reason (`status.modelRouters[].nonReasoningModels`).
-Hermes does not read this information. It sends its own reasoning effort to
-each model.
+The operator also reads the levels of each shared deployment from
+`/model/info`, by LiteLLM's rule
+([Reasoning effort levels](#reasoning-effort-levels)). OpenClaw then offers
+only the levels that every model behind the name takes, and the levels that
+every model of a router takes. For example, it offers no `off` for a model that
+cannot stop reasoning, and it offers `xhigh` and `max` where every model takes
+them. A name whose models take no level in common offers no reasoning levels.
+Without the levels of a model, for example for a Team router, OpenClaw offers
+its usual levels. Hermes sends its default effort, `medium`, only to the models
+that reason. An effort that the owner sets in Hermes reaches every model. In
+each case, the guard sends each deployment a level that it takes, where it
+knows the levels of the deployment.
+
+A Copilot route reasons when GitHub Copilot takes a level for its model, by
+the model list that the owner's sign-in read. Its levels are those levels,
+without the levels that the Agent's Copilot proxy refuses. A route from an
+earlier sign-in, without the levels, reasons as before: when the price table
+entry that it is billed as reports `supports_reasoning`, and its model is a
+Claude or GPT model. For each Team router, the Team status lists the tiers that
+do not reason by the price table (`status.modelRouters[].nonReasoningModels`).
+The Team does not know the levels of an Agent's own Copilot models.
 
 Under one AI Gateway model name, deployments can differ in reasoning support.
 The guard removes the reasoning parameters from each call to a deployment that
@@ -2457,22 +2570,23 @@ these actions:
   deployment sets `use_chat_completions_api: true` or its model starts with
   `openai/chat_completions/`. The guard then judges that Chat Completions
   request, with the rules of Chat Completions.
-- It removes `reasoning_effort: none` from a Chat Completions request to an
-  Azure deployment of the GPT-5 or GPT-6 series. This applies when LiteLLM's
-  price table does not mark the model of the deployment as one that takes this
-  value, by the same `base_model` or name as above. LiteLLM refuses such a
-  request with a 400 before it calls Azure. A deployment that declares `none`
-  in `model_info.reasoning_effort_levels` keeps it, because LiteLLM takes the
-  declaration. Hermes sends side tasks with `none`. In a measurement on a test
-  cluster, a router sent one of these tasks to such a tier. The task failed, and
-  the user did not see the failure.
+- It sends each deployment a reasoning effort that the deployment takes, in
+  place of a level that it does not take. This applies to `reasoning_effort` on
+  Chat Completions and to `reasoning.effort` on the Responses API. For example,
+  `none` becomes `low` for a model that cannot stop reasoning, and `xhigh`
+  becomes `high` for a model whose strongest level is `high`. For an Agent's
+  GitHub Copilot route with the levels that GitHub takes, the guard also tells
+  the Agent's Copilot proxy to send the effort to GitHub as it is. Refer to
+  [Reasoning effort levels](#reasoning-effort-levels).
 
-  The model then reasons at its default effort, which is the same result that
-  LiteLLM's `drop_params` gives. The guard also removes the sampling
-  parameters that the model then refuses, as described above. The AI Gateway
-  logs a warning for each request that it changes. The table decides, so a wrong
-  entry lets `none` through. Refer to
-  [Prices are not pinned to the image by default](#known-gaps).
+  Hermes sends side tasks with `none`. In a measurement on a test cluster, a
+  router sent one of these tasks to an Azure deployment that does not take
+  `none`. LiteLLM refused the task with a 400, and the user did not see the
+  failure. An earlier version of the guard removed `none` in this case, and the
+  model then reasoned at its default effort. The guard also removes the sampling
+  parameters that the model then refuses, as described above. The price table
+  decides for a shared deployment, so a wrong entry gives a wrong level. Refer
+  to [Prices are not pinned to the image by default](#known-gaps).
 - It removes `reasoning_effort` from a Chat Completions request, and the
   `reasoning` object from a Responses API request, when the deployment that
   LiteLLM calls does not reason. LiteLLM decides with its own
@@ -2485,22 +2599,23 @@ these actions:
   failed.
 
   The guard decides for each call, by the deployment of the call. Under one
-  model name, a deployment that reasons keeps the effort. The guard does not
-  change the request for a GitHub Copilot route, or when LiteLLM does not know
-  the model. It also keeps a reasoning parameter that the request or the
-  deployment allows with `allowed_openai_params`, because LiteLLM then sends it
-  as it is. A deployment that lists levels in `model_info.reasoning_effort_levels`
-  keeps an effort that these levels take, because LiteLLM then sends it at the
-  level that it rounds the effort to. On the Responses API, OpenAI's own API
-  still refuses the effort for a model that the price table says does not
-  reason, also when `allowed_openai_params` allows it. LiteLLM's mapper refuses
-  it with a 400 before it calls the provider, so the guard removes it there. A
-  Responses API request that LiteLLM sends through Chat Completions keeps an
-  effort that the request allows. The AI Gateway logs a warning for each
-  request that it changes. An Azure deployment of a reasoning model under a name
-  of your own needs `base_model`, as [Reasoning models](#reasoning-models) tells.
-  Without it, the guard removes the effort, and the model reasons at its default
-  effort.
+  model name, a deployment that reasons keeps the effort. By this rule, the
+  guard does not change the request for a GitHub Copilot route, or when LiteLLM
+  does not know the model. A Copilot route that GitHub takes no level for loses
+  the effort by the rule above. The guard also keeps a reasoning parameter that
+  the request or the deployment allows with `allowed_openai_params`, because
+  LiteLLM then sends it as it is. A deployment that lists levels in
+  `model_info.reasoning_effort_levels` keeps an effort that these levels take,
+  because LiteLLM then sends it at the level that it rounds the effort to. On
+  the Responses API, OpenAI's own API still refuses the effort for a model that
+  the price table says does not reason, also when `allowed_openai_params`
+  allows it. LiteLLM's mapper refuses it with a 400 before it calls the
+  provider, so the guard removes it there. A Responses API request that LiteLLM
+  sends through Chat Completions keeps an effort that the request allows. The
+  AI Gateway logs a warning for each request that it changes. An Azure
+  deployment of a reasoning model under a name of your own needs `base_model`,
+  as [Reasoning models](#reasoning-models) tells. Without it, the guard removes
+  the effort, and the model reasons at its default effort.
 - It lets a request fail over from the deployment that its key is kept on.
   Refer to [A key stays on its deployment](#a-key-stays-on-its-deployment).
 - It removes fields that Azure OpenAI refuses from the items of a Responses
@@ -2533,20 +2648,20 @@ these actions:
   without the key's alias. The response keeps its status and the error type
   `budget_exceeded`. Refer to [When a budget runs out](#when-a-budget-runs-out).
 
-The guard removes the parameters that a deployment refuses, and shortens a
-request to a decision model, immediately before LiteLLM calls the deployment.
-It does this for each call, also for a retry or a fallback, by the deployment
-of that call. LiteLLM 1.110.1 gives the filter of the deployments only a copy
-of the request. Before, the guard changed the request in that filter, and with
-LiteLLM 1.110.1 these changes did not reach the deployment. In a local test of
-the AI Gateway image with LiteLLM 1.110.1 and that guard, these requests failed
-with LiteLLM's 400 before a provider call: a reasoning effort for a model that
-does not reason, `temperature: 0` for a reasoning model, and
+The guard removes or changes the parameters that a deployment refuses, and
+shortens a request to a decision model, immediately before LiteLLM calls the
+deployment. It does this for each call, also for a retry or a fallback, by the
+deployment of that call. LiteLLM 1.110.1 gives the filter of the deployments
+only a copy of the request. Before, the guard changed the request in that
+filter, and with LiteLLM 1.110.1 these changes did not reach the deployment. In
+a local test of the AI Gateway image with LiteLLM 1.110.1 and that guard, these
+requests failed with LiteLLM's 400 before a provider call: a reasoning effort
+for a model that does not reason, `temperature: 0` for a reasoning model, and
 `reasoning_effort: none` for an Azure deployment that does not take it. A
 router whose tier does not reason answered from another tier, and a decision
 model got the whole request. The image build calls deployments through
 LiteLLM's router with such parameters. It fails when a parameter that the guard
-removes reaches the call.
+removes or changes reaches the call unchanged.
 
 When `operatorIntegration` is off, the guard's request fields, its decision
 model rules, its parameter changes, and its error messages apply in the same

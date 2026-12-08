@@ -97,6 +97,7 @@ func normalizeNativeGatewayModel(native map[string]any) map[string]any {
 
 	if hermes, ok := normalized["hermes-config.yaml"].(map[string]any); ok {
 		delete(hermes, "model")
+		delete(hermes, "model_overrides")
 		delete(hermes, "providers")
 	}
 	if openclaw, ok := normalized["openclaw.json"].(map[string]any); ok {
