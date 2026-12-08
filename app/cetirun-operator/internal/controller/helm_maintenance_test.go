@@ -1133,6 +1133,53 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		}
 		f.requireGrantRefused("MaintenanceRestorationIncompatible")
 	})
+	// The restoration writes these objects, but Kubernetes refuses the write.
+	t.Run("immutable live data of a ConfigMap that the restoration writes", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		config := &corev1.ConfigMap{}
+		for _, ref := range f.target.Resources {
+			if ref.APIVersion == "v1" && ref.Kind == "ConfigMap" {
+				if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, config); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if config.Name == "" {
+			t.Fatal("the runtime fixture has no bound ConfigMap")
+		}
+		config.Immutable = ptr.To(true)
+		if config.Data == nil {
+			config.Data = map[string]string{}
+		}
+		config.Data["synthetic-drift"] = "a key that the release does not have"
+		if err := f.kube.Update(f.ctx, config); err != nil {
+			t.Fatal(err)
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	t.Run("live Service name of the StatefulSet", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		set := &appsv1.StatefulSet{}
+		for _, ref := range f.target.Resources {
+			if ref.APIVersion == "apps/v1" && ref.Kind == "StatefulSet" {
+				if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, set); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if set.Name == "" {
+			t.Fatal("the runtime fixture has no bound StatefulSet")
+		}
+		set.Spec.ServiceName += "-drift"
+		if err := f.kube.Update(f.ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
 	t.Run("missing object of the held revision", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)
 		f.h.current.Info.Status = release.StatusPendingUpgrade

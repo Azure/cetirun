@@ -1461,11 +1461,11 @@ func (r *AgentReconciler) maintenanceObjectApplied(ctx context.Context, want *un
 	return true, nil
 }
 
-// maintenanceUnwrittenObjects checks before Held that the objects that the
-// restoration keeps as they are already match the planned release: the
-// restoration writes only workloads, ConfigMaps, and Services, and its readback
-// compares the other objects too.
-func (r *AgentReconciler) maintenanceUnwrittenObjects(ctx context.Context, manifest string, target cetiadmin.TargetIdentity) error {
+// maintenanceLiveObjects checks before Held that the restoration can bring the
+// live objects to the planned release. It writes only workloads, ConfigMaps,
+// and Services, and its readback compares the other objects too, so these must
+// already match; and Kubernetes must accept its writes of the others.
+func (r *AgentReconciler) maintenanceLiveObjects(ctx context.Context, manifest string, target cetiadmin.TargetIdentity) error {
 	objects, err := maintenanceManifest(manifest, target.Namespace.Name)
 	if err != nil {
 		return err
@@ -1473,6 +1473,9 @@ func (r *AgentReconciler) maintenanceUnwrittenObjects(ctx context.Context, manif
 	for i := range objects {
 		object := &objects[i]
 		if helm.MaintenanceWrites(object.GetAPIVersion(), object.GetKind()) {
+			if err := r.maintenanceObjectWritable(ctx, object); err != nil {
+				return err
+			}
 			continue
 		}
 		if applied, err := r.maintenanceObjectApplied(ctx, object, target); err != nil {
@@ -1482,6 +1485,83 @@ func (r *AgentReconciler) maintenanceUnwrittenObjects(ctx context.Context, manif
 		}
 	}
 	return nil
+}
+
+// maintenanceObjectWritable checks the fields of an object that the
+// restoration writes that Kubernetes does not let a write change: the data of
+// an immutable ConfigMap; the selector, Service name, claim templates, and Pod
+// management policy of a StatefulSet; the selector of a Deployment; and the
+// cluster IPs of a Service. The write of the restoration would fail on such a
+// field after Held.
+func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want *unstructured.Unstructured) error {
+	gvk := want.GroupVersionKind()
+	planned := want.Object
+	if typed, err := r.Scheme.New(gvk); err == nil {
+		// As the readback, compare the typed form, which normalizes
+		// quantities and omitted zero values as the API does.
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
+			return fmt.Errorf("maintenance desired object cannot be decoded")
+		}
+		if planned, err = runtime.DefaultUnstructuredConverter.ToUnstructured(typed); err != nil {
+			return err
+		}
+	}
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(gvk)
+	if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), live); apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	refused := func(field string) error {
+		return fmt.Errorf("the restoration would change %s of the live %s %s, which Kubernetes refuses", field, gvk.Kind, want.GetName())
+	}
+	var fields [][]string
+	switch {
+	case gvk.Group == "" && gvk.Kind == "ConfigMap":
+		if immutable, _, _ := unstructured.NestedBool(live.Object, "immutable"); !immutable {
+			return nil
+		}
+		for _, field := range []string{"data", "binaryData"} {
+			wanted, _, _ := unstructured.NestedFieldNoCopy(planned, field)
+			current, _, _ := unstructured.NestedFieldNoCopy(live.Object, field)
+			if !equality.Semantic.DeepEqual(maintenanceEmptyAsNil(wanted), maintenanceEmptyAsNil(current)) {
+				return refused(field)
+			}
+		}
+		if immutable, found, _ := unstructured.NestedBool(planned, "immutable"); found && !immutable {
+			return refused("immutable")
+		}
+		return nil
+	case gvk.Group == "apps" && gvk.Kind == "StatefulSet":
+		fields = [][]string{{"spec", "selector"}, {"spec", "serviceName"}, {"spec", "volumeClaimTemplates"}, {"spec", "podManagementPolicy"}}
+	case gvk.Group == "apps" && gvk.Kind == "Deployment":
+		fields = [][]string{{"spec", "selector"}}
+	case gvk.Group == "" && gvk.Kind == "Service":
+		fields = [][]string{{"spec", "clusterIP"}, {"spec", "clusterIPs"}}
+	}
+	for _, path := range fields {
+		wanted, found, _ := unstructured.NestedFieldNoCopy(planned, path...)
+		if !found {
+			continue
+		}
+		current, _, _ := unstructured.NestedFieldNoCopy(live.Object, path...)
+		// A list is replaced as a whole, so a live list of another length
+		// changes too.
+		wantedList, isList := wanted.([]any)
+		currentList, _ := current.([]any)
+		if !equality.Semantic.DeepDerivative(wanted, current) || (isList && len(wantedList) != len(currentList)) {
+			return refused(strings.Join(path, "."))
+		}
+	}
+	return nil
+}
+
+func maintenanceEmptyAsNil(value any) any {
+	if fields, ok := value.(map[string]any); ok && len(fields) == 0 {
+		return nil
+	}
+	return value
 }
 
 func (r *AgentReconciler) resumeHelmMaintenance(ctx context.Context, agent *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, backend helmMaintenanceClient) (ctrl.Result, bool, error) {
@@ -1615,7 +1695,7 @@ func (r *AgentReconciler) maintenanceRestorationPlan(ctx context.Context, agent 
 	if err != nil {
 		return "MaintenanceRestorationIncompatible", err
 	}
-	if err := r.maintenanceUnwrittenObjects(ctx, manifest, record.Target); err != nil {
+	if err := r.maintenanceLiveObjects(ctx, manifest, record.Target); err != nil {
 		return "MaintenanceRestorationIncompatible", err
 	}
 	return "", nil
