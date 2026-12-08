@@ -146,13 +146,15 @@ func (c *Client) abandonedRevision(ctx context.Context, cfg *action.Configuratio
 // first, when the latest of them, as view reads it, failed. Helm compares only
 // the last deployed revision, or without one the latest, with the next
 // revision, so objects and fields that these revisions changed can stay live
-// although no revision that Helm compares contains them.
-func unsettledRevisions(view *action.Configuration, name string) ([]*release.Release, error) {
+// although no revision that Helm compares contains them. It also returns the
+// latest revision, on which the decision rests.
+func unsettledRevisions(view *action.Configuration, name string) ([]*release.Release, *release.Release, error) {
 	history, err := view.Releases.History(name)
-	if err != nil {
-		return nil, err
+	if err != nil || len(history) == 0 {
+		return nil, nil, err
 	}
 	slices.SortFunc(history, func(a, b *release.Release) int { return a.Version - b.Version })
+	latest := history[len(history)-1]
 	deployed := 0
 	for _, rel := range history {
 		if rel.Info != nil && rel.Info.Status == release.StatusDeployed {
@@ -165,10 +167,56 @@ func unsettledRevisions(view *action.Configuration, name string) ([]*release.Rel
 			unsettled = append(unsettled, rel)
 		}
 	}
-	if len(unsettled) == 0 || unsettled[len(unsettled)-1].Info == nil || unsettled[len(unsettled)-1].Info.Status != release.StatusFailed {
-		return nil, nil
+	if len(unsettled) == 0 || latest.Info == nil || latest.Info.Status != release.StatusFailed {
+		return nil, latest, nil
 	}
-	return unsettled, nil
+	return unsettled, latest, nil
+}
+
+// revisionBoundDriver lets the upgrade of Helm start only from the latest
+// revision on which the Operator decided whether to settle the release. Helm
+// reads the history before it creates its revision, also to prune it. If
+// another writer changed the latest revision since, for example because its
+// pending upgrade failed meanwhile, the upgrade fails before it writes, and the
+// next write decides again.
+type revisionBoundDriver struct {
+	driver.Driver
+	name    string
+	version int
+	status  release.Status
+	created bool
+}
+
+func revisionBound(cfg *action.Configuration, name string, latest *release.Release) *action.Configuration {
+	bound := *cfg
+	bound.Releases = storage.Init(&revisionBoundDriver{Driver: cfg.Releases.Driver, name: name, version: latest.Version, status: latest.Info.Status})
+	return &bound
+}
+
+func (d *revisionBoundDriver) Query(labels map[string]string) ([]*release.Release, error) {
+	found, err := d.Driver.Query(labels)
+	// Only the full history of the release shows its latest revision.
+	if err != nil || d.created || len(labels) != 2 || labels["name"] != d.name || labels["owner"] != "helm" {
+		return found, err
+	}
+	var latest *release.Release
+	for _, rel := range found {
+		if latest == nil || rel.Version > latest.Version {
+			latest = rel
+		}
+	}
+	if latest == nil || latest.Version != d.version || latest.Info == nil || latest.Info.Status != d.status {
+		return nil, fmt.Errorf("the latest Helm revision changed after the Operator decided on its settlement")
+	}
+	return found, nil
+}
+
+func (d *revisionBoundDriver) Create(key string, rel *release.Release) error {
+	if err := d.Driver.Create(key, rel); err != nil {
+		return err
+	}
+	d.created = true
+	return nil
 }
 
 func settlerOf(rel *release.Release) (WriterIdentity, bool) {
@@ -281,7 +329,8 @@ func markRevisionFailed(cfg *action.Configuration, rel *release.Release, descrip
 // revision is deployed, and history pruning cannot drop it. Until the removal
 // succeeds, an abandoned revision stays pending. Only an object that carries
 // the ownership of this release is changed, conditional on its version, and
-// only one without a keep policy is removed.
+// only one without a keep policy is removed. Storage stays for Helm, and the
+// upgrade stops before Helm would delete an object of another owner.
 func settleRevisions(ctx context.Context, view *action.Configuration, namespace, name string, unsettled []*release.Release,
 	chrt *chart.Chart, values map[string]any,
 ) error {
@@ -312,11 +361,6 @@ func settleRevisions(ctx context.Context, view *action.Configuration, namespace,
 	if err != nil {
 		return err
 	}
-	for _, info := range created.Difference(next) {
-		if err := removeUnsettledObject(info, namespace, name); err != nil {
-			return fmt.Errorf("remove %s %s after the Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, latest.Version, err)
-		}
-	}
 	// The baseline of the upgrade: the last deployed revision, or without one
 	// the latest revision.
 	compared, err := view.Releases.Deployed(name)
@@ -329,6 +373,26 @@ func settleRevisions(ctx context.Context, view *action.Configuration, namespace,
 	baseline, err := view.KubeClient.Build(bytes.NewBufferString(compared.Manifest), false)
 	if err != nil {
 		return err
+	}
+	// Helm deletes the objects of its baseline that the plan lacks by name,
+	// whoever owns them now, for example an object of another release that
+	// replaced one of a failed install. The upgrade stops before.
+	for _, info := range baseline.Difference(next) {
+		if err := helmMayDelete(info, namespace, name); err != nil {
+			return fmt.Errorf("the upgrade after the Helm revision %d would delete %s %s: %w", latest.Version, info.Mapping.GroupVersionKind.Kind, info.Name, err)
+		}
+	}
+	for _, info := range created.Difference(next) {
+		// Helm deletes a claim of its baseline only after the pre-upgrade hook
+		// of the chart has checked that HOME is retained, and only once the
+		// new revision applied. A claim or volume that only an unsettled
+		// revision lists stays with its data.
+		if gvk := info.Mapping.GroupVersionKind; gvk.Group == "" && (gvk.Kind == "PersistentVolumeClaim" || gvk.Kind == "PersistentVolume") {
+			continue
+		}
+		if err := removeUnsettledObject(info, namespace, name); err != nil {
+			return fmt.Errorf("remove %s %s after the Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, latest.Version, err)
+		}
 	}
 	for _, target := range next {
 		// Helm compares an object that the baseline lacks with its planned
@@ -425,6 +489,28 @@ func patchUnsettledObject(target, unsettled *resource.Info, namespace, name stri
 		return nil
 	}
 	return err
+}
+
+// helmMayDelete fails for a live object that Helm would delete although this
+// release does not own it. Helm skips an object with a keep policy.
+func helmMayDelete(info *resource.Info, namespace, name string) error {
+	live, err := resource.NewHelper(info.Client, info.Mapping).Get(info.Namespace, info.Name)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	object, err := meta.Accessor(live)
+	if err != nil {
+		return err
+	}
+	annotations := object.GetAnnotations()
+	if annotations["helm.sh/resource-policy"] == "keep" || object.GetDeletionTimestamp() != nil ||
+		(annotations["meta.helm.sh/release-name"] == name && annotations["meta.helm.sh/release-namespace"] == namespace) {
+		return nil
+	}
+	return errors.New("the live object does not belong to this release")
 }
 
 func removeUnsettledObject(info *resource.Info, namespace, name string) error {
@@ -546,6 +632,10 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 	}
 	if current == nil || current.Version < 1 {
 		return fmt.Errorf("the current Helm revision is unavailable")
+	}
+	// Another Operator Pod that settles the release still writes it.
+	if settler, ok := settlerOf(current); ok && settler != c.writer && !c.podGone(ctx, settler) {
+		return fmt.Errorf("the Operator Pod %s/%s settles the Helm revision %d", settler.Namespace, settler.Name, current.Version)
 	}
 	if c.writerEnded(ctx, current) {
 		state.completedRevision = current.Version

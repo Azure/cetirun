@@ -183,6 +183,9 @@ type sandboxActionKube struct {
 	// its original version, other kinds with a three-way strategic merge patch
 	// with the live object.
 	helmPatches bool
+	// reachable runs whenever Helm checks that the cluster is reachable, as
+	// it does first in each action.
+	reachable func()
 }
 
 func sandboxActionConfig() (*action.Configuration, *sandboxActionKube, *sandboxActionStorage) {
@@ -477,6 +480,13 @@ func helmPatchedObject(original, target, live *unstructured.Unstructured) (*unst
 	}
 	result := &unstructured.Unstructured{}
 	return result, result.UnmarshalJSON(patched)
+}
+
+func (k *sandboxActionKube) IsReachable() error {
+	if k.reachable != nil {
+		k.reachable()
+	}
+	return nil
 }
 
 func (k *sandboxActionKube) WatchUntilReady(kube.ResourceList, time.Duration) error {

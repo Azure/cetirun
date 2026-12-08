@@ -398,8 +398,9 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			view = heldRevisionView(cfg, abandoned.Version)
 		}
 		var unsettled []*release.Release
+		var decided *release.Release
 		if ordinary && c.writer.valid() {
-			if unsettled, err = unsettledRevisions(view, releaseName); err != nil {
+			if unsettled, decided, err = unsettledRevisions(view, releaseName); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
 		}
@@ -439,6 +440,10 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			if err := markRevisionFailed(cfg, abandoned, "The writer of this revision ended; the CetiRun Operator marked it failed"); err != nil {
 				return err
 			}
+		}
+		if decided != nil && decided.Info != nil {
+			// The view reads an abandoned revision as failed, as it is now.
+			cfg = revisionBound(cfg, releaseName, decided)
 		}
 		upgrade := action.NewUpgrade(cfg)
 		upgrade.Namespace = namespace

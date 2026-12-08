@@ -278,6 +278,49 @@ func TestReleaseWritesCarryTheirWriter(t *testing.T) {
 	}
 }
 
+// The writer of the pending revision ended, but another Operator Pod may still
+// settle the release from it.
+func TestMaintenanceQuiescenceWaitsForASettlement(t *testing.T) {
+	third := WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-klmno", UID: "2f8d4c11-6b3e-4a7f-9d21-5c0e8b7a3f44"}
+	for _, test := range []struct {
+		name     string
+		settler  WriterIdentity
+		revision int
+		runs     bool
+		accepted bool
+	}{
+		{"a running Pod settles it", third, 8, true, false},
+		{"its settler ended", third, 8, false, true},
+		{"this Pod settled it", testWriter, 8, false, true},
+		{"settler labels of an earlier revision", third, 7, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			labels := writerLabels(otherWriter, 8)
+			labels[settlerNamespaceLabel], labels[settlerPodLabel], labels[settlerUIDLabel] = test.settler.Namespace, test.settler.Name, test.settler.UID
+			labels[settlerRevisionLabel] = strconv.Itoa(test.revision)
+			current := &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: labels,
+				Info: &release.Info{Status: release.StatusPendingUpgrade, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}
+			read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
+			c := &Client{}
+			c.SetWriter(testWriter, func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+				switch {
+				case name == testWriter.Name:
+					return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(testWriter.UID)},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning}}, nil
+				case name == third.Name && test.runs:
+					return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(third.UID)},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning}}, nil
+				}
+				return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)
+			})
+			err := c.maintenanceQuiescent(context.Background(), "test", "example", read)
+			if (err == nil) != test.accepted {
+				t.Fatalf("quiescence %v, want accepted %v", err, test.accepted)
+			}
+		})
+	}
+}
+
 func TestMaintenanceQuiescenceAcceptsARevisionWhoseWriterEnded(t *testing.T) {
 	current := &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: writerLabels(otherWriter, 8),
 		Info: &release.Info{Status: release.StatusPendingUpgrade, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}

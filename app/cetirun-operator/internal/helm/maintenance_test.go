@@ -869,6 +869,9 @@ func TestOrdinaryUpgradeSettlesEveryRevisionAfterTheDeployedOne(t *testing.T) {
 	}{
 		{"an earlier change behind a revision with the deployed values", 2},
 		{"a later change after a revision with the deployed values", 3},
+		// No revision was deployed: the install made the changes and failed,
+		// and Helm compares the latest revision with the new one.
+		{"a failed install before revisions with the planned values", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) { settleFailureHistory(t, test.changed) })
 	}
@@ -904,25 +907,30 @@ spec:
 		t.Fatal(err)
 	}
 	deployed.Manifest += sidecar
-	if err := cfg.Releases.Update(deployed); err != nil {
-		t.Fatal(err)
-	}
-	for version := 2; version <= 3; version++ {
-		failed := sandboxReleaseCopy(deployed)
-		failed.Version, failed.Info.Status = version, release.StatusFailed
+	original := sandboxReleaseCopy(deployed)
+	for version := 1; version <= 3; version++ {
+		revision := sandboxReleaseCopy(original)
+		revision.Version, revision.Info.Status = version, release.StatusFailed
+		if version == 1 && changed != 1 {
+			revision.Info.Status = release.StatusDeployed
+		}
 		if version == changed {
 			for _, change := range [][2]string{
 				{"gateway-a/*", "gateway-b/*"},
 				{`  message: "original"`, "  message: \"changed\"\n  extra: \"from-the-failed-revision\""},
 			} {
-				if !strings.Contains(failed.Manifest, change[0]) {
+				if !strings.Contains(revision.Manifest, change[0]) {
 					t.Fatalf("the deployed manifest has no %q", change[0])
 				}
-				failed.Manifest = strings.Replace(failed.Manifest, change[0], change[1], 1)
+				revision.Manifest = strings.Replace(revision.Manifest, change[0], change[1], 1)
 			}
-			failed.Manifest += proxy
+			revision.Manifest += proxy
 		}
-		if err := cfg.Releases.Create(failed); err != nil {
+		store := cfg.Releases.Create
+		if version == 1 {
+			store = cfg.Releases.Update
+		}
+		if err := store(revision); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -970,6 +978,175 @@ spec:
 	latest, err := cfg.Releases.Last(maintenanceReleaseName)
 	if err != nil || latest.Version != 4 || latest.Info.Status != release.StatusDeployed {
 		t.Fatal("the upgrade did not deploy after the failed revisions", err)
+	}
+}
+
+// A retry switches HOME from the claim of the chart to an existing claim of the
+// same name, so the plan lacks the claim. Helm deletes a claim only after the
+// pre-upgrade hook of the chart has checked that HOME is retained, which here
+// stops the upgrade, so the claim must stay.
+func TestOrdinaryUpgradeLeavesStorageToHelm(t *testing.T) {
+	const claim = `apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: runtime-data
+  namespace: cetirun-example
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+`
+	// The pre-upgrade hook of this chart fails.
+	p, cfg, kube, _ := maintenanceFixture(t, true)
+	p.chart.Templates = append(p.chart.Templates, &chart.File{Name: "templates/claim.yaml",
+		Data: []byte("{{- if not .Values.existingClaim }}\n" + claim + "{{- end }}\n")})
+	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployed.Manifest += "\n---\n" + claim
+	if err := cfg.Releases.Update(deployed); err != nil {
+		t.Fatal(err)
+	}
+	failed := sandboxReleaseCopy(deployed)
+	failed.Version, failed.Info.Status = 2, release.StatusFailed
+	if err := cfg.Releases.Create(failed); err != nil {
+		t.Fatal(err)
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("v1")
+	object.SetKind("PersistentVolumeClaim")
+	object.SetName("runtime-data")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-runtime-data")
+	path := sandboxTestPath(object)
+	kube.objects[path] = object
+	p.Values["existingClaim"] = "runtime-data"
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	if err == nil || kube.objects[path] == nil || slices.Contains(kube.removed, path) {
+		t.Fatalf("the settlement deleted a claim before the pre-upgrade hook: %v, removed %v", err, kube.removed)
+	}
+}
+
+// Another Operator Pod still applies v2 when this Pod decides that the release
+// needs no settlement, and the upgrade of v2 fails before Helm reads the
+// history for the upgrade of this Pod.
+func TestOrdinaryUpgradeStartsFromTheRevisionThatItDecidedOn(t *testing.T) {
+	const proxy = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := sandboxReleaseCopy(deployed)
+	pending.Version, pending.Info.Status, pending.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+	pending.Manifest += proxy
+	if err := cfg.Releases.Create(pending); err != nil {
+		t.Fatal(err)
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("apps/v1")
+	object.SetKind("Deployment")
+	object.SetName("copilot-proxy")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-copilot-proxy")
+	path := sandboxTestPath(object)
+	kube.objects[path] = object
+	// The first check reads whether the release exists; the second one starts
+	// the upgrade of Helm.
+	checks := 0
+	kube.reachable = func() {
+		if checks++; checks != 2 {
+			return
+		}
+		failed, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed.Info.Status = release.StatusFailed
+		if err := cfg.Releases.Update(failed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(runningWriter(), nil))
+	claimableRevisions(t, c, cfg)
+	upgrade := func() error {
+		return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	}
+	err = upgrade()
+	history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+	if err == nil || historyErr != nil || len(history) != 2 || kube.objects[path] == nil {
+		t.Fatalf("Helm upgraded from a revision that changed after the decision: %v, %d revisions", err, len(history))
+	}
+	// The next write settles the failed revision first.
+	if err := upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil || latest.Version != 3 || latest.Info.Status != release.StatusDeployed || kube.objects[path] != nil {
+		t.Fatalf("the next write did not settle the failed revision: %v", err)
+	}
+}
+
+// A failed first install listed the Copilot proxy, which another release has
+// replaced since. Without a deployed revision, Helm compares that install with
+// the new revision and would delete the replacement by its name.
+func TestOrdinaryUpgradeStopsBeforeHelmDeletesAnObjectOfAnotherOwner(t *testing.T) {
+	const proxy = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	install, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	install.Info.Status = release.StatusFailed
+	install.Manifest += proxy
+	if err := cfg.Releases.Update(install); err != nil {
+		t.Fatal(err)
+	}
+	replacement := &unstructured.Unstructured{}
+	replacement.SetAPIVersion("apps/v1")
+	replacement.SetKind("Deployment")
+	replacement.SetName("copilot-proxy")
+	replacement.SetNamespace(maintenanceNamespace)
+	replacement.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	replacement.SetAnnotations(map[string]string{"meta.helm.sh/release-name": "another-release", "meta.helm.sh/release-namespace": maintenanceNamespace})
+	replacement.SetUID("synthetic-replacement")
+	path := sandboxTestPath(replacement)
+	kube.objects[path] = replacement
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+	if err == nil || historyErr != nil || len(history) != 1 || kube.objects[path] == nil || len(kube.removed) != 0 {
+		t.Fatalf("the upgrade went on although Helm would delete an object of another release: %v, %d revisions", err, len(history))
 	}
 }
 
