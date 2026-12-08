@@ -63,6 +63,10 @@ func (h *maintenanceTestHelm) ResolveImageUpgrade(_, _, _, _, image, _ string) (
 
 func (h *maintenanceTestHelm) Prepare(namespace string, values map[string]any, version string) (*helm.PreparedRelease, error) {
 	h.prepares++
+	// The Custom action preflight of the real client rejects a pending revision.
+	if values["agentType"] == "custom" && h.current != nil && h.current.Info != nil && h.current.Info.Status.IsPending() {
+		return nil, helm.ErrReleaseOperationPending
+	}
 	chart, err := loader.Load("../../../cetirun-chart")
 	if err != nil {
 		return nil, err
@@ -998,20 +1002,81 @@ func TestHelmMaintenanceRestoresAReleaseAfterAPendingRepair(t *testing.T) {
 }
 
 func TestHelmMaintenanceRestoresAHeldRevisionThatWasNotRepaired(t *testing.T) {
-	for _, phase := range []release.Status{release.StatusPendingUpgrade, release.StatusPendingRollback} {
-		t.Run(string(phase), func(t *testing.T) {
-			f := newMaintenanceFixture(t, api.AgentTypeHermes)
-			f.h.current.Info.Status = phase
-			f.reach(api.HelmMaintenancePhaseHeld)
-			// The request is cleared before CetiAdmin marked the held revision failed.
-			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
-			f.reach(api.HelmMaintenancePhaseReleased)
-			if f.h.heldRepairs != 1 || f.h.applies != 1 || f.h.current.Info.Status != release.StatusDeployed {
-				t.Fatalf("the Operator did not repair and restore the held revision: repairs %d, applies %d, status %s",
-					f.h.heldRepairs, f.h.applies, f.h.current.Info.Status)
-			}
-		})
+	for _, kind := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeCustom} {
+		for _, phase := range []release.Status{release.StatusPendingUpgrade, release.StatusPendingRollback} {
+			t.Run(string(kind)+"/"+string(phase), func(t *testing.T) {
+				f := newMaintenanceFixture(t, kind)
+				f.h.current.Info.Status = phase
+				f.reach(api.HelmMaintenancePhaseHeld)
+				// The request is cleared before CetiAdmin marked the held revision failed.
+				f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+				f.reach(api.HelmMaintenancePhaseReleased)
+				if f.h.heldRepairs != 1 || f.h.applies != 1 || f.h.current.Info.Status != release.StatusDeployed {
+					t.Fatalf("the Operator did not repair and restore the held revision: repairs %d, applies %d, status %s",
+						f.h.heldRepairs, f.h.applies, f.h.current.Info.Status)
+				}
+			})
+		}
 	}
+}
+
+func TestHelmMaintenanceRepairsAHeldRevisionOnlyAfterTheOwnershipAndWriterChecks(t *testing.T) {
+	clearRequest := func(f *maintenanceFixture) {
+		f.t.Helper()
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		for range 4 {
+			_, _ = f.runMaintenance()
+			f.observeStopped()
+		}
+	}
+	t.Run("writer", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.reach(api.HelmMaintenancePhaseHeld)
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "late-writer", Namespace: f.target.Namespace.Name},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent"}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "NodeLost"}}
+		f.seed(pod)
+		clearRequest(f)
+		if status := f.agentCurrent().Status.HelmMaintenance; f.h.heldRepairs != 0 || f.h.applies != 0 || status.Reason != "MaintenanceWriterUnconfirmed" {
+			t.Fatalf("the held revision was repaired before its writers were confirmed stopped: repairs %d, status %+v", f.h.heldRepairs, status)
+		}
+		pod.Status.Reason = ""
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, FinishedAt: metav1.Now()}}}}
+		if err := f.kube.Status().Update(f.ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		f.reach(api.HelmMaintenancePhaseReleased)
+		if f.h.heldRepairs != 1 || f.h.applies != 1 {
+			t.Fatalf("the Operator did not repair and restore the held revision: repairs %d, applies %d", f.h.heldRepairs, f.h.applies)
+		}
+	})
+	t.Run("ownership", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.reach(api.HelmMaintenancePhaseHeld)
+		var replaced *corev1.ConfigMap
+		for _, ref := range f.target.Resources {
+			if ref.APIVersion == "v1" && ref.Kind == "ConfigMap" {
+				replaced = &corev1.ConfigMap{}
+				if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, replaced); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if replaced == nil {
+			t.Fatal("the runtime fixture has no bound ConfigMap")
+		}
+		if err := f.kube.Delete(f.ctx, replaced, client.Preconditions{UID: ptr.To(replaced.UID), ResourceVersion: ptr.To(replaced.ResourceVersion)}); err != nil {
+			t.Fatal(err)
+		}
+		replaced.UID, replaced.ResourceVersion = "", ""
+		f.seed(replaced)
+		clearRequest(f)
+		if status := f.agentCurrent().Status.HelmMaintenance; f.h.heldRepairs != 0 || f.h.applies != 0 || status.Reason != "MaintenanceManifestUnbound" {
+			t.Fatalf("the held revision was repaired with a replaced bound object: repairs %d, status %+v", f.h.heldRepairs, status)
+		}
+	})
 }
 
 func TestHelmMaintenanceFirstPendingInstallUsesOnlyActualObjects(t *testing.T) {

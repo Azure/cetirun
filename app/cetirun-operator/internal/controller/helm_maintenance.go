@@ -1233,25 +1233,40 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceStopUnconfirmed", err)
 		}
 	}
+	// Held confirmed that the writer of the held revision had ended. When
+	// CetiAdmin did not mark that revision failed, the Operator does, under the
+	// writer lock of the release, before the preparation, which rejects a
+	// pending revision of a Custom release. It first repeats the ownership and
+	// writer checks that precede the reapply.
+	if record.ApplyRevision == 0 && record.Phase == api.HelmMaintenancePhaseReapplying {
+		rel, err := backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
+		if err == nil && maintenanceReleaseCanBeHeld(rel, record.Target) && rel.Info.Status.IsPending() && int64(rel.Version) == request.ExpectedRevision {
+			if err := r.maintenanceRestorationManifest(ctx, agent, rel, record); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceManifestUnbound", err)
+			}
+			if err := maintenanceHooksStopped(ctx, r.customReader(), rel, record.Target); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceHookUnconfirmed", err)
+			}
+			if stopped, err := maintenanceWritersStopped(ctx, r.customReader(), record.Target.Namespace.Name); err != nil || !stopped {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceWriterUnconfirmed", err)
+			}
+			if err := r.maintenanceGuard(ctx, agent, record); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceIntentChanged", err)
+			}
+			repair, ok := backend.(helmMaintenanceRepair)
+			if !ok {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", nil)
+			}
+			if err := repair.RepairHeldRevision(ctx, record.Target.Namespace.Name, record.Target.Release, rel.Version); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
+			}
+		}
+	}
 	prepared, err := r.prepareHelmMaintenance(ctx, agent, record)
 	if err != nil {
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceConfigurationUnavailable", err)
 	}
 	rel, err := backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
-	if err == nil && record.ApplyRevision == 0 && record.Phase == api.HelmMaintenancePhaseReapplying && rel != nil && rel.Info != nil &&
-		rel.Info.Status.IsPending() && int64(rel.Version) == request.ExpectedRevision {
-		// Held confirmed that the writer of the held revision had ended. When
-		// CetiAdmin did not mark that revision failed, the Operator does, so
-		// that the release can go on.
-		repair, ok := backend.(helmMaintenanceRepair)
-		if !ok {
-			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", nil)
-		}
-		if err := repair.RepairHeldRevision(ctx, record.Target.Namespace.Name, record.Target.Release, rel.Version); err != nil {
-			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
-		}
-		rel, err = backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
-	}
 	if err != nil || !maintenanceReleaseSettled(rel, record.Target) {
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
 	}
