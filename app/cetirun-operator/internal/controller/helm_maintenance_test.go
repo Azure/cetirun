@@ -1399,8 +1399,34 @@ func TestHelmMaintenanceWithdrawsARequestBeforeHeld(t *testing.T) {
 				t.Fatalf("the request did not stop before Held: %+v", status)
 			}
 			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
-			if handled, err := f.runMaintenance(); handled || err != nil {
-				t.Fatalf("withdrawal: handled=%v error=%v status=%+v", handled, err, f.agentCurrent().Status.HelmMaintenance)
+			// The withdrawal first stops the workloads and ends once that holds.
+			withdrawn, stopPasses := false, 0
+			for range 4 {
+				handled, err := f.runMaintenance()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !handled {
+					withdrawn = true
+					break
+				}
+				if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
+					t.Fatalf("the withdrawal did not wait for the stop: %+v", status)
+				}
+				stopPasses++
+				f.observeStopped()
+			}
+			if !withdrawn {
+				t.Fatalf("the withdrawal did not end: %+v", f.agentCurrent().Status.HelmMaintenance)
+			}
+			// Without a record, no maintenance stop ran before, and there are no markers either.
+			if state == "no record" && stopPasses == 0 {
+				t.Fatal("the withdrawal ended in the pass that stopped the workload")
+			}
+			workload := &appsv1.StatefulSet{}
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil ||
+				workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+				t.Fatal("the withdrawal ended while the workload requested replicas", err)
 			}
 			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
 			if current := f.agentCurrent(); current.Status.HelmMaintenance != nil || !current.Spec.Suspended || f.marked() || err != nil || record != nil || f.h.applies != applies {
@@ -1544,9 +1570,57 @@ func TestHelmMaintenanceKeepsTheStartupBlockOfAGrantedHandoffWithoutItsRecord(t 
 		t.Fatal(err)
 	}
 	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	// The evidence of the grant stays across retries.
+	for pass := range 3 {
+		handled, _ := f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceCheckpointLost" || status.Revision != 1 ||
+			!f.marked() || f.h.applies != 0 {
+			t.Fatalf("pass %d withdrew a granted handoff without its record: handled %v, status %+v, applies %d", pass, handled, status, f.h.applies)
+		}
+		f.observeStopped()
+	}
+}
+
+func TestHelmMaintenanceWithdrawalWaitsForWriterIntent(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance.ExpectedRevision = 2 })
+	for range 6 {
+		_, _ = f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceRevisionChanged" {
+			break
+		}
+		f.observeStopped()
+	}
+	f.observeStopped()
+	labels := map[string]string{"app": "writer"}
+	template := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels},
+		Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "writer", Image: "example.com/writer:1"}}}}
+	// A child ReplicaSet that has not yet observed the scale-down of its Deployment.
+	child := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "writer", Namespace: f.target.Namespace.Name},
+		Spec: appsv1.ReplicaSetSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: labels}, Template: template}}
+	// A suspended Job that never started does not hold the withdrawal up.
+	suspended := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "suspended", Namespace: f.target.Namespace.Name},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true), Template: template}}
+	f.seed(child)
+	f.seed(suspended)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
 	handled, _ := f.runMaintenance()
-	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceCheckpointLost" || !f.marked() || f.h.applies != 0 {
-		t.Fatalf("a granted handoff without its record was withdrawn: handled %v, status %+v, applies %d", handled, status, f.h.applies)
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" || !f.marked() {
+		t.Fatalf("a ReplicaSet that requests a replica did not keep the startup block: handled %v, status %+v", handled, status)
+	}
+	if err := f.kube.Get(f.ctx, client.ObjectKeyFromObject(child), child); err != nil {
+		t.Fatal(err)
+	}
+	child.Spec.Replicas = ptr.To[int32](0)
+	if err := f.kube.Update(f.ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	child.Status = appsv1.ReplicaSetStatus{ObservedGeneration: child.Generation}
+	if err := f.kube.Status().Update(f.ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if handled, err := f.runMaintenance(); handled || err != nil || f.marked() || f.agentCurrent().Status.HelmMaintenance != nil {
+		t.Fatalf("the withdrawal did not end once the writers stopped: handled %v, error %v", handled, err)
 	}
 }
 

@@ -468,7 +468,13 @@ func (r *AgentReconciler) maintenanceBlocked(ctx context.Context, agent *api.Age
 		setCondition(&agent.Status.Conditions, api.ConditionHelmMaintenanceReady, metav1.ConditionFalse, reason, reason)
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, true, errors.Join(cause, r.updateStatus(ctx, agent))
 	}
-	result, handled, err := r.maintenanceStatus(ctx, agent, request, api.HelmMaintenancePhaseBlocked, 0, reason)
+	// A request keeps the revision of its Held, Reapplying, or Released status
+	// while it is blocked: that revision shows that its release must restore it.
+	revision := int64(0)
+	if status := agent.Status.HelmMaintenance; status != nil && status.RequestID == request.RequestID {
+		revision = status.Revision
+	}
+	result, handled, err := r.maintenanceStatus(ctx, agent, request, api.HelmMaintenancePhaseBlocked, revision, reason)
 	return result, handled, errors.Join(cause, err)
 }
 
@@ -528,7 +534,7 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 	if current.Spec.Helm.Maintenance == nil && current.Spec.Suspended {
 		status := current.Status.HelmMaintenance
 		granted := status != nil && (status.Phase == api.HelmMaintenancePhaseHeld || status.Phase == api.HelmMaintenancePhaseReapplying ||
-			status.Phase == api.HelmMaintenancePhaseReleased)
+			status.Phase == api.HelmMaintenancePhaseReleased || status.Revision > 0)
 		switch {
 		case record == nil && granted:
 			// The status shows a granted handoff whose record is gone. Only the
@@ -717,8 +723,9 @@ func (r *AgentReconciler) completeHelmMaintenance(ctx context.Context, agent, cu
 // withdrawHelmMaintenance ends a request that never reached Held: the Operator
 // has no record of it, its record is still Requested, or the record is that of
 // an earlier Released handoff. CetiAdmin never had Helm write access for it, so
-// there is nothing to restore. The Operator removes its startup markers and its
-// record, and the Agent stays suspended until a normal resume.
+// there is nothing to restore. Once the Agent's workloads are stopped, the
+// Operator removes its startup markers and its record, and the Agent stays
+// suspended until a normal resume.
 func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, current *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, request api.HelmMaintenanceRequest) (ctrl.Result, bool, error) {
 	namespace := &corev1.Namespace{}
 	key := client.ObjectKey{Name: instanceNamespace(current.Name)}
@@ -734,17 +741,19 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceNamespaceUnavailable", nil)
 	}
 	markers := []string{cetiadmin.MaintenanceAgentName, cetiadmin.MaintenanceAgentUID, cetiadmin.MaintenanceRequestID}
-	if slices.ContainsFunc(markers, func(marker string) bool { return namespace.Annotations[marker] != "" }) {
-		// Only this Agent's markers of these requests are removed.
-		if namespace.Annotations[cetiadmin.MaintenanceAgentName] != current.Name || namespace.Annotations[cetiadmin.MaintenanceAgentUID] != string(current.UID) ||
-			namespace.Annotations[cetiadmin.MaintenanceRequestID] == "" || !slices.Contains(requests, namespace.Annotations[cetiadmin.MaintenanceRequestID]) {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStartupFenceUnconfirmed", nil)
-		}
-		// The startup block stays until the suspension holds: no workload of
-		// the namespace may still request replicas or run.
-		if stopped, err := r.stopWithdrawnWorkloads(ctx, current, namespace.Name); err != nil || !stopped {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", err)
-		}
+	marked := slices.ContainsFunc(markers, func(marker string) bool { return namespace.Annotations[marker] != "" })
+	// Only this Agent's markers of these requests are removed.
+	if marked && (namespace.Annotations[cetiadmin.MaintenanceAgentName] != current.Name || namespace.Annotations[cetiadmin.MaintenanceAgentUID] != string(current.UID) ||
+		namespace.Annotations[cetiadmin.MaintenanceRequestID] == "" || !slices.Contains(requests, namespace.Annotations[cetiadmin.MaintenanceRequestID])) {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceStartupFenceUnconfirmed", nil)
+	}
+	// The startup markers, and the status that keeps the ordinary
+	// reconciliation away, stay until the suspension holds: no writer of the
+	// namespace may still request or run compute.
+	if stopped, err := r.stopWithdrawnWorkloads(ctx, current, namespace.Name); err != nil || !stopped {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", err)
+	}
+	if marked {
 		before := namespace.DeepCopy()
 		for _, marker := range markers {
 			delete(namespace.Annotations, marker)
@@ -763,9 +772,9 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 
 // stopWithdrawnWorkloads sets the replicas of the Agent's StatefulSets and
 // Deployments in the namespace to zero, as its suspension does, and reports
-// whether every workload there requests zero replicas and no compute runs. A
-// pass that changes replicas reports false, so that the next pass confirms
-// them with a fresh read.
+// whether the existing stopped-writer checks hold: no workload, ReplicaSet,
+// Job, or CronJob there requests or runs compute. A pass that changes replicas
+// reports false, so that the next pass confirms them with a fresh read.
 func (r *AgentReconciler) stopWithdrawnWorkloads(ctx context.Context, agent *api.Agent, namespace string) (bool, error) {
 	sets, deployments := &appsv1.StatefulSetList{}, &appsv1.DeploymentList{}
 	for _, list := range []client.ObjectList{sets, deployments} {
@@ -810,7 +819,7 @@ func (r *AgentReconciler) stopWithdrawnWorkloads(ctx context.Context, agent *api
 	if changed {
 		return false, nil
 	}
-	return maintenanceComputeStopped(ctx, r.customReader(), namespace)
+	return maintenanceWritersStopped(ctx, r.customReader(), namespace)
 }
 
 func maintenanceReleaseSettled(rel *release.Release, target cetiadmin.TargetIdentity) bool {
