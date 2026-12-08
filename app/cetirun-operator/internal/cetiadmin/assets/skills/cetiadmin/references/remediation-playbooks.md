@@ -136,6 +136,19 @@ Do not read every Secret by prefix. Use the maintenance handoff. If the target
 needs a known-good Chart or image, put it in the Agent intent of the request
 (step 2). The Operator remains the chart writer.
 
+Before you request the handoff for a `pending-upgrade` or `pending-rollback`
+revision, compare its manifest and hooks with those of the last deployed
+revision locally, with `helm get manifest --revision` and
+`helm get hooks --revision`. The Operator's restoration must match both
+revisions. Between them it accepts only changes of a workload's Pod template,
+except its volumes, ServiceAccount, pull Secrets, security settings, and
+container mounts, privileges, and credential references; of replicas and
+rollout settings; of ConfigMap data; and of Service ports. If the revisions
+differ in anything else, for example a claim template, a selector, the set of
+objects or hooks, or the Istio `Sidecar`, do not request a handoff, because the
+Agent would stay suspended without reaching `Released`. Report the difference
+to an administrator instead.
+
 Within matching `Held`, use the shipped
 `/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration for the
 latest revision when it is `pending-install`, `pending-upgrade`, or
@@ -144,10 +157,12 @@ UID/RV, fixed Helm 3.22 encoding, pending status, a finished history, and the
 ended old operation, then mark both label and encoded status `failed`. Before a
 `pending-install` revision, every revision must be `failed`. Before a
 `pending-upgrade` or `pending-rollback` revision, no other revision may be
-pending. The helper preserves values and history and never fabricates
-`deployed`. Save the original object only as a private, sensitive recovery
-artifact through that helper's supported interface. Then clear the request,
-and the Operator's restoration applies the release.
+pending, and the history must be contiguous, except for a deployed revision
+that Helm kept when it pruned the failed revisions after it. The helper
+preserves values and history and never fabricates `deployed`. Save the original
+object only as a private, sensitive recovery artifact through that helper's
+supported interface. Then clear the request, and the Operator's restoration
+applies the release.
 
 The helper is supplied by the runtime integration, not by this Markdown skill.
 Read its shipped `--help` for finalized flags and supported input files. Do not
@@ -335,7 +350,7 @@ as degraded with that reason, and list the missing logs separately.
 | CrashLoopBackOff | Diagnose; one eligible ordinary-target restart | Persistent failure, config decision, unknown source, protected target |
 | OOMKilled | Diagnose; eligible restart | More than 3 in 1 hour or any limit change |
 | ImagePullBackOff | Read image and Events | Image or registry repair |
-| pending-upgrade or pending-rollback | Held, fixed-format status repair without history deletion, then Operator restoration | Unknown writer, conflict, unsupported history, or no compatible helper |
+| pending-upgrade or pending-rollback | Held, fixed-format status repair without history deletion, then Operator restoration | Unknown writer, conflict, unsupported history, a change that the restoration cannot match, or no compatible helper |
 | pending-install | Held, fixed-format status repair without history deletion, then Operator restoration | No compatible helper or uncertain preconditions |
 | failed release | Inspect and report | Recovery decision outside the stuck-release branch |
 | Standard route drift | Recover through Operator intent/reconciliation | Nonstandard routing or infrastructure fault |
