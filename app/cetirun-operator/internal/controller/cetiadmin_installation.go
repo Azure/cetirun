@@ -991,8 +991,13 @@ func (r *CetiAdminReconciler) deactivate(ctx context.Context, checkpoint *corev1
 	if err != nil || !stopped || revokeErr != nil {
 		return false, errors.Join(saveErr, revokeErr, err)
 	}
-	if err := cetiadmin.CheckMaintenanceResolved(ctx, r.reader()); err != nil {
-		return false, errors.Join(saveErr, err)
+	// Only a disable waits for the Helm maintenance handoffs of other Agents.
+	// A configuration change or an owner pause stops CetiAdmin for a while, and
+	// an unresolved handoff of another Agent must not keep it stopped.
+	if reason == "Disabled" {
+		if err := cetiadmin.CheckMaintenanceResolved(ctx, r.reader()); err != nil {
+			return false, errors.Join(saveErr, err)
+		}
 	}
 	state.Phase = cetiadmin.PhaseDisabled
 	current, readErr := r.checkpointObject(ctx, state)
