@@ -156,10 +156,12 @@ when the helper is absent, incompatible, or cannot prove its preconditions.
 Finish with the handoff's Reapplying, Released, and separate resume checks.
 
 If the request stays `Blocked` with `MaintenanceWriterUnconfirmed`, the Operator
-cannot confirm that the writer of the pending revision has ended, for example
-after an Operator restart during an upgrade. Such a handoff cannot reach
-`Held`. Report it to an administrator; do not run Helm writes outside the
-handoff.
+cannot yet confirm that the writer of the pending revision has ended, for
+example after an Operator restart during an upgrade. The Operator treats a
+pending revision as abandoned 30 minutes after its operation started, and the
+handoff then reaches `Held`. An ordinary upgrade of the Agent also recovers
+such a revision by itself. Do not run Helm writes outside the handoff; report a
+request that stays `Blocked` longer to an administrator.
 
 ## Release failed
 
