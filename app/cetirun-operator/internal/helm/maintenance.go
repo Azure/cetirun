@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -270,9 +271,7 @@ func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, nam
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
 		return errors.Join(ErrMaintenanceNotSubmitted, err)
 	}
-	if guard == nil || expectedRevision < 1 || prepared == nil || prepared.chart == nil || prepared.namespace != namespace ||
-		prepared.releaseName != name || !sameJSON(prepared.Values["replicaCount"], 0) ||
-		prepared.sandboxBundle != nil || prepared.sandboxReconcile != nil || prepared.Values["sandboxWorkload"] != nil {
+	if guard == nil || !maintenancePreparationBound(namespace, name, prepared, expectedRevision) {
 		return errors.Join(ErrMaintenanceNotSubmitted, configurationError(fmt.Errorf("maintenance requires a bound ordinary zero-replica preparation, a positive revision and a guard")))
 	}
 	// The write holds the writer lock of the release, and the revision that it
@@ -298,6 +297,123 @@ func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, nam
 		return cfg, nil
 	})
 	return mode.result(err)
+}
+
+func maintenancePreparationBound(namespace, name string, prepared *PreparedRelease, revision int) bool {
+	return revision >= 1 && prepared != nil && prepared.chart != nil && prepared.namespace == namespace && prepared.releaseName == name &&
+		sameJSON(prepared.Values["replicaCount"], 0) && prepared.sandboxBundle == nil && prepared.sandboxReconcile == nil && prepared.Values["sandboxWorkload"] == nil
+}
+
+var errMaintenancePreflightWrite = errors.New("the maintenance preflight writes nothing")
+
+// MaintenancePreflight checks before a handoff reaches Held, while its request
+// can still be withdrawn, that the restoration can apply the prepared stopped
+// release later. It runs the planning and the checks of
+// InstallOrUpgradeMaintenance against the held revision, which it reads as the
+// failed revision that the repair of a pending revision leaves. It writes
+// nothing.
+func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) error {
+	return maintenancePreflight(ctx, namespace, name, prepared, heldRevision, func(ctx context.Context, namespace string) (*action.Configuration, error) {
+		return maintenanceActionConfig(ctx, namespace, func(context.Context) error { return errMaintenancePreflightWrite })
+	})
+}
+
+func maintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int,
+	configure func(context.Context, string) (*action.Configuration, error),
+) error {
+	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
+		return err
+	}
+	if !maintenancePreparationBound(namespace, name, prepared, heldRevision) {
+		return configurationError(fmt.Errorf("the maintenance preflight requires a bound ordinary zero-replica preparation and a held revision"))
+	}
+	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
+	defer cancel()
+	cfg, err := configure(ctx, namespace)
+	if err != nil {
+		return err
+	}
+	planned := heldRevisionView(cfg, heldRevision)
+	copy := *prepared
+	mode := &maintenanceMode{ctx: ctx, guard: func(context.Context) error { return nil }, source: prepared, input: prepared.inputDigest(),
+		namespace: namespace, name: name, revision: heldRevision}
+	_, err = mode.prepare(planned, &copy)
+	return err
+}
+
+// heldRevisionView reads a pending held revision as the failed revision that
+// its status-only repair leaves, and writes nothing.
+func heldRevisionView(cfg *action.Configuration, heldRevision int) *action.Configuration {
+	view := *cfg
+	view.Releases = storage.Init(&repairedHeldRevision{Driver: cfg.Releases.Driver, revision: heldRevision})
+	return &view
+}
+
+type repairedHeldRevision struct {
+	driver.Driver
+	revision int
+}
+
+func (d *repairedHeldRevision) repaired(rel *release.Release) *release.Release {
+	if rel == nil || rel.Version != d.revision || rel.Info == nil || !rel.Info.Status.IsPending() {
+		return rel
+	}
+	failed, info := *rel, *rel.Info
+	info.Status = release.StatusFailed
+	failed.Info = &info
+	return &failed
+}
+
+func (d *repairedHeldRevision) Get(key string) (*release.Release, error) {
+	rel, err := d.Driver.Get(key)
+	return d.repaired(rel), err
+}
+
+func (d *repairedHeldRevision) List(filter func(*release.Release) bool) ([]*release.Release, error) {
+	all, err := d.Driver.List(func(*release.Release) bool { return true })
+	if err != nil {
+		return nil, err
+	}
+	var result []*release.Release
+	for _, rel := range all {
+		if rel = d.repaired(rel); filter(rel) {
+			result = append(result, rel)
+		}
+	}
+	return result, nil
+}
+
+// Query filters by the status of the view, not the stored status label.
+func (d *repairedHeldRevision) Query(selector map[string]string) ([]*release.Release, error) {
+	status, filtered := selector["status"]
+	query := maps.Clone(selector)
+	delete(query, "status")
+	records, err := d.Driver.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	var result []*release.Release
+	for _, rel := range records {
+		if rel = d.repaired(rel); !filtered || (rel.Info != nil && string(rel.Info.Status) == status) {
+			result = append(result, rel)
+		}
+	}
+	if len(result) == 0 {
+		return nil, driver.ErrReleaseNotFound
+	}
+	return result, nil
+}
+
+func (d *repairedHeldRevision) Create(string, *release.Release) error {
+	return errMaintenancePreflightWrite
+}
+
+func (d *repairedHeldRevision) Update(string, *release.Release) error {
+	return errMaintenancePreflightWrite
+}
+
+func (d *repairedHeldRevision) Delete(string) (*release.Release, error) {
+	return nil, errMaintenancePreflightWrite
 }
 
 type maintenanceMode struct {

@@ -253,6 +253,10 @@ func (h *restorationAPIHelm) Prepare(namespace string, values map[string]any, ve
 	return &helm.PreparedRelease{Values: values, ChartVersion: version}, nil
 }
 
+func (h *restorationAPIHelm) PrepareHeld(namespace string, values map[string]any, version string, _ int) (*helm.PreparedRelease, error) {
+	return h.Prepare(namespace, values, version)
+}
+
 func (h *restorationAPIHelm) MaintenanceQuiescent(context.Context, string, string) error { return nil }
 
 func (h *restorationAPIHelm) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {

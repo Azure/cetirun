@@ -145,27 +145,20 @@ Do not read every Secret by prefix. Use the maintenance handoff. The Operator
 remains the chart writer.
 
 The Operator's restoration renders the current Agent intent with zero replicas
-and must match both the pending revision and the last deployed one. CetiAdmin
-cannot render that release, so before you request the handoff for a
-`pending-upgrade` or `pending-rollback` revision, confirm all of these:
+and must match both the pending revision and the last deployed one. Keep the
+Agent intent in the request; do not put another image or Chart in it. The hook
+Job of the Agent chart runs the Agent image, and the restoration cannot change
+hooks. A recovery that needs another image or Chart is a planned change; report
+it.
 
-- The request keeps the Agent intent. Do not put another image or Chart in it:
-  the hook Job of the Agent chart runs the Agent image, and the restoration
-  cannot change hooks. A recovery that needs another image or Chart is a
-  planned change; report it.
-- The Agent's `status.observedGeneration` equals its `metadata.generation`, so
-  that its intent is the one that the Operator last applied.
-- The manifests and hooks of the pending revision and the last deployed one,
-  read locally with `helm get manifest --revision` and
-  `helm get hooks --revision`, differ only in what the restoration accepts:
-  changes of a workload's Pod template, except its volumes, ServiceAccount,
-  pull Secrets, security settings, and container mounts, privileges, and
-  credential references; of replicas and rollout settings; of ConfigMap data;
-  and of Service ports.
-
-If one of them does not hold, for example after a change of a claim template,
-a selector, the set of objects or hooks, or the Istio `Sidecar`, do not request
-a handoff: the Agent would stay suspended without reaching `Released`. The
+Before it grants `Held`, the Operator prepares that stopped release from the
+current Agent intent and platform settings, plans it against the held revision
+as the restoration will once that revision is marked `failed`, and runs the
+checks of the restoration: the objects and hooks of the release, the fields
+that it may change, and the live objects that it binds. If the restoration
+could not release the handoff, the request stays `Blocked` before `Held`, for
+example with `MaintenanceRestorationIncompatible`, `MaintenanceManifestUnbound`,
+or `MaintenanceConfigurationUnavailable`. Withdraw it as described above. The
 Operator marks a pending revision `failed` in the next ordinary upgrade of the
 Agent once the Operator Pod that wrote it has ended. Report anything else to an
 administrator.

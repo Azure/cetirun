@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -827,6 +828,138 @@ func TestMaintenanceCustomUsesItsExistingSealedActionPreparation(t *testing.T) {
 	current, _ := cfg.Releases.Last(maintenanceReleaseName)
 	if current.Version != 2 || current.Info.Status != release.StatusDeployed {
 		t.Fatal("Custom maintenance was not recorded")
+	}
+}
+
+func maintenancePendingHeldRevision(t *testing.T, cfg *action.Configuration) {
+	t.Helper()
+	first, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := sandboxReleaseCopy(first)
+	held.Version, held.Info.Status = first.Version+1, release.StatusPendingUpgrade
+	if err := cfg.Releases.Create(held); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMaintenancePreflightPlansTheRepairedHeldRevision(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		change     func(*PreparedRelease)
+		revision   int
+		compatible bool
+	}{
+		{"the stopped release", nil, 2, true},
+		{"another hook", func(p *PreparedRelease) { p.Values["hookVersion"] = "2" }, 2, false},
+		{"another ServiceAccount", func(p *PreparedRelease) { p.Values["account"] = "another" }, 2, false},
+		{"another permission", func(p *PreparedRelease) { p.Values["permission"] = "list" }, 2, false},
+		{"a running workload", func(p *PreparedRelease) { p.Values["replicaCount"] = 1 }, 2, false},
+		{"another revision", nil, 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, store := maintenanceFixture(t, true)
+			maintenancePendingHeldRevision(t, cfg)
+			kube.writes, store.writes = nil, 0
+			if test.change != nil {
+				test.change(p)
+			}
+			err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, test.revision,
+				func(context.Context, string) (*action.Configuration, error) { return cfg, nil })
+			if (err == nil) != test.compatible {
+				t.Fatalf("preflight error %v, want compatible %t", err, test.compatible)
+			}
+			held, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+			if err != nil || held.Info.Status != release.StatusPendingUpgrade || store.writes != 0 || len(kube.writes) != 0 || kube.deletes != 0 || kube.hooks != 0 {
+				t.Fatal("the preflight wrote to the release or its objects", err)
+			}
+			if p.maintenance != nil || len(p.manifest) != 0 {
+				t.Fatal("the preflight changed the caller's prepared release")
+			}
+		})
+	}
+}
+
+func TestHeldRevisionViewReadsThePendingRevisionAsFailed(t *testing.T) {
+	_, cfg, _, store := maintenanceFixture(t, false)
+	maintenancePendingHeldRevision(t, cfg)
+	store.writes = 0
+	view := heldRevisionView(cfg, 2).Releases
+	statuses := func(status string) []int {
+		t.Helper()
+		selector := map[string]string{"name": maintenanceReleaseName, "owner": "helm"}
+		if status != "" {
+			selector["status"] = status
+		}
+		records, err := view.Driver.Query(selector)
+		if err != nil && !errors.Is(err, driver.ErrReleaseNotFound) {
+			t.Fatal(err)
+		}
+		var versions []int
+		for _, rel := range records {
+			versions = append(versions, rel.Version)
+		}
+		slices.Sort(versions)
+		return versions
+	}
+	if got := statuses("failed"); !slices.Equal(got, []int{2}) {
+		t.Fatalf("failed revisions %v", got)
+	}
+	if got := statuses("pending-upgrade"); len(got) != 0 {
+		t.Fatalf("pending revisions %v", got)
+	}
+	if got := statuses("deployed"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("deployed revisions %v", got)
+	}
+	last, err := view.Last(maintenanceReleaseName)
+	if err != nil || last.Version != 2 || last.Info.Status != release.StatusFailed {
+		t.Fatal("the view does not read the held revision as failed", err)
+	}
+	if view.Update(last) == nil || view.Create(last) == nil {
+		t.Fatal("the view of the held revision accepted a write")
+	}
+	stored, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+	if err != nil || stored.Info.Status != release.StatusPendingUpgrade || store.writes != 0 {
+		t.Fatal("the view changed the stored revision", err)
+	}
+}
+
+func TestMaintenanceCustomPreparationReadsTheHeldRevisionAsRepaired(t *testing.T) {
+	cfg, kube, _ := sandboxActionConfig()
+	cfg.KubeClient = &maintenanceNamespaceKube{sandboxActionKube: kube}
+	input := customInput(8080)
+	first, err := prepareChart(testChart(t), input, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.prepareCustomAction(cfg, maintenanceNamespace, maintenanceReleaseName); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.installOrUpgradeCustom(cfg, maintenanceNamespace, maintenanceReleaseName); err != nil {
+		t.Fatal(err)
+	}
+	maintenancePendingHeldRevision(t, cfg)
+	input["replicaCount"] = 0
+	next, err := prepareChart(testChart(t), input, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.prepareCustomAction(cfg, maintenanceNamespace, maintenanceReleaseName); !errors.Is(err, ErrReleaseOperationPending) {
+		t.Fatalf("a Custom preparation accepted a pending revision: %v", err)
+	}
+	if err := next.prepareCustomAction(heldRevisionView(cfg, 2), maintenanceNamespace, maintenanceReleaseName); err != nil || next.actionRevision != 3 {
+		t.Fatalf("the Custom preparation did not plan the revision after the held one: %v, revision %d", err, next.actionRevision)
+	}
+	next.namespace, next.apiValidated = maintenanceNamespace, true
+	kube.writes = nil
+	if err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, next, 2,
+		func(context.Context, string) (*action.Configuration, error) { return cfg, nil }); err != nil {
+		t.Fatal(err)
+	}
+	held, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+	if err != nil || held.Info.Status != release.StatusPendingUpgrade || len(kube.writes) != 0 {
+		t.Fatal("the preflight wrote to the release or its objects", err)
 	}
 }
 

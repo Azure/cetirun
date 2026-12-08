@@ -260,6 +260,21 @@ func (c *Client) InspectChart(ctx context.Context, version string) (*ChartValues
 
 // Prepare loads the selected chart and builds its native Agent configuration.
 func (c *Client) Prepare(namespace string, values map[string]any, chartVersion string) (*PreparedRelease, error) {
+	return c.prepare(namespace, values, chartVersion, 0)
+}
+
+// PrepareHeld prepares the release that the restoration of a handoff applies
+// once the held revision is no longer pending. The action preflight of a
+// Custom release reads a pending held revision as the failed revision that its
+// repair leaves.
+func (c *Client) PrepareHeld(namespace string, values map[string]any, chartVersion string, heldRevision int) (*PreparedRelease, error) {
+	if heldRevision < 1 {
+		return nil, fmt.Errorf("a held preparation requires the held revision")
+	}
+	return c.prepare(namespace, values, chartVersion, heldRevision)
+}
+
+func (c *Client) prepare(namespace string, values map[string]any, chartVersion string, heldRevision int) (*PreparedRelease, error) {
 	cfg, err := actionConfig(namespace)
 	if err != nil {
 		return nil, err
@@ -275,6 +290,9 @@ func (c *Client) Prepare(namespace string, values map[string]any, chartVersion s
 	}
 	prepared.namespace = namespace
 	if prepared.custom {
+		if heldRevision > 0 {
+			cfg = heldRevisionView(cfg, heldRevision)
+		}
 		if err := prepared.prepareCustomAction(cfg, namespace, prepared.releaseName); err != nil {
 			return nil, err
 		}

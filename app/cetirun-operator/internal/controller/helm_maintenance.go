@@ -683,12 +683,20 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceManifestUnbound", err)
 		}
 		record.Restoration = restoration
+		// The restoration reads the held revision back as this handoff binds
+		// it. Check that now, while the request can still be withdrawn.
+		if err := r.maintenanceRestorationManifest(ctx, current, rel, record); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceManifestUnbound", err)
+		}
 		if err := maintenanceHooksStopped(ctx, r.customReader(), rel, record.Target); err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceHookUnconfirmed", err)
 		}
 		stopped, err := maintenanceWritersStopped(ctx, r.customReader(), target.Namespace.Name)
 		if err != nil || !stopped {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWriterUnconfirmed", err)
+		}
+		if reason, err := r.maintenanceRestorationPlan(ctx, current, record, rel.Version); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, reason, err)
 		}
 		if err := r.maintenanceGuard(ctx, current, record); err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceIntentChanged", err)
@@ -1544,6 +1552,42 @@ func (r *AgentReconciler) maintenanceGateway(ctx context.Context, agent *api.Age
 }
 
 func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {
+	return r.prepareHelmMaintenanceWith(ctx, agent, record, r.HelmClient.Prepare)
+}
+
+// helmMaintenancePlanner plans the restoration of a handoff before Held.
+type helmMaintenancePlanner interface {
+	PrepareHeld(string, map[string]any, string, int) (*helm.PreparedRelease, error)
+	MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) error
+}
+
+// maintenanceRestorationPlan prepares, before Held, the stopped release that
+// the restoration applies once the request is cleared, and plans it against
+// the held revision with the checks of the restoration. A handoff that the
+// restoration could not release stays Blocked while its request can still be
+// withdrawn. It returns the reason of such a block.
+func (r *AgentReconciler) maintenanceRestorationPlan(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, revision int) (string, error) {
+	planner, ok := r.HelmClient.(helmMaintenancePlanner)
+	if !ok {
+		return "MaintenanceRestorationUnplanned", fmt.Errorf("Helm maintenance cannot plan its restoration")
+	}
+	released := agent.DeepCopy()
+	released.Spec.Helm.Maintenance, released.Generation = nil, agent.Generation+1
+	prepared, err := r.prepareHelmMaintenanceWith(ctx, released, record, func(namespace string, values map[string]any, version string) (*helm.PreparedRelease, error) {
+		return planner.PrepareHeld(namespace, values, version, revision)
+	})
+	if err != nil {
+		return "MaintenanceConfigurationUnavailable", err
+	}
+	if err := planner.MaintenancePreflight(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, revision); err != nil {
+		return "MaintenanceRestorationIncompatible", err
+	}
+	return "", nil
+}
+
+func (r *AgentReconciler) prepareHelmMaintenanceWith(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord,
+	prepare func(string, map[string]any, string) (*helm.PreparedRelease, error),
+) (*helm.PreparedRelease, error) {
 	if !agent.Spec.Suspended || agent.Spec.Helm.Maintenance != nil || agent.Spec.Agent.Image == nil || agent.Spec.Helm.Version == "" {
 		return nil, fmt.Errorf("maintenance reapplication requires suspended, paired Agent runtime pins")
 	}
@@ -1575,7 +1619,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")
 	}
 	if agent.Spec.Agent.Type == api.AgentTypeCustom {
-		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record)
+		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record, prepare)
 	}
 	values, err := buildHelmValuesWithAgentIdentity(agent, team, r.DomainSuffix, r.SkillsStorageAccount, r.CetiRunHelmValues, r.ChartRegistry, r.DefaultModel, AgentIdentityHelmConfig{
 		Enabled: r.AgentIdentityEnabled, BrokerURL: r.AgentIdentityBrokerURL, ConnectionsMCPURL: r.ConnectionsMCPURL,
@@ -1639,7 +1683,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 		}
 		values["podAnnotations"] = deepMerge(values["podAnnotations"], map[string]any{"cetirun.microsoft.com/connections-ca-hash": hash})
 	}
-	prepared, err := r.HelmClient.Prepare(record.Target.Namespace.Name, values, agent.Spec.Helm.Version)
+	prepared, err := prepare(record.Target.Namespace.Name, values, agent.Spec.Helm.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -1659,7 +1703,9 @@ func maintenanceNativeAuthSecret(secret *corev1.Secret, agent *api.Agent, releas
 		secret.Labels["app.kubernetes.io/managed-by"] == "cetirun-operator" && secret.Labels["app.kubernetes.io/instance"] == agent.Spec.User.Alias
 }
 
-func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {
+func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord,
+	prepare func(string, map[string]any, string) (*helm.PreparedRelease, error),
+) (*helm.PreparedRelease, error) {
 	provider, ok := r.CustomBindings.(*KubernetesCustomBindings)
 	if !ok || provider == nil {
 		return nil, fmt.Errorf("maintenance requires the ordinary Custom capability owner")
@@ -1792,7 +1838,7 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 	values["agentRequest"].(map[string]any)["releaseName"] = record.Target.Release
 	values["customBindings"], values["memoryOptions"] = bindings, r.memoryOptions()
 	values["fullnameOverride"], values["replicaCount"] = instanceServiceName(agent.Name), 0
-	prepared, err := r.HelmClient.Prepare(namespace.Name, values, agent.Spec.Helm.Version)
+	prepared, err := prepare(namespace.Name, values, agent.Spec.Helm.Version)
 	if err != nil {
 		return nil, err
 	}
