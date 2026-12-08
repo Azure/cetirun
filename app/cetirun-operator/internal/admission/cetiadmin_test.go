@@ -664,7 +664,7 @@ func TestCetiAdminMaintenanceLetsADeletingAgentFinish(t *testing.T) {
 			{"remove finalizer", func(a *api.Agent) { a.Finalizers = nil }, true},
 			{"revoke exec binding", func(a *api.Agent) { a.Annotations = nil }, true},
 			{"change intent", func(a *api.Agent) { a.Spec.Model = "other" }, false},
-			{"end maintenance before Held", func(a *api.Agent) { a.Spec.Helm.Maintenance = nil }, false},
+			{"end maintenance and resume", func(a *api.Agent) { a.Spec.Helm.Maintenance, a.Spec.Suspended = nil, false }, false},
 		} {
 			t.Run(fmt.Sprintf("deleting=%t/%s", deleting, test.name), func(t *testing.T) {
 				next := old.DeepCopy()
