@@ -152,7 +152,8 @@ func TestNativeConfigAssetsUseRegisteredFunctions(t *testing.T) {
 func TestHermesReasoningFlagJoinsTheOverrideThatHermesTakes(t *testing.T) {
 	// Hermes takes the override of a model's exact name, else the first map of a name that differs in case only, and
 	// a _default only for a model without one. With the operator's functions, the flag joins that entry, and a new
-	// entry starts from the provider's _default, else the global one.
+	// entry starts from the provider's _default, else the global one, without its context_window: Hermes takes that
+	// of an entry over the Gateway's context window.
 	asset, err := os.ReadFile(filepath.Join("..", "..", "..", "cetirun-chart", "agents", "hermes", "config", "native.tpl"))
 	if err != nil {
 		t.Fatal(err)
@@ -160,9 +161,9 @@ func TestHermesReasoningFlagJoinsTheOverrideThatHermesTakes(t *testing.T) {
 	bindings := Bindings{
 		NativeSandbox: true, ReconciledSandbox: true, NoSignInHelper: true, ConfigTemplate: string(asset),
 		NativeConfig: map[string]any{"model_overrides": map[string]any{
-			"_default": map[string]any{"context_window": 4096},
+			"_default": map[string]any{"context_window": 4096, "model_family": "gateway"},
 			"custom": map[string]any{"Team-Model": map[string]any{"context_window": 8192},
-				"_default": map[string]any{"context_window": 16384}},
+				"_default": map[string]any{"context_window": 16384, "supports_tools": false}},
 			"cetirun-gateway": map[string]any{"OTHER": "ignored", "Other": map[string]any{"context_window": 2048}},
 		}},
 		Model: ModelBinding{
@@ -182,16 +183,16 @@ func TestHermesReasoningFlagJoinsTheOverrideThatHermesTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"_default": map[string]any{"context_window": float64(4096)},
+		"_default": map[string]any{"context_window": float64(4096), "model_family": "gateway"},
 		"custom": map[string]any{
-			"_default":   map[string]any{"context_window": float64(16384)},
+			"_default":   map[string]any{"context_window": float64(16384), "supports_tools": false},
 			"Team-Model": map[string]any{"context_window": float64(8192), "supports_reasoning": true},
-			"other":      map[string]any{"context_window": float64(16384), "supports_reasoning": false},
+			"other":      map[string]any{"supports_tools": false, "supports_reasoning": false},
 		},
 		"cetirun-gateway": map[string]any{
 			"OTHER":      "ignored",
 			"Other":      map[string]any{"context_window": float64(2048), "supports_reasoning": false},
-			"team-model": map[string]any{"context_window": float64(4096), "supports_reasoning": true},
+			"team-model": map[string]any{"model_family": "gateway", "supports_reasoning": true},
 		},
 	}
 	if got := config["model_overrides"]; !reflect.DeepEqual(got, want) {

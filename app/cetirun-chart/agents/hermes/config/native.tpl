@@ -49,7 +49,10 @@ Licensed under the MIT License.
    order; and the provider's _default, else the global one, only for a model
    without an entry, as these providers have no catalog. So the flag joins
    the entry that Hermes would take, and a new entry starts from that
-   _default. A range over a map visits its names in sorted order. */}}
+   _default, without its context_window: Hermes takes the context window
+   of an entry over the Gateway's, and that of a _default only where
+   nothing else gives one. A range over a map visits its names in sorted
+   order. */}}
 {{- $reasoningModels := dig "reasoningModels" (list) $gateway }}
 {{- $overrides := dig "model_overrides" (dict) $config }}
 {{- range $provider := list "custom" "cetirun-gateway" }}
@@ -80,6 +83,7 @@ Licensed under the MIT License.
 {{- $key = $id }}
 {{- if kindIs "map" $default }}
 {{- $override = deepCopy $default }}
+{{- $_ := unset $override "context_window" }}
 {{- end }}
 {{- end }}
 {{- $_ := set $override "supports_reasoning" (has .id $reasoningModels) }}

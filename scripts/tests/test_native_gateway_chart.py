@@ -884,29 +884,34 @@ class OpenClawGatewayProviderTests(unittest.TestCase):
     def test_hermes_keeps_the_overrides_that_it_would_take_for_each_model(self):
         # Second review of #752: Hermes takes the entry of a model's exact name, else of a name that differs in case
         # only, and the provider's _default, else the global one, only for a model without an entry. A new entry of
-        # the exact name with the flag alone hid Team-Model's context window, and the _default's settings.
+        # the exact name with the flag alone hid Team-Model's context window, and the _default's settings. Fourth
+        # review: a new entry that took the _default's context_window put it over the Gateway's context window, which
+        # Hermes takes over a _default's; a new entry takes the _default's other settings only.
         values = reasoning_values()
         values["agentType"] = "hermes"
-        values["aiGateway"]["models"].append({"id": "team-model", "name": "team-model"})
+        values["aiGateway"]["models"].append({"id": "team-model", "name": "team-model", "contextWindow": 8192})
         values["aiGateway"]["reasoningModels"].append("team-model")
         values.setdefault("hermes", {}).setdefault("config", {})["model_overrides"] = {
-            "_default": {"context_window": 4096, "supports_vision": True},
-            "custom": {"Team-Model": {"context_window": 8192}, "_default": {"context_window": 16384}},
+            "_default": {"context_window": 32768, "supports_vision": True},
+            "custom": {"Team-Model": {"context_window": 4096}, "_default": {"context_window": 16384,
+                                                                            "supports_tools": False}},
         }
         objects = render(RUNTIME_CHART, values)
-        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        config = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])
+        overrides = config["model_overrides"]
         self.assertEqual(overrides["custom"], {
-            "_default": {"context_window": 16384},
-            "Team-Model": {"context_window": 8192, "supports_reasoning": True},
-            "gpt-5.4-nano": {"context_window": 16384, "supports_reasoning": True},
-            "gpt-4.1-mini": {"context_window": 16384, "supports_reasoning": False},
+            "_default": {"context_window": 16384, "supports_tools": False},
+            "Team-Model": {"context_window": 4096, "supports_reasoning": True},
+            "gpt-5.4-nano": {"supports_tools": False, "supports_reasoning": True},
+            "gpt-4.1-mini": {"supports_tools": False, "supports_reasoning": False},
         })
         self.assertEqual(overrides["cetirun-gateway"], {
-            "team-model": {"context_window": 4096, "supports_vision": True, "supports_reasoning": True},
-            "gpt-5.4-nano": {"context_window": 4096, "supports_vision": True, "supports_reasoning": True},
-            "gpt-4.1-mini": {"context_window": 4096, "supports_vision": True, "supports_reasoning": False},
+            "team-model": {"supports_vision": True, "supports_reasoning": True},
+            "gpt-5.4-nano": {"supports_vision": True, "supports_reasoning": True},
+            "gpt-4.1-mini": {"supports_vision": True, "supports_reasoning": False},
         })
-        self.assertEqual(overrides["_default"], {"context_window": 4096, "supports_vision": True})
+        self.assertEqual(overrides["_default"], {"context_window": 32768, "supports_vision": True})
+        self.assertEqual(config["providers"]["cetirun-gateway"]["models"]["team-model"], {"context_length": 8192})
         # Of two names that differ in case only, Hermes takes the first in the file's order, which is sorted.
         values["hermes"]["config"]["model_overrides"] = {"custom": {"team-MODEL": {}, "Team-model": {"x": 1}}}
         objects = render(RUNTIME_CHART, values)
@@ -921,7 +926,7 @@ class OpenClawGatewayProviderTests(unittest.TestCase):
         objects = render(RUNTIME_CHART, values)
         overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
         self.assertEqual(overrides["custom"]["_default"], {"context_window": 16384})
-        self.assertEqual(overrides["custom"]["_DEFAULT"], {"context_window": 16384, "supports_reasoning": False})
+        self.assertEqual(overrides["custom"]["_DEFAULT"], {"supports_reasoning": False})
 
 
 def reasoning_values():
