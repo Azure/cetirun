@@ -54,6 +54,24 @@ func (c *Client) CurrentRelease(ctx context.Context, namespace, name string) (*r
 	return history[0], nil
 }
 
+// MaintenanceHistoryRoom fails when the release keeps as many revisions as a
+// handoff reads back. The reapply that releases a handoff adds one revision
+// and prunes none, so a handoff needs room for it before it starts.
+func (c *Client) MaintenanceHistoryRoom(ctx context.Context, namespace, name string) error {
+	history, err := c.ReleaseHistory(ctx, namespace, name, maintenanceHistoryLimit)
+	if err != nil {
+		return err
+	}
+	return maintenanceHistoryRoom(history)
+}
+
+func maintenanceHistoryRoom(history []*release.Release) error {
+	if len(history) >= maintenanceHistoryLimit {
+		return fmt.Errorf("Helm history keeps %d revisions and has no room for the reapply of a handoff", len(history))
+	}
+	return nil
+}
+
 // ReleaseHistory returns newest first, with at most limit entries. Inspection
 // fails rather than truncating an unknown inventory beyond 100 stored revisions.
 func (c *Client) ReleaseHistory(ctx context.Context, namespace, name string, limit int) ([]*release.Release, error) {

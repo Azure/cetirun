@@ -50,6 +50,7 @@ type maintenanceTestHelm struct {
 	lostReply     bool
 	readErr       error
 	quiescenceErr error
+	historyFull   bool
 	appliedValues map[string]any
 	created       []cetiadmin.ManagedResource
 }
@@ -82,6 +83,13 @@ func (h *maintenanceTestHelm) CurrentRelease(context.Context, string, string) (*
 
 func (h *maintenanceTestHelm) MaintenanceQuiescent(context.Context, string, string) error {
 	return h.quiescenceErr
+}
+
+func (h *maintenanceTestHelm) MaintenanceHistoryRoom(context.Context, string, string) error {
+	if h.historyFull {
+		return errors.New("synthetic full Helm history")
+	}
+	return nil
 }
 
 func (h *maintenanceTestHelm) render(prepared *helm.PreparedRelease, revision int) *release.Release {
@@ -1392,6 +1400,10 @@ func (h maintenanceStorageOnly) CurrentRelease(ctx context.Context, namespace, n
 	return h.backend.CurrentRelease(ctx, namespace, name)
 }
 
+func (h maintenanceStorageOnly) MaintenanceHistoryRoom(ctx context.Context, namespace, name string) error {
+	return h.backend.MaintenanceHistoryRoom(ctx, namespace, name)
+}
+
 func (h maintenanceStorageOnly) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {
 	return h.backend.InstallOrUpgradeMaintenance(ctx, namespace, name, prepared, revision, guard)
 }
@@ -1476,6 +1488,54 @@ func TestHelmMaintenanceNewRequestWhileUserRemainsSuspended(t *testing.T) {
 	if !f.marked() || f.h.applies != 1 || !f.agentCurrent().Spec.Suspended || f.agentCurrent().Status.HelmMaintenance.RequestID != "maintenance-request-two" {
 		t.Fatal("a fresh handoff lost the user's pause or resumed between requests")
 	}
+}
+
+func TestHelmMaintenanceNeedsHistoryRoomForItsRelease(t *testing.T) {
+	t.Run("a new request keeps the Released record", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		_, released, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+		if err != nil || released == nil {
+			t.Fatal("no Released record", err)
+		}
+		f.h.historyFull = true
+		f.updateAgent(func(a *api.Agent) {
+			a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: 2}
+		})
+		for range 3 {
+			handled, _ := f.runMaintenance()
+			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceHistoryFull" ||
+				err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseReleased || record.Request != released.Request {
+				t.Fatalf("a request without history room replaced the Released record: status %+v, record %+v %v", status, record, err)
+			}
+			f.observeStopped()
+		}
+		f.h.historyFull = false
+		f.reach(api.HelmMaintenancePhaseHeld)
+	})
+	t.Run("the grant checks the room again", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		if _, err := f.runMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseRequested {
+			t.Fatal("the request did not record itself", err)
+		}
+		f.h.historyFull = true
+		for range 4 {
+			_, _ = f.runMaintenance()
+			if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Phase == api.HelmMaintenancePhaseHeld {
+				t.Fatal("a handoff without room for its release reached Held")
+			}
+			f.observeStopped()
+		}
+		if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceHistoryFull" {
+			t.Fatalf("the grant did not report the full history: %+v", status)
+		}
+	})
 }
 
 func TestHelmMaintenanceRejectsRequestAndConfigurationChanges(t *testing.T) {
