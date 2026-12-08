@@ -2444,19 +2444,29 @@ these actions:
   The guard also judges the effort that LiteLLM sends. On Chat Completions,
   LiteLLM rounds `reasoning_effort` to the levels in
   `model_info.reasoning_effort_levels`, and sends no effort for `default`. Then
-  the model reasons at its default effort.
+  the model reasons at its default effort. The guard uses the effort that is
+  left after LiteLLM's own removals. `additional_drop_params` that list
+  `reasoning_effort` remove the effort, and with `drop_params` LiteLLM drops a
+  level that its rules refuse. The model then reasons at the default effort
+  that the price table states for it, for example `none` for `gpt-5.1`.
 
   On the Responses API, LiteLLM's mapper of that API decides, and the guard
   asks it for each call. The mapper judges the model by its name, also on
   Azure, and the `reasoning` object. Without this object, it judges
   `reasoning_effort`, which a deployment can also set in its `litellm_params`.
-  It refuses `temperature` other than 1 and `top_p` unless the effort resolves
-  to `none`, also when `allowed_openai_params` lists them. This also applies to
-  another LiteLLM proxy. LiteLLM sends a Responses API request through Chat
-  Completions when it has no such mapper for the provider, and when the
-  deployment sets `use_chat_completions_api: true` or its model starts with
-  `openai/chat_completions/`. The guard then judges that Chat Completions
-  request, with the rules of Chat Completions.
+  LiteLLM first removes what `additional_drop_params` list, also a field such as
+  `reasoning.effort`. The mapper refuses `temperature` other than 1 and `top_p`
+  unless the effort resolves to `none`, also when `allowed_openai_params` lists
+  them. With `drop_params`, LiteLLM drops them instead, and then sends those
+  that `allowed_openai_params` lists as the request gives them. The guard then
+  keeps these. This also applies to another LiteLLM proxy. LiteLLM sends a
+  Responses API request through Chat Completions when it has no such mapper for
+  the provider, and when the deployment sets `use_chat_completions_api: true`
+  or its model starts with `openai/chat_completions/`. The guard then judges
+  that Chat Completions request, with the rules of Chat Completions. LiteLLM
+  sends an Anthropic Messages API request to an OpenAI or Azure OpenAI
+  deployment through the Responses API or Chat Completions. The guard then
+  judges that request, not the Messages API request.
 - It removes `reasoning_effort: none` from a Chat Completions request to an
   Azure deployment of the GPT-5 or GPT-6 series. This applies when LiteLLM's
   price table does not mark the model of the deployment as one that takes this
@@ -2494,13 +2504,17 @@ these actions:
   level that it rounds the effort to. On the Responses API, OpenAI's own API
   still refuses the effort for a model that the price table says does not
   reason, also when `allowed_openai_params` allows it. LiteLLM's mapper refuses
-  it with a 400 before it calls the provider, so the guard removes it there. A
-  Responses API request that LiteLLM sends through Chat Completions keeps an
-  effort that the request allows. The AI Gateway logs a warning for each
-  request that it changes. An Azure deployment of a reasoning model under a name
-  of your own needs `base_model`, as [Reasoning models](#reasoning-models) tells.
-  Without it, the guard removes the effort, and the model reasons at its default
-  effort.
+  it with a 400 before it calls the provider, so the guard removes it there.
+  With `drop_params`, LiteLLM sends it, and the guard keeps it. On the Responses
+  API, LiteLLM sends one `reasoning` object: the request's, or else one with the
+  `reasoning_effort` of the request or the deployment. So the guard keeps both
+  parameters or removes both, and `reasoning` in `allowed_openai_params` keeps
+  them. A Responses API request that LiteLLM sends through Chat Completions
+  keeps an effort that the request allows. The AI Gateway logs a warning for
+  each request that it changes. An Azure deployment of a reasoning model under a
+  name of your own needs `base_model`, as [Reasoning models](#reasoning-models)
+  tells. Without it, the guard removes the effort, and the model reasons at its
+  default effort.
 - It lets a request fail over from the deployment that its key is kept on.
   Refer to [A key stays on its deployment](#a-key-stays-on-its-deployment).
 - It removes fields that Azure OpenAI refuses from the items of a Responses

@@ -223,12 +223,18 @@ Azure AI Foundry deployment of a model that OpenAI's catalogue lists through
 Azure, unless its api_base is Foundry's model inference endpoint. On Chat
 Completions: for Azure, the call's base_model, else the model; for OpenAI,
 Foundry and a Copilot route, the model; the effort rounded to the levels that
-the deployment declares. On the Responses API, LiteLLM's mapper of that API for
-the provider decides, by the name of the model and the reasoning object that
-LiteLLM sends; it refuses temperature and top_p, and the reasoning of a model
-that does not reason, also when the call allows them. A Responses API call that
-LiteLLM makes through Chat Completions (use_chat_completions_api, or a provider
-without that API) is judged as that call. Each change is logged.
+the deployment declares, without what the call's additional_drop_params remove,
+or the model's default effort for a level that LiteLLM drops with the call's
+drop_params. On the Responses API, LiteLLM's mapper of that API for the provider
+decides, by the name of the model and the reasoning object that LiteLLM sends
+after the call's additional_drop_params; it refuses temperature and top_p, and
+the reasoning of a model that does not reason, also when the call allows them,
+unless the call's drop_params have LiteLLM drop them and put back what the call
+allows. It sends the call's reasoning object, else its reasoning_effort, so the
+guard keeps or removes both. A Responses API call that LiteLLM makes through Chat
+Completions (use_chat_completions_api, or a provider without that API) is judged
+as that call, and so is a Messages API call that LiteLLM sends through the
+Responses API or Chat Completions. Each change is logged.
 
 The parameters that a deployment refuses are removed just before LiteLLM calls
 it, for each call, a retry or a fallback too, by that deployment alone: under a
@@ -410,6 +416,18 @@ RESPONSES_UTILS_MODULE = "litellm.responses.utils"
 # a Responses API call, and what responses_route answers for such a call.
 USE_CHAT_COMPLETIONS = "use_chat_completions_api"
 CHAT_COMPLETIONS = "chat_completions"
+# The parameters that a call has LiteLLM remove before it maps the call's
+# parameters (additional_drop_params): names, and paths into a parameter such
+# as reasoning.effort; and LiteLLM's module that deletes such a path
+# (delete_nested_value).
+ADDITIONAL_DROPS = "additional_drop_params"
+NESTED_PATHS_MODULE = "litellm.litellm_core_utils.dot_notation_indexing"
+# The call types of LiteLLM's Messages API, its module that tells to which API
+# it sends such a call (messages_target), and its answer for a call that it
+# sends through the Messages API itself.
+MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages", "anthropic_messages"))
+MESSAGES_DISPATCH_MODULE = "litellm.messages.dispatch"
+NATIVE_MESSAGES = "messages"
 # Where an auto router records its choice on a request, with its own name.
 ROUTING_DECISION = "routing_decision"
 ROUTER_NAME = "router_model_name"
@@ -1635,17 +1653,26 @@ def exercise_credentials_answer():
 def exercise_reasoning_rules():
     """Whether the guard finds LiteLLM's rules for the GPT-5 and GPT-6 series, for OpenAI, Azure and Azure AI Foundry,
     LiteLLM's resolution of the provider of a call and of its reasoning effort, its choice between the Responses API and
-    Chat Completions for a Responses API call, and its mapper of the Responses API, and they answer as LiteLLM's own
-    checks do. On Chat Completions, gpt-5 reasons, so it takes no sampling parameters, also on Foundry's model inference
-    endpoint, and on Azure it takes no reasoning effort of none; LiteLLM calls Foundry's deployment of gpt-4o on an Azure
-    OpenAI endpoint through Azure, whose rules judge the call's base_model; a deployment of gpt-4o that declares low and
-    high gets high for medium, which LiteLLM sends although the model does not reason, and a call that allows
-    reasoning_effort keeps it. On the Responses API, LiteLLM refuses top_p for gpt-5 while it reasons, and reasoning for
-    gpt-4o, also when the call allows them, judges an Azure deployment by its name, not its base_model, and makes the
-    call through Chat Completions when the deployment asks for that."""
+    Chat Completions for a Responses API call, its mapper of the Responses API and its final parameters there, its
+    removal of what a call names in additional_drop_params, and its choice of API for a Messages API call, and they
+    answer as LiteLLM's own checks do. On Chat Completions, gpt-5 reasons, so it takes no sampling parameters, also on
+    Foundry's model inference endpoint, and on Azure it takes no reasoning effort of none; LiteLLM calls Foundry's
+    deployment of gpt-4o on an Azure OpenAI endpoint through Azure, whose rules judge the call's base_model; a
+    deployment of gpt-4o that declares low and high gets high for medium, which LiteLLM sends although the model does
+    not reason, and a call that allows reasoning_effort keeps it. With drop_params, LiteLLM drops xhigh for gpt-5.1,
+    whose default effort is none, so temperature 0 goes on; when additional_drop_params remove gpt-5.5's effort of none,
+    the model reasons at its default effort, and temperature 0 goes. On the Responses API, LiteLLM refuses top_p for
+    gpt-5 while it reasons, and reasoning for gpt-4o, also when the call allows them, unless the call's drop_params have
+    LiteLLM drop them and put back those that the call allows; it sends a reasoning_effort in place of a removed
+    reasoning object, and reasoning to Azure's gpt-4.1; it judges an Azure deployment by its name, not its base_model,
+    and makes the call through Chat Completions when the deployment asks for that. It sends a Messages API call to
+    OpenAI's gpt-5 through another API, and to Anthropic as it is."""
     declared = {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"reasoning_effort_levels": ["low", "high"]}}
     named = {"litellm_params": {"model": f"azure/gpt-5-{EXERCISE_MODEL}", "base_model": "azure/gpt-4o"}}
     gpt5, gpt4o = {"litellm_params": {"model": "openai/gpt-5"}}, {"litellm_params": {"model": "openai/gpt-4o"}}
+    gpt51, gpt55 = {"litellm_params": {"model": "openai/gpt-5.1"}}, {"litellm_params": {"model": "openai/gpt-5.5"}}
+    azure41 = {"litellm_params": {"model": "azure/gpt-4.1", "api_base": EXERCISE_AZURE_OPENAI}}
+    sampled = {"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"], "reasoning": {"effort": "high"}}
 
     def foundry(model, api_base, base_model=None):
         params = {"model": f"azure_ai/{model}", "api_base": api_base}
@@ -1664,10 +1691,23 @@ def exercise_reasoning_rules():
             and strip_refused_reasoning({"reasoning_effort": "medium"}, declared) == []
             and strip_refused_reasoning({"reasoning_effort": "medium"}, gpt4o) == ["reasoning_effort"]
             and strip_refused_reasoning({"reasoning_effort": "low", ALLOWED_PARAMETERS: ["reasoning_effort"]}, gpt4o) == []
+            and [refused_sampling({"reasoning_effort": "xhigh", "temperature": 0, **drop}, gpt51)
+                 for drop in ({}, {"drop_params": True})] == [["temperature"], []]
+            and [refused_sampling({"reasoning_effort": "none", "temperature": 0, **drop}, gpt55)
+                 for drop in ({}, {ADDITIONAL_DROPS: ["reasoning_effort"]})] == [[], ["temperature"]]
             and strip_refused_reasoning({"reasoning": {"effort": "low"}, ALLOWED_PARAMETERS: ["reasoning"]}, gpt4o,
                                         responses=True) == ["reasoning"]
-            and refused_sampling({"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"],
-                                  "reasoning": {"effort": "high"}}, gpt5, responses=True) == ["temperature", "top_p"]
+            and strip_refused_reasoning({"reasoning": {"effort": "low"}, ALLOWED_PARAMETERS: ["reasoning"],
+                                         "drop_params": True}, gpt4o, responses=True) == []
+            and strip_refused_reasoning({"reasoning": {"summary": "auto"}, "reasoning_effort": "low",
+                                         ALLOWED_PARAMETERS: ["reasoning_effort"]}, gpt4o, responses=True)
+            == ["reasoning_effort", "reasoning"]
+            and strip_refused_reasoning({"reasoning_effort": "low", ALLOWED_PARAMETERS: ["reasoning"]}, azure41,
+                                        responses=True) == []
+            and refused_sampling(sampled, gpt5, responses=True) == ["temperature", "top_p"]
+            and refused_sampling({**sampled, "drop_params": True}, gpt5, responses=True) == ["temperature"]
+            and [refused_sampling({"reasoning": {"effort": "none"}, "temperature": 0, **drop}, gpt55, responses=True)
+                 for drop in ({}, {ADDITIONAL_DROPS: ["reasoning.effort"]})] == [[], ["temperature"]]
             and refused_sampling({"temperature": 0}, named) == []
             and refused_sampling({"temperature": 0}, named, responses=True) == ["temperature"]
             and isinstance(responses_route({}, gpt5), tuple)
@@ -1675,7 +1715,9 @@ def exercise_reasoning_rules():
             and responses_route({}, {"litellm_params": {"model": "openai/chat_completions/gpt-5"}}) == CHAT_COMPLETIONS
             and responses_dispatch(foundry("gpt-5", EXERCISE_AZURE_OPENAI)) == ("azure_ai/gpt-5", "azure")
             and responses_dispatch({"litellm_params": {**foundry("gpt-5", EXERCISE_AZURE_OPENAI)["litellm_params"],
-                                                       "custom_llm_provider": "azure_ai"}}) == ("gpt-5", "azure"))
+                                                       "custom_llm_provider": "azure_ai"}}) == ("gpt-5", "azure")
+            and messages_translated(gpt5)
+            and not messages_translated({"litellm_params": {"model": f"anthropic/{EXERCISE_MODEL}"}}))
 
 
 def exercise_call_changes():
@@ -1686,7 +1728,8 @@ def exercise_call_changes():
     with what the hook returned. With LiteLLM 1.110.1, async_filter_deployments gets a copy of the request, and what the
     guard removed there reached the call. A later deployment hook records what the guard left of each call, with the
     call's type, by which the guard tells a Responses API call: such a call answers with the mock response before
-    LiteLLM checks it, or makes the call through Chat Completions."""
+    LiteLLM checks it, or makes the call through Chat Completions. So does a Messages API call, which LiteLLM sends to
+    OpenAI's gpt-5 through another API, and the guard leaves it to the call through that API."""
 
     def deployment(name, model, **params):
         return {"model_name": name, "model_info": {"id": name},
@@ -1720,8 +1763,11 @@ def exercise_call_changes():
         # LiteLLM makes this call through Chat Completions, which sends top_p that the call allows.
         (deployment(f"{EXERCISE_MODEL}-responses-chat", "openai/gpt-5", use_chat_completions_api=True),
          {"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"]}, ()))
+    # A Messages API call, which LiteLLM sends to gpt-5 through another API: the guard leaves it to the call through
+    # that API, for which LiteLLM calls the deployment hook again. With the mock response, LiteLLM answers before.
+    relayed = deployment(f"{EXERCISE_MODEL}-messages", "openai/gpt-5")
     router = importlib.import_module(ROUTER_MODULE).Router(
-        model_list=[*(target for target, _ in (*refused, kept)), *(target for target, _, _ in responses)])
+        model_list=[*(target for target, _ in (*refused, kept)), *(target for target, _, _ in responses), relayed])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -1743,7 +1789,12 @@ def exercise_call_changes():
             found.append(response.choices[0].message.content)
         for target, params, _ in responses:
             await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, **params)
+        await router.aanthropic_messages(model=relayed["model_name"], max_tokens=16, temperature=0,
+                                         messages=[{"role": "user", "content": EXERCISE_MODEL}])
         return found
+
+    def endpoint(call_type):
+        return "responses" if responses_call(call_type) else "messages" if messages_call(call_type) else "chat"
 
     callbacks = litellm.callbacks
     litellm.callbacks = [*(callbacks if handler in callbacks else [*callbacks, handler]), recorder]
@@ -1754,10 +1805,11 @@ def exercise_call_changes():
     seen = {}
     for call_type, kwargs in recorder.calls:
         info = kwargs.get("model_info")
-        seen.setdefault((info.get("id") if isinstance(info, dict) else None, responses_call(call_type)), kwargs)
-    left = seen.get((kept[0]["model_name"], False))
-    judged = [(seen.get((target["model_name"], True)), params, removed) for target, params, removed in responses]
+        seen.setdefault((info.get("id") if isinstance(info, dict) else None, endpoint(call_type)), kwargs)
+    left, sent = seen.get((kept[0]["model_name"], "chat")), seen.get((relayed["model_name"], "messages"))
+    judged = [(seen.get((target["model_name"], "responses")), params, removed) for target, params, removed in responses]
     return (answered and left is not None and left.get("temperature") == 0
+            and sent is not None and sent.get("temperature") == 0
             and all(call is not None and all((name not in call) if name in removed else call.get(name) == value
                                              for name, value in params.items() if name != ALLOWED_PARAMETERS)
                     for call, params, removed in judged))
@@ -1962,6 +2014,37 @@ def responses_call(call_type):
     return isinstance(value, str) and value in RESPONSES_CALL_TYPES
 
 
+def messages_call(call_type):
+    """Whether the call is one of LiteLLM's Messages API, by the call type of the deployment hook."""
+    value = getattr(call_type, "value", call_type)
+    return isinstance(value, str) and value in MESSAGES_CALL_TYPES
+
+
+def messages_translated(deployment):
+    """Whether LiteLLM sends a Messages API call to the deployment through another API, or False when it sends it
+    through the Messages API itself, or the guard cannot tell.
+
+    LiteLLM's own choice (messages_target): a deployment without a configuration of the Messages API, such as one of
+    OpenAI or Azure OpenAI, gets the call through the Responses API, or else through Chat Completions. LiteLLM then
+    makes that call, and calls the deployment hook again for it, with that call's parameters. A provider that signs in
+    on the lookup of a call's provider (github_copilot, chatgpt) is not asked, as for resolved_provider.
+    """
+    params = deployment["litellm_params"]
+    provider = params.get("custom_llm_provider")
+    provider = provider if isinstance(provider, str) and provider else None
+    api_base = params.get("api_base") if isinstance(params.get("api_base"), str) else None
+    try:
+        if importlib.import_module(PROVIDER_LOGIC_MODULE).declared_authenticating_provider(params["model"],
+                                                                                           provider) is not None:
+            return False
+        target = importlib.import_module(MESSAGES_DISPATCH_MODULE).messages_target(
+            params["model"], provider, deployment.get("model_info"), api_base)
+    except Exception:  # noqa: BLE001
+        return False
+    target = getattr(target, "value", target)
+    return isinstance(target, str) and target != NATIVE_MESSAGES
+
+
 def effort_level(value):
     """The level of a reasoning effort, given as a level or as an object with one, as the Responses API's reasoning
     gives it, or None."""
@@ -1979,6 +2062,30 @@ def drops_params(request_kwargs):
     return getattr(litellm, "drop_params", None) is True or value is True
 
 
+def configured_drops(request_kwargs):
+    """The parameters that the call has LiteLLM remove before it maps them (additional_drop_params), which a request or
+    a deployment sets: names, and paths into a parameter such as reasoning.effort. LiteLLM reads them from a list."""
+    drops = request_kwargs.get(ADDITIONAL_DROPS) if isinstance(request_kwargs, dict) else None
+    return tuple(path for path in drops if isinstance(path, str)) if isinstance(drops, list) else ()
+
+
+def without_configured_drops(params, drops):
+    """A copy of the parameters without what the call's additional_drop_params remove: a parameter by its name, and a
+    field inside one by its path (LiteLLM's delete_nested_value), as LiteLLM's Responses API removes them before its
+    mapper."""
+    kept = {name: value for name, value in params.items() if name not in drops}
+    paths = [path for path in drops if "." in path or "[" in path]
+    if not paths:
+        return kept
+    try:
+        delete = importlib.import_module(NESTED_PATHS_MODULE).delete_nested_value
+        for path in paths:
+            kept = dict(delete(kept, path))
+    except Exception:  # noqa: BLE001
+        pass
+    return kept
+
+
 def effort_capability(name):
     """A function of LiteLLM's module that resolves the reasoning effort of a call to a deployment, or None."""
     try:
@@ -1994,8 +2101,11 @@ def chat_reasoning(request_kwargs, deployment):
     LiteLLM's own resolution (resolve_chat_reasoning): it rounds the call's reasoning_effort to the levels that the
     deployment declares (reasoning_effort_levels), and sends no effort for default. When the declaration takes the
     effort, LiteLLM sends it also to a model whose parameters lack it (deployment_accepts_effort). Without LiteLLM's
-    answer, the call's reasoning_effort.
+    answer, the call's reasoning_effort. A call whose additional_drop_params name reasoning_effort gets no effort:
+    LiteLLM removes it before it checks the call's parameters.
     """
+    if "reasoning_effort" in configured_drops(request_kwargs):
+        return None, False
     effort = request_kwargs.get("reasoning_effort")
     found = deployment_provider(deployment)
     resolve = effort_capability("resolve_chat_reasoning")
@@ -2099,22 +2209,44 @@ def call_reasoning_rules(deployment):
     return (rules, judged, provider) if series else None
 
 
+def chat_sent_effort(request_kwargs, deployment, found):
+    """The level of the reasoning effort that the model gets on a Chat Completions call, by LiteLLM's rules for the
+    call (found, from call_reasoning_rules): the effort that LiteLLM sends (chat_reasoning); or None, for the model's
+    default effort, when LiteLLM drops a level that these rules refuse, which it does with the call's drop_params unless
+    the deployment declares the level. Without drop_params, LiteLLM refuses such a call with 400. An Agent's Copilot
+    proxy is another LiteLLM, which judges the effort by its own settings.
+    """
+    rules, judged, provider = found
+    effort = effort_level(chat_reasoning(request_kwargs, deployment)[0])
+    if (effort is None or provider not in LISTED_PROVIDERS or not drops_params(request_kwargs)
+            or effort in declared_efforts(deployment)):
+        return effort
+    refuses = getattr(rules, "refuses_reasoning_effort_level", None)
+    try:
+        return None if refuses is not None and refuses(judged, effort) else effort
+    except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
+        return effort
+
+
 def refused_sampling(request_kwargs, deployment, responses=False):
     """The sampling parameters of a call that LiteLLM refuses for the deployment's model of the GPT-5 or GPT-6 series.
 
     A Responses API call goes by LiteLLM's mapper of that API (responses_refused_sampling). A Chat Completions call goes
-    by the rules that LiteLLM applies to the call (call_reasoning_rules) and the effort that it sends (chat_reasoning),
+    by the rules that LiteLLM applies to the call (call_reasoning_rules) and the effort that it sends (chat_sent_effort),
     in LiteLLM's order. First its check of the parameters that it takes for the model (supported_parameters; when the
     guard does not know them, LiteLLM's list for the series), with those that the call allows (allowed_openai_params):
     a model of the series takes top_p, logprobs and top_logprobs only when it takes an effort of none. Then the
     series' rule: a temperature other than 1, and for a model that takes none these parameters too, only while the
     effort resolves to none; the call's allowance does not change this rule. An Agent's Copilot proxy applies OpenAI's
-    rules to its model, without the call's allowance.
+    rules to its model, without the call's allowance. A parameter that the call's additional_drop_params name is
+    LiteLLM's to remove.
     """
     if responses:
         return responses_refused_sampling(request_kwargs, deployment)
+    drops = configured_drops(request_kwargs)
     present = [name for name in SAMPLING_PARAMETERS
-               if request_kwargs.get(name) is not None and not (name == "temperature" and request_kwargs[name] == 1)]
+               if request_kwargs.get(name) is not None and not (name == "temperature" and request_kwargs[name] == 1)
+               and name not in drops]
     if not present:
         return []
     found = call_reasoning_rules(deployment)
@@ -2124,7 +2256,7 @@ def refused_sampling(request_kwargs, deployment, responses=False):
     try:
         takes_none = bool(rules._supports_reasoning_effort_level(judged, "none"))
         effort_none = takes_none and bool(rules.effort_resolves_to_none(
-            judged, effort_level(chat_reasoning(request_kwargs, deployment)[0])))
+            judged, chat_sent_effort(request_kwargs, deployment, found)))
     except Exception:  # noqa: BLE001
         return present
     if provider in LISTED_PROVIDERS:
@@ -2193,51 +2325,67 @@ def responses_route(request_kwargs, deployment):
     return (config, name) if config is not None else CHAT_COMPLETIONS
 
 
-def responses_mapped(request_kwargs, deployment):
-    """What LiteLLM's mapper of the Responses API keeps of a call's sampling parameters and its reasoning, for the
-    deployment, or None when LiteLLM makes the call through Chat Completions or the guard cannot run the mapper.
+def responses_sent(request_kwargs, deployment):
+    """The sampling parameters and the reasoning that LiteLLM's Responses API gives its mapper for a call to the
+    deployment: the reasoning that it sends (responses_reasoning), without what the call's additional_drop_params
+    remove, a whole parameter or a field such as reasoning.effort (without_configured_drops)."""
+    params = {key: request_kwargs[key] for key in RESPONSES_SAMPLING_PARAMETERS if request_kwargs.get(key) is not None}
+    reasoning = responses_reasoning(request_kwargs, deployment)[0]
+    if reasoning is not None:
+        params["reasoning"] = reasoning
+    return without_configured_drops(params, configured_drops(request_kwargs))
 
-    The mapper of the configuration that LiteLLM picks for the call (responses_route), which judges the model by its
-    name, whatever its base_model, and the reasoning that LiteLLM sends (responses_reasoning). It runs on a copy of them
-    with LiteLLM's drop_params, so that it removes what it would refuse with 400. The parameters that the call allows
-    (allowed_openai_params) do not change what it refuses.
+
+def responses_mapped(request_kwargs, deployment):
+    """What LiteLLM's Responses API sends of a call's sampling parameters and its reasoning (responses_sent) to the
+    deployment, or None when LiteLLM makes the call through Chat Completions or the guard cannot run its mapper.
+
+    The mapper of the configuration that LiteLLM picks for the call (responses_route) judges the model by its name,
+    whatever its base_model. Without the call's drop_params, LiteLLM refuses with 400 what the mapper does not keep,
+    also when the call allows it (allowed_openai_params): the guard runs the mapper on a copy with drop_params, so that
+    it removes what LiteLLM would refuse. With the call's drop_params, LiteLLM drops it, and then puts back a parameter
+    that the call allows as the call gives it: the guard asks LiteLLM for these final parameters
+    (get_optional_params_responses_api).
     """
     route = responses_route(request_kwargs, deployment)
     if not isinstance(route, tuple):
         return None
     config, name = route
+    params, declared = responses_sent(request_kwargs, deployment), tuple(declared_efforts(deployment))
     try:
-        map_params = importlib.import_module(RESPONSES_UTILS_MODULE)._provider_mapped_params
-    except Exception:  # noqa: BLE001
-        return None
-    params = {key: request_kwargs[key] for key in RESPONSES_SAMPLING_PARAMETERS if request_kwargs.get(key) is not None}
-    reasoning = responses_reasoning(request_kwargs, deployment)[0]
-    if reasoning is not None:
-        params["reasoning"] = reasoning
-    try:
-        return dict(map_params(config, params, name, True, tuple(declared_efforts(deployment))))
+        utils = importlib.import_module(RESPONSES_UTILS_MODULE)
+        if drops_params(request_kwargs):
+            return dict(utils.ResponsesAPIRequestUtils.get_optional_params_responses_api(
+                model=name, responses_api_provider_config=config, response_api_optional_params=dict(params),
+                allowed_openai_params=sorted(allowed_parameters(request_kwargs)), drop_params=True,
+                declared_reasoning_efforts=declared))
+        return dict(utils._provider_mapped_params(config, params, name, True, declared))
     except Exception:  # noqa: BLE001
         return None
 
 
 def mapper_refuses_reasoning(request_kwargs, deployment):
-    """Whether LiteLLM's mapper of the Responses API refuses the reasoning that LiteLLM sends on the call
-    (responses_mapped). OpenAI's own API does for a model that LiteLLM's price table does not mark as one that reasons,
-    with 400 before LiteLLM calls the provider, also when the call allows the reasoning (allowed_openai_params)."""
-    if responses_reasoning(request_kwargs, deployment)[0] is None:
+    """Whether LiteLLM's Responses API does not send the reasoning that it gives its mapper on the call
+    (responses_mapped). OpenAI's mapper refuses it for a model that LiteLLM's price table does not mark as one that
+    reasons, with 400 before LiteLLM calls the provider, also when the call allows the reasoning
+    (allowed_openai_params); with the call's drop_params, LiteLLM drops it, and sends it when the call allows it."""
+    if responses_sent(request_kwargs, deployment).get("reasoning") is None:
         return False
     mapped = responses_mapped(request_kwargs, deployment)
     return mapped is not None and "reasoning" not in mapped
 
 
 def responses_refused_sampling(request_kwargs, deployment):
-    """The sampling parameters of a Responses API call that LiteLLM's mapper of that API refuses (responses_mapped).
+    """The sampling parameters of a Responses API call that LiteLLM's Responses API does not send (responses_mapped).
 
-    For a model of the GPT-5 or GPT-6 series, by its name, LiteLLM refuses a temperature other than 1, and top_p, unless
-    the effort resolves to none; it refuses them with 400 before it calls the provider, also when the call allows them.
+    For a model of the GPT-5 or GPT-6 series, by its name, LiteLLM's mapper refuses a temperature other than 1, and
+    top_p, unless the effort that the mapper gets resolves to none; it refuses them with 400 before it calls the
+    provider, also when the call allows them, unless the call's drop_params have LiteLLM drop them and put back those
+    that the call allows. A parameter that the call's additional_drop_params name is LiteLLM's to remove.
     """
+    sent = responses_sent(request_kwargs, deployment)
     present = [name for name in RESPONSES_SAMPLING_PARAMETERS
-               if request_kwargs.get(name) is not None and not (name == "temperature" and request_kwargs[name] == 1)]
+               if sent.get(name) is not None and not (name == "temperature" and sent[name] == 1)]
     if not present:
         return []
     mapped = responses_mapped(request_kwargs, deployment)
@@ -2419,20 +2567,31 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False):
 
     reasoning_effort in the Chat Completions form, and the reasoning object in
     the Responses API form. This is what LiteLLM's drop_params does for these
-    parameters, without the other parameters drop_params drops. The effort that
-    the deployment's declared levels take stays (declaration_takes_effort):
-    reasoning_effort on Chat Completions, and the effort in either form on the
-    Responses API. So does a parameter that the call allows
-    (allowed_openai_params): LiteLLM sends it as it is, unless its mapper of the
-    Responses API refuses the reasoning, which it does also when the call
-    allows it (mapper_refuses_reasoning).
+    parameters, without the other parameters drop_params drops. On Chat
+    Completions, the effort that the deployment's declared levels take stays
+    (declaration_takes_effort), and so does a parameter that the call allows
+    (allowed_openai_params): LiteLLM sends it as it is.
+
+    LiteLLM's Responses API sends one reasoning: the call's object, else its
+    reasoning_effort, which a deployment can set as a default. So the guard
+    keeps both or removes both: removing the object alone would have LiteLLM
+    send the effort in its place. Both stay when the declared levels take the
+    effort, or when the call allows reasoning, the parameter that LiteLLM
+    sends, and LiteLLM sends it: its mapper of the Responses API refuses it
+    also when the call allows it, unless the call's drop_params have LiteLLM
+    put it back (mapper_refuses_reasoning).
     """
     present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None]
     if not present or not refuses_reasoning(deployment):
         return []
-    if declaration_takes_effort(request_kwargs, deployment, responses):
-        present = [] if responses else [name for name in present if name != "reasoning_effort"]
-    if present and not (responses and mapper_refuses_reasoning(request_kwargs, deployment)):
+    if responses:
+        if declaration_takes_effort(request_kwargs, deployment, True) or (
+                "reasoning" in allowed_parameters(request_kwargs)
+                and not mapper_refuses_reasoning(request_kwargs, deployment)):
+            return []
+    else:
+        if declaration_takes_effort(request_kwargs, deployment):
+            present = [name for name in present if name != "reasoning_effort"]
         allowed = allowed_parameters(request_kwargs)
         present = [name for name in present if name not in allowed]
     for name in present:
@@ -3212,13 +3371,16 @@ class Guard(CustomLogger):
         reasoning effort of none loses that effort. A call to a model that
         reasons loses the sampling parameters that the model refuses, by
         LiteLLM's rules for the call's endpoint: Chat Completions, or its
-        mapper of the Responses API for a Responses API call. A Responses API
-        call that LiteLLM makes through Chat Completions is left to the call
-        through Chat Completions, for which LiteLLM calls this hook again. A
-        router's call to a decision model to classify a request is shortened to
-        fit the context of the deployment. Each attempt is judged by its own
-        deployment: a model name with deployments that differ keeps a parameter
-        for the deployments that take it.
+        mapper of the Responses API for a Responses API call, with the effort
+        and the parameters that are left after the call's drop_params and
+        additional_drop_params. A Responses API call that LiteLLM makes through
+        Chat Completions is left to the call through Chat Completions, and a
+        Messages API call that LiteLLM sends through the Responses API or Chat
+        Completions to the call through that API: LiteLLM calls this hook again
+        for it. A router's call to a decision model to classify a request is
+        shortened to fit the context of the deployment. Each attempt is judged
+        by its own deployment: a model name with deployments that differ keeps
+        a parameter for the deployments that take it.
         """
         deployment = called_deployment(kwargs)
         if deployment is None:
@@ -3231,7 +3393,8 @@ class Guard(CustomLogger):
             verbose_proxy_logger.warning(
                 "CetiRun guard: shortened a router's request to the decision model %s from %d to %d bytes, to fit "
                 "its %d-token context; kept %s.", model, before, after, context, what)
-        if responses and responses_route(kwargs, deployment) == CHAT_COMPLETIONS:
+        if (responses and responses_route(kwargs, deployment) == CHAT_COMPLETIONS) or (
+                messages_call(call_type) and messages_translated(deployment)):
             return kwargs
         router = routing_router(model, kwargs)
         target = f"the router {router} sent to" if router else "for"
