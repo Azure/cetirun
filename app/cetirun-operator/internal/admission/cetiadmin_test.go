@@ -134,8 +134,13 @@ func adminRequest(t *testing.T, operation admissionv1.Operation, group, kind, re
 		Resource: metav1.GroupVersionResource{Group: group, Version: version, Resource: resourceName}, Kind: metav1.GroupVersionKind{Group: group, Version: version, Kind: kind}, UserInfo: user}}
 	if object != nil {
 		request.Name, request.Namespace = object.GetName(), object.GetNamespace()
-		copy := object.DeepCopyObject()
+		copy := object.DeepCopyObject().(client.Object)
 		copy.GetObjectKind().SetGroupVersionKind(schema.GroupVersionKind{Group: group, Version: version, Kind: kind})
+		if operation == admissionv1.Create && copy.GetUID() == "" {
+			// The API server sets these before validating admission sees a create.
+			copy.SetUID("api-server-assigned-uid")
+			copy.SetCreationTimestamp(metav1.Now())
+		}
 		request.Object.Raw = adminJSON(t, copy)
 	}
 	if old != nil {

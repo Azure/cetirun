@@ -1380,7 +1380,11 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	if err != nil {
 		return nil, err
 	}
-	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != agent.Spec.User.Alias ||
+	userID, err := aiGatewayUserID(agent)
+	if err != nil {
+		return nil, err
+	}
+	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != userID ||
 		!aigateway.KeyRoutesCurrent(key.AllowedRoutes) || !slices.Equal(sortedCopy(key.Models), sortedCopy(aiGatewayKeyModels(agent.Status.AIGateway.AccessGroups))) ||
 		len(key.Models) == 0 || slices.Contains(key.Models, aigateway.NoModels) {
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")

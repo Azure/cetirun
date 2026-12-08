@@ -376,6 +376,11 @@ type maintenanceFixture struct {
 	target    cetiadmin.TargetIdentity
 }
 
+const (
+	maintenanceOwnerTenantID = "11111111-1111-4111-8111-111111111111"
+	maintenanceOwnerObjectID = "22222222-2222-4222-8222-222222222222"
+)
+
 func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture {
 	t.Helper()
 	f := &maintenanceFixture{cetiAdminFixture: newCetiAdminFixture(t), agentName: "maintenance-target", gateway: newFakeAIGateway()}
@@ -394,7 +399,7 @@ func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture
 	labelAgentSecret(model, agent)
 	f.seed(model)
 	f.gateway.keys[f.token] = &aigateway.Key{Alias: aiGatewayKeyAlias(agent), Models: []string{aiGatewaySharedAccessGroup},
-		TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: agent.Spec.User.Alias, AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
+		TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: maintenanceOwnerTenantID + "/" + maintenanceOwnerObjectID, AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
 	agent.Status = api.AgentStatus{Phase: api.PhaseReady, Namespace: namespace.Name, HelmReleaseName: helmReleaseName(agent.Name),
 		AIGateway: &api.AIGatewayStatus{Phase: api.AIGatewayPhaseReady, Routed: true, KeyID: f.token[:aiGatewayKeyIDLength], KeySecretName: aiGatewayKeySecretName,
 			AccessGroups: []string{aiGatewaySharedAccessGroup}, Models: []string{testSharedModelOne}, DefaultModel: testSharedModelOne}}
@@ -540,6 +545,11 @@ func TestHelmMaintenanceGuardRequiresPersistedSnapshot(t *testing.T) {
 
 func (f *maintenanceFixture) targetAgent(kind api.AgentType) (*api.Agent, *corev1.Namespace) {
 	agent, namespace := f.cetiAdminFixture.target(f.agentName, "ordinary-team", kind, kind != api.AgentTypeCustom)
+	// A Portal-created Agent carries its owner's IDs, which name the user of its Gateway key.
+	if agent.Annotations == nil {
+		agent.Annotations = map[string]string{}
+	}
+	agent.Annotations[api.AnnotationOwnerTenantID], agent.Annotations[api.AnnotationOwnerObjectID] = maintenanceOwnerTenantID, maintenanceOwnerObjectID
 	agent.Spec.Helm.Version = f.r.ChartVersion
 	chart, err := loader.Load("../../../cetirun-chart")
 	if err != nil {
@@ -1117,6 +1127,51 @@ func TestHelmMaintenanceExternalKeyBlockSurvivesRelease(t *testing.T) {
 	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
 	if handled, err := f.runMaintenance(); !handled || err == nil || !f.marked() || !key.Blocked {
 		t.Fatal("external block was bypassed during resume", handled, err)
+	}
+}
+
+func TestHelmMaintenanceReleaseMatchesTheGatewayUserOfTheKey(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		unbound  bool
+		user     func(*api.Agent) string
+		released bool
+	}{
+		{"owner IDs", false, func(*api.Agent) string { return maintenanceOwnerTenantID + "/" + maintenanceOwnerObjectID }, true},
+		{"unbound Agent", true, func(a *api.Agent) string { return "agent:" + string(a.UID) }, true},
+		{"owner alias", false, func(a *api.Agent) string { return a.Spec.User.Alias }, false},
+		{"another owner", false, func(*api.Agent) string { return maintenanceOwnerTenantID + "/33333333-3333-4333-8333-333333333333" }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			if test.unbound {
+				f.updateAgent(func(a *api.Agent) {
+					delete(a.Annotations, api.AnnotationOwnerTenantID)
+					delete(a.Annotations, api.AnnotationOwnerObjectID)
+				})
+			}
+			f.gateway.keys[f.token].UserID = test.user(f.agentCurrent())
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if test.released {
+				f.reach(api.HelmMaintenancePhaseReleased)
+				return
+			}
+			var refused error
+			for range 3 {
+				handled, err := f.runMaintenance()
+				if !handled {
+					t.Fatal("maintenance released its target")
+				}
+				if err != nil {
+					refused = err
+				}
+			}
+			if status := f.agentCurrent().Status.HelmMaintenance; refused == nil || status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
+				status.Reason != "MaintenanceConfigurationUnavailable" || f.h.applies != 0 {
+				t.Fatalf("a key of another user did not block the release: %v %+v, applies %d", refused, status, f.h.applies)
+			}
+		})
 	}
 }
 

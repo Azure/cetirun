@@ -73,7 +73,7 @@ func TestHelmMaintenanceRestorationAPIServer(t *testing.T) {
 			h.create(t, model)
 			h.create(t, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: agent.Spec.GatewayTokenSecretRef, Namespace: namespace.Name, OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)}},
 				Data: map[string][]byte{"API_SERVER_KEY": []byte("synthetic-native-auth"), "CETIRUN_AUTH_KEY": []byte("synthetic-native-auth")}})
-			gateway.keys[token] = &aigateway.Key{Alias: aiGatewayKeyAlias(agent), Models: []string{aiGatewaySharedAccessGroup}, TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: agent.Spec.User.Alias, AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
+			gateway.keys[token] = &aigateway.Key{Alias: aiGatewayKeyAlias(agent), Models: []string{aiGatewaySharedAccessGroup}, TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: "agent:" + string(agent.UID), AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
 			r.aiGatewayClientFactory = func(context.Context) (aiGatewayKeyClient, error) { return gateway, nil }
 			agent.Status.AIGateway = &api.AIGatewayStatus{Phase: api.AIGatewayPhaseReady, Routed: true, KeyID: token[:aiGatewayKeyIDLength], KeySecretName: aiGatewayKeySecretName,
 				AccessGroups: []string{aiGatewaySharedAccessGroup}, Models: []string{testSharedModelOne}, DefaultModel: testSharedModelOne}
