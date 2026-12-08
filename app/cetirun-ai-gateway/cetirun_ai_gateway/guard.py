@@ -2851,9 +2851,9 @@ def called_deployment(kwargs, chat=False):
         params["api_base"] = base_url
     if chat and kwargs.get("azure") is True:
         params["custom_llm_provider"] = "azure"
-    deployment_id = kwargs.get("deployment_id")
-    if chat and isinstance(deployment_id, str):
-        params.update(model=deployment_id, custom_llm_provider="azure")
+    named = kwargs.get("deployment_id")
+    if chat and isinstance(named, str):
+        params.update(model=named, custom_llm_provider="azure")
     info = kwargs.get("model_info")
     return {"litellm_params": params, "model_info": info if isinstance(info, dict) else {}}
 
