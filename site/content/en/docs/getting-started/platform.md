@@ -510,8 +510,12 @@ these inputs before the first run:
   you set these values, read [CetiAdmin](../../operations/cetiadmin/).
 - `cetiadmin.kubernetes.apiAudience` is the token audience that CetiAdmin uses
   for the Kubernetes API. The API server must accept it, and it must be
-  different from the Connections MCP audience. A token that names no audience
-  shows the audiences that the API server accepts:
+  different from the Connections MCP audience. When the environment file does
+  not set it, `make deploy` uses the service account issuer that the API server
+  publishes. Before it writes, `make deploy` asks the API server to review a
+  token for the audience. It does so for an explicit audience too, and it stops
+  if the API server refuses the token. A token that names no audience shows the
+  audiences that the API server accepts:
 
   ```bash
   kubectl create token default --namespace default --duration 10m |
@@ -520,15 +524,26 @@ these inputs before the first run:
 
 - `cetiadmin.kubernetes.apiEgressCIDRs` lists the API server addresses that
   CetiAdmin Pods connect to after Service address translation. Each entry is
-  one `/32` or `/128` address. To read the addresses, run this command, and add
-  `/32` to each IPv4 address:
+  one `/32` or `/128` address. When the environment file does not set it,
+  `make deploy` reads the ready addresses from the EndpointSlices of the
+  `default/kubernetes` Service. It does so only when
+  `cetiadmin.kubernetes.apiServer` is the in-cluster Service, which is the
+  default. For another API server address, for example a private endpoint, set
+  the addresses that it resolves to. To read the addresses of the Service
+  yourself, run this command, and add `/32` to each IPv4 address:
 
   ```bash
   kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes \
     -o jsonpath='{.items[*].endpoints[*].addresses[*]}'
   ```
 
-  If these addresses change, update the list and run `make deploy` again.
+  If these addresses change, run `make deploy` again. Update an explicit list
+  first.
+- `cetiadmin.platformReadNamespaces` lists other namespaces in which CetiAdmin
+  reads Pod logs and the diagnostic resources. When the environment file does
+  not set it, `make deploy` uses the platform namespace, the Istio namespaces
+  of the environment file, and `kube-system`. To give CetiAdmin none, set
+  `[]`.
 - `platform.values.cetirun-operator.aiGateway.defaultBudget` sets the initial
   monthly AI Gateway budget of each standard Agent, 10000 USD by default. No
   Agent Policy limits these Agents. Refer to

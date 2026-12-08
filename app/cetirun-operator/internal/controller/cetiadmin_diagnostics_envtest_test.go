@@ -39,6 +39,13 @@ func TestCetiAdminDiagnosticNamespaceAvailabilityAPIServer(t *testing.T) {
 	h.assertPermission(t, machine, "get", "", "pods", "", h.source.Namespace, "platform-pod", true)
 	h.assertPermission(t, machine, "get", "", "secrets", "", h.source.Namespace, "provider", false)
 	h.assertPermission(t, machine, "get", "", "pods", "", "observability", "diagnostic-pod", false)
+	// CetiAdmin reads its own namespace, without Secrets, exec, or writes.
+	own := h.state(t).Namespace.Name
+	h.assertPermission(t, machine, "get", "", "pods", "log", own, "cetiadmin-pod", true)
+	h.assertPermission(t, machine, "list", "", "events", "", own, "", true)
+	h.assertPermission(t, machine, "get", "", "secrets", "", own, "native-auth", false)
+	h.assertPermission(t, machine, "create", "", "pods", "exec", own, "cetiadmin-pod", false)
+	h.assertPermission(t, machine, "delete", "", "pods", "", own, "cetiadmin-pod", false)
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "observability"}}
 	h.create(t, namespace)
 	h.reconcile(t)

@@ -285,8 +285,10 @@ The platform components have more privileges than any Agent:
   namespaces, Roles, RoleBindings, ClusterRoles, ClusterRoleBindings, and
   ValidatingAdmissionPolicies. It can also read the AI Gateway master key.
   When CetiAdmin is on, the ClusterRole `cetirun-cetiadmin-delegation` also
-  gives it `pods/exec` in all namespaces. Kubernetes RBAC lets the operator
-  give CetiAdmin only the permissions that the operator has.
+  gives it `pods/exec` in all namespaces. The operator can then also request
+  tokens of the CetiAdmin service account, to check that the API server
+  accepts them. Kubernetes RBAC lets the operator give CetiAdmin only the
+  permissions that the operator has.
 - The AI Gateway master key can create and change virtual keys. It also gives
   access to the request records in the AI Gateway database.
 - When connections are on, the Broker can get, list, create, update, and
