@@ -270,8 +270,11 @@ func markRevisionFailed(cfg *action.Configuration, rel *release.Release, descrip
 // such as the Istio Sidecar, Helm does not read the live object at all. Helm
 // also only logs a deletion that fails, also when it compares the latest
 // revision because none was deployed. So the Operator removes every object of
-// these revisions that the plan lacks, and patches every object that the plan
-// keeps where their newest version differs from the baseline of the upgrade.
+// these revisions that the plan lacks. On every object that the plan keeps, it
+// undoes each version of these revisions that differs from the baseline of the
+// upgrade, oldest first: a later revision can record the baseline again while
+// the change of an earlier one stays live, for example after its pre-upgrade
+// hook failed, or because Helm patched the custom resource from the baseline.
 // It settles before Helm creates the next revision. An object that the plan
 // keeps is therefore in that revision too, if the upgrade fails, and the next
 // write settles it again; the unsettled revisions keep that obligation until a
@@ -290,13 +293,15 @@ func settleRevisions(ctx context.Context, view *action.Configuration, namespace,
 	if err != nil {
 		return fmt.Errorf("plan the upgrade after the Helm revision %d: %w", latest.Version, err)
 	}
-	// The newest version of each object of the unsettled revisions.
+	// The objects of each unsettled revision, oldest first.
+	versions := make([]kube.ResourceList, 0, len(unsettled))
 	var created kube.ResourceList
-	for i := len(unsettled) - 1; i >= 0; i-- {
-		objects, err := view.KubeClient.Build(bytes.NewBufferString(unsettled[i].Manifest), false)
+	for _, rel := range unsettled {
+		objects, err := view.KubeClient.Build(bytes.NewBufferString(rel.Manifest), false)
 		if err != nil {
 			return err
 		}
+		versions = append(versions, objects)
 		for _, info := range objects {
 			if created.Get(info) == nil {
 				created.Append(info)
@@ -326,21 +331,23 @@ func settleRevisions(ctx context.Context, view *action.Configuration, namespace,
 		return err
 	}
 	for _, target := range next {
-		old := created.Get(target)
-		if old == nil {
-			continue
-		}
 		// Helm compares an object that the baseline lacks with its planned
-		// version.
+		// version. It applies the change from the baseline itself, so only a
+		// version that differs from it is undone, each version once.
 		base := baseline.Get(target)
 		if base == nil {
 			base = target
 		}
-		if sameJSON(old.Object, base.Object) {
-			continue
-		}
-		if err := patchUnsettledObject(target, old, namespace, name); err != nil {
-			return fmt.Errorf("patch %s %s after the Helm revision %d: %w", target.Mapping.GroupVersionKind.Kind, target.Name, latest.Version, err)
+		var undone []runtime.Object
+		for _, objects := range versions {
+			old := objects.Get(target)
+			if old == nil || sameJSON(old.Object, base.Object) || slices.ContainsFunc(undone, func(done runtime.Object) bool { return sameJSON(done, old.Object) }) {
+				continue
+			}
+			if err := patchUnsettledObject(target, old, namespace, name); err != nil {
+				return fmt.Errorf("patch %s %s after the Helm revision %d: %w", target.Mapping.GroupVersionKind.Kind, target.Name, latest.Version, err)
+			}
+			undone = append(undone, old.Object)
 		}
 	}
 	return nil

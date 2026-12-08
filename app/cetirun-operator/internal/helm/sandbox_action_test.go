@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/kube"
@@ -31,8 +32,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	kubeyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/resource"
 	restfake "k8s.io/client-go/rest/fake"
@@ -175,6 +178,11 @@ type sandboxActionKube struct {
 	// patch of a path as invalid.
 	patched      map[string]*unstructured.Unstructured
 	patchInvalid map[string]bool
+	// helmPatches makes Update patch an existing object as Helm does, instead
+	// of replacing it: a custom resource with a two-way JSON merge patch from
+	// its original version, other kinds with a three-way strategic merge patch
+	// with the live object.
+	helmPatches bool
 }
 
 func sandboxActionConfig() (*action.Configuration, *sandboxActionKube, *sandboxActionStorage) {
@@ -380,7 +388,11 @@ func (k *sandboxActionKube) Update(original, target kube.ResourceList, force boo
 	if force {
 		return &kube.Result{}, fmt.Errorf("unexpected forced replacement")
 	}
-	result, err := k.apply(target)
+	write := k.apply
+	if k.helmPatches {
+		write = func(target kube.ResourceList) (*kube.Result, error) { return k.patchAsHelm(original, target) }
+	}
+	result, err := write(target)
 	if err != nil {
 		return result, err
 	}
@@ -394,6 +406,77 @@ func (k *sandboxActionKube) Update(original, target kube.ResourceList, force boo
 		k.mu.Unlock()
 	}
 	return result, nil
+}
+
+// patchAsHelm writes target as the update of Helm does. Helm adopts an
+// existing object that the original lacks with its target version as the
+// original.
+func (k *sandboxActionKube) patchAsHelm(original, target kube.ResourceList) (*kube.Result, error) {
+	result := &kube.Result{}
+	for _, info := range target {
+		desired := info.Object.(*unstructured.Unstructured)
+		k.mu.Lock()
+		next := desired
+		if live := k.objects[sandboxTestPath(desired)]; live != nil {
+			from := desired
+			if old := original.Get(info); old != nil {
+				from = old.Object.(*unstructured.Unstructured)
+			}
+			patched, err := helmPatchedObject(from, desired, live)
+			if err != nil {
+				k.mu.Unlock()
+				return result, err
+			}
+			next = patched
+		}
+		obj, err := k.writeObject(next)
+		k.mu.Unlock()
+		if err != nil {
+			return result, err
+		}
+		if err := info.Refresh(obj, true); err != nil {
+			return result, err
+		}
+		result.Updated = append(result.Updated, info)
+		if k.afterWrite != nil {
+			k.afterWrite()
+		}
+	}
+	return result, nil
+}
+
+func helmPatchedObject(original, target, live *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	from, err := original.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	to, err := target.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	current, err := live.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	var patch, patched []byte
+	versioned := kube.AsVersioned(&resource.Info{Object: target, Mapping: sandboxTestMapping(target)})
+	if _, custom := versioned.(runtime.Unstructured); custom {
+		if patch, err = jsonpatch.CreateMergePatch(from, to); err == nil {
+			patched, err = jsonpatch.MergePatch(current, patch)
+		}
+	} else {
+		var schema strategicpatch.LookupPatchMeta
+		if schema, err = strategicpatch.NewPatchMetaFromStruct(versioned); err == nil {
+			if patch, err = strategicpatch.CreateThreeWayMergePatch(from, to, current, schema, true); err == nil {
+				patched, err = strategicpatch.StrategicMergePatch(current, patch, versioned)
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	result := &unstructured.Unstructured{}
+	return result, result.UnmarshalJSON(patched)
 }
 
 func (k *sandboxActionKube) WatchUntilReady(kube.ResourceList, time.Duration) error {

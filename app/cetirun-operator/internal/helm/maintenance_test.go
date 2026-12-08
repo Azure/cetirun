@@ -563,6 +563,8 @@ spec:
 	// A change of the claim template is invalid in place; the pre-upgrade
 	// hook replaces the StatefulSet for it.
 	kube.patchInvalid = map[string]bool{setPath: true}
+	// The upgrade patches objects as Helm does instead of replacing them.
+	kube.helmPatches = true
 	c := &Client{}
 	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
 	claimableRevisions(t, c, cfg)
@@ -573,13 +575,13 @@ spec:
 		if kube.patched[sidecar] == nil {
 			t.Fatalf("the Sidecar %s kept the gateway of the abandoned revision", sidecar)
 		}
-		hosts, _, _ := unstructured.NestedSlice(kube.patched[sidecar].Object, "spec", "egress")
+		hosts, _, _ := unstructured.NestedSlice(kube.objects[sidecar].Object, "spec", "egress")
 		if len(hosts) != 1 || fmt.Sprint(hosts[0]) != "map[hosts:[gateway-a/*]]" {
 			t.Fatalf("the Sidecar %s kept the gateway of the abandoned revision: %v", sidecar, hosts)
 		}
 	}
-	data, _, _ := unstructured.NestedStringMap(kube.patched[configPath].Object, "data")
-	if kube.patched[configPath] == nil || data["message"] != "desired" || data["extra"] != "" {
+	data, _, _ := unstructured.NestedStringMap(kube.objects[configPath].Object, "data")
+	if kube.patched[configPath] == nil || len(data) != 1 || data["message"] != "desired" {
 		t.Fatalf("the ConfigMap kept the data of the abandoned revision: %v", data)
 	}
 	if kube.patched[setPath] != nil || kube.patched[rolePath] != nil {
@@ -853,12 +855,39 @@ spec:
 	}
 }
 
-// Revisions that were written without the settlement, for example by an
-// earlier Operator: the first failed revision enabled the Copilot proxy, which
-// the second one lacks, and the second one added a key to the runtime
-// ConfigMap. Neither the last deployed revision nor the new one contains them.
+// Failure history that an earlier Operator left without settling it. One
+// revision enabled the Copilot proxy, changed the gateway of the Istio Sidecar
+// and the message of the runtime ConfigMap, added a key to it, and then failed
+// at its post-upgrade hook; the other one recorded the deployed values, but its
+// pre-upgrade hook failed before it changed any object. Helm compares the
+// deployed revision with the new one, which agree, and patches a custom
+// resource without reading the live object.
 func TestOrdinaryUpgradeSettlesEveryRevisionAfterTheDeployedOne(t *testing.T) {
-	const added = `
+	for _, test := range []struct {
+		name    string
+		changed int
+	}{
+		{"an earlier change behind a revision with the deployed values", 2},
+		{"a later change after a revision with the deployed values", 3},
+	} {
+		t.Run(test.name, func(t *testing.T) { settleFailureHistory(t, test.changed) })
+	}
+}
+
+func settleFailureHistory(t *testing.T, changed int) {
+	const sidecar = `
+---
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: runtime
+  namespace: cetirun-example
+spec:
+  egress:
+    - hosts:
+        - "gateway-a/*"
+`
+	const proxy = `
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -869,59 +898,74 @@ spec:
   replicas: 1
 `
 	p, cfg, kube, _ := maintenanceFixture(t, false)
+	p.chart.Templates = append(p.chart.Templates, &chart.File{Name: "templates/sidecar.yaml", Data: []byte(strings.TrimPrefix(sidecar, "\n---\n"))})
 	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxied := sandboxReleaseCopy(deployed)
-	proxied.Version, proxied.Info.Status = 2, release.StatusFailed
-	proxied.Manifest += added
-	retry := sandboxReleaseCopy(deployed)
-	retry.Version, retry.Info.Status = 3, release.StatusFailed
-	if !strings.Contains(retry.Manifest, `  message: "original"`) {
-		t.Fatal("the deployed manifest has no message")
+	deployed.Manifest += sidecar
+	if err := cfg.Releases.Update(deployed); err != nil {
+		t.Fatal(err)
 	}
-	retry.Manifest = strings.Replace(retry.Manifest, `  message: "original"`, "  message: \"retry\"\n  extra: \"from-the-retry\"", 1)
-	for _, rel := range []*release.Release{proxied, retry} {
-		if err := cfg.Releases.Create(rel); err != nil {
+	for version := 2; version <= 3; version++ {
+		failed := sandboxReleaseCopy(deployed)
+		failed.Version, failed.Info.Status = version, release.StatusFailed
+		if version == changed {
+			for _, change := range [][2]string{
+				{"gateway-a/*", "gateway-b/*"},
+				{`  message: "original"`, "  message: \"changed\"\n  extra: \"from-the-failed-revision\""},
+			} {
+				if !strings.Contains(failed.Manifest, change[0]) {
+					t.Fatalf("the deployed manifest has no %q", change[0])
+				}
+				failed.Manifest = strings.Replace(failed.Manifest, change[0], change[1], 1)
+			}
+			failed.Manifest += proxy
+		}
+		if err := cfg.Releases.Create(failed); err != nil {
 			t.Fatal(err)
 		}
 	}
-	object := &unstructured.Unstructured{}
-	object.SetAPIVersion("apps/v1")
-	object.SetKind("Deployment")
-	object.SetName("copilot-proxy")
-	object.SetNamespace(maintenanceNamespace)
-	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
-	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
-	object.SetUID("synthetic-copilot-proxy")
-	proxy := sandboxTestPath(object)
-	kube.objects[proxy] = object
-	config := &unstructured.Unstructured{}
-	config.SetAPIVersion("v1")
-	config.SetKind("ConfigMap")
-	config.SetName("runtime-config")
-	config.SetNamespace(maintenanceNamespace)
-	configPath := sandboxTestPath(config)
+	// What the revision with the changes left live.
+	owned := func(apiVersion, kind, name string) *unstructured.Unstructured {
+		object := &unstructured.Unstructured{Object: map[string]any{}}
+		object.SetAPIVersion(apiVersion)
+		object.SetKind(kind)
+		object.SetName(name)
+		object.SetNamespace(maintenanceNamespace)
+		object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+		object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+		object.SetUID(types.UID("synthetic-" + name))
+		return object
+	}
+	proxyObject := owned("apps/v1", "Deployment", "copilot-proxy")
+	proxyPath := sandboxTestPath(proxyObject)
+	kube.objects[proxyPath] = proxyObject
+	live := owned("networking.istio.io/v1", "Sidecar", "runtime")
+	live.Object["spec"] = map[string]any{"egress": []any{map[string]any{"hosts": []any{"gateway-b/*"}}}}
+	sidecarPath := sandboxTestPath(live)
+	kube.objects[sidecarPath] = live
+	configPath := sandboxTestPath(owned("v1", "ConfigMap", "runtime-config"))
 	if kube.objects[configPath] == nil {
 		t.Fatal("the fixture did not install the runtime ConfigMap")
 	}
-	kube.objects[configPath].Object["data"] = map[string]any{"message": "retry", "extra": "from-the-retry"}
+	kube.objects[configPath].Object["data"] = map[string]any{"message": "changed", "extra": "from-the-failed-revision"}
+	// The upgrade patches objects as Helm does instead of replacing them.
+	kube.helmPatches = true
 	c := &Client{}
 	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
 	claimableRevisions(t, c, cfg)
 	if err := c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if kube.objects[proxy] != nil || !slices.Equal(kube.removed, []string{proxy}) {
-		t.Fatalf("the proxy of an earlier failed revision outlived the upgrade: removed %v", kube.removed)
+	if kube.objects[proxyPath] != nil || !slices.Equal(kube.removed, []string{proxyPath}) {
+		t.Fatalf("the proxy of a failed revision outlived the upgrade: removed %v", kube.removed)
 	}
-	patched := kube.patched[configPath]
-	if patched == nil {
-		t.Fatal("the ConfigMap kept the data of the last failed revision")
+	if hosts, _, _ := unstructured.NestedSlice(kube.objects[sidecarPath].Object, "spec", "egress"); len(hosts) != 1 || fmt.Sprint(hosts[0]) != "map[hosts:[gateway-a/*]]" {
+		t.Fatalf("the Sidecar kept the gateway of a failed revision: %v", hosts)
 	}
-	if data, _, _ := unstructured.NestedStringMap(patched.Object, "data"); data["message"] != "desired" || data["extra"] != "" {
-		t.Fatalf("the ConfigMap kept the data of the last failed revision: %v", data)
+	if data, _, _ := unstructured.NestedStringMap(kube.objects[configPath].Object, "data"); len(data) != 1 || data["message"] != "desired" {
+		t.Fatalf("the ConfigMap kept the data of a failed revision: %v", data)
 	}
 	latest, err := cfg.Releases.Last(maintenanceReleaseName)
 	if err != nil || latest.Version != 4 || latest.Info.Status != release.StatusDeployed {
