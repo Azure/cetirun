@@ -407,9 +407,13 @@ func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture
 		t.Fatal(err)
 	}
 	if agent.Spec.GatewayTokenSecretRef != "" {
-		f.seed(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: agent.Spec.GatewayTokenSecretRef, Namespace: namespace.Name,
-			OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)}}, Type: corev1.SecretTypeOpaque,
-			Data: map[string][]byte{"CETIRUN_AUTH_KEY": []byte("synthetic-native-auth"), "API_SERVER_KEY": []byte("synthetic-native-auth")}})
+		// The Operator creates this Secret without an owner reference.
+		native, err := r.newGatewayTokenSecret(agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native.Namespace = namespace.Name
+		f.seed(native)
 	}
 	team := &api.Team{}
 	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: agent.Spec.Team}, team); err != nil {
@@ -1157,21 +1161,62 @@ func TestHelmMaintenanceReleaseMatchesTheGatewayUserOfTheKey(t *testing.T) {
 				f.reach(api.HelmMaintenancePhaseReleased)
 				return
 			}
-			var refused error
-			for range 3 {
-				handled, err := f.runMaintenance()
-				if !handled {
-					t.Fatal("maintenance released its target")
-				}
-				if err != nil {
-					refused = err
-				}
-			}
-			if status := f.agentCurrent().Status.HelmMaintenance; refused == nil || status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
-				status.Reason != "MaintenanceConfigurationUnavailable" || f.h.applies != 0 {
-				t.Fatalf("a key of another user did not block the release: %v %+v, applies %d", refused, status, f.h.applies)
-			}
+			f.requireReleaseRefused("a key of another user")
 		})
+	}
+}
+
+func TestHelmMaintenanceReleaseAcceptsTheNativeAuthSecretOfTheOperator(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		mutate   func(*corev1.Secret, *api.Agent)
+		released bool
+	}{
+		{"created by the Operator", func(*corev1.Secret, *api.Agent) {}, true},
+		{"owned by the Agent", func(s *corev1.Secret, a *api.Agent) {
+			s.OwnerReferences = []metav1.OwnerReference{registryauth.Owner(a)}
+		}, true},
+		{"labels of another owner", func(s *corev1.Secret, _ *api.Agent) { s.Labels["app.kubernetes.io/instance"] = "another-owner" }, false},
+		{"owned by another object", func(s *corev1.Secret, _ *api.Agent) {
+			s.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "another-owner", UID: "another-owner-uid"}}
+		}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			agent, native := f.agentCurrent(), &corev1.Secret{}
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Namespace: f.target.Namespace.Name, Name: agent.Spec.GatewayTokenSecretRef}, native); err != nil {
+				t.Fatal(err)
+			}
+			test.mutate(native, agent)
+			if err := f.kube.Update(f.ctx, native); err != nil {
+				t.Fatal(err)
+			}
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if test.released {
+				f.reach(api.HelmMaintenancePhaseReleased)
+				return
+			}
+			f.requireReleaseRefused("a native authentication Secret of another owner")
+		})
+	}
+}
+
+func (f *maintenanceFixture) requireReleaseRefused(cause string) {
+	f.t.Helper()
+	var refused error
+	for range 3 {
+		handled, err := f.runMaintenance()
+		if !handled {
+			f.t.Fatal("maintenance released its target")
+		}
+		if err != nil {
+			refused = err
+		}
+	}
+	if status := f.agentCurrent().Status.HelmMaintenance; refused == nil || status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
+		status.Reason != "MaintenanceConfigurationUnavailable" || f.h.applies != 0 {
+		f.t.Fatalf("%s did not block the release: %v %+v, applies %d", cause, refused, status, f.h.applies)
 	}
 }
 

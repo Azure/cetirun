@@ -18,7 +18,6 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/cetiadmin"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
-	"github.com/Azure/CetiRun/app/internal/registryauth"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
@@ -71,8 +70,12 @@ func TestHelmMaintenanceRestorationAPIServer(t *testing.T) {
 			model := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: aiGatewayKeySecretName, Namespace: namespace.Name}, Type: corev1.SecretTypeOpaque, Data: map[string][]byte{aiGatewayKeySecretField: []byte(keyValue)}}
 			labelAgentSecret(model, agent)
 			h.create(t, model)
-			h.create(t, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: agent.Spec.GatewayTokenSecretRef, Namespace: namespace.Name, OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)}},
-				Data: map[string][]byte{"API_SERVER_KEY": []byte("synthetic-native-auth"), "CETIRUN_AUTH_KEY": []byte("synthetic-native-auth")}})
+			native, err := r.newGatewayTokenSecret(agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native.Namespace = namespace.Name
+			h.create(t, native)
 			gateway.keys[token] = &aigateway.Key{Alias: aiGatewayKeyAlias(agent), Models: []string{aiGatewaySharedAccessGroup}, TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: "agent:" + string(agent.UID), AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
 			r.aiGatewayClientFactory = func(context.Context) (aiGatewayKeyClient, error) { return gateway, nil }
 			agent.Status.AIGateway = &api.AIGatewayStatus{Phase: api.AIGatewayPhaseReady, Routed: true, KeyID: token[:aiGatewayKeyIDLength], KeySecretName: aiGatewayKeySecretName,
