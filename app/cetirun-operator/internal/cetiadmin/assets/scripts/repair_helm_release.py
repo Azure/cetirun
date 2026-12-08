@@ -5,8 +5,9 @@
 
 A pending-install revision needs a history without success. A pending-upgrade
 or pending-rollback revision may follow deployed, superseded, or failed ones in
-a contiguous history. Only a deployed revision that Helm kept when it pruned
-the failed revisions after it may stand before a gap.
+a contiguous history. Only the last deployed revision, which Helm keeps when it
+prunes the failed revisions after it, may stand before a gap; a success that
+stopped between its two status writes leaves that revision superseded.
 Uses context cetiadmin and requires CETIADMIN_AGENT_UID for self-exclusion.
 The controller must record status.namespace/status.helmReleaseName before Held.
 Requires spec.helm.maintenance requestID/expectedRevision and a matching current
@@ -249,8 +250,10 @@ def latest_revision(args):
     contiguous = ordered
     if len(ordered) > 1 and ordered[1] - ordered[0] > 1:
         # Helm prunes the oldest revisions but keeps the last deployed one. Only
-        # failed revisions can follow it, because a success supersedes it.
-        require(revisions[ordered[0]][2] == "deployed"
+        # failed revisions can follow it, because a success supersedes it. A
+        # success that stopped between its two status writes leaves it
+        # superseded and its own revision pending, the latest one.
+        require(revisions[ordered[0]][2] in ("deployed", "superseded")
                 and all(revisions[revision][2] == "failed" for revision in ordered[1:-1]), "latest_revision_or_history_gap")
         contiguous = ordered[1:]
     require(len(contiguous) == contiguous[-1] - contiguous[0] + 1, "latest_revision_or_history_gap")
