@@ -189,7 +189,7 @@ To collect the logs of only some Pods of a namespace, select the Pods by their
 labels in `logs.platformPods`. Each entry has a namespace and labels. It selects
 the Pods of that namespace that have all these labels, and their logs go to the
 `Platform` table. For example, these entries select the Cilium agent, the Cilium
-operator, and csi-driver-nfs in `kube-system`:
+operator, and the controller and node Pods of csi-driver-nfs in `kube-system`:
 
 ```yaml
 platform:
@@ -205,12 +205,26 @@ platform:
               io.cilium/app: operator
           - namespace: kube-system
             labels:
-              app.kubernetes.io/name: csi-driver-nfs
+              app: csi-nfs-controller
+          - namespace: kube-system
+            labels:
+              app: csi-nfs-node
 ```
 
 AKS and the Cilium Helm chart give the Cilium agent and operator the same
 labels. To see the labels of the Pods, run
 `kubectl get pods -n kube-system --show-labels`.
+
+Each entry needs at least one label that Agent Pods do not have. An Agent of
+the agent chart can have any `app.kubernetes.io/name`, so the chart refuses an
+entry whose labels are all of these kinds:
+
+- Labels under `app.kubernetes.io/`, `helm.sh/`, or `topology.kubernetes.io/`.
+- Labels of CetiRun, Azure workload identity, or Istio.
+- Labels that Kubernetes adds to the Pods of a StatefulSet.
+
+Such an entry could select the Pods of an Agent, whose output holds
+conversation content.
 
 The routes of Agents, of the ingress gateway, and of the platform namespaces
 come first. A Pod that one of them selects keeps that route. As with a

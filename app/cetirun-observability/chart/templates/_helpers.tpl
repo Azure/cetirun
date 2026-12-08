@@ -119,6 +119,21 @@ names the value to set.
 {{- fail (printf "%s.labels.%s must be a label value that is not empty, as a quoted string if YAML reads it as a number or a boolean: an empty value also selects the Pods without the label" $name $label) }}
 {{- end }}
 {{- end }}
+{{- /* A Pod matches an entry only when it has all its labels. An Agent of the
+   agent chart can have any app.kubernetes.io/name, and the chart, CetiRun,
+   Kubernetes, and Istio give its Pods only the labels below. An entry with
+   another label therefore never selects an Agent Pod, also a renamed one. */}}
+{{- $agentPrefixes := list "app.kubernetes.io" "apps.kubernetes.io" "statefulset.kubernetes.io" "topology.kubernetes.io" "helm.sh" "azure.workload.identity" "security.istio.io" "service.istio.io" "cetirun.microsoft.com" }}
+{{- $selective := false }}
+{{- range $label, $_ := $pod.labels }}
+{{- $prefix := ternary (first (splitList "/" $label)) "" (contains "/" $label) }}
+{{- if not (or (has $label (list "controller-revision-hash" "pod-template-hash")) (has $prefix $agentPrefixes) (hasSuffix ".cetirun.microsoft.com" $prefix)) }}
+{{- $selective = true }}
+{{- end }}
+{{- end }}
+{{- if not $selective }}
+{{- fail (printf "%s.labels must include a label that Agent Pods do not have, such as k8s-app: cilium. An Agent can have any app.kubernetes.io/name, and labels under app.kubernetes.io/, helm.sh/, CetiRun, Azure workload identity, Istio, topology.kubernetes.io/, or those that Kubernetes adds to StatefulSet Pods can be on its Pods" $name) }}
+{{- end }}
 {{- end }}
 {{- if hasKey .Values "image" }}
 {{- fail "image is replaced by collector.image and ingestor.image: the chart runs the ADX-Mon images on MCR" }}
