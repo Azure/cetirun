@@ -6,6 +6,7 @@ package helm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"helm.sh/helm/v3/pkg/action"
+	"helm.sh/helm/v3/pkg/chart"
+	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
@@ -100,16 +103,15 @@ func podEnded(pod *corev1.Pod) bool {
 	return true
 }
 
-// recoverAbandonedRevision marks the latest revision failed when it is pending
-// and its writer has ended, so that the next upgrade starts from it. The
-// revision keeps a label until removeAbandonedObjects has removed what only it
-// created. The caller holds the writer lock of the release in this process.
-func (c *Client) recoverAbandonedRevision(ctx context.Context, cfg *action.Configuration, name string) error {
+// abandonedRevision returns the latest revision when it is pending and its
+// writer has ended, so that the next upgrade can start from it. The caller
+// holds the writer lock of the release in this process.
+func (c *Client) abandonedRevision(ctx context.Context, cfg *action.Configuration, name string) *release.Release {
 	last, err := cfg.Releases.Last(name)
 	if err != nil || !c.writerEnded(ctx, last) {
 		return nil
 	}
-	return markRevisionFailed(cfg, last, "The writer of this revision ended; the CetiRun Operator marked it failed", abandonedObjectsLabel)
+	return last
 }
 
 // repairHeldRevision marks the latest revision failed when it is still the
@@ -123,79 +125,56 @@ func repairHeldRevision(cfg *action.Configuration, name string, revision int) er
 	if last == nil || last.Version != revision || last.Info == nil || !last.Info.Status.IsPending() {
 		return fmt.Errorf("the held Helm revision %d is no longer the pending latest revision", revision)
 	}
-	return markRevisionFailed(cfg, last, "The CetiRun Operator marked the held revision failed when it released the maintenance handoff", "")
+	return markRevisionFailed(cfg, last, "The CetiRun Operator marked the held revision failed when it released the maintenance handoff")
 }
 
-// markRevisionFailed changes only the status of a revision, and adds the given
-// label with the revision number.
-func markRevisionFailed(cfg *action.Configuration, rel *release.Release, description, label string) error {
+func markRevisionFailed(cfg *action.Configuration, rel *release.Release, description string) error {
 	failed, info := *rel, *rel.Info
 	info.Status, info.Description = release.StatusFailed, description
 	failed.Info = &info
-	if label != "" {
-		failed.Labels = maps.Clone(rel.Labels)
-		if failed.Labels == nil {
-			failed.Labels = make(map[string]string)
-		}
-		failed.Labels[label] = strconv.Itoa(rel.Version)
-	}
 	if err := cfg.Releases.Update(&failed); err != nil {
 		return fmt.Errorf("mark the Helm revision %d failed: %w", rel.Version, err)
 	}
 	return nil
 }
 
-// A revision that the Operator recovered keeps this label until the objects
-// that only it created are removed.
-const abandonedObjectsLabel = "cetirun.microsoft.com/abandoned-objects"
-
-// removeAbandonedObjects removes the objects of recovered revisions that the
-// deployed release does not contain. The upgrade after a recovery compares the
-// last deployed revision with the new one, so it does not remove an object
-// that only the abandoned revision created, for example the Copilot proxy of
-// an interrupted upgrade that enabled it. Only an object that still carries
-// the ownership of this release and no keep policy is removed, by its UID.
-// The label stays until every such object is gone, so a later write retries.
-func removeAbandonedObjects(cfg *action.Configuration, namespace, name string) error {
-	history, err := cfg.Releases.History(name)
-	if err != nil {
-		return err
-	}
-	var recovered []*release.Release
-	for _, rel := range history {
-		if rel.Info != nil && rel.Info.Status == release.StatusFailed && rel.Labels[abandonedObjectsLabel] == strconv.Itoa(rel.Version) {
-			recovered = append(recovered, rel)
-		}
-	}
-	if len(recovered) == 0 {
+// removeAbandonedObjects removes the objects that only an abandoned revision
+// created. The upgrade after it compares the last deployed revision with the
+// new one, so Helm would leave an object that is in neither, for example the
+// Copilot proxy of an interrupted upgrade that enabled it. The caller plans in
+// view, which reads the abandoned revision as failed, and marks the revision
+// failed only after this removal: until then the pending revision keeps the
+// inventory, Helm creates no other revision that could prune it, and the next
+// write retries a failed removal. Only an object that still carries the
+// ownership of this release and no keep policy is removed, by its UID.
+func removeAbandonedObjects(ctx context.Context, view *action.Configuration, namespace, name string, abandoned *release.Release,
+	chrt *chart.Chart, values map[string]any,
+) error {
+	deployed, err := view.Releases.Deployed(name)
+	if errors.Is(err, driver.ErrNoDeployedReleases) {
+		// Without a deployed revision, the upgrade compares the abandoned
+		// revision itself with the new one.
 		return nil
 	}
-	deployed, err := cfg.Releases.Deployed(name)
 	if err != nil {
 		return err
 	}
-	current, err := cfg.KubeClient.Build(bytes.NewBufferString(deployed.Manifest), false)
+	plan := action.NewUpgrade(view)
+	plan.Namespace, plan.ReuseValues, plan.DisableHooks = namespace, false, true
+	plan.DryRun, plan.DryRunOption = true, "client"
+	planned, err := plan.RunWithContext(ctx, name, chrt, values)
 	if err != nil {
-		return err
+		return fmt.Errorf("plan the upgrade after the abandoned Helm revision %d: %w", abandoned.Version, err)
 	}
-	for _, rel := range recovered {
-		if rel.Version > deployed.Version {
-			continue
-		}
-		abandoned, err := cfg.KubeClient.Build(bytes.NewBufferString(rel.Manifest), false)
-		if err != nil {
+	var lists [3]kube.ResourceList
+	for i, manifest := range []string{abandoned.Manifest, deployed.Manifest, planned.Manifest} {
+		if lists[i], err = view.KubeClient.Build(bytes.NewBufferString(manifest), false); err != nil {
 			return err
 		}
-		for _, info := range abandoned.Difference(current) {
-			if err := removeAbandonedObject(info, namespace, name); err != nil {
-				return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, rel.Version, err)
-			}
-		}
-		removed := *rel
-		removed.Labels = maps.Clone(rel.Labels)
-		delete(removed.Labels, abandonedObjectsLabel)
-		if err := cfg.Releases.Update(&removed); err != nil {
-			return err
+	}
+	for _, info := range lists[0].Difference(lists[1]).Difference(lists[2]) {
+		if err := removeAbandonedObject(info, namespace, name); err != nil {
+			return fmt.Errorf("remove %s %s of the abandoned Helm revision %d: %w", info.Mapping.GroupVersionKind.Kind, info.Name, abandoned.Version, err)
 		}
 	}
 	return nil

@@ -383,20 +383,25 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 
 	if exists {
 		// An Agent's ordinary upgrade starts again from a revision whose
-		// writer ended while it was pending.
+		// writer ended while it was pending. It reads that revision as failed,
+		// removes the objects that only that revision created, and then marks
+		// it failed.
+		var abandoned *release.Release
 		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
-			if err := c.recoverAbandonedRevision(ctx, cfg, releaseName); err != nil {
-				return err
-			}
+			abandoned = c.abandonedRevision(ctx, cfg, releaseName)
 		}
-		previous, err := cfg.Releases.Deployed(releaseName)
+		view := cfg
+		if abandoned != nil {
+			view = heldRevisionView(cfg, abandoned.Version)
+		}
+		previous, err := view.Releases.Deployed(releaseName)
 		if err != nil {
-			previous, err = cfg.Releases.Last(releaseName)
+			previous, err = view.Releases.Last(releaseName)
 		}
 		if err != nil {
 			return fmt.Errorf("read previous release for registry rollout classification")
 		}
-		last, err := cfg.Releases.Last(releaseName)
+		last, err := view.Releases.Last(releaseName)
 		if err != nil {
 			return fmt.Errorf("read latest release for registry rollout classification")
 		}
@@ -406,6 +411,14 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		// manifest, not a late mutation of the sealed input values.
 		if pullOnly && prepared.sandboxReconcile == nil {
 			ensureObject(values, "runtime")["preserveRunningPod"] = true
+		}
+		if abandoned != nil {
+			if err := removeAbandonedObjects(ctx, view, namespace, releaseName, abandoned, chrt, values); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
+			if err := markRevisionFailed(cfg, abandoned, "The writer of this revision ended; the CetiRun Operator marked it failed"); err != nil {
+				return err
+			}
 		}
 		upgrade := action.NewUpgrade(cfg)
 		upgrade.Namespace = namespace
@@ -423,11 +436,6 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		}
 		if _, err := upgrade.RunWithContext(ctx, releaseName, chrt, values); err != nil {
 			return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
-		}
-		if prepared.maintenance == nil && prepared.sandboxReconcile == nil {
-			if err := removeAbandonedObjects(cfg, namespace, releaseName); err != nil {
-				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
-			}
 		}
 	} else {
 		install := action.NewInstall(cfg)

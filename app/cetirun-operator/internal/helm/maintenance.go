@@ -341,8 +341,10 @@ func maintenancePreflight(ctx context.Context, namespace, name string, prepared 
 	return err
 }
 
-// heldRevisionView reads a pending held revision as the failed revision that
-// its status-only repair leaves, and writes nothing.
+// heldRevisionView reads a pending revision of the given version as the failed
+// revision that its status-only repair leaves: the held revision of a handoff,
+// or an abandoned revision before the Operator marks it failed. It writes
+// nothing.
 func heldRevisionView(cfg *action.Configuration, heldRevision int) *action.Configuration {
 	view := *cfg
 	view.Releases = storage.Init(&repairedHeldRevision{Driver: cfg.Releases.Driver, revision: heldRevision})
