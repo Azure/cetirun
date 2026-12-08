@@ -4,7 +4,9 @@
 """Repair one pending Helm 3.22 revision under a current Held handoff.
 
 A pending-install revision needs a history without success. A pending-upgrade
-or pending-rollback revision may follow deployed, superseded, or failed ones.
+or pending-rollback revision may follow deployed, superseded, or failed ones in
+a contiguous history. Only a deployed revision that Helm kept when it pruned
+the failed revisions after it may stand before a gap.
 Uses context cetiadmin and requires CETIADMIN_AGENT_UID for self-exclusion.
 The controller must record status.namespace/status.helmReleaseName before Held.
 Requires spec.helm.maintenance requestID/expectedRevision and a matching current
@@ -242,8 +244,16 @@ def latest_revision(args):
         require(name == prefix + version and revision not in revisions, "ambiguous_revision_history")
         require(status in (*PENDING, "deployed", "superseded", "failed"), "successful_or_uncertain_history")
         revisions[revision] = (uid, rv, status)
-    require(revisions and max(revisions) == args.revision and len(revisions) == args.revision - min(revisions) + 1,
-            "latest_revision_or_history_gap")
+    ordered = sorted(revisions)
+    require(ordered and ordered[-1] == args.revision, "latest_revision_or_history_gap")
+    contiguous = ordered
+    if len(ordered) > 1 and ordered[1] - ordered[0] > 1:
+        # Helm prunes the oldest revisions but keeps the last deployed one. Only
+        # failed revisions can follow it, because a success supersedes it.
+        require(revisions[ordered[0]][2] == "deployed"
+                and all(revisions[revision][2] == "failed" for revision in ordered[1:-1]), "latest_revision_or_history_gap")
+        contiguous = ordered[1:]
+    require(len(contiguous) == contiguous[-1] - contiguous[0] + 1, "latest_revision_or_history_gap")
     earlier = [value[2] for revision, value in revisions.items() if revision != args.revision]
     require(revisions[args.revision][2] in (*PENDING, "failed"), "successful_or_uncertain_history")
     require(not any(status in PENDING for status in earlier), "unfinished_earlier_revision")
@@ -420,7 +430,6 @@ def arguments(argv):
     require(all(identifier(value) for value in (args.agent_uid, args.namespace_uid, args.request_id)), "invalid_identity_argument")
     require(re.fullmatch(r"[1-9][0-9]{0,9}", args.revision), "invalid_revision")
     args.revision = int(args.revision)
-    require(args.revision <= MAX_HISTORY, "revision_inventory_too_large")
     require(identifier(os.environ.get("CETIADMIN_AGENT_UID")), "self_identity_required")
     require(os.path.isabs(args.backup_dir) and os.path.normpath(args.backup_dir) == args.backup_dir,
             "backup_path_not_absolute_and_clean")

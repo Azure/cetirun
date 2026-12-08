@@ -583,10 +583,27 @@ class RepairHelmReleaseTests(unittest.TestCase):
         self.state["history"] = [self.earlier_revision(2, "deployed")]
         self.save()
         self.assertEqual(json.loads(self.run_cli().stdout)["status"], "repaired")
+        # Helm keeps the last deployed revision when it prunes failed ones after it.
+        for status in ("pending-upgrade", "pending-rollback"):
+            with self.subTest(status=status, history="retained deployed revision"):
+                self.state = fixture()
+                self.fresh_backups(f"retained-{status}")
+                self.at_revision(11, status)
+                self.state["history"] = [self.earlier_revision(1, "deployed")] + [self.earlier_revision(number, "failed") for number in range(3, 11)]
+                self.save()
+                self.assertEqual(json.loads(self.run_cli().stdout)["status"], "repaired")
+        # The number of retained revisions is bounded, not the revision number.
+        self.state = fixture()
+        self.fresh_backups("long-lived")
+        self.at_revision(4097, "pending-upgrade")
+        self.state["history"] = [self.earlier_revision(4096, "deployed")]
+        self.save()
+        self.assertEqual(json.loads(self.run_cli().stdout)["status"], "repaired")
 
     def test_pending_upgrade_needs_finished_and_contiguous_history(self):
         for history in ({1: "pending-install"}, {1: "pending-upgrade"}, {1: "deployed", 2: "pending-rollback"}, {1: "uninstalled"},
-                        {1: "deployed", 3: "superseded"}):
+                        {1: "deployed", 3: "superseded"}, {1: "failed", 3: "failed"}, {1: "superseded", 3: "failed"},
+                        {1: "deployed", 3: "failed", 5: "failed"}, {1: "deployed", 2: "deployed", 4: "failed"}):
             with self.subTest(history=history):
                 self.state = fixture()
                 self.at_revision(max(history) + 1, "pending-upgrade")
