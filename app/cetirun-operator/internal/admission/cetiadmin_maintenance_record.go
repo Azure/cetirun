@@ -95,6 +95,62 @@ func (h *CetiAdminHandler) maintenanceRecordOrphaned(ctx context.Context, reques
 	return agent.UID != owner.UID || agent.DeletionTimestamp != nil
 }
 
+// maintenanceRecordReleased reports an update that only releases a Helm
+// maintenance record from the deletion of its Agent or of itself, as the
+// garbage collector makes it: it removes the reference to an Agent that is
+// gone or being deleted, when that Agent orphans its dependents, and a
+// finalizer of the garbage collector from a record that is being deleted. The
+// contents of the record and the reference to a live Agent stay protected.
+func (h *CetiAdminHandler) maintenanceRecordReleased(ctx context.Context, request admission.Request) bool {
+	var next, old corev1.ConfigMap
+	if decodeJSON(request.Object.Raw, &next, false) != nil || decodeJSON(request.OldObject.Raw, &old, false) != nil {
+		return false
+	}
+	removedOwners, ok := removedEntries(old.OwnerReferences, next.OwnerReferences)
+	if !ok {
+		return false
+	}
+	removedFinalizers, ok := removedEntries(old.Finalizers, next.Finalizers)
+	if !ok || len(removedOwners)+len(removedFinalizers) == 0 || (len(removedFinalizers) != 0 && old.DeletionTimestamp == nil) {
+		return false
+	}
+	for _, finalizer := range removedFinalizers {
+		if finalizer != metav1.FinalizerOrphanDependents && finalizer != metav1.FinalizerDeleteDependents {
+			return false
+		}
+	}
+	for _, owner := range removedOwners {
+		if owner.APIVersion != api.GroupVersion.String() || owner.Kind != "Agent" || owner.Name == "" || owner.UID == "" {
+			return false
+		}
+		agent := &api.Agent{}
+		if err := h.reader.Get(ctx, client.ObjectKey{Name: owner.Name}, agent); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return false
+			}
+		} else if agent.UID == owner.UID && agent.DeletionTimestamp == nil {
+			return false
+		}
+	}
+	next.OwnerReferences, next.Finalizers, next.ManagedFields = old.OwnerReferences, old.Finalizers, old.ManagedFields
+	return reflect.DeepEqual(next, old)
+}
+
+// removedEntries returns the entries of old that next leaves out, when next
+// keeps the others in their order and adds none.
+func removedEntries[T any](old, next []T) ([]T, bool) {
+	var removed []T
+	kept := 0
+	for _, entry := range old {
+		if kept < len(next) && reflect.DeepEqual(next[kept], entry) {
+			kept++
+			continue
+		}
+		removed = append(removed, entry)
+	}
+	return removed, kept == len(next)
+}
+
 func (h *CetiAdminHandler) heldMaintenanceTarget(ctx context.Context, agent *api.Agent, target cetiadmin.TargetIdentity) (cetiadmin.TargetIdentity, error) {
 	if target.Protected || !cetiadmin.MaintenanceHeld(agent) {
 		return cetiadmin.TargetIdentity{}, fmt.Errorf("Helm writes require a current Held ordinary runtime")

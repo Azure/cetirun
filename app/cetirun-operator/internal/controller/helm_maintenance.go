@@ -225,6 +225,29 @@ func (r *AgentReconciler) maintenanceKey(agent *api.Agent) client.ObjectKey {
 	return client.ObjectKey{Namespace: r.OperatorNamespace, Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16])}
 }
 
+// retireHelmMaintenance deletes the Helm maintenance record of a deleting
+// Agent. A deleting Agent cannot reach Held, so the record authorizes no Helm
+// write. An Agent that is deleted with orphan propagation would otherwise
+// leave the record without its owner, and only the Operator may delete it.
+func (r *AgentReconciler) retireHelmMaintenance(ctx context.Context, agent *api.Agent) error {
+	if r.OperatorNamespace == "" {
+		return nil
+	}
+	object := &corev1.ConfigMap{}
+	if err := r.customReader().Get(ctx, r.maintenanceKey(agent), object); apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("read the Helm maintenance record of a deleting Agent: %w", err)
+	}
+	if object.DeletionTimestamp != nil {
+		return nil
+	}
+	if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete the Helm maintenance record of a deleting Agent: %w", err)
+	}
+	return nil
+}
+
 func (r *AgentReconciler) readMaintenance(ctx context.Context, agent *api.Agent) (*corev1.ConfigMap, *helmMaintenanceRecord, error) {
 	if r.OperatorNamespace == "" {
 		return nil, nil, fmt.Errorf("Helm maintenance requires the configured Operator namespace")

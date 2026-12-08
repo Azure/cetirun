@@ -643,6 +643,83 @@ func TestCetiAdminMaintenanceRecordGoesWithItsAgent(t *testing.T) {
 	}
 }
 
+func TestCetiAdminMaintenanceRecordReleasedFromADeletion(t *testing.T) {
+	collector := authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:generic-garbage-collector", Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+	deleting := func(ctx context.Context, f cetiAdminFixture) error {
+		current := &api.Agent{}
+		if err := f.kube.Get(ctx, client.ObjectKeyFromObject(f.target), current); err != nil {
+			return err
+		}
+		current.Finalizers = []string{metav1.FinalizerOrphanDependents}
+		if err := f.kube.Update(ctx, current); err != nil {
+			return err
+		}
+		return f.kube.Delete(ctx, current)
+	}
+	gone := func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }
+	states := []struct {
+		name  string
+		setup func(context.Context, cetiAdminFixture) error
+	}{{"Agent live", nil}, {"Agent being deleted", deleting}, {"Agent gone", gone}}
+	inDeletion := func(old, next *corev1.ConfigMap, finalizer string) {
+		now := metav1.Now()
+		old.DeletionTimestamp, next.DeletionTimestamp = &now, &now
+		old.Finalizers, next.Finalizers = []string{finalizer}, nil
+	}
+	for _, test := range []struct {
+		name   string
+		change func(old, next *corev1.ConfigMap)
+		want   [3]bool
+	}{
+		{"remove the Agent reference", func(_, next *corev1.ConfigMap) { next.OwnerReferences = nil }, [3]bool{false, true, true}},
+		{"remove the reference and change the record", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences, next.Data["maintenance.json"] = nil, `{"version":1}`
+		}, [3]bool{}},
+		{"remove the reference and change a label", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences, next.Labels = nil, map[string]string{"example.com/changed": "true"}
+		}, [3]bool{}},
+		{"add a reference", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences = append(next.OwnerReferences, metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid"})
+		}, [3]bool{}},
+		{"replace the Agent reference", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid"}}
+		}, [3]bool{}},
+		{"remove the finalizer of a record in foreground deletion", func(old, next *corev1.ConfigMap) {
+			inDeletion(old, next, metav1.FinalizerDeleteDependents)
+		}, [3]bool{true, true, true}},
+		{"remove the finalizer of a record in orphan deletion", func(old, next *corev1.ConfigMap) {
+			inDeletion(old, next, metav1.FinalizerOrphanDependents)
+		}, [3]bool{true, true, true}},
+		{"remove another finalizer", func(old, next *corev1.ConfigMap) { inDeletion(old, next, "example.com/keep") }, [3]bool{}},
+		{"remove a finalizer of a record that is not being deleted", func(old, next *corev1.ConfigMap) {
+			old.Finalizers, next.Finalizers = []string{metav1.FinalizerDeleteDependents}, nil
+		}, [3]bool{}},
+		{"change nothing", func(*corev1.ConfigMap, *corev1.ConfigMap) {}, [3]bool{}},
+	} {
+		for i, state := range states {
+			t.Run(test.name+"/"+state.name, func(t *testing.T) {
+				f := newCetiAdminFixture(t)
+				ctx := context.Background()
+				hash := sha256.Sum256([]byte(f.target.UID))
+				old := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16]), Namespace: f.source.Namespace, UID: "record-uid", ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Agent", Name: f.target.Name, UID: f.target.UID, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)}}},
+					Data: map[string]string{"maintenance.json": "{}"}}
+				next := old.DeepCopy()
+				test.change(old, next)
+				if state.setup != nil {
+					if err := state.setup(ctx, f); err != nil {
+						t.Fatal(err)
+					}
+				}
+				response := f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "ConfigMap", "configmaps", next, old, collector))
+				if response.Allowed != test.want[i] {
+					t.Fatalf("update allowed=%v: %v", response.Allowed, response.Result)
+				}
+			})
+		}
+	}
+}
+
 func TestCetiAdminMaintenanceLetsADeletingAgentFinish(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	old := f.target.DeepCopy()

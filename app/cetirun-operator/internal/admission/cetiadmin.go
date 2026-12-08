@@ -265,8 +265,11 @@ func (h *CetiAdminHandler) protectSource(ctx context.Context, request admission.
 	}
 	controller := authenticated(request.UserInfo) && request.UserInfo.Username == h.config.ControllerUsername
 	if maintenance && !controller {
-		if request.Operation == admissionv1.Delete && h.maintenanceRecordOrphaned(ctx, request) {
+		switch {
+		case request.Operation == admissionv1.Delete && h.maintenanceRecordOrphaned(ctx, request):
 			return admission.Allowed("the Agent of this Helm maintenance record is gone or being deleted"), true
+		case request.Operation == admissionv1.Update && h.maintenanceRecordReleased(ctx, request):
+			return admission.Allowed("the garbage collector releases this Helm maintenance record from a deletion"), true
 		}
 		return admission.Denied("only the Operator writes Helm maintenance records"), true
 	}
