@@ -232,6 +232,8 @@ def upstream_registry_module():
 CATALOG = "litellm.utils"
 # LiteLLM's module of its Responses API, and its module that resolves the provider of a call.
 RESPONSES_API = "litellm.responses.main"
+RESPONSES_STREAMING = "litellm.responses.streaming_iterator"
+CALL_TYPES = "litellm.types.utils"
 PROVIDER_LOGIC = "litellm.litellm_core_utils.get_llm_provider_logic"
 # LiteLLM's module that removes a path into a parameter, and its module that picks the API of a Messages API call.
 NESTED_PATHS = "litellm.litellm_core_utils.dot_notation_indexing"
@@ -760,12 +762,13 @@ class CallingRouter(CooldownRouter):
     Completions, it refuses what LiteLLM's own check refuses before a mock response: a reasoning effort for gpt-4o,
     sampling parameters for gpt-5 unless its effort is none, and an effort of none for gpt-5 on Azure, where the call's
     base_model names the model when it has one. It calls an azure_ai deployment of gpt-4o or gpt-5 through Azure, as
-    LiteLLM does, unless its api_base is Foundry's model inference endpoint. And it answers with the deployment's mock
-    response. A Responses API call answers with the mock response before any check, as LiteLLM's does, and so does a
-    Messages API call."""
+    LiteLLM does, unless its endpoint, the first of endpoints that the call sets (its base_url over its api_base), is
+    Foundry's model inference endpoint. And it answers with the deployment's mock response. A Responses API call
+    answers with the mock response before any check, as LiteLLM's does, and so does a Messages API call."""
 
     litellm = None
     uses_the_answer = True
+    endpoints = ("base_url", "api_base")
 
     async def hooked(self, model, call_type, **params):
         """The arguments of a call to the deployment of the model after each callback's deployment hook."""
@@ -792,7 +795,7 @@ class CallingRouter(CooldownRouter):
     async def acompletion(self, model, messages, **params):
         kwargs = await self.hooked(model, "acompletion", messages=messages, **params)
         provider, name = kwargs["model"].split("/", 1)
-        host = urllib.parse.urlparse(kwargs.get("api_base") or "").hostname or ""
+        host = urllib.parse.urlparse(next(filter(None, map(kwargs.get, self.endpoints)), "")).hostname or ""
         if provider == "azure_ai" and name in ("gpt-4o", "gpt-5") and not host.endswith(".services.ai.azure.com"):
             provider = "azure"
         if provider == "azure" and kwargs.get("base_model"):
@@ -1109,7 +1112,7 @@ class GuardTest(unittest.TestCase):
         self.assertFalse(self.module.install_router_alias_listing())
         self.assertEqual(self.module.PATCHED, {"mark_form": False, "failover_past_affinity": False,
                                                "router_alias_listing": False, "savings_provider_lookup": False,
-                                               "kept_upstream_limits": False})
+                                               "kept_upstream_limits": False, "websocket_turns": False})
         # The build's exercise of each replacement fails as well.
         self.assertFalse(any(result is True for result in self.module.exercise_patches().values()))
 
@@ -1974,7 +1977,7 @@ class GuardTest(unittest.TestCase):
             "resolve_chat_reasoning": resolve_chat_reasoning}})
 
     def with_responses_api(self, native=("openai", "azure", "azure_ai", "litellm_proxy"), refused_reasoning=("gpt-4o",),
-                           restores=True, refusing=("openai",)):
+                           restores=True, refusing=("openai",), last_part=True):
         """LiteLLM 1.110.1's Responses API, where a call's temperature, top_p and reasoning are concerned: its
         configurations of that API for the providers in native, picked for the model name that LiteLLM dispatches
         (_resolve_responses_api_provider_config, _dispatched_model_name: the model without the prefix of its provider,
@@ -1984,10 +1987,12 @@ class GuardTest(unittest.TestCase):
         and the call's final parameters (get_optional_params_responses_api): with drop_params, what the call allows
         and the mapper dropped is put back, for the names in restores, or every name when it is True. For a model of
         the series, by the name that it
-        gets, the rules of the provider (Azure's for azure, Foundry's for azure_ai, OpenAI's otherwise) keep a
-        temperature other than 1 and top_p only while the effort resolves to none; the mappers of the providers in
-        refusing (OpenAI's) refuse reasoning for the models in refused_reasoning. The configurations asked for, as
-        (provider, model, api_base)."""
+        gets, the rules of the provider (Azure's for azure, Foundry's for azure_ai, OpenAI's otherwise) refuse an
+        effort of none that the model does not take, and keep a temperature other than 1 and top_p only while the
+        effort resolves to none; the mappers of the providers in refusing (OpenAI's) refuse reasoning for the models in
+        refused_reasoning, by the last part of the name that they judge, whose entry LiteLLM's model information reads
+        for a name with a path (by the whole name without last_part). The configurations asked for, as (provider,
+        model, api_base)."""
         module, asked = self.module, []
 
         class ResponsesConfig:
@@ -2005,7 +2010,8 @@ class GuardTest(unittest.TestCase):
                 params = dict(params)
                 reasoning = params.get("reasoning")
                 effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
-                if self.provider in refusing and effort is not None and model in refused_reasoning:
+                judged = model.rsplit("/", 1)[-1] if last_part else model
+                if self.provider in refusing and effort is not None and judged in refused_reasoning:
                     if not drop_params:
                         raise ValueError("synthetic UnsupportedParamsError: reasoning")
                     params.pop("reasoning")
@@ -2013,6 +2019,11 @@ class GuardTest(unittest.TestCase):
                 rules = self.rules()
                 if rules is None or not rules.is_model_gpt_5_model(model):
                     return params
+                if effort == "none" and not rules._supports_reasoning_effort_level(model, "none"):
+                    if not drop_params:
+                        raise ValueError("synthetic UnsupportedParamsError: reasoning effort none")
+                    params.pop("reasoning")
+                    effort = None
                 effort_none = rules._supports_reasoning_effort_level(model, "none") and rules.effort_resolves_to_none(
                     model, effort)
                 for name in ("temperature", "top_p"):
@@ -2123,16 +2134,21 @@ class GuardTest(unittest.TestCase):
         self.set_module_attribute(NESTED_PATHS, "delete_nested_value", delete_nested_value)
         return removed
 
-    def with_messages_api(self, native=("anthropic",), responses=("openai",)):
+    def with_messages_api(self, native=("anthropic",), responses=("openai",), endpoints=True):
         """LiteLLM 1.110.1's choice of API for a Messages API call (messages_target): the Messages API itself for the
-        providers in native, the Responses API for those in responses, and Chat Completions for the others, by the
-        prefix of the model or the call's custom_llm_provider. The calls asked about, as (model, provider, api_base)."""
+        providers in native, and for a deployment that serves it itself (model_info.supported_endpoints with
+        /v1/messages; not without endpoints), the Responses API for those in responses, and Chat Completions for the
+        others, by the prefix of the model or the call's custom_llm_provider. The calls asked about, as (model,
+        provider, api_base)."""
         asked = []
 
         def messages_target(model, custom_llm_provider, model_info, api_base):
             asked.append((model, custom_llm_provider, api_base))
             provider = custom_llm_provider or model.partition("/")[0]
-            return "messages" if provider in native else "responses" if provider in responses else "chat_completions"
+            own = endpoints and isinstance(model_info, dict) and "/v1/messages" in (
+                model_info.get("supported_endpoints") or ())
+            return ("messages" if provider in native or own else "responses" if provider in responses
+                    else "chat_completions")
 
         self.set_module_attribute(MESSAGES_DISPATCH, "messages_target", messages_target)
         return asked
@@ -2700,14 +2716,21 @@ class GuardTest(unittest.TestCase):
                         call = self.called(request, target, call_type)
                     self.assertEqual(call["temperature"], 0)
         self.assertIn(("openai/gpt-5", None, None), asked)
-        # A call that LiteLLM sends through the Messages API itself is judged as before, and so is one when the guard
-        # cannot tell.
+        # A call that LiteLLM sends through the Messages API itself keeps its sampling parameters too (fifth review of
+        # #729): LiteLLM's formatter of that API sends them as they are, and there is no other call to judge them. So
+        # does one when the guard cannot tell, which LiteLLM sends through another API with its own call.
         self.with_messages_api(native=("anthropic", "openai"))
-        with self.assertLogs(LOGGER, "WARNING"):
-            self.assertNotIn("temperature", self.called(request, gpt5, "anthropic_messages"))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, gpt5, "anthropic_messages")["temperature"], 0)
         self.set_module_attribute(MESSAGES_DISPATCH, "messages_target", None)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, gpt5, "anthropic_messages")["temperature"], 0)
+        # As such a call, it loses the reasoning of a model that does not reason; a call through another API would be
+        # judged again.
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
         with self.assertLogs(LOGGER, "WARNING"):
-            self.assertNotIn("temperature", self.called(request, gpt5, "anthropic_messages"))
+            self.assertNotIn("reasoning_effort",
+                             self.called({**request, "reasoning_effort": "low"}, nano, "anthropic_messages"))
         # A provider that signs in on the lookup of its provider is not asked about.
         asked = self.with_messages_api()
         copilot = self.model_deployment("gpt-5", "github_copilot/gpt-5")
@@ -2717,6 +2740,338 @@ class GuardTest(unittest.TestCase):
         self.with_messages_api()
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertNotIn("temperature", self.called(request, gpt5, "acompletion"))
+        # The call that LiteLLM sends through another API judges a model that does not reason too: an effort for gpt-4o
+        # is left to it.
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({**request, "reasoning_effort": "low"}, nano,
+                                         "anthropic_messages")["reasoning_effort"], "low")
+
+    def test_a_messages_api_call_to_a_deployment_that_serves_that_api_keeps_its_sampling(self):
+        # Fifth review of #729: a compatible backend that serves /v1/messages under openai/gpt-5 gets a Messages API
+        # call as it is (model_info.supported_endpoints): LiteLLM's formatter of that API takes temperature 0, which
+        # the guard removed by the rules of Chat Completions. A model that does not reason still loses its effort.
+        self.with_litellms_rules()
+        native = self.model_deployment("gpt-5", "openai/gpt-5")
+        native["model_info"]["supported_endpoints"] = ["/v1/messages", "/v1/chat/completions"]
+        request = {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "temperature": 0, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "hi"}]}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, native, "anthropic_messages")["temperature"], 0)
+        # Chat Completions to the same deployment still follow their rules.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called(request, native, "acompletion"))
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        nano["model_info"]["supported_endpoints"] = ["/v1/messages"]
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called({**request, "reasoning_effort": "low"}, nano, "anthropic_messages")
+        self.assertEqual((call["temperature"], "reasoning_effort" in call), (0, False))
+        self.assertIn("removed reasoning_effort from a request for gpt-4o, which does not reason.", logs.output[0])
+
+    def test_a_chat_completions_call_goes_to_its_base_url_over_its_api_base(self):
+        # Fifth review of #729: LiteLLM's Chat Completions take a call's base_url over its api_base as the endpoint,
+        # by which LiteLLM resolves an azure_ai deployment. With an Azure OpenAI endpoint as base_url only,
+        # azure_ai/gpt-4o backed by azure/gpt-5 kept temperature 0, which LiteLLM then refused with 400; the other way
+        # round, a temperature that LiteLLM takes went.
+        self.with_litellms_rules()
+        asked = self.with_provider_resolution()
+        endpoint = "https://synthetic.openai.azure.com"
+        gpt5 = self.model_deployment("foundry", "azure_ai/gpt-4o", base_model="azure/gpt-5")
+        gpt4o = self.model_deployment("foundry", "azure_ai/gpt-5", base_model="azure/gpt-4o")
+        for target in (gpt5, gpt4o):
+            target["litellm_params"].update(base_url=endpoint, api_base="https://synthetic.services.ai.azure.com/models")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt5))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+        self.assertIn(("azure_ai/gpt-4o", None, endpoint), asked)
+        # LiteLLM's Responses API reads api_base only: there, Foundry's endpoint keeps Foundry's rules.
+        del asked[:]
+        self.responses({"temperature": 0}, gpt4o)
+        self.assertNotIn(endpoint, [api_base for _, _, api_base in asked])
+
+    def test_the_responses_api_judges_the_reasoning_of_a_model_by_the_name_that_its_mapper_reads(self):
+        # Fifth review of #729: Chat Completions do not know openai/team/gpt-4o and take reasoning_effort for it, while
+        # LiteLLM's mapper of the Responses API judges gpt-4o, which does not reason, and refused reasoning low with
+        # 400. A model of the series keeps a level that it does not take, which is LiteLLM's to judge.
+        self.with_litellms_rules()
+        team = self.model_deployment("team", "openai/team/gpt-4o")
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses({"reasoning": {"effort": "low"}}, team)
+        self.assertNotIn("reasoning", call)
+        self.assertIn("removed reasoning from a request for openai/team/gpt-4o, which does not reason.", logs.output[0])
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"reasoning_effort": "low"}, team)["reasoning_effort"], "low")
+            call = self.responses({"reasoning": {"effort": "none"}}, self.model_deployment("gpt-5", "openai/gpt-5"))
+        self.assertEqual(call["reasoning"], {"effort": "none"})
+        # A reasoning that the call's additional_drop_params remove is LiteLLM's to remove.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses({"reasoning": {"effort": "low"}, "additional_drop_params": ["reasoning"]}, team)
+        self.assertEqual(call["reasoning"], {"effort": "low"})
+
+    def with_responses_websocket(self, merge="fill"):
+        """LiteLLM 1.110.1's native Responses WebSocket, where the deployment's defaults of a connection are concerned:
+        the call type of the connection (CallTypes.aresponses_websocket); its opening (_aresponses_websocket), which
+        builds the defaults from the call's arguments without the model and api_base, which it takes as its own
+        (_build_responses_websocket_request_defaults: the deployment's Responses API parameters, with its
+        reasoning_effort as a reasoning object when it has none, without what its additional_drop_params name, and its
+        extra_body to override a frame), and hands them to its handler; and its filling of them into a turn's
+        response.create frame (ResponsesWebSocketStreaming._with_request_defaults), where the frame sets none (merge
+        "fill"; "none" fills none in, "override" fills them in over the frame's own). Installs the guard's wrapper of
+        the defaults. The arguments of each connection that the handler got."""
+        opened = []
+        sent = ("reasoning", "temperature", "top_p", "max_output_tokens", "text", "tools", "tool_choice", "include")
+
+        class RequestDefaults:
+            def __init__(self, fill_missing, overrides):
+                self.fill_missing, self.overrides = fill_missing, overrides
+
+            def merged_into(self, request):
+                if merge == "none":
+                    return {**request, **self.overrides}
+                if merge == "override":
+                    return {**request, **self.fill_missing, **self.overrides}
+                return {**self.fill_missing, **request, **self.overrides}
+
+        def build_defaults(kwargs):
+            effort = kwargs.get("reasoning_effort") if kwargs.get("reasoning") is None else None
+            reasoning = (dict(effort) if isinstance(effort, dict) else {"effort": effort}) if effort is not None else None
+            candidate = {**kwargs, **({"reasoning": reasoning} if reasoning is not None else {})}
+            drops = candidate.get("additional_drop_params") or ()
+            return RequestDefaults({name: candidate[name] for name in sent
+                                    if candidate.get(name) is not None and name not in drops},
+                                   dict(kwargs.get("extra_body") or {}))
+
+        async def async_responses_websocket(**kwargs):
+            opened.append(kwargs)
+
+        async def open_connection(model, websocket, api_base=None, api_key=None, timeout=None, **kwargs):
+            main = sys.modules[RESPONSES_API]
+            deployment_kwargs = {name: value for name, value in kwargs.items()
+                                 if name not in ("input", "previous_response_id")}
+            return await main.base_llm_http_handler.async_responses_websocket(
+                model=model, websocket=websocket, api_base=api_base,
+                request_defaults=main._build_responses_websocket_request_defaults(deployment_kwargs))
+
+        async def decorated(*args, **kwargs):
+            return await open_connection(*args, **kwargs)
+
+        decorated.__wrapped__ = open_connection
+
+        class ResponsesWebSocketStreaming:
+            def __init__(self, request_defaults=None):
+                self.request_defaults = request_defaults
+
+            def _with_request_defaults(self, msg_obj):
+                if self.request_defaults is None:
+                    return msg_obj
+                nested = msg_obj.get("response")
+                if isinstance(nested, dict):
+                    return {**msg_obj, "response": self.request_defaults.merged_into(nested)}
+                return {**self.request_defaults.merged_into(msg_obj), "type": msg_obj["type"]}
+
+        self.set_module_attribute(RESPONSES_API, "_build_responses_websocket_request_defaults", build_defaults)
+        self.set_module_attribute(RESPONSES_API, "base_llm_http_handler",
+                                  types.SimpleNamespace(async_responses_websocket=async_responses_websocket))
+        self.set_module_attribute(RESPONSES_API, "_aresponses_websocket", decorated)
+        self.set_module_attribute(RESPONSES_STREAMING, "ResponsesWebSocketStreaming", ResponsesWebSocketStreaming)
+        self.set_module_attribute(CALL_TYPES, "CallTypes",
+                                  types.SimpleNamespace(aresponses_websocket=CallType("_aresponses_websocket")))
+        self.assertTrue(self.module.install_websocket_turns())
+        return opened
+
+    def opened_websocket(self, deployment, opened, **request):
+        """A connection to the deployment's native Responses WebSocket, opened as LiteLLM 1.110.1's router opens one:
+        with the deployment's litellm_params and model_info as the call's arguments, the request's over them, and the
+        metadata with the model name, the deployment hook and then the call, in one task. The arguments that the hook
+        left, and the defaults that LiteLLM handed its handler."""
+        params = dict(deployment["litellm_params"])
+        kwargs = {**params, **request, "model": params["model"], "model_info": dict(deployment.get("model_info") or {}),
+                  "litellm_metadata": {"model_group": deployment["model_name"], "deployment": params["model"]}}
+
+        async def opening():
+            kept = await self.guard.async_pre_call_deployment_hook(kwargs, CallType("_aresponses_websocket"))
+            await sys.modules[RESPONSES_API]._aresponses_websocket.__wrapped__(websocket=None, **kept)
+            return kept
+
+        before = len(opened)
+        kept = asyncio.run(opening())
+        return kept, opened[before]["request_defaults"]
+
+    @staticmethod
+    def websocket_turn(defaults, frame):
+        """A turn's frame with the connection's defaults, as LiteLLM 1.110.1 fills them in."""
+        streaming = sys.modules[RESPONSES_STREAMING].ResponsesWebSocketStreaming
+        return streaming._with_request_defaults(types.SimpleNamespace(request_defaults=defaults), copy.deepcopy(frame))
+
+    def test_a_responses_websocket_keeps_the_deployments_defaults_and_each_turn_is_judged(self):
+        # Fifth review of #729: LiteLLM calls the deployment hook once, when a connection to a provider's native
+        # Responses WebSocket opens, with the deployment's defaults, fills those into each turn's response.create frame
+        # where the frame sets none, and sends the frame without its mapper. Judged as a Chat Completions call,
+        # gpt-5.5 with a reasoning object of effort none lost its temperature 0 there, and each turn without its own
+        # got the backend's default.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"].update(reasoning={"effort": "none"}, temperature=0)
+        create = {"type": "response.create", "input": "hi"}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            kept, defaults = self.opened_websocket(gpt55, opened)
+            first = self.websocket_turn(defaults, create)
+            explicit = self.websocket_turn(defaults, {**create, "temperature": 0.5})
+        self.assertEqual((kept["temperature"], kept["reasoning"]), (0, {"effort": "none"}))
+        self.assertEqual(first, {**create, "reasoning": {"effort": "none"}, "temperature": 0})
+        self.assertEqual(explicit["temperature"], 0.5)
+        # A turn that reasons loses the deployment's temperature, which the model refuses while it reasons, also in
+        # the nested form, whose other fields stay.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            high = self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high"}})
+            nested = self.websocket_turn(defaults, {"type": "response.create", "response": {
+                "input": "hi", "reasoning": {"effort": "high", "summary": "auto"}}})
+        self.assertEqual(high, {**create, "reasoning": {"effort": "high"}})
+        self.assertEqual(nested, {"type": "response.create", "response": {
+            "input": "hi", "reasoning": {"effort": "high", "summary": "auto"}}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed temperature from a turn of a Responses WebSocket for gpt-5.5, which LiteLLM's mapper of "
+                      "the Responses API refuses while the model reasons.", logs.output[0])
+        # The deployment's reasoning_effort is the turn's reasoning object, as LiteLLM fills it in.
+        default = copy.deepcopy(gpt55)
+        default["litellm_params"].pop("reasoning")
+        default["litellm_params"]["reasoning_effort"] = "high"
+        _, defaults = self.opened_websocket(default, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, create), {**create, "reasoning": {"effort": "high"}})
+        # A model that does not reason loses the reasoning of a turn, and keeps its sampling.
+        _, nano = self.opened_websocket(self.model_deployment("gpt-4o", "openai/gpt-4o"), opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            turn = self.websocket_turn(nano, {**create, "reasoning": {"effort": "low"}, "temperature": 0})
+        self.assertEqual(turn, {**create, "temperature": 0})
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for gpt-4o, which does not reason.",
+                      logs.output[0])
+
+    def test_a_responses_websocket_turn_is_judged_as_litellm_sends_it(self):
+        # LiteLLM sends a turn without its mapper: drop settings in a frame do not drop anything, and go on as they
+        # are; a parameter that the deployment allows stays, as LiteLLM's Responses API sends it with drop_params.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["temperature"] = 0
+        _, defaults = self.opened_websocket(gpt55, opened)
+        frame = {"type": "response.create", "input": "hi", "reasoning": {"effort": "high"}, "drop_params": True,
+                 "additional_drop_params": ["reasoning"], "allowed_openai_params": ["temperature"]}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, frame),
+                             {key: value for key, value in frame.items()})
+        allowed = copy.deepcopy(gpt55)
+        allowed["litellm_params"]["allowed_openai_params"] = ["temperature"]
+        _, defaults = self.opened_websocket(allowed, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"}})
+        self.assertEqual(turn["temperature"], 0)
+
+    def test_a_responses_websocket_turn_goes_as_it_is_when_the_guard_cannot_judge_it(self):
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["temperature"] = 0
+        _, defaults = self.opened_websocket(gpt55, opened)
+
+        def failing(*args, **kwargs):
+            raise ValueError("synthetic: the guard fails")
+
+        self.module.strip_sampling = failing
+        with self.assertLogs(LOGGER, "ERROR") as logs:
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"}})
+        self.assertEqual(turn["temperature"], 0)
+        self.assertIn("could not judge a turn of a Responses WebSocket for gpt-5.5; it goes as it is.", logs.output[0])
+
+    def test_defaults_that_litellm_builds_without_the_hooks_record_are_litellms(self):
+        # The guard judges the turns of the connection whose opening its deployment hook saw, once.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        build = sys.modules[RESPONSES_API]._build_responses_websocket_request_defaults
+        plain = build({"temperature": 0})
+        self.assertNotIsInstance(plain, self.module.JudgedTurns)
+        _, judged = self.opened_websocket(self.model_deployment("gpt-5.5", "openai/gpt-5.5"), opened)
+        self.assertIsInstance(judged, self.module.JudgedTurns)
+        self.assertNotIsInstance(build({"temperature": 0}), self.module.JudgedTurns)
+        self.assertEqual(judged.fill_missing, {})
+
+        # Also in the task of the connection: defaults that LiteLLM builds there again are its own.
+        async def built_twice():
+            await self.guard.async_pre_call_deployment_hook({"model": "openai/gpt-4o", "model_info": {}},
+                                                            CallType("_aresponses_websocket"))
+            return build({"temperature": 0}), build({"temperature": 0})
+
+        first, again = asyncio.run(built_twice())
+        self.assertIsInstance(first, self.module.JudgedTurns)
+        self.assertNotIsInstance(again, self.module.JudgedTurns)
+
+    def test_the_build_needs_the_turns_of_a_responses_websocket_judged(self):
+        # Fifth review of #729: the build opens a connection to a native Responses WebSocket the way LiteLLM opens one,
+        # and fills its defaults into turns the way LiteLLM fills them in.
+        self.with_litellms_rules()
+        self.with_responses_websocket()
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        main = sys.modules[RESPONSES_API]
+        # Not a LiteLLM that calls the connection by another type: the hook judged it as Chat Completions.
+        self.set_module_attribute(CALL_TYPES, "CallTypes", types.SimpleNamespace(aresponses_websocket=CallType("ws")))
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        self.set_module_attribute(CALL_TYPES, "CallTypes",
+                                  types.SimpleNamespace(aresponses_websocket=CallType("_aresponses_websocket")))
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that builds the defaults by another function, which the guard does not wrap.
+        opening = main._aresponses_websocket
+        defaults_type = type(main._build_responses_websocket_request_defaults({}))
+
+        async def other_builder(model, websocket, api_base=None, **kwargs):
+            defaults = defaults_type({"temperature": 0}, {})
+            return await main.base_llm_http_handler.async_responses_websocket(model=model, request_defaults=defaults)
+
+        async def decorated(*args, **kwargs):
+            return await other_builder(*args, **kwargs)
+
+        decorated.__wrapped__ = other_builder
+        main._aresponses_websocket = decorated
+        self.assertIs(self.module.exercise_websocket_turns(), False)
+        main._aresponses_websocket = opening
+        # Nor one that fills a turn otherwise than by the defaults it was given.
+        streaming = sys.modules[RESPONSES_STREAMING].ResponsesWebSocketStreaming
+        fill = streaming._with_request_defaults
+        streaming._with_request_defaults = lambda self, msg_obj: {**self.request_defaults.fill_missing, **msg_obj}
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            streaming._with_request_defaults = fill
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that fills no defaults into a turn, or fills them in over the turn's own.
+        for merge in ("none", "override"):
+            with self.subTest(merge=merge):
+                self.with_responses_websocket(merge=merge)
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        self.with_responses_websocket()
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor a guard that judges a turn without the rule of the sampling, or of a model that does not reason.
+        for rule in ("strip_sampling", "strip_refused_reasoning"):
+            with self.subTest(rule=rule):
+                judged = getattr(self.module, rule)
+                setattr(self.module, rule, lambda *args, **kwargs: [])
+                try:
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+                finally:
+                    setattr(self.module, rule, judged)
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one whose opening has no plain function under its decorator.
+        opening = main._aresponses_websocket
+        main._aresponses_websocket = lambda *args, **kwargs: None
+        try:
+            with self.assertRaises(AttributeError):
+                self.module.exercise_websocket_turns()
+        finally:
+            main._aresponses_websocket = opening
 
     def test_the_rules_are_those_of_the_provider_that_litellm_resolves_for_the_call(self):
         # Third review of #729: LiteLLM calls an azure_ai deployment of a model that OpenAI's catalogue lists through the
@@ -2949,12 +3304,14 @@ class GuardTest(unittest.TestCase):
 
     # ----- reasoning parameters for models that do not reason -----
 
-    def with_supported_params(self, reasoning=(), unknown=(), failing=(), no_sampling=()):
-        """LiteLLM's get_supported_openai_params, as 1.108.3 states it, for (model, provider, base_model).
+    def with_supported_params(self, reasoning=(), unknown=(), failing=(), no_sampling=(), unlisted=()):
+        """LiteLLM's get_supported_openai_params, as 1.110.1 has it, for (model, provider, base_model).
 
-        A model or base_model in reasoning supports reasoning_effort; one in no_sampling lacks top_p, logprobs and
-        top_logprobs, as a model of the GPT-5 series that takes no effort of none; a model in unknown gives None; a
-        model in failing raises. Records each call.
+        A model or base_model in reasoning supports reasoning_effort; on Azure, a base_model picks LiteLLM's
+        configuration, which lists its own parameters for the model too, so the base_model decides there. One in
+        no_sampling lacks top_p, logprobs and top_logprobs, as a model of the GPT-5 series that takes no effort of
+        none; a model in unknown gives None; a model in failing raises; a model in unlisted, which LiteLLM's catalogue
+        does not have, gets every parameter of its provider, reasoning_effort too. Records each call.
         """
         calls = []
 
@@ -2965,10 +3322,11 @@ class GuardTest(unittest.TestCase):
                 raise ValueError("lookup failed")
             if model in unknown:
                 return None
+            judged = (base_model,) if custom_llm_provider == "azure" and base_model else (model, base_model)
             params = ["max_tokens", "temperature"]
-            if model not in no_sampling and base_model not in no_sampling:
+            if not any(name in no_sampling for name in judged):
                 params += ["top_p", "logprobs", "top_logprobs"]
-            if model in reasoning or base_model in reasoning:
+            if any(name in reasoning for name in judged) or model in unlisted:
                 params.append("reasoning_effort")
             return params
 
@@ -3383,6 +3741,7 @@ class GuardTest(unittest.TestCase):
         self.install_upstream_info()
         self.install_catalog()
         self.with_litellms_rules()
+        self.with_responses_websocket()
         for install in (self.module.install_mark_form, self.module.install_router_alias_listing,
                         self.module.install_savings_provider_lookup):
             self.assertTrue(install())
@@ -3860,12 +4219,13 @@ class GuardTest(unittest.TestCase):
 
     # ----- what the guard removes from a call, through LiteLLM's router -----
 
-    def calling_router(self, uses_the_answer=True):
+    def calling_router(self, uses_the_answer=True, endpoints=CallingRouter.endpoints):
         """CallingRouter with the callbacks of the guard's LiteLLM, which do not include the guard."""
         if not hasattr(self.module.litellm, "callbacks"):
             self.module.litellm.callbacks = []
             self.addCleanup(delattr, self.module.litellm, "callbacks")
-        return type("Router", (CallingRouter,), {"litellm": self.module.litellm, "uses_the_answer": uses_the_answer})
+        return type("Router", (CallingRouter,), {"litellm": self.module.litellm, "uses_the_answer": uses_the_answer,
+                                                 "endpoints": endpoints})
 
     def with_litellms_rules(self):
         """LiteLLM's pieces that the guard's changes to a call read: its resolution of a call's provider, its
@@ -3874,7 +4234,8 @@ class GuardTest(unittest.TestCase):
         call's effort, its Responses API, its removal of a path that additional_drop_params name, and its choice of API
         for a Messages API call."""
         self.with_provider_resolution()
-        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",))
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",),
+                                   unlisted=("team/gpt-4o",))
         self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("xhigh",)})
         self.with_azure_gpt5_rule()
         self.with_foundry_rule()
@@ -3890,16 +4251,19 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING") as logs:
             self.assertIs(self.module.exercise_call_changes(), True)
         # gpt-4o's effort; gpt-5's sampling; gpt-5 on Azure: its effort of none, then its sampling; the sampling of
-        # the Azure deployment with a name of its own, of gpt-5 on Foundry, and of the Foundry deployment that LiteLLM
-        # calls through Azure; then the sampling of the Responses API call, which LiteLLM's mapper judges by the
-        # deployment's name, and gpt-4o's reasoning that the call allows. Nothing from the Foundry deployment that
-        # LiteLLM calls through Azure with base_model gpt-4o, or from the Responses API call that LiteLLM makes
-        # through Chat Completions.
-        self.assertEqual(len(logs.output), 9)
+        # the Azure deployment with a name of its own, of gpt-5 on Foundry, of the Foundry deployment that LiteLLM
+        # calls through Azure, and of the one whose base_url names Azure's endpoint; then the sampling of the Responses
+        # API call, which LiteLLM's mapper judges by the deployment's name, gpt-4o's reasoning that the call allows,
+        # and the reasoning of gpt-4o under a path. Nothing from the Foundry deployments that LiteLLM calls through
+        # Azure with base_model gpt-4o, from the Responses API call that LiteLLM makes through Chat Completions, or
+        # from the Messages API calls.
+        self.assertEqual(len(logs.output), 11)
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
-        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[7])
-        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[8])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-base-url,", logs.output[7])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[8])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[9])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[10])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -3939,18 +4303,45 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(any("removed temperature from a request for cetirun-exercise-foundry-azure-kept," in line
                             for line in logs.output))
 
-    def test_the_build_needs_a_messages_api_call_left_to_the_call_that_litellm_sends_it_through(self):
-        # Fourth review of #729: a guard that judged a Messages API call that LiteLLM sends through the Responses API by
-        # the rules of Chat Completions removed temperature 0, which the Responses API took with the deployment's
-        # reasoning object of effort none.
+    def test_the_build_needs_the_endpoint_that_each_api_calls(self):
+        # Fifth review of #729: a guard that judged a Chat Completions call by its api_base, Foundry's endpoint, and not
+        # by the base_url that LiteLLM calls, Azure's, left temperature 0 for azure_ai/gpt-4o backed by azure/gpt-5,
+        # which LiteLLM refuses; one that judged every call by its base_url removed the reasoning of a Responses API
+        # call to azure_ai/gpt-5 on Foundry's api_base, which LiteLLM sends.
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
+        deployment = self.module.called_deployment
+        try:
+            self.module.called_deployment = lambda kwargs, chat=False: deployment(kwargs)
+            with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                self.module.exercise_call_changes()
+            self.module.called_deployment = lambda kwargs, chat=False: deployment(kwargs, True)
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed reasoning from a request for cetirun-exercise-responses-base-url," in line
+                                for line in logs.output))
+        finally:
+            self.module.called_deployment = deployment
+        # Nor is a LiteLLM whose Chat Completions call the api_base over the base_url: there, gpt-5 on Foundry refuses
+        # the temperature that the guard leaves for the base_model of Azure's endpoint.
+        self.install_router_modules(self.calling_router(endpoints=("api_base", "base_url")))
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+
+    def test_the_build_needs_a_messages_api_call_left_to_the_call_that_litellm_sends_it_through(self):
+        # Fourth and fifth reviews of #729: a guard that judged a Messages API call by the rules of Chat Completions
+        # removed temperature 0, which the Responses API took with the deployment's reasoning object of effort none,
+        # and which LiteLLM's formatter of the Messages API sends to a deployment that serves that API itself.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # Whichever API LiteLLM sends the call through.
         self.with_messages_api(native=("anthropic", "openai"))
-        with self.assertLogs(LOGGER, "WARNING") as logs:
-            self.assertIs(self.module.exercise_call_changes(), False)
-        self.assertIn("removed temperature from a request for cetirun-exercise-messages,", logs.output[-1])
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
         # So did a guard that took a Messages API call for a call of another API.
         self.with_messages_api()
         self.module.MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages",))
@@ -3959,6 +4350,22 @@ class GuardTest(unittest.TestCase):
                 self.assertIs(self.module.exercise_call_changes(), False)
         finally:
             self.module.MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages", "anthropic_messages"))
+        # And one that judged a call to the deployment's own Messages API by the rules of Chat Completions.
+        hook = self.module.handler.async_pre_call_deployment_hook
+
+        async def judged_as_chat(kwargs, call_type):
+            native = self.module.messages_call(call_type) and not self.module.messages_translated(
+                self.module.called_deployment(kwargs))
+            return await hook(kwargs, "acompletion" if native else call_type)
+
+        self.module.handler.async_pre_call_deployment_hook = judged_as_chat
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            del self.module.handler.async_pre_call_deployment_hook
+        self.assertTrue(any("removed temperature from a request for cetirun-exercise-messages-native," in line
+                            for line in logs.output))
 
     def test_a_litellm_that_calls_a_deployment_without_the_hooks_answer_fails_the_build(self):
         # As LiteLLM 1.110.1 does with what async_filter_deployments changes: it gets a copy of the request.
@@ -3982,7 +4389,8 @@ class GuardTest(unittest.TestCase):
         self.assertNotIn(self.module.handler, self.module.litellm.callbacks)
 
     def test_the_build_needs_litellms_rules_and_answers(self):
-        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",))
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",),
+                                   unlisted=("team/gpt-4o",))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("xhigh",)})
         self.assertIs(self.module.exercise_reasoning_rules(), False)
@@ -4039,6 +4447,10 @@ class GuardTest(unittest.TestCase):
         self.with_provider_resolution()
         self.with_responses_api(refused_reasoning=())
         self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one whose mapper judges a model name with a path by the whole name, as Chat Completions do: the guard
+        # would remove the reasoning that it sends.
+        self.with_responses_api(last_part=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_responses_api()
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Fourth review of #729: nor one whose Responses API keeps out, with drop_params, what the call allows: the
@@ -4063,6 +4475,9 @@ class GuardTest(unittest.TestCase):
             with self.subTest(native=native):
                 self.with_messages_api(native=native)
                 self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one that sends it so to a deployment that serves the Messages API itself.
+        self.with_messages_api(endpoints=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_messages_api()
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Nor one whose mapper of the Responses API for Azure refuses the reasoning of gpt-4.1, which the guard would then
@@ -4072,8 +4487,11 @@ class GuardTest(unittest.TestCase):
         self.with_responses_api()
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Nor a guard that keeps the reasoning_effort that a call allows on the Responses API, where LiteLLM sends
-        # reasoning, or that reads no additional_drop_params on Chat Completions.
+        # reasoning, or that reads no additional_drop_params on Chat Completions, or that keeps the reasoning that a
+        # call allows on the Responses API without its mapper, which refuses it for gpt-4o also then, or that asks the
+        # mapper whether a model reasons at the call's own level, which gpt-5 refuses for none.
         allowed, reasoning = self.module.allowed_parameters, self.module.chat_reasoning
+        refuses, any_level = self.module.mapper_refuses_reasoning, self.module.mapper_refuses_any_reasoning
         try:
             self.module.allowed_parameters = lambda kwargs: allowed(kwargs) | (
                 {"reasoning"} if "reasoning_effort" in allowed(kwargs) else set())
@@ -4082,8 +4500,16 @@ class GuardTest(unittest.TestCase):
             self.module.chat_reasoning = lambda kwargs, deployment: reasoning(
                 {name: value for name, value in kwargs.items() if name != "additional_drop_params"}, deployment)
             self.assertIs(self.module.exercise_reasoning_rules(), False)
+            self.module.chat_reasoning = reasoning
+            self.module.mapper_refuses_reasoning = lambda kwargs, deployment: (
+                "reasoning" not in allowed(kwargs) and refuses(kwargs, deployment))
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+            self.module.mapper_refuses_reasoning = refuses
+            self.module.mapper_refuses_any_reasoning = refuses
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
         finally:
             self.module.allowed_parameters, self.module.chat_reasoning = allowed, reasoning
+            self.module.mapper_refuses_reasoning, self.module.mapper_refuses_any_reasoning = refuses, any_level
         self.assertIs(self.module.exercise_reasoning_rules(), True)
 
     # ----- how the proxy answers the refusal of the Gateway's credentials -----

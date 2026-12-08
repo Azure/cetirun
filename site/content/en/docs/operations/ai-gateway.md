@@ -211,8 +211,12 @@ model reasons, such as `temperature: 0`. It judges each request as LiteLLM does.
 It uses the provider that LiteLLM resolves for the request, and the rules of its
 endpoint, Chat Completions or the Responses API. It also uses the effort and the
 parameters that are left after `drop_params` and `additional_drop_params`.
+
 LiteLLM sends an Anthropic Messages API request to an OpenAI deployment through
-another endpoint. The AI Gateway judges the request on that endpoint. For the
+another endpoint. The AI Gateway judges the request on that endpoint. A
+deployment that serves the Messages API itself gets the request with its
+sampling parameters. On a native Responses WebSocket, the AI Gateway judges
+each turn, with the defaults that LiteLLM adds from the deployment. For the
 rules, refer to the chart README's
 [The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
 
