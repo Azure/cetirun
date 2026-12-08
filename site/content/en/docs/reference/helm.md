@@ -482,7 +482,7 @@ values of the chart, see [Platform chart values](../chart-values/#platform-chart
 | `cetirun-observability.enabled` | `false`. Installs the ADX-Mon collection. `make deploy` sets `true` and needs the `observability` block of the environment file. See [Observability chart](#observability-chart). |
 | `istio.oauth2Proxy.name`, `istio.oauth2Proxy.namespace` | `oauth2-proxy`, `cetirun-istio`. `make deploy` sets `namespace` to the namespace of the CetiRun Istio release. |
 | `cetirun-operator.enabled`, `cetirun-portal.enabled` | `true`. You can disable each component. |
-| `cetirun-operator.cetiadmin` | CetiAdmin. `enabled` is `true`, and an enabled CetiAdmin needs inputs. See [CetiAdmin values](#cetiadmin-values). |
+| `cetirun-operator.cetiadmin` | CetiAdmin. `enabled` is `true`, and an enabled CetiAdmin needs inputs. See [CetiAdmin values](#cetiadmin-values). The Portal shows CetiAdmin only under **Admin**, so with the Portal enabled, `cetirun-portal.admins.objectIDs` must contain `cetiadmin.owner.objectID`. `make deploy` adds it. |
 | `cetirun-operator.namespace` | `cetirun-system`. Align it with the Helm release namespace. This is necessary for the bundled AI Gateway. |
 | `cetirun-portal.aiGateway.catalogNamespace` | `cetirun-system`. It must equal `cetirun-operator.namespace`, where the operator publishes the shared models. `make deploy` sets both from `platform.namespace`. A standalone portal keeps its own value. |
 | `cetirun-ai-gateway.enabled` | `true`. Disable it only when an AI Gateway is installed separately in the operator namespace. `make deploy` refuses `false`. |
@@ -892,7 +892,7 @@ operations Agent that the operator installs. The platform chart and
 | --- | --- |
 | `cetiadmin.enabled` | `true`. To install the operator without CetiAdmin, set `false`. |
 | `cetiadmin.instanceName` | `cetiadmin`, at most 44 characters. The name of the Agent and of its Team. The Agent runs in the namespace `cetirun-<instanceName>`. |
-| `cetiadmin.owner.alias`, `cetiadmin.owner.tenantID`, `cetiadmin.owner.objectID` | Empty. Necessary when CetiAdmin is enabled. The Portal alias, the Entra tenant ID, and the Entra object ID of an owner that already exists. |
+| `cetiadmin.owner.alias`, `cetiadmin.owner.tenantID`, `cetiadmin.owner.objectID` | Empty. Necessary when CetiAdmin is enabled. The Portal alias, the Entra tenant ID, and the Entra object ID of an owner that already exists. The owner opens CetiAdmin under **Admin → CetiAdmin** in the Portal, so the owner must also be in `admins.objectIDs` of the Portal chart. |
 | `cetiadmin.model.default`, `cetiadmin.model.initialMonthlyBudgetUSD`, `cetiadmin.model.githubCopilot` | `auto`, empty, and `false`. The budget is necessary when CetiAdmin is enabled. It is a nonnegative decimal string, for example `"100"`. |
 | `cetiadmin.kubernetes.apiServer`, `cetiadmin.kubernetes.caConfigMapName` | `https://kubernetes.default.svc` and `kube-root-ca.crt` |
 | `cetiadmin.kubernetes.apiAudience`, `cetiadmin.kubernetes.apiEgressCIDRs` | Empty and `[]`. Both are necessary when CetiAdmin is enabled: a token audience that the API server accepts and that is different from the Connections MCP audience, and the endpoint addresses of the API server as `/32` or `/128` CIDRs. |
@@ -930,7 +930,7 @@ For all values and their defaults, see
 | `istio.gateway` | `aks-istio-ingress/cetirun-gateway` |
 | `istio.gatewayNamespace`, `istio.gatewayServiceAccount` | `aks-istio-ingress`, `aks-istio-ingressgateway-external`. The access controls use them. |
 | `istio.sidecarInjection` | `true`. Injection must be enabled on the namespace. |
-| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. |
+| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. The Portal reads the list when it starts, so a Helm upgrade that changes it restarts the Portal Pods. |
 | `admins.aliases` | Legacy aliases, used only without a token verifier. Ignored in verified deployments. |
 | `features.tailscaleEnabled` | `false` |
 | `features.maxInstancesPerUser` | `1`. `0` means unlimited. |

@@ -42,6 +42,23 @@ describe("admin InstanceListPage", () => {
     expect(screen.getByRole("link", { name: "support" })).toBeInTheDocument();
   });
 
+  it("marks CetiAdmin and links it to its page under Admin", async () => {
+    vi.mocked(adminInstances.listAllInstances).mockResolvedValue([
+      { name: "cetiadmin", alias: "owner", team: "cetiadmin", uid: "1", agent: { type: "hermes" }, ready: true, phase: "Ready", createdAt: "2026-01-01T00:00:00Z", cetiAdmin: true },
+      { name: "research", alias: "alice", uid: "2", agent: { type: "openclaw" }, ready: true, phase: "Ready", createdAt: "2026-01-01T00:00:00Z" },
+    ]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter><InstanceListPage /></MemoryRouter></QueryClientProvider>);
+    const link = await screen.findByRole("link", { name: "cetiadmin" });
+    expect(link).toHaveAttribute("href", "/admin/cetiadmin");
+    const row = within(link.closest("tr")!);
+    expect(row.getByText("CetiAdmin")).toHaveClass("status-label");
+    expect(row.getByRole("link", { name: "View details" })).toHaveAttribute("href", "/admin/cetiadmin");
+    const research = within(screen.getByRole("link", { name: "research" }).closest("tr")!);
+    expect(research.queryByText("CetiAdmin")).not.toBeInTheDocument();
+    expect(research.getByRole("link", { name: "View details" })).toHaveAttribute("href", "/admin/instances/research");
+  });
+
   it("shows each key's spend against its budget and why the AI Gateway refuses it", async () => {
     vi.mocked(adminInstances.listAllInstances).mockResolvedValue([
       { name: "research", alias: "alice", uid: "1", agent: { type: "openclaw" }, ready: true, phase: "Ready", createdAt: "2026-01-01T00:00:00Z",

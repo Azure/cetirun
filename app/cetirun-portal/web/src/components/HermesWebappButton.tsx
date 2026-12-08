@@ -10,9 +10,11 @@ import type { Instance } from "../types/instance";
 type Props = {
   instance: Pick<Instance, "uid" | "instanceName">;
   disabled: boolean;
+  /** "secondary" shows a button for a toolbar instead of a side link. */
+  appearance?: "transparent" | "secondary";
 };
 
-export function HermesWebappButton({ instance, disabled }: Props) {
+export function HermesWebappButton({ instance, disabled, appearance = "transparent" }: Props) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -58,15 +60,15 @@ export function HermesWebappButton({ instance, disabled }: Props) {
   return <>
     <Button
       type="button"
-      className="portal-side-link"
-      appearance="transparent"
+      className={appearance === "transparent" ? "portal-side-link" : undefined}
+      appearance={appearance}
       icon={<Chat20Regular />}
       disabled={disabled || pending}
       aria-busy={pending}
       onClick={() => void open()}
     >
       {pending ? "Opening Agent UI..." : "Agent UI"}
-      <ArrowUpRight16Regular className="portal-side-link-out" />
+      {appearance === "transparent" && <ArrowUpRight16Regular className="portal-side-link-out" />}
     </Button>
     {error && <span role="alert" className="portal-side-note">{error}</span>}
   </>;

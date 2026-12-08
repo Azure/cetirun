@@ -124,6 +124,21 @@ class PortalOwnershipChartTests(unittest.TestCase):
                deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["ADMIN_OBJECT_IDS_FILE"], "/etc/cetirun-portal/admins/objectIDs")
 
+    def test_a_changed_admin_list_restarts_the_portal(self):
+        # The Portal reads its administrators when it starts, so another list needs new Pods.
+        def checksum(admins):
+            result = self.render(admins=admins)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(x for x in yaml.safe_load_all(result.stdout) if x and x["kind"] == "Deployment")
+            return deployment["spec"]["template"]["metadata"]["annotations"]["checksum/admins"]
+
+        owner = {"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}
+        self.assertEqual(checksum(owner), checksum(dict(owner)))
+        for other in ({"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]},
+                      {"objectIDs": []}, {"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"], "aliases": ["alice"]}):
+            with self.subTest(other=other):
+                self.assertNotEqual(checksum(owner), checksum(other))
+
     def test_admin_object_ids_reject_names_and_incomplete_ids(self):
         for value in ("alice", "alice@example.com", "", "not-a-uuid", 42):
             with self.subTest(value=value):

@@ -161,7 +161,8 @@ export async function fetchInstances(): Promise<InstanceResponse[]> {
 
 export async function fetchInstanceByName(name: string, signal?: AbortSignal): Promise<InstanceResponse> {
   const response = await apiFetch(`/api/v1/instances/${encodeURIComponent(name)}`, { signal });
-  if (!response.ok) throw new Error(`Failed to fetch instance ${name}: ${response.statusText}`);
+  // The status tells an ownership denial (403) from a request that failed.
+  if (!response.ok) throw new PortalError(`Failed to fetch instance ${name}: ${response.statusText}`, response.status);
   return response.json();
 }
 

@@ -65,6 +65,9 @@ spec:
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- /* The Portal reads its administrators when it starts: another list
+        needs new Pods. */}}
+        checksum/admins: {{ include (print $.Template.BasePath "/configmap-admins.yaml") . | sha256sum }}
         {{- if $usageEnabled }}
         {{- /* The webhook sets AZURE_CLIENT_ID when it creates a Pod: another
         client ID needs new Pods. */}}

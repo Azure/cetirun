@@ -30,12 +30,19 @@ its policy-bound Team. Refer to
 - The operator creates an Agent and a Team with the name in
   `cetiadmin.instanceName`, `cetiadmin` by default. The Agent runs in the
   namespace `cetirun-<instanceName>`.
-- The owner is the user in `cetiadmin.owner`. The owner opens CetiAdmin in the
-  Portal in the same way as the other Agents of the owner. **Agent UI** signs
-  the owner in to the Hermes Webapp. If the owner opens the Webapp address
-  directly, the Webapp asks for a username and a password. Use the username
-  `cetirun` and the **Hermes API / Webapp Key** from the **Overview** tab.
-  Refer to [Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+- The owner is the user in `cetiadmin.owner`, and must be a Portal
+  administrator. The owner opens CetiAdmin in the Portal under
+  **Admin → CetiAdmin**. **My Agents** does not list it. The page has the
+  **Overview** of the Agent and the buttons **Agent UI**, **Terminal**, and
+  **Desktop**.
+- **Agent UI** signs the owner in to the Hermes Webapp. If the owner opens the
+  Webapp address directly, the Webapp asks for a username and a password. Use
+  the username `cetirun` and the **Hermes API / Webapp Key** from the
+  **Overview**. Refer to
+  [Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+- Other Portal administrators see the status, the conditions, the
+  configuration, and the usage of CetiAdmin on the same page. Only the owner
+  can open CetiAdmin, and restart, suspend, or resume it.
 - The deployment configures CetiAdmin. In the Portal, the owner can restart,
   suspend, and resume CetiAdmin, but cannot edit, upgrade, or delete it. The
   **Admin → Agents** pages do not edit or delete it either. Admission refuses
@@ -206,6 +213,21 @@ The tenant must match `cetiadmin.owner.tenantID`. Opening the Agent UI also
 requires the Portal's `istio.internalAuthMTLS` and the separate Istio chart's
 `portalAuth.mtls` configuration. `make deploy` supplies these settings; the
 platform chart rejects an incompatible bundled CetiAdmin/Portal configuration.
+
+The Portal shows CetiAdmin only under **Admin**, so the owner must be a Portal
+administrator. `make deploy` adds `owner.objectID` to the Portal's
+`admins.objectIDs`. For separate chart installations, add it yourself. The
+platform chart refuses a configuration that enables CetiAdmin and the Portal
+without it.
+
+The Portal reads `admins.objectIDs` only when it starts. A Helm upgrade that
+changes the list, for example the `make deploy` run that enables CetiAdmin,
+restarts the Portal Pods. If you change the ConfigMap of the list in another
+way, restart the Portal, so that the owner can open the **Admin** pages:
+
+```bash
+kubectl rollout restart deployment/cetirun-portal -n cetirun-system
+```
 
 The API audience is cluster-specific. Replace the example placeholder with an
 audience accepted by the target API server. Neither its DNS address nor an OIDC

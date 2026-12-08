@@ -2,18 +2,28 @@
 // Licensed under the MIT License.
 
 import { NavLink, Outlet } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import {
   Bot20Regular,
   Box20Regular,
   DataUsage20Regular,
   PeopleTeam20Regular,
   PuzzlePiece20Regular,
+  ShieldKeyhole20Regular,
   ShieldTask20Regular,
 } from "@fluentui/react-icons";
 import { useFeatures } from "../../hooks/useFeatures";
+import { listAllInstances, type AdminInstanceSummary } from "../../api/adminInstance";
 
 export function AdminLayout() {
   const { data: features } = useFeatures();
+  // The entry for CetiAdmin appears when the installation has CetiAdmin.
+  const { data: instances } = useQuery<AdminInstanceSummary[], Error>({
+    queryKey: ["admin", "instances"],
+    queryFn: listAllInstances,
+    staleTime: 30_000,
+  });
+  const cetiAdmin = instances?.some((instance) => instance.cetiAdmin);
   return (
     <div className="portal-split">
       <aside className="portal-side">
@@ -41,6 +51,12 @@ export function AdminLayout() {
             <Bot20Regular />
             Agents
           </NavLink>
+          {cetiAdmin && (
+            <NavLink to="/admin/cetiadmin" className="portal-side-link">
+              <ShieldKeyhole20Regular />
+              CetiAdmin
+            </NavLink>
+          )}
           {features?.usageReportEnabled && (
             <NavLink to="/admin/usage" className="portal-side-link">
               <DataUsage20Regular />

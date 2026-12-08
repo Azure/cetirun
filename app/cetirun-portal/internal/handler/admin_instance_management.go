@@ -34,9 +34,6 @@ type AdminInstanceDetail struct {
 	// This means a credential reference is configured, not that it was verified.
 	RegistryAuthConfigured bool              `json:"registryAuthConfigured"`
 	Conditions             []ConditionStatus `json:"conditions"`
-	// CetiAdmin marks the Agent that the operator installed for CetiAdmin. The
-	// deployment configures it, so the Portal does not edit or delete it.
-	CetiAdmin bool `json:"cetiAdmin,omitempty"`
 }
 
 type AdminAgentUpdate struct {
@@ -75,7 +72,6 @@ func adminInstanceDetail(instance *api.Agent) AdminInstanceDetail {
 		Model: instance.Spec.Model, TailscaleEnabled: instance.Spec.Tailscale != nil,
 		RegistryAuthConfigured: instance.Spec.Agent.RegistrySecretRef != nil,
 		Conditions:             adminInstanceConditions(instance),
-		CetiAdmin:              kube.IsCetiAdmin(instance),
 	}
 	if instance.Status.LastReconcileTime != nil {
 		resp.LastReconciled = instance.Status.LastReconcileTime.UTC().Format("2006-01-02T15:04:05Z")

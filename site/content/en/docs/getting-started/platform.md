@@ -480,7 +480,8 @@ these inputs before the first run:
 
 - `ownerAlias` is the display/name prefix of the CetiAdmin owner. When CetiAdmin
   is enabled, `make deploy` grants Portal administration to its owner's Entra
-  object ID. To add other Portal administrators, or configure them without
+  object ID, because the owner opens CetiAdmin under **Admin → CetiAdmin**.
+  To add other Portal administrators, or configure them without
   CetiAdmin, use `platform.values.cetirun-portal.admins.objectIDs` in the
   configured tenant. Portal administrators create Teams, Agent Policies, and
   Sandboxes; aliases alone never grant this access.
