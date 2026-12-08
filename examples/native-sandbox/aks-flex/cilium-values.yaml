@@ -1,0 +1,62 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Pinned reference Helm values for Cilium 1.20.5 on AKS Flex Node clusters
+# (Profile A: direct private L3; Profile B: customer-managed boundary VPN).
+#
+# Replace k8sServiceHost, Pod CIDRs, and MTU with the verified values for your
+# target cluster before running helm upgrade --install.
+
+ipam:
+  mode: cluster-pool
+  operator:
+    # Must exactly match AKS networkProfile.podCidr for control-plane webhook reachability.
+    clusterPoolIPv4PodCIDRList:
+      - "10.83.0.0/16"
+    clusterPoolIPv4MaskSize: 24
+
+routingMode: tunnel
+tunnelProtocol: vxlan
+
+kubeProxyReplacement: true
+# Replace with the target AKS cluster API server FQDN.
+k8sServiceHost: "aks-flex-example.hcp.example.com"
+k8sServicePort: 443
+
+socketLB:
+  enabled: true
+  # Renders bpf-lb-sock-hostns-only: "true", required for AKS managed Istio
+  # sidecars (InitContainers + STRICT mTLS) and AKS Kata Pods.
+  hostNamespaceOnly: true
+
+encryption:
+  enabled: true
+  type: wireguard
+  strictMode:
+    egress:
+      enabled: true
+      # Must match clusterPoolIPv4PodCIDRList.
+      cidr: "10.83.0.0/16"
+      allowRemoteNodeIdentities: true
+    ingress:
+      enabled: true
+
+# Set MTU to the measured underlay Path MTU (for example 1500 for Profile A or
+# 1400 for a 1400-MTU Profile B boundary VPN). Cilium automatically subtracts
+# VXLAN (+50 B) and WireGuard (+80-95 B) overhead; do NOT subtract manually.
+MTU: 1500
+
+prometheus:
+  enabled: true
+  port: 9962
+
+podAnnotations:
+  adx-mon/scrape: "true"
+  adx-mon/port: "9962"
+  adx-mon/path: "/metrics"
+
+operator:
+  # Keep cilium-operator on AKS system nodes (no Flex NoSchedule toleration).
+  replicas: 2
+  prometheus:
+    enabled: true
