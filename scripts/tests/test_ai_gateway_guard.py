@@ -4055,6 +4055,12 @@ class GuardTest(unittest.TestCase):
         # turn without that step.
         self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for team, which takes no "
                       "reasoning effort.", logs.output[0])
+        # A summary goes too there: the word does not count beside a declaration, and the mapper judges gpt-4o.
+        summarized = {**create, "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), create)
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for team, which does not reason.",
+                      logs.output[1])
         # Levels that take the effort keep it, as without the word.
         listed = copy.deepcopy(unlisted)
         listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
@@ -4076,6 +4082,76 @@ class GuardTest(unittest.TestCase):
         # Over HTTP, as before: LiteLLM's mapper refuses the reasoning with 400.
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, unlisted))
+
+    def test_a_responses_websocket_turn_loses_its_effort_where_the_deployment_declares_no_level(self):
+        # Follow-up of #729's eighth review: the rule for a model that does not reason keeps the reasoning of a model
+        # that reasons by the price table, such as gpt-5, also where the deployment declares reasoning_effort_levels:
+        # []; and with LiteLLM's drop_params, LiteLLM drops the effort of the rule's own probe for that declaration,
+        # so the rule kept a turn's reasoning for openai/team/gpt-4o too. Here a turn first gets a level that the
+        # deployment takes (send_taken_effort), so such a deployment loses the effort, flat or nested, and keeps the
+        # rest of the reasoning object where the model reasons; the probe goes to the mapper without the empty
+        # declaration.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        create = {"type": "response.create", "input": "hi"}
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        _, defaults = self.opened_websocket(empty, opened)
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        summarized = {**create, "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+            self.assertEqual(self.websocket_turn(defaults, nested), {**nested, "response": {"input": "hi"}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for gpt-5, which takes no "
+                      "reasoning effort.", logs.output[0])
+        # With LiteLLM's drop_params, also for a model that the mapper judges as one that does not reason, whose summary
+        # goes too, as without drop_params.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        missing = object()
+        previous = getattr(self.module.litellm, "drop_params", missing)
+        self.module.litellm.drop_params = True
+        self.addCleanup(lambda: delattr(self.module.litellm, "drop_params") if previous is missing
+                        else setattr(self.module.litellm, "drop_params", previous))
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, summarized), create)
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for team, which does not reason.",
+                      logs.output[-1])
+        # LiteLLM drops the effort of the rule's probe for that declaration, and the rule kept the reasoning: the probe
+        # now goes to the mapper without the empty declaration, which stays the deployment's. gpt-5's probe still finds
+        # a model that reasons.
+        self.assertIs(self.module.mapper_refuses_any_reasoning({}, unlisted), True)
+        self.assertEqual(self.module.strip_refused_reasoning({"reasoning": {"summary": "auto"}}, unlisted, True, False),
+                         ["reasoning"])
+        self.assertEqual(unlisted["model_info"]["reasoning_effort_levels"], [])
+        self.assertIs(self.module.mapper_refuses_any_reasoning({}, empty), False)
+        # Over HTTP, the guard removes that reasoning too, as without drop_params: LiteLLM's mapper drops only reasoning
+        # that asks for an effort, and sent the summary.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"summary": "auto"}}, unlisted))
+        self.module.litellm.drop_params = False
+        # A deployment that allows reasoning keeps the rest of a turn's, but not an effort that it does not take, as
+        # over HTTP.
+        allowed = copy.deepcopy(empty)
+        allowed["litellm_params"]["allowed_openai_params"] = ["reasoning"]
+        _, defaults = self.opened_websocket(allowed, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+        # Without a declaration, or with levels that take it, the turn keeps its effort.
+        for info in ({}, {"reasoning_effort_levels": ["low", "high"]}):
+            listed = self.model_deployment("gpt-5", "openai/gpt-5")
+            listed["model_info"].update(info)
+            _, defaults = self.opened_websocket(listed, opened)
+            with self.subTest(info=info), self.assertNoLogs(LOGGER, "WARNING"):
+                self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}),
+                                 {**create, "reasoning": {"effort": "low"}})
+        # Over HTTP too, as the guard sends each deployment a level that it takes, here none.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.responses({"reasoning": {"effort": "low", "summary": "auto"}}, empty)["reasoning"],
+                             {"summary": "auto"})
 
     def test_a_chat_completions_call_is_judged_by_the_model_that_the_alias_map_names(self):
         # Seventh review of #729: LiteLLM's Chat Completions rename the model by litellm.model_alias_map
@@ -4451,6 +4527,34 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_reasoning_rules(), False)
         finally:
             self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Follow-up of the eighth review of #729: nor one that keeps the effort of a turn where the deployment declares
+        # no level, or the summary goes with it. Here a turn first gets a level that the deployment takes
+        # (send_taken_effort), which removes the effort where it takes none.
+        taken = self.module.send_taken_effort
+
+        def summary_lost(request_kwargs, deployment, responses=False):
+            changes, efforts = taken(request_kwargs, deployment, responses)
+            if efforts is not None and not efforts:
+                request_kwargs.pop("reasoning", None)
+            return changes, efforts
+
+        def empty(deployment):
+            return self.module.deployment_declaration(deployment) == ()
+
+        for name, mutated in (("kept", lambda request_kwargs, deployment, responses=False: ([], None)
+                               if empty(deployment) else taken(request_kwargs, deployment, responses)),
+                              # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                              ("kept in a nested turn", lambda request_kwargs, deployment, responses=False: ([], None)
+                               if empty(deployment) and "type" not in request_kwargs
+                               else taken(request_kwargs, deployment, responses)),
+                              ("summary lost", summary_lost)):
+            self.module.send_taken_effort = mutated
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.send_taken_effort = taken
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Eighth review of #729: nor one that takes such a model_info's word over the levels that the deployment
         # declares, or over an empty declaration, on a turn or a nested one. Here the turns of the connection with an

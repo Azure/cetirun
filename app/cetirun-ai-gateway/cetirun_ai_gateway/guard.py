@@ -2403,6 +2403,7 @@ def exercise_websocket_turns():
     undeclared = connection("openai/gpt-5", {"reasoning_effort_levels": []}, allowed_openai_params=["reasoning"])
     reasons = connection("openai/team/gpt-4o", {"supports_reasoning": True})
     unlisted = connection("openai/team/gpt-4o", {"supports_reasoning": True, "reasoning_effort_levels": []})
+    empty = connection("openai/gpt-5", {"reasoning_effort_levels": []})
     create = {"type": "response.create", "input": EXERCISE_MODEL}
     none, high = {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}
     nested = {"type": "response.create", "response": {"input": EXERCISE_MODEL}}
@@ -2412,8 +2413,8 @@ def exercise_websocket_turns():
     # none, gets its weakest level, with the rest of the reasoning object; a deployment that declares the level, or
     # says that its model reasons, keeps it, although LiteLLM's mapper of the Responses API, which a turn does not go
     # through, judges its name as that of a model that does not reason; and one that declares no level loses the
-    # effort, also when it allows the reasoning object or says that its model reasons, in either form. Without the
-    # guard's defaults, LiteLLM would send each turn as it fills it in.
+    # effort, also when it allows the reasoning object or says that its model reasons, in either form, and keeps the
+    # summary. Without the guard's defaults, LiteLLM would send each turn as it fills it in.
     return (turn(gpt55, {**create}) == {**create, **none, "temperature": 0}
             and turn(gpt55, {**create, **none, "temperature": 0.5}) == {**create, **none, "temperature": 0.5}
             and turn(sampled, {**create, **high}) == {**create, **high}
@@ -2424,7 +2425,10 @@ def exercise_websocket_turns():
             and turn(reasons, {**create, "reasoning": {"effort": "low"}}) == {**create, "reasoning": {"effort": "low"}}
             and turn(undeclared, {**create, **high}) == create
             and turn(unlisted, {**create, "reasoning": {"effort": "low"}}) == create
-            and turn(unlisted, {**nested, "response": {**nested["response"], **high}}) == nested)
+            and turn(unlisted, {**nested, "response": {**nested["response"], **high}}) == nested
+            and turn(empty, {**create, "reasoning": {"effort": "low", "summary": "auto"}})
+            == {**create, "reasoning": {"summary": "auto"}}
+            and turn(empty, {**nested, "response": {**nested["response"], **high}}) == nested)
 
 
 def exercise_unshared_effort_levels():
@@ -3060,9 +3064,14 @@ def mapper_refuses_any_reasoning(request_kwargs, deployment):
     """Whether LiteLLM's mapper of the Responses API refuses the reasoning of the call at any level: the model, by the
     name that LiteLLM dispatches, does not reason by LiteLLM's price table (mapper_refuses_reasoning). It is asked with
     the call's reasoning at medium, a level that each model that reasons takes, so that a level that a model of the
-    series does not take, such as gpt-5's none, is not taken for that: that level is left to LiteLLM."""
+    series does not take, such as gpt-5's none, is not taken for that: that level is left to LiteLLM. A deployment that
+    declares that it takes no level (reasoning_effort_levels: []) is asked without that declaration: with drop_params,
+    LiteLLM drops every level for it, the probe's too, and the mapper would judge no reasoning."""
     probe = {name: value for name, value in request_kwargs.items() if name not in REASONING_PARAMETERS}
     probe["reasoning"] = {"effort": "medium"}
+    if declares_levels(deployment) and not declared_efforts(deployment):
+        info = {name: value for name, value in deployment["model_info"].items() if name != "reasoning_effort_levels"}
+        deployment = {**deployment, "model_info": info}
     return mapper_refuses_reasoning(probe, deployment)
 
 

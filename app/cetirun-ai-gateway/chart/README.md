@@ -2691,7 +2691,10 @@ these actions:
   `openai/team/gpt-4o`. Declared levels decide over `supports_reasoning`: with
   `reasoning_effort_levels: []`, a turn to such a name loses its reasoning,
   because the model takes no effort that a request selects. Over HTTP, the
-  mapper refuses that reasoning, and the guard removes it.
+  mapper refuses that reasoning, and the guard removes it. With
+  `drop_params`, the guard judges a deployment that declares
+  `reasoning_effort_levels: []` as it does without it, on a turn and over
+  HTTP.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,
