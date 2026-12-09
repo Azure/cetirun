@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -549,29 +550,23 @@ class VerifyGovernanceTests(unittest.TestCase):
         self.assertTrue(purposes["verify"][2].endswith("scripts/native-network-check.py"))
 
     def test_live_delegated_runner_never_passes_when_mandatory_cases_not_run(self):
-        executed = []
-
-        def fake_run(cmd, **kwargs):
-            executed.append(cmd)
-            if "network-smoke" in cmd:
-                payload = {"status": "completed", "qualifiesExecution": False, "cleanupComplete": True}
-            else:
-                payload = {"status": "completed", "qualifiesExecution": False}
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
-
-        runner = flex.ExplicitTargetRunner(subprocess_run=fake_run)
+        runner, _, _ = _make_healthy_live_runner()
+        # Without --probe-image, only preflight and read-only cluster checks execute;
+        # active mandatory baseline cases remain not-run, so overall status must stay blocked.
         report = flex.evaluate_verify_governance(
             valid_target(),
             runtime_class="flex-site-a",
             runtime_handler="runc",
             storage_class="flex-nfs-site-a",
-            probe_image=EXAMPLE_PROBE_IMAGE,
+            probe_image=None,
             runner=runner,
+            poll_interval=0.0,
         )
-        self.assertEqual(len(executed), 3)
         self.assertEqual(report["status"], "blocked")
         self.assertFalse(report["qualifiesExecution"])
-        self.assertEqual(report["summary"]["mandatoryPassed"], 0)
+        self.assertFalse(report["cleanup"]["complete"])
+        self.assertEqual(report["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]["status"], "not-run")
+        self.assertEqual(report["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["status"], "not-run")
 
     def test_refuses_zero_tests_skipped_cases_unreachable_witness_and_tampered_receipt(self):
         target = valid_target()
@@ -902,6 +897,526 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertIn("^cilium_unreachable_nodes$", obs_docs[0]["metrics"]["keep"])
         self.assertEqual(obs_docs[1]["kind"], "AlertRule")
         self.assertEqual(obs_docs[1]["apiVersion"], "adx-mon.azure.com/v1")
+
+
+def _synthetic_live_measurements(*, path_mtu=1500):
+    return {
+        "firewall": {name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
+        "connectivity": {"directPrivateL3": True, "boundaryTunnel": False, "natOnlyWithoutVPN": False},
+        "measuredPathMTU": path_mtu,
+        "networks": {
+            "flexNodeCIDRs": ["10.82.1.0/24"],
+            "managementCIDRs": ["10.90.1.0/24"],
+            "metadataCIDRs": ["169.254.169.254/32"],
+        },
+        "flexHostReadiness": [
+            {
+                "node": "flex-site-a-01",
+                "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
+                "iptablesMode": "nft",
+                "iptablesNftNetAdminOnly": True,
+            },
+        ],
+    }
+
+
+def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=True, use_native_network_check=False):
+    """Build a synthetic ExplicitTargetRunner backed by healthy Kubernetes, Azure, and delegated responses."""
+    created_ns = {}
+    created_pods = {}
+    created_pvcs = {}
+    recorded_timeouts = []
+    deleted_namespaces = []
+
+    def completed(stdout, returncode=0, stderr=""):
+        return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def fake_run(cmd, *, input=None, timeout=None, **_kwargs):
+        exe = cmd[0]
+        if exe == "az":
+            if "aks" in cmd and "show" in cmd:
+                return completed(json.dumps({
+                    "id": EXAMPLE_CLUSTER_ID,
+                    "autoUpgradeProfile": {"upgradeChannel": "patch"},
+                    "networkProfile": {
+                        "networkPlugin": "none",
+                        "podCidr": "10.83.0.0/16",
+                        "serviceCidr": "10.84.0.0/16",
+                    },
+                    "serviceMeshProfile": {
+                        "mode": "Istio",
+                        "istio": {
+                            "revisions": ["asm-1-31"],
+                            "proxyRedirectionMechanism": "InitContainers",
+                        },
+                    },
+                    "agentPoolProfiles": [
+                        {
+                            "name": "system",
+                            "localDNSProfile": {"mode": "Disabled"},
+                            "vnetSubnetID": "/subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/aks-nodes",
+                        },
+                    ],
+                }))
+            if "subnet" in cmd and "show" in cmd:
+                return completed(json.dumps({"addressPrefix": "10.81.0.0/16"}))
+            return completed("", returncode=1, stderr="unexpected az")
+
+        if exe == "kubectl":
+            if "--raw" in cmd and "/version" in cmd:
+                return completed(json.dumps({"gitVersion": "v1.37.1"}))
+            if "create" in cmd and "-f" in cmd:
+                manifest = json.loads(input)
+                kind = manifest["kind"]
+                name = manifest["metadata"]["name"]
+                if kind == "Namespace":
+                    uid = "probe-ns-uid-1"
+                    obj = copy.deepcopy(manifest)
+                    obj["metadata"]["uid"] = uid
+                    obj["metadata"]["resourceVersion"] = "10"
+                    created_ns[name] = obj
+                    return completed(json.dumps(obj))
+                if kind == "PersistentVolumeClaim":
+                    obj = copy.deepcopy(manifest)
+                    obj["metadata"]["uid"] = f"pvc-uid-{name}"
+                    obj["status"] = {"phase": "Bound"}
+                    created_pvcs[(manifest["metadata"]["namespace"], name)] = obj
+                    return completed(json.dumps(obj))
+                if kind == "Pod":
+                    obj = copy.deepcopy(manifest)
+                    obj["metadata"]["uid"] = f"pod-uid-{name}"
+                    ip_map = {"aks-witness": "10.83.1.10", "flex-probe": "10.83.2.10", "kata-witness": "10.83.1.20"}
+                    obj["status"] = {
+                        "phase": "Running",
+                        "podIP": ip_map.get(name, "10.83.1.99"),
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    }
+                    created_pods[(manifest["metadata"]["namespace"], name)] = obj
+                    return completed(json.dumps(obj))
+                return completed(json.dumps(manifest))
+            if "delete" in cmd and "--raw" in cmd:
+                raw_path = cmd[cmd.index("--raw") + 1]
+                ns_name = raw_path.rsplit("/", 1)[-1]
+                if not delete_succeeds:
+                    return completed("", returncode=1, stderr="delete failed")
+                deleted_namespaces.append((ns_name, json.loads(input)))
+                created_ns.pop(ns_name, None)
+                return completed(json.dumps({"status": "Success"}))
+            if "exec" in cmd:
+                out = {
+                    "nfsMountRW": True,
+                    "crossTunnelAllowed": True,
+                    "serviceClusterIPReachable": True,
+                    "largePayloadOK": True,
+                    "kataReachable": True,
+                    "coreDnsResolved": True,
+                    "metadataBlocked": True,
+                }
+                return completed(json.dumps(out))
+            if "get" in cmd:
+                if "namespace" in cmd and "kube-system" in cmd:
+                    return completed(json.dumps({"metadata": {"name": "kube-system", "uid": EXAMPLE_CLUSTER_UID}}))
+                if "namespace" in cmd:
+                    ns_name = cmd[cmd.index("namespace") + 1]
+                    if ns_name in created_ns:
+                        return completed(json.dumps(created_ns[ns_name]))
+                    return completed("", returncode=1, stderr="Error from server (NotFound): namespaces not found")
+                if "configmap" in cmd and "cilium-config" in cmd:
+                    return completed(json.dumps({
+                        "data": {
+                            "cluster-pool-ipv4-cidr": "10.83.0.0/16",
+                            "bpf-lb-sock-hostns-only": "true",
+                            "kube-proxy-replacement": "true",
+                            "enable-wireguard": "true",
+                            "enable-encryption-strict-mode": "true",
+                            "enable-encryption-strict-mode-ingress": "true",
+                            "mtu": "1500",
+                        },
+                    }))
+                if "nodes" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "aks-system-0", "labels": {"kubernetes.io/os": "linux"}},
+                                "spec": {"providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0"},
+                                "status": {
+                                    "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
+                                    "addresses": [{"type": "InternalIP", "address": "10.81.1.4"}],
+                                },
+                            },
+                            {
+                                "metadata": {
+                                    "name": "flex-site-a-01",
+                                    "labels": {
+                                        "kubernetes.io/os": "linux",
+                                        "node-restriction.kubernetes.io/cetirun-pool": "flex-site-a",
+                                        "aks-flex-node.azure.com/version": "0.4.0",
+                                    },
+                                },
+                                "spec": {
+                                    "providerID": "",
+                                    "taints": [{"key": "cetirun.microsoft.com/flex", "value": "flex-site-a", "effect": "NoSchedule"}],
+                                },
+                                "status": {
+                                    "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
+                                    "addresses": [{"type": "InternalIP", "address": "10.82.1.11"}],
+                                },
+                            },
+                        ],
+                    }))
+                if "csidrivers" in cmd:
+                    return completed(json.dumps({"items": [{"metadata": {"name": "nfs.csi.k8s.io"}}]}))
+                if "daemonsets" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "cilium", "labels": {"app.kubernetes.io/version": "1.20.5"}},
+                                "spec": {"template": {"spec": {"containers": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5"}]}}},
+                                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+                            },
+                            {
+                                "metadata": {"name": "csi-nfs-node"},
+                                "spec": {"template": {"spec": {"containers": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}]}}},
+                                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+                            },
+                        ],
+                    }))
+                if "deployments" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "csi-nfs-controller"},
+                                "spec": {"template": {"spec": {"containers": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}]}}},
+                            },
+                        ],
+                    }))
+                if "runtimeclasses" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "flex-site-a", "uid": "live-rc-flex-a-uid"},
+                                "handler": "runc",
+                                "scheduling": {
+                                    "nodeSelector": {"node-restriction.kubernetes.io/cetirun-pool": "flex-site-a"},
+                                    "tolerations": [{"key": "cetirun.microsoft.com/flex", "operator": "Equal", "value": "flex-site-a", "effect": "NoSchedule"}],
+                                },
+                            },
+                        ],
+                    }))
+                if "storageclass" in cmd:
+                    sc_name = cmd[cmd.index("storageclass") + 1]
+                    return completed(json.dumps({
+                        "metadata": {"name": sc_name, "uid": "live-sc-nfs-a-uid"},
+                        "provisioner": "nfs.csi.k8s.io",
+                    }))
+                if "pods" in cmd and "app=csi-nfs-controller" in cmd:
+                    return completed(json.dumps({
+                        "items": [{"metadata": {"name": "csi-nfs-controller-0"}, "spec": {"nodeName": "aks-system-0"}}],
+                    }))
+                if "pods" in cmd and "app.kubernetes.io/component=copilot-proxy" in cmd:
+                    return completed(json.dumps({
+                        "items": [{
+                            "metadata": {"name": "copilot-proxy-0"},
+                            "spec": {"nodeName": "aks-system-0"},
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }],
+                    }))
+                if "pods" in cmd and "app=collector" in cmd:
+                    return completed(json.dumps({
+                        "items": [{
+                            "metadata": {"name": "collector-flex-0"},
+                            "spec": {
+                                "nodeName": "flex-site-a-01",
+                                "volumes": [{"name": "varlog", "hostPath": {"path": "/var/log/pods"}}],
+                            },
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }],
+                    }))
+                if "pvc" in cmd:
+                    pvc_name = cmd[cmd.index("pvc") + 1]
+                    ns_name = cmd[cmd.index("-n") + 1]
+                    return completed(json.dumps(created_pvcs[(ns_name, pvc_name)]))
+                if "pod" in cmd:
+                    pod_name = cmd[cmd.index("pod") + 1]
+                    ns_name = cmd[cmd.index("-n") + 1]
+                    return completed(json.dumps(created_pods[(ns_name, pod_name)]))
+
+        # Delegated scripts: sandbox-platform-qualify.py and native-network-check.py
+        if len(cmd) >= 4 and str(cmd[2]).endswith("sandbox-platform-qualify.py"):
+            mode = cmd[3]
+            recorded_timeouts.append((mode, timeout))
+            if mode == "preflight":
+                return completed(json.dumps({"version": "v1", "mode": "preflight", "status": "completed", "qualifiesExecution": False}))
+            if mode == "network-smoke":
+                proto = cmd[cmd.index("--network-protocol") + 1]
+                return completed(json.dumps({
+                    "version": "v1",
+                    "mode": "network-smoke",
+                    "status": "completed",
+                    "qualifiesExecution": False,
+                    "networkProtocol": proto,
+                    "testNamespace": f"cetirun-sandbox-probe-{proto.lower()}",
+                    "cleanupComplete": smoke_cleanup_complete,
+                    "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
+                }))
+        if len(cmd) >= 4 and str(cmd[2]).endswith("native-network-check.py"):
+            recorded_timeouts.append(("verify", timeout))
+            return completed(json.dumps({
+                "status": "passed",
+                "checks": 32,
+                "denials": 12,
+                "qualifiesExecution": False,
+            }))
+        return completed("", returncode=1, stderr=f"unexpected command: {cmd}")
+
+    runner = flex.ExplicitTargetRunner(subprocess_run=fake_run)
+    return runner, recorded_timeouts, deleted_namespaces
+
+
+class LiveCollectionAndOrchestrationTests(unittest.TestCase):
+    def test_live_probe_environment_and_status_pass_with_healthy_cluster_and_measurements(self):
+        runner, _, _ = _make_healthy_live_runner()
+        measurements = _synthetic_live_measurements(path_mtu=1500)
+        with patch.object(flex, "read_json_file", return_value=measurements):
+            code_probe, out_probe = invoke_cli(
+                ["probe-environment", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner,
+            )
+            code_status, out_status = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner,
+            )
+        self.assertEqual(code_probe, 0, out_probe)
+        self.assertEqual(out_probe["status"], "passed")
+        self.assertFalse(out_probe["qualifiesExecution"])
+        self.assertEqual(out_probe["recommendedProfile"], "Profile A")
+        self.assertEqual(out_probe["recommendedCiliumMTU"], 1500)
+
+        self.assertEqual(code_status, 0, out_status)
+        self.assertEqual(out_status["status"], "healthy")
+        self.assertEqual(out_status["findings"], [])
+        self.assertEqual(out_status["versionDrift"]["cilium"], "1.20.5")
+        self.assertEqual(out_status["versionDrift"]["csiDriverNfs"], "4.11.0")
+        self.assertEqual(out_status["versionDrift"]["aksFlexNode"], "0.4.0")
+        self.assertTrue(out_status["wireguardAndMTU"]["mtuMatchesUnderlay"])
+
+    def test_live_probe_without_measurements_stays_fail_closed_blocked(self):
+        runner, _, _ = _make_healthy_live_runner()
+        code, out = invoke_cli(["probe-environment", *target_argv()], runner=runner)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["status"], "blocked")
+        checks = {item["check"]: item for item in out["checks"]}
+        self.assertEqual(checks["firewall-prerequisites"]["status"], "blocked")
+        self.assertEqual(checks["path-mtu"]["status"], "blocked")
+        self.assertEqual(checks["host-kernel-runtime"]["status"], "blocked")
+        self.assertEqual(checks["cidr-overlap"]["status"], "blocked")
+
+    def test_live_verify_governance_orchestrates_mandatory_cases_and_feeds_registration_draft(self):
+        runner, recorded_timeouts, deleted_namespaces = _make_healthy_live_runner()
+        result = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            runner=runner,
+            poll_interval=0.0,
+        )
+        self.assertEqual(result["status"], "passed", result)
+        self.assertFalse(result["qualifiesExecution"])
+        self.assertTrue(result["cleanup"]["complete"])
+        self.assertTrue(result["cleanup"]["verified"])
+        self.assertEqual(result["cleanup"]["remainingResources"], [])
+        self.assertEqual(result["summary"]["mandatoryTotal"], 10)
+        self.assertEqual(result["summary"]["mandatoryPassed"], 10)
+        self.assertEqual(len(deleted_namespaces), 1)
+        self.assertEqual(deleted_namespaces[0][1]["preconditions"]["uid"], "probe-ns-uid-1")
+        # Delegated network-smoke invocations must carry the cleanup-safe timeout (>= 660s).
+        smoke_timeouts = [t for mode, t in recorded_timeouts if mode == "network-smoke"]
+        self.assertEqual(len(smoke_timeouts), 2)
+        self.assertTrue(all(t >= 660 for t in smoke_timeouts), smoke_timeouts)
+
+        # Output feeds directly into registration-draft with live pins and keeps Available=False.
+        pins = {
+            "runtimeClasses": {"flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"}},
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        draft = flex.generate_registration_draft(result, sample_topology_input(), pins)
+        self.assertFalse(draft["pools"]["flex-site-a"]["registration"]["Available"])
+        self.assertFalse(draft["pools"]["flex-site-a"]["registration"]["Capabilities"]["skillsStorage"])
+
+        # Delegating host/DNS checks to native-network-check.py verify also aggregates into mandatoryBaseline.
+        runner2, timeouts2, _ = _make_healthy_live_runner(use_native_network_check=True)
+        result_nnc = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            network_check_plan="/example/private/plan.json",
+            network_check_results=["/example/private/result-1.json"],
+            runner=runner2,
+            poll_interval=0.0,
+        )
+        self.assertEqual(result_nnc["status"], "passed", result_nnc)
+        self.assertEqual(
+            result_nnc["mandatoryBaseline"]["node-host-metadata-management-denials"]["delegatedTo"],
+            "scripts/native-network-check.py",
+        )
+        self.assertEqual(
+            result_nnc["mandatoryBaseline"]["coredns-only-dns-convergence"]["delegatedTo"],
+            "scripts/native-network-check.py",
+        )
+        self.assertIn(("verify", flex.DELEGATED_PREFLIGHT_TIMEOUT), timeouts2)
+
+    def test_live_verify_governance_fails_closed_when_cleanup_incomplete(self):
+        runner, _, _ = _make_healthy_live_runner(smoke_cleanup_complete=False)
+        result = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner,
+            poll_interval=0.0,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["cleanup"]["complete"])
+        self.assertTrue(len(result["cleanup"]["remainingResources"]) >= 1)
+        with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-not-passed|cleanup-not-complete"):
+            flex.generate_registration_draft(
+                result,
+                sample_topology_input(),
+                {
+                    "runtimeClasses": {"flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"}},
+                    "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+                },
+            )
+
+
+class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
+    def test_delegated_timeout_sends_sigint_and_waits_cleanup_grace_before_kill(self):
+        events = []
+
+        class FakeProc:
+            def __init__(self, *_args, **_kwargs):
+                self.returncode = None
+                self.calls = 0
+
+            def communicate(self, timeout=None):
+                self.calls += 1
+                events.append(("communicate", timeout))
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+                self.returncode = 1
+                return json.dumps({"status": "blocked", "qualifiesExecution": False, "cleanupComplete": True}), ""
+
+            def send_signal(self, sig):
+                events.append(("signal", sig))
+
+            def terminate(self):
+                events.append(("terminate", None))
+
+            def kill(self):
+                events.append(("kill", None))
+
+        runner = flex.ExplicitTargetRunner(subprocess_popen=FakeProc)
+        out = runner.run_delegated_script(
+            ["python3", "-B", "scripts/sandbox-platform-qualify.py", "network-smoke"],
+            timeout=flex.DELEGATED_SMOKE_TIMEOUT,
+            cleanup_grace=flex.DELEGATED_CLEANUP_GRACE,
+        )
+        self.assertTrue(out["timedOut"])
+        self.assertFalse(out["cleanupGraceExhausted"])
+        self.assertEqual(out["returncode"], 1)
+        self.assertTrue(out["document"]["cleanupComplete"])
+        self.assertEqual(
+            events,
+            [
+                ("communicate", flex.DELEGATED_SMOKE_TIMEOUT),
+                ("signal", signal.SIGINT),
+                ("communicate", flex.DELEGATED_CLEANUP_GRACE),
+            ],
+        )
+
+    def test_delegated_cancellation_forwards_sigint_and_preserves_cleanup_grace(self):
+        events = []
+
+        class FakeCancelProc:
+            def __init__(self, *_args, **_kwargs):
+                self.returncode = None
+                self.calls = 0
+
+            def communicate(self, timeout=None):
+                self.calls += 1
+                events.append(("communicate", timeout))
+                if self.calls == 1:
+                    raise KeyboardInterrupt()
+                self.returncode = 130
+                return "", ""
+
+            def send_signal(self, sig):
+                events.append(("signal", sig))
+
+            def terminate(self):
+                events.append(("terminate", None))
+
+            def kill(self):
+                events.append(("kill", None))
+
+        runner = flex.ExplicitTargetRunner(subprocess_popen=FakeCancelProc)
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run_delegated_script(["python3", "-B", "scripts/sandbox-platform-qualify.py", "network-smoke"])
+        self.assertEqual(
+            events,
+            [
+                ("communicate", flex.DELEGATED_SMOKE_TIMEOUT),
+                ("signal", signal.SIGINT),
+                ("communicate", flex.DELEGATED_CLEANUP_GRACE),
+            ],
+        )
+
+    def test_delegated_escalates_only_after_cleanup_grace_exhausted(self):
+        events = []
+
+        class StuckProc:
+            def __init__(self, *_args, **_kwargs):
+                self.returncode = None
+                self.calls = 0
+
+            def communicate(self, timeout=None):
+                self.calls += 1
+                events.append(("communicate", timeout))
+                if self.calls <= 3:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+                self.returncode = -9
+                return "", ""
+
+            def send_signal(self, sig):
+                events.append(("signal", sig))
+
+            def terminate(self):
+                events.append(("terminate", None))
+
+            def kill(self):
+                events.append(("kill", None))
+
+        runner = flex.ExplicitTargetRunner(subprocess_popen=StuckProc)
+        out = runner.run_delegated_script(
+            ["python3", "-B", "scripts/sandbox-platform-qualify.py", "network-smoke"],
+            timeout=flex.DELEGATED_SMOKE_TIMEOUT,
+            cleanup_grace=flex.DELEGATED_CLEANUP_GRACE,
+        )
+        self.assertTrue(out["timedOut"])
+        self.assertTrue(out["cleanupGraceExhausted"])
+        self.assertEqual(out["returncode"], -9)
+        self.assertEqual(
+            [e[0] for e in events],
+            ["communicate", "signal", "communicate", "terminate", "communicate", "kill", "communicate"],
+        )
 
 
 if __name__ == "__main__":

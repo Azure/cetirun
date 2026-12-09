@@ -119,7 +119,10 @@ changes (normally `no_root_squash`).
 Keep kubeconfigs, contexts, cluster UIDs, and live pins in a private directory
 outside this repository.
 
-1. **Stage 1 preflight (`probe-environment`, read-only):**
+1. **Stage 1 preflight (`probe-environment`, read-only):** collects live AKS,
+   Cilium, RuntimeClass, Node, and CSI state and merges explicit out-of-band
+   network/host measurements (`firewall`, `connectivity`, `measuredPathMTU`,
+   `flexHostReadiness`, `networks`) from `--measurements-file`:
 
    ```bash
    python3 -B scripts/flex-cilium.py probe-environment \
@@ -127,7 +130,8 @@ outside this repository.
      --cluster-id "$AKS_CLUSTER_ID" \
      --kubeconfig "$TARGET_KUBECONFIG" \
      --context "$TARGET_CONTEXT" \
-     --cluster-uid "$CLUSTER_UID"
+     --cluster-uid "$CLUSTER_UID" \
+     --measurements-file "$PRIVATE_DIR/measurements.json"
    ```
 
 2. **Create multi-pool RuntimeClasses:** review and apply
@@ -196,7 +200,8 @@ outside this repository.
     --cluster-id "$AKS_CLUSTER_ID" \
     --kubeconfig "$TARGET_KUBECONFIG" \
     --context "$TARGET_CONTEXT" \
-    --cluster-uid "$CLUSTER_UID"
+    --cluster-uid "$CLUSTER_UID" \
+    --measurements-file "$PRIVATE_DIR/measurements.json"
   ```
 
 ## Files in this directory

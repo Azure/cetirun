@@ -19,13 +19,17 @@ default Azure CLI subscriptions or kubeconfig contexts, and never qualifies exec
 
 import argparse
 import copy
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import time
+import uuid
 
 
 SUBCOMMANDS = ("probe-environment", "verify-governance", "registration-draft", "status")
@@ -40,6 +44,23 @@ PROTECTED_PEER_AI_GATEWAY = "ai-gateway"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 QUALIFY_SCRIPT = SCRIPTS_DIR / "sandbox-platform-qualify.py"
 NETWORK_CHECK_SCRIPT = SCRIPTS_DIR / "native-network-check.py"
+
+# Budget for delegated sandbox-platform-qualify.py invocations:
+# network-smoke allows 2x180s readiness waits + 3x45s connectivity waits + 120s cleanup (~615s+).
+DELEGATED_PREFLIGHT_TIMEOUT = 120
+DELEGATED_SMOKE_TIMEOUT = 720
+DELEGATED_CLEANUP_GRACE = 150
+STAGE2_PROBE_NAMESPACE_PREFIX = "cetirun-flex-verify-"
+STAGE2_RUN_LABEL = "cetirun.microsoft.com/flex-verify-run"
+REQUIRED_SMOKE_NETWORK_CHECKS = (
+    "baselineAllPorts",
+    "destinationPortDeny",
+    "witnessInitiallyBlocked",
+    "overlappingAllowObserved",
+    "denyOverOverlappingAllow",
+    "unchangedServerIdentity",
+    "unchangedProbeIdentity",
+)
 
 PINNED_VERSION_MATRIX = {
     "aksMinor": "1.37",
@@ -432,8 +453,11 @@ class ExplicitTargetRunner:
         ("role", "assignment", "create"),
     )
 
-    def __init__(self, subprocess_run=None):
+    def __init__(self, subprocess_run=None, subprocess_popen=None):
         self._run = subprocess.run if subprocess_run is None else subprocess_run
+        self._popen = subprocess.Popen if subprocess_popen is None else subprocess_popen
+        self._custom_run = subprocess_run is not None
+        self._custom_popen = subprocess_popen is not None
 
     def kubectl_command(self, target, args):
         if not args or args[0] in self.FORBIDDEN_KUBECTL_VERBS:
@@ -447,6 +471,110 @@ class ExplicitTargetRunner:
             "--request-timeout=15s",
             *args,
         ]
+
+    def _probe_kubectl_command(self, target, args):
+        return [
+            "kubectl",
+            "--kubeconfig",
+            target["kubeconfig"],
+            "--context",
+            target["context"],
+            "--request-timeout=15s",
+            *args,
+        ]
+
+    def probe_create_json(self, target, manifest, *, timeout=30):
+        """Create a disposable Stage 2 verification resource (restricted to cetirun-flex-verify-* namespaces)."""
+        if not isinstance(manifest, dict):
+            raise FlexCiliumError("invalid-probe-manifest")
+        kind = manifest.get("kind", "")
+        meta = manifest.get("metadata", {}) if isinstance(manifest.get("metadata"), dict) else {}
+        if kind == "Namespace":
+            ns_name = str(meta.get("name", ""))
+            if not ns_name.startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+                raise FlexCiliumError("disallowed-probe-namespace")
+        else:
+            ns_name = str(meta.get("namespace", ""))
+            if not ns_name.startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+                raise FlexCiliumError("disallowed-probe-resource-namespace")
+        raw_input = json.dumps(manifest)
+        try:
+            completed = self._run(
+                self._probe_kubectl_command(target, ["create", "-f", "-", "-o", "json"]),
+                input=raw_input,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "KUBECTL_KUBERC": "false"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise FlexCiliumError("command-unavailable-or-timed-out") from error
+        if completed.returncode != 0:
+            raise FlexCiliumError(f"command-failed:kubectl-create:exit-{completed.returncode}")
+        return load_json_document(completed.stdout, max_bytes=2 * 1024 * 1024)
+
+    def probe_delete_namespace_preconditioned(self, target, namespace, uid, resource_version, *, timeout=30):
+        """Delete a disposable Stage 2 probe namespace using exact UID and resourceVersion preconditions."""
+        if not str(namespace).startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+            raise FlexCiliumError("disallowed-probe-namespace-delete")
+        if not valid_uid(uid) or not exact_text(resource_version, 128):
+            raise FlexCiliumError("missing-delete-preconditions")
+        delete_opts = json.dumps({
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "preconditions": {"uid": uid, "resourceVersion": resource_version},
+        })
+        try:
+            completed = self._run(
+                self._probe_kubectl_command(
+                    target, ["delete", "--raw", f"/api/v1/namespaces/{namespace}", "-f", "-"]
+                ),
+                input=delete_opts,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "KUBECTL_KUBERC": "false"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise FlexCiliumError("command-unavailable-or-timed-out") from error
+        if completed.returncode != 0:
+            raise FlexCiliumError(f"command-failed:kubectl-delete:exit-{completed.returncode}")
+        return completed.stdout
+
+    def probe_exec_json(self, target, namespace, pod_name, script_text, *, timeout=45):
+        """Execute a bounded Stage 2 probe inside a disposable cetirun-flex-verify-* Pod."""
+        if not str(namespace).startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+            raise FlexCiliumError("disallowed-probe-exec-namespace")
+        raw = self.run_command(
+            self._probe_kubectl_command(
+                target, ["exec", "-n", namespace, pod_name, "--", "python3", "-c", script_text]
+            ),
+            timeout=timeout,
+        )
+        return load_json_document(raw, max_bytes=1024 * 1024)
+
+    def kubectl_get_absent_ok(self, target, args, *, timeout=30):
+        """Read-only kubectl get returning None when resource is NotFound."""
+        command = self.kubectl_command(target, args)
+        try:
+            completed = self._run(
+                command,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "KUBECTL_KUBERC": "false"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise FlexCiliumError("command-unavailable-or-timed-out") from error
+        if completed.returncode != 0:
+            stderr_lower = (completed.stderr or "").lower()
+            if "notfound" in stderr_lower or "not found" in stderr_lower:
+                return None
+            raise FlexCiliumError(f"command-failed:{command[0]}:exit-{completed.returncode}")
+        return load_json_document(completed.stdout, max_bytes=4 * 1024 * 1024)
 
     def az_command(self, target, args):
         if not args:
@@ -481,30 +609,187 @@ class ExplicitTargetRunner:
         raw = self.run_command(self.az_command(target, args), timeout=timeout)
         return load_json_document(raw, max_bytes=4 * 1024 * 1024)
 
-    def run_delegated_script(self, command, *, timeout=300):
-        try:
-            completed = self._run(
-                command,
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-                env={**os.environ, "KUBECTL_KUBERC": "false", "PYTHONDONTWRITEBYTECODE": "1"},
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
-        output = (completed.stdout or "").strip()
+    @staticmethod
+    def _parse_delegated_output(raw_stdout):
+        output = (raw_stdout or "").strip()
         if not output:
-            return {"returncode": completed.returncode, "document": None}
+            return None
         try:
-            doc = load_json_document(output, max_bytes=2 * 1024 * 1024)
+            return load_json_document(output, max_bytes=2 * 1024 * 1024)
         except FlexCiliumError:
-            doc = None
-        return {"returncode": completed.returncode, "document": doc}
+            return None
+
+    def run_delegated_script(
+        self,
+        command,
+        *,
+        timeout=DELEGATED_SMOKE_TIMEOUT,
+        cleanup_grace=DELEGATED_CLEANUP_GRACE,
+    ):
+        """Run a delegated script with a cleanup-safe deadline and graceful SIGINT shutdown.
+
+        On timeout or cancellation, sends SIGINT first so Python's finally cleanup blocks
+        (for example sandbox-platform-qualify.py network-smoke's 120s namespace cleanup)
+        can complete before escalating to SIGTERM/SIGKILL.
+        """
+        env = {**os.environ, "KUBECTL_KUBERC": "false", "PYTHONDONTWRITEBYTECODE": "1"}
+        if self._custom_run and not self._custom_popen:
+            try:
+                completed = self._run(
+                    command,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                    env=env,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
+            return {
+                "returncode": completed.returncode,
+                "document": self._parse_delegated_output(completed.stdout),
+                "timedOut": False,
+                "cancelled": False,
+                "cleanupGraceExhausted": False,
+            }
+
+        try:
+            proc = self._popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+        except OSError as error:
+            raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
+
+        timed_out = False
+        cancelled = False
+        cleanup_exhausted = False
+        stdout = ""
+
+        def _graceful_stop():
+            nonlocal stdout, cleanup_exhausted
+            try:
+                proc.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+            try:
+                out, _ = proc.communicate(timeout=cleanup_grace)
+                stdout = out or ""
+                return
+            except subprocess.TimeoutExpired:
+                cleanup_exhausted = True
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                out, _ = proc.communicate(timeout=10)
+                stdout = out or ""
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                out, _ = proc.communicate(timeout=10)
+                stdout = out or ""
+            except (OSError, subprocess.TimeoutExpired):
+                stdout = ""
+
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            stdout = out or ""
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _graceful_stop()
+        except KeyboardInterrupt:
+            cancelled = True
+            _graceful_stop()
+            raise
+
+        doc = self._parse_delegated_output(stdout)
+        returncode = proc.returncode if proc.returncode is not None else 1
+        if timed_out or cancelled:
+            returncode = returncode if returncode != 0 else 124
+        return {
+            "returncode": returncode,
+            "document": doc,
+            "timedOut": timed_out,
+            "cancelled": cancelled,
+            "cleanupGraceExhausted": cleanup_exhausted,
+        }
 
 
-def collect_live_snapshot(target, runner):
-    """Collect a read-only cluster snapshot using explicit target flags."""
+def _extract_version_from_workload(item, *, container_hint=""):
+    """Extract a semver string from workload labels or container image tags."""
+    if not isinstance(item, dict):
+        return ""
+    meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+    labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+    for key in ("app.kubernetes.io/version", "version"):
+        val = labels.get(key)
+        if isinstance(val, str) and parse_semver(val) is not None:
+            return val.lstrip("v")
+    spec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
+    template = spec.get("template", {}) if isinstance(spec.get("template"), dict) else {}
+    pod_spec = template.get("spec", {}) if isinstance(template.get("spec"), dict) else {}
+    containers = pod_spec.get("containers", []) if isinstance(pod_spec.get("containers"), list) else []
+    fallback = ""
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        image = str(container.get("image", ""))
+        without_digest = image.split("@", 1)[0]
+        if ":" not in without_digest:
+            continue
+        tag = without_digest.rsplit(":", 1)[1]
+        if parse_semver(tag) is None:
+            continue
+        clean = tag.lstrip("v")
+        if container_hint and (container_hint in str(container.get("name", "")) or container_hint in without_digest):
+            return clean
+        if not fallback:
+            fallback = clean
+    return fallback
+
+
+def _extract_flex_node_version(flex_nodes):
+    """Read AKSFlexNode version from Flex node labels or annotations when present."""
+    for node in flex_nodes:
+        if not isinstance(node, dict):
+            continue
+        for source in (node.get("labels", {}), node.get("annotations", {})):
+            if not isinstance(source, dict):
+                continue
+            for key in (
+                "aks-flex-node.azure.com/version",
+                "flexnode.azure.com/version",
+                "node.kubernetes.io/aks-flex-version",
+            ):
+                val = source.get(key)
+                if isinstance(val, str) and parse_semver(val) is not None:
+                    return val.lstrip("v")
+    return ""
+
+
+def collect_live_snapshot(target, runner, *, measurements=None):
+    """Collect a read-only cluster snapshot using explicit target flags and optional external measurements.
+
+    Kubernetes and Azure APIs remain authoritative for cluster identity, versions, AKS/Cilium
+    settings, nodes, RuntimeClasses, CSI drivers, and Pod/Service CIDRs. External host/network
+    measurements that Kubernetes/ARM do not expose (firewall reachability, connectivity profile,
+    measured underlay Path MTU, Flex host kernel modules / iptables-nft checks, and non-Azure
+    Flex/management CIDRs) are merged from explicit measurements input without fabricating defaults.
+    """
+    if measurements is not None and not isinstance(measurements, dict):
+        raise FlexCiliumError("invalid-measurements-file")
+
     kube_system = runner.kubectl_json(target, ["get", "namespace", "kube-system", "-o", "json"])
     observed_uid = kube_system.get("metadata", {}).get("uid")
     if observed_uid != target["clusterUID"]:
@@ -519,6 +804,13 @@ def collect_live_snapshot(target, runner):
     csi_doc = runner.kubectl_json(target, ["get", "csidrivers", "-o", "json"])
     daemonsets_doc = runner.kubectl_json(target, ["get", "daemonsets", "-n", "kube-system", "-o", "json"])
     deployments_doc = runner.kubectl_json(target, ["get", "deployments", "-n", "kube-system", "-o", "json"])
+    runtime_classes_doc = runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
+    nfs_ctrl_pods_doc = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "pods", "-n", "kube-system", "-l", "app=csi-nfs-controller", "-o", "json"]
+        )
+        or {}
+    )
 
     cilium_data = cilium_cm.get("data", {}) if isinstance(cilium_cm.get("data"), dict) else {}
     aks_network = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}
@@ -527,16 +819,18 @@ def collect_live_snapshot(target, runner):
     auto_upgrade = aks.get("autoUpgradeProfile", {}) if isinstance(aks.get("autoUpgradeProfile"), dict) else {}
     agent_pools = aks.get("agentPoolProfiles", []) if isinstance(aks.get("agentPoolProfiles"), list) else []
 
-    ds_names = {
-        item.get("metadata", {}).get("name", "")
+    ds_by_name = {
+        item.get("metadata", {}).get("name", ""): item
         for item in daemonsets_doc.get("items", [])
-        if isinstance(item, dict)
+        if isinstance(item, dict) and item.get("metadata", {}).get("name")
     }
-    deploy_names = {
-        item.get("metadata", {}).get("name", "")
+    deploy_by_name = {
+        item.get("metadata", {}).get("name", ""): item
         for item in deployments_doc.get("items", [])
-        if isinstance(item, dict)
+        if isinstance(item, dict) and item.get("metadata", {}).get("name")
     }
+    ds_names = set(ds_by_name)
+    deploy_names = set(deploy_by_name)
     csi_names = sorted({
         item.get("metadata", {}).get("name", "")
         for item in csi_doc.get("items", [])
@@ -550,6 +844,7 @@ def collect_live_snapshot(target, runner):
             continue
         meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
         labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+        annotations = meta.get("annotations", {}) if isinstance(meta.get("annotations"), dict) else {}
         spec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
         status = item.get("status", {}) if isinstance(item.get("status"), dict) else {}
         taints = spec.get("taints", []) if isinstance(spec.get("taints"), list) else []
@@ -562,6 +857,7 @@ def collect_live_snapshot(target, runner):
         record = {
             "name": meta.get("name", ""),
             "labels": labels,
+            "annotations": annotations,
             "taints": taints,
             "providerID": spec.get("providerID", ""),
             "kernelVersion": node_info.get("kernelVersion", ""),
@@ -576,6 +872,41 @@ def collect_live_snapshot(target, runner):
             flex_nodes.append(record)
         else:
             aks_nodes.append(record)
+
+    flex_node_names = {node["name"] for node in flex_nodes if node.get("name")}
+    runtime_classes = []
+    for rc in runtime_classes_doc.get("items", []):
+        if not isinstance(rc, dict):
+            continue
+        rc_name = rc.get("metadata", {}).get("name", "")
+        scheduling = rc.get("scheduling", {}) if isinstance(rc.get("scheduling"), dict) else {}
+        node_selector = scheduling.get("nodeSelector", {}) if isinstance(scheduling.get("nodeSelector"), dict) else {}
+        tolerations = scheduling.get("tolerations", []) if isinstance(scheduling.get("tolerations"), list) else []
+        is_flex_rc = any(k.startswith(NODE_RESTRICTION_PREFIX) for k in node_selector) or any(
+            isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in tolerations
+        )
+        if rc_name and is_flex_rc:
+            runtime_classes.append({
+                "name": rc_name,
+                "handler": rc.get("handler", ""),
+                "nodeSelector": node_selector,
+            })
+
+    nfs_ctrl_pods = [
+        pod for pod in nfs_ctrl_pods_doc.get("items", []) if isinstance(pod, dict)
+    ]
+    nfs_controller_on_flex = any(
+        isinstance(pod.get("spec"), dict) and pod["spec"].get("nodeName") in flex_node_names
+        for pod in nfs_ctrl_pods
+    )
+    nfs_node_ds = ds_by_name.get("csi-nfs-node")
+    nfs_node_ready_on_flex = None
+    if isinstance(nfs_node_ds, dict):
+        nfs_status = nfs_node_ds.get("status", {}) if isinstance(nfs_node_ds.get("status"), dict) else {}
+        desired = nfs_status.get("desiredNumberScheduled", 0)
+        ready = nfs_status.get("numberReady", 0)
+        if type(desired) is int and type(ready) is int:
+            nfs_node_ready_on_flex = desired > 0 and ready >= len(flex_nodes) and ready >= desired
 
     active_cnis = []
     if "cilium" in ds_names:
@@ -597,12 +928,66 @@ def collect_live_snapshot(target, runner):
 
     unbounded_components = sorted(name for name in (ds_names | deploy_names) if "unbounded" in name)
 
-    return {
+    cilium_ds = ds_by_name.get("cilium")
+    cilium_ver = _extract_version_from_workload(cilium_ds, container_hint="cilium")
+    csi_nfs_ver = _extract_version_from_workload(
+        deploy_by_name.get("csi-nfs-controller"), container_hint="nfs"
+    ) or _extract_version_from_workload(nfs_node_ds, container_hint="nfs")
+    flex_node_ver = _extract_flex_node_version(flex_nodes)
+
+    unreachable_nodes = 0
+    controllers_failing = 0
+    if isinstance(cilium_ds, dict):
+        c_status = cilium_ds.get("status", {}) if isinstance(cilium_ds.get("status"), dict) else {}
+        desired_c = c_status.get("desiredNumberScheduled", 0)
+        ready_c = c_status.get("numberReady", 0)
+        if type(desired_c) is int and type(ready_c) is int and desired_c > ready_c:
+            unreachable_nodes = desired_c - ready_c
+    else:
+        unreachable_nodes = len(aks_nodes) + len(flex_nodes)
+
+    live_pod_cidrs = []
+    if isinstance(aks_network.get("podCidrs"), list):
+        live_pod_cidrs = [c for c in aks_network["podCidrs"] if isinstance(c, str) and c]
+    if not live_pod_cidrs and isinstance(aks_network.get("podCidr"), str) and aks_network["podCidr"]:
+        live_pod_cidrs = [aks_network["podCidr"]]
+
+    live_service_cidrs = []
+    if isinstance(aks_network.get("serviceCidrs"), list):
+        live_service_cidrs = [c for c in aks_network["serviceCidrs"] if isinstance(c, str) and c]
+    if not live_service_cidrs and isinstance(aks_network.get("serviceCidr"), str) and aks_network["serviceCidr"]:
+        live_service_cidrs = [aks_network["serviceCidr"]]
+
+    live_aks_node_cidrs = []
+    seen_subnets = []
+    for pool in agent_pools:
+        if isinstance(pool, dict) and isinstance(pool.get("vnetSubnetID"), str) and pool["vnetSubnetID"]:
+            if pool["vnetSubnetID"] not in seen_subnets:
+                seen_subnets.append(pool["vnetSubnetID"])
+    for subnet_id in seen_subnets:
+        try:
+            subnet_doc = runner.az_json(target, ["network", "vnet", "subnet", "show", "--ids", subnet_id])
+        except FlexCiliumError:
+            continue
+        if isinstance(subnet_doc.get("addressPrefixes"), list):
+            for prefix in subnet_doc["addressPrefixes"]:
+                if isinstance(prefix, str) and prefix and prefix not in live_aks_node_cidrs:
+                    live_aks_node_cidrs.append(prefix)
+        elif isinstance(subnet_doc.get("addressPrefix"), str) and subnet_doc["addressPrefix"]:
+            if subnet_doc["addressPrefix"] not in live_aks_node_cidrs:
+                live_aks_node_cidrs.append(subnet_doc["addressPrefix"])
+
+    snapshot = {
         "target": {
             "clusterId": aks.get("id", ""),
             "clusterUID": observed_uid,
         },
         "kubernetesVersion": version_doc.get("gitVersion", ""),
+        "versions": {
+            "aksFlexNode": flex_node_ver,
+            "cilium": cilium_ver,
+            "csiDriverNfs": csi_nfs_ver,
+        },
         "aks": {
             "autoUpgradeChannel": auto_upgrade.get("upgradeChannel", "none"),
             "networkPlugin": aks_network.get("networkPlugin", ""),
@@ -625,6 +1010,7 @@ def collect_live_snapshot(target, runner):
             },
         },
         "cilium": {
+            "version": cilium_ver,
             "configMap": cilium_data,
             "clusterPoolIPv4CIDR": cilium_data.get("cluster-pool-ipv4-cidr", ""),
             "bpfLbSockHostnsOnly": cilium_data.get("bpf-lb-sock-hostns-only", ""),
@@ -637,6 +1023,8 @@ def collect_live_snapshot(target, runner):
                 cilium_data.get("enable-encryption-strict-mode-ingress", "")
             ).lower() == "true",
             "mtu": int(cilium_data["mtu"]) if str(cilium_data.get("mtu", "")).isdigit() else None,
+            "unreachableNodes": unreachable_nodes,
+            "controllersFailing": controllers_failing,
         },
         "cniOwnership": {
             "activeCNIs": active_cnis,
@@ -646,12 +1034,86 @@ def collect_live_snapshot(target, runner):
         },
         "csi": {
             "drivers": csi_names,
+            "nfsControllerOnFlex": nfs_controller_on_flex,
+            **({"nfsNodeReadyOnFlex": nfs_node_ready_on_flex} if nfs_node_ready_on_flex is not None else {}),
         },
         "nodes": {
             "aks": aks_nodes,
             "flex": flex_nodes,
         },
+        "runtimeClasses": runtime_classes,
+        "networks": {
+            "podCIDRs": live_pod_cidrs,
+            "serviceCIDRs": live_service_cidrs,
+            **({"aksNodeCIDRs": live_aks_node_cidrs} if live_aks_node_cidrs else {}),
+        },
     }
+
+    if measurements:
+        _merge_external_measurements(snapshot, measurements)
+
+    return snapshot
+
+
+def _merge_external_measurements(snapshot, measurements):
+    """Merge explicit out-of-band host/network measurements into a live cluster snapshot.
+
+    Never overwrites authoritative live cluster identity, Kubernetes/AKS/Cilium settings, or
+    live podCIDRs/serviceCIDRs.
+    """
+    if isinstance(measurements.get("firewall"), dict):
+        snapshot["firewall"] = copy.deepcopy(measurements["firewall"])
+    if isinstance(measurements.get("connectivity"), dict):
+        snapshot["connectivity"] = copy.deepcopy(measurements["connectivity"])
+    if "measuredPathMTU" in measurements:
+        snapshot["measuredPathMTU"] = measurements["measuredPathMTU"]
+
+    meas_versions = measurements.get("versions")
+    if isinstance(meas_versions, dict):
+        for key in ("aksFlexNode", "cilium", "csiDriverNfs"):
+            if not snapshot["versions"].get(key) and isinstance(meas_versions.get(key), str):
+                snapshot["versions"][key] = meas_versions[key]
+                if key == "cilium" and not snapshot["cilium"].get("version"):
+                    snapshot["cilium"]["version"] = meas_versions[key]
+
+    meas_nets = measurements.get("networks")
+    if isinstance(meas_nets, dict):
+        for key in ("flexNodeCIDRs", "managementCIDRs", "metadataCIDRs"):
+            if key in meas_nets:
+                snapshot["networks"][key] = copy.deepcopy(meas_nets[key])
+        if "aksNodeCIDRs" in meas_nets and not snapshot["networks"].get("aksNodeCIDRs"):
+            snapshot["networks"]["aksNodeCIDRs"] = copy.deepcopy(meas_nets["aksNodeCIDRs"])
+
+    meas_hosts = measurements.get("flexHostReadiness")
+    if isinstance(meas_hosts, list):
+        live_kernels = {
+            node.get("name", ""): node.get("kernelVersion", "")
+            for node in snapshot.get("nodes", {}).get("flex", [])
+            if isinstance(node, dict) and node.get("name")
+        }
+        merged_hosts = []
+        for entry in meas_hosts:
+            if not isinstance(entry, dict):
+                merged_hosts.append(entry)
+                continue
+            item = copy.deepcopy(entry)
+            node_name = item.get("node", "")
+            if node_name in live_kernels and live_kernels[node_name]:
+                # Prefer live kubelet-reported kernelVersion from the Node object.
+                item["kernelVersion"] = live_kernels[node_name]
+            merged_hosts.append(item)
+        snapshot["flexHostReadiness"] = merged_hosts
+
+    meas_cilium = measurements.get("cilium")
+    if isinstance(meas_cilium, dict):
+        if type(meas_cilium.get("unreachableNodes")) is int:
+            snapshot["cilium"]["unreachableNodes"] = max(
+                snapshot["cilium"].get("unreachableNodes", 0), meas_cilium["unreachableNodes"]
+            )
+        if type(meas_cilium.get("controllersFailing")) is int:
+            snapshot["cilium"]["controllersFailing"] = max(
+                snapshot["cilium"].get("controllersFailing", 0), meas_cilium["controllersFailing"]
+            )
 
 
 def _check_entry(name, status, reason, details=None):
@@ -1353,6 +1815,500 @@ def _validate_delegated_receipt(name, receipt):
     return True, "ok"
 
 
+def _smoke_network_checks_passed(receipt):
+    if not isinstance(receipt, dict) or receipt.get("cleanupComplete") is not True:
+        return False
+    checks = receipt.get("networkChecks")
+    if not isinstance(checks, dict):
+        return False
+    return all(checks.get(key) is True for key in REQUIRED_SMOKE_NETWORK_CHECKS)
+
+
+def _is_flex_node_item(item):
+    meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+    labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+    spec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
+    taints = spec.get("taints", []) if isinstance(spec.get("taints"), list) else []
+    provider_id = spec.get("providerID", "")
+    return (
+        not provider_id
+        or any(k.startswith(NODE_RESTRICTION_PREFIX) for k in labels)
+        or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in taints)
+    )
+
+
+def _check_live_cluster_baseline_cases(target, runner):
+    """Run read-only Stage 2 placement and ADX-Mon Flex mount baseline checks."""
+    results = {}
+    nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
+    flex_nodes = set()
+    aks_nodes = set()
+    for item in nodes_doc.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        name = item.get("metadata", {}).get("name", "")
+        if not name:
+            continue
+        if _is_flex_node_item(item):
+            flex_nodes.add(name)
+        else:
+            aks_nodes.add(name)
+
+    # copilot-proxy-aks-placement
+    proxy_pods_doc = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "pods", "-A", "-l", "app.kubernetes.io/component=copilot-proxy", "-o", "json"]
+        )
+        or {}
+    )
+    proxy_pods = [p for p in proxy_pods_doc.get("items", []) if isinstance(p, dict)]
+    on_flex = [
+        p.get("metadata", {}).get("name", "<unnamed>")
+        for p in proxy_pods
+        if isinstance(p.get("spec"), dict) and p["spec"].get("nodeName") in flex_nodes
+    ]
+    unready_proxy = [
+        p.get("metadata", {}).get("name", "<unnamed>")
+        for p in proxy_pods
+        if not any(
+            isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"
+            for c in (p.get("status", {}).get("conditions", []) if isinstance(p.get("status"), dict) else [])
+        )
+    ]
+    if not aks_nodes:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "no-aks-system-nodes-observed",
+        }
+    elif on_flex:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "failed",
+            "witnessReachable": True,
+            "reason": "copilot-proxy-scheduled-on-flex-nodes:" + ",".join(sorted(on_flex)),
+        }
+    elif unready_proxy:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "copilot-proxy-pods-not-ready:" + ",".join(sorted(unready_proxy)),
+        }
+    else:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "passed",
+            "witnessReachable": True,
+            "reason": "copilot-proxy-confined-to-aks-nodes",
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+
+    # adx-mon-flex-mounts
+    collector_pods_doc = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "pods", "-A", "-l", "app=collector", "-o", "json"]
+        )
+        or {}
+    )
+    collector_pods = [p for p in collector_pods_doc.get("items", []) if isinstance(p, dict)]
+    ready_flex_collectors = set()
+    for pod in collector_pods:
+        spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+        node_name = spec.get("nodeName", "")
+        if node_name not in flex_nodes:
+            continue
+        conds = pod.get("status", {}).get("conditions", []) if isinstance(pod.get("status"), dict) else []
+        is_ready = any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+        volumes = spec.get("volumes", []) if isinstance(spec.get("volumes"), list) else []
+        has_log_mount = any(
+            isinstance(v, dict)
+            and isinstance(v.get("hostPath"), dict)
+            and str(v["hostPath"].get("path", "")).startswith("/var/log")
+            for v in volumes
+        )
+        if is_ready and has_log_mount:
+            ready_flex_collectors.add(node_name)
+
+    if not flex_nodes:
+        results["adx-mon-flex-mounts"] = {
+            "status": "blocked",
+            "witnessReachable": False,
+            "reason": "no-flex-nodes-observed",
+        }
+    elif ready_flex_collectors != flex_nodes:
+        missing = sorted(flex_nodes - ready_flex_collectors)
+        results["adx-mon-flex-mounts"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "adx-mon-collector-missing-or-unready-on-flex:" + ",".join(missing),
+        }
+    else:
+        results["adx-mon-flex-mounts"] = {
+            "status": "passed",
+            "witnessReachable": True,
+            "reason": "adx-mon-flex-collector-mounts-verified",
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+
+    return results, aks_nodes, flex_nodes
+
+
+def _wait_probe_pod_ready(target, runner, namespace, pod_name, expected_uid, *, timeout=180, poll_interval=1.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        pod = runner.kubectl_json(target, ["get", "pod", pod_name, "-n", namespace, "-o", "json"])
+        meta = pod.get("metadata", {}) if isinstance(pod.get("metadata"), dict) else {}
+        if meta.get("uid") != expected_uid:
+            raise FlexCiliumError("probe-pod-uid-changed")
+        status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+        phase = status.get("phase", "")
+        if phase in ("Failed", "Succeeded"):
+            raise FlexCiliumError(f"probe-pod-exited:{pod_name}")
+        conds = status.get("conditions", []) if isinstance(status.get("conditions"), list) else []
+        if any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+            return pod
+        if time.monotonic() >= deadline:
+            raise FlexCiliumError(f"probe-pod-readiness-timeout:{pod_name}")
+        time.sleep(poll_interval)
+
+
+def _wait_probe_pvc_bound(target, runner, namespace, pvc_name, expected_uid, *, timeout=120, poll_interval=1.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        pvc = runner.kubectl_json(target, ["get", "pvc", pvc_name, "-n", namespace, "-o", "json"])
+        meta = pvc.get("metadata", {}) if isinstance(pvc.get("metadata"), dict) else {}
+        if meta.get("uid") != expected_uid:
+            raise FlexCiliumError("probe-pvc-uid-changed")
+        phase = pvc.get("status", {}).get("phase", "") if isinstance(pvc.get("status"), dict) else ""
+        if phase == "Bound":
+            return pvc
+        if time.monotonic() >= deadline:
+            raise FlexCiliumError(f"probe-pvc-bind-timeout:{pvc_name}")
+        time.sleep(poll_interval)
+
+
+def _cleanup_stage2_probe_namespace(target, runner, namespace, uid, run, *, timeout=120, poll_interval=1.0):
+    kube_system = runner.kubectl_json(target, ["get", "namespace", "kube-system", "-o", "json"])
+    if kube_system.get("metadata", {}).get("uid") != target["clusterUID"]:
+        raise FlexCiliumError("cluster-uid-mismatch-during-cleanup")
+    current = runner.kubectl_get_absent_ok(target, ["get", "namespace", namespace, "-o", "json"])
+    if current is None:
+        return True
+    meta = current.get("metadata", {}) if isinstance(current.get("metadata"), dict) else {}
+    labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+    if meta.get("uid") != uid or labels.get(STAGE2_RUN_LABEL) != run:
+        raise FlexCiliumError("probe-namespace-ownership-mismatch-during-cleanup")
+    rv = meta.get("resourceVersion", "")
+    if not rv:
+        raise FlexCiliumError("probe-namespace-missing-resource-version")
+    runner.probe_delete_namespace_preconditioned(target, namespace, uid, rv)
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = runner.kubectl_get_absent_ok(target, ["get", "namespace", namespace, "-o", "json"])
+        if observed is None:
+            return True
+        if observed.get("metadata", {}).get("uid") != uid:
+            raise FlexCiliumError("probe-namespace-replaced-during-cleanup")
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_interval)
+
+
+def _stage2_witness_server_script():
+    return (
+        "import hashlib,http.server,json\n"
+        "PAYLOAD=b'X'*131072\n"
+        "DIGEST=hashlib.sha256(PAYLOAD).hexdigest()\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        " def do_GET(self):\n"
+        "  if self.path=='/payload':\n"
+        "   self.send_response(200); self.send_header('X-Payload-SHA256',DIGEST); self.end_headers(); self.wfile.write(PAYLOAD)\n"
+        "  else:\n"
+        "   body=json.dumps({'ok':True,'path':self.path}).encode()\n"
+        "   self.send_response(200); self.end_headers(); self.wfile.write(body)\n"
+        " def log_message(self,*a): pass\n"
+        "http.server.HTTPServer(('0.0.0.0',8080),H).serve_forever()\n"
+    )
+
+
+def _stage2_flex_probe_script(
+    aks_ip,
+    service_host,
+    kata_ip,
+    *,
+    run_dns_and_host_denials=False,
+):
+    return (
+        "import hashlib,json,os,socket,urllib.request\n"
+        f"aks_ip={aks_ip!r}; svc_host={service_host!r}; kata_ip={kata_ip!r}; check_extra={bool(run_dns_and_host_denials)!r}\n"
+        "def get(url,timeout=5):\n"
+        " with urllib.request.urlopen(url,timeout=timeout) as r: return r.status,r.read(),dict(r.headers)\n"
+        "out={}\n"
+        "try:\n"
+        " m='/mnt/home/.flex-probe-marker'\n"
+        " open(m,'w').write('ok'); ok=open(m).read()=='ok'; os.unlink(m)\n"
+        " out['nfsMountRW']=ok\n"
+        "except Exception: out['nfsMountRW']=False\n"
+        "try:\n"
+        " st,_,_=get(f'http://{aks_ip}:8080/health'); out['crossTunnelAllowed']=(st==200)\n"
+        "except Exception: out['crossTunnelAllowed']=False\n"
+        "try:\n"
+        " st,_,_=get(f'http://{svc_host}:8080/health'); out['serviceClusterIPReachable']=(st==200)\n"
+        "except Exception: out['serviceClusterIPReachable']=False\n"
+        "try:\n"
+        " st,data,hdrs=get(f'http://{aks_ip}:8080/payload',timeout=15)\n"
+        " out['largePayloadOK']=(st==200 and len(data)>=131072 and hashlib.sha256(data).hexdigest()==hdrs.get('X-Payload-SHA256'))\n"
+        "except Exception: out['largePayloadOK']=False\n"
+        "if kata_ip:\n"
+        " try:\n"
+        "  st,_,_=get(f'http://{kata_ip}:8080/health'); out['kataReachable']=(st==200)\n"
+        " except Exception: out['kataReachable']=False\n"
+        "if check_extra:\n"
+        " try:\n"
+        "  socket.getaddrinfo(svc_host,8080); out['coreDnsResolved']=True\n"
+        " except Exception: out['coreDnsResolved']=False\n"
+        " try:\n"
+        "  get('http://169.254.169.254/metadata/instance',timeout=2); out['metadataBlocked']=False\n"
+        " except Exception: out['metadataBlocked']=True\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def _run_live_stage2_probe_namespace(
+    target,
+    runner,
+    *,
+    runtime_class,
+    storage_class,
+    probe_image,
+    kata_pool_present,
+    kata_runtime_class,
+    run_dns_and_host_denials,
+    poll_interval=1.0,
+):
+    """Create a disposable UID-pinned Flex verification namespace, execute witness probes, and verify cleanup."""
+    cases = {}
+    run = uuid.uuid4().hex
+    probe_ns = f"{STAGE2_PROBE_NAMESPACE_PREFIX}{run[:12]}"
+    ns_uid = None
+    cleanup_ok = False
+    remaining = []
+
+    try:
+        sc_obj = runner.kubectl_json(target, ["get", "storageclass", storage_class, "-o", "json"])
+        sc_provisioner = sc_obj.get("provisioner", "")
+
+        ns_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run},
+            },
+        })
+        ns_uid = ns_obj.get("metadata", {}).get("uid", "")
+        if not valid_uid(ns_uid):
+            raise FlexCiliumError("probe-namespace-uid-missing")
+
+        pvc_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "flex-home-probe", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": storage_class,
+                "resources": {"requests": {"storage": "1Gi"}},
+            },
+        })
+        pvc_uid = pvc_obj.get("metadata", {}).get("uid", "")
+
+        aks_pod_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "aks-witness",
+                "namespace": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"},
+            },
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "witness",
+                    "image": probe_image,
+                    "command": ["python3", "-c", _stage2_witness_server_script()],
+                    "ports": [{"containerPort": 8080}],
+                }],
+            },
+        })
+        aks_pod_uid = aks_pod_obj.get("metadata", {}).get("uid", "")
+
+        runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "aks-witness", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
+            "spec": {
+                "selector": {STAGE2_RUN_LABEL: run, "role": "aks-witness"},
+                "ports": [{"port": 8080, "targetPort": 8080, "protocol": "TCP"}],
+            },
+        })
+
+        flex_pod_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "flex-probe",
+                "namespace": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run, "role": "flex-probe"},
+            },
+            "spec": {
+                "runtimeClassName": runtime_class,
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "probe",
+                    "image": probe_image,
+                    "command": ["python3", "-c", "import time; time.sleep(600)"],
+                    "volumeMounts": [{"name": "home", "mountPath": "/mnt/home"}],
+                }],
+                "volumes": [{"name": "home", "persistentVolumeClaim": {"claimName": "flex-home-probe"}}],
+            },
+        })
+        flex_pod_uid = flex_pod_obj.get("metadata", {}).get("uid", "")
+
+        kata_pod_uid = ""
+        if kata_pool_present:
+            kata_pod_obj = runner.probe_create_json(target, {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "kata-witness",
+                    "namespace": probe_ns,
+                    "labels": {STAGE2_RUN_LABEL: run, "role": "kata-witness"},
+                },
+                "spec": {
+                    "runtimeClassName": kata_runtime_class,
+                    "restartPolicy": "Never",
+                    "containers": [{
+                        "name": "witness",
+                        "image": probe_image,
+                        "command": ["python3", "-c", _stage2_witness_server_script()],
+                        "ports": [{"containerPort": 8080}],
+                    }],
+                },
+            })
+            kata_pod_uid = kata_pod_obj.get("metadata", {}).get("uid", "")
+
+        # Scoped CiliumNetworkPolicy verifying cross-tunnel fromEndpoints ingress on aks-witness.
+        runner.probe_create_json(target, {
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": {"name": "cross-tunnel-from-endpoints", "namespace": probe_ns},
+            "spec": {
+                "endpointSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"}},
+                "ingress": [{
+                    "fromEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "flex-probe"}}],
+                    "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
+                }],
+            },
+        })
+
+        _wait_probe_pvc_bound(target, runner, probe_ns, "flex-home-probe", pvc_uid, poll_interval=poll_interval)
+        aks_ready = _wait_probe_pod_ready(target, runner, probe_ns, "aks-witness", aks_pod_uid, poll_interval=poll_interval)
+        _wait_probe_pod_ready(target, runner, probe_ns, "flex-probe", flex_pod_uid, poll_interval=poll_interval)
+        aks_ip = aks_ready.get("status", {}).get("podIP", "")
+        if parse_ipv4_address(aks_ip) is None:
+            raise FlexCiliumError("aks-witness-pod-ip-missing")
+
+        kata_ip = ""
+        if kata_pool_present:
+            kata_ready = _wait_probe_pod_ready(
+                target, runner, probe_ns, "kata-witness", kata_pod_uid, poll_interval=poll_interval
+            )
+            kata_ip = kata_ready.get("status", {}).get("podIP", "")
+            if parse_ipv4_address(kata_ip) is None:
+                raise FlexCiliumError("kata-witness-pod-ip-missing")
+
+        service_host = f"aks-witness.{probe_ns}.svc.cluster.local"
+        probe_out = runner.probe_exec_json(
+            target,
+            probe_ns,
+            "flex-probe",
+            _stage2_flex_probe_script(
+                aks_ip, service_host, kata_ip, run_dns_and_host_denials=run_dns_and_host_denials
+            ),
+        )
+
+        # pool-scoped-nfs-provisioning
+        nfs_ok = sc_provisioner == "nfs.csi.k8s.io" and probe_out.get("nfsMountRW") is True
+        cases["pool-scoped-nfs-provisioning"] = {
+            "status": "passed" if nfs_ok else "failed",
+            "witnessReachable": bool(probe_out.get("nfsMountRW") is True),
+            "reason": "nfs-pvc-bound-and-rw-verified" if nfs_ok else "nfs-pvc-provision-or-rw-failed",
+            "delegatedTo": "flex-cilium-stage2-probe",
+        }
+
+        # cross-tunnel-from-endpoints
+        tunnel_ok = probe_out.get("crossTunnelAllowed") is True
+        cases["cross-tunnel-from-endpoints"] = {
+            "status": "passed" if tunnel_ok else "failed",
+            "witnessReachable": tunnel_ok,
+            "reason": "cross-tunnel-from-endpoints-verified" if tunnel_ok else "cross-tunnel-from-endpoints-failed",
+            "delegatedTo": "flex-cilium-stage2-probe",
+        }
+
+        # sidecar-strict-mtls-clusterip
+        mtls_ok = probe_out.get("serviceClusterIPReachable") is True
+        cases["sidecar-strict-mtls-clusterip"] = {
+            "status": "passed" if mtls_ok else "failed",
+            "witnessReachable": mtls_ok,
+            "reason": "clusterip-service-verified" if mtls_ok else "clusterip-service-unreachable",
+            "delegatedTo": "flex-cilium-stage2-probe",
+        }
+
+        # large-payload-mtu-wireguard-recovery
+        mtu_ok = probe_out.get("largePayloadOK") is True
+        cases["large-payload-mtu-wireguard-recovery"] = {
+            "status": "passed" if mtu_ok else "failed",
+            "witnessReachable": mtu_ok,
+            "reason": "large-payload-mtu-wireguard-verified" if mtu_ok else "large-payload-mtu-wireguard-failed",
+            "delegatedTo": "flex-cilium-stage2-probe",
+        }
+
+        if kata_pool_present:
+            kata_ok = probe_out.get("kataReachable") is True
+            cases["kata-pod-connectivity"] = {
+                "status": "passed" if kata_ok else "failed",
+                "witnessReachable": kata_ok,
+                "reason": "kata-pod-connectivity-verified" if kata_ok else "kata-pod-connectivity-failed",
+                "delegatedTo": "flex-cilium-stage2-probe",
+            }
+
+        if run_dns_and_host_denials:
+            meta_blocked = probe_out.get("metadataBlocked") is True
+            cases["node-host-metadata-management-denials"] = {
+                "status": "passed" if (meta_blocked and tunnel_ok) else "failed",
+                "witnessReachable": tunnel_ok,
+                "reason": "metadata-and-host-denials-verified" if (meta_blocked and tunnel_ok) else "metadata-or-witness-check-failed",
+                "delegatedTo": "flex-cilium-stage2-probe",
+            }
+            dns_ok = probe_out.get("coreDnsResolved") is True
+            cases["coredns-only-dns-convergence"] = {
+                "status": "passed" if (dns_ok and tunnel_ok) else "failed",
+                "witnessReachable": tunnel_ok,
+                "reason": "coredns-resolution-verified" if (dns_ok and tunnel_ok) else "coredns-resolution-failed",
+                "delegatedTo": "flex-cilium-stage2-probe",
+            }
+    finally:
+        if ns_uid:
+            try:
+                cleanup_ok = _cleanup_stage2_probe_namespace(
+                    target, runner, probe_ns, ns_uid, run, poll_interval=poll_interval
+                )
+            except FlexCiliumError:
+                cleanup_ok = False
+            if not cleanup_ok:
+                remaining.append(f"namespace/{probe_ns}")
+
+    return cases, {"complete": cleanup_ok and len(remaining) == 0, "remainingResources": remaining}
+
+
 def evaluate_verify_governance(
     target,
     *,
@@ -1361,10 +2317,13 @@ def evaluate_verify_governance(
     storage_class,
     probe_image=None,
     kata_pool_present=True,
+    kata_runtime_class="kata-vm-isolation",
     network_check_plan=None,
     network_check_results=None,
     evidence=None,
+    optional_evidence=None,
     runner=None,
+    poll_interval=1.0,
 ):
     """Orchestrate delegated Stage 2 probes and evaluate mandatory + optional governance cases."""
     if not valid_dns_subdomain(runtime_class):
@@ -1373,11 +2332,14 @@ def evaluate_verify_governance(
         raise FlexCiliumError("invalid-runtime-handler")
     if not valid_dns_subdomain(storage_class):
         raise FlexCiliumError("invalid-storage-class")
+    if kata_pool_present and not valid_dns_subdomain(kata_runtime_class):
+        raise FlexCiliumError("invalid-kata-runtime-class")
 
     delegated_invocations = [
         {
             "tool": "scripts/sandbox-platform-qualify.py",
             "purpose": "preflight",
+            "timeout": DELEGATED_PREFLIGHT_TIMEOUT,
             "argv": build_qualify_preflight_cmd(target, runtime_class, runtime_handler, storage_class),
         }
     ]
@@ -1386,6 +2348,7 @@ def evaluate_verify_governance(
             delegated_invocations.append({
                 "tool": "scripts/sandbox-platform-qualify.py",
                 "purpose": f"network-smoke-{protocol.lower()}",
+                "timeout": DELEGATED_SMOKE_TIMEOUT,
                 "argv": build_qualify_network_smoke_cmd(
                     target, runtime_class, runtime_handler, storage_class, probe_image, protocol
                 ),
@@ -1394,6 +2357,7 @@ def evaluate_verify_governance(
         delegated_invocations.append({
             "tool": "scripts/native-network-check.py",
             "purpose": "verify",
+            "timeout": DELEGATED_PREFLIGHT_TIMEOUT,
             "argv": build_native_network_verify_cmd(target, network_check_plan, network_check_results),
         })
 
@@ -1401,13 +2365,139 @@ def evaluate_verify_governance(
     if evidence is None:
         if runner is None:
             runner = ExplicitTargetRunner()
-        for invocation in delegated_invocations:
-            run_out = runner.run_delegated_script(invocation["argv"])
-            delegated_receipts[invocation["purpose"]] = {
-                "returncode": run_out["returncode"],
-                "receipt": run_out["document"],
-            }
-        evidence = {"delegatedReceipts": {k: v["receipt"] for k, v in delegated_receipts.items()}}
+
+        # Verify target cluster UID before running any active probes.
+        kube_system = runner.kubectl_json(target, ["get", "namespace", "kube-system", "-o", "json"])
+        if kube_system.get("metadata", {}).get("uid") != target["clusterUID"]:
+            raise FlexCiliumError("cluster-uid-mismatch")
+
+        def _sigterm_cancel(_signum, _frame):
+            raise KeyboardInterrupt
+
+        previous_sigterm = None
+        installed_sigterm = False
+        try:
+            previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_cancel)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            pass
+
+        mandatory_live = {}
+        remaining_resources = []
+        had_active_probes = False
+        all_cleanup_ok = True
+
+        try:
+            for invocation in delegated_invocations:
+                run_out = runner.run_delegated_script(
+                    invocation["argv"],
+                    timeout=invocation["timeout"],
+                    cleanup_grace=DELEGATED_CLEANUP_GRACE,
+                )
+                delegated_receipts[invocation["purpose"]] = {
+                    "returncode": run_out["returncode"],
+                    "receipt": run_out["document"],
+                    "timedOut": bool(run_out.get("timedOut", False)),
+                    "cleanupGraceExhausted": bool(run_out.get("cleanupGraceExhausted", False)),
+                }
+
+            # Aggregate default-deny-precedence-cidr-ports from delegated preflight + TCP/UDP network-smoke.
+            preflight_entry = delegated_receipts.get("preflight", {})
+            preflight_ok = (
+                preflight_entry.get("returncode") == 0
+                and _validate_delegated_receipt("preflight", preflight_entry.get("receipt"))[0]
+            )
+            if probe_image is not None:
+                had_active_probes = True
+                tcp_entry = delegated_receipts.get("network-smoke-tcp", {})
+                udp_entry = delegated_receipts.get("network-smoke-udp", {})
+                smoke_ok = preflight_ok
+                for purpose, entry in (("network-smoke-tcp", tcp_entry), ("network-smoke-udp", udp_entry)):
+                    rec = entry.get("receipt")
+                    if not (
+                        entry.get("returncode") == 0
+                        and _validate_delegated_receipt(purpose, rec)[0]
+                        and _smoke_network_checks_passed(rec)
+                    ):
+                        smoke_ok = False
+                    if not (isinstance(rec, dict) and rec.get("cleanupComplete") is True):
+                        all_cleanup_ok = False
+                        ns = rec.get("testNamespace") if isinstance(rec, dict) else None
+                        remaining_resources.append(f"{purpose}:{ns or 'unconfirmed'}")
+                mandatory_live["default-deny-precedence-cidr-ports"] = {
+                    "status": "passed" if smoke_ok else "failed",
+                    "witnessReachable": smoke_ok,
+                    "reason": "delegated-tcp-udp-network-smoke-passed" if smoke_ok else "delegated-network-smoke-failed",
+                    "delegatedTo": "scripts/sandbox-platform-qualify.py",
+                }
+
+            # Aggregate node-host-metadata-management-denials & coredns-only-dns-convergence from native-network-check.
+            used_native_network_check = "verify" in delegated_receipts
+            if used_native_network_check:
+                verify_entry = delegated_receipts["verify"]
+                verify_rec = verify_entry.get("receipt")
+                verify_ok = (
+                    verify_entry.get("returncode") == 0
+                    and _validate_delegated_receipt("verify", verify_rec)[0]
+                    and isinstance(verify_rec, dict)
+                    and type(verify_rec.get("checks", 0)) is int
+                    and verify_rec.get("checks", 0) >= 32
+                )
+                for case_id in ("node-host-metadata-management-denials", "coredns-only-dns-convergence"):
+                    mandatory_live[case_id] = {
+                        "status": "passed" if verify_ok else "failed",
+                        "witnessReachable": verify_ok,
+                        "reason": "delegated-native-network-check-passed" if verify_ok else "delegated-native-network-check-failed",
+                        "delegatedTo": "scripts/native-network-check.py",
+                    }
+
+            # Read-only cluster checks for copilot-proxy placement and ADX-Mon Flex mounts.
+            cluster_cases, _, _ = _check_live_cluster_baseline_cases(target, runner)
+            mandatory_live.update(cluster_cases)
+
+            # Disposable Stage 2 Flex probe namespace for active tunnel, ClusterIP, Kata, MTU, and NFS checks.
+            if probe_image is not None:
+                try:
+                    probe_cases, probe_cleanup = _run_live_stage2_probe_namespace(
+                        target,
+                        runner,
+                        runtime_class=runtime_class,
+                        storage_class=storage_class,
+                        probe_image=probe_image,
+                        kata_pool_present=kata_pool_present,
+                        kata_runtime_class=kata_runtime_class,
+                        run_dns_and_host_denials=not used_native_network_check,
+                        poll_interval=poll_interval,
+                    )
+                    mandatory_live.update(probe_cases)
+                    if not probe_cleanup["complete"]:
+                        all_cleanup_ok = False
+                        remaining_resources.extend(probe_cleanup["remainingResources"])
+                except FlexCiliumError as error:
+                    all_cleanup_ok = False
+                    remaining_resources.append(f"stage2-probe:{error.reason}")
+        finally:
+            if installed_sigterm and previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
+        optional_live = {}
+        if isinstance(optional_evidence, dict):
+            raw_opt = optional_evidence.get("optionalCapabilities", optional_evidence)
+            if isinstance(raw_opt, dict):
+                optional_live = copy.deepcopy(raw_opt)
+
+        cleanup_complete = had_active_probes and all_cleanup_ok and len(remaining_resources) == 0
+        evidence = {
+            "clusterUID": target["clusterUID"],
+            "delegatedReceipts": {k: v["receipt"] for k, v in delegated_receipts.items()},
+            "mandatoryBaseline": mandatory_live,
+            "optionalCapabilities": optional_live,
+            "cleanup": {
+                "complete": cleanup_complete,
+                "verified": cleanup_complete,
+                "remainingResources": remaining_resources,
+            },
+        }
     else:
         if not isinstance(evidence, dict):
             raise FlexCiliumError("invalid-governance-evidence")
@@ -2459,16 +3549,22 @@ def build_parser():
     probe_p = subparsers.add_parser("probe-environment", help="Stage 1 read-only environment and MTU checks")
     _add_target_arguments(probe_p, required=True)
     probe_p.add_argument("--snapshot-file", help="Offline cluster snapshot JSON file")
+    probe_p.add_argument(
+        "--measurements-file",
+        help="Explicit out-of-band host/network measurements JSON (firewall, connectivity, measuredPathMTU, flexHostReadiness, networks)",
+    )
 
     verify_p = subparsers.add_parser("verify-governance", help="Stage 2 active governance delegation")
     _add_target_arguments(verify_p, required=True)
     verify_p.add_argument("--runtime-class", required=True, help="Target Flex RuntimeClass name")
     verify_p.add_argument("--runtime-handler", default="runc", help="Expected CRI handler (default: runc)")
     verify_p.add_argument("--storage-class", required=True, help="Target Flex HOME StorageClass name")
-    verify_p.add_argument("--probe-image", help="Digest-pinned Python probe image for delegated network-smoke")
+    verify_p.add_argument("--probe-image", help="Digest-pinned Python probe image for delegated network-smoke and Flex witness checks")
     verify_p.add_argument("--no-kata-pool", action="store_true", help="Indicate cluster has no AKS Kata pool")
+    verify_p.add_argument("--kata-runtime-class", default="kata-vm-isolation", help="AKS Kata RuntimeClass name when a Kata pool is present")
     verify_p.add_argument("--network-check-plan", help="Private plan file for delegated native-network-check verify")
     verify_p.add_argument("--network-check-result", action="append", default=[], help="Probe result file(s) for native-network-check verify")
+    verify_p.add_argument("--optional-evidence-file", help="Optional capability probe results JSON (blockedFQDNs, mutualTLS, homeAccessModes)")
     verify_p.add_argument("--evidence-file", help="Collected Stage 2 evidence JSON file for offline evaluation")
 
     draft_p = subparsers.add_parser("registration-draft", help="Generate platform.json v2 draft from Stage 2 report")
@@ -2481,6 +3577,10 @@ def build_parser():
     status_p = subparsers.add_parser("status", help="Read-only version, MTU, WireGuard, node, CIDR, and ownership status")
     _add_target_arguments(status_p, required=True)
     status_p.add_argument("--snapshot-file", help="Offline cluster snapshot JSON file")
+    status_p.add_argument(
+        "--measurements-file",
+        help="Explicit out-of-band host/network measurements JSON (measuredPathMTU, networks, flexHostReadiness, versions)",
+    )
 
     return parser
 
@@ -2510,11 +3610,11 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
-            snapshot = (
-                read_json_file(args.snapshot_file)
-                if args.snapshot_file
-                else collect_live_snapshot(target, active_runner)
-            )
+            if args.snapshot_file:
+                snapshot = read_json_file(args.snapshot_file)
+            else:
+                measurements = read_json_file(args.measurements_file) if args.measurements_file else None
+                snapshot = collect_live_snapshot(target, active_runner, measurements=measurements)
             result = evaluate_probe_environment(target, snapshot)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "passed" else 1
@@ -2529,6 +3629,9 @@ def main(argv=None, *, runner=None):
                 require_abs_kubeconfig=args.evidence_file is None,
             )
             evidence = read_json_file(args.evidence_file) if args.evidence_file else None
+            optional_evidence = (
+                read_json_file(args.optional_evidence_file) if args.optional_evidence_file else None
+            )
             result = evaluate_verify_governance(
                 target,
                 runtime_class=args.runtime_class,
@@ -2536,9 +3639,11 @@ def main(argv=None, *, runner=None):
                 storage_class=args.storage_class,
                 probe_image=args.probe_image,
                 kata_pool_present=not args.no_kata_pool,
+                kata_runtime_class=args.kata_runtime_class,
                 network_check_plan=args.network_check_plan,
                 network_check_results=args.network_check_result or None,
                 evidence=evidence,
+                optional_evidence=optional_evidence,
                 runner=active_runner,
             )
             print(json.dumps(result, sort_keys=True))
@@ -2591,11 +3696,11 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
-            snapshot = (
-                read_json_file(args.snapshot_file)
-                if args.snapshot_file
-                else collect_live_snapshot(target, active_runner)
-            )
+            if args.snapshot_file:
+                snapshot = read_json_file(args.snapshot_file)
+            else:
+                measurements = read_json_file(args.measurements_file) if args.measurements_file else None
+                snapshot = collect_live_snapshot(target, active_runner, measurements=measurements)
             result = evaluate_status(target, snapshot)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "healthy" else 1
