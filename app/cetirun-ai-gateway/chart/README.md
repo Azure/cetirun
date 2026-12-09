@@ -486,13 +486,19 @@ same way, and keeps its other fields, such as `summary`. It makes these changes
 in a copy of `extra_body`, so the deployment's default stays as it is for
 other requests.
 
-The guard judges the sampling parameters by the effort that the model gets. For
-example, `gpt-5.1` that declares `low` and `high`, with a default effort of
-`none` in `extra_body`, gets `low`, and a `temperature` of `0` goes, because
-the model refuses it while it reasons. On the Responses API, a sampling
-parameter also goes when LiteLLM's mapper refuses it for the request's own
-reasoning, because LiteLLM checks that reasoning before it lays `extra_body`
-over the request.
+The guard judges the sampling parameters of a request by the effort that the
+model gets, and by the effort that LiteLLM's own check reads first: the
+request's own, else the model's default. A parameter goes when either of them
+refuses it. For example, `gpt-5.1` that declares `low` and `high`, with a
+default effort of `none` in `extra_body`, gets `low`, and a `temperature` of
+`0` goes, because the model refuses it while it reasons. `gpt-5.5`, whose
+default is not `none`, loses `temperature: 0` with a default of `none` in
+`extra_body`, because LiteLLM's check refuses it for the model's default. On
+the Responses API, LiteLLM's mapper checks the request's own reasoning before
+LiteLLM lays `extra_body` over the request. Sampling parameters in
+`extra_body` itself reach the model without LiteLLM's check, so they go from a
+copy of `extra_body` where the model refuses them beside the effort that it
+gets, and stay beside `none`.
 
 The guard sends a level that the deployment takes also with `drop_params`.
 With `drop_params` alone, LiteLLM drops a level that the model does not take,
