@@ -184,6 +184,22 @@ upstream, authentication denial, and mTLS failure are different causes.
 Read the current endpoint and TLS binding rather than assuming a 302 response,
 an alias subdomain, or port 18789.
 
+A route that differs from the Agent's Service, for example a VirtualService
+destination port that the Service does not have, can come from a write outside
+the Operator. Before you name a cause, read who wrote the route:
+
+```sh
+kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservices --show-managed-fields -o yaml
+```
+
+Each entry of `metadata.managedFields` names a manager, an operation, and the
+time of the write. A manager whose name starts with `kubectl`, for example
+`kubectl-patch` or `kubectl-edit`, made a change with kubectl; the Operator does
+not use kubectl. The Operator checks the standard route of a Ready Agent about
+every 10 minutes and writes it again when it differs, so such a change lasts at
+most until that check. Report the change with its manager and time. Report an
+Operator defect only when the route is still wrong 10 minutes later.
+
 For a standard route that drifted, correct only permitted authoritative Agent
 intent and let the Operator regenerate the route. Observe a current
 reconciliation and the resulting Service/destination/port. A same-value patch
@@ -199,6 +215,24 @@ status only in authorized read namespaces. Do not assume every alias uses a
 separate subdomain. Report missing discovery permissions distinctly from a DNS
 failure. DNS infrastructure repair is always escalated; do not modify CoreDNS,
 Istio, node networking, or cluster policies.
+
+When names do not resolve inside one Agent, read every policy that can block its
+egress: the Kubernetes NetworkPolicies and the CiliumNetworkPolicies of its
+namespace, and the CiliumClusterwideNetworkPolicies of the cluster. A Cilium
+policy can deny egress with `egressDeny`, which no Kubernetes NetworkPolicy
+shows. Report a policy that you cannot read as missing access.
+
+Test resolution with an actual lookup in the target, for example
+`getent hosts <name>`. A TCP connection from the target to the DNS Service
+proves nothing: the Istio sidecar of the Pod accepts outbound TCP connections
+itself. Do not run commands in another Agent to compare; compare with the state
+of CoreDNS and its endpoints instead.
+
+Do not restart the Agent or delete its Pod for a DNS or network failure: the
+new Pod has the same failure. A retained restart also upgrades the Helm
+release, and the Pod of the chart's pre-upgrade hook needs DNS and istiod too:
+the hook times out while the cause lasts, and the Agent then also shows
+`Provisioning` with `HelmInstallFailed`.
 
 ## Disk usage above 85 percent
 
@@ -344,7 +378,7 @@ as degraded with that reason, and list the missing logs separately.
 | pending-install | Held, fixed-format status repair without history deletion | No compatible helper or uncertain preconditions |
 | failed release | Inspect and report | Recovery decision outside the stuck-release branch |
 | Standard route drift | Recover through Operator intent/reconciliation | Nonstandard routing or infrastructure fault |
-| DNS failure | Read authorized DNS and endpoint state | Infrastructure repair |
+| DNS failure | Read authorized DNS, endpoint, and network policy state; no restart | Infrastructure or policy repair |
 | Disk above 85% | Exact disposable-file cleanup | Still above 85%, above 95%, or no safe files; expansion needs confirmation |
 | PVC/workload Pending | Diagnose binding, CSI, capacity, and scheduling | Persistent provisioning or scheduling failure |
 | Native auth failure | Operator reconstruction or allowed helper rotation | Wrong auth domain, conflict, unsupported/protected target |
