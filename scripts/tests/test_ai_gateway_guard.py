@@ -3344,6 +3344,26 @@ class GuardTest(unittest.TestCase):
         with self.assertNoLogs(LOGGER, "WARNING"):
             call = self.called(self.routed(), undeclared)
         self.assertEqual(call["extra_body"], {"reasoning_effort": "none", "temperature": 0, "logprobs": True})
+        # A temperature of 1, which the model takes while it reasons, stays.
+        chat["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 1}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(), chat)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "low", "temperature": 1})
+        self.assertEqual(len(logs.output), 1)
+        # The call's allowance (allowed_openai_params) is LiteLLM's: it does not reach extra_body, so gpt-5, which takes
+        # no top_p, loses it there, and keeps the call's own.
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        gpt5["litellm_params"]["extra_body"] = {"top_p": 0.5}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(top_p=0.5, allowed_openai_params=["top_p"]), gpt5)
+        self.assertEqual((call["extra_body"], call["top_p"]), ({}, 0.5))
+        self.assertIn("removed extra_body.top_p from a request", logs.output[0])
+        # On the Responses API, the call's drop_params and allowance do not put it back either: LiteLLM's mapper does
+        # not see extra_body.
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=True,
+                                              allowed_openai_params=["temperature"]), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}, "store": False})
         # A parameter that LiteLLM leaves out of extra_body for the call's additional_drop_params does not reach the
         # provider: the guard leaves it to LiteLLM.
         chat["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 0}
@@ -3429,6 +3449,20 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertEqual(self.websocket_turn(defaults, first),
                              {**first, "reasoning_effort": {"summary": "detailed"}})
+        # Beside a reasoning object that loses its effort and goes, such an object goes on the wire and keeps its
+        # other fields: LiteLLM sends a turn's reasoning_effort as it is, not in place of the object.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**first, "reasoning": {"effort": "high"}}),
+                             {key: value for key, value in first.items() if key != "reasoning"}
+                             | {"reasoning_effort": {"summary": "detailed"}})
+        # Where the levels are not known, a level that LiteLLM's mapper refuses goes from both fields.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["extra_body"] = {"reasoning_effort": "low"}
+        _, defaults = self.opened_websocket(unknown, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning": {"summary": "auto"}})
+        self.assertEqual(len(logs.output), 2)
         # Without such a default, the turn is as before.
         plain = self.model_deployment("gpt-5", "openai/gpt-5")
         _, defaults = self.opened_websocket(plain, opened)
@@ -6735,7 +6769,13 @@ class GuardTest(unittest.TestCase):
                 ("rest of the overlay", "set_effort_value", effort_only),
                 ("the model's effort alone", "chat_sent_effort",
                  lambda kwargs, deployment, found, checked=False: sent(kwargs, deployment, found)),
-                ("extra_body's sampling", "strip_extra_body_sampling", lambda kwargs, deployment, responses=False: [])):
+                ("extra_body's sampling", "strip_extra_body_sampling", lambda kwargs, deployment, responses=False: []),
+                ("extra_body's sampling on Chat Completions", "strip_extra_body_sampling",
+                 lambda kwargs, deployment, responses=False: overlay_sampling(kwargs, deployment, True)
+                 if responses else []),
+                ("extra_body's sampling on the Responses API", "strip_extra_body_sampling",
+                 lambda kwargs, deployment, responses=False: [] if responses
+                 else overlay_sampling(kwargs, deployment, False))):
             if attribute is None:
                 self.module.Guard.async_pre_call_deployment_hook = mutated
             else:
