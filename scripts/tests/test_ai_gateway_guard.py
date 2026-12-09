@@ -235,6 +235,8 @@ RESPONSES_API = "litellm.responses.main"
 RESPONSES_STREAMING = "litellm.responses.streaming_iterator"
 CALL_TYPES = "litellm.types.utils"
 PROVIDER_LOGIC = "litellm.litellm_core_utils.get_llm_provider_logic"
+# LiteLLM's module that finds a stored credential by its name.
+CREDENTIAL_ACCESSOR = "litellm.litellm_core_utils.credential_accessor"
 # LiteLLM's module that removes a path into a parameter, and its module that picks the API of a Messages API call.
 NESTED_PATHS = "litellm.litellm_core_utils.dot_notation_indexing"
 MESSAGES_DISPATCH = "litellm.messages.dispatch"
@@ -758,18 +760,21 @@ class CallingRouter(CooldownRouter):
     """A router shaped like LiteLLM 1.110.1's where a call to a deployment is concerned. It calls the deployment
     hook of each of LiteLLM's callbacks (litellm, set by the test) with a copy of the call's arguments: the
     deployment's litellm_params, the request's over them, its model_info and the metadata with the model name; and
-    with the call's type. It continues with what a hook returns, unless uses_the_answer is off. Then, for Chat
+    with the call's type. It continues with what a hook returns, unless uses_the_answer is off, and then fills in the
+    values of the stored credential that the call names (litellm.credential_list) where the call sets none, unless
+    fills_credentials is off. Then, for Chat
     Completions, it refuses what LiteLLM's own check refuses before a mock response: a reasoning effort for gpt-4o,
     sampling parameters for gpt-5 unless its effort is none, and an effort of none for gpt-5 on Azure, where the call's
     base_model names the model when it has one. It renames the call's model by LiteLLM's model_alias_map first. It calls
-    an azure_ai deployment of gpt-4o or gpt-5 through Azure, as LiteLLM does, unless its endpoint, the first of
-    endpoints that the call sets (its base_url over its api_base), is Foundry's model inference endpoint; a call with
-    the azure flag through Azure; and a call with a deployment_id through Azure, to the model that the deployment_id
-    names. And it answers with the deployment's mock response. A Responses API call answers with the mock response
-    before any check, as LiteLLM's does, and so does a Messages API call."""
+    an azure_ai deployment of gpt-4o or gpt-5 through Azure, as LiteLLM does, when the call sets an endpoint, the first
+    of endpoints (its base_url over its api_base), and that endpoint is not Foundry's model inference endpoint; a call
+    with the azure flag through Azure; and a call with a deployment_id through Azure, to the model that the
+    deployment_id names. And it answers with the deployment's mock response. A Responses API call answers with the mock
+    response before any check, as LiteLLM's does, and so does a Messages API call."""
 
     litellm = None
     uses_the_answer = True
+    fills_credentials = True
     endpoints = ("base_url", "api_base")
 
     async def hooked(self, model, call_type, **params):
@@ -783,6 +788,11 @@ class CallingRouter(CooldownRouter):
             answer = await hook(dict(kwargs), call_type) if hook is not None else None
             if answer is not None and self.uses_the_answer:
                 kwargs = answer
+        stored = next((credential for credential in getattr(self.litellm, "credential_list", None) or ()
+                       if credential.credential_name == kwargs.get("litellm_credential_name")), None)
+        if stored is not None and self.fills_credentials:
+            kwargs = {**kwargs, **{name: value for name, value in stored.credential_values.items()
+                                   if name not in kwargs}}
         return kwargs
 
     async def aresponses(self, model, input, **params):
@@ -802,7 +812,8 @@ class CallingRouter(CooldownRouter):
             called = aliases[called]
         provider, name = called.split("/", 1) if "/" in called else ("openai", called)
         host = urllib.parse.urlparse(next(filter(None, map(kwargs.get, self.endpoints)), "")).hostname or ""
-        if provider == "azure_ai" and name in ("gpt-4o", "gpt-5") and not host.endswith(".services.ai.azure.com"):
+        if (provider == "azure_ai" and name in ("gpt-4o", "gpt-5") and host
+                and not host.endswith(".services.ai.azure.com")):
             provider = "azure"
         if kwargs.get("azure") is True:
             provider = "azure"
@@ -2166,6 +2177,48 @@ class GuardTest(unittest.TestCase):
         self.set_module_attribute(MESSAGES_DISPATCH, "messages_target", messages_target)
         return asked
 
+    def with_stored_credentials(self, **credentials):
+        """LiteLLM 1.110.1's stored credentials (litellm.credential_list), these by name with their values: its item of
+        such a credential (CredentialItem), its lookup of one (CredentialAccessor.find_credential), and its filling of a
+        call's arguments with the values of the one that the call names, where the call sets none
+        (with_named_credential), which warns of a name that it does not have. The arguments that with_named_credential
+        was asked to fill."""
+        asked, litellm = [], self.module.litellm
+
+        class CredentialItem:
+            def __init__(self, credential_name, credential_values, credential_info=None):
+                self.credential_name, self.credential_values = credential_name, credential_values
+                self.credential_info = credential_info or {}
+
+        class CredentialAccessor:
+            @staticmethod
+            def find_credential(credential_name):
+                return next((credential for credential in litellm.credential_list
+                             if credential.credential_name == credential_name), None)
+
+        def with_named_credential(kwargs):
+            asked.append(dict(kwargs))
+            named = kwargs.get("litellm_credential_name")
+            if not isinstance(named, str) or not named:
+                return {**kwargs}
+            found = CredentialAccessor.find_credential(named)
+            if found is None:
+                logging.getLogger(LITELLM_LOGGER).warning(
+                    "litellm_credential_name=%s matched none of the %d loaded credentials; the request runs without it",
+                    named, len(litellm.credential_list))
+                return {**kwargs}
+            return {**kwargs, **{name: value for name, value in found.credential_values.items() if name not in kwargs}}
+
+        missing = object()
+        previous = getattr(litellm, "credential_list", missing)
+        litellm.credential_list = [CredentialItem(name, dict(values)) for name, values in credentials.items()]
+        self.addCleanup(lambda: delattr(litellm, "credential_list") if previous is missing
+                        else setattr(litellm, "credential_list", previous))
+        self.set_module_attribute(CALL_TYPES, "CredentialItem", CredentialItem)
+        self.set_module_attribute(CREDENTIAL_ACCESSOR, "CredentialAccessor", CredentialAccessor)
+        self.set_module_attribute(CATALOG, "with_named_credential", with_named_credential)
+        return asked
+
     def set_module_attribute(self, name, attribute, value):
         """Set an attribute of the module of that name, of the stand-in that a test installed or else of a new one,
         until the test ends."""
@@ -3003,6 +3056,46 @@ class GuardTest(unittest.TestCase):
             with self.subTest(value=value), self.assertLogs(LOGGER, "WARNING"):
                 self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
 
+    def test_a_responses_websocket_turn_is_judged_by_the_declared_levels_over_supports_reasoning(self):
+        # Eighth review of #729: a model can reason and take no effort that a call selects: supports_reasoning: true
+        # with reasoning_effort_levels: []. A turn of its native Responses WebSocket with reasoning.effort low kept its
+        # reasoning, as the guard took the model_info's word before it read the empty list, and the backend refused the
+        # effort. The word now counts only where the deployment declares no levels, on a turn and on a nested one.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        # Without LiteLLM's reader of the declaration, the guard reads none.
+        self.assertIs(self.module.declares_levels(unlisted), False)
+        self.with_litellms_rules()
+        self.assertIs(self.module.declares_levels(unlisted), True)
+        opened = self.with_responses_websocket()
+        create = {"type": "response.create", "input": "hi"}
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, nested), {**nested, "response": {"input": "hi"}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for team, which does not reason.",
+                      logs.output[1])
+        # Levels that take the effort keep it, as without the word.
+        listed = copy.deepcopy(unlisted)
+        listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}),
+                             {**create, "reasoning": {"effort": "low"}})
+            self.assertEqual(self.websocket_turn(defaults, nested), nested)
+        # A declaration that LiteLLM does not read as one, such as a single level, is none: the word counts.
+        unread = copy.deepcopy(unlisted)
+        unread["model_info"]["reasoning_effort_levels"] = "low"
+        self.assertIs(self.module.declares_levels(unread), False)
+        _, defaults = self.opened_websocket(unread, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, nested), nested)
+        # Over HTTP, as before: LiteLLM's mapper refuses the reasoning with 400.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, unlisted))
+
     def test_a_chat_completions_call_is_judged_by_the_model_that_the_alias_map_names(self):
         # Seventh review of #729: LiteLLM's Chat Completions rename the model by litellm.model_alias_map
         # (litellm_settings), before a deployment_id takes its place (litellm.completion). With azure/gpt-4o renamed to
@@ -3091,6 +3184,51 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertNotIn("reasoning", self.responses(
                 {"reasoning": {"effort": "low"}, "allowed_openai_params": ["reasoning"]}, flagged4o))
+
+    def test_a_call_is_judged_by_the_endpoint_of_the_stored_credential_that_it_names(self):
+        # Eighth review of #729: after the deployment hook, LiteLLM fills in the values of the stored credential that a
+        # call names (litellm_credential_name) where the call sets none (with_named_credential). With an Azure OpenAI
+        # endpoint from such a credential, LiteLLM calls azure_ai/gpt-4o through Azure, whose rules judge the
+        # base_model azure/gpt-5: the guard judged Foundry's gpt-4o, kept temperature 0, and LiteLLM refused it. With the
+        # names the other way round, the guard removed a temperature that LiteLLM sends.
+        azure_openai, foundry = "https://example.openai.azure.com", "https://example.services.ai.azure.com/models"
+        self.with_litellms_rules()
+        asked = self.with_stored_credentials(azure={"api_base": azure_openai, "api_key": "synthetic-key"})
+        gpt5 = self.model_deployment("foundry", "azure_ai/gpt-4o", base_model="azure/gpt-5")
+        gpt4o = self.model_deployment("foundry", "azure_ai/gpt-5", base_model="azure/gpt-4o")
+        for target in (gpt5, gpt4o):
+            target["litellm_params"]["litellm_credential_name"] = "azure"
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.called({"temperature": 0}, gpt5)
+        self.assertNotIn("temperature", call)
+        # The call goes on without the credential's values: LiteLLM fills them in itself.
+        self.assertNotIn("api_base", call)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+        # The request's and the deployment's own settings come first: here Foundry's model inference endpoint, where
+        # OpenAI's rules judge gpt-5, as the deployment's api_base or the request's, or as a base_url on Chat
+        # Completions.
+        own = copy.deepcopy(gpt4o)
+        own["litellm_params"]["api_base"] = foundry
+        for target, request in ((own, {}), (gpt4o, {"api_base": foundry}), (gpt4o, {"base_url": foundry})):
+            with self.subTest(request=request), self.assertLogs(LOGGER, "WARNING"):
+                self.assertNotIn("temperature", self.called({"temperature": 0, **request}, target))
+        # On every API, the Responses API and the native Responses WebSocket too.
+        self.assertEqual(self.module.called_deployment({"model": "azure_ai/gpt-5", "litellm_credential_name": "azure",
+                                                        "api_key": "own"})["litellm_params"],
+                         {"model": "azure_ai/gpt-5", "api_base": azure_openai})
+        # A credential that LiteLLM does not have gives none, and the guard does not ask LiteLLM to fill it in, which
+        # would log LiteLLM's warning again for the call.
+        unknown = copy.deepcopy(gpt5)
+        unknown["litellm_params"]["litellm_credential_name"] = "elsewhere"
+        asked.clear()
+        with self.assertNoLogs(LOGGER, "WARNING"), self.assertNoLogs(LITELLM_LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, unknown)["temperature"], 0)
+        self.assertEqual(asked, [])
+        # Without LiteLLM's function that fills them in, the guard judges the call as it is.
+        self.set_module_attribute(CATALOG, "with_named_credential", None)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt4o))
 
     def test_a_responses_websocket_turn_is_judged_as_litellm_sends_it(self):
         # LiteLLM sends a turn without its mapper: drop settings in a frame do not drop anything, and go on as they
@@ -3241,6 +3379,35 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_reasoning_rules(), False)
         finally:
             self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Eighth review of #729: nor one that takes such a model_info's word over the levels that the deployment
+        # declares, or over an empty declaration, on a turn or a nested one.
+        for name, declares_levels in (("none read", lambda deployment: False),
+                                      ("an empty one as none", lambda deployment: bool(
+                                          self.module.declared_efforts(deployment)))):
+            reads = self.module.declares_levels
+            self.module.declares_levels = declares_levels
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.declares_levels = reads
+        judged = self.module.judged_turn
+        for nested in (False, True):
+            def judged_by_the_word(turn, deployment, model, allowed, nested=nested):
+                # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                kept = judged(turn, deployment, model, allowed)
+                if self.module.declares_reasoning(deployment) and ("type" in turn) is not nested:
+                    kept.update({name: turn[name] for name in ("reasoning",) if name in turn})
+                return kept
+
+            self.module.judged_turn = judged_by_the_word
+            try:
+                with self.subTest(nested=nested), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn = judged
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
@@ -4397,20 +4564,20 @@ class GuardTest(unittest.TestCase):
 
     # ----- what the guard removes from a call, through LiteLLM's router -----
 
-    def calling_router(self, uses_the_answer=True, endpoints=CallingRouter.endpoints):
+    def calling_router(self, uses_the_answer=True, endpoints=CallingRouter.endpoints, fills_credentials=True):
         """CallingRouter with the callbacks of the guard's LiteLLM, which do not include the guard."""
         if not hasattr(self.module.litellm, "callbacks"):
             self.module.litellm.callbacks = []
             self.addCleanup(delattr, self.module.litellm, "callbacks")
         return type("Router", (CallingRouter,), {"litellm": self.module.litellm, "uses_the_answer": uses_the_answer,
-                                                 "endpoints": endpoints})
+                                                 "endpoints": endpoints, "fills_credentials": fills_credentials})
 
     def with_litellms_rules(self):
         """LiteLLM's pieces that the guard's changes to a call read: its resolution of a call's provider, its
         parameters for the models, its rules for the series on OpenAI, Azure and Azure AI Foundry (gpt-5.1 takes none
         and defaults to it, refuses xhigh; gpt-5.5 takes none and defaults to another level), its resolution of a
-        call's effort, its Responses API, its removal of a path that additional_drop_params name, and its choice of API
-        for a Messages API call."""
+        call's effort, its Responses API, its removal of a path that additional_drop_params name, its choice of API
+        for a Messages API call, and its stored credentials, of which it has none."""
         self.with_provider_resolution()
         self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5"), no_sampling=("gpt-5",),
                                    unlisted=("team/gpt-4o",))
@@ -4421,10 +4588,12 @@ class GuardTest(unittest.TestCase):
         self.with_responses_api()
         self.with_nested_drops()
         self.with_messages_api()
+        self.with_stored_credentials()
 
     def test_the_build_calls_each_deployment_without_what_the_guard_removed(self):
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
+        credentials = self.module.litellm.credential_list
         callbacks = self.module.litellm.callbacks
         missing = object()
         previous = getattr(self.module.litellm, "model_alias_map", missing)
@@ -4436,27 +4605,32 @@ class GuardTest(unittest.TestCase):
         # gpt-4o's effort; gpt-5's sampling; gpt-5 on Azure: its effort of none, then its sampling; the sampling of
         # the Azure deployment with a name of its own, of gpt-5 on Foundry, of the Foundry deployment that LiteLLM
         # calls through Azure, of the one whose base_url names Azure's endpoint, of the Azure deployment whose
-        # deployment_id names gpt-5, of the one with the azure flag, and of the one that model_alias_map renames to
-        # gpt-5; then the sampling of the Responses API call,
+        # deployment_id names gpt-5, of the one with the azure flag, of the one that model_alias_map renames to
+        # gpt-5, of the Foundry deployment whose stored credential names Azure's endpoint, and of gpt-5 on Foundry's
+        # own endpoint with such a credential; then the sampling of the Responses API call,
         # which LiteLLM's mapper judges by the deployment's name, gpt-4o's reasoning that the call allows, and the
         # reasoning of gpt-4o under a path. Nothing from the deployments that LiteLLM calls through Azure for gpt-4o,
         # from the Responses API call that LiteLLM makes through Chat Completions, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 14)
+        self.assertEqual(len(logs.output), 16)
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-base-url,", logs.output[7])
         self.assertIn("removed temperature from a request for cetirun-exercise-azure-deployment-id,", logs.output[8])
         self.assertIn("removed temperature from a request for cetirun-exercise-azure-flag,", logs.output[9])
         self.assertIn("removed temperature from a request for cetirun-exercise-alias,", logs.output[10])
-        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[11])
-        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[12])
-        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[13])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-credential,", logs.output[11])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-credential-own,", logs.output[12])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[13])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[14])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[15])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
-        # So are the exercise's names in LiteLLM's model_alias_map.
+        # So are the exercise's names in LiteLLM's model_alias_map, and its credential in LiteLLM's stored ones.
         self.assertIs(self.module.litellm.model_alias_map, renames)
         self.assertEqual(renames, {"openai/elsewhere": "openai/gpt-4o"})
+        self.assertIs(self.module.litellm.credential_list, credentials)
+        self.assertEqual(credentials, [])
 
     def test_the_build_needs_the_calls_that_litellm_makes_kept_as_they_are(self):
         # Third review of #729: a guard that judged a Foundry deployment that LiteLLM calls through Azure by Foundry's
@@ -4577,6 +4751,42 @@ class GuardTest(unittest.TestCase):
             self.module.called_deployment = deployment
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
+
+    def test_the_build_needs_the_endpoint_of_a_stored_credential(self):
+        # Eighth review of #729: a guard that judged a call without the api_base of the stored credential that it
+        # names, which LiteLLM fills in after the deployment hook, left temperature 0 for azure_ai/gpt-4o backed by
+        # azure/gpt-5, which LiteLLM then refuses on Azure, and removed it for azure_ai/gpt-5 backed by azure/gpt-4o,
+        # which LiteLLM sends there. One that took that api_base over the deployment's own left temperature 0 for gpt-5
+        # on Foundry's model inference endpoint, which LiteLLM refuses there.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        filled, litellm = self.module.with_stored_credential, self.module.litellm
+
+        def over_the_calls_own(kwargs):
+            found = [credential for credential in litellm.credential_list
+                     if credential.credential_name == kwargs.get("litellm_credential_name")]
+            return {**kwargs, **found[0].credential_values} if found else kwargs
+
+        try:
+            for name, mutated in (("ignored", lambda kwargs: kwargs), ("over the call's own", over_the_calls_own)):
+                self.module.with_stored_credential = mutated
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                    self.module.exercise_call_changes()
+            self.module.with_stored_credential = lambda kwargs: (
+                kwargs if kwargs.get("model") == "azure_ai/gpt-5" else filled(kwargs))
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-foundry-credential-kept,"
+                                in line for line in logs.output))
+        finally:
+            self.module.with_stored_credential = filled
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # Nor is a LiteLLM that no longer fills in the credential: there, gpt-5 on Foundry refuses the temperature that
+        # the guard leaves for the base_model of the credential's Azure endpoint.
+        self.install_router_modules(self.calling_router(fills_credentials=False))
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
 
     def test_the_build_needs_a_messages_api_call_left_to_the_call_that_litellm_sends_it_through(self):
         # Fourth and fifth reviews of #729: a guard that judged a Messages API call by the rules of Chat Completions
