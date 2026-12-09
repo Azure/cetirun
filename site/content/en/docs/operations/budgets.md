@@ -61,6 +61,25 @@ in different ways:
   the date of the reset. OpenClaw keeps using the key after the refusal, so its
   next request goes to the AI Gateway again.
 
+The operator reports a spent budget of the key from the numbers that it reads
+from the AI Gateway about every ten minutes:
+
+- The condition `AIGatewayBudgetAvailable` of the Agent is `False` with the
+  reason `BudgetExceeded`. Its message gives the spend, the budget, and the
+  reset time.
+- The operator records the `Warning` Event `AIGatewayBudgetExceeded`. When the
+  AI Gateway accepts the key again, it records the Event
+  `AIGatewayBudgetAvailable`.
+- The Portal shows **Budget reached** next to the phase of the Agent.
+
+The key is not blocked, so the phase of the Agent, for example `Ready`, and
+`AIGatewayReady` do not change. The Agent UI, the terminal, and the desktop
+stay available, but the Agent gets no answer from a model. A restart does not
+help. After the reset time, the AI Gateway sets the spend to zero in a job that
+runs about every ten minutes, so the condition can stay `False` for up to about
+20 minutes after the reset time. The condition reports only the budget of the
+key, not the budget of the AI Gateway team.
+
 To restore an Agent before the reset, do one of these steps:
 
 - **For a standard Agent**, raise the budget of its key in the
@@ -137,7 +156,8 @@ Portal shows **Key recovery required** with the last spend that the operator
 read. Refer to
 [Recover a missing key record](../ai-gateway/#recover-a-missing-key-record).
 The Portal does not calculate a remaining amount, and it does not show the
-budget of an AI Gateway team.
+budget of an AI Gateway team. **Budget reached** also appears next to the phase
+of the Agent, because the phase does not change when the budget runs out.
 
 With the usage report, the Portal also shows the history of the usage, from
 the request log of the AI Gateway in Azure Data Explorer:

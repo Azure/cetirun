@@ -45,7 +45,7 @@ import { currentGovernance, GovernanceNotice } from "./GovernanceNotice";
 import { ToolAuthorizationBlock } from "./ToolAuthorizationBlock";
 import { RegistryAuthBlock } from "./RegistryAuthBlock";
 import { AIGatewayBlock } from "./AIGatewayBlock";
-import { UsageBlock } from "./UsageBlock";
+import { BudgetReachedLabel, UsageBlock } from "./UsageBlock";
 import { UsageHistory } from "./UsageHistory";
 import { TeamSkillsBlock } from "./TeamSkillsBlock";
 import { RestartAgentButton } from "./RestartAgentButton";
@@ -192,6 +192,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, marginBottom: 16 }}>
           <h1 className="portal-detail-title">{instance.displayName.trim() || instance.instanceName}</h1>
           <AgentPhase phase={instance.phase} />
+          <BudgetReachedLabel budget={instance.aiGateway?.budget} />
         </div>
         <GovernanceNotice instance={instance} />
         <TabList

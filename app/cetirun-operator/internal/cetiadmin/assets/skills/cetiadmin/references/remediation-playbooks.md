@@ -333,6 +333,24 @@ is not missing access. When a Deployment has no available replicas and the Pod
 status gives the reason, for example `ImagePullBackOff`, report the component
 as degraded with that reason, and list the missing logs separately.
 
+## AI Gateway budget spent
+
+`AIGatewayBudgetAvailable=False` with the reason `BudgetExceeded` means that the
+spend of the Agent's AI Gateway key in the current period reached its budget.
+The AI Gateway refuses each model request of the key until the budget resets.
+The key is not blocked, so the Agent can stay `Ready` and `AIGatewayReady` stays
+`True`. Read the spend, the budget, and the reset time in `status.aiGateway`
+and in the message of the condition.
+
+Report the spent budget as a finding, with these numbers and the reset time.
+Do not restart, suspend, or resume the Agent, and do not retry its requests:
+none of them restores model access before the reset. Only a larger budget does,
+and a platform administrator sets it: the budget of the key in the AI Gateway
+console, or the budget of the Agent Policy of a policy-bound Team. The
+condition reports only the budget of the key. When model requests fail with
+the AI Gateway's budget error while the condition is `True`, the budget of the
+AI Gateway team of the Agent can be spent.
+
 ## Failure branch index
 
 | Failure | Autonomous scope | Escalation |
@@ -350,3 +368,4 @@ as degraded with that reason, and list the missing logs separately.
 | Native auth failure | Operator reconstruction or allowed helper rotation | Wrong auth domain, conflict, unsupported/protected target |
 | Namespace Terminating | Diagnose exact blockers | All destructive cleanup/finalization |
 | Operator, Portal, or Istio failure | Read and alert | All platform mutations |
+| AI Gateway budget spent | Report spend, budget, and reset; no restart | Budget change by a platform administrator |

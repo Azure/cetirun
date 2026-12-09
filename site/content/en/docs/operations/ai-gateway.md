@@ -565,6 +565,7 @@ kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
 | Copilot reason `NotAllowedRouteRemovalFailed` or `PolicyCheckUnavailable` | The operator cannot remove a Copilot route that the Agent Policy no longer allows, or it cannot read the models or prices of the AI Gateway | Shared models continue to work. The operator tries again about every 15 seconds. Examine the AI Gateway |
 | `AIGatewayReady` is `False` with the reason `KeySecretLost` | The Secret of the key is lost | Refer to [Virtual keys](#virtual-keys) |
 | `AIGatewayReady` is `False` with the reason `KeyRecordLost` | The AI Gateway no longer has the record for a key that the Agent recorded | Refer to [Recover a missing key record](#recover-a-missing-key-record) |
+| `AIGatewayBudgetAvailable` is `False` with the reason `BudgetExceeded`, and the Portal shows **Budget reached** next to the phase | The key spent its budget for the current period. The Agent can stay `Ready` | Raise the budget, or wait for the reset. Refer to [When the budget runs out](../budgets/#when-the-budget-runs-out) |
 | `AIGatewayModelsLimited` event | The Agent can use more models than its configuration can list | Refer to [Model access](../models/#limits) |
 | The models that you added in the console disappeared after a restart | The salt key changed | Restore the salt key. Refer to the chart README's [Upgrade contract]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#upgrade-contract) |
 

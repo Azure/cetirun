@@ -58,6 +58,21 @@ export function BudgetSummary({ budget, copilot }: { budget: AIGatewayBudget; co
 }
 
 /**
+ * The marker of an Agent whose AI Gateway key reached its budget, next to its
+ * phase. The phase can stay Ready while the AI Gateway refuses each model call
+ * of the Agent until the budget resets.
+ */
+export function BudgetReachedLabel({ budget, size }: { budget?: AIGatewayBudget; size?: "small" }) {
+  const state = budget?.state === "budgetReached" ? keyStateText(budget.state) : undefined;
+  if (!state) return null;
+  return (
+    <span title={state.description} style={{ display: "inline-flex" }}>
+      <StatusLabel tone={state.tone} size={size}>{state.label}</StatusLabel>
+    </span>
+  );
+}
+
+/**
  * The Usage section of the Agent page: the current period of the key's budget,
  * and the usage history of the Agent when the Portal reads it. Renders nothing
  * before the operator has read the key and without a history.

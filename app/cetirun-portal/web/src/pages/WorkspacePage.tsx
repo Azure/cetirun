@@ -18,6 +18,7 @@ import { SESSION_EXPIRED_MESSAGE } from "../api/fetch";
 import { OverviewSection } from "../components/OverviewSection";
 import { HermesWebappButton } from "../components/HermesWebappButton";
 import { AgentPhase } from "../components/Lifecycle";
+import { BudgetReachedLabel } from "../components/UsageBlock";
 import { agentUIUrl, desktopUrl, terminalUrl } from "../utils/instance";
 import { useFeatures } from "../hooks/useFeatures";
 import { useChatAccount } from "../chat/ChatAccount";
@@ -136,6 +137,7 @@ export function WorkspacePage() {
             {instance?.displayName.trim() || instanceName}
           </span>
           {instance && <AgentPhase phase={instance.phase} size="small" />}
+          {instance && <BudgetReachedLabel budget={instance.aiGateway?.budget} size="small" />}
         </div>
 
         <div className="portal-side-nav" role="navigation" aria-label="Agent workspace">

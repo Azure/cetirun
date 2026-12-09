@@ -84,6 +84,11 @@ const (
 	// aiGatewayReasonDisabled reports an Agent whose chart takes its models
 	// only from the Gateway in a deployment that has not enabled it.
 	aiGatewayReasonDisabled = "AIGatewayDisabled"
+	// The reasons of AIGatewayBudgetAvailable. BudgetExceeded is named after
+	// the budget_exceeded error type of the Gateway's answer.
+	aiGatewayReasonBudgetExceeded = "BudgetExceeded"
+	aiGatewayReasonWithinBudget   = "WithinBudget"
+	aiGatewayReasonNoBudget       = "NoBudget"
 )
 
 var errAIGatewayKeySecretLost = errors.New("the recorded AI Gateway key value is no longer available in its Secret")
@@ -912,6 +917,7 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 	} else {
 		status.BudgetResetAt = nil
 	}
+	r.reportAIGatewayBudget(instance)
 	if instance.Status.Policy != nil {
 		status.PolicyRevision = instance.Status.Policy.Enforcement.Gateway.DesiredRevision
 	} else {
@@ -999,6 +1005,73 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 
 func aiGatewayOperatorOwnedBlock(reason string) bool {
 	return reason == aiGatewayReasonSuspended || reason == aiGatewayReasonNoModels || reason == aiGatewayReasonPolicyReprojection
+}
+
+// reportAIGatewayBudget reports in AIGatewayBudgetAvailable whether the spend
+// of the current period, as the Gateway just reported it, reached the budget
+// of the key. The Gateway then refuses each model request of the key until
+// the budget resets. The key is not blocked, so AIGatewayReady and the phase
+// stay as they are; the condition, and an Event at each change, make the
+// spent budget visible. The message names the budget, the spend, and the
+// reset, as the Gateway's budget_exceeded error does.
+func (r *AgentReconciler) reportAIGatewayBudget(instance *cetirunv1alpha1.Agent) {
+	status := instance.Status.AIGateway
+	previous := apimeta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable)
+	wasExceeded := previous != nil && previous.Status == metav1.ConditionFalse
+	budget, budgetErr := strconv.ParseFloat(status.BudgetUSD, 64)
+	spend, spendErr := 0.0, error(nil)
+	if status.SpendUSD != "" {
+		spend, spendErr = strconv.ParseFloat(status.SpendUSD, 64)
+	}
+	// The Gateway refuses a key once its spend is at least its budget.
+	if budgetErr == nil && spendErr == nil && spend >= budget {
+		period := ""
+		if status.BudgetDuration == aiGatewayBudgetDuration {
+			period = " this month"
+		} else if status.BudgetDuration != "" {
+			period = " this period"
+		}
+		reset := ""
+		if status.BudgetResetAt != nil {
+			reset = " on " + status.BudgetResetAt.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		message := fmt.Sprintf("The Agent has spent %s USD of its %s USD budget%s. "+
+			"The AI Gateway refuses its model requests until the budget resets%s. "+
+			"Retrying or restarting the Agent does not help; a CetiRun administrator can raise the budget sooner. "+
+			"The budget is set in the AI Gateway of CetiRun, not by a model provider.",
+			aiGatewayUSD(spend), aiGatewayUSD(budget), period, reset)
+		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
+			metav1.ConditionFalse, aiGatewayReasonBudgetExceeded, message)
+		if !wasExceeded {
+			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "AIGatewayBudgetExceeded", message)
+		}
+		return
+	}
+	reason, message := aiGatewayReasonWithinBudget, "The spend of the current period is below the budget of the AI Gateway key."
+	if status.BudgetUSD == "" {
+		reason, message = aiGatewayReasonNoBudget, "The AI Gateway key has no budget."
+	}
+	setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
+		metav1.ConditionTrue, reason, message)
+	if wasExceeded {
+		r.EventRecorder.Event(instance, corev1.EventTypeNormal, "AIGatewayBudgetAvailable",
+			"The AI Gateway accepts the Agent's model requests again. "+message)
+	}
+}
+
+// aiGatewayUSD formats an amount of the Gateway as the Portal shows it:
+// rounded to cents, or to two significant digits under a cent. An amount
+// under a billionth of a dollar is a floating-point residue of the Gateway's
+// sum, and is 0.
+func aiGatewayUSD(amount float64) string {
+	if math.Abs(amount) < 1e-9 {
+		amount = 0
+	}
+	if amount > 0 && amount < 0.01 {
+		rounded, _ := strconv.ParseFloat(strconv.FormatFloat(amount, 'e', 1, 64), 64)
+		return strconv.FormatFloat(rounded, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(amount, 'f', 2, 64)
 }
 
 // recordAIGatewayBlockIntent durably records why CetiRun is allowed to own a

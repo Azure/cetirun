@@ -791,6 +791,12 @@ const (
 	// ConditionKubernetesAPIReady reports whether the API server accepts the
 	// Kubernetes API token of CetiAdmin. Only the CetiAdmin Agent has it.
 	ConditionKubernetesAPIReady = "KubernetesAPIReady"
+	// ConditionAIGatewayBudgetAvailable reports whether the budget of the
+	// Agent's AI Gateway key has room in the current period. It is False with
+	// the reason BudgetExceeded once the spend reached the budget: the AI
+	// Gateway then refuses the key's model requests until the budget resets,
+	// although the key is not blocked and the Agent can stay Ready.
+	ConditionAIGatewayBudgetAvailable = "AIGatewayBudgetAvailable"
 )
 
 // AI Gateway virtual key lifecycle phases.
