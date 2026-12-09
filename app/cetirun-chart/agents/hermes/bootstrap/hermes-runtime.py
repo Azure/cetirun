@@ -82,6 +82,12 @@ def contract() -> dict:
     expected_managed = {"webapp": expected}
     if host == "0.0.0.0":
         expected_managed["dashboard"] = {"trusted_proxies": ["127.0.0.6"]}
+    generated_path = CONFIG / "hermes-config.yaml"
+    if generated_path.is_file():
+        generated = document(generated_path)
+        database = generated.get("database")
+        if isinstance(database, dict) and str(database.get("journal_mode", "")).strip().lower() == "delete":
+            expected_managed["database"] = {"journal_mode": "delete"}
     managed = document(MANAGED / "config.yaml")
     require(managed == expected_managed, "ManagedWebappInvalid")
     require(all(type(managed["webapp"][name]) is type(value) for name, value in expected.items()),
@@ -183,6 +189,7 @@ def remove_home_overrides() -> None:
             apply.apply_gateway(current, generated)
             apply.apply_database(current, generated)
             if apply.requests_delete_journal_mode(generated):
+                apply.apply_database_to_profiles(HOME, generated)
                 try:
                     apply.reconcile_retained_wal_databases(HOME)
                 except apply.RetainedWALError:
@@ -245,6 +252,11 @@ def effective(expected: dict) -> None:
     validate_secret_sources(config)
     generated = document(CONFIG / "hermes-config.yaml")
     require(all(config.get(name) == generated.get(name) for name in ("model", "providers")), "EffectiveModelInvalid")
+    gen_db = generated.get("database")
+    if isinstance(gen_db, dict) and str(gen_db.get("journal_mode", "")).strip().lower() == "delete":
+        eff_db = config.get("database")
+        require(isinstance(eff_db, dict) and str(eff_db.get("journal_mode", "")).strip().lower() == "delete",
+                "EffectiveDatabaseJournalModeInvalid")
     from hermes_cli.dashboard_auth.registry import get_provider
     from hermes_cli.plugins import discover_plugins
 

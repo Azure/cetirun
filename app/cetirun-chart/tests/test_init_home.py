@@ -1019,21 +1019,25 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
     config["database"] = {"journal_mode": "delete"}
     (agent["config"] / "hermes-config.yaml").write_text(yaml.safe_dump(config))
 
-    # Pre-populate real SQLite WAL databases (root state.db and a profile kanban.db).
+    # Pre-populate real SQLite WAL databases (root state.db and a profile kanban.db + profile config.yaml).
     state_db = agent["target"] / ".hermes/state.db"
     profile_db = agent["target"] / ".hermes/profiles/work/kanban.db"
+    profile_cfg = agent["target"] / ".hermes/profiles/work/config.yaml"
     _create_wal_sqlite_db(state_db, [(1, "before-nfs-migration")])
     _create_wal_sqlite_db(profile_db, [(2, "profile-card")])
+    profile_cfg.write_text(yaml.safe_dump({"database": {"journal_mode": "wal", "busy_timeout": 3000}}))
 
     # Verify both start in on-disk WAL mode (header bytes 18 and 19 == 2), which pinned Hermes would retain.
     for db in (state_db, profile_db):
         header = db.read_bytes()[:20]
         assert (header[18], header[19]) == (2, 2)
 
-    # Running init on a quiesced HOME converts all retained WAL databases to DELETE without data loss.
+    # Running init on a quiesced HOME converts all retained WAL databases to DELETE without data loss
+    # and enforces database.journal_mode=delete in existing named profile configs.
     result = run(agent)
     assert result.returncode == 0, result.stderr
     assert read_config(agent)["database"] == {"journal_mode": "delete"}
+    assert yaml.safe_load(profile_cfg.read_text())["database"] == {"journal_mode": "delete", "busy_timeout": 3000}
     for db, expected_rows in ((state_db, [(1, "before-nfs-migration")]), (profile_db, [(2, "profile-card")])):
         header = db.read_bytes()[:20]
         assert (header[18], header[19]) == (1, 1)

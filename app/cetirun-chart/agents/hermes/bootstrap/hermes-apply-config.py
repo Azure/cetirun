@@ -206,6 +206,35 @@ def requests_delete_journal_mode(config: dict[str, Any]) -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "delete"
 
 
+def apply_database_to_profiles(hermes_dir: Path, desired: dict[str, Any], *, check_only: bool = False) -> None:
+    """Keep generated database.journal_mode authoritative across existing named profile configs."""
+    if not requests_delete_journal_mode(desired):
+        return
+    profiles_dir = hermes_dir / "profiles"
+    if not profiles_dir.exists():
+        return
+    if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+        raise ValueError("invalid profiles directory")
+    for profile_dir in sorted(profiles_dir.iterdir()):
+        if profile_dir.is_symlink():
+            raise ValueError("profile directory is a symlink")
+        if not profile_dir.is_dir():
+            continue
+        cfg_path = profile_dir / "config.yaml"
+        if cfg_path.is_symlink():
+            raise ValueError("profile configuration is a symlink")
+        if not cfg_path.exists():
+            continue
+        if not cfg_path.is_file():
+            raise ValueError("profile configuration is not a regular file")
+        current = read_yaml(cfg_path)
+        updated = apply_database(copy.deepcopy(current), desired)
+        if updated != current:
+            if check_only:
+                raise ValueError("profile database journal_mode override remains")
+            replace_file(cfg_path, yaml.safe_dump(updated, sort_keys=False))
+
+
 def _wal_recovery_message(hermes_dir: Path, path: Path, detail: str) -> str:
     try:
         rel = path.relative_to(hermes_dir).as_posix()
@@ -430,6 +459,7 @@ def main() -> int:
             if not config_path.is_file() or not env_path.is_file():
                 raise ValueError("required configuration is missing")
             if args.check and requests_delete_journal_mode(existing_config):
+                apply_database_to_profiles(root / ".hermes", existing_config, check_only=True)
                 reconcile_retained_wal_databases(root / ".hermes", check_only=True)
             if args.ingress_mtls:
                 config, env = copy.deepcopy(existing_config), dict(existing_env)
@@ -458,6 +488,7 @@ def main() -> int:
         desired_config = apply_gateway(desired_config, generated)
         desired_config = apply_database(desired_config, generated)
         if requests_delete_journal_mode(desired_config):
+            apply_database_to_profiles(root / ".hermes", desired_config)
             reconcile_retained_wal_databases(root / ".hermes")
         answer_shared_metrics(existing_config, desired_config)
         for key, value in generated_env.items():

@@ -293,6 +293,11 @@ Hermes configmap data
       trusted_proxies:
         - 127.0.0.6
     {{- end }}
+    {{- $hermesDB := ((.Values.hermes | default dict).config | default dict).database | default dict }}
+    {{- if and (kindIs "map" $hermesDB) (eq ($hermesDB.journal_mode | default "" | toString | lower) "delete") }}
+    database:
+      journal_mode: delete
+    {{- end }}
   hermes-config.yaml: |
     {{- if .Values.runtime }}
 {{ index .Values.runtime.configFiles "hermes-config.yaml" | indent 4 }}

@@ -70,13 +70,15 @@ class WebappRuntimeTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def write_managed(self, value=None):
+    def write_managed(self, value=None, *, database=None):
         path = self.managed / "config.yaml"
         if path.exists():
             path.chmod(0o644)
         managed = {"webapp": self.expected if value is None else value}
         if self.expected["host"] == "0.0.0.0":
             managed["dashboard"] = {"trusted_proxies": ["127.0.0.6"]}
+        if database is not None:
+            managed["database"] = database
         path.write_text(yaml.safe_dump(managed))
         path.chmod(0o444)
 
@@ -168,28 +170,91 @@ class WebappRuntimeTests(unittest.TestCase):
     def test_restart_restores_nfs_database_journal_mode(self):
         generated = dict(self.gateway, database={"journal_mode": "delete"})
         (self.config / "hermes-config.yaml").write_text(yaml.safe_dump(generated))
+        # contract() must refuse startup unless HERMES_MANAGED_DIR/config.yaml also pins database.journal_mode=delete.
+        with self.assertRaisesRegex(ValueError, "ManagedWebappInvalid"):
+            runtime.contract()
+        self.write_managed(database={"journal_mode": "delete"})
+        self.assertEqual(runtime.contract(), self.expected)
+
         path = self.home / "config.yaml"
         current = yaml.safe_load(path.read_text())
         current["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
         path.write_text(yaml.safe_dump(current))
+
+        # Seed both root state.db and a named profile with its own config.yaml omitting database.journal_mode
+        # plus an existing WAL database.
         state_db = self.home / "state.db"
-        conn = sqlite3.connect(str(state_db), isolation_level=None)
-        try:
-            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
-            conn.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, body TEXT)")
-            conn.execute("INSERT INTO sessions VALUES (1, 'retained')")
-        finally:
-            conn.close()
+        profile_dir = self.home / "profiles/work"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text(yaml.safe_dump({"preferences": {"theme": "light"}}))
+        profile_db = profile_dir / "state.db"
+        for db, row in ((state_db, (1, "retained")), (profile_db, (2, "profile-retained"))):
+            conn = sqlite3.connect(str(db), isolation_level=None)
+            try:
+                self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+                conn.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.execute("INSERT INTO sessions VALUES (?, ?)", row)
+            finally:
+                conn.close()
+
         runtime.remove_home_overrides()
         actual = yaml.safe_load(path.read_text())
         self.assertEqual(actual["database"], {"journal_mode": "delete", "busy_timeout": 5000})
         self.assertEqual(actual["preferences"], {"theme": "dark"})
-        verify = sqlite3.connect(str(state_db))
-        try:
-            self.assertEqual(verify.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
-            self.assertEqual(verify.execute("SELECT id, body FROM sessions").fetchall(), [(1, "retained")])
-        finally:
-            verify.close()
+        actual_profile_cfg = yaml.safe_load((profile_dir / "config.yaml").read_text())
+        self.assertEqual(actual_profile_cfg["database"], {"journal_mode": "delete"})
+        self.assertEqual(actual_profile_cfg["preferences"], {"theme": "light"})
+
+        # Simulate pinned Hermes (b200f5bc) reopening the converted profile DB and opening a brand-new
+        # runtime-created named profile whose config.yaml omits database.journal_mode or asks for wal:
+        # managed_scope.apply_managed_overlay() deep-merges HERMES_MANAGED_DIR/config.yaml on top of
+        # the profile's config.yaml before resolve_journal_mode() -> apply_wal_with_fallback() runs.
+        managed_overlay = yaml.safe_load((self.managed / "config.yaml").read_text())
+
+        def deep_merge(base, overlay):
+            merged = dict(base)
+            for key, value in overlay.items():
+                if isinstance(merged.get(key), dict) and isinstance(value, dict):
+                    merged[key] = deep_merge(merged[key], value)
+                else:
+                    merged[key] = value
+            return merged
+
+        def pinned_hermes_reopen(db_path, profile_cfg, *, with_managed_overlay=True):
+            effective_cfg = deep_merge(profile_cfg, managed_overlay) if with_managed_overlay else dict(profile_cfg)
+            db_section = effective_cfg.get("database")
+            raw = db_section.get("journal_mode", "wal") if isinstance(db_section, dict) else "wal"
+            configured = raw.strip().lower() if isinstance(raw, str) and raw.strip().lower() in ("wal", "delete") else "wal"
+            conn = sqlite3.connect(str(db_path), isolation_level=None)
+            try:
+                current_mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                if current_mode == "wal":
+                    return "wal"
+                if configured == "delete":
+                    return conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower()
+                return conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower()
+            finally:
+                conn.close()
+
+        # Reopening the converted profile DB with managed overlay keeps DELETE and preserves rows.
+        self.assertEqual(pinned_hermes_reopen(profile_db, {"preferences": {"theme": "light"}}), "delete")
+        # Even a brand-new profile created at runtime without database.journal_mode (or attempting wal)
+        # stays in DELETE mode because HERMES_MANAGED_DIR/config.yaml overrides every profile.
+        fresh_profile_db = self.home / "profiles/runtime-created/state.db"
+        fresh_profile_db.parent.mkdir(parents=True)
+        self.assertEqual(pinned_hermes_reopen(fresh_profile_db, {"database": {"journal_mode": "wal"}}), "delete")
+        # Contrast: without the managed overlay, an unconfigured profile would re-enable WAL.
+        unmanaged_check_db = self.home / "profiles/unmanaged-control/state.db"
+        unmanaged_check_db.parent.mkdir(parents=True)
+        self.assertEqual(pinned_hermes_reopen(unmanaged_check_db, {}, with_managed_overlay=False), "wal")
+
+        for db, expected_row in ((state_db, (1, "retained")), (profile_db, (2, "profile-retained"))):
+            verify = sqlite3.connect(str(db))
+            try:
+                self.assertEqual(verify.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                self.assertEqual(verify.execute("SELECT id, body FROM sessions").fetchall(), [expected_row])
+            finally:
+                verify.close()
 
         # When another connection holds a retained WAL database open, restart check refuses startup.
         conn = sqlite3.connect(str(state_db), isolation_level=None)
@@ -286,6 +351,14 @@ class WebappChartTests(unittest.TestCase):
         self.assertEqual(config["data"]["hermes-health-probe.cjs"], (BOOTSTRAP / "hermes-health-probe.cjs").read_text())
         self.assertIn({"name": "webapp", "containerPort": 9120, "protocol": "TCP"}, main["ports"])
         self.assertNotIn(9119, [port["containerPort"] for port in main["ports"]])
+        self.assertNotIn("database", managed)
+
+        nfs = self.render("--set", "hermes.config.database.journal_mode=delete")
+        self.assertEqual(nfs.returncode, 0, nfs.stderr)
+        nfs_docs = list(yaml.safe_load_all(nfs.stdout))
+        nfs_config = next(d for d in nfs_docs if d and d["kind"] == "ConfigMap" and "hermes-managed.yaml" in d["data"])
+        nfs_managed = yaml.safe_load(nfs_config["data"]["hermes-managed.yaml"])
+        self.assertEqual(nfs_managed["database"], {"journal_mode": "delete"})
 
     def test_old_and_unmanaged_binding_inputs_are_rejected(self):
         for override in ("hermes.env.HERMES_DASHBOARD_PUBLIC_URL=https://example.com", "hermes.env.API_SERVER_PORT=9120",

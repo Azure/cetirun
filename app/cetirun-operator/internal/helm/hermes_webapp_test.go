@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/engine"
 	"sigs.k8s.io/yaml"
 )
 
@@ -106,6 +108,43 @@ func TestHermesNFSJournalModeRenderedInChartConfigMap(t *testing.T) {
 			gotMode, _ := database["journal_mode"].(string)
 			if gotMode != tc.wantMode {
 				t.Fatalf("hermes-config.yaml database.journal_mode = %q, want %q (config=%#v)", gotMode, tc.wantMode, configMap)
+			}
+			// Verify hermes-managed.yaml also pins database.journal_mode=delete for all named profiles on NFS.
+			chrt := testChart(t)
+			options := chartutil.ReleaseOptions{Name: "openclaw-example", Namespace: "cetirun-example", Revision: 1, IsInstall: true}
+			renderValues, err := chartutil.ToRenderValues(chrt, prepared.Values, options, chartutil.DefaultCapabilities)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := engine.Render(chrt, renderValues)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var managedYAML string
+			for _, content := range files {
+				for _, doc := range strings.Split(content, "\n---") {
+					var obj map[string]any
+					if err := yaml.Unmarshal([]byte(doc), &obj); err != nil || obj["kind"] != "ConfigMap" {
+						continue
+					}
+					if data, ok := obj["data"].(map[string]any); ok {
+						if val, ok := data["hermes-managed.yaml"].(string); ok {
+							managedYAML = val
+						}
+					}
+				}
+			}
+			if managedYAML == "" {
+				t.Fatal("rendered ConfigMap missing hermes-managed.yaml")
+			}
+			var managedMap map[string]any
+			if err := yaml.Unmarshal([]byte(managedYAML), &managedMap); err != nil {
+				t.Fatal(err)
+			}
+			managedDB, _ := managedMap["database"].(map[string]any)
+			gotManagedMode, _ := managedDB["journal_mode"].(string)
+			if gotManagedMode != tc.wantMode {
+				t.Fatalf("hermes-managed.yaml database.journal_mode = %q, want %q (managed=%#v)", gotManagedMode, tc.wantMode, managedMap)
 			}
 		})
 	}
