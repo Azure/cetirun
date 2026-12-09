@@ -3113,7 +3113,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", extra_body))
 
     def test_the_sampling_is_judged_by_the_effort_that_the_model_gets_from_extra_body(self):
-        # Sixth review of #752: gpt-5.1 that declares low and high, with a default effort of none in extra_body, got
+        # Fifth review of #752: gpt-5.1 that declares low and high, with a default effort of none in extra_body, got
         # low there, while the check of the sampling read the call's own effort, none, which gpt-5.1 takes: a call with
         # temperature 0 reached the provider with low and temperature 0, which it refuses. The sampling is now judged
         # by the effort that the model gets: the call's own, else the one of extra_body, as the guard left it. The
@@ -3155,7 +3155,7 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(call["temperature"], 0)
 
     def test_the_reasoning_object_in_the_extra_body_of_a_responses_api_call_gets_a_level_that_the_model_takes(self):
-        # Sixth review of #752: LiteLLM's Responses API lays the call's extra_body over the request that it built, so a
+        # Fifth review of #752: LiteLLM's Responses API lays the call's extra_body over the request that it built, so a
         # deployment's extra_body.reasoning {effort: none, summary: auto} reached gpt-6-astra, which takes no none, on
         # every call that did not set its own effort. That object now gets a level that the model takes, and keeps its
         # other fields, in a new extra_body.
@@ -3211,7 +3211,7 @@ class GuardTest(unittest.TestCase):
         with self.assertNoLogs(LOGGER, level="WARNING"):
             self.assertEqual(self.called(self.routed(**summarized), sol)["reasoning_effort"], "max")
         self.assertEqual(asked[-1][4], "auto")
-        # Sixth review of #752: also by its bare name, which LiteLLM leaves out of the call's extra_body.
+        # Fifth review of #752: also by its bare name, which LiteLLM leaves out of the call's extra_body.
         for drops in (["extra_body"], ["extra_body.reasoningSummary"], ["reasoningSummary"]):
             with self.subTest(drops=drops), self.assertLogs(LOGGER, level="WARNING"):
                 call = self.called(self.routed(**summarized, additional_drop_params=drops), sol)
@@ -4787,7 +4787,7 @@ class GuardTest(unittest.TestCase):
         # that call. Third review of #752: with drop_params, LiteLLM dropped none for a deployment that declares low
         # and high as it built the Chat Completions call, whose hook then saw no effort, and the model reasoned at its
         # default. Such a Responses API call now gets a level that the declaration takes, in its own form, and the
-        # Chat Completions call keeps it; a call without an effort gets none. Sixth review of #752: the levels of the
+        # Chat Completions call keeps it; a call without an effort gets none. Fifth review of #752: the levels of the
         # model's name are the Chat Completions call's to judge, after LiteLLM's model_alias_map: without a
         # declaration, the Responses API call keeps its effort, and the Chat Completions call gets the level.
         self.with_efforts()
@@ -4835,7 +4835,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(call["reasoning"], {"effort": "low"})
 
     def test_a_responses_api_call_through_chat_completions_is_judged_for_the_model_that_the_alias_map_names(self):
-        # Sixth review of #752: with use_chat_completions_api and no declared levels, the guard turned none into
+        # Fifth review of #752: with use_chat_completions_api and no declared levels, the guard turned none into
         # gpt-6-astra's weakest level, low, on the Responses API call, before LiteLLM's model_alias_map renamed the
         # model of the Chat Completions call to gpt-5.1, which takes none: the caller could no longer turn reasoning
         # off. The hook of that call now judges the effort, for the model that the map names.
@@ -6274,10 +6274,12 @@ class GuardTest(unittest.TestCase):
                 self.assertIs(self.module.exercise_call_changes(), False)
         finally:
             self.module.remove_refused_effort = remove
-        # Nor one that leaves a default in extra_body as it is where it knows the levels: Azure's gpt-6-sol got max.
+        # Nor one that leaves a default of max in extra_body as it is where it knows the levels: Azure's gpt-6-sol got
+        # max. Fifth review of #752: the default of none that gpt-5.1 declaring low and high gets as low is another
+        # check.
         put = self.module.set_effort_value
         self.module.set_effort_value = lambda request_kwargs, field, value: (
-            None if field == self.module.EXTRA_BODY_EFFORT and value is not None else put(request_kwargs, field, value))
+            None if field == self.module.EXTRA_BODY_EFFORT and value == "xhigh" else put(request_kwargs, field, value))
         try:
             with self.assertLogs(LOGGER, "WARNING"):
                 self.assertIs(self.module.exercise_call_changes(), False)
@@ -6287,7 +6289,7 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_call_changes(), True)
 
     def test_the_build_needs_the_effort_that_each_call_sends_as_litellm_sends_it(self):
-        # Sixth review of #752: a guard that judged the sampling without the effort of extra_body left temperature 0
+        # Fifth review of #752: a guard that judged the sampling without the effort of extra_body left temperature 0
         # beside low for gpt-5.1; one that did not judge a reasoning object in the extra_body of a Responses API call
         # sent none to gpt-5; and one that gave a Responses API call through Chat Completions a level before LiteLLM's
         # model_alias_map named the model there sent low for none to gpt-6-astra, which the map renames to gpt-5.1.
@@ -6303,7 +6305,7 @@ class GuardTest(unittest.TestCase):
             if self.module.responses_call(call_type):
                 deployment = self.module.called_deployment(kwargs)
                 if self.module.responses_route(kwargs, deployment) == self.module.CHAT_COMPLETIONS:
-                    self.module.send_taken_effort(kwargs, deployment, True, chat_levels=True)
+                    self.module.send_taken_effort(kwargs, deployment, True)
             return await hook(guard, kwargs, call_type)
 
         for name, attribute, mutated in (
@@ -6329,8 +6331,9 @@ class GuardTest(unittest.TestCase):
         # it: Azure's gpt-6-sol kept max for plain Chat Completions.
         extra_body = self.module.chat_extra_body
         self.module.chat_extra_body = lambda kwargs: (
-            dict(kwargs["extra_body"]) if isinstance(kwargs.get("extra_body"), dict)
-            and "extra_body" not in self.module.configured_drops(kwargs) else None)
+            self.module.without_configured_drops({"extra_body": dict(kwargs["extra_body"])},
+                                                 self.module.configured_drops(kwargs)).get("extra_body")
+            if isinstance(kwargs.get("extra_body"), dict) else None)
         try:
             self.assertIs(self.module.exercise_reasoning_rules(), False)
             with self.assertLogs(LOGGER, "WARNING"):
@@ -6363,10 +6366,24 @@ class GuardTest(unittest.TestCase):
         # sent it max.
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
-        sent, levels = self.module.send_taken_effort, self.module.requested_levels
+        hook = self.module.handler.async_pre_call_deployment_hook
+
+        async def left_to_that_call(kwargs, call_type):
+            if self.module.responses_call(call_type):
+                deployment = self.module.called_deployment(kwargs)
+                if self.module.responses_route(kwargs, deployment) == self.module.CHAT_COMPLETIONS:
+                    return kwargs
+            return await hook(kwargs, call_type)
+
+        self.module.handler.async_pre_call_deployment_hook = left_to_that_call
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            del self.module.handler.async_pre_call_deployment_hook
+        self.assertFalse(any("cetirun-exercise-inner-declared," in line for line in logs.output), logs.output)
+        levels = self.module.requested_levels
         for name, replacement, missed in (
-                ("send_taken_effort", lambda kwargs, deployment, responses=False, chat_levels=False:
-                 ([], None) if chat_levels else sent(kwargs, deployment, responses), "inner-declared"),
                 ("SKIP_RESPONSES_BRIDGE", "cetirun-synthetic", "inner-unknown"),
                 ("requested_levels", lambda kwargs, responses=False: {
                     field: level for field, level in levels(kwargs, responses).items()
@@ -6659,7 +6676,7 @@ class GuardTest(unittest.TestCase):
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_loaded_catalog(LOADED_ROWS)
         self.assertIs(self.module.exercise_reasoning_rules(), False)
-        # Sixth review of #752: and LiteLLM's builder of a Chat Completions call's extra_body.
+        # Fifth review of #752: and LiteLLM's builder of a Chat Completions call's extra_body.
         self.with_extra_body_builder()
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Second review of #752: nor a LiteLLM that sends a call with a function tool to gpt-5.4 on OpenAI's endpoint

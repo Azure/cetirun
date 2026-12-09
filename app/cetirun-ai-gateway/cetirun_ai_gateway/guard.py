@@ -3439,7 +3439,7 @@ def taken_effort(level, efforts, rounding="up"):
     return next((effort for effort in strengths if EFFORT_STRENGTHS.index(effort) >= rank), strengths[-1])
 
 
-def send_taken_effort(request_kwargs, deployment, responses=False, chat_levels=False):
+def send_taken_effort(request_kwargs, deployment, responses=False):
     """Change, in the call's arguments, a reasoning effort that LiteLLM sends (requested_levels) and the deployment does
     not take to one it takes, or remove it when the deployment takes none; the changes as (field, asked, sent or None)
     with the efforts taken, or ([], None).
@@ -3451,9 +3451,7 @@ def send_taken_effort(request_kwargs, deployment, responses=False, chat_levels=F
     that LiteLLM's own check refuses for the call goes (remove_refused_effort), with None for the efforts. On the
     Responses API, LiteLLM sends reasoning_effort, which a deployment can set as a default, in place of a reasoning
     object that goes. The reasoning object overrode it, so it goes too, recorded as sent IN_PLACE_OF_REASONING: the
-    model then reasons at its default effort, as LiteLLM's drop_params leaves it. A Responses API call that LiteLLM
-    makes through Chat Completions (chat_levels) gets the levels of the Chat Completions call that LiteLLM makes for
-    it, which stays on that API (SKIP_RESPONSES_BRIDGE).
+    model then reasons at its default effort, as LiteLLM's drop_params leaves it.
 
     On Chat Completions, a level in place of none can make LiteLLM send the call through its Responses API, as one
     with function tools to a model of the GPT-5.4 series or later, which then reasons. When LiteLLM would send the call
@@ -3464,12 +3462,9 @@ def send_taken_effort(request_kwargs, deployment, responses=False, chat_levels=F
     asked = requested_levels(request_kwargs, responses)
     if not asked:
         return [], None
-    if chat_levels:
-        efforts = deployment_efforts(deployment, False, {**request_kwargs, SKIP_RESPONSES_BRIDGE: True})
-    else:
-        efforts = deployment_efforts(deployment, responses, request_kwargs)
+    efforts = deployment_efforts(deployment, responses, request_kwargs)
     if efforts is None:
-        changes = [] if chat_levels else remove_refused_effort(request_kwargs, deployment, asked, responses)
+        changes = remove_refused_effort(request_kwargs, deployment, asked, responses)
     else:
         changes, rounding = [], effort_rounding(deployment)
         for field, level in asked.items():
@@ -4699,7 +4694,7 @@ class Guard(CustomLogger):
             # declaration, the hook of that call judges the effort, for the
             # model that it calls after LiteLLM's model_alias_map.
             if deployment_declaration(deployment) is not None:
-                changes, efforts = send_taken_effort(kwargs, deployment, True, chat_levels=True)
+                changes, efforts = send_taken_effort(kwargs, deployment, True)
                 log_effort_changes(changes, efforts, f"a request {target} {model}")
             return kwargs
         if messages and messages_translated(deployment):
