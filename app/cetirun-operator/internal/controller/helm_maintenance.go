@@ -553,6 +553,12 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 	backend, maintenanceAvailable := r.HelmClient.(helmMaintenanceClient)
 	object, record, err := r.readMaintenance(ctx, current)
 	if err != nil {
+		// A resume that the Operator has not acknowledged yet keeps the
+		// Released status that it needs, so that the retry still accepts it.
+		if status := current.Status.HelmMaintenance; !current.Spec.Suspended && current.Spec.Helm.Maintenance == nil && status != nil &&
+			status.Phase == api.HelmMaintenancePhaseReleased && status.ObservedGeneration+1 == current.Generation {
+			return ctrl.Result{}, true, err
+		}
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointUnavailable", err)
 	}
 	// The Operator acknowledges a resume when it first sees it with the
@@ -568,12 +574,13 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return ctrl.Result{}, true, err
 		}
 	}
-	// A resumed handoff completes once its markers are gone, at the generation
-	// of the resume that it acknowledged. A later request that was blocked
-	// before it replaced the record, also one that reuses its ID, is withdrawn
-	// below instead, with the checks of the writers.
+	// A resumed handoff completes once its markers are gone: at the generation
+	// of the resume that it acknowledged, or later while the Agent runs, after
+	// an ordinary change of its spec. A later request that was blocked before it
+	// replaced the record, also one that reuses its ID, keeps the Agent
+	// suspended and is withdrawn below instead, with the checks of the writers.
 	if status := current.Status.HelmMaintenance; record != nil && record.Resumed && current.Spec.Helm.Maintenance == nil &&
-		current.Generation == record.ReleasedGeneration+1 && (status == nil || status.RequestID == record.Request.RequestID) {
+		(current.Generation == record.ReleasedGeneration+1 || !current.Spec.Suspended) && (status == nil || status.RequestID == record.Request.RequestID) {
 		namespace := &corev1.Namespace{}
 		if err := r.customReader().Get(ctx, client.ObjectKey{Name: record.Target.Namespace.Name}, namespace); err != nil {
 			return r.maintenanceBlocked(ctx, current, record.Request, "MaintenanceNamespaceUnavailable", err)
