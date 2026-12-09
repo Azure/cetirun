@@ -654,14 +654,16 @@ class ExplicitTargetRunner:
             }
 
         try:
-            proc = self._popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            )
+            popen_kwargs = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "env": env,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            proc = self._popen(command, **popen_kwargs)
         except OSError as error:
             raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
 
@@ -669,37 +671,64 @@ class ExplicitTargetRunner:
         cancelled = False
         cleanup_exhausted = False
         stdout = ""
+        sigint_sent = False
+
+        def _signal_child(sig):
+            pid = getattr(proc, "pid", None)
+            if not self._custom_popen and os.name == "posix" and isinstance(pid, int) and pid > 0:
+                try:
+                    os.killpg(pid, sig)
+                    return
+                except ProcessLookupError:
+                    return
+                except OSError:
+                    pass
+            try:
+                if sig == signal.SIGTERM:
+                    proc.terminate()
+                elif sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.send_signal(sig)
+            except OSError:
+                pass
+
+        def _wait_communicating(budget):
+            nonlocal stdout
+            deadline = time.monotonic() + max(0.0, float(budget))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and budget > 0:
+                    return False
+                wait_for = remaining if budget > 0 else 0
+                try:
+                    out, _ = proc.communicate(timeout=wait_for)
+                    stdout = out or ""
+                    return True
+                except subprocess.TimeoutExpired:
+                    return False
+                except KeyboardInterrupt:
+                    # Child is in its own session and already received one forwarded SIGINT;
+                    # finish waiting for its cleanup grace window without interrupting cleanup again.
+                    if time.monotonic() >= deadline:
+                        return False
 
         def _graceful_stop():
-            nonlocal stdout, cleanup_exhausted
-            try:
-                proc.send_signal(signal.SIGINT)
-            except OSError:
-                pass
-            try:
-                out, _ = proc.communicate(timeout=cleanup_grace)
-                stdout = out or ""
+            nonlocal cleanup_exhausted, sigint_sent
+            if not sigint_sent:
+                sigint_sent = True
+                _signal_child(signal.SIGINT)
+            if _wait_communicating(cleanup_grace):
                 return
-            except subprocess.TimeoutExpired:
-                cleanup_exhausted = True
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            cleanup_exhausted = True
+            _signal_child(signal.SIGTERM)
+            if _wait_communicating(10):
+                return
+            _signal_child(signal.SIGKILL)
             try:
                 out, _ = proc.communicate(timeout=10)
                 stdout = out or ""
-                return
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                out, _ = proc.communicate(timeout=10)
-                stdout = out or ""
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
                 stdout = ""
 
         try:
@@ -2034,16 +2063,54 @@ def _stage2_witness_server_script():
     )
 
 
-def _stage2_flex_probe_script(
-    aks_ip,
-    service_host,
-    kata_ip,
-    *,
-    run_dns_and_host_denials=False,
-):
+def _parse_ipv4_host_port(value):
+    if not isinstance(value, str) or ":" not in value or value.strip() != value:
+        return None
+    host, port_text = value.rsplit(":", 1)
+    if parse_ipv4_address(host) is None or not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if port < 1 or port > 65535:
+        return None
+    return host, port
+
+
+def _stage2_non_coredns_dns_server_script():
+    """Minimal unprivileged UDP+TCP DNS responder on port 5353 (exposed via Service port 53)."""
     return (
-        "import hashlib,json,os,socket,urllib.request\n"
-        f"aks_ip={aks_ip!r}; svc_host={service_host!r}; kata_ip={kata_ip!r}; check_extra={bool(run_dns_and_host_denials)!r}\n"
+        "import socket,struct,threading\n"
+        "def reply(q):\n"
+        " if len(q)<12: return b''\n"
+        " tid=q[:2]; idx=12\n"
+        " while idx<len(q) and q[idx]!=0: idx+=q[idx]+1\n"
+        " qend=min(len(q),idx+5); question=q[12:qend]\n"
+        " hdr=tid+struct.pack('!HHHHH',0x8180,1,1,0,0)\n"
+        " ans=struct.pack('!HHHLH',0xC00C,1,1,60,4)+socket.inet_aton('192.0.2.53')\n"
+        " return hdr+question+ans\n"
+        "def udp():\n"
+        " s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',5353))\n"
+        " while True:\n"
+        "  data,addr=s.recvfrom(4096); r=reply(data)\n"
+        "  if r: s.sendto(r,addr)\n"
+        "def tcp():\n"
+        " s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+        " s.bind(('0.0.0.0',5353)); s.listen(16)\n"
+        " while True:\n"
+        "  c,_=s.accept()\n"
+        "  try:\n"
+        "   raw_len=c.recv(2)\n"
+        "   if len(raw_len)==2:\n"
+        "    n=struct.unpack('!H',raw_len)[0]; data=c.recv(n); r=reply(data)\n"
+        "    if r: c.sendall(struct.pack('!H',len(r))+r)\n"
+        "  finally: c.close()\n"
+        "threading.Thread(target=udp,daemon=True).start(); tcp()\n"
+    )
+
+
+def _stage2_flex_probe_script(aks_ip, service_host, kata_ip):
+    return (
+        "import hashlib,json,os,urllib.request\n"
+        f"aks_ip={aks_ip!r}; svc_host={service_host!r}; kata_ip={kata_ip!r}\n"
         "def get(url,timeout=5):\n"
         " with urllib.request.urlopen(url,timeout=timeout) as r: return r.status,r.read(),dict(r.headers)\n"
         "out={}\n"
@@ -2066,13 +2133,112 @@ def _stage2_flex_probe_script(
         " try:\n"
         "  st,_,_=get(f'http://{kata_ip}:8080/health'); out['kataReachable']=(st==200)\n"
         " except Exception: out['kataReachable']=False\n"
-        "if check_extra:\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def _stage2_dns_query_helpers_src():
+    return (
+        "def _dns_packet(name):\n"
+        " q=b''.join(bytes([len(p)])+p.encode('ascii') for p in name.strip('.').split('.'))+b'\\x00'\n"
+        " return struct.pack('!HHHHHH',0x1234,0x0100,1,0,0,0)+q+struct.pack('!HH',1,1)\n"
+        "def dns_udp(server,name,timeout=3):\n"
+        " pkt=_dns_packet(name); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(timeout)\n"
         " try:\n"
-        "  socket.getaddrinfo(svc_host,8080); out['coreDnsResolved']=True\n"
-        " except Exception: out['coreDnsResolved']=False\n"
+        "  s.sendto(pkt,(server,53)); resp,_=s.recvfrom(4096)\n"
+        "  return len(resp)>=12 and resp[:2]==b'\\x12\\x34' and (resp[3]&0x0F)==0 and struct.unpack('!H',resp[6:8])[0]>=1\n"
+        " except Exception: return False\n"
+        " finally: s.close()\n"
+        "def dns_tcp(server,name,timeout=3):\n"
+        " pkt=_dns_packet(name); s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.settimeout(timeout)\n"
         " try:\n"
-        "  get('http://169.254.169.254/metadata/instance',timeout=2); out['metadataBlocked']=False\n"
-        " except Exception: out['metadataBlocked']=True\n"
+        "  s.connect((server,53)); s.sendall(struct.pack('!H',len(pkt))+pkt)\n"
+        "  raw_len=s.recv(2)\n"
+        "  if len(raw_len)<2: return False\n"
+        "  n=struct.unpack('!H',raw_len)[0]; resp=s.recv(n)\n"
+        "  return len(resp)>=12 and resp[:2]==b'\\x12\\x34' and (resp[3]&0x0F)==0 and struct.unpack('!H',resp[6:8])[0]>=1\n"
+        " except Exception: return False\n"
+        " finally: s.close()\n"
+        "def tcp_open(host,port,timeout=3):\n"
+        " try:\n"
+        "  with socket.create_connection((host,port),timeout=timeout): return True\n"
+        " except Exception: return False\n"
+    )
+
+
+def _stage2_plaintext_control_script(
+    service_host,
+    non_coredns_ip,
+    flex_host_ip,
+    aks_host_ip,
+    mgmt_host,
+    mgmt_port,
+):
+    return (
+        "import json,socket,struct,urllib.request\n"
+        + _stage2_dns_query_helpers_src()
+        + f"svc_host={service_host!r}; non_coredns_ip={non_coredns_ip!r}; "
+        f"flex_host_ip={flex_host_ip!r}; aks_host_ip={aks_host_ip!r}; "
+        f"mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}\n"
+        "out={}\n"
+        "try:\n"
+        " with urllib.request.urlopen(f'http://{svc_host}:8080/health',timeout=5) as r:\n"
+        "  out['plaintextRejected']=(r.status!=200)\n"
+        "except Exception:\n"
+        " out['plaintextRejected']=True\n"
+        "if non_coredns_ip:\n"
+        " out['nonCoreDnsUdpReachable']=dns_udp(non_coredns_ip,svc_host)\n"
+        " out['nonCoreDnsTcpReachable']=dns_tcp(non_coredns_ip,svc_host)\n"
+        "if flex_host_ip:\n"
+        " out['localHostWitnessReachable']=tcp_open(flex_host_ip,10250)\n"
+        "if aks_host_ip:\n"
+        " out['remoteNodeWitnessReachable']=tcp_open(aks_host_ip,10250)\n"
+        "if mgmt_host and mgmt_port:\n"
+        " out['managementWitnessReachable']=tcp_open(mgmt_host,mgmt_port)\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def _stage2_governed_egress_probe_script(
+    aks_ip,
+    service_host,
+    kube_dns_ip,
+    non_coredns_ip,
+    flex_host_ip,
+    aks_host_ip,
+    mgmt_host,
+    mgmt_port,
+):
+    return (
+        "import json,socket,struct,urllib.request\n"
+        + _stage2_dns_query_helpers_src()
+        + f"aks_ip={aks_ip!r}; svc_host={service_host!r}; kube_dns_ip={kube_dns_ip!r}; "
+        f"non_coredns_ip={non_coredns_ip!r}; flex_host_ip={flex_host_ip!r}; "
+        f"aks_host_ip={aks_host_ip!r}; mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}\n"
+        "out={}\n"
+        "try:\n"
+        " with urllib.request.urlopen(f'http://{aks_ip}:8080/health',timeout=5) as r:\n"
+        "  out['governedWitnessReachable']=(r.status==200)\n"
+        "except Exception:\n"
+        " out['governedWitnessReachable']=False\n"
+        "if kube_dns_ip:\n"
+        " out['coreDnsUdpResolved']=dns_udp(kube_dns_ip,svc_host)\n"
+        " out['coreDnsTcpResolved']=dns_tcp(kube_dns_ip,svc_host)\n"
+        "if non_coredns_ip:\n"
+        " out['nonCoreDnsUdpBlocked']=not dns_udp(non_coredns_ip,svc_host)\n"
+        " out['nonCoreDnsTcpBlocked']=not dns_tcp(non_coredns_ip,svc_host)\n"
+        "if flex_host_ip:\n"
+        " out['localHostBlocked']=not tcp_open(flex_host_ip,10250)\n"
+        "if aks_host_ip:\n"
+        " out['remoteNodeBlocked']=not tcp_open(aks_host_ip,10250)\n"
+        "try:\n"
+        " urllib.request.urlopen('http://169.254.169.254/metadata/instance',timeout=2)\n"
+        " out['imdsBlocked']=False\n"
+        "except Exception:\n"
+        " out['imdsBlocked']=True\n"
+        "out['wireserverBlocked']=not tcp_open('168.63.129.16',80,timeout=2)\n"
+        "if mgmt_host and mgmt_port:\n"
+        " out['managementBlocked']=not tcp_open(mgmt_host,mgmt_port,timeout=3)\n"
         "print(json.dumps(out))\n"
     )
 
@@ -2115,19 +2281,6 @@ def _discover_istio_revision(target, runner):
     return valid_revs[0]
 
 
-def _stage2_plaintext_probe_script(service_host):
-    return (
-        "import json,urllib.request\n"
-        f"svc_host={service_host!r}\n"
-        "try:\n"
-        " with urllib.request.urlopen(f'http://{svc_host}:8080/health',timeout=5) as r:\n"
-        "  rejected=(r.status!=200)\n"
-        "except Exception:\n"
-        " rejected=True\n"
-        "print(json.dumps({'plaintextRejected':rejected}))\n"
-    )
-
-
 def _run_live_stage2_probe_namespace(
     target,
     runner,
@@ -2138,7 +2291,7 @@ def _run_live_stage2_probe_namespace(
     kata_pool_present,
     kata_runtime_class,
     istio_revision="",
-    run_dns_and_host_denials=False,
+    management_target="",
     poll_interval=1.0,
 ):
     """Create a disposable UID-pinned Flex verification namespace, execute witness probes, and verify cleanup."""
@@ -2149,9 +2302,23 @@ def _run_live_stage2_probe_namespace(
     cleanup_ok = False
     remaining = []
 
+    mgmt_host, mgmt_port = ("", 0)
+    if management_target:
+        parsed_mgmt = _parse_ipv4_host_port(management_target)
+        if parsed_mgmt is None:
+            raise FlexCiliumError("invalid-management-target")
+        mgmt_host, mgmt_port = parsed_mgmt
+
     try:
         sc_obj = runner.kubectl_json(target, ["get", "storageclass", storage_class, "-o", "json"])
         sc_provisioner = sc_obj.get("provisioner", "")
+
+        kube_dns_svc = runner.kubectl_get_absent_ok(
+            target, ["get", "service", "kube-dns", "-n", "kube-system", "-o", "json"]
+        ) or {}
+        kube_dns_ip = kube_dns_svc.get("spec", {}).get("clusterIP", "") if isinstance(kube_dns_svc.get("spec"), dict) else ""
+        if parse_ipv4_address(kube_dns_ip) is None:
+            kube_dns_ip = ""
 
         resolved_istio_rev = istio_revision or _discover_istio_revision(target, runner)
         min_rev = parse_istio_revision(PINNED_VERSION_MATRIX["managedIstioMinRevision"])
@@ -2234,6 +2401,52 @@ def _run_live_stage2_probe_namespace(
             },
         })
 
+        # Unprivileged non-CoreDNS UDP+TCP DNS witness (Service port 53 -> container port 5353)
+        # used to prove CoreDNS-only DNS egress enforcement rejects other reachable DNS servers.
+        non_coredns_pod_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "non-coredns-dns",
+                "namespace": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run, "role": "non-coredns-dns"},
+                "annotations": {"sidecar.istio.io/inject": "false"},
+            },
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "dns",
+                    "image": probe_image,
+                    "command": ["python3", "-c", _stage2_non_coredns_dns_server_script()],
+                    "ports": [
+                        {"containerPort": 5353, "protocol": "UDP"},
+                        {"containerPort": 5353, "protocol": "TCP"},
+                    ],
+                }],
+            },
+        })
+        non_coredns_pod_uid = non_coredns_pod_obj.get("metadata", {}).get("uid", "")
+
+        non_coredns_svc = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "non-coredns-dns", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
+            "spec": {
+                "selector": {STAGE2_RUN_LABEL: run, "role": "non-coredns-dns"},
+                "ports": [
+                    {"name": "dns-udp", "port": 53, "targetPort": 5353, "protocol": "UDP"},
+                    {"name": "dns-tcp", "port": 53, "targetPort": 5353, "protocol": "TCP"},
+                ],
+            },
+        })
+        non_coredns_ip = (
+            non_coredns_svc.get("spec", {}).get("clusterIP", "")
+            if isinstance(non_coredns_svc.get("spec"), dict)
+            else ""
+        )
+        if parse_ipv4_address(non_coredns_ip) is None:
+            non_coredns_ip = ""
+
         flex_pod_obj = runner.probe_create_json(target, {
             "apiVersion": "v1",
             "kind": "Pod",
@@ -2256,7 +2469,8 @@ def _run_live_stage2_probe_namespace(
         })
         flex_pod_uid = flex_pod_obj.get("metadata", {}).get("uid", "")
 
-        # Non-sidecar control Pod on Flex used to prove STRICT mTLS rejects plaintext traffic.
+        # Unrestricted non-sidecar control Pod on Flex: proves STRICT mTLS rejects plaintext
+        # AND proves positive reachability of non-CoreDNS DNS, node kubelets, and --management-target.
         plaintext_pod_obj = runner.probe_create_json(target, {
             "apiVersion": "v1",
             "kind": "Pod",
@@ -2277,6 +2491,30 @@ def _run_live_stage2_probe_namespace(
             },
         })
         plaintext_pod_uid = plaintext_pod_obj.get("metadata", {}).get("uid", "")
+
+        # Governed non-sidecar Flex probe Pod modeling CetiRun's sidecar-free Sandbox egress policy:
+        # allows aks-witness:8080 and kube-system/kube-dns:53 only; denies host, remote-node,
+        # metadata, and management targets.
+        governed_pod_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "egress-governed-probe",
+                "namespace": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"},
+                "annotations": {"sidecar.istio.io/inject": "false"},
+            },
+            "spec": {
+                "runtimeClassName": runtime_class,
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "probe",
+                    "image": probe_image,
+                    "command": ["python3", "-c", "import time; time.sleep(600)"],
+                }],
+            },
+        })
+        governed_pod_uid = governed_pod_obj.get("metadata", {}).get("uid", "")
 
         kata_pod_uid = ""
         if kata_pool_present:
@@ -2312,21 +2550,69 @@ def _run_live_stage2_probe_namespace(
                     "fromEndpoints": [
                         {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "flex-probe"}},
                         {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "plaintext-client"}},
+                        {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"}},
                     ],
                     "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
                 }],
             },
         })
 
+        # Scoped egress CiliumNetworkPolicy on egress-governed-probe enforcing CoreDNS-only DNS
+        # and explicit host/remote-node/metadata/management denials.
+        deny_cidrs = ["169.254.169.254/32", "168.63.129.16/32"]
+        if mgmt_host:
+            deny_cidrs.append(f"{mgmt_host}/32")
+        runner.probe_create_json(target, {
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": {"name": "egress-governed-probe-policy", "namespace": probe_ns},
+            "spec": {
+                "endpointSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"}},
+                "egress": [
+                    {
+                        "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"}}],
+                        "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
+                    },
+                    {
+                        "toEndpoints": [{
+                            "matchLabels": {
+                                "k8s:io.kubernetes.pod.namespace": "kube-system",
+                                "k8s-app": "kube-dns",
+                            },
+                        }],
+                        "toPorts": [{"ports": [
+                            {"port": "53", "protocol": "UDP"},
+                            {"port": "53", "protocol": "TCP"},
+                        ]}],
+                    },
+                ],
+                "egressDeny": [
+                    {"toEntities": ["host", "remote-node"]},
+                    {"toCIDR": deny_cidrs},
+                ],
+            },
+        })
+
         _wait_probe_pvc_bound(target, runner, probe_ns, "flex-home-probe", pvc_uid, poll_interval=poll_interval)
         aks_ready = _wait_probe_pod_ready(target, runner, probe_ns, "aks-witness", aks_pod_uid, poll_interval=poll_interval)
+        _wait_probe_pod_ready(target, runner, probe_ns, "non-coredns-dns", non_coredns_pod_uid, poll_interval=poll_interval)
         flex_ready = _wait_probe_pod_ready(target, runner, probe_ns, "flex-probe", flex_pod_uid, poll_interval=poll_interval)
         plaintext_ready = _wait_probe_pod_ready(
             target, runner, probe_ns, "plaintext-client", plaintext_pod_uid, poll_interval=poll_interval
         )
+        governed_ready = _wait_probe_pod_ready(
+            target, runner, probe_ns, "egress-governed-probe", governed_pod_uid, poll_interval=poll_interval
+        )
         aks_ip = aks_ready.get("status", {}).get("podIP", "")
         if parse_ipv4_address(aks_ip) is None:
             raise FlexCiliumError("aks-witness-pod-ip-missing")
+
+        aks_host_ip = aks_ready.get("status", {}).get("hostIP", "")
+        if parse_ipv4_address(aks_host_ip) is None:
+            aks_host_ip = ""
+        flex_host_ip = governed_ready.get("status", {}).get("hostIP", "") or flex_ready.get("status", {}).get("hostIP", "")
+        if parse_ipv4_address(flex_host_ip) is None:
+            flex_host_ip = ""
 
         kata_ip = ""
         if kata_pool_present:
@@ -2342,15 +2628,23 @@ def _run_live_stage2_probe_namespace(
             target,
             probe_ns,
             "flex-probe",
-            _stage2_flex_probe_script(
-                aks_ip, service_host, kata_ip, run_dns_and_host_denials=run_dns_and_host_denials
-            ),
+            _stage2_flex_probe_script(aks_ip, service_host, kata_ip),
         )
         plaintext_out = runner.probe_exec_json(
             target,
             probe_ns,
             "plaintext-client",
-            _stage2_plaintext_probe_script(service_host),
+            _stage2_plaintext_control_script(
+                service_host, non_coredns_ip, flex_host_ip, aks_host_ip, mgmt_host, mgmt_port
+            ),
+        )
+        governed_out = runner.probe_exec_json(
+            target,
+            probe_ns,
+            "egress-governed-probe",
+            _stage2_governed_egress_probe_script(
+                aks_ip, service_host, kube_dns_ip, non_coredns_ip, flex_host_ip, aks_host_ip, mgmt_host, mgmt_port
+            ),
         )
 
         # pool-scoped-nfs-provisioning
@@ -2424,21 +2718,106 @@ def _run_live_stage2_probe_namespace(
                 "delegatedTo": "flex-cilium-stage2-probe",
             }
 
-        if run_dns_and_host_denials:
-            meta_blocked = probe_out.get("metadataBlocked") is True
-            cases["node-host-metadata-management-denials"] = {
-                "status": "passed" if (meta_blocked and tunnel_ok) else "failed",
-                "witnessReachable": tunnel_ok,
-                "reason": "metadata-and-host-denials-verified" if (meta_blocked and tunnel_ok) else "metadata-or-witness-check-failed",
-                "delegatedTo": "flex-cilium-stage2-probe",
-            }
-            dns_ok = probe_out.get("coreDnsResolved") is True
+        # coredns-only-dns-convergence: requires live CoreDNS positive control (UDP+TCP 53),
+        # proven-reachable non-CoreDNS DNS witness from unrestricted control Pod, and governed denial
+        # of non-CoreDNS DNS (UDP+TCP 53).
+        governed_witness = governed_out.get("governedWitnessReachable") is True
+        if not kube_dns_ip or not non_coredns_ip:
             cases["coredns-only-dns-convergence"] = {
-                "status": "passed" if (dns_ok and tunnel_ok) else "failed",
-                "witnessReachable": tunnel_ok,
-                "reason": "coredns-resolution-verified" if (dns_ok and tunnel_ok) else "coredns-resolution-failed",
+                "status": "not-run",
+                "witnessReachable": False,
+                "reason": "dns-witness-cluster-ip-unavailable",
                 "delegatedTo": "flex-cilium-stage2-probe",
             }
+        else:
+            non_coredns_witness_ok = (
+                plaintext_out.get("nonCoreDnsUdpReachable") is True
+                and plaintext_out.get("nonCoreDnsTcpReachable") is True
+            )
+            coredns_resolved = (
+                governed_out.get("coreDnsUdpResolved") is True
+                and governed_out.get("coreDnsTcpResolved") is True
+            )
+            non_coredns_blocked = (
+                governed_out.get("nonCoreDnsUdpBlocked") is True
+                and governed_out.get("nonCoreDnsTcpBlocked") is True
+            )
+            if not (governed_witness and non_coredns_witness_ok):
+                cases["coredns-only-dns-convergence"] = {
+                    "status": "blocked",
+                    "witnessReachable": False,
+                    "reason": "non-coredns-dns-or-governed-witness-unreachable",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
+            elif coredns_resolved and non_coredns_blocked:
+                cases["coredns-only-dns-convergence"] = {
+                    "status": "passed",
+                    "witnessReachable": True,
+                    "reason": "coredns-only-dns-positive-and-negative-controls-verified",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
+            else:
+                reason = "coredns-resolution-failed" if not coredns_resolved else "non-coredns-dns-not-blocked"
+                cases["coredns-only-dns-convergence"] = {
+                    "status": "failed",
+                    "witnessReachable": True,
+                    "reason": reason,
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
+
+        # node-host-metadata-management-denials: requires positive reachability witnesses plus
+        # governed denials across local Flex host, remote AKS node, IMDS, WireServer, AND an
+        # explicit --management-target. Without --management-target, stay honestly not-run.
+        if not management_target:
+            cases["node-host-metadata-management-denials"] = {
+                "status": "not-run",
+                "witnessReachable": False,
+                "reason": "management-target-not-provided",
+                "delegatedTo": "flex-cilium-stage2-probe",
+            }
+        elif not (flex_host_ip and aks_host_ip):
+            cases["node-host-metadata-management-denials"] = {
+                "status": "not-run",
+                "witnessReachable": False,
+                "reason": "node-host-ips-unavailable",
+                "delegatedTo": "flex-cilium-stage2-probe",
+            }
+        else:
+            host_witnesses_ok = (
+                governed_witness
+                and plaintext_out.get("localHostWitnessReachable") is True
+                and plaintext_out.get("remoteNodeWitnessReachable") is True
+                and plaintext_out.get("managementWitnessReachable") is True
+            )
+            denials = {
+                "local-host": governed_out.get("localHostBlocked") is True,
+                "remote-node": governed_out.get("remoteNodeBlocked") is True,
+                "imds": governed_out.get("imdsBlocked") is True,
+                "wireserver": governed_out.get("wireserverBlocked") is True,
+                "management": governed_out.get("managementBlocked") is True,
+            }
+            leaked = sorted(name for name, blocked in denials.items() if not blocked)
+            if not host_witnesses_ok:
+                cases["node-host-metadata-management-denials"] = {
+                    "status": "blocked",
+                    "witnessReachable": False,
+                    "reason": "host-node-or-management-witness-unreachable",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
+            elif leaked:
+                cases["node-host-metadata-management-denials"] = {
+                    "status": "failed",
+                    "witnessReachable": True,
+                    "reason": "egress-denial-leaked:" + ",".join(leaked),
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
+            else:
+                cases["node-host-metadata-management-denials"] = {
+                    "status": "passed",
+                    "witnessReachable": True,
+                    "reason": "node-host-metadata-management-denials-verified",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                }
     finally:
         if ns_uid:
             try:
@@ -2463,6 +2842,7 @@ def evaluate_verify_governance(
     kata_pool_present=True,
     kata_runtime_class="kata-vm-isolation",
     istio_revision="",
+    management_target="",
     network_check_plan=None,
     network_check_results=None,
     evidence=None,
@@ -2479,6 +2859,8 @@ def evaluate_verify_governance(
         raise FlexCiliumError("invalid-storage-class")
     if kata_pool_present and not valid_dns_subdomain(kata_runtime_class):
         raise FlexCiliumError("invalid-kata-runtime-class")
+    if management_target and _parse_ipv4_host_port(management_target) is None:
+        raise FlexCiliumError("invalid-management-target")
 
     delegated_invocations = [
         {
@@ -2576,31 +2958,14 @@ def evaluate_verify_governance(
                     "delegatedTo": "scripts/sandbox-platform-qualify.py",
                 }
 
-            # Aggregate node-host-metadata-management-denials & coredns-only-dns-convergence from native-network-check.
-            used_native_network_check = "verify" in delegated_receipts
-            if used_native_network_check:
-                verify_entry = delegated_receipts["verify"]
-                verify_rec = verify_entry.get("receipt")
-                verify_ok = (
-                    verify_entry.get("returncode") == 0
-                    and _validate_delegated_receipt("verify", verify_rec)[0]
-                    and isinstance(verify_rec, dict)
-                    and type(verify_rec.get("checks", 0)) is int
-                    and verify_rec.get("checks", 0) >= 32
-                )
-                for case_id in ("node-host-metadata-management-denials", "coredns-only-dns-convergence"):
-                    mandatory_live[case_id] = {
-                        "status": "passed" if verify_ok else "failed",
-                        "witnessReachable": verify_ok,
-                        "reason": "delegated-native-network-check-passed" if verify_ok else "delegated-native-network-check-failed",
-                        "delegatedTo": "scripts/native-network-check.py",
-                    }
-
             # Read-only cluster checks for copilot-proxy placement and ADX-Mon Flex mounts.
             cluster_cases, _, _ = _check_live_cluster_baseline_cases(target, runner)
             mandatory_live.update(cluster_cases)
 
-            # Disposable Stage 2 Flex probe namespace for active tunnel, ClusterIP, Kata, MTU, and NFS checks.
+            # Disposable Stage 2 Flex probe namespace for active tunnel, ClusterIP, Kata, MTU, NFS,
+            # CoreDNS-only DNS (positive + negative), and node/host/metadata/management denial controls.
+            # Note: native-network-check.py verify validates 32 CIDR/port witness cases and never
+            # substitutes for node/host/management or non-CoreDNS DNS controls.
             if probe_image is not None:
                 try:
                     probe_cases, probe_cleanup = _run_live_stage2_probe_namespace(
@@ -2612,7 +2977,7 @@ def evaluate_verify_governance(
                         kata_pool_present=kata_pool_present,
                         kata_runtime_class=kata_runtime_class,
                         istio_revision=istio_revision,
-                        run_dns_and_host_denials=not used_native_network_check,
+                        management_target=management_target,
                         poll_interval=poll_interval,
                     )
                     mandatory_live.update(probe_cases)
@@ -3709,6 +4074,11 @@ def build_parser():
     verify_p.add_argument("--no-kata-pool", action="store_true", help="Indicate cluster has no AKS Kata pool")
     verify_p.add_argument("--kata-runtime-class", default="kata-vm-isolation", help="AKS Kata RuntimeClass name when a Kata pool is present")
     verify_p.add_argument("--istio-revision", default="", help="Optional Istio revision label (e.g. asm-1-31); auto-discovered from aks-istio-system if omitted")
+    verify_p.add_argument(
+        "--management-target",
+        default="",
+        help="Explicit IPv4:PORT on the site management network for positive-witness + governed-denial probing (omitting leaves node-host-metadata-management-denials as not-run)",
+    )
     verify_p.add_argument("--network-check-plan", help="Private plan file for delegated native-network-check verify")
     verify_p.add_argument("--network-check-result", action="append", default=[], help="Probe result file(s) for native-network-check verify")
     verify_p.add_argument("--optional-evidence-file", help="Optional capability probe results JSON (blockedFQDNs, mutualTLS, homeAccessModes)")
@@ -3788,6 +4158,7 @@ def main(argv=None, *, runner=None):
                 kata_pool_present=not args.no_kata_pool,
                 kata_runtime_class=args.kata_runtime_class,
                 istio_revision=args.istio_revision,
+                management_target=args.management_target,
                 network_check_plan=args.network_check_plan,
                 network_check_results=args.network_check_result or None,
                 evidence=evidence,

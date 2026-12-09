@@ -154,8 +154,14 @@ outside this repository.
      --runtime-class flex-site-a \
      --runtime-handler runc \
      --storage-class flex-nfs-site-a \
-     --probe-image "$PINNED_PYTHON_IMAGE"
+     --probe-image "$PINNED_PYTHON_IMAGE" \
+     --management-target "$MANAGEMENT_IP_PORT"
    ```
+
+   Pass `--management-target <IPv4:PORT>` for a reachable endpoint on the site
+   management network so the helper can verify positive reachability and
+   governed denial; omitting it leaves `node-host-metadata-management-denials`
+   as `not-run`.
 
 4. **Generate `platform.json` v2 draft (`registration-draft`):** builds a
    fail-closed v2 draft matching [`platform-v2.json.example`](platform-v2.json.example)

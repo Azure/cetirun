@@ -7,9 +7,13 @@ import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -925,16 +929,18 @@ def _make_healthy_live_runner(
     *,
     smoke_cleanup_complete=True,
     delete_succeeds=True,
-    use_native_network_check=False,
     inject_sidecars=True,
     plaintext_rejected=True,
     collector_label="cetirun-adx-mon-collector",
+    control_overrides=None,
+    governed_overrides=None,
 ):
     """Build a synthetic ExplicitTargetRunner backed by healthy Kubernetes, Azure, and delegated responses."""
     created_ns = {}
     created_pods = {}
     created_pvcs = {}
     created_peer_auths = {}
+    created_cnps = {}
     recorded_timeouts = []
     deleted_namespaces = []
 
@@ -989,6 +995,14 @@ def _make_healthy_live_runner(
                 if kind == "PeerAuthentication":
                     created_peer_auths[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
                     return completed(json.dumps(manifest))
+                if kind == "CiliumNetworkPolicy":
+                    created_cnps[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
+                    return completed(json.dumps(manifest))
+                if kind == "Service":
+                    obj = copy.deepcopy(manifest)
+                    svc_ips = {"aks-witness": "10.84.1.10", "non-coredns-dns": "10.84.1.53"}
+                    obj["spec"]["clusterIP"] = svc_ips.get(name, "10.84.1.99")
+                    return completed(json.dumps(obj))
                 if kind == "PersistentVolumeClaim":
                     obj = copy.deepcopy(manifest)
                     obj["metadata"]["uid"] = f"pvc-uid-{name}"
@@ -1003,9 +1017,19 @@ def _make_healthy_live_runner(
                     pod_annots = manifest["metadata"].get("annotations", {})
                     ip_map = {
                         "aks-witness": "10.83.1.10",
+                        "non-coredns-dns": "10.83.1.53",
                         "flex-probe": "10.83.2.10",
                         "plaintext-client": "10.83.2.11",
+                        "egress-governed-probe": "10.83.2.12",
                         "kata-witness": "10.83.1.20",
+                    }
+                    host_ip_map = {
+                        "aks-witness": "10.81.1.4",
+                        "non-coredns-dns": "10.81.1.4",
+                        "kata-witness": "10.81.1.5",
+                        "flex-probe": "10.82.1.11",
+                        "plaintext-client": "10.82.1.11",
+                        "egress-governed-probe": "10.82.1.11",
                     }
                     container_statuses = [
                         {"name": c["name"], "ready": True}
@@ -1021,6 +1045,7 @@ def _make_healthy_live_runner(
                     obj["status"] = {
                         "phase": "Running",
                         "podIP": ip_map.get(name, "10.83.1.99"),
+                        "hostIP": host_ip_map.get(name, "10.81.1.4"),
                         "conditions": [{"type": "Ready", "status": "True"}],
                         "containerStatuses": container_statuses,
                     }
@@ -1041,18 +1066,49 @@ def _make_healthy_live_runner(
                 if pod_name == "plaintext-client":
                     strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
                     is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
-                    return completed(json.dumps({"plaintextRejected": bool(plaintext_rejected and is_strict)}))
+                    out = {
+                        "plaintextRejected": bool(plaintext_rejected and is_strict),
+                        "nonCoreDnsUdpReachable": True,
+                        "nonCoreDnsTcpReachable": True,
+                        "localHostWitnessReachable": True,
+                        "remoteNodeWitnessReachable": True,
+                        "managementWitnessReachable": True,
+                    }
+                    if control_overrides:
+                        out.update(control_overrides)
+                    return completed(json.dumps(out))
+                if pod_name == "egress-governed-probe":
+                    egress_cnp = created_cnps.get((ns_name, "egress-governed-probe-policy"), {})
+                    has_policy = bool(egress_cnp.get("spec", {}).get("egressDeny"))
+                    out = {
+                        "governedWitnessReachable": True,
+                        "coreDnsUdpResolved": True,
+                        "coreDnsTcpResolved": True,
+                        "nonCoreDnsUdpBlocked": has_policy,
+                        "nonCoreDnsTcpBlocked": has_policy,
+                        "localHostBlocked": has_policy,
+                        "remoteNodeBlocked": has_policy,
+                        "imdsBlocked": has_policy,
+                        "wireserverBlocked": has_policy,
+                        "managementBlocked": has_policy,
+                    }
+                    if governed_overrides:
+                        out.update(governed_overrides)
+                    return completed(json.dumps(out))
                 out = {
                     "nfsMountRW": True,
                     "crossTunnelAllowed": True,
                     "serviceClusterIPReachable": True,
                     "largePayloadOK": True,
                     "kataReachable": True,
-                    "coreDnsResolved": True,
-                    "metadataBlocked": True,
                 }
                 return completed(json.dumps(out))
             if "get" in cmd:
+                if "service" in cmd and "kube-dns" in cmd:
+                    return completed(json.dumps({
+                        "metadata": {"name": "kube-dns", "namespace": "kube-system"},
+                        "spec": {"clusterIP": "10.84.0.10"},
+                    }))
                 if "namespace" in cmd and "kube-system" in cmd:
                     return completed(json.dumps({"metadata": {"name": "kube-system", "uid": EXAMPLE_CLUSTER_UID}}))
                 if "namespace" in cmd:
@@ -1272,6 +1328,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
             storage_class="flex-nfs-site-a",
             probe_image=EXAMPLE_PROBE_IMAGE,
             kata_pool_present=True,
+            management_target="10.250.10.5:443",
             runner=runner,
             poll_interval=0.0,
         )
@@ -1298,9 +1355,10 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertFalse(draft["pools"]["flex-site-a"]["registration"]["Available"])
         self.assertFalse(draft["pools"]["flex-site-a"]["registration"]["Capabilities"]["skillsStorage"])
 
-        # Delegating host/DNS checks to native-network-check.py verify also aggregates into mandatoryBaseline.
-        runner2, timeouts2, _ = _make_healthy_live_runner(use_native_network_check=True)
-        result_nnc = flex.evaluate_verify_governance(
+        # Without --management-target, node-host-metadata-management-denials must stay not-run
+        # (even when native-network-check.py verify runs, since it tests CIDR/port witnesses only).
+        runner2, timeouts2, _ = _make_healthy_live_runner()
+        result_no_mgmt = flex.evaluate_verify_governance(
             valid_target(),
             runtime_class="flex-site-a",
             runtime_handler="runc",
@@ -1312,16 +1370,100 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
             runner=runner2,
             poll_interval=0.0,
         )
-        self.assertEqual(result_nnc["status"], "passed", result_nnc)
+        self.assertEqual(result_no_mgmt["status"], "blocked", result_no_mgmt)
         self.assertEqual(
-            result_nnc["mandatoryBaseline"]["node-host-metadata-management-denials"]["delegatedTo"],
-            "scripts/native-network-check.py",
+            result_no_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"],
+            "not-run",
         )
         self.assertEqual(
-            result_nnc["mandatoryBaseline"]["coredns-only-dns-convergence"]["delegatedTo"],
-            "scripts/native-network-check.py",
+            result_no_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]["reason"],
+            "management-target-not-provided",
+        )
+        self.assertEqual(
+            result_no_mgmt["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"],
+            "passed",
+        )
+        self.assertEqual(
+            result_no_mgmt["mandatoryBaseline"]["coredns-only-dns-convergence"]["delegatedTo"],
+            "flex-cilium-stage2-probe",
         )
         self.assertIn(("verify", flex.DELEGATED_PREFLIGHT_TIMEOUT), timeouts2)
+
+    def test_live_verify_governance_enforces_dns_and_host_management_positive_and_negative_controls(self):
+        # Non-CoreDNS DNS leak must fail coredns-only-dns-convergence.
+        runner_dns_leak, _, _ = _make_healthy_live_runner(governed_overrides={"nonCoreDnsUdpBlocked": False})
+        res_dns_leak = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            runner=runner_dns_leak,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_dns_leak["status"], "failed")
+        self.assertEqual(res_dns_leak["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "failed")
+        self.assertEqual(
+            res_dns_leak["mandatoryBaseline"]["coredns-only-dns-convergence"]["reason"],
+            "non-coredns-dns-not-blocked",
+        )
+
+        # Unreachable non-CoreDNS DNS witness from unrestricted control Pod must block (never false-pass).
+        runner_dns_unreach, _, _ = _make_healthy_live_runner(control_overrides={"nonCoreDnsTcpReachable": False})
+        res_dns_unreach = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            runner=runner_dns_unreach,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_dns_unreach["status"], "blocked")
+        self.assertEqual(res_dns_unreach["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "blocked")
+
+        # Leaked local-host or management egress must fail node-host-metadata-management-denials.
+        runner_host_leak, _, _ = _make_healthy_live_runner(
+            governed_overrides={"localHostBlocked": False, "managementBlocked": False}
+        )
+        res_host_leak = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            runner=runner_host_leak,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_host_leak["status"], "failed")
+        self.assertEqual(res_host_leak["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"], "failed")
+        self.assertIn("local-host", res_host_leak["mandatoryBaseline"]["node-host-metadata-management-denials"]["reason"])
+        self.assertIn("management", res_host_leak["mandatoryBaseline"]["node-host-metadata-management-denials"]["reason"])
+
+        # Unreachable management witness must block (never false-pass on a dead IP).
+        runner_mgmt_unreach, _, _ = _make_healthy_live_runner(control_overrides={"managementWitnessReachable": False})
+        res_mgmt_unreach = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            runner=runner_mgmt_unreach,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_mgmt_unreach["status"], "blocked")
+        self.assertEqual(
+            res_mgmt_unreach["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"],
+            "blocked",
+        )
 
     def test_live_verify_governance_fails_closed_when_cleanup_incomplete(self):
         runner, _, _ = _make_healthy_live_runner(smoke_cleanup_complete=False)
@@ -1406,9 +1548,11 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
 class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
     def test_delegated_timeout_sends_sigint_and_waits_cleanup_grace_before_kill(self):
         events = []
+        popen_kwargs = {}
 
         class FakeProc:
-            def __init__(self, *_args, **_kwargs):
+            def __init__(self, *_args, **kwargs):
+                popen_kwargs.update(kwargs)
                 self.returncode = None
                 self.calls = 0
 
@@ -1439,16 +1583,14 @@ class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
         self.assertFalse(out["cleanupGraceExhausted"])
         self.assertEqual(out["returncode"], 1)
         self.assertTrue(out["document"]["cleanupComplete"])
-        self.assertEqual(
-            events,
-            [
-                ("communicate", flex.DELEGATED_SMOKE_TIMEOUT),
-                ("signal", signal.SIGINT),
-                ("communicate", flex.DELEGATED_CLEANUP_GRACE),
-            ],
-        )
+        if os.name == "posix":
+            self.assertTrue(popen_kwargs.get("start_new_session"))
+        self.assertEqual([e[0] for e in events], ["communicate", "signal", "communicate"])
+        self.assertEqual(events[0][1], flex.DELEGATED_SMOKE_TIMEOUT)
+        self.assertEqual(events[1][1], signal.SIGINT)
+        self.assertAlmostEqual(events[2][1], flex.DELEGATED_CLEANUP_GRACE, delta=1.0)
 
-    def test_delegated_cancellation_forwards_sigint_and_preserves_cleanup_grace(self):
+    def test_delegated_cancellation_forwards_sigint_once_and_preserves_cleanup_grace(self):
         events = []
 
         class FakeCancelProc:
@@ -1459,7 +1601,7 @@ class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
             def communicate(self, timeout=None):
                 self.calls += 1
                 events.append(("communicate", timeout))
-                if self.calls == 1:
+                if self.calls <= 2:
                     raise KeyboardInterrupt()
                 self.returncode = 130
                 return "", ""
@@ -1476,14 +1618,84 @@ class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
         runner = flex.ExplicitTargetRunner(subprocess_popen=FakeCancelProc)
         with self.assertRaises(KeyboardInterrupt):
             runner.run_delegated_script(["python3", "-B", "scripts/sandbox-platform-qualify.py", "network-smoke"])
-        self.assertEqual(
-            events,
-            [
-                ("communicate", flex.DELEGATED_SMOKE_TIMEOUT),
-                ("signal", signal.SIGINT),
-                ("communicate", flex.DELEGATED_CLEANUP_GRACE),
-            ],
-        )
+        # Even if a second KeyboardInterrupt hits during cleanup wait, SIGINT is forwarded only once.
+        self.assertEqual([e[0] for e in events], ["communicate", "signal", "communicate", "communicate"])
+        self.assertEqual(events[1][1], signal.SIGINT)
+        self.assertAlmostEqual(events[2][1], flex.DELEGATED_CLEANUP_GRACE, delta=1.0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_real_process_group_sigint_preserves_child_cleanup_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = Path(tmpdir) / "cleanup_state.json"
+            child_script = (
+                "import json, os, signal, sys, time\n"
+                f"state_path = {str(state_file)!r}\n"
+                "state = {'started': True, 'child_pid': os.getpid(), 'child_pgid': os.getpgid(0), "
+                "'sigint_count': 0, 'cleanup_started': False, 'cleanup_finished': False}\n"
+                "def save():\n"
+                "    with open(state_path, 'w', encoding='utf-8') as f: json.dump(state, f)\n"
+                "def on_sigint(signum, frame):\n"
+                "    state['sigint_count'] += 1\n"
+                "    save()\n"
+                "    raise KeyboardInterrupt()\n"
+                "signal.signal(signal.SIGINT, on_sigint)\n"
+                "save()\n"
+                "try:\n"
+                "    while True:\n"
+                "        time.sleep(0.1)\n"
+                "finally:\n"
+                "    state['cleanup_started'] = True\n"
+                "    save()\n"
+                "    time.sleep(0.4)\n"
+                "    state['cleanup_finished'] = True\n"
+                "    save()\n"
+            )
+            parent_script = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('flex_cilium', {str(SCRIPT)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "runner = mod.ExplicitTargetRunner()\n"
+                "try:\n"
+                f"    runner.run_delegated_script([sys.executable, '-c', {child_script!r}], timeout=30, cleanup_grace=5)\n"
+                "except KeyboardInterrupt:\n"
+                "    sys.exit(130)\n"
+            )
+            parent = subprocess.Popen(
+                [sys.executable, "-B", "-c", parent_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if state_file.is_file():
+                        try:
+                            data = json.loads(state_file.read_text(encoding="utf-8"))
+                            if data.get("started"):
+                                break
+                        except ValueError:
+                            pass
+                    time.sleep(0.05)
+                else:
+                    self.fail("child subprocess never signaled readiness")
+
+                # Deliver foreground Ctrl-C to the parent's entire process group.
+                os.killpg(parent.pid, signal.SIGINT)
+                _, stderr = parent.communicate(timeout=10)
+                self.assertEqual(parent.returncode, 130, stderr)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.communicate(timeout=5)
+
+            final_state = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertNotEqual(final_state["child_pgid"], parent.pid)
+            self.assertEqual(final_state["sigint_count"], 1, final_state)
+            self.assertTrue(final_state["cleanup_started"], final_state)
+            self.assertTrue(final_state["cleanup_finished"], final_state)
 
     def test_delegated_escalates_only_after_cleanup_grace_exhausted(self):
         events = []
