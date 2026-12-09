@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,16 +16,21 @@ import tempfile
 import unittest
 from unittest import mock
 
-try:
-    import hermes_yaml as yaml
-except ImportError:
-    import yaml
-
 
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "app/cetirun-chart"
 APPLY_HELPER = CHART / "agents/hermes/bootstrap/hermes-apply-config.py"
 NATIVE_SOURCE = os.environ.get("MEMORY_HERMES_SOURCE")
+if NATIVE_SOURCE and NATIVE_SOURCE not in sys.path:
+    sys.path.insert(0, NATIVE_SOURCE)
+
+try:
+    import hermes_yaml as yaml
+except ImportError:
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
 
 
 def _find_helm() -> str | None:
@@ -100,8 +106,8 @@ def _render_nfs_hermes_chart() -> tuple[str, str]:
             }],
         },
     }
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", encoding="utf-8", delete=False) as handle:
-        yaml.safe_dump(values, handle, sort_keys=False)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as handle:
+        json.dump(values, handle)
         values_path = Path(handle.name)
     try:
         result = subprocess.run(
@@ -112,8 +118,12 @@ def _render_nfs_hermes_chart() -> tuple[str, str]:
             raise RuntimeError(f"helm template failed: {result.stderr}")
     finally:
         values_path.unlink(missing_ok=True)
-    for doc in yaml.safe_load_all(result.stdout):
-        if doc and doc.get("kind") == "ConfigMap":
+    for chunk in result.stdout.split("\n---"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        doc = yaml.safe_load(chunk)
+        if isinstance(doc, dict) and doc.get("kind") == "ConfigMap":
             data = doc.get("data") or {}
             if "hermes-managed.yaml" in data and "hermes-config.yaml" in data:
                 return data["hermes-managed.yaml"], data["hermes-config.yaml"]
@@ -202,12 +212,14 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
 
                 try:
                     # Run CetiRun's real init-home helper with --nfs-home (apply + --check).
+                    apply_env = {**os.environ, "PYTHONPATH": str(self.source)}
                     for extra in (
                         ["--config", str(generated_cfg), "--env", str(secret_env), "--nfs-home"],
                         ["--check", "--nfs-home"],
                     ):
                         result = subprocess.run(
                             [sys.executable, "-B", str(APPLY_HELPER), "--home", str(home), *extra],
+                            env=apply_env,
                             capture_output=True, text=True, check=False,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
