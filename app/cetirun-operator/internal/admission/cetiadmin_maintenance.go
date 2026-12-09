@@ -296,6 +296,11 @@ func cetiAdminMaintenanceIntent(request admission.Request) admission.Response {
 	if decodeJSON(request.OldObject.Raw, &old, false) != nil {
 		return admission.Denied("maintenance requires the current Agent")
 	}
+	if old.DeletionTimestamp != nil && reflect.DeepEqual(next.Spec, old.Spec) {
+		// A deleting Agent cannot be Held, so no Helm write can follow. Its
+		// cleanup still removes annotations and finalizers.
+		return admission.Allowed("deleting Agent keeps its intent")
+	}
 	intent, previous, status := next.Spec.Helm.Maintenance, old.Spec.Helm.Maintenance, old.Status.HelmMaintenance
 	if intent != nil {
 		if !next.Spec.Suspended || protectedCetiAdminTarget(&next) || next.DeletionTimestamp != nil || next.Spec.PlannedMigration != nil ||

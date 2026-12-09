@@ -2172,6 +2172,272 @@ func TestHelmMaintenanceWithdrawalWaitsForWriterIntent(t *testing.T) {
 	}
 }
 
+// The restoration applied the stopped release, but its reply was lost, and the
+// Operator was updated before the next pass: the newer Operator renders other
+// values. The handoff checks the release against its attempt, reaches Released
+// without a second apply, and resumes.
+func TestHelmMaintenanceVerifiesItsAttemptAfterAnOperatorUpdate(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.h.lostReply = true
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	for range 6 {
+		_, _ = f.runMaintenance()
+		if f.h.applies > 0 {
+			break
+		}
+		f.observeStopped()
+	}
+	if status := f.agentCurrent().Status.HelmMaintenance; f.h.applies != 1 || status == nil || status.Reason != "MaintenanceApplyUnconfirmed" {
+		t.Fatalf("the restoration did not apply with a lost reply: applies %d, status %+v", f.h.applies, status)
+	}
+	f.h.lostReply = false
+	// The newer Operator renders the host of the Agent from another domain.
+	f.r.Runtime.DomainSuffix = "updated.example.com"
+	f.reach(api.HelmMaintenancePhaseReleased)
+	if f.h.applies != 1 {
+		t.Fatalf("the Operator applied its release %d times", f.h.applies)
+	}
+	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+	if handled, err := f.runMaintenance(); err != nil || handled {
+		t.Fatalf("the handoff did not resume after the Operator update: handled %v, error %v, status %+v", handled, err, f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
+// A live ConfigMap of a Released handoff no longer matches its release, so a
+// second request stops at its check of that handoff. Withdrawing the second
+// request keeps the record and the startup block of the first one.
+func TestHelmMaintenanceWithdrawalKeepsAnUnverifiedReleasedHandoff(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	config := &corev1.ConfigMap{}
+	for _, ref := range f.target.Resources {
+		if ref.APIVersion == "v1" && ref.Kind == "ConfigMap" {
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, config); err != nil {
+				t.Fatal(err)
+			}
+			if len(config.Data) > 0 {
+				break
+			}
+		}
+	}
+	drifted := false
+	for key := range config.Data {
+		config.Data[key] += "-drift"
+		drifted = true
+		break
+	}
+	if !drifted {
+		t.Fatal("the runtime fixture has no bound ConfigMap with data")
+	}
+	if err := f.kube.Update(f.ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	f.updateAgent(func(a *api.Agent) {
+		a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+	})
+	_, _ = f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenancePreviousReleaseUnconfirmed" {
+		t.Fatalf("the second request did not stop at the check of the first handoff: %+v", status)
+	}
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	for pass := range 3 {
+		handled, _ := f.runMaintenance()
+		_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+		if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenancePreviousReleaseUnconfirmed" ||
+			err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseReleased || !f.marked() {
+			t.Fatalf("pass %d removed the fence of an unverified Released handoff: handled %v, status %+v, record %+v %v", pass, handled, status, record, err)
+		}
+		f.observeStopped()
+	}
+}
+
+// A workload that the Agent does not own requests replicas, and the stop meets
+// it before an owned workload that runs. The withdrawal stops the owned one in
+// the same pass, leaves the foreign one as it is, and keeps the startup block.
+func TestHelmMaintenanceWithdrawalStopsEveryOwnedWorkload(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance.ExpectedRevision = 2 })
+	for range 6 {
+		_, _ = f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceRevisionChanged" {
+			break
+		}
+		f.observeStopped()
+	}
+	namespace := f.target.Namespace.Name
+	template := func(app string) corev1.PodTemplateSpec {
+		return corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": app}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: app, Image: "example.com/" + app + ":1"}}}}
+	}
+	// The stop lists StatefulSets before Deployments.
+	foreign := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: namespace},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foreign"}},
+			Template: template("foreign")}}
+	owned := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "owned", Namespace: namespace,
+		Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+		Annotations: map[string]string{"meta.helm.sh/release-name": helmReleaseName(f.agentName), "meta.helm.sh/release-namespace": namespace}},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "owned"}},
+			Template: template("owned")}}
+	f.seed(foreign)
+	f.seed(owned)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	handled, _ := f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" || !f.marked() {
+		t.Fatalf("the withdrawal did not keep the startup block: handled %v, status %+v", handled, status)
+	}
+	if err := f.kube.Get(f.ctx, client.ObjectKeyFromObject(owned), owned); err != nil || owned.Spec.Replicas == nil || *owned.Spec.Replicas != 0 {
+		t.Fatal("the withdrawal did not stop an owned workload after a foreign one", err)
+	}
+	if err := f.kube.Get(f.ctx, client.ObjectKeyFromObject(foreign), foreign); err != nil || foreign.Spec.Replicas == nil || *foreign.Spec.Replicas != 1 {
+		t.Fatal("the withdrawal scaled a workload that the Agent does not own", err)
+	}
+}
+
+// The request stopped before the Operator recorded it, so no maintenance stop
+// blocked the Agent's Gateway key. The withdrawal blocks the key before it
+// ends, and a Gateway error does not hold up the stop of the workloads.
+func TestHelmMaintenanceWithdrawalBlocksTheGatewayKey(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.r.Runtime.CetiAdmin = nil
+	_, _ = f.runMaintenance()
+	if f.gateway.keys[f.token].Blocked {
+		t.Fatal("the request blocked the key before the Operator recorded it")
+	}
+	// The workload still runs.
+	key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+	workload := &appsv1.StatefulSet{}
+	if err := f.kube.Get(f.ctx, key, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Spec.Replicas = ptr.To[int32](1)
+	if err := f.kube.Update(f.ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+	f.gateway.getErr = errors.New("synthetic Gateway outage")
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	for pass := range 2 {
+		handled, _ := f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
+			t.Fatalf("pass %d ended the withdrawal without blocking the Gateway key: handled %v, status %+v", pass, handled, status)
+		}
+		f.observeStopped()
+	}
+	if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+		t.Fatal("a Gateway error held up the stop of the workload", err)
+	}
+	f.gateway.getErr = nil
+	withdrawn := false
+	for range 4 {
+		f.observeStopped()
+		if handled, err := f.runMaintenance(); err == nil && !handled {
+			withdrawn = true
+			break
+		}
+	}
+	if !withdrawn || !f.gateway.keys[f.token].Blocked {
+		t.Fatalf("the withdrawal did not end with the key blocked: withdrawn %v, status %+v", withdrawn, f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
+// A replica that appeared in Held turned the status to Blocked, and the record
+// of the handoff is then lost while the request is still present. A retry does
+// not record the request again, so that clearing it cannot withdraw the granted
+// handoff without its release.
+func TestHelmMaintenanceKeepsTheGrantOfABlockedHandoffWithoutItsRecord(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	workload := &appsv1.StatefulSet{}
+	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Status = appsv1.StatefulSetStatus{Replicas: 1}
+	if err := f.kube.Status().Update(f.ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Phase != api.HelmMaintenancePhaseBlocked || status.Revision < 1 {
+		t.Fatalf("the replica did not block the handoff with its revision: %+v", status)
+	}
+	object, _, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if err != nil || object == nil {
+		t.Fatal("no record", err)
+	}
+	if err := f.kube.Delete(f.ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cleared := range []bool{false, true} {
+		if cleared {
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		}
+		for pass := range 2 {
+			handled, _ := f.runMaintenance()
+			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceCheckpointLost" ||
+				err != nil || record != nil || !f.marked() || f.h.applies != 0 {
+				t.Fatalf("cleared %v, pass %d: the retry replaced the lost grant: status %+v, record %+v %v", cleared, pass, status, record, err)
+			}
+			f.observeStopped()
+		}
+	}
+}
+
+// An earlier handoff resumed and left its Resumed record. A new request on the
+// running Agent stops before it replaces that record. Clearing the new request
+// withdraws it with the checks of the writers instead of completing the
+// earlier resume.
+func TestHelmMaintenanceWithdrawsARequestAfterAResumedHandoff(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+	if handled, err := f.runMaintenance(); err != nil || handled {
+		t.Fatal("the handoff did not resume", handled, err)
+	}
+	// The ordinary reconciliation runs the Agent again.
+	key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+	workload := &appsv1.StatefulSet{}
+	if err := f.kube.Get(f.ctx, key, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Spec.Replicas = ptr.To[int32](1)
+	if err := f.kube.Update(f.ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+	f.r.Runtime.CetiAdmin = nil
+	f.updateAgent(func(a *api.Agent) {
+		a.Spec.Suspended = true
+		a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+	})
+	_, _ = f.runMaintenance()
+	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.RequestID != "maintenance-request-two" || err != nil || record == nil || !record.Resumed {
+		t.Fatalf("the new request did not stop before it replaced the Resumed record: status %+v, record %+v %v", status, record, err)
+	}
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	handled, _ := f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
+		t.Fatalf("clearing the new request completed the earlier resume while the Agent ran: handled %v, status %+v", handled, status)
+	}
+	if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+		t.Fatal("the withdrawal did not stop the workload", err)
+	}
+	withdrawn := false
+	for range 4 {
+		f.observeStopped()
+		if handled, err := f.runMaintenance(); err == nil && !handled {
+			withdrawn = true
+			break
+		}
+	}
+	if !withdrawn || f.agentCurrent().Status.HelmMaintenance != nil {
+		t.Fatalf("the withdrawal did not end once the workload stopped: %+v", f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
 func TestHelmMaintenanceKeepsAHandoffAcrossAnOperatorUpdate(t *testing.T) {
 	for _, operator := range []string{"current", "earlier"} {
 		t.Run(operator, func(t *testing.T) {

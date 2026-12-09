@@ -292,6 +292,37 @@ func TestOrdinaryDeletionRetainsFinalizerUntilNamespaceGone(t *testing.T) {
 	}
 }
 
+func TestDeletionRetiresTheHelmMaintenanceRecord(t *testing.T) {
+	ctx := context.Background()
+	agent := newCR("retired", cetirunv1alpha1.PhaseReady, nil, 1, 1, "")
+	recordOf := func(uid types.UID) *corev1.ConfigMap {
+		hash := sha256.Sum256([]byte(uid))
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16]), Namespace: "cetirun-system"},
+			Data: map[string]string{"maintenance.json": "{}"}}
+	}
+	// Orphan propagation has already removed the owner reference of the record.
+	own, other := recordOf(agent.UID), recordOf("another-agent-uid")
+	scheme := testScheme()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, own, other).WithStatusSubresource(agent).Build()
+	r := &controller.AgentReconciler{Client: kube, APIReader: kube, Scheme: scheme, HelmClient: &fakeHelmClient{},
+		EventRecorder: record.NewFakeRecorder(20), OperatorNamespace: "cetirun-system"}
+	if err := kube.Delete(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(own), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatal("the deletion of the Agent kept its Helm maintenance record:", err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(other), &corev1.ConfigMap{}); err != nil {
+		t.Fatal("the deletion of the Agent removed the record of another Agent:", err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(agent), agent); !apierrors.IsNotFound(err) {
+		t.Fatal("the deletion did not finish:", err)
+	}
+}
+
 func TestOrdinaryDeletionPreservesNamespaceOfPreviousAgent(t *testing.T) {
 	ctx := context.Background()
 	agent := newCR("recreated", cetirunv1alpha1.PhasePending, nil, 1, 0, "")

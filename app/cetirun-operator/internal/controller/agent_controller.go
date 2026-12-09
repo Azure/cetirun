@@ -295,6 +295,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if allowed, result, err := r.reconcileMigration(ctx, instance, false); !allowed {
 			return result, err
 		}
+		if err := r.retireHelmMaintenance(ctx, instance); err != nil {
+			return ctrl.Result{}, err
+		}
 		recorded, readErr := r.recordedReconciledSandbox(ctx, instance)
 		if readErr == nil && recorded {
 			return r.handleDelete(ctx, instance)
