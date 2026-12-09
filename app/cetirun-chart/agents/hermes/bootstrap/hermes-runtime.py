@@ -182,6 +182,11 @@ def remove_home_overrides() -> None:
             generated = document(CONFIG / "hermes-config.yaml")
             apply.apply_gateway(current, generated)
             apply.apply_database(current, generated)
+            if apply.requests_delete_journal_mode(generated):
+                try:
+                    apply.reconcile_retained_wal_databases(HOME)
+                except apply.RetainedWALError:
+                    raise ValueError("RetainedSQLiteWALDatabase") from None
         apply.reserve_ingress_listeners(current, {})
         dashboard = current.get("dashboard")
         if isinstance(dashboard, dict):

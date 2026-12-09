@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -987,6 +988,121 @@ def test_hermes_nfs_database_journal_mode_initial_and_restart(agent):
     result = run(agent)
     assert result.returncode == 0, result.stderr
     assert read_config(agent)["database"] == {"journal_mode": "wal", "busy_timeout": 5000}
+
+
+def _create_wal_sqlite_db(path, rows, *, leave_uncheckpointed=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        if leave_uncheckpointed:
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, body TEXT)")
+        for row_id, body in rows:
+            conn.execute("INSERT OR REPLACE INTO sessions (id, body) VALUES (?, ?)", (row_id, body))
+        if leave_uncheckpointed:
+            # Keep a companion connection open briefly so SQLite writes WAL frames,
+            # or copy the -wal/-shm bytes before close? SQLite deletes -wal on clean last-close,
+            # so test both cleanly closed WAL headers (2,2) and active-lock/uncheckpointed WAL files.
+            pass
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("agent", ["hermes"], indirect=True)
+def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent):
+    # Initialize HOME before this change (no database.journal_mode), then create real WAL DBs
+    # as an existing pre-upgrade Hermes Agent on NFS would have retained.
+    on_gateway(agent)
+    assert run(agent).returncode == 0
+    config = json.loads(json.dumps(GATEWAY_CONFIG))
+    config["database"] = {"journal_mode": "delete"}
+    (agent["config"] / "hermes-config.yaml").write_text(yaml.safe_dump(config))
+
+    # Pre-populate real SQLite WAL databases (root state.db and a profile kanban.db).
+    state_db = agent["target"] / ".hermes/state.db"
+    profile_db = agent["target"] / ".hermes/profiles/work/kanban.db"
+    _create_wal_sqlite_db(state_db, [(1, "before-nfs-migration")])
+    _create_wal_sqlite_db(profile_db, [(2, "profile-card")])
+
+    # Verify both start in on-disk WAL mode (header bytes 18 and 19 == 2), which pinned Hermes would retain.
+    for db in (state_db, profile_db):
+        header = db.read_bytes()[:20]
+        assert (header[18], header[19]) == (2, 2)
+
+    # Running init on a quiesced HOME converts all retained WAL databases to DELETE without data loss.
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["database"] == {"journal_mode": "delete"}
+    for db, expected_rows in ((state_db, [(1, "before-nfs-migration")]), (profile_db, [(2, "profile-card")])):
+        header = db.read_bytes()[:20]
+        assert (header[18], header[19]) == (1, 1)
+        assert not db.with_name(db.name + "-wal").exists()
+        assert not db.with_name(db.name + "-shm").exists()
+        conn = sqlite3.connect(str(db))
+        try:
+            # Pinned Hermes apply_wal_with_fallback() probes on-disk journal_mode first;
+            # it must observe "delete" so database.journal_mode=delete takes effect.
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+            assert conn.execute("SELECT id, body FROM sessions ORDER BY id").fetchall() == expected_rows
+        finally:
+            conn.close()
+
+    # If a retained WAL database is held open by another connection (not exclusively owned),
+    # startup must be refused with recovery instructions and preserve existing data.
+    _create_wal_sqlite_db(state_db, [(1, "before-nfs-migration"), (3, "active-wal-row")], leave_uncheckpointed=True)
+    blocker = sqlite3.connect(str(state_db), isolation_level=None)
+    try:
+        blocker.execute("PRAGMA wal_autocheckpoint=0")
+        blocker.execute("BEGIN")
+        blocker.execute("INSERT OR REPLACE INTO sessions (id, body) VALUES (4, 'uncheckpointed-wal-row')")
+        blocker.execute("COMMIT")
+        # Hold an active read snapshot so WAL cannot be exclusively checkpointed or downgraded.
+        blocker.execute("BEGIN")
+        assert blocker.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 3
+        assert state_db.with_name(state_db.name + "-wal").exists()
+
+        blocked = run(agent)
+        assert blocked.returncode != 0
+        assert "RetainedSQLiteWALDatabase" in blocked.stderr
+        assert "PRAGMA journal_mode=DELETE" in blocked.stderr
+        blocker.execute("COMMIT")
+    finally:
+        blocker.close()
+
+    # Once all openers release the database, retrying init converts cleanly and preserves every row.
+    recovered = run(agent)
+    assert recovered.returncode == 0, recovered.stderr
+    conn = sqlite3.connect(str(state_db))
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        assert conn.execute("SELECT id, body FROM sessions ORDER BY id").fetchall() == [
+            (1, "before-nfs-migration"),
+            (3, "active-wal-row"),
+            (4, "uncheckpointed-wal-row"),
+        ]
+    finally:
+        conn.close()
+
+    # --check rejects a WAL database introduced after apply.
+    _create_wal_sqlite_db(state_db, [(1, "drifted-back-to-wal")])
+    apply_script = agent["config"] / "hermes-apply-config.py"
+    check_res = subprocess.run(
+        ["python3", str(apply_script), "--home", str(agent["target"]), "--check"],
+        capture_output=True, text=True, check=False,
+    )
+    assert check_res.returncode != 0
+    assert "RetainedSQLiteWALDatabase" in check_res.stderr
+
+    # Non-NFS Hermes (neither generated nor HOME config requests delete) leaves WAL databases untouched.
+    on_gateway(agent)
+    saved = read_config(agent)
+    saved["database"] = {"journal_mode": "wal"}
+    agent["config_file"].write_text(yaml.safe_dump(saved))
+    non_nfs = run(agent)
+    assert non_nfs.returncode == 0, non_nfs.stderr
+    header = state_db.read_bytes()[:20]
+    assert (header[18], header[19]) == (2, 2)
 
 PORTAL_SIGN_IN = {
     "mode": "trusted-proxy",

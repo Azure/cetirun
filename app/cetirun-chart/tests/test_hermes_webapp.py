@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -171,10 +172,36 @@ class WebappRuntimeTests(unittest.TestCase):
         current = yaml.safe_load(path.read_text())
         current["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
         path.write_text(yaml.safe_dump(current))
+        state_db = self.home / "state.db"
+        conn = sqlite3.connect(str(state_db), isolation_level=None)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+            conn.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, body TEXT)")
+            conn.execute("INSERT INTO sessions VALUES (1, 'retained')")
+        finally:
+            conn.close()
         runtime.remove_home_overrides()
         actual = yaml.safe_load(path.read_text())
         self.assertEqual(actual["database"], {"journal_mode": "delete", "busy_timeout": 5000})
         self.assertEqual(actual["preferences"], {"theme": "dark"})
+        verify = sqlite3.connect(str(state_db))
+        try:
+            self.assertEqual(verify.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            self.assertEqual(verify.execute("SELECT id, body FROM sessions").fetchall(), [(1, "retained")])
+        finally:
+            verify.close()
+
+        # When another connection holds a retained WAL database open, restart check refuses startup.
+        conn = sqlite3.connect(str(state_db), isolation_level=None)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+            with self.assertRaisesRegex(ValueError, "^RetainedSQLiteWALDatabase$"):
+                runtime.remove_home_overrides()
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
 
     def test_readiness_requires_live_socket_provider_and_private_persistent_token(self):
         os.environ["API_SERVER_PORT"] = "8080"

@@ -21,10 +21,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 try:
     import hermes_yaml as yaml
@@ -48,6 +50,13 @@ PLATFORM_LIST_ENTRIES = (
 # The CetiRun session log plugin, which logger.enabled turns on, and its files.
 SESSION_LOG_PLUGIN = "cetirun-session-log"
 SESSION_LOG_DIR = Path(".hermes/cetirun-session-log")
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SKIP_DIRS = frozenset({"lazy-packages", "skills", "logs", "cetirun-session-log"})
+SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
+
+
+class RetainedWALError(ValueError):
+    """Raised when a retained SQLite WAL database cannot be safely verified or converted to DELETE."""
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
@@ -190,6 +199,143 @@ def apply_database(config: dict[str, Any], desired: dict[str, Any]) -> dict[str,
     return config
 
 
+def requests_delete_journal_mode(config: dict[str, Any]) -> bool:
+    """Return True when config explicitly requests SQLite DELETE journal mode."""
+    database = config.get("database")
+    raw = database.get("journal_mode") if isinstance(database, dict) else None
+    return isinstance(raw, str) and raw.strip().lower() == "delete"
+
+
+def _wal_recovery_message(hermes_dir: Path, path: Path, detail: str) -> str:
+    try:
+        rel = path.relative_to(hermes_dir).as_posix()
+    except ValueError:
+        rel = path.name
+    return (
+        f"RetainedSQLiteWALDatabase: {rel} ({detail}). "
+        f"Stop all writers to HOME, convert retained WAL databases offline with "
+        f"'sqlite3 {rel} \"PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;\"' "
+        f"on a WAL-capable host or mount, verify no -wal/-shm files remain, and restart the Agent."
+    )
+
+
+def _sqlite_wal_status(hermes_dir: Path, path: Path) -> tuple[bool, bool, bool]:
+    if path.is_symlink():
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "database path is a symlink"))
+    wal_path = path.with_name(path.name + "-wal")
+    shm_path = path.with_name(path.name + "-shm")
+    for sidecar in (wal_path, shm_path):
+        if sidecar.is_symlink():
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"{sidecar.name} is a symlink"))
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(20)
+    except OSError as exc:
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"unreadable file: {type(exc).__name__}")) from exc
+    if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+        return False, False, False
+    header_is_wal = header[18] == 2 or header[19] == 2
+    has_sidecars = wal_path.exists() or shm_path.exists()
+    return True, header_is_wal, has_sidecars
+
+
+def find_retained_wal_databases(hermes_dir: Path) -> list[Path]:
+    """Locate SQLite databases under hermes_dir that still use WAL mode or retain -wal/-shm sidecars."""
+    if not hermes_dir.exists():
+        return []
+    if hermes_dir.is_symlink() or not hermes_dir.is_dir():
+        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
+    retained: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(hermes_dir, followlinks=False):
+        current_dir = Path(dirpath)
+        kept_dirs = []
+        for dirname in sorted(dirnames):
+            if current_dir == hermes_dir and dirname in SQLITE_SKIP_DIRS:
+                continue
+            candidate_dir = current_dir / dirname
+            if candidate_dir.is_symlink():
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            candidate = current_dir / filename
+            if candidate.is_symlink():
+                if candidate.suffix.lower() in SQLITE_EXTENSIONS or filename.endswith(("-wal", "-shm")):
+                    raise RetainedWALError(_wal_recovery_message(hermes_dir, candidate, "database or WAL sidecar is a symlink"))
+                continue
+            if not candidate.is_file():
+                continue
+            if filename.endswith(("-wal", "-shm", "-journal")):
+                continue
+            is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, candidate)
+            if is_sqlite and (header_is_wal or has_sidecars):
+                retained.append(candidate)
+    return retained
+
+
+def convert_wal_database_to_delete(hermes_dir: Path, path: Path) -> None:
+    """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=0.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=0")
+        lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+        if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "could not enter exclusive locking mode"))
+        # Force SQLite to acquire the exclusive OS lock immediately so any concurrent
+        # opener fails fast instead of losing uncheckpointed WAL frames.
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("COMMIT")
+        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if not ckpt or len(ckpt) < 3 or int(ckpt[0]) != 0 or int(ckpt[1]) != int(ckpt[2]):
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "WAL checkpoint did not quiesce all frames"))
+        mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if not mode_row or str(mode_row[0]).strip().lower() != "delete":
+            actual = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else "unknown"
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"journal_mode remained {actual}"))
+        conn.execute("PRAGMA locking_mode=NORMAL")
+        conn.execute("SELECT 1").fetchone()
+    except RetainedWALError:
+        raise
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"exclusive conversion failed: {exc}")) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # Read back both the raw header/sidecars and a fresh read-only PRAGMA probe.
+    is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, path)
+    if not is_sqlite or header_is_wal or has_sidecars:
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "WAL header or sidecar files remain after conversion"))
+    verify_conn: sqlite3.Connection | None = None
+    try:
+        verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
+        verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
+        actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
+        if actual != "delete":
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"verified journal_mode is {actual or 'unknown'}"))
+    except RetainedWALError:
+        raise
+    except sqlite3.Error as exc:
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"post-conversion verification failed: {exc}")) from exc
+    finally:
+        if verify_conn is not None:
+            verify_conn.close()
+
+
+def reconcile_retained_wal_databases(hermes_dir: Path, *, check_only: bool = False) -> list[Path]:
+    """Convert or verify all retained WAL SQLite databases under hermes_dir before Hermes starts."""
+    wal_dbs = find_retained_wal_databases(hermes_dir)
+    if check_only:
+        if wal_dbs:
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, wal_dbs[0], "database is still in WAL mode"))
+        return []
+    for db_path in wal_dbs:
+        convert_wal_database_to_delete(hermes_dir, db_path)
+    return wal_dbs
+
+
 def reserve_ingress_listeners(config: dict[str, Any], env: dict[str, str]) -> None:
     """Keep only the Pod's listener settings authoritative, not HOME overrides."""
     # The native loader merges all three YAML spellings over gateway.json.
@@ -283,6 +429,8 @@ def main() -> int:
         if args.check or args.listeners_only:
             if not config_path.is_file() or not env_path.is_file():
                 raise ValueError("required configuration is missing")
+            if args.check and requests_delete_journal_mode(existing_config):
+                reconcile_retained_wal_databases(root / ".hermes", check_only=True)
             if args.ingress_mtls:
                 config, env = copy.deepcopy(existing_config), dict(existing_env)
                 reserve_ingress_listeners(config, env)
@@ -309,6 +457,8 @@ def main() -> int:
         reconcile_platform_lists(existing_config, generated, desired_config, root)
         desired_config = apply_gateway(desired_config, generated)
         desired_config = apply_database(desired_config, generated)
+        if requests_delete_journal_mode(desired_config):
+            reconcile_retained_wal_databases(root / ".hermes")
         answer_shared_metrics(existing_config, desired_config)
         for key, value in generated_env.items():
             if value or key not in existing_env:
@@ -327,6 +477,10 @@ def main() -> int:
             replace_file(legacy_path, json.dumps(legacy, indent=2) + "\n")
         remove_session_log(root, generated)
         return 0
+    except RetainedWALError as exc:
+        # Recovery guidance contains only the sanitized relative database path, never credentials.
+        print(f"[agent-init] {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, yaml.YAMLError):
         # Parser diagnostics can contain credential values. Do not echo them.
         print("[agent-init] HermesConfigApplyFailed: preserving unapplied files", file=sys.stderr)
