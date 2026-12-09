@@ -58,6 +58,12 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 	if err := inputs.SkillsMode.ValidateIdentity(inputs.Skills); err != nil {
 		return err
 	}
+	if !attempt.resolution.Capabilities.SkillsStorageSupported() && inputs.SkillsMode != sandboxworkload.SkillsModeEmpty {
+		if len(inputs.PublicationSources) != 0 {
+			return fmt.Errorf("%w: Sandbox pool does not support retained skills storage; use a skills-capable pool or explicit handoff", sandboxworkload.ErrStorageTransitionRequired)
+		}
+		return fmt.Errorf("%w: Sandbox pool does not support skills storage, but this Agent requires a skills PVC", sandboxpolicy.ErrUnsupportedControl)
+	}
 	if inputs.SkillsMode == sandboxworkload.SkillsModeEmpty &&
 		(!config.NativeExecution || config.bootstrap == nil || len(inputs.PublicationSources) != 0 ||
 			sandboxSkillsMode(config.NativeExecution, agent, attempt.team) != inputs.SkillsMode) {
@@ -109,6 +115,12 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 	storage := attempt.configuration.StorageClasses[storageClass.Name]
 	if storage.UID != storageClass.UID || storage.Provisioner != storageClass.Provisioner || !storageClass.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("Sandbox StorageClass approval changed")
+	}
+	if attempt.resolution.Sandbox.Pool != "" {
+		lookup, _, _ := attempt.configuration.Lookup(attempt.resolution.Sandbox.Type, attempt.resolution.Sandbox.Pool)
+		if !slices.Contains(lookup.AllowedHomeStorageClasses, storageClass.Name) {
+			return fmt.Errorf("Sandbox StorageClass is not allowed for the selected pool")
+		}
 	}
 	attempt.input = sandboxworkload.Input{
 		Reconciled: attempt.reconciled, Suspended: attempt.reconciled && agent.Spec.Suspended,
@@ -357,7 +369,7 @@ func (r *AgentReconciler) publishSandboxExpectation(ctx context.Context, attempt
 			APIVersion: object.GetAPIVersion(), Kind: object.GetKind(), Namespace: object.GetNamespace(), Name: object.GetName(),
 		})
 	}
-	for _, grant := range attempt.configuration.Platforms[attempt.resolution.Sandbox.Type].Grants {
+	for _, grant := range attempt.platform().Grants {
 		if grant.PolicyUID == attempt.resolution.Binding.AgentPolicyUID {
 			candidates = append(candidates, sandboxworkload.SourceReference{
 				APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole", Name: grant.RoleRef.Name,

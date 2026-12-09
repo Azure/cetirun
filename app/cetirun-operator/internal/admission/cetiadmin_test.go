@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,27 +32,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
-
-func TestCetiAdminIstioManifestRecognitionDoesNotPermitWrites(t *testing.T) {
-	for _, kind := range []string{"AuthorizationPolicy", "PeerAuthentication"} {
-		original := unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "security.istio.io/v1", "kind": kind,
-			"metadata": map[string]any{"name": "runtime-security", "namespace": "target", "uid": "security-uid"},
-			"spec":     map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "synthetic-runtime"}}},
-		}}
-		if !cetiadmin.SupportedManifestKind("security.istio.io", kind) {
-			t.Fatal("runtime security metadata must be recognized")
-		}
-		if safeMaintenanceObject(original, original) {
-			t.Fatal("read-only Istio security kind gained a direct Helm update")
-		}
-		changed := original.DeepCopy()
-		changed.Object["spec"] = map[string]any{"selector": map[string]any{}}
-		if safeMaintenanceObject(*changed, original) {
-			t.Fatal("Helm maintenance changed a security selector")
-		}
-	}
-}
 
 type cetiAdminFixture struct {
 	guard          *CetiAdminHandler
@@ -134,8 +112,13 @@ func adminRequest(t *testing.T, operation admissionv1.Operation, group, kind, re
 		Resource: metav1.GroupVersionResource{Group: group, Version: version, Resource: resourceName}, Kind: metav1.GroupVersionKind{Group: group, Version: version, Kind: kind}, UserInfo: user}}
 	if object != nil {
 		request.Name, request.Namespace = object.GetName(), object.GetNamespace()
-		copy := object.DeepCopyObject()
+		copy := object.DeepCopyObject().(client.Object)
 		copy.GetObjectKind().SetGroupVersionKind(schema.GroupVersionKind{Group: group, Version: version, Kind: kind})
+		if operation == admissionv1.Create && copy.GetUID() == "" {
+			// The API server sets these before validating admission sees a create.
+			copy.SetUID("api-server-assigned-uid")
+			copy.SetCreationTimestamp(metav1.Now())
+		}
 		request.Object.Raw = adminJSON(t, copy)
 	}
 	if old != nil {
@@ -185,7 +168,7 @@ func TestCetiAdminNamespaceBootstrapKeepsSelectorOperatorOwned(t *testing.T) {
 	}
 }
 
-func TestCetiAdminRollbackRestoresIntentWithoutStartingPods(t *testing.T) {
+func TestCetiAdminHeldLeavesWorkloadsToTheOperator(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	f.updateTarget(t, func(a *api.Agent) {
 		a.Spec.Suspended = true
@@ -203,13 +186,8 @@ func TestCetiAdminRollbackRestoresIntentWithoutStartingPods(t *testing.T) {
 	next.Spec.Replicas = ptr.To(int32(1))
 	next.Spec.Template.Spec.Containers[0].Image = "registry.example.com/hermes:old"
 	request := adminRequest(t, admissionv1.Update, "apps", "StatefulSet", "statefulsets", next, old, f.actor)
-	if response := f.guard.Validate(context.Background(), request); !response.Allowed {
-		t.Fatalf("native rollback intent denied: %v", response.Result)
-	}
-	next.Spec.Template.Spec.ServiceAccountName = "privileged"
-	request = adminRequest(t, admissionv1.Update, "apps", "StatefulSet", "statefulsets", next, old, f.actor)
-	if f.guard.Validate(context.Background(), request).Allowed {
-		t.Fatal("Helm rollback changed workload identity")
+	if response := f.guard.Validate(context.Background(), request); response.Allowed || !strings.Contains(response.Result.Message, "the Operator writes the release") {
+		t.Fatalf("CetiAdmin restored workload intent in Held: %v", response.Result)
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: old.Name + "-0", Namespace: old.Namespace}}
 	request = adminRequest(t, admissionv1.Create, "", "Pod", "pods", pod, nil, authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:statefulset-controller"})
@@ -579,6 +557,182 @@ func TestCetiAdminProtectsMaintenanceCheckpointAndExecBinding(t *testing.T) {
 	}
 }
 
+func TestCetiAdminMaintenanceRecordGoesWithItsAgent(t *testing.T) {
+	collector := authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:generic-garbage-collector", Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+	for _, test := range []struct {
+		name    string
+		change  func(context.Context, cetiAdminFixture) error
+		ownerOf types.UID
+		want    bool
+	}{
+		{"Agent exists", nil, "", false},
+		{"record of another Agent UID", func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }, "other-uid", false},
+		{"Agent being deleted", func(ctx context.Context, f cetiAdminFixture) error {
+			current := &api.Agent{}
+			if err := f.kube.Get(ctx, client.ObjectKeyFromObject(f.target), current); err != nil {
+				return err
+			}
+			current.Finalizers = []string{"cetirun.microsoft.com/finalizer"}
+			if err := f.kube.Update(ctx, current); err != nil {
+				return err
+			}
+			return f.kube.Delete(ctx, current)
+		}, "", true},
+		{"Agent gone", func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }, "", true},
+		{"Agent replaced", func(ctx context.Context, f cetiAdminFixture) error {
+			if err := f.kube.Delete(ctx, f.target); err != nil {
+				return err
+			}
+			return f.kube.Create(ctx, &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: f.target.Name, UID: "replacement-uid"}, Spec: f.target.Spec})
+		}, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			ctx := context.Background()
+			uid := f.target.UID
+			if test.ownerOf != "" {
+				uid = test.ownerOf
+			}
+			hash := sha256.Sum256([]byte(uid))
+			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16]), Namespace: f.source.Namespace, UID: "record-uid", ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Agent", Name: f.target.Name, UID: f.target.UID, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)}}},
+				Data: map[string]string{"maintenance.json": "{}"}}
+			if test.change != nil {
+				if err := test.change(ctx, f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			response := f.guard.Validate(ctx, adminRequest(t, admissionv1.Delete, "", "ConfigMap", "configmaps", nil, record, collector))
+			if response.Allowed != test.want {
+				t.Fatalf("delete allowed=%v: %v", response.Allowed, response.Result)
+			}
+			if !test.want && !strings.Contains(response.Result.Message, "Helm maintenance records") {
+				t.Fatalf("denial does not name the maintenance record: %v", response.Result.Message)
+			}
+			next := record.DeepCopy()
+			next.Data["maintenance.json"] = `{"version":1}`
+			if f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "ConfigMap", "configmaps", next, record, collector)).Allowed {
+				t.Fatal("a record update by another identity was allowed")
+			}
+			if !f.guard.Validate(ctx, adminRequest(t, admissionv1.Delete, "", "ConfigMap", "configmaps", nil, record, authenticationv1.UserInfo{Username: testController})).Allowed {
+				t.Fatal("the operator could not delete its record")
+			}
+		})
+	}
+}
+
+func TestCetiAdminMaintenanceRecordReleasedFromADeletion(t *testing.T) {
+	collector := authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:generic-garbage-collector", Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+	deleting := func(ctx context.Context, f cetiAdminFixture) error {
+		current := &api.Agent{}
+		if err := f.kube.Get(ctx, client.ObjectKeyFromObject(f.target), current); err != nil {
+			return err
+		}
+		current.Finalizers = []string{metav1.FinalizerOrphanDependents}
+		if err := f.kube.Update(ctx, current); err != nil {
+			return err
+		}
+		return f.kube.Delete(ctx, current)
+	}
+	gone := func(ctx context.Context, f cetiAdminFixture) error { return f.kube.Delete(ctx, f.target) }
+	states := []struct {
+		name  string
+		setup func(context.Context, cetiAdminFixture) error
+	}{{"Agent live", nil}, {"Agent being deleted", deleting}, {"Agent gone", gone}}
+	inDeletion := func(old, next *corev1.ConfigMap, finalizer string) {
+		now := metav1.Now()
+		old.DeletionTimestamp, next.DeletionTimestamp = &now, &now
+		old.Finalizers, next.Finalizers = []string{finalizer}, nil
+	}
+	for _, test := range []struct {
+		name   string
+		change func(old, next *corev1.ConfigMap)
+		want   [3]bool
+	}{
+		{"remove the Agent reference", func(_, next *corev1.ConfigMap) { next.OwnerReferences = nil }, [3]bool{false, true, true}},
+		{"remove the reference and change the record", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences, next.Data["maintenance.json"] = nil, `{"version":1}`
+		}, [3]bool{}},
+		{"remove the reference and change a label", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences, next.Labels = nil, map[string]string{"example.com/changed": "true"}
+		}, [3]bool{}},
+		{"add a reference", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences = append(next.OwnerReferences, metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid"})
+		}, [3]bool{}},
+		{"replace the Agent reference", func(_, next *corev1.ConfigMap) {
+			next.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid"}}
+		}, [3]bool{}},
+		{"remove the finalizer of a record in foreground deletion", func(old, next *corev1.ConfigMap) {
+			inDeletion(old, next, metav1.FinalizerDeleteDependents)
+		}, [3]bool{true, true, true}},
+		{"remove the finalizer of a record in orphan deletion", func(old, next *corev1.ConfigMap) {
+			inDeletion(old, next, metav1.FinalizerOrphanDependents)
+		}, [3]bool{true, true, true}},
+		{"remove another finalizer", func(old, next *corev1.ConfigMap) { inDeletion(old, next, "example.com/keep") }, [3]bool{}},
+		{"remove a finalizer of a record that is not being deleted", func(old, next *corev1.ConfigMap) {
+			old.Finalizers, next.Finalizers = []string{metav1.FinalizerDeleteDependents}, nil
+		}, [3]bool{}},
+		{"change nothing", func(*corev1.ConfigMap, *corev1.ConfigMap) {}, [3]bool{}},
+	} {
+		for i, state := range states {
+			t.Run(test.name+"/"+state.name, func(t *testing.T) {
+				f := newCetiAdminFixture(t)
+				ctx := context.Background()
+				hash := sha256.Sum256([]byte(f.target.UID))
+				old := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16]), Namespace: f.source.Namespace, UID: "record-uid", ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Agent", Name: f.target.Name, UID: f.target.UID, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)}}},
+					Data: map[string]string{"maintenance.json": "{}"}}
+				next := old.DeepCopy()
+				test.change(old, next)
+				if state.setup != nil {
+					if err := state.setup(ctx, f); err != nil {
+						t.Fatal(err)
+					}
+				}
+				response := f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "ConfigMap", "configmaps", next, old, collector))
+				if response.Allowed != test.want[i] {
+					t.Fatalf("update allowed=%v: %v", response.Allowed, response.Result)
+				}
+			})
+		}
+	}
+}
+
+func TestCetiAdminMaintenanceLetsADeletingAgentFinish(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	old := f.target.DeepCopy()
+	old.Finalizers = []string{"cetirun.microsoft.com/finalizer"}
+	old.Annotations = map[string]string{registryauth.ExecAdminBindingAnnotation: "{}"}
+	old.Spec.Suspended = true
+	old.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-123456", ExpectedRevision: 6}
+	old.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: old.Spec.Helm.Maintenance.RequestID, ObservedGeneration: old.Generation,
+		Phase: api.HelmMaintenancePhaseBlocked, Reason: "MaintenanceWriterUnconfirmed"}
+	for _, deleting := range []bool{false, true} {
+		if deleting {
+			old.DeletionTimestamp = ptr.To(metav1.Now())
+		}
+		for _, test := range []struct {
+			name   string
+			change func(*api.Agent)
+			want   bool
+		}{
+			{"remove finalizer", func(a *api.Agent) { a.Finalizers = nil }, true},
+			{"revoke exec binding", func(a *api.Agent) { a.Annotations = nil }, true},
+			{"change intent", func(a *api.Agent) { a.Spec.Model = "other" }, false},
+			{"end maintenance and resume", func(a *api.Agent) { a.Spec.Helm.Maintenance, a.Spec.Suspended = nil, false }, false},
+		} {
+			t.Run(fmt.Sprintf("deleting=%t/%s", deleting, test.name), func(t *testing.T) {
+				next := old.DeepCopy()
+				test.change(next)
+				response := cetiAdminMaintenanceIntent(adminRequest(t, admissionv1.Update, api.GroupVersion.Group, "Agent", "agents", next, old, authenticationv1.UserInfo{Username: testController}))
+				if response.Allowed != test.want {
+					t.Fatalf("allowed=%v: %v", response.Allowed, response.Result)
+				}
+			})
+		}
+	}
+}
+
 func TestCetiAdminNativeAuthFields(t *testing.T) {
 	for _, runtimeType := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeOpenClaw} {
 		for _, corruption := range []string{"", "model key", "identity", "wrong marker", "Hermes env", "unchanged key"} {
@@ -723,101 +877,83 @@ func maintenanceSecret(t *testing.T, agent *api.Agent, revision int64, status st
 	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("sh.helm.release.v1.%s.v%d", agent.Status.HelmReleaseName, revision), Namespace: agent.Status.Namespace, UID: types.UID(fmt.Sprintf("revision-%d", revision)), ResourceVersion: "1", Labels: map[string]string{"name": agent.Status.HelmReleaseName, "owner": "helm", "version": fmt.Sprint(revision), "status": status}}, Type: "helm.sh/release.v1", Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString(buf.Bytes()))}}
 }
 
-func TestCetiAdminHelmRevisionPreservesTrustedHistory(t *testing.T) {
+func TestCetiAdminHeldWritesOnlyRepairTheHeldRevision(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	ctx := context.Background()
 	f.updateTarget(t, func(agent *api.Agent) {
 		agent.Spec.Suspended = true
-		agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-history-one", ExpectedRevision: 2}
+		agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-repair-only", ExpectedRevision: 2}
 		agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: agent.Spec.Helm.Maintenance.RequestID, Revision: 2, ObservedGeneration: agent.Generation, Phase: api.HelmMaintenancePhaseHeld}
 	})
-	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "runtime-config", Namespace: f.target.Status.Namespace, UID: "runtime-config-uid"}}
-	if err := f.kube.Create(ctx, config); err != nil {
-		t.Fatal(err)
-	}
+	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "runtime-config", Namespace: f.target.Status.Namespace, UID: "runtime-config-uid", ResourceVersion: "1"}}
 	f.heldMaintenance(t, []cetiadmin.ManagedResource{{APIVersion: "v1", Kind: "ConfigMap", ObjectIdentity: cetiadmin.ObjectIdentity{Name: config.Name, Namespace: config.Namespace, UID: config.UID}}})
-	historical := func(payload map[string]any) {
-		payload["chart"] = map[string]any{"metadata": map[string]any{"name": "runtime", "version": "1.0.0"}}
-		payload["hooks"] = []any{map[string]any{"name": "retained-hook", "manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: retained-hook\n", "events": []any{"post-install"}}}
-	}
-	previous := maintenanceSecret(t, f.target, 1, "deployed", historical)
-	newer := func(payload map[string]any) {
-		historical(payload)
-		payload["chart"].(map[string]any)["metadata"].(map[string]any)["version"] = "2.0.0"
-	}
-	latest := maintenanceSecret(t, f.target, 2, "failed", newer, func(payload map[string]any) {
-		payload["hooks"].([]any)[0].(map[string]any)["last_run"] = map[string]any{"phase": "Succeeded", "started_at": "2026-01-01T00:00:00Z"}
-	})
-	for _, object := range []client.Object{previous, latest} {
-		object.SetResourceVersion("")
-		if err := f.kube.Create(ctx, object); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, change := range []string{"rollback", "new-hooks", "case-alias", "duplicate-fields", "new-chart", "new-config", "new-manifest", "future-source"} {
-		t.Run(change, func(t *testing.T) {
-			next := maintenanceSecret(t, f.target, 3, "pending-rollback", historical, func(payload map[string]any) {
-				payload["info"].(map[string]any)["description"] = "Rollback to 1"
-				switch change {
-				case "new-hooks":
-					payload["hooks"].([]any)[0].(map[string]any)["events"] = []any{"pre-delete"}
-				case "case-alias":
-					payload["Hooks"] = []any{}
-				case "duplicate-fields":
-					payload["chart"] = json.RawMessage(`{"metadata":{"annotations":{"extra":"different"}},"metadata":{"name":"runtime","version":"1.0.0"}}`)
-				case "new-chart":
-					payload["chart"] = map[string]any{"metadata": map[string]any{"name": "other", "version": "1.0.0"}}
-				case "new-config":
-					payload["config"] = map[string]any{"retained": "different"}
-				case "new-manifest":
-					payload["manifest"] = payload["manifest"].(string) + "data:\n  extra: changed\n"
-				case "future-source":
-					payload["info"].(map[string]any)["description"] = "Rollback to 3"
-				}
-			})
-			next.UID, next.ResourceVersion = "", ""
-			request := adminRequest(t, admissionv1.Create, "", "Secret", "secrets", next, nil, f.actor)
-			if result := f.guard.Validate(ctx, request); result.Allowed != (change == "rollback") {
-				t.Fatalf("history %s: %v", change, result.Result)
+	changed := config.DeepCopy()
+	changed.Data = map[string]string{"setting": "changed"}
+	deployed, pending := maintenanceSecret(t, f.target, 1, "deployed"), maintenanceSecret(t, f.target, 2, "pending-upgrade")
+	next := maintenanceSecret(t, f.target, 3, "pending-rollback")
+	next.UID, next.ResourceVersion = "", ""
+	labeled := maintenanceSecret(t, f.target, 2, "failed")
+	labeled.Labels["cetirun.microsoft.com/completed-helm-revision"] = "2"
+	for _, test := range []struct {
+		name           string
+		operation      admissionv1.Operation
+		kind, resource string
+		next, old      client.Object
+		allowed        bool
+	}{
+		{"mark the held pending revision failed", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "failed"), pending, true},
+		{"mark it deployed", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "deployed"), pending, false},
+		{"change its values", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "failed", func(payload map[string]any) {
+			payload["config"] = map[string]any{"retained": "different"}
+		}), pending, false},
+		{"change its description", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 2, "failed", func(payload map[string]any) {
+			payload["info"].(map[string]any)["description"] = "different"
+		}), pending, false},
+		{"change its labels", admissionv1.Update, "Secret", "secrets", labeled, pending, false},
+		{"mark the held revision failed when it is not pending", admissionv1.Update, "Secret", "secrets",
+			maintenanceSecret(t, f.target, 2, "failed"), maintenanceSecret(t, f.target, 2, "deployed"), false},
+		{"mark another pending revision failed", admissionv1.Update, "Secret", "secrets",
+			maintenanceSecret(t, f.target, 3, "failed"), maintenanceSecret(t, f.target, 3, "pending-upgrade"), false},
+		{"supersede an older revision", admissionv1.Update, "Secret", "secrets", maintenanceSecret(t, f.target, 1, "superseded"), deployed, false},
+		{"create the next revision", admissionv1.Create, "Secret", "secrets", next, nil, false},
+		{"update a bound runtime object", admissionv1.Update, "ConfigMap", "configmaps", changed, config, false},
+		{"delete a revision", admissionv1.Delete, "Secret", "secrets", nil, pending, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := adminRequest(t, test.operation, "", test.kind, test.resource, test.next, test.old, f.actor)
+			if result := f.guard.Validate(ctx, request); result.Allowed != test.allowed {
+				t.Fatalf("allowed=%v: %v", result.Allowed, result.Result)
 			}
 		})
-	}
-	next := maintenanceSecret(t, f.target, 1, "superseded", historical)
-	next.ResourceVersion = previous.ResourceVersion
-	request := adminRequest(t, admissionv1.Update, "", "Secret", "secrets", next, previous, f.actor)
-	if result := f.guard.Validate(ctx, request); !result.Allowed {
-		t.Fatalf("native rollback could not supersede its older deployed revision: %v", result.Result)
-	}
-	next = maintenanceSecret(t, f.target, 3, "pending-upgrade", newer)
-	next.UID, next.ResourceVersion = "", ""
-	request = adminRequest(t, admissionv1.Create, "", "Secret", "secrets", next, nil, f.actor)
-	if result := f.guard.Validate(ctx, request); !result.Allowed {
-		t.Fatalf("unchanged no-hooks reapplication was rejected after a previous hook run: %v", result.Result)
 	}
 }
 
 func TestCetiAdminHelmRevisionRepair(t *testing.T) {
-	f := newCetiAdminFixture(t)
-	f.updateTarget(t, func(agent *api.Agent) {
-		agent.Spec.Suspended = true
-		agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-123456", ExpectedRevision: 1}
-		agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", ObservedGeneration: agent.Generation, Revision: 1, Phase: api.HelmMaintenancePhaseHeld}
-	})
-	f.heldMaintenance(t, nil)
-	agent := f.target
-	old, next := maintenanceSecret(t, agent, 1, "pending-install"), maintenanceSecret(t, agent, 1, "failed")
-	request := adminRequest(t, admissionv1.Update, "", "Secret", "secrets", next, old, f.actor)
-	if result := f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity); !result.Allowed {
-		t.Fatal(result.Result)
-	}
-	next.Labels["status"] = "deployed"
-	request.Object.Raw = adminJSON(t, next)
-	if f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity).Allowed {
-		t.Fatal("label/payload disagreement accepted")
-	}
-	agent.Status.HelmMaintenance.ObservedGeneration--
-	request.Object.Raw = adminJSON(t, maintenanceSecret(t, agent, 1, "failed"))
-	if f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity).Allowed {
-		t.Fatal("stale maintenance accepted")
+	for _, status := range pendingRevisionStatuses {
+		t.Run(status, func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			f.updateTarget(t, func(agent *api.Agent) {
+				agent.Spec.Suspended = true
+				agent.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-123456", ExpectedRevision: 1}
+				agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", ObservedGeneration: agent.Generation, Revision: 1, Phase: api.HelmMaintenancePhaseHeld}
+			})
+			f.heldMaintenance(t, nil)
+			agent := f.target
+			old, next := maintenanceSecret(t, agent, 1, status), maintenanceSecret(t, agent, 1, "failed")
+			request := adminRequest(t, admissionv1.Update, "", "Secret", "secrets", next, old, f.actor)
+			if result := f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity); !result.Allowed {
+				t.Fatal(result.Result)
+			}
+			next.Labels["status"] = "deployed"
+			request.Object.Raw = adminJSON(t, next)
+			if f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity).Allowed {
+				t.Fatal("label/payload disagreement accepted")
+			}
+			agent.Status.HelmMaintenance.ObservedGeneration--
+			request.Object.Raw = adminJSON(t, maintenanceSecret(t, agent, 1, "failed"))
+			if f.guard.cetiAdminHelmWrite(context.Background(), request, agent, f.targetIdentity).Allowed {
+				t.Fatal("stale maintenance accepted")
+			}
+		})
 	}
 }

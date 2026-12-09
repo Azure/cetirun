@@ -323,3 +323,68 @@ it("deletes the version selected for confirmation even if the list refreshes", a
   await user.click(await screen.findByRole("button", { name: "Delete", exact: true }));
   await waitFor(() => expect(api.deleteSandbox).toHaveBeenCalledExactlyOnceWith(box));
 });
+
+it.each([
+  { name: "with compatible default registration", defaultContainerModes: ["ReadWriteOncePod"] as api.SandboxHomeAccessMode[] },
+  { name: "without default registration for its type", defaultContainerModes: undefined },
+])("preserves an existing named pool when editing only CPU request ($name)", async ({ defaultContainerModes }) => {
+  const flexBox: api.SandboxDTO = {
+    ...box,
+    name: "flex-box",
+    type: "container",
+    pool: "flex-site-a",
+    storage: { ...box.storage, home: { ...box.storage.home, storageClassName: "nfs-site-a", accessMode: "ReadWriteOncePod" } },
+  };
+  vi.mocked(api.getSandbox).mockResolvedValue(flexBox);
+  vi.mocked(api.getSandboxStorageOptions).mockResolvedValue({
+    storageClasses: [
+      { name: "example-csi", provisioner: "csi.example.com", allowVolumeExpansion: true },
+      { name: "nfs-site-a", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+    ],
+    defaultStorageClassName: "example-csi",
+    homeAccessModes: defaultContainerModes
+      ? { kata: ["ReadWriteOncePod"], container: defaultContainerModes }
+      : { kata: ["ReadWriteOncePod"] },
+    pools: [{
+      name: "flex-site-a",
+      type: "container",
+      allowedHomeStorageClasses: ["nfs-site-a"],
+      homeAccessModes: ["ReadWriteOncePod"],
+      skillsStorage: false,
+      allowedTeams: ["team-a"],
+    }],
+  });
+  const user = userEvent.setup(); renderPage("/admin/sandboxes/flex-box/edit");
+  const poolInput = await screen.findByRole("textbox", { name: "Pool" });
+  expect(poolInput).toHaveValue("flex-site-a");
+  expect(poolInput).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Runtime" })).toBeDisabled();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "HOME StorageClass" })).toHaveValue("nfs-site-a"));
+  expect(screen.queryByRole("option", { name: /example-csi/ })).not.toBeInTheDocument();
+  const cpuRequest = screen.getByRole("textbox", { name: "Agent cpu request" });
+  await user.clear(cpuRequest);
+  await user.type(cpuRequest, "500m");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(api.updateSandbox).toHaveBeenCalledExactlyOnceWith("flex-box", expect.objectContaining({
+    type: "container",
+    pool: "flex-site-a",
+    uid: flexBox.uid,
+    resourceVersion: flexBox.resourceVersion,
+    resources: {
+      ...flexBox.resources,
+      agent: {
+        ...flexBox.resources.agent,
+        requests: { ...flexBox.resources.agent.requests, cpu: "500m" },
+      },
+    },
+    storage: flexBox.storage,
+  })));
+});
+
+it("blocks saving a named Sandbox when its pool is not registered", async () => {
+  vi.mocked(api.getSandbox).mockResolvedValue({ ...box, type: "container", pool: "missing-pool" });
+  vi.mocked(api.getSandboxStorageOptions).mockResolvedValue({ ...storageOptions, pools: [] });
+  renderPage("/admin/sandboxes/example/edit");
+  expect(await screen.findByText(/missing-pool pool is not registered/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});

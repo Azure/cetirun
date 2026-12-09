@@ -288,3 +288,159 @@ func TestScopedTeamChangeRecoversCommittedWriteWithLostReply(t *testing.T) {
 		t.Fatal("recovery resubmitted a committed Team change:", err)
 	}
 }
+
+func TestTeamAndSandboxChangesSerializeConflictingSkillsAndPoolEdits(t *testing.T) {
+	ctx := context.Background()
+	newPair := func(t *testing.T, initialSkills []string) (Store, client.WithWatch, *api.Team, *api.Sandbox, *api.Sandbox) {
+		t.Helper()
+		store, storage, team := teamChangeFixture(t)
+		if len(initialSkills) > 0 {
+			team.Spec.Skills = initialSkills
+			if err := storage.Update(ctx, team); err != nil {
+				t.Fatal(err)
+			}
+		}
+		box := &api.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox", UID: "sandbox-uid"},
+			Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "skills-pool"},
+		}
+		unrelated := &api.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-box", UID: "other-box-uid"},
+			Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "skills-pool"},
+		}
+		for _, obj := range []client.Object{box, unrelated} {
+			if err := storage.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return store, storage, team, box, unrelated
+	}
+
+	t.Run("Sandbox pool move blocks concurrent Team skill addition and vice versa", func(t *testing.T) {
+		store, _, team, box, unrelated := newPair(t, nil)
+		movedBox := box.DeepCopy()
+		movedBox.Spec.Pool = "empty-pool"
+		if _, err := store.AcquireConfigurationChange(ctx, box, movedBox); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AuthorizeSandboxDependency(ctx, box.Name); !errors.Is(err, ErrConflict) {
+			t.Fatalf("AuthorizeSandboxDependency during effective Sandbox change = %v, want ErrConflict", err)
+		}
+		if err := store.AuthorizeSandboxDependency(ctx, unrelated.Name); err != nil {
+			t.Fatalf("AuthorizeSandboxDependency for unrelated Sandbox = %v, want nil", err)
+		}
+		teamAddSkills := team.DeepCopy()
+		teamAddSkills.Spec.Skills = []string{"pdf-tools"}
+		if _, err := store.AcquireConfigurationChange(ctx, team, teamAddSkills); !errors.Is(err, ErrConflict) {
+			t.Fatalf("Team skill addition overlapped active Sandbox pool change: %v", err)
+		}
+		teamAddStorage := team.DeepCopy()
+		teamAddStorage.Spec.SkillStorage = &api.SkillStorageSpec{ResourceGroup: "rg", StorageAccount: "acct", ContainerName: "skills"}
+		if _, err := store.AcquireConfigurationChange(ctx, team, teamAddStorage); !errors.Is(err, ErrConflict) {
+			t.Fatalf("Team skillStorage update overlapped active Sandbox pool change: %v", err)
+		}
+
+		// Reverse order: Team adding skills blocks moving its referenced Sandbox, but not an unrelated Sandbox.
+		store, _, team, box, unrelated = newPair(t, nil)
+		teamAddSkills = team.DeepCopy()
+		teamAddSkills.Spec.Skills = []string{"pdf-tools"}
+		if _, err := store.AcquireConfigurationChange(ctx, team, teamAddSkills); err != nil {
+			t.Fatal(err)
+		}
+		movedBox = box.DeepCopy()
+		movedBox.Spec.Pool = "empty-pool"
+		if _, err := store.AcquireConfigurationChange(ctx, box, movedBox); !errors.Is(err, ErrConflict) {
+			t.Fatalf("Sandbox pool move overlapped active Team skill addition: %v", err)
+		}
+		movedOther := unrelated.DeepCopy()
+		movedOther.Spec.Pool = "empty-pool"
+		if _, err := store.AcquireConfigurationChange(ctx, unrelated, movedOther); err != nil {
+			t.Fatalf("unrelated Sandbox pool move was blocked by Team skill addition: %v", err)
+		}
+	})
+
+	t.Run("clearing Team skills stays allowed during an active Sandbox pool change", func(t *testing.T) {
+		store, _, team, box, _ := newPair(t, []string{"pdf-tools"})
+		movedBox := box.DeepCopy()
+		movedBox.Spec.Pool = "empty-pool"
+		if _, err := store.AcquireConfigurationChange(ctx, box, movedBox); err != nil {
+			t.Fatal(err)
+		}
+		clearedTeam := team.DeepCopy()
+		clearedTeam.Spec.Skills = nil
+		clearedTeam.Spec.SkillStorage = nil
+		ticket, err := store.AcquireConfigurationChange(ctx, team, clearedTeam)
+		if err != nil {
+			t.Fatalf("clearing Team skills was blocked during active Sandbox change: %v", err)
+		}
+		if ticket.Change.Team == nil || !ticket.Change.Team.EmptySkills {
+			t.Fatalf("expected EmptySkills=true on skills-clearing Team ticket: %+v", ticket.Change.Team)
+		}
+	})
+
+	t.Run("metadata-only Sandbox update does not block Team skill edits or Agent overrides", func(t *testing.T) {
+		store, _, team, box, _ := newPair(t, nil)
+		metaBox := box.DeepCopy()
+		metaBox.Annotations = map[string]string{"example.com/note": "metadata-only"}
+		if _, err := store.AcquireConfigurationChange(ctx, box, metaBox); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AuthorizeSandboxDependency(ctx, box.Name); err != nil {
+			t.Fatalf("metadata-only Sandbox update blocked AuthorizeSandboxDependency: %v", err)
+		}
+		teamAddSkills := team.DeepCopy()
+		teamAddSkills.Spec.Skills = []string{"pdf-tools"}
+		if _, err := store.AcquireConfigurationChange(ctx, team, teamAddSkills); err != nil {
+			t.Fatalf("metadata-only Sandbox update blocked Team skill edit: %v", err)
+		}
+	})
+
+	t.Run("concurrent Team skill edit and Sandbox pool move have one CAS winner", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		store, storage, team, box, _ := newPair(t, nil)
+		teamAfter := team.DeepCopy()
+		teamAfter.Spec.Skills = []string{"pdf-tools"}
+		boxAfter := box.DeepCopy()
+		boxAfter.Spec.Pool = "empty-pool"
+
+		var writes atomic.Int32
+		barrier := make(chan struct{})
+		store.Client = interceptor.NewClient(storage, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+				switch writes.Add(1) {
+				case 1:
+					select {
+					case <-barrier:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				case 2:
+					close(barrier)
+				}
+				return c.Update(ctx, object, opts...)
+			},
+		})
+		results := make(chan error, 2)
+		var group sync.WaitGroup
+		group.Go(func() {
+			_, err := store.AcquireConfigurationChange(ctx, team, teamAfter)
+			results <- err
+		})
+		group.Go(func() {
+			_, err := store.AcquireConfigurationChange(ctx, box, boxAfter)
+			results <- err
+		})
+		group.Wait()
+		close(results)
+		successes := 0
+		for err := range results {
+			if err == nil {
+				successes++
+			}
+		}
+		if successes != 1 || writes.Load() != 2 {
+			t.Fatalf("overlapping Team skill edit and Sandbox pool move had %d winners across %d writes", successes, writes.Load())
+		}
+	})
+}

@@ -244,6 +244,22 @@ func aiGatewayTeamID(team string) string {
 	return aiGatewayTeamPrefix + team
 }
 
+// aiGatewayUserID is the Gateway user of the Agent's key: the owner's tenant
+// and object IDs. An unbound Agent has no proven user identity, so its
+// accounting stays separate until an administrator binds the owner; records
+// are never merged by alias or display name.
+func aiGatewayUserID(instance *cetirunv1alpha1.Agent) (string, error) {
+	tenant := instance.Annotations[cetirunv1alpha1.AnnotationOwnerTenantID]
+	object := instance.Annotations[cetirunv1alpha1.AnnotationOwnerObjectID]
+	if tenant == "" && object == "" {
+		return "agent:" + string(instance.UID), nil
+	}
+	if !canonicalUUID.MatchString(tenant) || !canonicalUUID.MatchString(object) {
+		return "", fmt.Errorf("Agent owner tenant and object IDs must both be UUIDs")
+	}
+	return strings.ToLower(tenant + "/" + object), nil
+}
+
 // aiGatewayAccessGroups are the groups the Agent's key is granted: the shared
 // models unless the owner turned them off, and the Agent's own Copilot models.
 func (r *AgentReconciler) aiGatewayAccessGroups(instance *cetirunv1alpha1.Agent, copilot bool) []string {
@@ -618,16 +634,9 @@ func (c *aiGatewayOwnerCache) mark(key string, now time.Time) {
 func (r *AgentReconciler) ensureAIGatewayOwner(ctx context.Context, client aiGatewayKeyClient, instance *cetirunv1alpha1.Agent, force bool) (string, string, error) {
 	now := time.Now()
 	teamID := aiGatewayTeamID(instance.Spec.Team)
-	// An unbound Agent has no proven user identity. Keep its accounting separate
-	// until an administrator binds the owner; never merge records by display name.
-	userID := "agent:" + string(instance.UID)
-	tenant := instance.Annotations[cetirunv1alpha1.AnnotationOwnerTenantID]
-	object := instance.Annotations[cetirunv1alpha1.AnnotationOwnerObjectID]
-	if tenant != "" || object != "" {
-		if !canonicalUUID.MatchString(tenant) || !canonicalUUID.MatchString(object) {
-			return "", "", fmt.Errorf("Agent owner tenant and object IDs must both be UUIDs")
-		}
-		userID = strings.ToLower(tenant + "/" + object)
+	userID, err := aiGatewayUserID(instance)
+	if err != nil {
+		return "", "", err
 	}
 	if teamID != "" && (force || !r.aiGatewayOwners.fresh("team:"+teamID, now)) {
 		if err := client.EnsureTeam(ctx, teamID, instance.Spec.Team, map[string]string{"cetirun_team": instance.Spec.Team}); err != nil {

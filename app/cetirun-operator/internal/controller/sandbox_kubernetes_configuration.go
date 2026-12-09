@@ -16,6 +16,8 @@ const (
 
 type SandboxPlatformConfiguration = sandboxplatform.Configuration
 
+type SandboxPoolConfiguration = sandboxplatform.PoolConfiguration
+
 type KubernetesSandboxConfigurationSource = sandboxplatform.KubernetesSource
 
 // SandboxPlatformRegistration returns the ConfigMap of the platform

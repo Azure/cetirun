@@ -194,7 +194,7 @@ func (r *AgentReconciler) prepareSandboxHeld(ctx context.Context, requested *api
 	if err := r.sandboxPreparationInput(ctx, attempt); err != nil {
 		return err
 	}
-	platform := attempt.configuration.Platforms[attempt.resolution.Sandbox.Type]
+	platform := attempt.platform()
 	selected := attempt.selectedPolicy()
 	if err := sandboxpolicy.VerifyPolicyGrants(ctx, r.APIReader, selected, platform.Grants); err != nil {
 		return err
@@ -354,9 +354,10 @@ func (r *AgentReconciler) resolveSandboxInputs(ctx context.Context, requested *a
 		resources.AgentPolicies[name] = object
 		sources = append(sources, sandboxSource(object, api.GroupVersion.String(), "AgentPolicy"))
 	}
+	registry := snapshot.Registry()
 	resolution, err := sandbox.Resolve(sandbox.ResolveInput{
 		NativeExecution: config.NativeExecution,
-		Agent:           agent, Team: team, Resources: resources, Registrations: snapshot.Registrations, AuthorizedBinding: authorized,
+		Agent:           agent, Team: team, Resources: resources, Registrations: registry.Types, Pools: registry.Pools, AuthorizedBinding: authorized,
 	})
 	if err != nil {
 		return nil, err
@@ -386,6 +387,11 @@ func (a *sandboxPreparationAttempt) selectedPolicy() *api.AgentPolicy {
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: a.resolution.Binding.AgentPolicyUID},
 		Spec:       a.resolution.AgentPolicy,
 	}
+}
+
+func (a *sandboxPreparationAttempt) platform() sandboxpolicy.Platform {
+	platform, _ := a.configuration.PlatformFor(a.resolution.Sandbox.Type, a.resolution.Sandbox.Pool)
+	return platform
 }
 
 func (r *AgentReconciler) sandboxPreparationGuard(attempt *sandboxPreparationAttempt, desired []sandboxpolicy.BindingReference) func(context.Context) error {
@@ -459,7 +465,7 @@ func (r *AgentReconciler) sandboxPreparationGuard(attempt *sandboxPreparationAtt
 			return err
 		}
 		if err := sandboxpolicy.VerifyPolicyGrants(ctx, r.APIReader, attempt.selectedPolicy(),
-			attempt.configuration.Platforms[attempt.resolution.Sandbox.Type].Grants); err != nil {
+			attempt.platform().Grants); err != nil {
 			return err
 		}
 		if err := r.sandboxGrantJournal().RefreshBindingIntents(ctx, agent.Name, agent.UID, desired); err != nil {

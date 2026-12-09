@@ -135,6 +135,31 @@ type Change struct {
 type TeamChange struct {
 	Before w.TeamInputs `json:"before"`
 	After  w.TeamInputs `json:"after"`
+	// EmptySkills marks a Team update that keeps AgentPolicyRef and SandboxRefs
+	// unchanged and leaves both spec.skills and spec.skillStorage empty, so
+	// clearing skills stays allowed while a referenced Sandbox is changing.
+	EmptySkills bool `json:"emptySkills,omitempty"`
+}
+
+func newTeamChange(before, after *api.Team) (*TeamChange, error) {
+	oldInputs, err := w.ExecutionTeamInputs(before)
+	if err != nil {
+		return nil, err
+	}
+	newInputs, err := w.ExecutionTeamInputs(after)
+	if err != nil {
+		return nil, err
+	}
+	if err := oldInputs.Validate(); err != nil {
+		return nil, err
+	}
+	if err := newInputs.Validate(); err != nil {
+		return nil, err
+	}
+	emptySkills := before.Spec.AgentPolicyRef == after.Spec.AgentPolicyRef &&
+		slices.Equal(before.Spec.SandboxRefs, after.Spec.SandboxRefs) &&
+		len(after.Spec.Skills) == 0 && after.Spec.SkillStorage == nil
+	return &TeamChange{Before: oldInputs, After: newInputs, EmptySkills: emptySkills}, nil
 }
 
 type Ticket struct {
@@ -248,11 +273,7 @@ func (s Store) AcquireTeamChange(ctx context.Context, before, after *api.Team) (
 		before.ResourceVersion != after.ResourceVersion || before.ResourceVersion == "" {
 		return ChangeTicket{}, fmt.Errorf("%w: exact before and proposed Team identities are required", ErrUnavailable)
 	}
-	oldInputs, err := w.ExecutionTeamInputs(before)
-	if err != nil {
-		return ChangeTicket{}, err
-	}
-	newInputs, err := w.ExecutionTeamInputs(after)
+	scope, err := newTeamChange(before, after)
 	if err != nil {
 		return ChangeTicket{}, err
 	}
@@ -269,7 +290,6 @@ func (s Store) AcquireTeamChange(ctx context.Context, before, after *api.Team) (
 	}
 	reference := w.SourceReference{APIVersion: api.GroupVersion.String(), Kind: "Team",
 		Name: before.Name, UID: before.UID, ResourceVersion: before.ResourceVersion}
-	scope := &TeamChange{Before: oldInputs, After: newInputs}
 	object, state, err := s.read(ctx)
 	if err != nil {
 		return ChangeTicket{}, err
@@ -320,6 +340,8 @@ func (s Store) acquireChange(ctx context.Context, before w.SourceReference, desi
 			return ChangeTicket{}, ErrConflict
 		}
 	}
+	candidate := Change{Before: before, DesiredDigest: desiredDigest, BeforeContentDigest: beforeContentDigest,
+		Team: team, UnchangedDigest: unchangedDigest, DeletionContentDigest: deletionContentDigest}
 	for _, existing := range state.Changes {
 		if sourceKey(existing.Before) == sourceKey(before) {
 			if existing.Before == before && existing.DesiredDigest == desiredDigest && existing.BeforeContentDigest == beforeContentDigest &&
@@ -327,6 +349,9 @@ func (s Store) acquireChange(ctx context.Context, before w.SourceReference, desi
 				equality.Semantic.DeepEqual(existing.Team, team) {
 				return ChangeTicket{object.UID, cloneChange(existing)}, nil
 			}
+			return ChangeTicket{}, ErrConflict
+		}
+		if changesConflict(existing, candidate) {
 			return ChangeTicket{}, ErrConflict
 		}
 	}
@@ -372,6 +397,30 @@ func (s Store) Check(ctx context.Context, ticket Ticket) error {
 		}
 	}
 	return ErrConflict
+}
+
+// AuthorizeSandboxDependency verifies that no effective change or deletion is
+// currently reserved for the named Sandbox. Admission uses this read-only check
+// to make concurrent Agent skillOverrides.add writes and governed Team creation
+// retry against the committed Sandbox state, without blocking skill clearing.
+func (s Store) AuthorizeSandboxDependency(ctx context.Context, sandboxName string) error {
+	if len(validation.IsDNS1123Subdomain(sandboxName)) != 0 {
+		return fmt.Errorf("%w: valid Sandbox name is required", ErrUnavailable)
+	}
+	_, state, err := s.read(ctx)
+	if err != nil {
+		return err
+	}
+	for _, change := range state.Changes {
+		if change.Before.APIVersion == api.GroupVersion.String() &&
+			change.Before.Kind == "Sandbox" &&
+			change.Before.Namespace == "" &&
+			change.Before.Name == sandboxName &&
+			(change.UnchangedDigest == "" || change.DeletionContentDigest != "") {
+			return ErrConflict
+		}
+	}
+	return ctx.Err()
 }
 
 func (s Store) CheckChange(ctx context.Context, ticket ChangeTicket) error {
@@ -620,7 +669,7 @@ func validateRecord(state record) error {
 		}
 	}
 	keys := map[string]bool{}
-	for _, change := range state.Changes {
+	for i, change := range state.Changes {
 		key := sourceKey(change.Before)
 		if !literal(change.ID, 128) || ids[change.ID] || !validSource(change.Before) ||
 			!digest(change.DesiredDigest) || (change.BeforeContentDigest != "" && !digest(change.BeforeContentDigest)) || keys[key] ||
@@ -633,6 +682,11 @@ func validateRecord(state record) error {
 				change.Before.Namespace != "" || !digest(change.BeforeContentDigest) ||
 				change.BeforeContentDigest == change.DesiredDigest || change.Team.Before.Validate() != nil || change.Team.After.Validate() != nil {
 				return fmt.Errorf("%w: invalid scoped Team change", ErrUnavailable)
+			}
+		}
+		for _, other := range state.Changes[:i] {
+			if changesConflict(other, change) {
+				return fmt.Errorf("%w: conflicting configuration changes overlap", ErrUnavailable)
 			}
 		}
 		if change.UnchangedDigest != "" &&
@@ -851,9 +905,50 @@ func cloneExecution(execution Execution) Execution {
 
 func cloneChange(change Change) Change {
 	if change.Team != nil {
-		change.Team = &TeamChange{Before: change.Team.Before.DeepCopy(), After: change.Team.After.DeepCopy()}
+		change.Team = &TeamChange{
+			Before:      change.Team.Before.DeepCopy(),
+			After:       change.Team.After.DeepCopy(),
+			EmptySkills: change.Team.EmptySkills,
+		}
 	}
 	return change
+}
+
+func changesConflict(a, b Change) bool {
+	if sourceKey(a.Before) == sourceKey(b.Before) {
+		return true
+	}
+	return teamSandboxChangeConflict(a, b) || teamSandboxChangeConflict(b, a)
+}
+
+func teamSandboxChangeConflict(teamChange, sandboxChange Change) bool {
+	if teamChange.Before.APIVersion != api.GroupVersion.String() || teamChange.Before.Kind != "Team" ||
+		teamChange.Before.Namespace != "" ||
+		sandboxChange.Before.APIVersion != api.GroupVersion.String() || sandboxChange.Before.Kind != "Sandbox" ||
+		sandboxChange.Before.Namespace != "" {
+		return false
+	}
+	// A metadata-only Sandbox update preserves spec.pool, storage, type and resources.
+	if sandboxChange.UnchangedDigest != "" && sandboxChange.DeletionContentDigest == "" {
+		return false
+	}
+	// Deleting a Team cannot add skills or bind a new Sandbox.
+	if teamChange.DeletionContentDigest != "" {
+		return false
+	}
+	// Legacy-governance transitions have no narrowed Sandbox list.
+	if teamChange.Team == nil {
+		return true
+	}
+	// Clearing skills/skillStorage without changing policy or SandboxRefs stays allowed.
+	if teamChange.Team.EmptySkills &&
+		teamChange.Team.Before.Policy == teamChange.Team.After.Policy &&
+		slices.Equal(teamChange.Team.Before.Sandboxes, teamChange.Team.After.Sandboxes) {
+		return false
+	}
+	box := sandboxChange.Before.Name
+	return slices.Contains(teamChange.Team.Before.Sandboxes, box) ||
+		slices.Contains(teamChange.Team.After.Sandboxes, box)
 }
 
 func changeAffects(intent Intent, change Change) bool {

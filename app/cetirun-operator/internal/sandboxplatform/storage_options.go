@@ -28,11 +28,23 @@ type StorageOption struct {
 	AllowVolumeExpansion bool
 }
 
+// PoolStorageOption describes one available named pool's HOME storage and
+// skills capabilities from the approved platform configuration.
+type PoolStorageOption struct {
+	Name                      string
+	Type                      api.SandboxType
+	AllowedHomeStorageClasses []string
+	HomeAccessModes           []corev1.PersistentVolumeAccessMode
+	SkillsStorage             bool
+	AllowedTeams              []string
+}
+
 // StorageOptions is the current approved HOME storage inventory and the HOME
-// modes declared by available Sandbox runtime registrations.
+// modes declared by available Sandbox runtime registrations and named pools.
 type StorageOptions struct {
 	StorageClasses  []StorageOption
 	HomeAccessModes map[api.SandboxType][]corev1.PersistentVolumeAccessMode
+	Pools           []PoolStorageOption
 }
 
 // StorageOptions reads the selected platform configuration without discovering
@@ -72,6 +84,7 @@ func (s *KubernetesSource) StorageOptions(ctx context.Context) (StorageOptions, 
 			Name: name, Provisioner: storageClass.Provisioner, AllowVolumeExpansion: storageClass.AllowVolumeExpansion != nil && *storageClass.AllowVolumeExpansion,
 		})
 	}
+	options.Pools = poolStorageOptionsFromConfiguration(document, current)
 	// Repeat the direct reads for each returned option so a result cannot combine
 	// a previously observed identity with a replacement made during this capture.
 	for _, option := range options.StorageClasses {
@@ -112,4 +125,38 @@ func storageOptionsFromConfiguration(document Configuration) StorageOptions {
 		options.HomeAccessModes[kind] = modes
 	}
 	return options
+}
+
+func poolStorageOptionsFromConfiguration(document Configuration, current map[string]storagev1.StorageClass) []PoolStorageOption {
+	if len(document.Pools) == 0 {
+		return nil
+	}
+	pools := make([]PoolStorageOption, 0, len(document.Pools))
+	for _, name := range slices.Sorted(maps.Keys(document.Pools)) {
+		entry := document.Pools[name]
+		if !entry.Registration.Available {
+			continue
+		}
+		allowed := make([]string, 0, len(entry.AllowedHomeStorageClasses))
+		for _, storageClass := range entry.AllowedHomeStorageClasses {
+			if _, live := current[storageClass]; live {
+				allowed = append(allowed, storageClass)
+			}
+		}
+		modes := make([]corev1.PersistentVolumeAccessMode, 0, len(entry.Registration.Capabilities.HomeAccessModes))
+		for _, mode := range entry.Registration.Capabilities.HomeAccessModes {
+			if mode == corev1.ReadWriteOnce || mode == corev1.ReadWriteOncePod {
+				modes = append(modes, mode)
+			}
+		}
+		pools = append(pools, PoolStorageOption{
+			Name:                      name,
+			Type:                      entry.Type,
+			AllowedHomeStorageClasses: allowed,
+			HomeAccessModes:           modes,
+			SkillsStorage:             entry.Registration.Capabilities.SkillsStorageSupported(),
+			AllowedTeams:              slices.Clone(entry.AllowedTeams),
+		})
+	}
+	return pools
 }

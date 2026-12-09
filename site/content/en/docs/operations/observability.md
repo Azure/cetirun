@@ -72,7 +72,7 @@ The chart uses three databases. Grant each one separately.
 | Database | Tables | Content |
 |---|---|---|
 | `CetiRunLogs` | `Platform`, `Gateway`, `Ingress`, `Telemetry`, `Kubelet`, `Containerd` | Logs of the platform namespaces, the AI Gateway, the ingress gateway, and the telemetry program; the node journal of the kubelet and containerd |
-| `CetiRunMetrics` | One table for each metric | Kubelet, kube-state-metrics, AI Gateway (LiteLLM), CetiRun operator and admission, ADX-Mon |
+| `CetiRunMetrics` | One table for each metric | Kubelet, kube-state-metrics, AI Gateway (LiteLLM), CetiRun operator and admission, ADX-Mon, and a Cilium agent with ADX-Mon annotations |
 | `CetiRunAgents` | `AgentLogs`, `CopilotProxy` | Output of every container of the Agent Pods, Custom terminals and GitHub Copilot proxies |
 
 Agent output contains conversation content. The session logger of the agent
@@ -146,7 +146,19 @@ It uses its own identity, and ADX-Mon has no access to this database. With
 [Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer).
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
-Agent Pods come first, so an Agent's output never reaches the platform tables.
+Agent Pods come first, so an Agent's output does not reach the platform tables.
+When `logs.agents.enabled` is `false`, these routes stay first without a
+destination, and the collector reads nothing from Agent Pods.
+
+The Agent routes recognize an Agent Pod by the label
+`app.kubernetes.io/name: cetirun`, and a Custom terminal or a GitHub Copilot
+proxy by its own name. A standalone Agent release that `nameOverride` renames
+does not have this label. The routes of the platform namespaces and of the
+ingress namespace collect every Pod of their namespace that no earlier route
+selects. They copy the output of such a release, conversations included, into
+the `Platform` or `Ingress` table, also when `logs.agents.enabled` is `false`.
+Keep these releases out of the platform namespaces and the ingress namespace.
+
 By default, the chart does not collect the logs of Pods in `kube-system` and in
 the namespaces that it does not list. The kubelet metrics, kube-state-metrics,
 and Warning events cover all namespaces.
@@ -182,6 +194,52 @@ agent wrote most of them. When the route starts, the collector also reads what
 the current log file of each `kube-system` container already holds. On that
 cluster, these were about 470,000 lines and 100 MB from the two days before,
 and they reached ADX within two minutes.
+
+To collect the logs of only some Pods of a namespace, select the Pods by their
+labels in `logs.platformPods`. Each entry has a namespace and labels. It selects
+the Pods of that namespace that have all these labels, and their logs go to the
+`Platform` table. For example, these entries select the Cilium agent, the Cilium
+operator, and the controller and node Pods of csi-driver-nfs in `kube-system`:
+
+```yaml
+platform:
+  values:
+    cetirun-observability:
+      logs:
+        platformPods:
+          - namespace: kube-system
+            labels:
+              k8s-app: cilium
+          - namespace: kube-system
+            labels:
+              io.cilium/app: operator
+          - namespace: kube-system
+            labels:
+              app: csi-nfs-controller
+          - namespace: kube-system
+            labels:
+              app: csi-nfs-node
+```
+
+AKS and the Cilium Helm chart give the Cilium agent and operator the same
+labels. To see the labels of the Pods, run
+`kubectl get pods -n kube-system --show-labels`.
+
+Each entry needs at least one label that Agent Pods do not have. An Agent of
+the agent chart can have any `app.kubernetes.io/name`, so the chart refuses an
+entry whose labels are all of these kinds:
+
+- Labels under `app.kubernetes.io/`, `helm.sh/`, or `topology.kubernetes.io/`.
+- Labels of CetiRun, Azure workload identity, or Istio.
+- Labels that Kubernetes adds to the Pods of a StatefulSet.
+
+Such an entry could select the Pods of an Agent, whose output holds
+conversation content.
+
+The routes of Agents, of the ingress gateway, and of the platform namespaces
+come first. A Pod that one of them selects keeps that route. As with a
+namespace, the collector also reads what the current log file of each selected
+container already holds when the route starts.
 
 ADX-Mon also reads `adx-mon/` annotations on a Pod. An Agent's values cannot
 set Pod annotations that start with `adx-mon/`. The operator refuses them for
@@ -241,6 +299,34 @@ ContainerFsUsageBytes
 The chart leaves out the network metrics of the kubelet. They repeat every
 interface of the node for each Pod on the host network, and the node reports
 the interface of every Pod.
+
+The chart also keeps five health metrics of the Cilium agent:
+`cilium_drop_count_total`, `cilium_endpoint_state`,
+`cilium_unreachable_nodes`, `cilium_unreachable_health_endpoints`, and
+`cilium_controllers_failing`. The collector scrapes only the Pods that have the
+annotation `adx-mon/scrape: "true"`. The Cilium that AKS manages for Azure CNI
+powered by Cilium does not have it, so its metrics are not collected. When you
+install Cilium with its Helm chart, for example on AKS Flex nodes, set these
+values of the Cilium chart:
+
+```yaml
+prometheus:
+  enabled: true
+podAnnotations:
+  adx-mon/scrape: "true"
+  adx-mon/port: "9962"
+```
+
+The agent then serves its metrics on port 9962 of each node, and the collector
+of the node scrapes them. For example, the nodes whose agent cannot reach other
+nodes:
+
+```kusto
+CiliumUnreachableNodes
+| where Timestamp > ago(10m)
+| summarize arg_max(Timestamp, Value) by Cluster, Host
+| where Value > 0
+```
 
 ## Attribution
 

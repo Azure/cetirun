@@ -372,7 +372,7 @@ func (h *Handler) reconciledHoldRelease(ctx context.Context, request admission.R
 	if failure := handler.validateReconciledKubernetesGrants(ctx, record, false); failure != nil {
 		return rejectPod(ctx, request, failure), true
 	}
-	if _, err := h.platformRegistrations(ctx); err != nil {
+	if _, err := h.platformRegistry(ctx); err != nil {
 		return dependencyError(ctx, err), true
 	}
 	return admission.Allowed("current common reconciliation can release its metadata-only hold"), true

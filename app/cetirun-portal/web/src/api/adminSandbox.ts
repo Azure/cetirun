@@ -7,6 +7,7 @@ import { adminResponseError } from "./adminError";
 export type SandboxResources = Record<"cpu" | "memory" | "ephemeral-storage", string>;
 export interface SandboxSpec {
   type: "kata" | "gvisor" | "container";
+  pool?: string;
   resources: Record<"agent" | "helpers", { requests: SandboxResources; limits: SandboxResources }>;
   storage: {
     home: { storageClassName: string; size: string; accessMode: "ReadWriteOncePod" | "ReadWriteOnce" };
@@ -36,10 +37,19 @@ export interface SandboxStorageClassOption {
   provisioner: string;
   allowVolumeExpansion: boolean;
 }
+export interface SandboxPoolOption {
+  name: string;
+  type: SandboxSpec["type"];
+  allowedHomeStorageClasses: string[];
+  homeAccessModes: SandboxHomeAccessMode[];
+  skillsStorage: boolean;
+  allowedTeams?: string[];
+}
 export interface SandboxStorageOptions {
   storageClasses: SandboxStorageClassOption[];
   defaultStorageClassName: string;
   homeAccessModes: Partial<Record<SandboxSpec["type"], SandboxHomeAccessMode[]>>;
+  pools?: SandboxPoolOption[];
 }
 
 async function request(path: string, method = "GET", body?: unknown): Promise<Response> {
