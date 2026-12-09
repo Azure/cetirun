@@ -4273,6 +4273,17 @@ class GuardTest(unittest.TestCase):
                 finally:
                     setattr(self.module, rule, judged)
         self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that judges the reasoning of a turn only where the deployment declares levels or says that its model
+        # reasons, and leaves it for a model that does not reason and says nothing of it.
+        judged = self.module.strip_refused_reasoning
+        self.module.strip_refused_reasoning = lambda request, deployment, responses=False, mapped=True: (
+            judged(request, deployment, responses, mapped)
+            if self.module.declares_levels(deployment) or self.module.declares_reasoning(deployment) else [])
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.strip_refused_reasoning = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
         # Sixth review of #729: nor a guard that judges the reasoning of a turn by LiteLLM's mapper of the Responses
         # API, which a turn does not go through: it removed the reasoning that the deployment's declared levels take.
         judged = self.module.strip_refused_reasoning
@@ -4319,11 +4330,11 @@ class GuardTest(unittest.TestCase):
         finally:
             self.module.declares_reasoning = declares
         self.assertIs(self.module.exercise_websocket_turns(), True)
-        # Nor one that keeps it only by such a model_info, not by the declared levels.
+        # Nor one that keeps it only by such a model_info where no levels are declared, not by the declared levels.
         declaration = self.module.declaration_takes_effort
         self.module.declaration_takes_effort = lambda kwargs, deployment, responses=False, mapped=True: (
-            self.module.declares_reasoning(deployment) if responses and not mapped
-            else declaration(kwargs, deployment, responses, mapped))
+            self.module.declares_reasoning(deployment) and not self.module.declares_levels(deployment)
+            if responses and not mapped else declaration(kwargs, deployment, responses, mapped))
         try:
             with self.assertLogs(LOGGER, "WARNING"):
                 self.assertIs(self.module.exercise_websocket_turns(), False)
