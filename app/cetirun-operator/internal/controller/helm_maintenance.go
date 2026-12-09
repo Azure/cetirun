@@ -109,6 +109,9 @@ type helmMaintenanceRecord struct {
 	ReleasedGeneration int64                       `json:"releasedGeneration,omitempty"`
 	Resumed            bool                        `json:"resumed,omitempty"`
 	Restoration        *helmMaintenanceRestoration `json:"restoration,omitempty"`
+	// ResumeGeneration is the generation of the resume that the Operator
+	// acknowledged with the Released status of this handoff.
+	ResumeGeneration int64 `json:"resumeGeneration,omitempty"`
 }
 
 // This inventory records observed absence in one pending-install manifest. UID
@@ -545,11 +548,25 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 	if err != nil {
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointUnavailable", err)
 	}
-	// A resumed handoff completes once its markers are gone. A later request
-	// that was blocked before it replaced the record is withdrawn below instead,
-	// with the checks of the writers.
+	// The Operator acknowledges a resume when it first sees it with the
+	// Released status of this handoff. A check of the resume that fails then
+	// blocks the status, and the same resume still retries its checks.
+	if status := current.Status.HelmMaintenance; record != nil && record.Phase == api.HelmMaintenancePhaseReleased && !record.Resumed &&
+		!current.Spec.Suspended && current.Spec.Helm.Maintenance == nil && record.ReleasedGeneration > 0 &&
+		current.Generation == record.ReleasedGeneration+1 && record.ResumeGeneration != current.Generation && status != nil &&
+		status.RequestID == record.Request.RequestID && status.Phase == api.HelmMaintenancePhaseReleased && status.ObservedGeneration == record.ReleasedGeneration {
+		record.ResumeGeneration = current.Generation
+		if err := r.saveMaintenance(ctx, current, object, record); err != nil {
+			// The Released status stays, so that the next pass acknowledges it.
+			return ctrl.Result{}, true, err
+		}
+	}
+	// A resumed handoff completes once its markers are gone, at the generation
+	// of the resume that it acknowledged. A later request that was blocked
+	// before it replaced the record, also one that reuses its ID, is withdrawn
+	// below instead, with the checks of the writers.
 	if status := current.Status.HelmMaintenance; record != nil && record.Resumed && current.Spec.Helm.Maintenance == nil &&
-		(status == nil || status.RequestID == record.Request.RequestID) {
+		current.Generation == record.ReleasedGeneration+1 && (status == nil || status.RequestID == record.Request.RequestID) {
 		namespace := &corev1.Namespace{}
 		if err := r.customReader().Get(ctx, client.ObjectKey{Name: record.Target.Namespace.Name}, namespace); err != nil {
 			return r.maintenanceBlocked(ctx, current, record.Request, "MaintenanceNamespaceUnavailable", err)
@@ -566,10 +583,13 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			// The status shows a granted handoff whose record is gone. Only the
 			// record can restore its release, so the startup block stays.
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointLost", nil)
-		case record == nil || record.Phase == api.HelmMaintenancePhaseRequested ||
-			(record.Phase == api.HelmMaintenancePhaseReleased && status != nil && status.RequestID != record.Request.RequestID):
+		case record == nil || record.Phase == api.HelmMaintenancePhaseRequested || maintenanceLaterRequest(current, record) ||
+			(record.Phase == api.HelmMaintenancePhaseHeld && status != nil && status.RequestID == record.Request.RequestID && !maintenanceGranted(status)):
 			// The Operator saves the record before it grants Held, and only it
-			// deletes a record, so a request without one was never granted.
+			// deletes a record, so a request without one was never granted. A
+			// Held record whose grant the status never showed, because the
+			// Operator stopped before it published Held, gave CetiAdmin no write
+			// either: admission requires the published Held status.
 			return r.withdrawHelmMaintenance(ctx, agent, current, object, record, request)
 		}
 	}
@@ -754,6 +774,16 @@ func maintenanceGranted(status *api.HelmMaintenanceStatus) bool {
 		status.Phase == api.HelmMaintenancePhaseReleased || status.Revision > 0)
 }
 
+// maintenanceLaterRequest reports a status of a request that came after the
+// Released handoff of the record: one of another ID, or, after the resume of
+// that handoff, one at a later generation than the resume, which may reuse
+// the ID once the completed resume cleared the status.
+func maintenanceLaterRequest(agent *api.Agent, record *helmMaintenanceRecord) bool {
+	status := agent.Status.HelmMaintenance
+	return record != nil && record.Phase == api.HelmMaintenancePhaseReleased && status != nil &&
+		(status.RequestID != record.Request.RequestID || (record.Resumed && agent.Generation != record.ReleasedGeneration+1))
+}
+
 // maintenanceReleaseVerified checks a Released handoff that has not resumed:
 // its release is still the deployed revision that it applied, with the values
 // that it submitted, and the live objects still match that release.
@@ -790,8 +820,9 @@ func (r *AgentReconciler) completeHelmMaintenance(ctx context.Context, agent, cu
 }
 
 // withdrawHelmMaintenance ends a request that never reached Held: the Operator
-// has no record of it, its record is still Requested, or the record is that of
-// an earlier Released handoff. CetiAdmin never had Helm write access for it, so
+// has no record of it, its record is still Requested or Held without a grant
+// that its status showed, or the record is that of an earlier Released
+// handoff. CetiAdmin never had Helm write access for it, so
 // there is nothing to restore. Once the prior Helm writer of the release has
 // finished and the Agent's workloads are stopped, the Operator removes its
 // startup markers and its record, and the Agent stays suspended until a normal
@@ -809,6 +840,15 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 	}
 	if record != nil && !identityMatches(record.Target.Namespace, namespace) {
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceNamespaceUnavailable", nil)
+	}
+	// Without a record, the namespace must still belong to this Agent before
+	// the withdrawal changes anything, as the ordinary reconciliation requires
+	// of it: a namespace that was created again under the same name may hold
+	// the workloads of another owner.
+	if record == nil {
+		if err := r.validateConnectionsMCPBrokerNamespaceOwner(ctx, namespace, current); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceNamespaceUnavailable", err)
+		}
 	}
 	markers := []string{cetiadmin.MaintenanceAgentName, cetiadmin.MaintenanceAgentUID, cetiadmin.MaintenanceRequestID}
 	marked := slices.ContainsFunc(markers, func(marker string) bool { return namespace.Annotations[marker] != "" })
@@ -1337,7 +1377,7 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceHookUnconfirmed", err)
 	}
 	if record.ApplyRevision == 0 {
-		prepared, err := r.prepareHelmMaintenance(ctx, agent, record)
+		prepared, err := r.prepareHelmMaintenance(ctx, agent, record, rel)
 		if err != nil {
 			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceConfigurationUnavailable", err)
 		}
@@ -1511,9 +1551,13 @@ func (r *AgentReconciler) maintenanceApplied(ctx context.Context, rel *release.R
 }
 
 func (r *AgentReconciler) resumeHelmMaintenance(ctx context.Context, agent *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, backend helmMaintenanceClient) (ctrl.Result, bool, error) {
+	// The resume needs the Released status of the handoff, or its
+	// acknowledgement by the Operator: a check below that fails blocks the
+	// status, and the same resume then retries.
 	status := agent.Status.HelmMaintenance
+	acknowledged := record.Resumed || record.ResumeGeneration == agent.Generation
 	if record.Phase != api.HelmMaintenancePhaseReleased || record.ReleasedGeneration < 1 || agent.Generation != record.ReleasedGeneration+1 ||
-		status == nil || (!record.Resumed && (status.Phase != api.HelmMaintenancePhaseReleased || status.ObservedGeneration != record.ReleasedGeneration)) ||
+		status == nil || (!acknowledged && (status.Phase != api.HelmMaintenancePhaseReleased || status.ObservedGeneration != record.ReleasedGeneration)) ||
 		status.RequestID != record.Request.RequestID || record.AppliedRevision != record.ApplyRevision+1 {
 		return r.maintenanceBlocked(ctx, agent, record.Request, "MaintenanceResumeIntentInvalid", nil)
 	}
@@ -1606,7 +1650,9 @@ func (r *AgentReconciler) maintenanceGateway(ctx context.Context, agent *api.Age
 	return secret, key, nil
 }
 
-func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {
+// prepareHelmMaintenance prepares the stopped release that a handoff restores
+// from the held release.
+func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, held *release.Release) (*helm.PreparedRelease, error) {
 	if !agent.Spec.Suspended || agent.Spec.Helm.Maintenance != nil || agent.Spec.Agent.Image == nil || agent.Spec.Helm.Version == "" {
 		return nil, fmt.Errorf("maintenance reapplication requires suspended, paired Agent runtime pins")
 	}
@@ -1638,7 +1684,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")
 	}
 	if agent.Spec.Agent.Type == api.AgentTypeCustom {
-		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record)
+		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record, held)
 	}
 	values, err := buildHelmValuesWithAgentIdentity(agent, team, r.DomainSuffix, r.SkillsStorageAccount, r.CetiRunHelmValues, r.ChartRegistry, r.DefaultModel, AgentIdentityHelmConfig{
 		Enabled: r.AgentIdentityEnabled, BrokerURL: r.AgentIdentityBrokerURL, ConnectionsMCPURL: r.ConnectionsMCPURL,
@@ -1722,7 +1768,9 @@ func maintenanceNativeAuthSecret(secret *corev1.Secret, agent *api.Agent, releas
 		secret.Labels["app.kubernetes.io/managed-by"] == "cetirun-operator" && secret.Labels["app.kubernetes.io/instance"] == agent.Spec.User.Alias
 }
 
-func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {
+func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord,
+	held *release.Release,
+) (*helm.PreparedRelease, error) {
 	provider, ok := r.CustomBindings.(*KubernetesCustomBindings)
 	if !ok || provider == nil {
 		return nil, fmt.Errorf("maintenance requires the ordinary Custom capability owner")
@@ -1749,24 +1797,9 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 	if !claim.Matches(&corev1.PersistentVolumeClaim{Spec: receipt.HomeClaim.PVCSpec()}) {
 		return nil, fmt.Errorf("maintenance cannot change the retained Custom HOME claim")
 	}
-	files, data := provider.config.contextFiles(), map[string]string{}
-	for key, path := range files {
-		data[key] = provider.config.Context[path]
-		if path == "AGENTS.md" && team != nil {
-			data[key] += "\n\n## Team context\n" + team.Spec.MemberContext.Role + "\n" + strings.Join(team.Spec.MemberContext.Description, "\n")
-		}
-	}
-	raw, _ := json.Marshal(data)
-	sum := sha256.Sum256(raw)
-	snapshot := &corev1.ConfigMap{}
-	contextKey := client.ObjectKey{Namespace: namespace.Name, Name: "custom-context-" + hex.EncodeToString(sum[:16])}
-	if err := r.customReader().Get(ctx, contextKey, snapshot); err != nil {
-		// Context preparation normally precedes the handoff. Do not resurrect a
-		// deleted snapshot or change HOME ownership during native maintenance.
-		return nil, fmt.Errorf("maintenance Custom context snapshot is unavailable")
-	}
-	if !hasAgentOwner(snapshot, agent) || !ptr.Deref(snapshot.Immutable, false) || snapshot.DeletionTimestamp != nil || !reflect.DeepEqual(snapshot.Data, data) {
-		return nil, fmt.Errorf("maintenance Custom context snapshot changed")
+	snapshot, files, err := r.maintenanceCustomContext(ctx, agent, namespace, held)
+	if err != nil {
+		return nil, err
 	}
 	gatewayNamespace, gatewayPort, err := aiGatewayEndpoint(r.AIGateway.URL)
 	if err != nil {
@@ -1863,6 +1896,39 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 		return nil, err
 	}
 	return prepared, nil
+}
+
+// maintenanceCustomContext returns the immutable context snapshot that the
+// held release of a Custom handoff binds, with its files. The restoration
+// keeps that context: only the ordinary reconciliation creates the snapshot of
+// a changed Custom context, and it applies that context after the resume.
+func (r *AgentReconciler) maintenanceCustomContext(ctx context.Context, agent *api.Agent, namespace *corev1.Namespace, held *release.Release) (*corev1.ConfigMap, map[string]string, error) {
+	if held == nil {
+		return nil, nil, fmt.Errorf("maintenance Custom context requires the held release")
+	}
+	// The prepared Custom release keeps its bindings in its runtime plan.
+	var bindings runtimebindings.Custom
+	plan, _ := held.Config["runtime"].(map[string]any)
+	raw, err := json.Marshal(plan["bindings"])
+	if err != nil || json.Unmarshal(raw, &bindings) != nil || bindings.Context.Name == "" || bindings.Context.UID == "" ||
+		bindings.Namespace.UID != string(namespace.UID) || runtimebindings.ValidateContextFiles(bindings.Context.Files) != nil {
+		return nil, nil, fmt.Errorf("the held Custom release binds no context snapshot of its namespace")
+	}
+	snapshot := &corev1.ConfigMap{}
+	if err := r.customReader().Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: bindings.Context.Name}, snapshot); err != nil {
+		// Context preparation normally precedes the handoff. Do not resurrect a
+		// deleted snapshot or change HOME ownership during native maintenance.
+		return nil, nil, fmt.Errorf("maintenance Custom context snapshot is unavailable")
+	}
+	if string(snapshot.UID) != bindings.Context.UID || !hasAgentOwner(snapshot, agent) || !ptr.Deref(snapshot.Immutable, false) || snapshot.DeletionTimestamp != nil {
+		return nil, nil, fmt.Errorf("maintenance Custom context snapshot changed")
+	}
+	for key := range bindings.Context.Files {
+		if snapshot.Data[key] == "" {
+			return nil, nil, fmt.Errorf("maintenance Custom context snapshot changed")
+		}
+	}
+	return snapshot, bindings.Context.Files, nil
 }
 
 func namespaceWritersStopped(ctx context.Context, reader client.Reader, namespace string) (bool, error) {

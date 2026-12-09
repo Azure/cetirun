@@ -2024,63 +2024,213 @@ func TestHelmMaintenanceKeepsTheGrantOfABlockedHandoffWithoutItsRecord(t *testin
 // An earlier handoff resumed and left its Resumed record. A new request on the
 // running Agent stops before it replaces that record. Clearing the new request
 // withdraws it with the checks of the writers instead of completing the
-// earlier resume.
+// earlier resume. Once the completed resume cleared the status, the new
+// request may also reuse the ID of the earlier one, at a later generation.
 func TestHelmMaintenanceWithdrawsARequestAfterAResumedHandoff(t *testing.T) {
+	for _, test := range []struct{ name, requestID string }{
+		{"another ID", "maintenance-request-two"},
+		{"the ID of the resumed handoff", "maintenance-request-one"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReleased)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+			if handled, err := f.runMaintenance(); err != nil || handled {
+				t.Fatal("the handoff did not resume", handled, err)
+			}
+			// The ordinary reconciliation runs the Agent again.
+			key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+			workload := &appsv1.StatefulSet{}
+			if err := f.kube.Get(f.ctx, key, workload); err != nil {
+				t.Fatal(err)
+			}
+			workload.Spec.Replicas = ptr.To[int32](1)
+			if err := f.kube.Update(f.ctx, workload); err != nil {
+				t.Fatal(err)
+			}
+			f.r.Runtime.CetiAdmin = nil
+			f.updateAgent(func(a *api.Agent) {
+				a.Spec.Suspended = true
+				a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: test.requestID, ExpectedRevision: int64(f.h.current.Version)}
+			})
+			_, _ = f.runMaintenance()
+			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.RequestID != test.requestID || err != nil || record == nil || !record.Resumed {
+				t.Fatalf("the new request did not stop before it replaced the Resumed record: status %+v, record %+v %v", status, record, err)
+			}
+			// The upgrade of the ordinary reconciliation after the resume has not
+			// finished. The record of the handoff does not show it.
+			f.h.quiescenceErr = errors.New("synthetic unfinished upgrade of the ordinary reconciliation")
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			handled, _ := f.runMaintenance()
+			if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
+				t.Fatalf("clearing the new request completed the earlier resume while the Agent ran: handled %v, status %+v", handled, status)
+			}
+			if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+				t.Fatal("the withdrawal did not stop the workload", err)
+			}
+			f.observeStopped()
+			handled, _ = f.runMaintenance()
+			if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceWriterUnconfirmed" {
+				t.Fatalf("the withdrawal ended before the prior writer finished: handled %v, status %+v", handled, status)
+			}
+			f.h.quiescenceErr = nil
+			withdrawn := false
+			for range 4 {
+				f.observeStopped()
+				if handled, err := f.runMaintenance(); err == nil && !handled {
+					withdrawn = true
+					break
+				}
+			}
+			if !withdrawn || f.agentCurrent().Status.HelmMaintenance != nil {
+				t.Fatalf("the withdrawal did not end once the workload stopped: %+v", f.agentCurrent().Status.HelmMaintenance)
+			}
+		})
+	}
+}
+
+// The Operator saved the Held record and stopped before it published Held, so
+// the status still shows the request Blocked without a revision. CetiAdmin got
+// no grant, and clearing the request withdraws it instead of restoring the
+// release.
+func TestHelmMaintenanceWithdrawsAHeldRecordWhoseGrantWasNotPublished(t *testing.T) {
 	f := newMaintenanceFixture(t, api.AgentTypeHermes)
 	f.reach(api.HelmMaintenancePhaseHeld)
-	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
-	f.reach(api.HelmMaintenancePhaseReleased)
-	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
-	if handled, err := f.runMaintenance(); err != nil || handled {
-		t.Fatal("the handoff did not resume", handled, err)
-	}
-	// The ordinary reconciliation runs the Agent again.
-	key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
-	workload := &appsv1.StatefulSet{}
-	if err := f.kube.Get(f.ctx, key, workload); err != nil {
+	agent := f.agentCurrent()
+	agent.Status.HelmMaintenance = &api.HelmMaintenanceStatus{RequestID: agent.Spec.Helm.Maintenance.RequestID, ObservedGeneration: agent.Generation,
+		Phase: api.HelmMaintenancePhaseBlocked, Reason: "MaintenanceWriterUnconfirmed", Message: "MaintenanceWriterUnconfirmed"}
+	if err := f.kube.Status().Update(f.ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	workload.Spec.Replicas = ptr.To[int32](1)
-	if err := f.kube.Update(f.ctx, workload); err != nil {
-		t.Fatal(err)
+	if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseHeld ||
+		cetiadmin.MaintenanceHeld(f.agentCurrent()) {
+		t.Fatalf("the fixture has no unpublished Held record: %+v %v", record, err)
 	}
-	f.r.Runtime.CetiAdmin = nil
-	f.updateAgent(func(a *api.Agent) {
-		a.Spec.Suspended = true
-		a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
-	})
-	_, _ = f.runMaintenance()
-	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
-	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.RequestID != "maintenance-request-two" || err != nil || record == nil || !record.Resumed {
-		t.Fatalf("the new request did not stop before it replaced the Resumed record: status %+v, record %+v %v", status, record, err)
-	}
-	// The upgrade of the ordinary reconciliation after the resume has not
-	// finished. The record of the handoff does not show it.
-	f.h.quiescenceErr = errors.New("synthetic unfinished upgrade of the ordinary reconciliation")
 	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
-	handled, _ := f.runMaintenance()
-	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
-		t.Fatalf("clearing the new request completed the earlier resume while the Agent ran: handled %v, status %+v", handled, status)
-	}
-	if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
-		t.Fatal("the withdrawal did not stop the workload", err)
-	}
-	f.observeStopped()
-	handled, _ = f.runMaintenance()
-	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceWriterUnconfirmed" {
-		t.Fatalf("the withdrawal ended before the prior writer finished: handled %v, status %+v", handled, status)
-	}
-	f.h.quiescenceErr = nil
 	withdrawn := false
 	for range 4 {
-		f.observeStopped()
 		if handled, err := f.runMaintenance(); err == nil && !handled {
 			withdrawn = true
 			break
 		}
+		f.observeStopped()
 	}
-	if !withdrawn || f.agentCurrent().Status.HelmMaintenance != nil {
-		t.Fatalf("the withdrawal did not end once the workload stopped: %+v", f.agentCurrent().Status.HelmMaintenance)
+	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if !withdrawn || f.h.applies != 0 || f.marked() || err != nil || record != nil || f.agentCurrent().Status.HelmMaintenance != nil {
+		t.Fatalf("a grant that the status never showed was released: withdrawn %v, applies %d, record %+v %v, status %+v",
+			withdrawn, f.h.applies, record, err, f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
+// The resume of a Released handoff meets an outage of the AI Gateway, which
+// blocks the status. The same resume retries its checks once the Gateway is
+// back, without another release.
+func TestHelmMaintenanceResumeRetriesItsChecks(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	f.gateway.getErr = errors.New("synthetic Gateway outage")
+	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+	handled, _ := f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
+		status.Reason != "MaintenanceResumeBlocked" || !f.marked() {
+		t.Fatalf("the resume did not wait for the Gateway: handled %v, status %+v", handled, status)
+	}
+	f.gateway.getErr = nil
+	if handled, err := f.runMaintenance(); err != nil || handled || f.marked() || f.h.applies != 1 || f.agentCurrent().Status.HelmMaintenance != nil {
+		t.Fatalf("the same resume did not retry its checks: handled %v, error %v, status %+v, applies %d",
+			handled, err, f.agentCurrent().Status.HelmMaintenance, f.h.applies)
+	}
+}
+
+// The Custom context of the platform changes while a Custom handoff is Held.
+// Only the ordinary reconciliation creates the snapshot of the new context, so
+// the restoration keeps the snapshot that the held release binds.
+func TestHelmMaintenanceCustomRestoresTheContextOfItsHeldRelease(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeCustom)
+	held := maintenanceCustomContextOf(t, f.h.current.Config)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	config := f.r.Runtime.CustomBindings.(*KubernetesCustomBindings).config
+	config.Context = map[string]string{"AGENTS.md": "changed operator context", "skills/cetirun-memory/SKILL.md": "synthetic memory instructions",
+		"skills/example/SKILL.md": "an added context file"}
+	f.r.Runtime.CustomBindings = NewKubernetesCustomBindings(f.r.Runtime, config)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	if applied := maintenanceCustomContextOf(t, f.h.appliedValues); f.h.applies != 1 || applied.Name != held.Name || applied.UID != held.UID ||
+		!reflect.DeepEqual(applied.Files, held.Files) {
+		t.Fatalf("the restoration did not keep the context of its held release: %+v, held %+v", applied, held)
+	}
+}
+
+func maintenanceCustomContextOf(t *testing.T, values map[string]any) runtimebindings.Context {
+	t.Helper()
+	plan, _ := values["runtime"].(map[string]any)
+	raw, err := json.Marshal(plan["bindings"])
+	var bindings runtimebindings.Custom
+	if err != nil || json.Unmarshal(raw, &bindings) != nil || bindings.Context.Name == "" {
+		t.Fatalf("the release binds no Custom context: %v", err)
+	}
+	return bindings.Context
+}
+
+// A request stopped before the Operator recorded it, and the namespace of the
+// Agent no longer shows that it belongs to the Agent, as after it was created
+// again under the same name. The withdrawal changes nothing until it does.
+func TestHelmMaintenanceWithdrawalNeedsTheNamespaceOfTheAgent(t *testing.T) {
+	for _, kind := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeCustom} {
+		t.Run(string(kind), func(t *testing.T) {
+			f := newMaintenanceFixture(t, kind)
+			f.r.Runtime.CetiAdmin = nil
+			_, _ = f.runMaintenance()
+			key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+			workload := &appsv1.StatefulSet{}
+			if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas == 0 {
+				t.Fatal("the fixture does not run its workload", err)
+			}
+			namespace := &corev1.Namespace{}
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Name: f.target.Namespace.Name}, namespace); err != nil {
+				t.Fatal(err)
+			}
+			owned := namespace.DeepCopy()
+			namespace.OwnerReferences = nil
+			delete(namespace.Annotations, customAgentUID)
+			if err := f.kube.Update(f.ctx, namespace); err != nil {
+				t.Fatal(err)
+			}
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			for pass := range 2 {
+				handled, _ := f.runMaintenance()
+				if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceNamespaceUnavailable" {
+					t.Fatalf("pass %d withdrew in a namespace that the Agent does not own: handled %v, status %+v", pass, handled, status)
+				}
+			}
+			if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas == 0 ||
+				f.gateway.keys[f.token].Blocked {
+				t.Fatal("the withdrawal changed the workload or the key without the namespace of the Agent", err)
+			}
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Name: f.target.Namespace.Name}, namespace); err != nil {
+				t.Fatal(err)
+			}
+			namespace.OwnerReferences, namespace.Annotations = owned.OwnerReferences, owned.Annotations
+			if err := f.kube.Update(f.ctx, namespace); err != nil {
+				t.Fatal(err)
+			}
+			withdrawn := false
+			for range 4 {
+				if handled, err := f.runMaintenance(); err == nil && !handled {
+					withdrawn = true
+					break
+				}
+				f.observeStopped()
+			}
+			if err := f.kube.Get(f.ctx, key, workload); !withdrawn || err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+				t.Fatalf("the withdrawal did not end once the namespace belonged to the Agent: %+v %v", f.agentCurrent().Status.HelmMaintenance, err)
+			}
+		})
 	}
 }
 
