@@ -191,7 +191,9 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
         self.assertEqual(config["runtime"], {"version": runtime_version})
         self.assertEqual(config["model"], {"default": "auto", "githubCopilot": False, "initialMonthlyBudgetUSD": "100"})
         self.assertNotIn("hookTimeoutSeconds", config)
-        self.assertFalse(config["monitor"]["enabled"])
+        self.assertTrue(config["monitor"]["enabled"])
+        self.assertEqual(config["monitor"]["schedule"], "every 6h")
+        self.assertEqual(config["monitor"]["deliver"], "local")
 
     def test_hooks_share_image_exact_source_hash_and_separate_narrow_accounts(self):
         inputs = self.values()
