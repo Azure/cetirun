@@ -893,10 +893,11 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertEqual(kinds["Team"]["spec"]["skills"], [])
 
         obs_docs = list(yaml.safe_load_all((EXAMPLES_DIR / "observability-values-overlay.yaml").read_text(encoding="utf-8")))
-        self.assertEqual(len(obs_docs), 2)
-        self.assertIn("^cilium_unreachable_nodes$", obs_docs[0]["metrics"]["keep"])
-        self.assertEqual(obs_docs[1]["kind"], "AlertRule")
-        self.assertEqual(obs_docs[1]["apiVersion"], "adx-mon.azure.com/v1")
+        self.assertEqual(len(obs_docs), 1)
+        self.assertEqual(obs_docs[0]["kind"], "AlertRule")
+        self.assertEqual(obs_docs[0]["apiVersion"], "adx-mon.azure.com/v1")
+        self.assertEqual(obs_docs[0]["metadata"]["name"], "flex-cilium-unhealthy")
+        self.assertIn("_endTime - 12m", obs_docs[0]["spec"]["query"])
 
 
 def _synthetic_live_measurements(*, path_mtu=1500):

@@ -1,55 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 #
-# ADX-Mon observability overlay for AKS Flex Node + Cilium clusters.
+# ADX-Mon companion AlertRule manifest for AKS Flex Node + Cilium clusters.
 #
-# Document 1: Helm values overlay for app/cetirun-observability/chart.
-#   IMPORTANT: Helm replaces list values rather than appending. Keep all default
-#   metrics.keep entries from app/cetirun-observability/chart/values.yaml and
-#   append the verified Cilium series below.
+# Metrics collection: since Azure/cetirun#763, app/cetirun-observability/chart
+# already keeps the five Cilium metrics in its default metrics.keep list
+# (^cilium_(drop_count_total|endpoint_state|unreachable_nodes|
+# unreachable_health_endpoints|controllers_failing)$). Do not copy or replace
+# metrics.keep from older charts; the adx-mon/scrape: "true" pod annotations in
+# cilium-values.yaml are sufficient.
 #
-#   For label-scoped kube-system log collection (Cilium and csi-driver-nfs Pods
-#   without ingesting konnectivity-agent volume), track label-scoped logRoutes
-#   support in https://github.com/Azure/cetirun/issues/753.
-#
-# Document 2: Companion adx-mon.azure.com/v1 AlertRule manifest for unready
-#   Cilium agents or unreachable nodes. Apply Document 2 separately with kubectl
-#   after replacing clusterName, namespace, and destination (do not pass
-#   Document 2 directly to helm -f).
-metrics:
-  keep:
-    # Preserve existing defaults from app/cetirun-observability/chart/values.yaml:
-    - ^litellm_
-    - ^cetirun_
-    - ^controller_runtime_reconcile_(total|errors_total)$
-    - ^workqueue_(depth|retries_total|longest_running_processor_seconds)$
-    - ^kube_pod_status_(phase|reason|ready)$
-    - ^kube_pod_(info|owner)$
-    - ^kube_pod_container_status_(restarts_total|waiting_reason|terminated_reason|last_terminated_reason)$
-    - ^kube_pod_container_resource_(requests|limits)$
-    - ^kube_node_(info|spec_unschedulable|status_condition|status_allocatable|status_capacity)$
-    - ^kube_deployment_(spec_replicas|status_replicas_available)$
-    - ^kube_statefulset_(replicas|status_replicas_ready)$
-    - ^kube_daemonset_status_(number_ready|desired_number_scheduled|number_unavailable)$
-    - ^kube_persistentvolumeclaim_(status_phase|resource_requests_storage_bytes)$
-    - ^kube_job_status_failed$
-    - ^container_(cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|oom_events_total|spec_memory_limit_bytes|cpu_cfs_throttled_periods_total|cpu_cfs_periods_total)$
-    - ^(node|pod)_(cpu_usage_seconds_total|memory_working_set_bytes)$
-    - ^kubelet_volume_stats_(used_bytes|capacity_bytes|available_bytes)$
-    - ^container_fs_(limit_bytes|usage_bytes|inodes_total|inodes_free|io_time_seconds_total|sector_reads_total|sector_writes_total)$
-    - ^process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)$
-    - ^adxmon_
-    # Verified Cilium 1.20.5 Prometheus metrics (scraped via adx-mon/scrape on port 9962):
-    - ^cilium_drop_count_total$
-    - ^cilium_endpoint_state$
-    - ^cilium_unreachable_nodes$
-    - ^cilium_unreachable_health_endpoints$
-    - ^cilium_controllers_failing$
----
+# Apply this manifest with kubectl after replacing clusterName, namespace, and
+# destination. Keep the non-cetirun-prefixed rule name (flex-cilium-unhealthy)
+# so make deploy never conflicts with chart-owned cetirun-* rules. The 12m query
+# window matches the chart default of two scrape intervals plus
+# alerter.ingestionDelay (adjust if your observability values override those).
 apiVersion: adx-mon.azure.com/v1
 kind: AlertRule
 metadata:
-  name: cetirun-cilium-unhealthy
+  name: flex-cilium-unhealthy
   namespace: cetirun-observability
 spec:
   database: CetiRunMetrics
@@ -60,17 +29,17 @@ spec:
     let targetCluster = "example-flex-cluster";
     let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string) [];
     let unreachableNodes = union isfuzzy=true none, CiliumUnreachableNodes
-        | where Cluster == targetCluster and Timestamp > _endTime - 15m
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
         | summarize arg_max(Timestamp, Value) by Cluster, Host
         | where Value > 0
         | project Cluster, Host, Reason = strcat("Cilium reports ", toint(Value), " unreachable nodes");
     let failingControllers = union isfuzzy=true none, CiliumControllersFailing
-        | where Cluster == targetCluster and Timestamp > _endTime - 15m
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
         | summarize arg_max(Timestamp, Value) by Cluster, Host
         | where Value > 0
         | project Cluster, Host, Reason = strcat("Cilium reports ", toint(Value), " failing controllers");
     let unreadyDaemonSet = union isfuzzy=true none, KubeDaemonsetStatusNumberUnavailable
-        | where Cluster == targetCluster and Timestamp > _endTime - 15m
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
             and tostring(Labels.namespace) == "kube-system"
             and tostring(Labels.daemonset) == "cilium"
         | summarize arg_max(Timestamp, Value) by Cluster
@@ -81,6 +50,6 @@ spec:
         Severity = 3,
         Summary = Reason,
         Description = "Inspect cilium_unreachable_nodes, cilium_controllers_failing, and cilium DaemonSet readiness in CetiRunMetrics.",
-        CorrelationId = strcat("cetirun-cilium-unhealthy/", Cluster, "/", Host),
+        CorrelationId = strcat("flex-cilium-unhealthy/", Cluster, "/", Host),
         Cluster,
         Host

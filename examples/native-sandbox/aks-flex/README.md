@@ -186,12 +186,25 @@ outside this repository.
   `cetiadmin.enabled: false` **before the first `make deploy`** — disabling
   CetiAdmin later leaves retained resources behind. Kata-less clusters run
   Sandbox Agents only.
-- **Observability:** Merge Document 1 of
-  [`observability-values-overlay.yaml`](observability-values-overlay.yaml) into
-  your `cetirun-observability` Helm values to retain verified Cilium metrics,
-  and apply Document 2 as an `adx-mon.azure.com/v1` `AlertRule`. Label-scoped
-  `logRoutes` for Cilium and `csi-driver-nfs` Pods in `kube-system` are tracked
-  in [Azure/cetirun#753](https://github.com/Azure/cetirun/issues/753).
+- **Observability:** The `cetirun-observability` chart defaults already keep the
+  five verified Cilium metrics (`#763`), so the `adx-mon/scrape: "true"`
+  annotations in [`cilium-values.yaml`](cilium-values.yaml) are sufficient — do
+  not override `metrics.keep` with a copied list. Apply
+  [`observability-values-overlay.yaml`](observability-values-overlay.yaml) as a
+  companion `adx-mon.azure.com/v1` `AlertRule` (`flex-cilium-unhealthy`, 12m
+  window matching two scrape intervals plus default `alerter.ingestionDelay`).
+  For label-scoped `kube-system` log collection (`#753`, in review as `#761`),
+  configure `logs.platformPods` once available (and add `{k8s-app: cilium-envoy}`
+  if Cilium Envoy logs are also desired):
+
+  ```yaml
+  logs:
+    platformPods:
+      - {namespace: kube-system, labels: {k8s-app: cilium}}
+      - {namespace: kube-system, labels: {io.cilium/app: operator}}
+      - {namespace: kube-system, labels: {app: csi-nfs-controller}}
+      - {namespace: kube-system, labels: {app: csi-nfs-node}}
+  ```
 - **Ongoing drift checks (`status`, read-only):**
 
   ```bash
