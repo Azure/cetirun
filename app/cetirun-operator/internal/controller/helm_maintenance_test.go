@@ -52,6 +52,9 @@ type maintenanceTestHelm struct {
 	lostReply     bool
 	readErr       error
 	quiescenceErr error
+	// quiescent runs when the Operator checks that the prior writer
+	// finished, for the last write of a writer that finishes then.
+	quiescent     func()
 	historyFull   bool
 	heldRepairs   int
 	preflights    int
@@ -141,6 +144,9 @@ func (h *maintenanceTestHelm) CurrentRelease(context.Context, string, string) (*
 }
 
 func (h *maintenanceTestHelm) MaintenanceQuiescent(context.Context, string, string) error {
+	if h.quiescent != nil {
+		h.quiescent()
+	}
 	return h.quiescenceErr
 }
 
@@ -1754,10 +1760,77 @@ func TestHelmMaintenanceRequiresPositiveQuiescence(t *testing.T) {
 			if cetiadmin.MaintenanceHeld(f.agentCurrent()) || !f.marked() || f.h.applies != 0 {
 				t.Fatal("stored deployed status substituted for old-writer completion")
 			}
+			// A withdrawal keeps the startup block too: an unfinished write
+			// could restore replicas or create a hook once it is gone.
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			for pass := range 3 {
+				handled, _ := f.runMaintenance()
+				_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+				if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceWriterUnconfirmed" ||
+					!f.marked() || err != nil || record == nil {
+					t.Fatalf("pass %d withdrew the request before the prior writer finished: handled %v, status %+v, record %+v %v",
+						pass, handled, status, record, err)
+				}
+				f.observeStopped()
+			}
 			f.r.Runtime.HelmClient, f.h.quiescenceErr = f.h, nil
+			withdrawn := false
+			for range 3 {
+				if handled, err := f.runMaintenance(); err == nil && !handled {
+					withdrawn = true
+					break
+				}
+				f.observeStopped()
+			}
+			if !withdrawn || f.marked() || f.agentCurrent().Status.HelmMaintenance != nil {
+				t.Fatalf("the withdrawal did not end once the prior writer finished: %+v", f.agentCurrent().Status.HelmMaintenance)
+			}
+			f.updateAgent(func(a *api.Agent) {
+				a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+			})
 			f.reach(api.HelmMaintenancePhaseHeld)
 		})
 	}
+	// The last write of the prior writer restores a replica just before the
+	// writer finishes. The withdrawal reads the stop only after it confirmed
+	// that the writer finished, so it sees that replica.
+	t.Run("a last write of the prior writer", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance.ExpectedRevision = 2 })
+		for range 6 {
+			_, _ = f.runMaintenance()
+			if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceRevisionChanged" {
+				break
+			}
+			f.observeStopped()
+		}
+		f.observeStopped()
+		key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+		f.h.quiescent = func() {
+			f.h.quiescent = nil
+			workload := &appsv1.StatefulSet{}
+			if err := f.kube.Get(f.ctx, key, workload); err != nil {
+				t.Fatal(err)
+			}
+			workload.Spec.Replicas = ptr.To[int32](1)
+			if err := f.kube.Update(f.ctx, workload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		handled, _ := f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" || !f.marked() {
+			t.Fatalf("the withdrawal ended before it saw the last write of the prior writer: handled %v, status %+v", handled, status)
+		}
+		workload := &appsv1.StatefulSet{}
+		if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+			t.Fatal("the withdrawal did not stop the replica of the last write", err)
+		}
+		f.observeStopped()
+		if handled, err := f.runMaintenance(); handled || err != nil || f.marked() {
+			t.Fatalf("the withdrawal did not end after the stop: handled %v, error %v", handled, err)
+		}
+	})
 }
 
 func TestHelmMaintenanceRequiresCurrentAdmissionCoverage(t *testing.T) {
@@ -2417,6 +2490,9 @@ func TestHelmMaintenanceWithdrawsARequestAfterAResumedHandoff(t *testing.T) {
 	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.RequestID != "maintenance-request-two" || err != nil || record == nil || !record.Resumed {
 		t.Fatalf("the new request did not stop before it replaced the Resumed record: status %+v, record %+v %v", status, record, err)
 	}
+	// The upgrade of the ordinary reconciliation after the resume has not
+	// finished. The record of the handoff does not show it.
+	f.h.quiescenceErr = errors.New("synthetic unfinished upgrade of the ordinary reconciliation")
 	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
 	handled, _ := f.runMaintenance()
 	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceStopUnconfirmed" {
@@ -2425,6 +2501,12 @@ func TestHelmMaintenanceWithdrawsARequestAfterAResumedHandoff(t *testing.T) {
 	if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
 		t.Fatal("the withdrawal did not stop the workload", err)
 	}
+	f.observeStopped()
+	handled, _ = f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceWriterUnconfirmed" {
+		t.Fatalf("the withdrawal ended before the prior writer finished: handled %v, status %+v", handled, status)
+	}
+	f.h.quiescenceErr = nil
 	withdrawn := false
 	for range 4 {
 		f.observeStopped()

@@ -126,10 +126,12 @@ after it reaches `Held`. A request that stays `Blocked` before `Held`, for
 example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
 be withdrawn after the requester confirms and `status.helmMaintenance` names
 the request: clear only this request conditionally while preserving
-`suspended=true`. If the request never reached `Held`, the Operator stops its
-workloads and blocks the Agent's AI Gateway key, then removes its markers and
-record and clears `status.helmMaintenance`. If an earlier released handoff of
-the Agent has not resumed, the Operator first checks that its release and live
+`suspended=true`. If the request never reached `Held`, the Operator confirms
+that its earlier Helm write finished, stops the Agent's workloads, and blocks
+its AI Gateway key, then removes its markers and record and clears
+`status.helmMaintenance`; until then the request stays `Blocked`, for example
+with `MaintenanceWriterUnconfirmed`. If an earlier released handoff of the
+Agent has not resumed, the Operator first checks that its release and live
 objects still match; otherwise the request stays `Blocked` with
 `MaintenancePreviousReleaseUnconfirmed` for an administrator. If it reached
 `Held`, the Operator releases it as usual, also when a failed check shows it
