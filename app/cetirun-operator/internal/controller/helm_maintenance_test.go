@@ -61,6 +61,9 @@ type maintenanceTestHelm struct {
 	preflightErr  error
 	appliedValues map[string]any
 	created       []cetiadmin.ManagedResource
+	// settlementReleases counts the claims of a settlement that the Operator
+	// gave up.
+	settlementReleases int
 }
 
 func (h *maintenanceTestHelm) ResolveImageUpgrade(_, _, _, _, image, _ string) (string, error) {
@@ -86,14 +89,15 @@ func (h *maintenanceTestHelm) PrepareHeld(_ string, values map[string]any, versi
 }
 
 // MaintenancePreflight plans the restoration like the real client: it may not
-// add or remove release objects or hooks.
-func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int) (string, error) {
+// add or remove release objects or hooks. The held revision is the baseline
+// of the update, since this history has no other revision.
+func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int) (string, string, error) {
 	h.preflights++
 	if h.preflightErr != nil {
-		return "", h.preflightErr
+		return "", "", h.preflightErr
 	}
 	if h.current == nil || h.current.Version != revision || h.current.Namespace != namespace || h.current.Name != name {
-		return "", errors.New("synthetic held revision mismatch")
+		return "", "", errors.New("synthetic held revision mismatch")
 	}
 	planned := h.render(prepared, revision+1)
 	objects := func(manifest string) []string {
@@ -118,9 +122,9 @@ func (h *maintenanceTestHelm) MaintenancePreflight(_ context.Context, namespace,
 		return keys
 	}
 	if !slices.Equal(objects(h.current.Manifest), objects(planned.Manifest)) || !slices.Equal(hooks(h.current.Hooks), hooks(planned.Hooks)) {
-		return "", errors.New("synthetic restoration changes the release objects or hooks")
+		return "", "", errors.New("synthetic restoration changes the release objects or hooks")
 	}
-	return planned.Manifest, nil
+	return planned.Manifest, h.current.Manifest, nil
 }
 
 func (h *maintenanceTestHelm) load(values map[string]any, version string) (*helm.PreparedRelease, error) {
@@ -148,6 +152,11 @@ func (h *maintenanceTestHelm) MaintenanceQuiescent(context.Context, string, stri
 		h.quiescent()
 	}
 	return h.quiescenceErr
+}
+
+func (h *maintenanceTestHelm) ReleaseMaintenanceSettlement(context.Context, string, string) error {
+	h.settlementReleases++
+	return nil
 }
 
 func (h *maintenanceTestHelm) RepairHeldRevision(_ context.Context, _, _ string, revision int) error {
@@ -1139,27 +1148,88 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		}
 		f.requireGrantRefused("MaintenanceRestorationIncompatible")
 	})
-	// The restoration writes these objects, but Kubernetes refuses the write.
-	t.Run("immutable live data of a ConfigMap that the restoration writes", func(t *testing.T) {
-		f := newMaintenanceFixture(t, api.AgentTypeHermes)
-		f.h.current.Info.Status = release.StatusPendingUpgrade
+	// The restoration writes ConfigMaps with the update of Helm, a three-way
+	// strategic merge patch from the baseline, the held revision here, that
+	// keeps a key that only the live ConfigMap has.
+	boundConfigMap := func(f *maintenanceFixture) *corev1.ConfigMap {
+		f.t.Helper()
 		config := &corev1.ConfigMap{}
 		for _, ref := range f.target.Resources {
 			if ref.APIVersion == "v1" && ref.Kind == "ConfigMap" {
 				if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, config); err != nil {
-					t.Fatal(err)
+					f.t.Fatal(err)
 				}
 				break
 			}
 		}
-		if config.Name == "" {
-			t.Fatal("the runtime fixture has no bound ConfigMap")
+		if config.Name == "" || len(config.Data) == 0 {
+			f.t.Fatal("the runtime fixture has no bound ConfigMap with data")
 		}
+		return config
+	}
+	t.Run("a live key of an immutable ConfigMap, which the update keeps", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		config := boundConfigMap(f)
 		config.Immutable = ptr.To(true)
-		if config.Data == nil {
-			config.Data = map[string]string{}
-		}
 		config.Data["synthetic-drift"] = "a key that the release does not have"
+		if err := f.kube.Update(f.ctx, config); err != nil {
+			t.Fatal(err)
+		}
+		f.reach(api.HelmMaintenancePhaseHeld)
+	})
+	// Kubernetes refuses these writes.
+	t.Run("changed live data of an immutable ConfigMap", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		config := boundConfigMap(f)
+		config.Immutable = ptr.To(true)
+		for key := range config.Data {
+			config.Data[key] += "-drift"
+		}
+		if err := f.kube.Update(f.ctx, config); err != nil {
+			t.Fatal(err)
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	t.Run("a key of an immutable ConfigMap that the restoration drops", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		config := boundConfigMap(f)
+		objects, err := maintenanceManifest(f.h.current.Manifest, f.target.Namespace.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var documents []string
+		for i := range objects {
+			if objects[i].GetKind() == "ConfigMap" && objects[i].GetName() == config.Name {
+				if err := unstructured.SetNestedField(objects[i].Object, "from-the-held-revision", "data", "retired"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			document, err := json.Marshal(objects[i].Object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			documents = append(documents, string(document))
+		}
+		f.h.current.Manifest = strings.Join(documents, "\n---\n")
+		config.Immutable = ptr.To(true)
+		config.Data["retired"] = "from-the-held-revision"
+		if err := f.kube.Update(f.ctx, config); err != nil {
+			t.Fatal(err)
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	t.Run("a live binary key that the restoration writes as text", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		config := boundConfigMap(f)
+		for key, value := range config.Data {
+			delete(config.Data, key)
+			config.BinaryData = map[string][]byte{key: []byte(value)}
+			break
+		}
 		if err := f.kube.Update(f.ctx, config); err != nil {
 			t.Fatal(err)
 		}
@@ -1192,6 +1262,139 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		// The interrupted upgrade did not create a ConfigMap that it added.
 		f.h.current.Manifest += "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: added-config\n  namespace: " + f.target.Namespace.Name + "\n"
 		f.requireGrantRefused("MaintenanceManifestUnbound")
+	})
+}
+
+// The restoration writes a ConfigMap with the update of Helm: a three-way
+// strategic merge patch from the version that Helm patches from to the planned
+// one, on the live ConfigMap. Kubernetes then validates the result.
+func TestMaintenanceConfigMapWritable(t *testing.T) {
+	configMap := func(immutable bool, data, binary map[string]any) *unstructured.Unstructured {
+		object := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": "runtime-config", "namespace": "cetirun-example"}}}
+		if immutable {
+			object.Object["immutable"] = true
+		}
+		if data != nil {
+			object.Object["data"] = data
+		}
+		if binary != nil {
+			object.Object["binaryData"] = binary
+		}
+		return object
+	}
+	text := func(pairs ...string) map[string]any {
+		data := map[string]any{}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			data[pairs[i]] = pairs[i+1]
+		}
+		return data
+	}
+	binary := map[string]any{"blob": "YmluYXJ5"}
+	for _, test := range []struct {
+		name                    string
+		original, planned, live *unstructured.Unstructured
+		refused                 string
+	}{
+		{"a live key of an immutable ConfigMap, which the update keeps", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "one"), nil), configMap(true, text("message", "one", "live", "kept"), nil), ""},
+		{"no change of an immutable ConfigMap", configMap(true, text("message", "one"), nil),
+			configMap(true, text("message", "one"), nil), configMap(true, text("message", "one"), nil), ""},
+		{"changed data of an immutable ConfigMap", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "two"), nil), configMap(true, text("message", "one"), nil), "change data"},
+		{"a key of an immutable ConfigMap that the plan drops", configMap(false, text("message", "one", "retired", "x"), nil),
+			configMap(false, text("message", "one"), nil), configMap(true, text("message", "one", "retired", "x"), nil), "change data"},
+		{"binary data added to an immutable ConfigMap", configMap(false, nil, nil),
+			configMap(false, nil, binary), configMap(true, nil, nil), "change binaryData"},
+		{"an immutable ConfigMap that the plan makes mutable", configMap(true, text("message", "one"), nil),
+			configMap(false, text("message", "one"), nil), configMap(true, text("message", "one"), nil), "change immutable"},
+		{"a text key over a live binary key", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "one", "blob", "text"), nil), configMap(false, text("message", "one"), binary), "in both data and binaryData"},
+		{"a key that the plan moves from binary to text", configMap(false, nil, binary),
+			configMap(false, text("blob", "text"), nil), configMap(false, nil, binary), ""},
+		{"an invalid key", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "one", "not/valid", "x"), nil), configMap(false, text("message", "one"), nil), "invalid key"},
+		{"an invalid binary key", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "one"), map[string]any{"not/valid": "YmluYXJ5"}), configMap(false, text("message", "one"), nil), "invalid key"},
+		{"more than the size of a ConfigMap", configMap(false, text("message", "one"), nil),
+			configMap(false, text("message", "two"), nil), configMap(false, text("message", "one", "live", strings.Repeat("x", corev1.MaxSecretSize)), nil),
+			"larger than"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := maintenanceConfigMapWritable(test.original, test.planned, test.live)
+			if (test.refused == "" && err != nil) || (test.refused != "" && (err == nil || !strings.Contains(err.Error(), test.refused))) {
+				t.Fatalf("got %v, want refused %q", err, test.refused)
+			}
+		})
+	}
+}
+
+// The quiescence of the Helm writer claims the settlement of a failed or
+// pending revision for this Pod. A handoff holds the claim once it reaches
+// Held; a pass that stops before, and a withdrawal, give it up, so that the
+// Operator Pod that leads next need not wait until this one ends.
+func TestHelmMaintenanceGivesUpTheSettlementClaimBeforeHeld(t *testing.T) {
+	t.Run("a pass that stops before Held, and the withdrawal", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.h.historyFull = true
+		f.requireGrantRefused("MaintenanceHistoryFull")
+		if f.h.settlementReleases == 0 {
+			t.Fatal("a pass that stopped before Held kept the claim")
+		}
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		// A withdrawal that waits for the Helm writer gives the claim up too.
+		f.h.quiescenceErr = errors.New("synthetic Helm writer that has not finished")
+		before := f.h.settlementReleases
+		_, _ = f.runMaintenance()
+		f.observeStopped()
+		if status := f.agentCurrent().Status.HelmMaintenance; status == nil || f.h.settlementReleases != before+1 {
+			t.Fatalf("a blocked withdrawal kept the claim: %+v", status)
+		}
+		f.h.quiescenceErr = nil
+		for range 4 {
+			before := f.h.settlementReleases
+			_, _ = f.runMaintenance()
+			if f.agentCurrent().Status.HelmMaintenance == nil {
+				if f.h.settlementReleases != before+1 {
+					t.Fatalf("the withdrawal kept the claim: %d releases in its last pass", f.h.settlementReleases-before)
+				}
+				return
+			}
+			f.observeStopped()
+		}
+		t.Fatalf("the request was not withdrawn: %+v", f.agentCurrent().Status.HelmMaintenance)
+	})
+	t.Run("a handoff that reaches Held", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		held := false
+		for range 6 {
+			before := f.h.settlementReleases
+			if handled, err := f.runMaintenance(); err != nil || !handled {
+				t.Fatalf("maintenance: handled=%v error=%v", handled, err)
+			}
+			if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Phase == api.HelmMaintenancePhaseHeld {
+				if f.h.settlementReleases != before {
+					t.Fatal("the pass that reached Held gave up the claim")
+				}
+				held = true
+				break
+			}
+			f.observeStopped()
+		}
+		if !held {
+			t.Fatalf("did not reach Held: %+v", f.agentCurrent().Status.HelmMaintenance)
+		}
+		before := f.h.settlementReleases
+		if handled, err := f.runMaintenance(); err != nil || !handled {
+			t.Fatalf("maintenance: handled=%v error=%v", handled, err)
+		}
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		if f.h.settlementReleases != before {
+			t.Fatal("a granted handoff gave up its claim before its reapply")
+		}
 	})
 }
 

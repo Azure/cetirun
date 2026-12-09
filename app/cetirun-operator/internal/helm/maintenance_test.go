@@ -594,39 +594,81 @@ spec:
 }
 
 // releaseSecretView presents the revisions of cfg as the release Secrets of
-// the Secrets driver, with resource versions, for the claim of a settlement.
-// The release and its Secret are one object there, so an update of its labels
-// changes the labels of the release.
+// the Secrets driver, with resource versions, for the claim of a settlement and
+// the completion receipt of a write. The release and its Secret are one object
+// there, so an update of its labels changes the labels of the release, and a
+// write of either changes the resource version that both readers see.
 type releaseSecretView struct {
 	typedcore.SecretInterface
 	cfg      *action.Configuration
+	releases driver.Driver
 	versions map[string]int
 	// read changes a Secret as it is read, for a claim that lands after the
 	// release was read; conflict fails an update.
 	read     func(*corev1.Secret)
 	conflict error
+	// afterGet runs after each read of a revision, from Helm storage or as
+	// its Secret, for a write of another Pod that lands after that read.
+	afterGet func(key string)
 }
 
 func claimableRevisions(t *testing.T, c *Client, cfg *action.Configuration) *releaseSecretView {
 	t.Helper()
-	view := &releaseSecretView{cfg: cfg, versions: map[string]int{}}
+	view := &releaseSecretView{cfg: cfg, releases: cfg.Releases.Driver, versions: map[string]int{}}
+	cfg.Releases = storage.Init(&versionedReleases{Driver: cfg.Releases.Driver, view: view})
 	c.secrets = func(*action.Configuration, string) (typedcore.SecretInterface, error) { return view, nil }
 	return view
 }
 
-func (v *releaseSecretView) revision(name string) (*release.Release, error) {
-	var version int
-	if _, err := fmt.Sscanf(strings.TrimPrefix(name, "sh.helm.release.v1."+maintenanceReleaseName+"."), "v%d", &version); err != nil {
-		return nil, err
+// versionedReleases advances the resource version of the release Secret of a
+// revision with each write of Helm storage, as Kubernetes does.
+type versionedReleases struct {
+	driver.Driver
+	view *releaseSecretView
+}
+
+func (d *versionedReleases) Get(key string) (*release.Release, error) {
+	rel, err := d.Driver.Get(key)
+	if d.view.afterGet != nil {
+		d.view.afterGet(key)
 	}
-	rel, err := v.cfg.Releases.Get(maintenanceReleaseName, version)
+	return rel, err
+}
+
+func (d *versionedReleases) Create(key string, rel *release.Release) error {
+	if err := d.Driver.Create(key, rel); err != nil {
+		return err
+	}
+	d.view.versions[key]++
+	return nil
+}
+
+func (d *versionedReleases) Update(key string, rel *release.Release) error {
+	if err := d.Driver.Update(key, rel); err != nil {
+		return err
+	}
+	d.view.versions[key]++
+	return nil
+}
+
+func (d *versionedReleases) Delete(key string) (*release.Release, error) {
+	rel, err := d.Driver.Delete(key)
+	if err == nil {
+		d.view.versions[key]++
+	}
+	return rel, err
+}
+
+func (v *releaseSecretView) revision(key string) (*release.Release, error) {
+	rel, err := v.releases.Get(key)
 	if err != nil {
-		return nil, apierrors.NewNotFound(corev1.Resource("secrets"), name)
+		return nil, apierrors.NewNotFound(corev1.Resource("secrets"), key)
 	}
 	return rel, nil
 }
 
 func (v *releaseSecretView) Get(_ context.Context, name string, _ metav1.GetOptions) (*corev1.Secret, error) {
+	version := v.versions[name]
 	rel, err := v.revision(name)
 	if err != nil {
 		return nil, err
@@ -635,35 +677,40 @@ func (v *releaseSecretView) Get(_ context.Context, name string, _ metav1.GetOpti
 	for key, value := range rel.Labels {
 		labels[key] = value
 	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: maintenanceNamespace, Labels: labels,
-		ResourceVersion: fmt.Sprint(v.versions[name])}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rel.Namespace, Labels: labels,
+		ResourceVersion: fmt.Sprint(version)}}
 	if v.read != nil {
 		v.read(secret)
+	}
+	if v.afterGet != nil {
+		v.afterGet(name)
 	}
 	return secret, nil
 }
 
+// Update is conditional on the resource version of the Secret, unless the
+// Secret has none, as Kubernetes allows for Secrets.
 func (v *releaseSecretView) Update(_ context.Context, secret *corev1.Secret, _ metav1.UpdateOptions) (*corev1.Secret, error) {
 	if v.conflict != nil {
 		return nil, v.conflict
 	}
-	if secret.ResourceVersion != fmt.Sprint(v.versions[secret.Name]) {
+	if secret.ResourceVersion != "" && secret.ResourceVersion != fmt.Sprint(v.versions[secret.Name]) {
 		return nil, apierrors.NewConflict(corev1.Resource("secrets"), secret.Name, errors.New("stale resource version"))
 	}
 	rel, err := v.revision(secret.Name)
 	if err != nil {
 		return nil, err
 	}
-	rel.Labels = map[string]string{}
+	updated := *rel
+	updated.Labels = map[string]string{}
 	for key, value := range secret.Labels {
 		if key != "owner" && key != "name" && key != "version" && key != "status" {
-			rel.Labels[key] = value
+			updated.Labels[key] = value
 		}
 	}
-	if err := v.cfg.Releases.Update(rel); err != nil {
+	if err := v.cfg.Releases.Update(&updated); err != nil {
 		return nil, err
 	}
-	v.versions[secret.Name]++
 	return secret, nil
 }
 
@@ -1147,6 +1194,199 @@ spec:
 	history, historyErr := cfg.Releases.History(maintenanceReleaseName)
 	if err == nil || historyErr != nil || len(history) != 1 || kube.objects[path] == nil || len(kube.removed) != 0 {
 		t.Fatalf("the upgrade went on although Helm would delete an object of another release: %v, %d revisions", err, len(history))
+	}
+}
+
+// The last deployed revision enabled the Copilot proxy, and a retry that
+// disabled it failed before Helm deleted the proxy; the next retry lacks it
+// too. Helm deletes the proxy with that upgrade, but it only logs a deletion
+// that fails, and records the upgrade all the same, after which no revision
+// lists the proxy.
+func TestOrdinaryUpgradeRemovesTheObjectsOfItsBaseline(t *testing.T) {
+	const proxy = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	p, cfg, kube, _ := maintenanceFixture(t, false)
+	deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := sandboxReleaseCopy(deployed)
+	failed.Version, failed.Info.Status = 2, release.StatusFailed
+	deployed.Manifest += proxy
+	if err := cfg.Releases.Update(deployed); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Releases.Create(failed); err != nil {
+		t.Fatal(err)
+	}
+	object := &unstructured.Unstructured{}
+	object.SetAPIVersion("apps/v1")
+	object.SetKind("Deployment")
+	object.SetName("copilot-proxy")
+	object.SetNamespace(maintenanceNamespace)
+	object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+	object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+	object.SetUID("synthetic-copilot-proxy")
+	path := sandboxTestPath(object)
+	kube.objects[path] = object
+	c := &Client{}
+	c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+	claimableRevisions(t, c, cfg)
+	upgrade := func() error {
+		return c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+	}
+	kube.helmDeleteFails = true
+	// A removal that fails creates no revision, which would no longer list
+	// the proxy.
+	kube.deleteError = errors.New("synthetic delete failure")
+	err = upgrade()
+	history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+	if err == nil || historyErr != nil || len(history) != 2 || kube.objects[path] == nil {
+		t.Fatalf("the upgrade went on without the removal of the proxy: %v, %d revisions", err, len(history))
+	}
+	kube.deleteError = nil
+	if err := upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := cfg.Releases.Last(maintenanceReleaseName)
+	if err != nil || latest.Version != 3 || latest.Info.Status != release.StatusDeployed {
+		t.Fatal("the upgrade did not deploy after the failed revision", err)
+	}
+	if kube.objects[path] != nil || !slices.Equal(kube.removed, []string{path}) {
+		t.Fatalf("the proxy of the deployed revision outlived the upgrade: removed %v", kube.removed)
+	}
+}
+
+// A failed revision changed the Pod template of the StatefulSet, and its
+// upgrade rolled the Pod onto that template; the retry has the values of the
+// deployed revision again. The settlement patches the StatefulSet before the
+// pre-upgrade hook of the chart checks that HOME stays, so it checks first
+// that the Pod it would stop or replace keeps its claims.
+func TestOrdinaryUpgradeKeepsHomeBeforeItPatchesAStatefulSet(t *testing.T) {
+	const (
+		env    = "          env:\n            - name: EXAMPLE\n              value: from-the-failed-revision\n"
+		volume = "      volumes:\n        - name: extra\n          persistentVolumeClaim:\n            claimName: extra-home\n"
+	)
+	for _, test := range []struct {
+		name string
+		// change is what the failed revision added to the Pod template: an
+		// environment variable, or the volume of another claim.
+		change string
+		// deleting is a claim of the Pod that is being deleted.
+		deleting string
+		stopped  bool
+		// invalid also changes the claim template, which Kubernetes refuses.
+		invalid bool
+		node    string
+		refused string
+	}{
+		{"a claim that the replacement mounts", env, "", false, false, "node-a", ""},
+		{"a claim that is being deleted", env, "data-runtime-0", false, false, "node-a", "data-runtime-0"},
+		{"a claim that the replacement does not mount", volume, "", false, false, "node-a", "extra-home"},
+		{"a stop", volume, "", true, false, "node-a", ""},
+		{"a stop with a claim that is being deleted", env, "data-runtime-0", true, false, "node-a", "data-runtime-0"},
+		{"a patch that Kubernetes refuses", volume, "", false, true, "node-a", ""},
+		{"a Pod on no node", volume, "data-runtime-0", false, false, "", ""},
+		{"no Pod", volume, "data-runtime-0", false, false, "none", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, false)
+			p.Values["replicaCount"] = 1
+			if test.stopped {
+				p.Values["replicaCount"] = 0
+			}
+			deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := sandboxReleaseCopy(deployed)
+			failed.Version, failed.Info.Status = 2, release.StatusFailed
+			anchor := "          image: registry.example.com/runtime:1\n"
+			if test.change == volume {
+				anchor = "      serviceAccountName: agent\n"
+			}
+			if !strings.Contains(failed.Manifest, anchor) || !strings.Contains(failed.Manifest, "storage: 1Gi") {
+				t.Fatal("the deployed manifest has no Pod template or claim template to change")
+			}
+			failed.Manifest = strings.Replace(failed.Manifest, anchor, anchor+test.change, 1)
+			if test.invalid {
+				failed.Manifest = strings.Replace(failed.Manifest, "storage: 1Gi", "storage: 2Gi", 1)
+			}
+			if err := cfg.Releases.Create(failed); err != nil {
+				t.Fatal(err)
+			}
+			// What the failed upgrade left live.
+			objects, err := kube.Build(strings.NewReader(failed.Manifest), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var set *unstructured.Unstructured
+			for _, info := range objects {
+				if object := info.Object.(*unstructured.Unstructured); object.GetKind() == "StatefulSet" {
+					set = object
+				}
+			}
+			if set == nil {
+				t.Fatal("the failed revision has no StatefulSet")
+			}
+			setPath := sandboxTestPath(set)
+			live := kube.objects[setPath]
+			if live == nil {
+				t.Fatal("the fixture did not install the StatefulSet")
+			}
+			live.Object["spec"] = set.Object["spec"]
+			seed := func(object *unstructured.Unstructured) {
+				object.SetNamespace(maintenanceNamespace)
+				kube.objects[sandboxTestPath(object)] = object
+			}
+			volumes := []any{map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": "data-runtime-0"}}}
+			if test.change == volume {
+				volumes = append(volumes, map[string]any{"name": "extra", "persistentVolumeClaim": map[string]any{"claimName": "extra-home"}})
+			}
+			if test.node != "none" {
+				pod := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Pod",
+					"spec": map[string]any{"nodeName": test.node, "volumes": volumes}, "status": map[string]any{"phase": "Running"}}}
+				pod.SetName("runtime-0")
+				seed(pod)
+			}
+			for _, name := range []string{"data-runtime-0", "extra-home"} {
+				claim := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "PersistentVolumeClaim"}}
+				claim.SetName(name)
+				if name == test.deleting {
+					claim.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+				}
+				seed(claim)
+			}
+			if test.invalid {
+				kube.patchInvalid = map[string]bool{setPath: true}
+			}
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			claimableRevisions(t, c, cfg)
+			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			history, historyErr := cfg.Releases.History(maintenanceReleaseName)
+			if historyErr != nil {
+				t.Fatal(historyErr)
+			}
+			if test.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), test.refused) || kube.patched[setPath] != nil || len(history) != 2 {
+					t.Fatalf("the settlement changed the Pod of the StatefulSet although its claim %s would not stay: %v, %d revisions",
+						test.refused, err, len(history))
+				}
+				return
+			}
+			if err != nil || len(history) != 3 || (kube.patched[setPath] == nil) != test.invalid {
+				t.Fatalf("the settlement did not patch the StatefulSet whose claims stay: %v, %d revisions", err, len(history))
+			}
+		})
 	}
 }
 
@@ -1770,13 +2010,17 @@ func TestMaintenancePreflightPlansTheRepairedHeldRevision(t *testing.T) {
 			if test.change != nil {
 				test.change(p)
 			}
-			manifest, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, test.revision,
+			manifest, baseline, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, test.revision,
 				func(context.Context, string) (*action.Configuration, error) { return cfg, nil })
 			if (err == nil) != test.compatible {
 				t.Fatalf("preflight error %v, want compatible %t", err, test.compatible)
 			}
 			if test.compatible && (!strings.Contains(manifest, "name: readonly") || !strings.Contains(manifest, "message: \"desired\"")) {
 				t.Fatalf("the preflight did not return the planned manifest: %q", manifest)
+			}
+			// Helm patches from the deployed revision, which the held one follows.
+			if test.compatible && (!strings.Contains(baseline, "name: readonly") || !strings.Contains(baseline, "message: \"original\"")) {
+				t.Fatalf("the preflight did not return the baseline of the update: %q", baseline)
 			}
 			held, err := cfg.Releases.Get(maintenanceReleaseName, 2)
 			if err != nil || held.Info.Status != release.StatusPendingUpgrade || store.writes != 0 || len(kube.writes) != 0 || kube.deletes != 0 || kube.hooks != 0 {
@@ -1861,7 +2105,7 @@ func TestMaintenanceCustomPreparationReadsTheHeldRevisionAsRepaired(t *testing.T
 	}
 	next.namespace, next.apiValidated = maintenanceNamespace, true
 	kube.writes = nil
-	if _, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, next, 2,
+	if _, _, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, next, 2,
 		func(context.Context, string) (*action.Configuration, error) { return cfg, nil }); err != nil {
 		t.Fatal(err)
 	}

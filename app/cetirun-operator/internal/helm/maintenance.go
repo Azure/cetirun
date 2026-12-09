@@ -311,8 +311,9 @@ var errMaintenancePreflightWrite = errors.New("the maintenance preflight writes 
 // release later. It runs the planning and the checks of
 // InstallOrUpgradeMaintenance against the held revision, which it reads as the
 // failed revision that the repair of a pending revision leaves, and returns
-// the planned manifest. It writes nothing.
-func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) (string, error) {
+// the planned manifest and the manifest of the baseline that the update of
+// Helm patches from. It writes nothing.
+func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) (string, string, error) {
 	return maintenancePreflight(ctx, namespace, name, prepared, heldRevision, func(ctx context.Context, namespace string) (*action.Configuration, error) {
 		return maintenanceActionConfig(ctx, namespace, func(context.Context) error { return errMaintenancePreflightWrite })
 	})
@@ -320,27 +321,27 @@ func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name strin
 
 func maintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int,
 	configure func(context.Context, string) (*action.Configuration, error),
-) (string, error) {
+) (string, string, error) {
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !maintenancePreparationBound(namespace, name, prepared, heldRevision) {
-		return "", configurationError(fmt.Errorf("the maintenance preflight requires a bound ordinary zero-replica preparation and a held revision"))
+		return "", "", configurationError(fmt.Errorf("the maintenance preflight requires a bound ordinary zero-replica preparation and a held revision"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
 	cfg, err := configure(ctx, namespace)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	planned := heldRevisionView(cfg, heldRevision)
 	copy := *prepared
 	mode := &maintenanceMode{ctx: ctx, guard: func(context.Context) error { return nil }, source: prepared, input: prepared.inputDigest(),
 		namespace: namespace, name: name, revision: heldRevision}
 	if _, err := mode.prepare(planned, &copy); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return mode.manifest, nil
+	return mode.manifest, mode.base.Manifest, nil
 }
 
 // heldRevisionView reads a pending revision of the given version as the failed

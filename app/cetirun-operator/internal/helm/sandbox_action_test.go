@@ -174,6 +174,9 @@ type sandboxActionKube struct {
 	deletes     int
 	removed     []string
 	deleteError error
+	// helmDeleteFails makes the deletions of Update fail, which Helm only
+	// logs.
+	helmDeleteFails bool
 	// patched keeps the result of each API patch; patchInvalid rejects a
 	// patch of a path as invalid.
 	patched      map[string]*unstructured.Unstructured
@@ -400,6 +403,9 @@ func (k *sandboxActionKube) Update(original, target kube.ResourceList, force boo
 		return result, err
 	}
 	for _, removed := range original.Difference(target) {
+		if k.helmDeleteFails {
+			continue
+		}
 		k.mu.Lock()
 		key := sandboxTestPath(removed.Object.(*unstructured.Unstructured))
 		if k.objects[key] != nil {

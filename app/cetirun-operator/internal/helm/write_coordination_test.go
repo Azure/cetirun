@@ -76,6 +76,7 @@ func TestMaintenanceQuiescenceNeedsItsCompletedWriter(t *testing.T) {
 		t.Fatal("running SDK writer was treated as complete")
 	}
 	cfg := &action.Configuration{Releases: storage.Init(driver.NewMemory())}
+	claimableRevisions(t, c, cfg)
 	trackReleaseWrites(cfg, state)
 	if err := cfg.Releases.Create(current); err != nil {
 		t.Fatal(err)
@@ -174,6 +175,7 @@ func TestMaintenanceQuiescenceRecoversCompletedPendingWriter(t *testing.T) {
 	}
 	stored := storage.Init(driver.NewMemory())
 	cfg := &action.Configuration{Releases: stored}
+	claimableRevisions(t, c, cfg)
 	trackReleaseWrites(cfg, state)
 	current := &release.Release{Name: "example", Namespace: "test", Version: 7, Info: &release.Info{Status: release.StatusPendingInstall}}
 	if err := cfg.Releases.Create(current); err != nil {
@@ -287,6 +289,7 @@ func TestReleaseWritesCarryTheirWriter(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := &action.Configuration{Releases: stored}
+		claimableRevisions(t, c, cfg)
 		trackReleaseWrites(cfg, state)
 		if err := cfg.Releases.Create(&release.Release{Name: "example", Namespace: "test", Version: version, Info: &release.Info{Status: release.StatusPendingUpgrade}}); err != nil {
 			t.Fatal(err)
@@ -310,6 +313,134 @@ func TestReleaseWritesCarryTheirWriter(t *testing.T) {
 	rel = write(&Client{}, 2)
 	if rel.Labels[writerUIDLabel] != "" || rel.Labels[writerPodLabel] != "" {
 		t.Fatalf("a process without a Pod identity named a writer: %v", rel.Labels)
+	}
+}
+
+// Another Operator Pod claims the settlement of a revision after its writer
+// read the release Secret to record the completion receipt. The receipt keeps
+// that claim.
+func TestCompletionReceiptKeepsALaterClaim(t *testing.T) {
+	c := &Client{}
+	c.SetWriter(testWriter, nil)
+	state, done, err := c.beginReleaseWrite("test", "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &action.Configuration{Releases: storage.Init(driver.NewMemory())}
+	secrets := claimableRevisions(t, c, cfg)
+	trackReleaseWrites(cfg, state)
+	if err := cfg.Releases.Create(&release.Release{Name: "example", Namespace: "test", Version: 7, Info: &release.Info{Status: release.StatusPendingUpgrade}}); err != nil {
+		t.Fatal(err)
+	}
+	claimed := false
+	secrets.afterGet = func(string) {
+		if claimed {
+			return
+		}
+		claimed = true
+		rel, err := cfg.Releases.Get("example", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim := *rel
+		claim.Labels = map[string]string{settlerNamespaceLabel: otherWriter.Namespace, settlerPodLabel: otherWriter.Name,
+			settlerUIDLabel: otherWriter.UID, settlerRevisionLabel: "7"}
+		maps.Copy(claim.Labels, rel.Labels)
+		if err := cfg.Releases.Update(&claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := done(); err != nil {
+		t.Fatal(err)
+	}
+	secrets.afterGet = nil
+	rel, err := cfg.Releases.Get("example", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settler, ok := settlerOf(rel); !claimed || !ok || settler != otherWriter || rel.Labels[completedRevisionLabel] != "7" {
+		t.Fatalf("the completion receipt dropped a claim that came after its read: %v", rel.Labels)
+	}
+}
+
+// A withdrawal, or a pass of a handoff that stops before Held, gives up the
+// claim of the settlement that its quiescence took, so that another Operator
+// Pod need not wait until this one ends. It keeps the claim of another Pod,
+// and one on another revision.
+func TestMaintenanceGivesUpItsSettlementClaim(t *testing.T) {
+	third := WriterIdentity{Namespace: "cetirun-system", Name: "cetirun-operator-6d8f9c7b5-klmno", UID: "2f8d4c11-6b3e-4a7f-9d21-5c0e8b7a3f44"}
+	running := func(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+		for _, pod := range []WriterIdentity{testWriter, third} {
+			if name == pod.Name {
+				return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID(pod.UID)},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning}}, nil
+			}
+		}
+		return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)
+	}
+	revision := func(labels map[string]string) *release.Release {
+		maps.Copy(labels, writerLabels(otherWriter, 8))
+		return &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: labels,
+			Info: &release.Info{Status: release.StatusFailed, LastDeployed: helmtime.Time{Time: time.Now().Add(-time.Hour)}}}
+	}
+	claim := func(pod WriterIdentity, revision int) map[string]string {
+		return map[string]string{settlerNamespaceLabel: pod.Namespace, settlerPodLabel: pod.Name, settlerUIDLabel: pod.UID,
+			settlerRevisionLabel: strconv.Itoa(revision)}
+	}
+	t.Run("after its quiescence", func(t *testing.T) {
+		current := revision(map[string]string{})
+		read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
+		c, other := &Client{}, &Client{}
+		heldRevisionSecret(c, current)
+		other.secrets = c.secrets
+		c.SetWriter(testWriter, running)
+		other.SetWriter(third, running)
+		if err := c.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+			t.Fatal(err)
+		}
+		if other.maintenanceQuiescent(context.Background(), "test", "example", read) == nil {
+			t.Fatal("another Pod passed while this Pod held the claim")
+		}
+		if err := c.releaseMaintenanceSettlement(context.Background(), "test", "example", read); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := settlerOf(current); ok {
+			t.Fatalf("the claim stayed: %v", current.Labels)
+		}
+		if err := other.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+			t.Fatalf("another Pod still waited for the claim that this Pod gave up: %v", err)
+		}
+	})
+	for _, test := range []struct {
+		name   string
+		labels map[string]string
+		active bool
+	}{
+		{"the claim of another Pod", claim(third, 8), false},
+		{"its claim of an earlier revision", claim(testWriter, 7), false},
+		{"its claim while a writer of this Pod runs", claim(testWriter, 8), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := revision(maps.Clone(test.labels))
+			kept := maps.Clone(current.Labels)
+			read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
+			c := &Client{}
+			heldRevisionSecret(c, current)
+			c.SetWriter(testWriter, running)
+			if test.active {
+				_, done, err := c.beginReleaseWrite("test", "example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = done() }()
+			}
+			if err := c.releaseMaintenanceSettlement(context.Background(), "test", "example", read); (err != nil) != test.active {
+				t.Fatalf("release error %v, want one while a writer runs: %t", err, test.active)
+			}
+			if !maps.Equal(current.Labels, kept) {
+				t.Fatalf("a claim that this Pod does not hold for the revision changed: %v", current.Labels)
+			}
+		})
 	}
 }
 

@@ -862,8 +862,8 @@ func (h *cetiAdminInstallationHelm) PrepareHeld(namespace string, values map[str
 	return h.Prepare(namespace, values, version)
 }
 
-func (h *cetiAdminInstallationHelm) MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) (string, error) {
-	return "", nil
+func (h *cetiAdminInstallationHelm) MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) (string, string, error) {
+	return "", "", nil
 }
 
 func newCetiAdminInstallationAPI(t *testing.T, enabled bool) *cetiAdminInstallationAPI {

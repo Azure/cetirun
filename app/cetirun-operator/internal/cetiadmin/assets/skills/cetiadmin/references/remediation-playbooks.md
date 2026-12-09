@@ -166,8 +166,10 @@ as the restoration will once that revision is marked `failed`, and runs the
 checks of the restoration: the objects and hooks of the release, the fields
 that it may change, the live objects that it binds, the live state of the
 objects that it does not write, such as NetworkPolicies, which must already
-match the release, and the fields that Kubernetes does not let it change in the
-objects that it writes, such as the data of an immutable ConfigMap. If the
+match the release, and the objects that it writes, as the update of Helm writes
+them, which Kubernetes must accept: the update keeps a key that only the live
+ConfigMap has, but it may not change the data of an immutable ConfigMap or put
+a key in both the data and the binary data of a ConfigMap. If the
 restoration could not release the handoff, the request stays `Blocked` before
 `Held`, for example with `MaintenanceRestorationIncompatible`,
 `MaintenanceManifestUnbound`, or `MaintenanceConfigurationUnavailable`.
