@@ -6467,7 +6467,8 @@ class GuardTest(unittest.TestCase):
         # sent none to gpt-5; and one that gave a Responses API call through Chat Completions a level before LiteLLM's
         # model_alias_map named the model there sent low for none to gpt-6-astra, which the map renames to gpt-5.1.
         # Sixth review of #752: and one that judged the sampling of a Responses API call without the reasoning object of
-        # its extra_body left temperature 0 beside low for gpt-5.1.
+        # its extra_body left temperature 0 beside low for gpt-5.1; one that kept only the effort of that object lost
+        # gpt-5's summary.
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
         with self.assertLogs(LOGGER, "WARNING"):
@@ -6475,6 +6476,12 @@ class GuardTest(unittest.TestCase):
         sent = self.module.chat_sent_effort
         levels = self.module.requested_levels
         overlaid = self.module.overlaid_reasoning
+        put = self.module.set_effort_value
+
+        def effort_only(request_kwargs, field, value):
+            if field == self.module.EXTRA_BODY_REASONING and isinstance(value, dict):
+                value = {"effort": value["effort"]} if "effort" in value else None
+            return put(request_kwargs, field, value)
         hook = self.module.Guard.async_pre_call_deployment_hook
 
         async def early(guard, kwargs, call_type):
@@ -6491,7 +6498,8 @@ class GuardTest(unittest.TestCase):
                     field: level for field, level in levels(kwargs, responses).items()
                     if field != self.module.EXTRA_BODY_REASONING}),
                 ("early", None, early),
-                ("responses sampling", "overlaid_reasoning", lambda kwargs: None)):
+                ("responses sampling", "overlaid_reasoning", lambda kwargs: None),
+                ("rest of the overlay", "set_effort_value", effort_only)):
             if attribute is None:
                 self.module.Guard.async_pre_call_deployment_hook = mutated
             else:
@@ -6501,7 +6509,7 @@ class GuardTest(unittest.TestCase):
                     self.assertIs(self.module.exercise_call_changes(), False)
             finally:
                 self.module.chat_sent_effort, self.module.requested_levels = sent, levels
-                self.module.overlaid_reasoning = overlaid
+                self.module.overlaid_reasoning, self.module.set_effort_value = overlaid, put
                 self.module.Guard.async_pre_call_deployment_hook = hook
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
