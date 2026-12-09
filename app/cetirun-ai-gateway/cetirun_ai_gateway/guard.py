@@ -220,7 +220,8 @@ model each failed, out of the user's sight. LiteLLM's own rules decide, read
 from LiteLLM, for the provider through which LiteLLM calls the deployment, the
 model that it judges for the call and the effort that it sends. LiteLLM calls an
 Azure AI Foundry deployment of a model that OpenAI's catalogue lists through
-Azure, unless its api_base is Foundry's model inference endpoint. On Chat
+Azure, unless its api_base is Foundry's model inference endpoint; a stored
+credential that the deployment names can give that api_base. On Chat
 Completions: for Azure, the call's base_model, else the model; for OpenAI,
 Foundry and a Copilot route, the model; the effort rounded to the levels that
 the deployment declares, without what the call's additional_drop_params remove,
@@ -521,6 +522,11 @@ NESTED_PATHS_MODULE = "litellm.litellm_core_utils.dot_notation_indexing"
 MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages", "anthropic_messages"))
 MESSAGES_DISPATCH_MODULE = "litellm.messages.dispatch"
 NATIVE_MESSAGES = "messages"
+# The argument of a call that names a stored credential (litellm_credential_name), LiteLLM's module that finds such a
+# credential (CredentialAccessor), and its module that fills a call's arguments from it (with_named_credential).
+CREDENTIAL_NAME = "litellm_credential_name"
+CREDENTIAL_ACCESSOR_MODULE = "litellm.litellm_core_utils.credential_accessor"
+NAMED_CREDENTIAL_MODULE = "litellm.utils"
 # Where an auto router records its choice on a request, with its own name.
 ROUTING_DECISION = "routing_decision"
 ROUTER_NAME = "router_model_name"
@@ -1548,11 +1554,11 @@ def judged_turn(turn, deployment, model, allowed):
     reasoning of a model that does not reason goes; and so do the sampling parameters that the model refuses while it
     reasons, by LiteLLM's mapper of the Responses API. LiteLLM sends the turn as it is, without its mapper, so the drop
     settings of a call do not apply to it, and the provider gets what the mapper would refuse; and a deployment that
-    declares levels that take the turn's effort, or says that its model reasons, keeps its reasoning, whatever the
-    mapper says of the model's name. A parameter that the deployment allows (allowed_openai_params) and that those two
-    rules removed comes back as the effort left it, as LiteLLM's Responses API sends it with drop_params; an effort
-    that the deployment does not take stays out, as on a call over HTTP. The turn keeps its model: the connection's
-    deployment decides."""
+    declares levels that take the turn's effort, or declares none and says that its model reasons, keeps its
+    reasoning, whatever the mapper says of the model's name. A parameter that the deployment allows
+    (allowed_openai_params) and that those two rules removed comes back as the effort left it, as LiteLLM's Responses
+    API sends it with drop_params; an effort that the deployment does not take stays out, as on a call over HTTP.
+    The turn keeps its model: the connection's deployment decides."""
     judged = {name: value for name, value in turn.items() if name not in LITELLM_CALL_SETTINGS}
     changes, efforts = send_taken_effort(judged, deployment, True)
     taken = dict(judged)
@@ -1959,7 +1965,8 @@ def exercise_reasoning_rules():
     that. Its mapper there judges a model name with a path by its last part: it refuses reasoning for
     openai/team/gpt-4o, which Chat Completions take reasoning_effort for, also when the deployment declares levels
     that take it or says that its model reasons; a turn of a native Responses WebSocket, which LiteLLM sends without
-    the mapper, keeps it. It refuses an effort of none for gpt-5, which
+    the mapper, keeps it, unless the deployment that says so declares levels, also none, that do not take it. It
+    refuses an effort of none for gpt-5, which
     the price table marks as refused, and takes medium, the level at which the guard asks it whether a model reasons, so
     gpt-5 keeps its reasoning object. LiteLLM sends a Messages API call to OpenAI's gpt-5 through another API, unless the
     deployment serves the Messages API itself, and to Anthropic as it is. Its rules leave max to the route: Azure's
@@ -1981,6 +1988,7 @@ def exercise_reasoning_rules():
     team = {"litellm_params": {"model": "openai/team/gpt-4o"}}
     declared_team = {**team, "model_info": declared["model_info"]}
     reasoning_team = {**team, "model_info": {"supports_reasoning": True}}
+    unlisted_team = {**team, "model_info": {"supports_reasoning": True, "reasoning_effort_levels": []}}
     gpt51, gpt55 = {"litellm_params": {"model": "openai/gpt-5.1"}}, {"litellm_params": {"model": "openai/gpt-5.5"}}
     azure41 = {"litellm_params": {"model": "azure/gpt-4.1", "api_base": EXERCISE_AZURE_OPENAI}}
     sampled = {"temperature": 0, "top_p": 0.5, ALLOWED_PARAMETERS: ["top_p"], "reasoning": {"effort": "high"}}
@@ -2052,8 +2060,8 @@ def exercise_reasoning_rules():
             and not refuses_reasoning(team) and strip_refused_reasoning({"reasoning": {"effort": "low"}}, team, True)
             == ["reasoning"]
             and [strip_refused_reasoning({"reasoning": {"effort": "low"}}, target, True, mapped)
-                 for target in (declared_team, reasoning_team) for mapped in (True, False)]
-            == [["reasoning"], [], ["reasoning"], []]
+                 for target in (declared_team, reasoning_team, unlisted_team) for mapped in (True, False)]
+            == [["reasoning"], [], ["reasoning"], [], ["reasoning"], ["reasoning"]]
             and strip_refused_reasoning({"reasoning": {"effort": "none"}}, gpt5, True) == []
             and "max" in (deployment_efforts(sol, True, {}) or ())
             and "max" not in (deployment_efforts(sol) or ("max",)) and "xhigh" in (deployment_efforts(sol) or ())
@@ -2088,7 +2096,8 @@ def exercise_call_changes():
     own Messages API, which takes its sampling parameters. A Chat Completions call goes to its base_url over its
     api_base, by which LiteLLM resolves an Azure AI Foundry deployment, to the model that LiteLLM's model_alias_map
     names for its model, and to its deployment_id over that, on Azure, as a call with the azure flag goes to Azure; a
-    Responses API call goes to its api_base. On
+    Responses API call goes to its api_base. A deployment without an api_base of its own gets the api_base of the
+    stored credential that it names, which LiteLLM fills in after the deployment hook. On
     the Responses API, gpt-5, which takes no effort of none, gets its weakest level in the reasoning object, with the
     rest of the object. On Chat Completions, a deployment that declares low and high gets low for none, before its
     drop_params have LiteLLM drop none, and Azure's gpt-6-sol gets xhigh for max, which LiteLLM passes on for its
@@ -2104,11 +2113,18 @@ def exercise_call_changes():
     own, and goes for a model of the GPT-6 series whose levels the guard does not know."""
 
     def deployment(name, model, info=None, **params):
+        params = {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
+                  "mock_response": EXERCISE_CONTENT, **params}
         return {"model_name": name, "model_info": {"id": name, **(info or {})},
-                "litellm_params": {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
-                                   "mock_response": EXERCISE_CONTENT, **params}}
+                "litellm_params": {key: value for key, value in params.items() if value is not None}}
+
+    from litellm.types.utils import CredentialItem
 
     azure = {"api_version": "2025-04-01-preview"}
+    # A stored credential with an Azure OpenAI endpoint (credential), which a deployment names (stored).
+    credential = CredentialItem(credential_name=f"{EXERCISE_MODEL}-credential", credential_info={},
+                                credential_values={"api_base": EXERCISE_AZURE_OPENAI})
+    stored = {CREDENTIAL_NAME: credential.credential_name}
     refused = ((deployment(f"{EXERCISE_MODEL}-no-reasoning", "openai/gpt-4o"), {"reasoning_effort": "low"}),
                (deployment(f"{EXERCISE_MODEL}-reasoning", "openai/gpt-5"), {"temperature": 0, "top_p": 0.5}),
                (deployment(f"{EXERCISE_MODEL}-azure", "azure/gpt-5", **azure), {"reasoning_effort": "none",
@@ -2138,7 +2154,14 @@ def exercise_call_changes():
                (deployment(f"{EXERCISE_MODEL}-azure-flag", "gpt-4o", azure=True, base_model="azure/gpt-5", **azure),
                 {"temperature": 0}),
                # Chat Completions rename a model by LiteLLM's model_alias_map (aliases below), here to openai/gpt-5.
-               (deployment(f"{EXERCISE_MODEL}-alias", f"openai/{EXERCISE_MODEL}-alias"), {"temperature": 0}))
+               (deployment(f"{EXERCISE_MODEL}-alias", f"openai/{EXERCISE_MODEL}-alias"), {"temperature": 0}),
+               # The Azure OpenAI endpoint of a stored credential, which LiteLLM fills in after the deployment hook for a
+               # deployment without an api_base of its own, as LiteLLM then calls the Foundry deployment through Azure.
+               (deployment(f"{EXERCISE_MODEL}-foundry-credential", "azure_ai/gpt-4o", api_base=None,
+                           base_model="azure/gpt-5", **stored, **azure), {"temperature": 0}),
+               # But not over the deployment's own api_base, Foundry's model inference endpoint here.
+               (deployment(f"{EXERCISE_MODEL}-foundry-credential-own", "azure_ai/gpt-5", api_base=EXERCISE_FOUNDRY,
+                           base_model="azure/gpt-4o", **stored, **azure), {"temperature": 0}))
     kept = ((deployment(f"{EXERCISE_MODEL}-foundry-azure-kept", "azure_ai/gpt-5", api_base=EXERCISE_AZURE_OPENAI,
                         base_model="azure/gpt-4o", **azure), {"temperature": 0}),
             (deployment(f"{EXERCISE_MODEL}-foundry-base-url-kept", "azure_ai/gpt-5", api_base=EXERCISE_FOUNDRY,
@@ -2147,7 +2170,9 @@ def exercise_call_changes():
              {"temperature": 0}),
             (deployment(f"{EXERCISE_MODEL}-azure-flag-kept", "gpt-5", azure=True, base_model="azure/gpt-4o", **azure),
              {"temperature": 0}),
-            (deployment(f"{EXERCISE_MODEL}-alias-kept", f"openai/gpt-5-{EXERCISE_MODEL}-alias"), {"temperature": 0}))
+            (deployment(f"{EXERCISE_MODEL}-alias-kept", f"openai/gpt-5-{EXERCISE_MODEL}-alias"), {"temperature": 0}),
+            (deployment(f"{EXERCISE_MODEL}-foundry-credential-kept", "azure_ai/gpt-5", api_base=None,
+                        base_model="azure/gpt-4o", **stored, **azure), {"temperature": 0}))
     aliases = {f"openai/{EXERCISE_MODEL}-alias": "openai/gpt-5", f"openai/gpt-5-{EXERCISE_MODEL}-alias": "openai/gpt-4o"}
     # The Responses API calls, and what the guard changes in each: a value, or None for a parameter that goes.
     responses = (
@@ -2263,12 +2288,14 @@ def exercise_call_changes():
         return "responses" if responses_call(call_type) else "messages" if messages_call(call_type) else "chat"
 
     callbacks, renames = litellm.callbacks, getattr(litellm, "model_alias_map", None)
+    credentials = getattr(litellm, "credential_list", None)
     litellm.callbacks = [*(callbacks if handler in callbacks else [*callbacks, handler]), recorder]
     litellm.model_alias_map = {**(renames if isinstance(renames, dict) else {}), **aliases}
+    litellm.credential_list = [*(credentials if isinstance(credentials, list) else ()), credential]
     try:
         answered = asyncio.run(answers()) == [EXERCISE_CONTENT] * (len(refused) + len(kept))
     finally:
-        litellm.callbacks, litellm.model_alias_map = callbacks, renames
+        litellm.callbacks, litellm.model_alias_map, litellm.credential_list = callbacks, renames, credentials
     seen = {}
     for call_type, kwargs in recorder.calls:
         info = kwargs.get("model_info")
@@ -2330,6 +2357,7 @@ def exercise_websocket_turns():
     team = connection("openai/team/gpt-4o", {"reasoning_effort_levels": ["low", "high"]})
     undeclared = connection("openai/gpt-5", {"reasoning_effort_levels": []}, allowed_openai_params=["reasoning"])
     reasons = connection("openai/team/gpt-4o", {"supports_reasoning": True})
+    unlisted = connection("openai/team/gpt-4o", {"supports_reasoning": True, "reasoning_effort_levels": []})
     create = {"type": "response.create", "input": EXERCISE_MODEL}
     none, high = {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}
     nested = {"type": "response.create", "response": {"input": EXERCISE_MODEL}}
@@ -2339,8 +2367,8 @@ def exercise_websocket_turns():
     # none, gets its weakest level, with the rest of the reasoning object; a deployment that declares the level, or
     # says that its model reasons, keeps it, although LiteLLM's mapper of the Responses API, which a turn does not go
     # through, judges its name as that of a model that does not reason; and one that declares no level loses the
-    # effort, also when it allows the reasoning object. Without the guard's defaults, LiteLLM would send each turn as
-    # it fills it in.
+    # effort, also when it allows the reasoning object or says that its model reasons, in either form. Without the
+    # guard's defaults, LiteLLM would send each turn as it fills it in.
     return (turn(gpt55, {**create}) == {**create, **none, "temperature": 0}
             and turn(gpt55, {**create, **none, "temperature": 0.5}) == {**create, **none, "temperature": 0.5}
             and turn(sampled, {**create, **high}) == {**create, **high}
@@ -2349,7 +2377,9 @@ def exercise_websocket_turns():
             == {**create, "reasoning": {"effort": "minimal", "summary": "auto"}}
             and turn(team, {**create, "reasoning": {"effort": "low"}}) == {**create, "reasoning": {"effort": "low"}}
             and turn(reasons, {**create, "reasoning": {"effort": "low"}}) == {**create, "reasoning": {"effort": "low"}}
-            and turn(undeclared, {**create, **high}) == create)
+            and turn(undeclared, {**create, **high}) == create
+            and turn(unlisted, {**create, "reasoning": {"effort": "low"}}) == create
+            and turn(unlisted, {**nested, "response": {**nested["response"], **high}}) == nested)
 
 
 def exercise_unshared_effort_levels():
@@ -3658,12 +3688,13 @@ def declaration_takes_effort(request_kwargs, deployment, responses=False, mapped
     On Chat Completions, LiteLLM then allows reasoning_effort for the call itself, at the level that it rounded to the
     declaration (chat_reasoning). On the Responses API, it sends the reasoning object unless its mapper of that API
     refuses the reasoning (mapper_refuses_reasoning); a turn of a native Responses WebSocket goes to the provider
-    without that mapper (mapped off), so the declaration alone counts there: also a model_info that says that the
-    model reasons (supports_reasoning) without levels.
+    without that mapper (mapped off), so the declaration alone counts there. A deployment that declares no levels can
+    say there that its model reasons (supports_reasoning); declared levels, also none, decide over that word, as a
+    model that reasons can take no effort that a call selects.
     """
     if not responses:
         return chat_reasoning(request_kwargs, deployment)[1]
-    if not mapped and declares_reasoning(deployment):
+    if not mapped and declares_reasoning(deployment) and not declares_levels(deployment):
         return True
     return responses_reasoning(request_kwargs, deployment)[1] and not (
         mapped and mapper_refuses_reasoning(request_kwargs, deployment))
@@ -3674,6 +3705,16 @@ def declares_reasoning(deployment):
     model under a name of its own can."""
     info = deployment.get("model_info") if isinstance(deployment, dict) else None
     return isinstance(info, dict) and info.get("supports_reasoning") is True
+
+
+def declares_levels(deployment):
+    """Whether the deployment declares the reasoning efforts that it takes (reasoning_effort_levels), also as an empty
+    list, as LiteLLM reads its declaration (deployment_reasoning_effort_levels)."""
+    info = deployment.get("model_info") if isinstance(deployment, dict) else None
+    try:
+        return importlib.import_module(EFFORT_CAPABILITY_MODULE).deployment_reasoning_effort_levels(info) is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=True):
@@ -3699,8 +3740,8 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=
     Completions does not know and sends reasoning_effort to, and the mapper
     judges gpt-4o, which does not reason (mapper_refuses_any_reasoning). A turn
     of a native Responses WebSocket goes to the provider without that mapper
-    (mapped off): the deployment's declared levels, or its model_info's
-    supports_reasoning, keep its reasoning there.
+    (mapped off): the deployment's declared levels, or without them its
+    model_info's supports_reasoning, keep its reasoning there.
     """
     present = [name for name in REASONING_PARAMETERS if request_kwargs.get(name) is not None]
     if not present:
@@ -3727,16 +3768,19 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=
 def called_deployment(kwargs, chat=False):
     """The deployment that LiteLLM is about to call, from the arguments of the call, or None without a model.
 
-    The router calls a deployment with its litellm_params as arguments, and its model_info. On a Chat Completions
-    call, LiteLLM renames the model by its model_alias_map (litellm_settings), takes the call's base_url over its
-    api_base as the endpoint, and takes the azure provider for a call with the azure flag, and for a call with a
-    deployment_id, which it calls in place of the model (litellm.completion). So for such a call, the deployment's
-    api_base, provider and model are those; the call goes on to the deployment that the router picked. LiteLLM's
-    Responses API reads none of these.
+    The router calls a deployment with its litellm_params as arguments, and its model_info. After this hook, LiteLLM
+    fills in, on every API, the values of the stored credential that the call names where the call sets none
+    (with_stored_credential): such a credential can give the deployment its api_base. On a Chat Completions call,
+    LiteLLM renames the model by its model_alias_map (litellm_settings), takes the call's base_url over its api_base as
+    the endpoint, and takes the azure provider for a call with the azure flag, and for a call with a deployment_id,
+    which it calls in place of the model (litellm.completion). So for such a call, the deployment's api_base, provider
+    and model are those; the call goes on to the deployment that the router picked. LiteLLM's Responses API reads none
+    of these Chat Completions settings.
     """
     model = kwargs.get("model") if isinstance(kwargs, dict) else None
     if not isinstance(model, str) or not model:
         return None
+    kwargs = with_stored_credential(kwargs)
     params = {"model": model}
     for name in ("custom_llm_provider", "base_model", "api_base"):
         value = kwargs.get(name)
@@ -3757,6 +3801,20 @@ def called_deployment(kwargs, chat=False):
         params.update(model=named, custom_llm_provider="azure")
     info = kwargs.get("model_info")
     return {"litellm_params": params, "model_info": info if isinstance(info, dict) else {}}
+
+
+def with_stored_credential(kwargs):
+    """The arguments of a call with the values of the stored credential that it names (litellm_credential_name), where
+    it sets none of its own, as LiteLLM fills them in after the deployment hook (with_named_credential): the request's
+    and the deployment's own settings come first. A credential that LiteLLM does not have gives none; LiteLLM logs
+    it."""
+    try:
+        if importlib.import_module(CREDENTIAL_ACCESSOR_MODULE).CredentialAccessor.find_credential(
+                kwargs.get(CREDENTIAL_NAME)) is None:
+            return kwargs
+        return dict(importlib.import_module(NAMED_CREDENTIAL_MODULE).with_named_credential(kwargs))
+    except Exception:  # noqa: BLE001
+        return kwargs
 
 
 def called_model(kwargs):

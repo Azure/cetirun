@@ -2615,7 +2615,11 @@ these actions:
   model that OpenAI's catalog lists through its Azure provider, unless its
   `api_base` is Foundry's model inference endpoint
   (`https://<resource>.services.ai.azure.com/models`). Then the Azure rules
-  apply, with the `base_model`. On Chat Completions, a `base_url` takes the
+  apply, with the `base_model`. A stored credential that the deployment names
+  with `litellm_credential_name` can set this `api_base`. LiteLLM adds the
+  values of the credential that the request and the deployment do not set
+  themselves, after the guard runs, and the guard judges the request with
+  them. On Chat Completions, a `base_url` takes the
   place of the `api_base` here, as LiteLLM sends the request there; the
   Responses API uses the `api_base`. On Chat Completions, LiteLLM first renames
   the model by `litellm_settings.model_alias_map`. It also calls a deployment
@@ -2682,10 +2686,12 @@ these actions:
   with `allowed_openai_params` stays, but not an effort that the deployment
   does not take. As the turn does not go through the mapper, a deployment that
   declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
-  of a turn that these levels take, and so does a deployment with
-  `model_info.supports_reasoning: true`, also under a name such as
-  `openai/team/gpt-4o`. Over HTTP, the mapper refuses that reasoning, and the
-  guard removes it.
+  of a turn that these levels take. A deployment that declares no levels keeps
+  it with `model_info.supports_reasoning: true`, also under a name such as
+  `openai/team/gpt-4o`. Declared levels decide over `supports_reasoning`: with
+  `reasoning_effort_levels: []`, a turn to such a name loses its reasoning,
+  because the model takes no effort that a request selects. Over HTTP, the
+  mapper refuses that reasoning, and the guard removes it.
 - It sends each deployment a reasoning effort that the deployment takes, in
   place of a level that it does not take. This applies to `reasoning_effort` on
   Chat Completions and to `reasoning.effort` on the Responses API. For example,
