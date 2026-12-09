@@ -2312,21 +2312,22 @@ class GuardTest(unittest.TestCase):
         return asked
 
     def with_provider_resolution(self, catalogued=("gpt-4o", "gpt-5", "gpt-4.1", "gpt-5.4"), foundry_endpoint=True,
-                                 keeps_prefix=True):
+                                 keeps_prefix=True, process_wide_first=False):
         """LiteLLM's resolution of the model, the provider and the api_base of a call (get_llm_provider), where it
         changes the provider: it calls an azure_ai deployment of a model that OpenAI's catalogue lists through the
         azure provider, unless its api_base is Foundry's model inference endpoint (a host under services.ai.azure.com,
         outside /openai/deployments; without foundry_endpoint, also then), and such a model without a provider through
-        openai. A call without an api_base of its own takes the process-wide one (litellm.api_base). With
-        custom_llm_provider, the model keeps the prefix of another provider (unless keeps_prefix is off). And LiteLLM's
-        helper that names a provider that signs in on that lookup (declared_authenticating_provider). The lookups, as
-        (model, custom_llm_provider, api_base)."""
+        openai. A call without an api_base of its own takes the process-wide one (litellm.api_base); with
+        process_wide_first, a call with one does too. With custom_llm_provider, the model keeps the prefix of another
+        provider (unless keeps_prefix is off). And LiteLLM's helper that names a provider that signs in on that lookup
+        (declared_authenticating_provider). The lookups, as (model, custom_llm_provider, api_base)."""
         asked = []
         module = self.module
 
         def get_llm_provider(model, custom_llm_provider=None, api_base=None, api_key=None, litellm_params=None):
             asked.append((model, custom_llm_provider, api_base))
-            api_base = api_base or getattr(module.litellm, "api_base", None)
+            process_wide = getattr(module.litellm, "api_base", None)
+            api_base = (process_wide or api_base) if process_wide_first else (api_base or process_wide)
             if custom_llm_provider and model.split("/", 1)[0] != custom_llm_provider:
                 model = f"{custom_llm_provider}/{model}" if keeps_prefix else f"{custom_llm_provider}/{model.split('/')[-1]}"
             if "/" not in model and model in catalogued:
@@ -3053,10 +3054,15 @@ class GuardTest(unittest.TestCase):
             with self.subTest(default=default):
                 self.assertIs(self.module.chat_ends_in_responses(call, own), ends)
                 self.assertEqual(asked[-1][5], default)
-        # Without LiteLLM's resolution, the guard cannot tell, and the call counts as one on Chat Completions.
+        # Without LiteLLM's resolution, the guard cannot tell, and the call counts as one on Chat Completions, also
+        # where LiteLLM's bridge would send it through the Responses API by the deployment's own names.
         self.addCleanup(setattr, self.module, "resolved_call", self.module.resolved_call)
         self.module.resolved_call = lambda model, provider, api_base: None
-        self.assertIs(self.module.chat_ends_in_responses(call, openai), False)
+        named = {"litellm_params": {"model": "gpt-5.4", "custom_llm_provider": "azure",
+                                    "api_base": openai["litellm_params"]["api_base"]}}
+        for target in (openai, named):
+            with self.subTest(target=target["litellm_params"]):
+                self.assertIs(self.module.chat_ends_in_responses(call, target), False)
 
     def test_on_chat_completions_max_becomes_the_strongest_other_level(self):
         # First review of #752: LiteLLM's rules for the series leave max to the route (ROUTE_SPECIFIC_REASONING_EFFORTS):
@@ -3338,7 +3344,7 @@ class GuardTest(unittest.TestCase):
         chat["litellm_params"]["extra_body"] = {"temperature": 0}
         with self.assertLogs(LOGGER, "WARNING"):
             call = self.called(self.routed(reasoning_effort="high"), chat)
-        self.assertEqual(call["extra_body"], {})
+        self.assertEqual((call["extra_body"], chat["litellm_params"]["extra_body"]), ({}, {"temperature": 0}))
         # Beside none, they stay.
         undeclared["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 0, "logprobs": True}
         with self.assertNoLogs(LOGGER, "WARNING"):
@@ -3357,6 +3363,7 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING") as logs:
             call = self.called(self.routed(top_p=0.5, allowed_openai_params=["top_p"]), gpt5)
         self.assertEqual((call["extra_body"], call["top_p"]), ({}, 0.5))
+        self.assertEqual(gpt5["litellm_params"]["extra_body"], {"top_p": 0.5})
         self.assertIn("removed extra_body.top_p from a request", logs.output[0])
         # On the Responses API, the call's drop_params and allowance do not put it back either: LiteLLM's mapper does
         # not see extra_body.
@@ -4851,8 +4858,8 @@ class GuardTest(unittest.TestCase):
         # a turn's reasoning_effort only without a reasoning object, as LiteLLM sends a call over HTTP.
         taken = self.module.send_taken_effort
 
-        def summary_lost(request_kwargs, deployment, responses=False):
-            changes, efforts = taken(request_kwargs, deployment, responses)
+        def summary_lost(request_kwargs, deployment, responses=False, turn=False):
+            changes, efforts = taken(request_kwargs, deployment, responses, turn)
             if efforts is not None and not efforts:
                 request_kwargs.pop("reasoning", None)
             return changes, efforts
@@ -4860,19 +4867,21 @@ class GuardTest(unittest.TestCase):
         def empty(deployment):
             return self.module.deployment_declaration(deployment) == ()
 
-        for name, mutated in (("kept", lambda request_kwargs, deployment, responses=False: ([], None)
-                               if empty(deployment) else taken(request_kwargs, deployment, responses)),
+        for name, mutated in (("kept", lambda request_kwargs, deployment, responses=False, turn=False: ([], None)
+                               if empty(deployment) else taken(request_kwargs, deployment, responses, turn)),
                               # A frame's own turn has its type; LiteLLM fills a nested one without it.
-                              ("kept in a nested turn", lambda request_kwargs, deployment, responses=False: ([], None)
-                               if empty(deployment) and "type" not in request_kwargs
-                               else taken(request_kwargs, deployment, responses)),
+                              ("kept in a nested turn", lambda request_kwargs, deployment, responses=False, turn=False:
+                               ([], None) if empty(deployment) and "type" not in request_kwargs
+                               else taken(request_kwargs, deployment, responses, turn)),
                               ("summary lost", summary_lost),
                               ("judged as over HTTP", lambda request_kwargs, deployment, responses=False, turn=False:
                                taken(request_kwargs, deployment, responses))):
             self.module.send_taken_effort = mutated
             try:
-                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING") as logs:
                     self.assertIs(self.module.exercise_websocket_turns(), False)
+                # The turns are judged: the exercise fails on what they send, not on the guard's own failure.
+                self.assertFalse([line for line in logs.output if line.startswith("ERROR:")], logs.output)
             finally:
                 self.module.send_taken_effort = taken
         self.assertIs(self.module.exercise_websocket_turns(), True)
@@ -7165,11 +7174,25 @@ class GuardTest(unittest.TestCase):
         # Seventh review of #752: nor a guard that asks LiteLLM's bridge with the provider that LiteLLM resolves
         # without the call's own endpoint: a process-wide one decides there.
         resolve = self.module.resolved_call
-        self.module.resolved_call = lambda model, provider, api_base: resolve(model, provider, None)
-        try:
-            self.assertIs(self.module.exercise_reasoning_rules(), False)
-        finally:
-            self.module.resolved_call = resolve
+
+        def bridge_without_endpoint(model, provider, api_base):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                api_base = None
+            return resolve(model, provider, api_base)
+
+        for name, mutated in (("everywhere", lambda model, provider, api_base: resolve(model, provider, None)),
+                              ("for the bridge", bridge_without_endpoint)):
+            self.module.resolved_call = mutated
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.resolved_call = resolve
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM that resolves a call with an endpoint of its own by the process-wide one.
+        self.with_provider_resolution(process_wide_first=True)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_provider_resolution()
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Nor one that leaves the field at a path that a call's additional_drop_params name.
         self.set_module_attribute(NESTED_PATHS, "delete_nested_value", lambda data, path: dict(data))
