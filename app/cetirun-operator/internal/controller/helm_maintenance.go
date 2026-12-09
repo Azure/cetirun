@@ -792,9 +792,10 @@ func (r *AgentReconciler) completeHelmMaintenance(ctx context.Context, agent, cu
 // withdrawHelmMaintenance ends a request that never reached Held: the Operator
 // has no record of it, its record is still Requested, or the record is that of
 // an earlier Released handoff. CetiAdmin never had Helm write access for it, so
-// there is nothing to restore. Once the Agent's workloads are stopped, the
-// Operator removes its startup markers and its record, and the Agent stays
-// suspended until a normal resume.
+// there is nothing to restore. Once the prior Helm writer of the release has
+// finished and the Agent's workloads are stopped, the Operator removes its
+// startup markers and its record, and the Agent stays suspended until a normal
+// resume.
 func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, current *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, request api.HelmMaintenanceRequest) (ctrl.Result, bool, error) {
 	namespace := &corev1.Namespace{}
 	key := client.ObjectKey{Name: instanceNamespace(current.Name)}
@@ -824,6 +825,11 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 			return r.maintenanceBlocked(ctx, current, request, "MaintenancePreviousReleaseUnconfirmed", err)
 		}
 	}
+	// An Operator write of the release that has not finished could restore
+	// replicas or create a hook once the startup block is gone. The Operator
+	// confirms that the prior writer finished before it reads the stop below,
+	// so that this read shows every write of that writer.
+	writerErr := r.withdrawalQuiescent(ctx, current, namespace.Name, record)
 	// The startup markers, and the status that keeps the ordinary
 	// reconciliation away, stay until the suspension holds: the Agent's
 	// Gateway key is blocked, also if no maintenance stop ran before, and no
@@ -835,6 +841,9 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 	}
 	if stopped, err := r.stopWithdrawnWorkloads(ctx, current, namespace.Name); keyErr != nil || err != nil || !stopped {
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", errors.Join(keyErr, err))
+	}
+	if writerErr != nil {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceWriterUnconfirmed", writerErr)
 	}
 	if marked {
 		before := namespace.DeepCopy()
@@ -851,6 +860,21 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 		}
 	}
 	return r.completeHelmMaintenance(ctx, agent, current)
+}
+
+// withdrawalQuiescent confirms that the prior Operator writer of the release
+// finished. It asks the Helm writer itself, not the record of a handoff: after
+// a resume, the ordinary reconciliation writes the release again.
+func (r *AgentReconciler) withdrawalQuiescent(ctx context.Context, agent *api.Agent, namespace string, record *helmMaintenanceRecord) error {
+	coordinator, ok := r.HelmClient.(helmMaintenanceQuiescence)
+	if !ok || coordinator == nil {
+		return fmt.Errorf("Helm maintenance requires positive confirmation that the previous Operator writer has finished")
+	}
+	release := helmReleaseName(agent.Name)
+	if record != nil {
+		release = record.Target.Release
+	}
+	return coordinator.MaintenanceQuiescent(ctx, namespace, release)
 }
 
 // stopWithdrawnWorkloads sets the replicas of the Agent's StatefulSets and
