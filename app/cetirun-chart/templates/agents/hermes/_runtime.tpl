@@ -99,6 +99,10 @@ Hermes init containers
     - name: CETIRUN_INGRESS_MTLS
       value: "true"
     {{- end }}
+    {{- if (.Values.sandboxWorkload | default dict).homeStorageNFS }}
+    - name: CETIRUN_HERMES_NFS_HOME
+      value: "true"
+    {{- end }}
     # The Gateway owns the model choice.
     - name: CETIRUN_AI_GATEWAY
       value: "true"
@@ -195,6 +199,10 @@ Hermes container env vars (agent-specific only)
   value: "hermes"
 - name: CETIRUN_AI_GATEWAY
   value: "true"
+{{- if (.Values.sandboxWorkload | default dict).homeStorageNFS }}
+- name: CETIRUN_HERMES_NFS_HOME
+  value: "true"
+{{- end }}
 # This Agent's AI Gateway virtual key, managed by the CetiRun operator.
 - name: {{ dig "hermes" "keyEnv" "CETIRUN_GATEWAY_API_KEY" .Values.aiGateway }}
   valueFrom:
@@ -293,8 +301,7 @@ Hermes configmap data
       trusted_proxies:
         - 127.0.0.6
     {{- end }}
-    {{- $hermesDB := ((.Values.hermes | default dict).config | default dict).database | default dict }}
-    {{- if and (kindIs "map" $hermesDB) (eq ($hermesDB.journal_mode | default "" | toString | lower) "delete") }}
+    {{- if (.Values.sandboxWorkload | default dict).homeStorageNFS }}
     database:
       journal_mode: delete
     {{- end }}

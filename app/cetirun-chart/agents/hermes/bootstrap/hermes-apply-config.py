@@ -36,7 +36,7 @@ except ImportError:
 
 # The provider the chart renders for the platform AI Gateway.
 GATEWAY_PROVIDER = "cetirun-gateway"
-RESERVED_ENV = ("CETIRUN_AI_GATEWAY",)
+RESERVED_ENV = ("CETIRUN_AI_GATEWAY", "CETIRUN_HERMES_NFS_HOME")
 INGRESS_ENV = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT", "HERMES_WEBAPP_PUBLIC_URL")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 # Hermes' OFFER_VERSION for the shared-metrics offer (2 = after the type-ahead fix).
@@ -51,8 +51,18 @@ PLATFORM_LIST_ENTRIES = (
 SESSION_LOG_PLUGIN = "cetirun-session-log"
 SESSION_LOG_DIR = Path(".hermes/cetirun-session-log")
 SQLITE_MAGIC = b"SQLite format 3\x00"
-SQLITE_SKIP_DIRS = frozenset({"lazy-packages", "skills", "logs", "cetirun-session-log"})
-SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
+# Exact SQLite databases opened by pinned Hermes (v0.22.7 / b200f5bc) per HOME or named profile.
+HERMES_HOME_DATABASES = (
+    Path("state.db"),
+    Path("projects.db"),
+    Path("response_store.db"),
+    Path("runs_idempotency.db"),
+    Path("gateway/discord_message_recovery.db"),
+    Path("telemetry/shared_metrics/metrics.sqlite3"),
+)
+# Shared root-only Kanban databases (hermes_cli/kanban_db.py).
+HERMES_ROOT_KANBAN_DB = Path("kanban.db")
+HERMES_ROOT_KANBAN_BOARDS_DIR = Path("kanban/boards")
 
 
 class RetainedWALError(ValueError):
@@ -206,35 +216,6 @@ def requests_delete_journal_mode(config: dict[str, Any]) -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "delete"
 
 
-def apply_database_to_profiles(hermes_dir: Path, desired: dict[str, Any], *, check_only: bool = False) -> None:
-    """Keep generated database.journal_mode authoritative across existing named profile configs."""
-    if not requests_delete_journal_mode(desired):
-        return
-    profiles_dir = hermes_dir / "profiles"
-    if not profiles_dir.exists():
-        return
-    if profiles_dir.is_symlink() or not profiles_dir.is_dir():
-        raise ValueError("invalid profiles directory")
-    for profile_dir in sorted(profiles_dir.iterdir()):
-        if profile_dir.is_symlink():
-            raise ValueError("profile directory is a symlink")
-        if not profile_dir.is_dir():
-            continue
-        cfg_path = profile_dir / "config.yaml"
-        if cfg_path.is_symlink():
-            raise ValueError("profile configuration is a symlink")
-        if not cfg_path.exists():
-            continue
-        if not cfg_path.is_file():
-            raise ValueError("profile configuration is not a regular file")
-        current = read_yaml(cfg_path)
-        updated = apply_database(copy.deepcopy(current), desired)
-        if updated != current:
-            if check_only:
-                raise ValueError("profile database journal_mode override remains")
-            replace_file(cfg_path, yaml.safe_dump(updated, sort_keys=False))
-
-
 def _wal_recovery_message(hermes_dir: Path, path: Path, detail: str) -> str:
     try:
         rel = path.relative_to(hermes_dir).as_posix()
@@ -268,37 +249,77 @@ def _sqlite_wal_status(hermes_dir: Path, path: Path) -> tuple[bool, bool, bool]:
     return True, header_is_wal, has_sidecars
 
 
+def _resolve_hermes_database(hermes_dir: Path, base: Path, relative: Path) -> Path | None:
+    current = base
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, current, "database parent directory is a symlink"))
+        if not current.exists():
+            return None
+        if not current.is_dir():
+            return None
+    target = current / relative.parts[-1]
+    if target.is_symlink():
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, target, "database path is a symlink"))
+    if not target.exists():
+        return None
+    if not target.is_file():
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, target, "database path is not a regular file"))
+    return target
+
+
+def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
+    """Return existing Hermes-owned SQLite database paths under hermes_dir and its named profiles."""
+    candidates: list[Path] = []
+    for relative in (*HERMES_HOME_DATABASES, HERMES_ROOT_KANBAN_DB):
+        found = _resolve_hermes_database(hermes_dir, hermes_dir, relative)
+        if found is not None:
+            candidates.append(found)
+    boards_dir = hermes_dir
+    for part in HERMES_ROOT_KANBAN_BOARDS_DIR.parts:
+        boards_dir = boards_dir / part
+        if boards_dir.is_symlink():
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
+        if not boards_dir.exists() or not boards_dir.is_dir():
+            boards_dir = None
+            break
+    if boards_dir is not None:
+        for board_dir in sorted(boards_dir.iterdir()):
+            if board_dir.is_symlink():
+                raise RetainedWALError(_wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
+            if not board_dir.is_dir():
+                continue
+            found = _resolve_hermes_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
+            if found is not None:
+                candidates.append(found)
+    profiles_dir = hermes_dir / "profiles"
+    if profiles_dir.is_symlink():
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
+    if profiles_dir.exists() and profiles_dir.is_dir():
+        for profile_dir in sorted(profiles_dir.iterdir()):
+            if profile_dir.is_symlink():
+                raise RetainedWALError(_wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
+            if not profile_dir.is_dir():
+                continue
+            for relative in HERMES_HOME_DATABASES:
+                found = _resolve_hermes_database(hermes_dir, profile_dir, relative)
+                if found is not None:
+                    candidates.append(found)
+    return candidates
+
+
 def find_retained_wal_databases(hermes_dir: Path) -> list[Path]:
-    """Locate SQLite databases under hermes_dir that still use WAL mode or retain -wal/-shm sidecars."""
+    """Locate Hermes-owned SQLite databases that still use WAL mode or retain -wal/-shm sidecars."""
     if not hermes_dir.exists():
         return []
     if hermes_dir.is_symlink() or not hermes_dir.is_dir():
         raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
     retained: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(hermes_dir, followlinks=False):
-        current_dir = Path(dirpath)
-        kept_dirs = []
-        for dirname in sorted(dirnames):
-            if current_dir == hermes_dir and dirname in SQLITE_SKIP_DIRS:
-                continue
-            candidate_dir = current_dir / dirname
-            if candidate_dir.is_symlink():
-                continue
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
-        for filename in sorted(filenames):
-            candidate = current_dir / filename
-            if candidate.is_symlink():
-                if candidate.suffix.lower() in SQLITE_EXTENSIONS or filename.endswith(("-wal", "-shm")):
-                    raise RetainedWALError(_wal_recovery_message(hermes_dir, candidate, "database or WAL sidecar is a symlink"))
-                continue
-            if not candidate.is_file():
-                continue
-            if filename.endswith(("-wal", "-shm", "-journal")):
-                continue
-            is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, candidate)
-            if is_sqlite and (header_is_wal or has_sidecars):
-                retained.append(candidate)
+    for candidate in _iter_hermes_database_paths(hermes_dir):
+        is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, candidate)
+        if is_sqlite and (header_is_wal or has_sidecars):
+            retained.append(candidate)
     return retained
 
 
@@ -430,9 +451,10 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--gateway-key-env", default="CETIRUN_GATEWAY_API_KEY", help="the variable carrying the Agent's Gateway key")
     parser.add_argument("--ingress-mtls", action="store_true", help="reserve the managed API listener bindings")
+    parser.add_argument("--nfs-home", action="store_true", help="enforce SQLite DELETE journal mode and convert retained Hermes WAL databases for NFS HOME")
     parser.add_argument("--listeners-only", action="store_true", help="enforce mTLS listener authority before a supervised gateway start")
     args = parser.parse_args()
-    if args.listeners_only and (not args.ingress_mtls or args.check or args.config is not None or args.env is not None):
+    if args.listeners_only and (not args.ingress_mtls or args.check or args.nfs_home or args.config is not None or args.env is not None):
         parser.error("--listeners-only requires only --home and --ingress-mtls")
     if not args.check and not args.listeners_only and (args.config is None or args.env is None):
         parser.error("--config and --env are required unless --check is used")
@@ -458,8 +480,9 @@ def main() -> int:
         if args.check or args.listeners_only:
             if not config_path.is_file() or not env_path.is_file():
                 raise ValueError("required configuration is missing")
-            if args.check and requests_delete_journal_mode(existing_config):
-                apply_database_to_profiles(root / ".hermes", existing_config, check_only=True)
+            if args.check and args.nfs_home:
+                if not requests_delete_journal_mode(existing_config):
+                    raise ValueError("NFS HOME database journal_mode override remains")
                 reconcile_retained_wal_databases(root / ".hermes", check_only=True)
             if args.ingress_mtls:
                 config, env = copy.deepcopy(existing_config), dict(existing_env)
@@ -486,9 +509,8 @@ def main() -> int:
             desired_config["platforms"] = {key: value for key, value in platforms.items() if key != "cetirun_teams"}
         reconcile_platform_lists(existing_config, generated, desired_config, root)
         desired_config = apply_gateway(desired_config, generated)
-        desired_config = apply_database(desired_config, generated)
-        if requests_delete_journal_mode(desired_config):
-            apply_database_to_profiles(root / ".hermes", desired_config)
+        if args.nfs_home:
+            desired_config = apply_database(desired_config, {"database": {"journal_mode": "delete"}})
             reconcile_retained_wal_databases(root / ".hermes")
         answer_shared_metrics(existing_config, desired_config)
         for key, value in generated_env.items():

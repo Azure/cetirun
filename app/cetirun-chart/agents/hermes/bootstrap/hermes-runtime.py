@@ -39,8 +39,12 @@ RESERVED = frozenset({
     "HERMES_ENV", "HERMES_ENV_PATH", "HERMES_MANAGED_DIR", "HERMES_PYTHON",
     "HERMES_INSTALL_DIR", "HERMES_INSTALL_ROOT", "HERMES_RUNTIME_DIR", "HERMES_IGNORE_USER_CONFIG", "HERMES_CONFIG_BACKEND",
     "HERMES_GATEWAY_CONFIG", "CETIRUN_AUTH_KEY", "CETIRUN_AI_GATEWAY",
-    "CETIRUN_GATEWAY_KEY_ENV", "CETIRUN_INGRESS_MTLS",
+    "CETIRUN_GATEWAY_KEY_ENV", "CETIRUN_INGRESS_MTLS", "CETIRUN_HERMES_NFS_HOME",
 })
+
+
+def nfs_home_enabled() -> bool:
+    return os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true"
 
 
 def require(condition: bool, code: str) -> None:
@@ -82,12 +86,8 @@ def contract() -> dict:
     expected_managed = {"webapp": expected}
     if host == "0.0.0.0":
         expected_managed["dashboard"] = {"trusted_proxies": ["127.0.0.6"]}
-    generated_path = CONFIG / "hermes-config.yaml"
-    if generated_path.is_file():
-        generated = document(generated_path)
-        database = generated.get("database")
-        if isinstance(database, dict) and str(database.get("journal_mode", "")).strip().lower() == "delete":
-            expected_managed["database"] = {"journal_mode": "delete"}
+    if nfs_home_enabled():
+        expected_managed["database"] = {"journal_mode": "delete"}
     managed = document(MANAGED / "config.yaml")
     require(managed == expected_managed, "ManagedWebappInvalid")
     require(all(type(managed["webapp"][name]) is type(value) for name, value in expected.items()),
@@ -187,9 +187,8 @@ def remove_home_overrides() -> None:
         if relative == "config.yaml":
             generated = document(CONFIG / "hermes-config.yaml")
             apply.apply_gateway(current, generated)
-            apply.apply_database(current, generated)
-            if apply.requests_delete_journal_mode(generated):
-                apply.apply_database_to_profiles(HOME, generated)
+            if nfs_home_enabled():
+                apply.apply_database(current, {"database": {"journal_mode": "delete"}})
                 try:
                     apply.reconcile_retained_wal_databases(HOME)
                 except apply.RetainedWALError:
@@ -252,8 +251,7 @@ def effective(expected: dict) -> None:
     validate_secret_sources(config)
     generated = document(CONFIG / "hermes-config.yaml")
     require(all(config.get(name) == generated.get(name) for name in ("model", "providers")), "EffectiveModelInvalid")
-    gen_db = generated.get("database")
-    if isinstance(gen_db, dict) and str(gen_db.get("journal_mode", "")).strip().lower() == "delete":
+    if nfs_home_enabled():
         eff_db = config.get("database")
         require(isinstance(eff_db, dict) and str(eff_db.get("journal_mode", "")).strip().lower() == "delete",
                 "EffectiveDatabaseJournalModeInvalid")

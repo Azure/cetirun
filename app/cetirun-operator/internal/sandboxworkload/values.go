@@ -389,6 +389,7 @@ func (b *Bundle) Apply(values map[string]any) (map[string]any, error) {
 		out["openclaw"] = native
 	}
 	if b.input.AgentType == "hermes" && b.input.HomeStorageProvisioner == NFSStorageProvisioner {
+		overlay[ValuesKey].(map[string]any)["homeStorageNFS"] = true
 		native, _ := out["hermes"].(map[string]any)
 		if native == nil {
 			native = map[string]any{}

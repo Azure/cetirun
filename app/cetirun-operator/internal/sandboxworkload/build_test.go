@@ -411,6 +411,9 @@ func TestHermesNFSJournalModeRendering(t *testing.T) {
 	if dbCfg["journal_mode"] != w.HermesNFSJournalMode || dbCfg["busy_timeout"] != float64(5000) {
 		t.Fatalf("hermes NFS database config = %#v, want journal_mode=delete and preserved busy_timeout", dbCfg)
 	}
+	if applied[w.ValuesKey].(map[string]any)["homeStorageNFS"] != true {
+		t.Fatalf("hermes NFS sandboxWorkload.homeStorageNFS = %#v, want true", applied[w.ValuesKey].(map[string]any)["homeStorageNFS"])
+	}
 
 	// Non-NFS Hermes (disk.csi.azure.com or empty) and OpenClaw on NFS remain unchanged.
 	for _, tc := range []struct {
@@ -428,6 +431,9 @@ func TestHermesNFSJournalModeRendering(t *testing.T) {
 			got, err := b.Apply(baseValues())
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, hasFlag := got[w.ValuesKey].(map[string]any)["homeStorageNFS"]; hasFlag {
+				t.Fatalf("unexpected sandboxWorkload.homeStorageNFS for %s: %#v", tc.name, got[w.ValuesKey])
 			}
 			if hermesSection, ok := got["hermes"].(map[string]any); ok {
 				if cfg, ok := hermesSection["config"].(map[string]any); ok {
