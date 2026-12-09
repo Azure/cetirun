@@ -1018,18 +1018,39 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
     agent["env"]["CETIRUN_HERMES_NFS_HOME"] = "true"
 
     # Pre-populate real SQLite WAL databases at exact Hermes-owned paths (root state.db,
-    # root kanban.db, root kanban board DB, and named profile state.db/projects.db).
+    # root shared-state.db, root kanban.db, root kanban board DB, root cron DBs, and named
+    # profile state.db, projects.db, cron DBs, verification_evidence.db).
     state_db = agent["target"] / ".hermes/state.db"
+    shared_state_db = agent["target"] / ".hermes/shared-state.db"
     kanban_db = agent["target"] / ".hermes/kanban.db"
     board_db = agent["target"] / ".hermes/kanban/boards/sprint-1/kanban.db"
+    root_cron_exec = agent["target"] / ".hermes/cron/executions.db"
+    root_cron_deliv = agent["target"] / ".hermes/cron/deliveries.db"
+    root_cron_note = agent["target"] / ".hermes/cron/notepad.db"
     profile_state_db = agent["target"] / ".hermes/profiles/work/state.db"
     profile_projects_db = agent["target"] / ".hermes/profiles/work/projects.db"
+    profile_cron_exec = agent["target"] / ".hermes/profiles/work/cron/executions.db"
+    profile_cron_deliv = agent["target"] / ".hermes/profiles/work/cron/deliveries.db"
+    profile_cron_note = agent["target"] / ".hermes/profiles/work/cron/notepad.db"
+    profile_verify_db = agent["target"] / ".hermes/profiles/work/verification_evidence.db"
     profile_cfg = agent["target"] / ".hermes/profiles/work/config.yaml"
-    _create_wal_sqlite_db(state_db, [(1, "before-nfs-migration")])
-    _create_wal_sqlite_db(kanban_db, [(2, "root-kanban")])
-    _create_wal_sqlite_db(board_db, [(3, "board-card")])
-    _create_wal_sqlite_db(profile_state_db, [(4, "profile-state")])
-    _create_wal_sqlite_db(profile_projects_db, [(5, "profile-project")])
+    managed_dbs = (
+        (state_db, [(1, "before-nfs-migration")]),
+        (shared_state_db, [(2, "shared-room")]),
+        (kanban_db, [(3, "root-kanban")]),
+        (board_db, [(4, "board-card")]),
+        (root_cron_exec, [(5, "root-cron-exec")]),
+        (root_cron_deliv, [(6, "root-cron-deliv")]),
+        (root_cron_note, [(7, "root-cron-note")]),
+        (profile_state_db, [(8, "profile-state")]),
+        (profile_projects_db, [(9, "profile-project")]),
+        (profile_cron_exec, [(10, "profile-cron-exec")]),
+        (profile_cron_deliv, [(11, "profile-cron-deliv")]),
+        (profile_cron_note, [(12, "profile-cron-note")]),
+        (profile_verify_db, [(13, "profile-verify")]),
+    )
+    for db, rows in managed_dbs:
+        _create_wal_sqlite_db(db, rows)
     profile_cfg_original = yaml.safe_dump({"database": {"journal_mode": "wal", "busy_timeout": 3000}})
     profile_cfg.write_text(profile_cfg_original)
 
@@ -1051,13 +1072,6 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
     user_symlink = agent["target"] / ".hermes/memories/link.db"
     user_symlink.symlink_to("/nonexistent/user.db")
 
-    managed_dbs = (
-        (state_db, [(1, "before-nfs-migration")]),
-        (kanban_db, [(2, "root-kanban")]),
-        (board_db, [(3, "board-card")]),
-        (profile_state_db, [(4, "profile-state")]),
-        (profile_projects_db, [(5, "profile-project")]),
-    )
     try:
         for db, _ in managed_dbs:
             header = db.read_bytes()[:20]

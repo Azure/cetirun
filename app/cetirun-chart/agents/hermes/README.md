@@ -168,6 +168,10 @@ for Agent content.
 sources. It adds the workload authentication of Connections MCP to the
 transport.
 
+`compat/apply_nfs_profile_import.py` checks the pinned profile import source.
+On an NFS HOME, it converts staged WAL SQLite stores to DELETE mode or rejects
+activation before moving the profile into place.
+
 Hermes connects to its MCP servers before it starts its gateway. A starting
 Agent is not Ready yet at that time, so Connections MCP refuses it.
 Hermes then parks the server and probes it again every five minutes. For ten

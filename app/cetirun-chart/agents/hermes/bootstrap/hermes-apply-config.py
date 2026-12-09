@@ -57,12 +57,21 @@ HERMES_HOME_DATABASES = (
     Path("projects.db"),
     Path("response_store.db"),
     Path("runs_idempotency.db"),
+    Path("cron/executions.db"),
+    Path("cron/deliveries.db"),
+    Path("cron/notepad.db"),
+    Path("verification_evidence.db"),
     Path("gateway/discord_message_recovery.db"),
     Path("telemetry/shared_metrics/metrics.sqlite3"),
 )
-# Shared root-only Kanban databases (hermes_cli/kanban_db.py).
+# Shared root-only stores (gateway/hosted_rooms.py, hermes_cli/kanban_db.py).
+HERMES_ROOT_ONLY_DATABASES = (
+    Path("shared-state.db"),
+    Path("kanban.db"),
+)
 HERMES_ROOT_KANBAN_DB = Path("kanban.db")
 HERMES_ROOT_KANBAN_BOARDS_DIR = Path("kanban/boards")
+HERMES_PLUGIN_DATA_DIR = Path("plugin-data")
 
 
 class RetainedWALError(ValueError):
@@ -269,13 +278,39 @@ def _resolve_hermes_database(hermes_dir: Path, base: Path, relative: Path) -> Pa
     return target
 
 
+def _collect_plugin_data_databases(hermes_dir: Path, base: Path) -> list[Path]:
+    """Return SQLite files inside direct non-symlink plugin-data/<plugin>/ subdirectories."""
+    plugin_root = base / HERMES_PLUGIN_DATA_DIR
+    if plugin_root.is_symlink():
+        raise RetainedWALError(_wal_recovery_message(hermes_dir, plugin_root, "plugin-data directory is a symlink"))
+    if not plugin_root.exists() or not plugin_root.is_dir():
+        return []
+    found: list[Path] = []
+    for plugin_dir in sorted(plugin_root.iterdir()):
+        if plugin_dir.is_symlink():
+            raise RetainedWALError(_wal_recovery_message(hermes_dir, plugin_dir, "plugin-data subdirectory is a symlink"))
+        if not plugin_dir.is_dir():
+            continue
+        for entry in sorted(plugin_dir.iterdir()):
+            if entry.name.endswith(("-wal", "-shm", "-journal")):
+                continue
+            if entry.is_symlink():
+                if entry.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                    raise RetainedWALError(_wal_recovery_message(hermes_dir, entry, "database path is a symlink"))
+                continue
+            if entry.is_file() and entry.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                found.append(entry)
+    return found
+
+
 def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
     """Return existing Hermes-owned SQLite database paths under hermes_dir and its named profiles."""
     candidates: list[Path] = []
-    for relative in (*HERMES_HOME_DATABASES, HERMES_ROOT_KANBAN_DB):
+    for relative in (*HERMES_HOME_DATABASES, *HERMES_ROOT_ONLY_DATABASES):
         found = _resolve_hermes_database(hermes_dir, hermes_dir, relative)
         if found is not None:
             candidates.append(found)
+    candidates.extend(_collect_plugin_data_databases(hermes_dir, hermes_dir))
     boards_dir = hermes_dir
     for part in HERMES_ROOT_KANBAN_BOARDS_DIR.parts:
         boards_dir = boards_dir / part
@@ -306,6 +341,7 @@ def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
                 found = _resolve_hermes_database(hermes_dir, profile_dir, relative)
                 if found is not None:
                     candidates.append(found)
+            candidates.extend(_collect_plugin_data_databases(hermes_dir, profile_dir))
     return candidates
 
 
