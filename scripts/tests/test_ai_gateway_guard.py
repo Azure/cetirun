@@ -3352,6 +3352,89 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(call["extra_body"], {"reasoning_effort": "low", "temperature": 0})
         self.assertFalse(any("extra_body.temperature" in line for line in logs.output), logs.output)
 
+    def test_an_object_of_reasoning_effort_on_the_responses_api_keeps_its_other_fields(self):
+        # Seventh review of #752: on the Responses API, LiteLLM sends an object of reasoning_effort, such as a
+        # deployment's default {effort: high, summary: auto}, as the reasoning object where the call has none. Where the
+        # deployment declares no level, the guard removed the whole object, and the answer lost the summary that it
+        # asked for. The effort goes, and the other fields stay, also where the guard does not know the levels and
+        # LiteLLM's mapper refuses the effort; an object that the call's own reasoning object overrides does not come
+        # back.
+        self.with_litellms_rules()
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        default = {"effort": "high", "summary": "auto"}
+        empty["litellm_params"]["reasoning_effort"] = default
+        for drop in (True, False):
+            empty["litellm_params"]["drop_params"] = drop
+            with self.subTest(drop_params=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), empty)
+            self.assertEqual(call["reasoning_effort"], {"summary": "auto"})
+            self.assertNotIn("reasoning", call)
+            self.assertIn("removed reasoning_effort high from a request", logs.output[0])
+        self.assertEqual(default, {"effort": "high", "summary": "auto"})
+        # The call's own reasoning object overrides it: when its effort goes, the default does not come back.
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  empty)
+        self.assertNotIn("reasoning", call)
+        self.assertNotIn("reasoning_effort", call)
+        # Where the levels are not known, a level that LiteLLM's mapper refuses goes, and the summary stays.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["reasoning_effort"] = {"effort": "low", "summary": "auto"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), unknown)
+        self.assertEqual(call["reasoning_effort"], {"summary": "auto"})
+        self.assertIn("removed reasoning_effort low from a request", logs.output[0])
+        # On Chat Completions, reasoning_effort goes as a whole.
+        chat = copy.deepcopy(empty)
+        chat["litellm_params"].pop("drop_params")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning_effort", self.called(self.routed(), chat))
+
+    def test_a_responses_websocket_turn_gets_taken_levels_in_both_fields_that_go_on_the_wire(self):
+        # Seventh review of #752: LiteLLM lays a deployment's extra_body over each turn's frame of a native Responses
+        # WebSocket, and sends the frame as it is, without its mapper. With reasoning_effort_levels: [] and
+        # extra_body.reasoning_effort: high, a turn with reasoning {summary: auto} went out with both fields, as the
+        # guard judged the reasoning object alone, as on a call over HTTP, where LiteLLM sends reasoning_effort only
+        # without that object. Each field that goes on the wire now gets a level that the deployment takes and keeps
+        # its other fields, on the first turn and on later ones, and the turn keeps its model.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        empty["litellm_params"]["extra_body"] = {"reasoning_effort": "high"}
+        _, defaults = self.opened_websocket(empty, opened)
+        first = {"type": "response.create", "model": "gpt-5", "input": "hi", "reasoning": {"summary": "auto"}}
+        later = {"type": "response.create", "input": "again", "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, first), first)
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning": {"summary": "auto"}})
+        self.assertIn("removed reasoning_effort high from a turn of a Responses WebSocket for gpt-5", logs.output[0])
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for gpt-5", logs.output[2])
+        # Declared levels: high for xhigh in reasoning_effort, beside the turn's own low, which stays.
+        listed = copy.deepcopy(empty)
+        listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        listed["litellm_params"]["extra_body"] = {"reasoning_effort": "xhigh"}
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning_effort": "high"})
+        self.assertIn("sent reasoning_effort xhigh as high in a turn of a Responses WebSocket for gpt-5",
+                      logs.output[0])
+        # An object in reasoning_effort keeps its other fields.
+        listed["model_info"]["reasoning_effort_levels"] = []
+        listed["litellm_params"]["extra_body"] = {"reasoning_effort": {"effort": "high", "summary": "detailed"}}
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first),
+                             {**first, "reasoning_effort": {"summary": "detailed"}})
+        # Without such a default, the turn is as before.
+        plain = self.model_deployment("gpt-5", "openai/gpt-5")
+        _, defaults = self.opened_websocket(plain, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, later), later)
+
     def test_the_reasoning_object_in_the_extra_body_of_a_responses_api_call_gets_a_level_that_the_model_takes(self):
         # Fifth review of #752: LiteLLM's Responses API lays the call's extra_body over the request that it built, so a
         # deployment's extra_body.reasoning {effort: none, summary: auto} reached gpt-6-astra, which takes no none, on
@@ -4730,7 +4813,8 @@ class GuardTest(unittest.TestCase):
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Follow-up of the eighth review of #729: nor one that keeps the effort of a turn where the deployment declares
         # no level, or the summary goes with it. Here a turn first gets a level that the deployment takes
-        # (send_taken_effort), which removes the effort where it takes none.
+        # (send_taken_effort), which removes the effort where it takes none. Seventh review of #752: nor one that judges
+        # a turn's reasoning_effort only without a reasoning object, as LiteLLM sends a call over HTTP.
         taken = self.module.send_taken_effort
 
         def summary_lost(request_kwargs, deployment, responses=False):
@@ -4748,7 +4832,9 @@ class GuardTest(unittest.TestCase):
                               ("kept in a nested turn", lambda request_kwargs, deployment, responses=False: ([], None)
                                if empty(deployment) and "type" not in request_kwargs
                                else taken(request_kwargs, deployment, responses)),
-                              ("summary lost", summary_lost)):
+                              ("summary lost", summary_lost),
+                              ("judged as over HTTP", lambda request_kwargs, deployment, responses=False, turn=False:
+                               taken(request_kwargs, deployment, responses))):
             self.module.send_taken_effort = mutated
             try:
                 with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
@@ -6581,9 +6667,11 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
         remove = self.module.remove_refused_effort
-        self.module.remove_refused_effort = lambda request_kwargs, deployment, asked, responses=False: remove(
-            request_kwargs, deployment,
-            {field: level for field, level in asked.items() if field != self.module.EXTRA_BODY_EFFORT}, responses)
+        self.module.remove_refused_effort = (
+            lambda request_kwargs, deployment, asked, responses=False, turn=False: remove(
+                request_kwargs, deployment,
+                {field: level for field, level in asked.items() if field != self.module.EXTRA_BODY_EFFORT}, responses,
+                turn))
         try:
             with self.assertLogs(LOGGER, "WARNING"):
                 self.assertIs(self.module.exercise_call_changes(), False)
@@ -6639,8 +6727,8 @@ class GuardTest(unittest.TestCase):
         for name, attribute, mutated in (
                 ("sampling", "chat_sent_effort", lambda kwargs, deployment, found, checked=False: sent(
                     {key: value for key, value in kwargs.items() if key != "extra_body"}, deployment, found, checked)),
-                ("overlay", "requested_levels", lambda kwargs, responses=False: {
-                    field: level for field, level in levels(kwargs, responses).items()
+                ("overlay", "requested_levels", lambda kwargs, responses=False, turn=False: {
+                    field: level for field, level in levels(kwargs, responses, turn).items()
                     if field != self.module.EXTRA_BODY_REASONING}),
                 ("early", None, early),
                 ("responses sampling", "overlaid_reasoning", lambda kwargs: None),
@@ -6720,8 +6808,8 @@ class GuardTest(unittest.TestCase):
         levels = self.module.requested_levels
         for name, replacement, missed in (
                 ("SKIP_RESPONSES_BRIDGE", "cetirun-synthetic", "inner-unknown"),
-                ("requested_levels", lambda kwargs, responses=False: {
-                    field: level for field, level in levels(kwargs, responses).items()
+                ("requested_levels", lambda kwargs, responses=False, turn=False: {
+                    field: level for field, level in levels(kwargs, responses, turn).items()
                     if field != self.module.EXTRA_BODY_EFFORT}, "sol-default")):
             with self.subTest(name=name):
                 previous = getattr(self.module, name)

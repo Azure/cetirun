@@ -472,7 +472,9 @@ The guard changes the effort that LiteLLM sends. An effort that
 `additional_drop_params` remove stays as it is, because LiteLLM removes it. On
 the Responses API, LiteLLM sends the `reasoning` object, or else
 `reasoning_effort` in its place, so the guard changes the one that LiteLLM
-sends. When the guard removes the `reasoning` object, it removes
+sends. An object in `reasoning_effort`, such as `{effort: high, summary: auto}`,
+keeps its other fields when its effort goes, because LiteLLM sends it as the
+`reasoning` object. When the guard removes the `reasoning` object, it removes
 `reasoning_effort` too, because LiteLLM would send it in place of the object.
 The model then reasons at its default effort. On Chat Completions, a deployment
 can set a default effort in `litellm_params.extra_body.reasoning_effort`.
@@ -2703,7 +2705,10 @@ these actions:
   that sets its own value keeps it, and a turn that reasons loses a default
   `temperature` that the model then refuses. The reasoning effort of each turn
   becomes a level that the deployment takes, as the next item tells, and the
-  rest of the `reasoning` object stays. A parameter that the deployment allows
+  rest of the `reasoning` object stays. A turn can carry `reasoning_effort`
+  beside the `reasoning` object, for example from the deployment's
+  `extra_body`, which LiteLLM lays over each turn. LiteLLM sends both, so both
+  get a level that the deployment takes. A parameter that the deployment allows
   with `allowed_openai_params` stays, but not an effort that the deployment
   does not take. As the turn does not go through the mapper, a deployment that
   declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
