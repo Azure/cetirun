@@ -62,6 +62,7 @@ class WebappRuntimeTests(unittest.TestCase):
         }
         (self.config / "hermes-config.yaml").write_text(yaml.safe_dump(self.gateway))
         shutil.copy(BOOTSTRAP / "hermes-apply-config.py", self.config)
+        shutil.copy(CHART / "agents/hermes/compat/nfs_sqlite.py", self.config / "hermes-nfs-sqlite.py")
         for name, value in {"HOME": self.home, "CONFIG": self.config, "MANAGED": self.managed, "ROOT": self.image}.items():
             mock = patch.object(runtime, name, value)
             mock.start()

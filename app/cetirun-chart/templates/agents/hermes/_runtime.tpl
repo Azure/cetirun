@@ -336,6 +336,8 @@ Hermes configmap data
 {{ .Files.Get "agents/hermes/bootstrap/hermes-init-home.sh" | indent 4 }}
   hermes-apply-config.py: |
 {{ .Files.Get "agents/hermes/bootstrap/hermes-apply-config.py" | indent 4 }}
+  hermes-nfs-sqlite.py: |
+{{ .Files.Get "agents/hermes/compat/nfs_sqlite.py" | indent 4 }}
   init-skills.sh: |
 {{ .Files.Get "configs/init-skills.sh" | indent 4 }}
   session-logger.sh: |

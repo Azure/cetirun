@@ -64,6 +64,7 @@ def make_agent(kind, tmp_path):
         (config / "hermes-team.md").write_text("Example Team")
         (secrets / "hermes.env").write_text("API_SERVER_KEY=sk-dummy\nOPENAI_API_KEY=sk-dummy-model\n")
         shutil.copy(CHART / "agents/hermes/bootstrap/hermes-apply-config.py", config)
+        shutil.copy(CHART / "agents/hermes/compat/nfs_sqlite.py", config / "hermes-nfs-sqlite.py")
         script = CHART / "agents/hermes/bootstrap/hermes-init-home.sh"
         config_file = target / ".hermes/config.yaml"
     return {
@@ -1063,9 +1064,13 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
     ro_profile_cfg.chmod(0o444)
     ro_profile_dir.chmod(0o555)
 
-    # Unrelated user files under .hermes/memories (WAL backup, unreadable file, symlink) must be ignored.
+    # Unrelated user files under .hermes/memories AND unused read-only backups beside a plugin's
+    # active data.db under .hermes/plugin-data/ must be ignored on startup/restart.
     user_wal_backup = agent["target"] / ".hermes/memories/backup.sqlite"
     _create_wal_sqlite_db(user_wal_backup, [(99, "user-backup")])
+    plugin_ro_backup = agent["target"] / ".hermes/plugin-data/sample-plugin/backup.sqlite"
+    _create_wal_sqlite_db(plugin_ro_backup, [(100, "plugin-ro-backup")])
+    plugin_ro_backup.chmod(0o444)
     user_unreadable = agent["target"] / ".hermes/memories/private.dat"
     user_unreadable.write_bytes(b"opaque-user-data")
     user_unreadable.chmod(0o000)
@@ -1078,7 +1083,7 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
             assert (header[18], header[19]) == (2, 2)
 
         # Running init on a quiesced NFS HOME converts all Hermes-owned retained WAL databases to DELETE
-        # without touching profile configs, read-only profile dirs, or user files in .hermes/memories.
+        # without touching profile configs, read-only profile dirs, plugin-data backups, or memories files.
         result = run(agent)
         assert result.returncode == 0, result.stderr
         assert read_config(agent)["database"] == {"journal_mode": "delete"}
@@ -1086,6 +1091,8 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
         assert ro_profile_cfg.read_text() == ro_profile_cfg_original
         backup_header = user_wal_backup.read_bytes()[:20]
         assert (backup_header[18], backup_header[19]) == (2, 2)
+        plugin_backup_header = plugin_ro_backup.read_bytes()[:20]
+        assert (plugin_backup_header[18], plugin_backup_header[19]) == (2, 2)
         for db, expected_rows in managed_dbs:
             header = db.read_bytes()[:20]
             assert (header[18], header[19]) == (1, 1)
@@ -1157,6 +1164,7 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
     finally:
         ro_profile_dir.chmod(0o755)
         ro_profile_cfg.chmod(0o644)
+        plugin_ro_backup.chmod(0o644)
         user_unreadable.chmod(0o644)
 
 PORTAL_SIGN_IN = {

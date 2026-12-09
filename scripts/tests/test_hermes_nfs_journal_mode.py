@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "app/cetirun-chart"
 APPLY_HELPER = CHART / "agents/hermes/bootstrap/hermes-apply-config.py"
 COMPAT_DIR = CHART / "agents/hermes/compat"
-IMPORT_HELPER = COMPAT_DIR / "nfs_profile_import.py"
-IMPORT_PATCHER = COMPAT_DIR / "apply_nfs_profile_import.py"
+SQLITE_HELPER = COMPAT_DIR / "nfs_sqlite.py"
+SQLITE_PATCHER = COMPAT_DIR / "apply_nfs_sqlite.py"
 NATIVE_SOURCE = os.environ.get("MEMORY_HERMES_SOURCE")
 if NATIVE_SOURCE and NATIVE_SOURCE not in sys.path:
     sys.path.insert(0, NATIVE_SOURCE)
@@ -42,7 +42,12 @@ except ImportError:
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return module
 
 
@@ -62,23 +67,26 @@ def _assert_delete_on_disk(test_case: unittest.TestCase, db_path: Path) -> None:
     test_case.assertEqual(_journal_mode(db_path), "delete")
 
 
-class NFSProfileImportCompatTests(unittest.TestCase):
-    def test_patcher_rejects_unknown_upstream_source(self):
-        patcher = _load_module("test_apply_nfs_profile_import", IMPORT_PATCHER)
-        with self.assertRaisesRegex(ValueError, "Unsupported Hermes profiles source"):
-            patcher.prepare_patch("unexpected profiles.py content\n")
+class NFSSQLiteCompatTests(unittest.TestCase):
+    def test_patcher_rejects_unknown_upstream_source_for_all_targets(self):
+        patcher = _load_module("test_apply_nfs_sqlite", SQLITE_PATCHER)
+        for rel, _, _ in patcher.TARGETS:
+            with self.subTest(target=rel), self.assertRaisesRegex(ValueError, "Unsupported Hermes .* source"):
+                patcher.prepare_patch(rel, "unexpected upstream content\n")
 
-    def test_prepare_imported_profile_converts_or_rejects_when_nfs_enabled(self):
-        helper = _load_module("test_nfs_profile_import", IMPORT_HELPER)
+    def test_prepare_imported_profile_converts_or_rejects_and_ignores_plugin_backups(self):
+        helper = _load_module("test_nfs_sqlite", SQLITE_HELPER)
         with tempfile.TemporaryDirectory() as directory:
             profile_root = Path(directory) / "staged"
             (profile_root / "cron").mkdir(parents=True)
             (profile_root / "memories").mkdir(parents=True)
+            (profile_root / "plugin-data/demo").mkdir(parents=True)
             state_db = profile_root / "state.db"
             cron_exec = profile_root / "cron/executions.db"
             cron_deliv = profile_root / "cron/deliveries.db"
             cron_note = profile_root / "cron/notepad.db"
             user_backup = profile_root / "memories/backup.sqlite"
+            plugin_ro_backup = profile_root / "plugin-data/demo/backup.sqlite"
 
             for db, label in (
                 (state_db, "state"),
@@ -86,6 +94,7 @@ class NFSProfileImportCompatTests(unittest.TestCase):
                 (cron_deliv, "deliv"),
                 (cron_note, "note"),
                 (user_backup, "backup"),
+                (plugin_ro_backup, "plugin-ro-backup"),
             ):
                 conn = sqlite3.connect(str(db), isolation_level=None)
                 try:
@@ -94,32 +103,38 @@ class NFSProfileImportCompatTests(unittest.TestCase):
                     conn.execute("INSERT INTO items VALUES (?)", (label,))
                 finally:
                     conn.close()
+            plugin_ro_backup.chmod(0o444)
 
-            # Non-NFS: leaves all databases untouched.
-            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "", "HERMES_MANAGED_DIR": ""}):
-                self.assertEqual(helper.prepare_imported_profile_for_nfs(profile_root), [])
-            self.assertEqual(state_db.read_bytes()[18], 2)
+            try:
+                # Non-NFS: leaves all databases untouched.
+                with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "", "HERMES_MANAGED_DIR": ""}):
+                    self.assertEqual(helper.prepare_imported_profile_for_nfs(profile_root), [])
+                self.assertEqual(state_db.read_bytes()[18], 2)
 
-            # NFS enabled: converts Hermes stores + cron stores, ignores memories/backup.sqlite.
-            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
-                converted = helper.prepare_imported_profile_for_nfs(profile_root)
-            self.assertEqual(
-                {p.relative_to(profile_root).as_posix() for p in converted},
-                {"state.db", "cron/executions.db", "cron/deliveries.db", "cron/notepad.db"},
-            )
-            for db, label in (
-                (state_db, "state"),
-                (cron_exec, "exec"),
-                (cron_deliv, "deliv"),
-                (cron_note, "note"),
-            ):
-                _assert_delete_on_disk(self, db)
-                conn = sqlite3.connect(str(db))
-                try:
-                    self.assertEqual(conn.execute("SELECT label FROM items").fetchall(), [(label,)])
-                finally:
-                    conn.close()
-            self.assertEqual(user_backup.read_bytes()[18], 2)
+                # NFS enabled: converts Hermes stores + cron stores, ignores memories/backup.sqlite
+                # and ignores read-only plugin-data/demo/backup.sqlite (plugin_db guards exact selected files).
+                with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+                    converted = helper.prepare_imported_profile_for_nfs(profile_root)
+                self.assertEqual(
+                    {p.relative_to(profile_root).as_posix() for p in converted},
+                    {"state.db", "cron/executions.db", "cron/deliveries.db", "cron/notepad.db"},
+                )
+                for db, label in (
+                    (state_db, "state"),
+                    (cron_exec, "exec"),
+                    (cron_deliv, "deliv"),
+                    (cron_note, "note"),
+                ):
+                    _assert_delete_on_disk(self, db)
+                    conn = sqlite3.connect(str(db))
+                    try:
+                        self.assertEqual(conn.execute("SELECT label FROM items").fetchall(), [(label,)])
+                    finally:
+                        conn.close()
+                self.assertEqual(user_backup.read_bytes()[18], 2)
+                self.assertEqual(plugin_ro_backup.read_bytes()[18], 2)
+            finally:
+                plugin_ro_backup.chmod(0o644)
 
             # Unconvertible WAL (read-only file) is refused fail-closed.
             bad_root = Path(directory) / "bad-staged"
@@ -427,24 +442,35 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     ro_cfg.chmod(0o644)
                     work_cfg.chmod(0o644)
 
-    def test_runtime_profile_import_converts_wal_stores_and_rejects_unconvertible_archives(self):
+    def test_runtime_profile_import_plugin_db_and_workspace_kanban_board_on_nfs(self):
         managed_yaml, _ = _render_nfs_hermes_chart()
-        patcher = _load_module("native_apply_nfs_profile_import", IMPORT_PATCHER)
-        compat_mod = _load_module("cetirun_compat.nfs_profile_import", IMPORT_HELPER)
+        patcher = _load_module("native_apply_nfs_sqlite", SQLITE_PATCHER)
+        compat_mod = _load_module("cetirun_compat.nfs_sqlite", SQLITE_HELPER)
         compat_pkg = types.ModuleType("cetirun_compat")
-        compat_pkg.nfs_profile_import = compat_mod
+        compat_pkg.nfs_sqlite = compat_mod
 
-        original_profiles = (self.source / "hermes_cli/profiles.py").read_text(encoding="utf-8")
-        patched_profiles_src = patcher.prepare_patch(original_profiles)
-        # Re-running the patcher must be idempotent.
-        self.assertEqual(patcher.prepare_patch(patched_profiles_src), patched_profiles_src)
+        patched_sources = {}
+        for rel, _, _ in patcher.TARGETS:
+            original = (self.source / rel).read_text(encoding="utf-8")
+            patched = patcher.prepare_patch(rel, original)
+            # Re-running the patcher must be idempotent for every target.
+            self.assertEqual(patcher.prepare_patch(rel, patched), patched)
+            patched_sources[rel] = patched
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # Load patched hermes_cli/profiles.py from a temporary file without mutating MEMORY_HERMES_SOURCE.
+            # Load patched modules from temporary files without mutating MEMORY_HERMES_SOURCE.
             patched_profiles_file = root / "patched_profiles.py"
-            patched_profiles_file.write_text(patched_profiles_src, encoding="utf-8")
+            patched_profiles_file.write_text(patched_sources["hermes_cli/profiles.py"], encoding="utf-8")
             profiles_mod = _load_module("cetirun_patched_hermes_profiles", patched_profiles_file)
+
+            patched_plugin_file = root / "patched_plugin_storage.py"
+            patched_plugin_file.write_text(patched_sources["plugins/plugin_storage.py"], encoding="utf-8")
+            plugin_storage_mod = _load_module("cetirun_patched_plugin_storage", patched_plugin_file)
+
+            patched_kanban_file = root / "patched_kanban_db_connect.py"
+            patched_kanban_file.write_text(patched_sources["hermes_cli/kanban_db_connect.py"], encoding="utf-8")
+            kanban_connect_mod = _load_module("cetirun_patched_kanban_connect", patched_kanban_file)
 
             home = root / "home"
             hermes_dir = home / ".hermes"
@@ -457,9 +483,21 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
 
             absent_managed = str(root / "no-managed-dir")
             with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
-                    mock.patch.dict(sys.modules, {"cetirun_compat": compat_pkg, "cetirun_compat.nfs_profile_import": compat_mod}):
-                # Build a realistic disk-backed Hermes profile export archive containing WAL state.db + cron DBs.
-                with mock.patch.dict(os.environ, {"HERMES_HOME": str(archive_stage), "HERMES_MANAGED_DIR": absent_managed}):
+                    mock.patch.dict(sys.modules, {"cetirun_compat": compat_pkg, "cetirun_compat.nfs_sqlite": compat_mod}):
+                # Build a realistic disk-backed Hermes profile export containing:
+                # 1. WAL state.db + built-in cron DBs
+                # 2. A plugin data.db + an unrelated read-only backup.sqlite beside it
+                # 3. A workspace Kanban board (selected via HERMES_KANBAN_DB) + an unrelated workspace WAL file
+                workspace_kanban = archive_stage / "workspace/project/kanban.db"
+                workspace_other = archive_stage / "workspace/project/scratch.sqlite"
+                plugin_active = archive_stage / "plugin-data/my-plugin/data.db"
+                plugin_backup = archive_stage / "plugin-data/my-plugin/backup.sqlite"
+
+                with mock.patch.dict(os.environ, {
+                    "HERMES_HOME": str(archive_stage),
+                    "HERMES_MANAGED_DIR": absent_managed,
+                    "HERMES_KANBAN_DB": str(workspace_kanban),
+                }):
                     self._reset_caches()
                     src_db = self.hermes_state.SessionDB(db_path=archive_stage / "state.db")
                     try:
@@ -470,6 +508,39 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     disk_exec = self.cron_executions.create_execution("disk-job", source="scheduler")
                     self.cron_delivery_queue.enqueue(disk_exec["id"], {"id": "disk-job", "name": "sync"}, "payload")
                     self.cron_notepad.set_note("disk-job", "last", "from-disk")
+
+                    # Seed workspace Kanban board via real pinned Hermes Kanban connect in WAL mode.
+                    kb_conn = kanban_connect_mod.connect()
+                    try:
+                        kb_conn.execute(
+                            "INSERT INTO tasks (id, title, status, created_at) VALUES ('t-1', 'from-disk', 'todo', 1700000000)"
+                        )
+                        kb_conn.commit()
+                    finally:
+                        kb_conn.close()
+
+                    # Seed plugin active store via plugin_db() in WAL mode, plus an unrelated backup.sqlite.
+                    p_conn = plugin_storage_mod.plugin_db("my-plugin")
+                    try:
+                        p_conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                        p_conn.execute("INSERT INTO kv VALUES ('from', 'disk')")
+                        p_conn.commit()
+                    finally:
+                        p_conn.close()
+
+                for extra_wal, tag in ((plugin_backup, "plugin-backup"), (workspace_other, "workspace-scratch")):
+                    extra_wal.parent.mkdir(parents=True, exist_ok=True)
+                    c = sqlite3.connect(str(extra_wal), isolation_level=None)
+                    try:
+                        c.execute("PRAGMA journal_mode=WAL")
+                        c.execute("CREATE TABLE notes (tag TEXT)")
+                        c.execute("INSERT INTO notes VALUES (?)", (tag,))
+                    finally:
+                        c.close()
+
+                for wal_db in (workspace_kanban, plugin_active, plugin_backup, workspace_other):
+                    self.assertEqual(wal_db.read_bytes()[18], 2, f"expected WAL on {wal_db}")
+
                 (archive_stage / "config.yaml").write_text(
                     yaml.safe_dump({"database": {"journal_mode": "wal"}}, sort_keys=False), encoding="utf-8",
                 )
@@ -477,7 +548,8 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 with tarfile.open(good_archive, "w:gz") as tar:
                     tar.add(archive_stage, arcname="exported-disk")
 
-                # Runtime import into an already-running NFS Agent converts all WAL stores before activation.
+                # Runtime import into an already-running NFS Agent converts per-profile stores before activation
+                # without touching unrelated plugin backups or arbitrary workspace files.
                 with mock.patch.dict(os.environ, {
                     "HOME": str(home),
                     "HERMES_HOME": str(hermes_dir),
@@ -496,25 +568,90 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 for db in expected_dbs:
                     _assert_delete_on_disk(self, db)
 
-                # First session and cron operations under the imported profile stay in DELETE mode with all rows intact.
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(imported_dir),
-                    "HERMES_MANAGED_DIR": str(managed_dir),
-                    "CETIRUN_HERMES_NFS_HOME": "true",
-                }):
-                    self._reset_caches()
-                    reopened = self.hermes_state.SessionDB(db_path=imported_dir / "state.db")
+                imported_plugin_active = imported_dir / "plugin-data/my-plugin/data.db"
+                imported_plugin_backup = imported_dir / "plugin-data/my-plugin/backup.sqlite"
+                imported_ws_kanban = imported_dir / "workspace/project/kanban.db"
+                imported_ws_other = imported_dir / "workspace/project/scratch.sqlite"
+                # Make backup.sqlite read-only to prove unused suffix-matching files never block import or plugin_db.
+                imported_plugin_backup.chmod(0o444)
+                try:
+                    # Before plugin_db / kanban connect, backup and scratch remain untouched in WAL mode.
+                    self.assertEqual(imported_plugin_backup.read_bytes()[18], 2)
+                    self.assertEqual(imported_ws_other.read_bytes()[18], 2)
+
+                    # Reopen sessions, cron stores, plugin_db("my-plugin"), and workspace HERMES_KANBAN_DB on NFS.
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(home),
+                        "HERMES_HOME": str(imported_dir),
+                        "HERMES_MANAGED_DIR": str(managed_dir),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                        "HERMES_KANBAN_DB": str(imported_ws_kanban),
+                    }):
+                        self._reset_caches()
+                        reopened = self.hermes_state.SessionDB(db_path=imported_dir / "state.db")
+                        try:
+                            self.assertFalse(reopened._wal_active)
+                            self.assertIsNotNone(reopened.get_session("disk-exported-session"))
+                        finally:
+                            reopened.close()
+                        self.assertIsNotNone(self.cron_executions.get_execution(disk_exec["id"]))
+                        self.assertIsNotNone(self.cron_delivery_queue.get_status(disk_exec["id"]))
+                        self.assertEqual(self.cron_notepad.get_note("disk-job", "last"), "from-disk")
+
+                        # Opening plugin_db("my-plugin") converts ONLY data.db to DELETE while preserving rows;
+                        # read-only backup.sqlite beside it stays untouched in WAL mode.
+                        p_reopened = plugin_storage_mod.plugin_db("my-plugin")
+                        try:
+                            self.assertEqual(p_reopened.execute("SELECT k, v FROM kv").fetchall(), [("from", "disk")])
+                            p_reopened.execute("INSERT INTO kv VALUES ('after', 'nfs')")
+                            p_reopened.commit()
+                        finally:
+                            p_reopened.close()
+
+                        # Opening the workspace Kanban board via HERMES_KANBAN_DB converts ONLY that board
+                        # to DELETE before writable use while preserving rows; scratch.sqlite stays untouched.
+                        kb_reopened = kanban_connect_mod.connect()
+                        try:
+                            rows = kb_reopened.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("t-1", "from-disk")])
+                            kb_reopened.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('t-2', 'on-nfs', 'todo', 1700000001)"
+                            )
+                            kb_reopened.commit()
+                        finally:
+                            kb_reopened.close()
+
+                    for db in (*expected_dbs, imported_plugin_active, imported_ws_kanban):
+                        _assert_delete_on_disk(self, db)
+                    # Unrelated files beside plugin data.db and inside workspace remain untouched!
+                    self.assertEqual(imported_plugin_backup.read_bytes()[18], 2)
+                    self.assertEqual(imported_ws_other.read_bytes()[18], 2)
+
+                    # Fail-closed check: a locked WAL workspace Kanban board refuses writable open on NFS.
+                    locked_board = root / "locked-workspace/kanban.db"
+                    locked_board.parent.mkdir(parents=True)
+                    blocker = sqlite3.connect(str(locked_board), isolation_level=None)
                     try:
-                        self.assertFalse(reopened._wal_active)
-                        self.assertIsNotNone(reopened.get_session("disk-exported-session"))
+                        blocker.execute("PRAGMA journal_mode=WAL")
+                        blocker.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
+                        blocker.execute("INSERT INTO tasks VALUES ('held')")
+                        blocker.execute("BEGIN")
+                        blocker.execute("SELECT COUNT(*) FROM tasks").fetchone()
+                        with mock.patch.dict(os.environ, {
+                            "HOME": str(home),
+                            "HERMES_HOME": str(imported_dir),
+                            "HERMES_MANAGED_DIR": str(managed_dir),
+                            "CETIRUN_HERMES_NFS_HOME": "true",
+                            "HERMES_KANBAN_DB": str(locked_board),
+                        }):
+                            self._reset_caches()
+                            with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                                kanban_connect_mod.connect()
+                        blocker.execute("COMMIT")
                     finally:
-                        reopened.close()
-                    self.assertIsNotNone(self.cron_executions.get_execution(disk_exec["id"]))
-                    self.assertIsNotNone(self.cron_delivery_queue.get_status(disk_exec["id"]))
-                    self.assertEqual(self.cron_notepad.get_note("disk-job", "last"), "from-disk")
-                for db in expected_dbs:
-                    _assert_delete_on_disk(self, db)
+                        blocker.close()
+                finally:
+                    imported_plugin_backup.chmod(0o644)
 
                 # Unconvertible WAL archive (corrupted bytes with SQLite WAL header) must abort before activation.
                 bad_stage = root / "bad-export/bad-disk"

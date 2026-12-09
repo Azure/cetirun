@@ -27,7 +27,7 @@ agent_check_requirements() {
       init_error "HermesPythonUnavailable"
       return 1
     }
-  required="hermes-config.yaml hermes-apply-config.py"
+  required="hermes-config.yaml hermes-apply-config.py hermes-nfs-sqlite.py"
   for file in $required; do
     [ -f "$CETIRUN_CONFIG_DIR/$file" ] || { init_error "HermesInputMissing: $file"; return 1; }
   done

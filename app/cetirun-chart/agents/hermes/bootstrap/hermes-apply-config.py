@@ -17,22 +17,41 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
 import json
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 try:
     import hermes_yaml as yaml
 except ImportError:
     # Repository helper tests also run with the shared initializer's PyYAML dependency.
     import yaml
+
+
+def _load_nfs_sqlite():
+    candidates = (
+        Path(__file__).resolve().with_name("hermes-nfs-sqlite.py"),
+        Path(__file__).resolve().parents[1] / "compat/nfs_sqlite.py",
+    )
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("cetirun_nfs_sqlite", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    from cetirun_compat import nfs_sqlite
+    return nfs_sqlite
+
+
+_NFS_SQLITE = _load_nfs_sqlite()
+RetainedWALError = _NFS_SQLITE.RetainedWALError
 
 # The provider the chart renders for the platform AI Gateway.
 GATEWAY_PROVIDER = "cetirun-gateway"
@@ -50,20 +69,6 @@ PLATFORM_LIST_ENTRIES = (
 # The CetiRun session log plugin, which logger.enabled turns on, and its files.
 SESSION_LOG_PLUGIN = "cetirun-session-log"
 SESSION_LOG_DIR = Path(".hermes/cetirun-session-log")
-SQLITE_MAGIC = b"SQLite format 3\x00"
-# Exact SQLite databases opened by pinned Hermes (v0.22.7 / b200f5bc) per HOME or named profile.
-HERMES_HOME_DATABASES = (
-    Path("state.db"),
-    Path("projects.db"),
-    Path("response_store.db"),
-    Path("runs_idempotency.db"),
-    Path("cron/executions.db"),
-    Path("cron/deliveries.db"),
-    Path("cron/notepad.db"),
-    Path("verification_evidence.db"),
-    Path("gateway/discord_message_recovery.db"),
-    Path("telemetry/shared_metrics/metrics.sqlite3"),
-)
 # Shared root-only stores (gateway/hosted_rooms.py, hermes_cli/kanban_db.py).
 HERMES_ROOT_ONLY_DATABASES = (
     Path("shared-state.db"),
@@ -71,11 +76,6 @@ HERMES_ROOT_ONLY_DATABASES = (
 )
 HERMES_ROOT_KANBAN_DB = Path("kanban.db")
 HERMES_ROOT_KANBAN_BOARDS_DIR = Path("kanban/boards")
-HERMES_PLUGIN_DATA_DIR = Path("plugin-data")
-
-
-class RetainedWALError(ValueError):
-    """Raised when a retained SQLite WAL database cannot be safely verified or converted to DELETE."""
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
@@ -225,123 +225,40 @@ def requests_delete_journal_mode(config: dict[str, Any]) -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "delete"
 
 
-def _wal_recovery_message(hermes_dir: Path, path: Path, detail: str) -> str:
-    try:
-        rel = path.relative_to(hermes_dir).as_posix()
-    except ValueError:
-        rel = path.name
-    return (
-        f"RetainedSQLiteWALDatabase: {rel} ({detail}). "
-        f"Stop all writers to HOME, convert retained WAL databases offline with "
-        f"'sqlite3 {rel} \"PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;\"' "
-        f"on a WAL-capable host or mount, verify no -wal/-shm files remain, and restart the Agent."
-    )
-
-
-def _sqlite_wal_status(hermes_dir: Path, path: Path) -> tuple[bool, bool, bool]:
-    if path.is_symlink():
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "database path is a symlink"))
-    wal_path = path.with_name(path.name + "-wal")
-    shm_path = path.with_name(path.name + "-shm")
-    for sidecar in (wal_path, shm_path):
-        if sidecar.is_symlink():
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"{sidecar.name} is a symlink"))
-    try:
-        with path.open("rb") as handle:
-            header = handle.read(20)
-    except OSError as exc:
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"unreadable file: {type(exc).__name__}")) from exc
-    if len(header) < 20 or header[:16] != SQLITE_MAGIC:
-        return False, False, False
-    header_is_wal = header[18] == 2 or header[19] == 2
-    has_sidecars = wal_path.exists() or shm_path.exists()
-    return True, header_is_wal, has_sidecars
-
-
-def _resolve_hermes_database(hermes_dir: Path, base: Path, relative: Path) -> Path | None:
-    current = base
-    for part in relative.parts[:-1]:
-        current = current / part
-        if current.is_symlink():
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, current, "database parent directory is a symlink"))
-        if not current.exists():
-            return None
-        if not current.is_dir():
-            return None
-    target = current / relative.parts[-1]
-    if target.is_symlink():
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, target, "database path is a symlink"))
-    if not target.exists():
-        return None
-    if not target.is_file():
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, target, "database path is not a regular file"))
-    return target
-
-
-def _collect_plugin_data_databases(hermes_dir: Path, base: Path) -> list[Path]:
-    """Return SQLite files inside direct non-symlink plugin-data/<plugin>/ subdirectories."""
-    plugin_root = base / HERMES_PLUGIN_DATA_DIR
-    if plugin_root.is_symlink():
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, plugin_root, "plugin-data directory is a symlink"))
-    if not plugin_root.exists() or not plugin_root.is_dir():
-        return []
-    found: list[Path] = []
-    for plugin_dir in sorted(plugin_root.iterdir()):
-        if plugin_dir.is_symlink():
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, plugin_dir, "plugin-data subdirectory is a symlink"))
-        if not plugin_dir.is_dir():
-            continue
-        for entry in sorted(plugin_dir.iterdir()):
-            if entry.name.endswith(("-wal", "-shm", "-journal")):
-                continue
-            if entry.is_symlink():
-                if entry.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
-                    raise RetainedWALError(_wal_recovery_message(hermes_dir, entry, "database path is a symlink"))
-                continue
-            if entry.is_file() and entry.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
-                found.append(entry)
-    return found
-
-
 def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
-    """Return existing Hermes-owned SQLite database paths under hermes_dir and its named profiles."""
-    candidates: list[Path] = []
-    for relative in (*HERMES_HOME_DATABASES, *HERMES_ROOT_ONLY_DATABASES):
-        found = _resolve_hermes_database(hermes_dir, hermes_dir, relative)
+    """Return existing root and named-profile Hermes SQLite stores using shared per-profile discovery."""
+    candidates = _NFS_SQLITE.iter_profile_databases(hermes_dir, display_root=hermes_dir)
+    for relative in HERMES_ROOT_ONLY_DATABASES:
+        found = _NFS_SQLITE.resolve_database(hermes_dir, hermes_dir, relative)
         if found is not None:
             candidates.append(found)
-    candidates.extend(_collect_plugin_data_databases(hermes_dir, hermes_dir))
     boards_dir = hermes_dir
     for part in HERMES_ROOT_KANBAN_BOARDS_DIR.parts:
         boards_dir = boards_dir / part
         if boards_dir.is_symlink():
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
+            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
         if not boards_dir.exists() or not boards_dir.is_dir():
             boards_dir = None
             break
     if boards_dir is not None:
         for board_dir in sorted(boards_dir.iterdir()):
             if board_dir.is_symlink():
-                raise RetainedWALError(_wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
+                raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
             if not board_dir.is_dir():
                 continue
-            found = _resolve_hermes_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
+            found = _NFS_SQLITE.resolve_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
             if found is not None:
                 candidates.append(found)
     profiles_dir = hermes_dir / "profiles"
     if profiles_dir.is_symlink():
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
+        raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
     if profiles_dir.exists() and profiles_dir.is_dir():
         for profile_dir in sorted(profiles_dir.iterdir()):
             if profile_dir.is_symlink():
-                raise RetainedWALError(_wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
+                raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
             if not profile_dir.is_dir():
                 continue
-            for relative in HERMES_HOME_DATABASES:
-                found = _resolve_hermes_database(hermes_dir, profile_dir, relative)
-                if found is not None:
-                    candidates.append(found)
-            candidates.extend(_collect_plugin_data_databases(hermes_dir, profile_dir))
+            candidates.extend(_NFS_SQLITE.iter_profile_databases(profile_dir, display_root=hermes_dir))
     return candidates
 
 
@@ -351,75 +268,16 @@ def find_retained_wal_databases(hermes_dir: Path) -> list[Path]:
         return []
     if hermes_dir.is_symlink() or not hermes_dir.is_dir():
         raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
-    retained: list[Path] = []
-    for candidate in _iter_hermes_database_paths(hermes_dir):
-        is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, candidate)
-        if is_sqlite and (header_is_wal or has_sidecars):
-            retained.append(candidate)
-    return retained
-
-
-def convert_wal_database_to_delete(hermes_dir: Path, path: Path) -> None:
-    """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(str(path), timeout=0.0, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout=0")
-        lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
-        if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "could not enter exclusive locking mode"))
-        # Force SQLite to acquire the exclusive OS lock immediately so any concurrent
-        # opener fails fast instead of losing uncheckpointed WAL frames.
-        conn.execute("BEGIN EXCLUSIVE")
-        conn.execute("COMMIT")
-        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if not ckpt or len(ckpt) < 3 or int(ckpt[0]) != 0 or int(ckpt[1]) != int(ckpt[2]):
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "WAL checkpoint did not quiesce all frames"))
-        mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
-        if not mode_row or str(mode_row[0]).strip().lower() != "delete":
-            actual = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else "unknown"
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"journal_mode remained {actual}"))
-        conn.execute("PRAGMA locking_mode=NORMAL")
-        conn.execute("SELECT 1").fetchone()
-    except RetainedWALError:
-        raise
-    except (sqlite3.Error, OSError, ValueError) as exc:
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"exclusive conversion failed: {exc}")) from exc
-    finally:
-        if conn is not None:
-            conn.close()
-
-    # Read back both the raw header/sidecars and a fresh read-only PRAGMA probe.
-    is_sqlite, header_is_wal, has_sidecars = _sqlite_wal_status(hermes_dir, path)
-    if not is_sqlite or header_is_wal or has_sidecars:
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, "WAL header or sidecar files remain after conversion"))
-    verify_conn: sqlite3.Connection | None = None
-    try:
-        verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
-        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
-        verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
-        actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
-        if actual != "delete":
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"verified journal_mode is {actual or 'unknown'}"))
-    except RetainedWALError:
-        raise
-    except sqlite3.Error as exc:
-        raise RetainedWALError(_wal_recovery_message(hermes_dir, path, f"post-conversion verification failed: {exc}")) from exc
-    finally:
-        if verify_conn is not None:
-            verify_conn.close()
+    return _NFS_SQLITE.find_wal_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir))
 
 
 def reconcile_retained_wal_databases(hermes_dir: Path, *, check_only: bool = False) -> list[Path]:
     """Convert or verify all retained WAL SQLite databases under hermes_dir before Hermes starts."""
-    wal_dbs = find_retained_wal_databases(hermes_dir)
-    if check_only:
-        if wal_dbs:
-            raise RetainedWALError(_wal_recovery_message(hermes_dir, wal_dbs[0], "database is still in WAL mode"))
+    if not hermes_dir.exists():
         return []
-    for db_path in wal_dbs:
-        convert_wal_database_to_delete(hermes_dir, db_path)
-    return wal_dbs
+    if hermes_dir.is_symlink() or not hermes_dir.is_dir():
+        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
+    return _NFS_SQLITE.reconcile_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir), check_only=check_only)
 
 
 def reserve_ingress_listeners(config: dict[str, Any], env: dict[str, str]) -> None:
