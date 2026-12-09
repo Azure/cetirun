@@ -42,7 +42,12 @@ type ResolveInput struct {
 	Team              *cetirunv1alpha1.Team
 	Resources         Resources
 	Registrations     map[cetirunv1alpha1.SandboxType]Registration
+	Pools             map[string]PoolRegistration
 	AuthorizedBinding Binding
+}
+
+func (i ResolveInput) registry() Registry {
+	return Registry{Types: i.Registrations, Pools: i.Pools}
 }
 
 // PolicyProjection contains only the AgentPolicy fields enforced by the
@@ -97,6 +102,12 @@ func DefaultAgentSelection(spec cetirunv1alpha1.AgentSpec, team *cetirunv1alpha1
 // ValidateTeam checks the Team policy against every configured Sandbox.
 // Availability is checked only for the selected runtime during Resolve.
 func ValidateTeam(team *cetirunv1alpha1.Team, resources Resources, registrations map[cetirunv1alpha1.SandboxType]Registration) field.ErrorList {
+	return ValidateTeamRegistry(team, resources, Registry{Types: registrations})
+}
+
+// ValidateTeamRegistry checks the Team policy against every configured Sandbox
+// using default type registrations and named pools.
+func ValidateTeamRegistry(team *cetirunv1alpha1.Team, resources Resources, registry Registry) field.ErrorList {
 	if team == nil {
 		return field.ErrorList{field.Required(field.NewPath("team"), "referenced Team is missing")}
 	}
@@ -104,12 +115,18 @@ func ValidateTeam(team *cetirunv1alpha1.Team, resources Resources, registrations
 	if len(errs) != 0 {
 		return errs
 	}
-	return ValidateTeamConfiguration(team.Spec, resources, registrations)
+	return ValidateTeamConfigurationRegistry(team.Name, team.Spec, resources, registry)
 }
 
 // ValidateTeamConfiguration also accepts a candidate Team that has not yet been
 // assigned a UID. Every referenced configuration must already be persisted.
 func ValidateTeamConfiguration(spec cetirunv1alpha1.TeamSpec, resources Resources, registrations map[cetirunv1alpha1.SandboxType]Registration) field.ErrorList {
+	return ValidateTeamConfigurationRegistry("", spec, resources, Registry{Types: registrations})
+}
+
+// ValidateTeamConfigurationRegistry validates a candidate Team configuration
+// against default per-type registrations and named pools.
+func ValidateTeamConfigurationRegistry(teamName string, spec cetirunv1alpha1.TeamSpec, resources Resources, registry Registry) field.ErrorList {
 	errs := validateTeamSpec(spec)
 	if len(errs) != 0 {
 		return errs
@@ -153,12 +170,39 @@ func ValidateTeamConfiguration(spec cetirunv1alpha1.TeamSpec, resources Resource
 		if !valid {
 			continue
 		}
-		registration, found := registrations[box.Type]
-		if !found {
-			errs = append(errs, field.NotFound(field.NewPath("registrations"), box.Type))
+		lookup := registry.Lookup(box.Type, box.Pool)
+		if !lookup.Found {
+			if box.Pool != "" {
+				errs = append(errs, field.NotFound(field.NewPath("pools"), box.Pool))
+			} else {
+				errs = append(errs, field.NotFound(field.NewPath("registrations"), box.Type))
+			}
 			continue
 		}
-		if compatibilityErrs := CheckCompatibility(box, policySpec, registration.Capabilities); len(compatibilityErrs) != 0 {
+		if lookup.TypeMismatch {
+			errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
+				fmt.Sprintf("Sandbox %q type %q does not match registered pool %q", name, box.Type, box.Pool)))
+			continue
+		}
+		if len(lookup.AllowedTeams) > 0 && (teamName == "" || !slices.Contains(lookup.AllowedTeams, teamName)) {
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "sandboxRefs"),
+				fmt.Sprintf("Team %q is not permitted to use Sandbox %q pool %q", teamName, name, box.Pool)))
+		}
+		if box.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, box.Storage.Home.StorageClassName) {
+			errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
+				fmt.Sprintf("Sandbox %q HOME StorageClass %q is not allowed for pool %q", name, box.Storage.Home.StorageClassName, box.Pool)))
+		}
+		if !lookup.Registration.Capabilities.SkillsStorageSupported() {
+			if len(spec.Skills) > 0 {
+				errs = append(errs, field.Forbidden(field.NewPath("spec", "skills"),
+					fmt.Sprintf("Sandbox %q does not support Team skills", name)))
+			}
+			if spec.SkillStorage != nil {
+				errs = append(errs, field.Forbidden(field.NewPath("spec", "skillStorage"),
+					fmt.Sprintf("Sandbox %q does not support Team skillStorage", name)))
+			}
+		}
+		if compatibilityErrs := CheckCompatibility(box, policySpec, lookup.Registration.Capabilities); len(compatibilityErrs) != 0 {
 			errs = append(errs, field.Invalid(field.NewPath("spec", "agentPolicyRef"), ref,
 				fmt.Sprintf("Sandbox %q is incompatible: %v", name, compatibilityErrs.ToAggregate())))
 		}
@@ -173,7 +217,8 @@ func Resolve(input ResolveInput) (*Resolution, error) {
 	if errs := validateIdentity(input.Agent.ObjectMeta, input.Agent.Name, field.NewPath("agent")); len(errs) != 0 {
 		return nil, errs.ToAggregate()
 	}
-	if errs := ValidateTeam(input.Team, input.Resources, input.Registrations); len(errs) != 0 {
+	registry := input.registry()
+	if errs := ValidateTeamRegistry(input.Team, input.Resources, registry); len(errs) != 0 {
 		return nil, fmt.Errorf("invalid Team configuration: %w", errs.ToAggregate())
 	}
 	agent, team := input.Agent, input.Team
@@ -198,7 +243,14 @@ func Resolve(input ResolveInput) (*Resolution, error) {
 	if errs := append(sandboxErrs, policyErrs...); len(errs) != 0 {
 		return nil, errs.ToAggregate()
 	}
-	registration := input.Registrations[sandboxSpec.Type]
+	lookup := registry.Lookup(sandboxSpec.Type, sandboxSpec.Pool)
+	if !lookup.Found || lookup.TypeMismatch {
+		return nil, fmt.Errorf("%w: %s", ErrRuntimeUnavailable, sandboxSpec.Type)
+	}
+	registration := lookup.Registration
+	if !registration.Capabilities.SkillsStorageSupported() && len(agent.Spec.SkillOverrides.Add) > 0 {
+		return nil, fmt.Errorf("Agent spec.skillOverrides.add is not supported by Sandbox %q without skills storage", agent.Spec.SandboxRef)
+	}
 	if err := CheckExecutionProfile(registration.Capabilities, input.NativeExecution); err != nil {
 		return nil, err
 	}
@@ -206,6 +258,9 @@ func Resolve(input ResolveInput) (*Resolution, error) {
 		return nil, err
 	}
 	if !registration.Available {
+		if sandboxSpec.Pool != "" {
+			return nil, fmt.Errorf("%w: %s (pool %q)", ErrRuntimeUnavailable, sandboxSpec.Type, sandboxSpec.Pool)
+		}
 		return nil, fmt.Errorf("%w: %s", ErrRuntimeUnavailable, sandboxSpec.Type)
 	}
 	resolution := &Resolution{

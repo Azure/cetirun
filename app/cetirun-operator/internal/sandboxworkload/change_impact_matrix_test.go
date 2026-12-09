@@ -58,6 +58,7 @@ func impactResources() []impactResource {
 	}
 	boxChanges := []impactChange{
 		{field: "type", value: "container"},
+		{field: "pool", value: "flex-pool-a"},
 		{field: "storage.home.storageClassName", value: "other-csi"},
 		{field: "storage.home.size", value: "20Gi"},
 		{field: "storage.home.accessMode", value: "ReadWriteOnce"},

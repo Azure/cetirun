@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload/testfixture"
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +48,19 @@ func TestEmptySkillsBundleRejectsInconsistentInputs(t *testing.T) {
 				t.Fatal("inconsistent empty-skills bundle was accepted")
 			}
 		})
+	}
+
+	// Claim mode must be rejected when the resolved native pool declares skillsStorage: false.
+	claimInput := testfixture.New("openclaw").Input
+	skillsOff := false
+	claimInput.Resolution.Capabilities.Profile = sandbox.ProfileNativeSingleStart
+	claimInput.Resolution.Capabilities.EnforcementObservation = false
+	claimInput.Resolution.Capabilities.RestrictiveFailure = false
+	claimInput.Resolution.Capabilities.PerContainerResourceLimits = false
+	claimInput.Resolution.Capabilities.RequirePerContainerResourceLimits = false
+	claimInput.Resolution.Capabilities.SkillsStorage = &skillsOff
+	if _, err := w.Build(claimInput); err == nil || !strings.Contains(err.Error(), "skills storage") {
+		t.Fatalf("claim-mode bundle was accepted on skillsStorage=false pool: %v", err)
 	}
 }
 

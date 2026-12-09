@@ -6,6 +6,8 @@ package sandboxplatform
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -28,6 +30,17 @@ type StoragePrerequisite struct {
 	Provisioner string
 }
 
+// PoolConfiguration registers one named Sandbox pool in platform.json v2.
+// AllowedTeams constrains workload placement only and never authorizes Portal
+// user-to-Team selection.
+type PoolConfiguration struct {
+	Type                      api.SandboxType        `json:"type"`
+	Registration              sandbox.Registration   `json:"registration"`
+	Platform                  sandboxpolicy.Platform `json:"platform"`
+	AllowedHomeStorageClasses []string               `json:"allowedHomeStorageClasses"`
+	AllowedTeams              []string               `json:"allowedTeams,omitempty"`
+}
+
 // Snapshot is trusted platform support inventory, not CR status. Empty or stale
 // snapshots never imply readiness. It provides neither writer fencing,
 // enforcement evidence nor start authorization.
@@ -35,8 +48,89 @@ type Snapshot struct {
 	ObservedAt     time.Time
 	Registrations  map[api.SandboxType]sandbox.Registration
 	Platforms      map[api.SandboxType]sandboxpolicy.Platform
+	Pools          map[string]PoolConfiguration
 	RuntimeClasses map[string]RuntimePrerequisite
 	StorageClasses map[string]StoragePrerequisite
+}
+
+// Target represents one registered default type or named pool entry.
+type Target struct {
+	Key          string
+	Type         api.SandboxType
+	Pool         string
+	Registration sandbox.Registration
+	Platform     sandboxpolicy.Platform
+	HasPlatform  bool
+}
+
+// Registry returns the shared (type, pool) lookup view of this snapshot.
+func (s Snapshot) Registry() sandbox.Registry {
+	var pools map[string]sandbox.PoolRegistration
+	if len(s.Pools) != 0 {
+		pools = make(map[string]sandbox.PoolRegistration, len(s.Pools))
+		for name, entry := range s.Pools {
+			pools[name] = sandbox.PoolRegistration{
+				Type:                      entry.Type,
+				Registration:              entry.Registration,
+				AllowedHomeStorageClasses: slices.Clone(entry.AllowedHomeStorageClasses),
+				AllowedTeams:              slices.Clone(entry.AllowedTeams),
+			}
+		}
+	}
+	return sandbox.Registry{Types: s.Registrations, Pools: pools}
+}
+
+// Lookup resolves a (SandboxType, pool) pair to both its registration and its
+// platform declaration without falling back between named pools and default types.
+func (s Snapshot) Lookup(kind api.SandboxType, pool string) (sandbox.LookupResult, sandboxpolicy.Platform, bool) {
+	result := s.Registry().Lookup(kind, pool)
+	if !result.Found || result.TypeMismatch {
+		return result, sandboxpolicy.Platform{}, false
+	}
+	if pool == "" {
+		platform, ok := s.Platforms[kind]
+		return result, platform, ok
+	}
+	entry, ok := s.Pools[pool]
+	if !ok {
+		return result, sandboxpolicy.Platform{}, false
+	}
+	return result, entry.Platform, true
+}
+
+// PlatformFor resolves the platform declaration for a (SandboxType, pool) pair
+// without falling back between named pools and default per-type entries.
+func (s Snapshot) PlatformFor(kind api.SandboxType, pool string) (sandboxpolicy.Platform, bool) {
+	if pool == "" {
+		platform, ok := s.Platforms[kind]
+		return platform, ok
+	}
+	entry, ok := s.Pools[pool]
+	if !ok || entry.Type != kind {
+		return sandboxpolicy.Platform{}, false
+	}
+	return entry.Platform, true
+}
+
+// Targets returns all default per-type entries followed by all named pool
+// entries in deterministic sorted order.
+func (s Snapshot) Targets() []Target {
+	targets := make([]Target, 0, len(s.Registrations)+len(s.Pools))
+	for _, kind := range slices.Sorted(maps.Keys(s.Registrations)) {
+		platform, ok := s.Platforms[kind]
+		targets = append(targets, Target{
+			Key: string(kind), Type: kind, Registration: s.Registrations[kind],
+			Platform: platform, HasPlatform: ok,
+		})
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Pools)) {
+		entry := s.Pools[name]
+		targets = append(targets, Target{
+			Key: string(entry.Type) + "/" + name, Type: entry.Type, Pool: name,
+			Registration: entry.Registration, Platform: entry.Platform, HasPlatform: true,
+		})
+	}
+	return targets
 }
 
 type Source interface {

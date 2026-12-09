@@ -386,7 +386,7 @@ func (r *TeamReconciler) assessCompatibility(ctx context.Context, team *api.Team
 	if err := configurationSnapshotTime(snapshot.ObservedAt, now, r.MaxSnapshotAge); err != nil {
 		return r.unknownCompatibility(team, now, err), nil
 	}
-	report := sandbox.TeamCompatibilityReport(team, resources, snapshot.Registrations, r.NativeExecution)
+	report := sandbox.TeamCompatibilityReportRegistry(team, resources, snapshot.Registry(), r.NativeExecution)
 	if err := r.assessNativeCompatibility(ctx, &report, resources, snapshot); err != nil {
 		if errors.Is(err, sandboxpolicy.ErrUnavailable) {
 			return r.unknownCompatibility(team, now, err), nil
@@ -416,14 +416,14 @@ func (r *TeamReconciler) assessNativeCompatibility(ctx context.Context, report *
 		if len(errs) != 0 {
 			continue
 		}
-		registration, found := snapshot.Registrations[normalized.Type]
-		if !found {
+		lookup, platform, hasPlatform := snapshot.Lookup(normalized.Type, normalized.Pool)
+		if !lookup.Found || lookup.TypeMismatch {
 			continue
 		}
-		platform, found := snapshot.Platforms[normalized.Type]
-		if !found {
+		if !hasPlatform {
 			return sandboxpolicy.ErrUnavailable
 		}
+		registration := lookup.Registration
 		if refused := policyRefusal(policy); refused != nil {
 			// Agents cannot run with a refused policy, so do not report the
 			// binding as compatible (#490). The reason is a fixed code.
@@ -517,12 +517,11 @@ func (r *TeamReconciler) verifyCompatibilityInputs(ctx context.Context, team *ap
 			if len(errs) != 0 {
 				continue
 			}
-			registration, registered := current.Registrations[normalized.Type]
-			platform, supported := current.Platforms[normalized.Type]
-			if !registered || !supported {
+			lookup, platform, supported := current.Lookup(normalized.Type, normalized.Pool)
+			if !lookup.Found || lookup.TypeMismatch || !supported {
 				return sandboxpolicy.ErrUnavailable
 			}
-			if err := sandboxpolicy.ValidateNativeTeamPolicyBinding(ctx, policy, registration.Capabilities, platform, reader, r.NativeExecution); err != nil {
+			if err := sandboxpolicy.ValidateNativeTeamPolicyBinding(ctx, policy, lookup.Registration.Capabilities, platform, reader, r.NativeExecution); err != nil {
 				return err
 			}
 		}
@@ -686,16 +685,16 @@ func assessSandboxPrerequisites(ctx context.Context, reader client.Reader, objec
 		return configurationCondition(metav1.ConditionUnknown, "PrerequisitesUnavailable",
 			configurationErrorMessage("Current platform prerequisite state is unavailable", err, nil)), time.Time{}, err
 	}
-	registration, exists := snapshot.Registrations[spec.Type]
-	if !exists || sandbox.CheckExecutionProfile(registration.Capabilities, nativeExecution) != nil ||
-		!runtimePrerequisitesSupported(spec, registration.Capabilities) {
+	lookup, platform, hasPlatform := snapshot.Lookup(spec.Type, spec.Pool)
+	if !lookup.Found || lookup.TypeMismatch || sandbox.CheckExecutionProfile(lookup.Registration.Capabilities, nativeExecution) != nil ||
+		!runtimePrerequisitesSupported(spec, lookup.Registration.Capabilities) {
 		return configurationCondition(metav1.ConditionFalse, "UnsupportedControl", "Sandbox runtime and mandatory controls are not supported by the configured execution profile."), snapshot.ObservedAt, nil
 	}
+	registration := lookup.Registration
 	if !registration.Available {
 		return configurationCondition(metav1.ConditionFalse, "RuntimeUnavailable", "The registered Sandbox runtime is unavailable."), snapshot.ObservedAt, nil
 	}
-	platform, exists := snapshot.Platforms[spec.Type]
-	if !exists {
+	if !hasPlatform {
 		return configurationCondition(metav1.ConditionUnknown, "PrerequisitesUnavailable", "Trusted network topology and grants are unavailable."), snapshot.ObservedAt, nil
 	}
 	if err := sandboxpolicy.ValidatePlatform(platform, registration.Capabilities); err != nil {
@@ -714,6 +713,9 @@ func assessSandboxPrerequisites(ctx context.Context, reader client.Reader, objec
 	if runtimeClass.UID != expectedRuntime.UID || runtimeClass.Handler != expectedRuntime.Handler ||
 		!runtimeClass.DeletionTimestamp.IsZero() {
 		return configurationCondition(metav1.ConditionFalse, "ReferenceChanged", "RuntimeClass no longer matches the approved prerequisite."), snapshot.ObservedAt, nil
+	}
+	if spec.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, spec.Storage.Home.StorageClassName) {
+		return configurationCondition(metav1.ConditionFalse, "UnapprovedStorage", "The home StorageClass is not allowed for the selected Sandbox pool."), snapshot.ObservedAt, nil
 	}
 	expectedStorage, exists := snapshot.StorageClasses[spec.Storage.Home.StorageClassName]
 	if !exists || expectedStorage.UID == "" || expectedStorage.Provisioner == "" {
@@ -747,40 +749,35 @@ func (r *AgentPolicyReconciler) assess(ctx context.Context, reader client.Reader
 		return configurationCondition(metav1.ConditionUnknown, "PrerequisitesUnavailable",
 			configurationErrorMessage("Current platform support inventory is unavailable", err, nil)), time.Time{}, err
 	}
-	keys := make([]api.SandboxType, 0, len(snapshot.Registrations))
-	for key := range snapshot.Registrations {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
+	targets := snapshot.Targets()
 	var failures []error
 	// registrationOnly stays true while every failure comes from compiling the
 	// unchanged policy against the current registration. Static policy errors,
 	// grant approvals and missing inventory never qualify.
-	registrationOnly := len(keys) != 0
-	for _, key := range keys {
-		platform, exists := snapshot.Platforms[key]
-		if !exists {
-			failures = append(failures, fmt.Errorf("registration %s: %w: platform inventory is missing", key, sandboxpolicy.ErrUnavailable))
+	registrationOnly := len(targets) != 0
+	for _, target := range targets {
+		if !target.HasPlatform {
+			failures = append(failures, fmt.Errorf("registration %s: %w: platform inventory is missing", target.Key, sandboxpolicy.ErrUnavailable))
 			continue
 		}
-		capabilities := snapshot.Registrations[key].Capabilities
-		if errs := sandbox.CheckRuntimeCapabilities(key, capabilities); len(errs) != 0 {
-			failures = append(failures, fmt.Errorf("registration %s: %w: %v", key, sandboxpolicy.ErrUnsupportedControl, errs.ToAggregate()))
+		capabilities := target.Registration.Capabilities
+		if errs := sandbox.CheckRuntimeCapabilities(target.Type, capabilities); len(errs) != 0 {
+			failures = append(failures, fmt.Errorf("registration %s: %w: %v", target.Key, sandboxpolicy.ErrUnsupportedControl, errs.ToAggregate()))
 			registrationOnly = false
 			continue
 		}
 		if err := sandbox.CheckExecutionProfile(capabilities, r.NativeExecution); err != nil {
-			failures = append(failures, fmt.Errorf("registration %s: %w: %v", key, sandboxpolicy.ErrUnsupportedControl, err))
+			failures = append(failures, fmt.Errorf("registration %s: %w: %v", target.Key, sandboxpolicy.ErrUnsupportedControl, err))
 			registrationOnly = false
 			continue
 		}
-		err := sandboxpolicy.ValidatePolicyConfiguration(object, capabilities, platform)
+		err := sandboxpolicy.ValidatePolicyConfiguration(object, capabilities, target.Platform)
 		if err != nil && (errors.Is(err, sandboxpolicy.ErrUnavailable) ||
 			(!errors.Is(err, sandboxpolicy.ErrUnsupportedControl) && !errors.Is(err, sandboxpolicy.ErrConflict))) {
 			registrationOnly = false
 		}
 		if err == nil {
-			err = sandboxpolicy.VerifyPolicyGrants(ctx, reader, object, platform.Grants)
+			err = sandboxpolicy.VerifyPolicyGrants(ctx, reader, object, target.Platform.Grants)
 			if err != nil {
 				registrationOnly = false
 			}
@@ -788,7 +785,7 @@ func (r *AgentPolicyReconciler) assess(ctx context.Context, reader client.Reader
 		if err == nil {
 			return configurationCondition(metav1.ConditionTrue, "PolicyAccepted", "Standalone policy support and requested role approvals match a registered adapter; Sandbox compatibility, home access and per-Agent enforcement are not assessed."), snapshot.ObservedAt, nil
 		}
-		failures = append(failures, fmt.Errorf("registration %s: %w", key, err))
+		failures = append(failures, fmt.Errorf("registration %s: %w", target.Key, err))
 	}
 	if len(failures) == 0 {
 		failures = append(failures, sandboxpolicy.ErrUnsupportedControl)

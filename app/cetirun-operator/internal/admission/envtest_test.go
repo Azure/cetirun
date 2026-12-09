@@ -32,6 +32,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxbinding"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -855,5 +856,210 @@ func testServingProcess(t *testing.T, restConfig *rest.Config, config Config, ag
 	}
 	if probe(second.serial) {
 		t.Fatal("a fresh TLS connection accepted invalid on-disk serving material")
+	}
+}
+
+func TestSandboxPoolCRDAndAdmissionAPIServer(t *testing.T) {
+	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
+	assets := os.Getenv("KUBEBUILDER_ASSETS")
+	for _, binary := range []string{"kube-apiserver", "etcd"} {
+		info, err := os.Stat(filepath.Join(assets, binary))
+		if assets == "" || err != nil || info.IsDir() || info.Mode()&0111 == 0 {
+			t.Fatal("set KUBEBUILDER_ASSETS to preinstalled Kubernetes 1.37 envtest binaries")
+		}
+	}
+	env := &envtest.Environment{
+		BinaryAssetsDirectory: assets, UseExistingCluster: ptr.To(false),
+		CRDDirectoryPaths: []string{"../../config/crd/bases"}, ErrorIfCRDPathMissing: true,
+		ControlPlaneStartTimeout: 45 * time.Second, ControlPlaneStopTimeout: 30 * time.Second,
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		_ = env.Stop()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Errorf("stop envtest: %v", err)
+		}
+	})
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		api.AddToScheme, corev1.AddToScheme, nodev1.AddToScheme, storagev1.AddToScheme, admissionregistrationv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f := newFixture(t)
+
+	// Verify real kube-apiserver OpenAPI CRD schema rejects invalid Sandbox.spec.pool values.
+	for _, invalidPool := range []string{"Bad_Pool", strings.Repeat("a", 64), "-leading-dash"} {
+		bad := f.box.DeepCopy()
+		bad.ObjectMeta = metav1.ObjectMeta{Name: "invalid-pool-crd"}
+		bad.Spec.Pool = invalidPool
+		if err := cl.Create(ctx, bad); err == nil {
+			t.Fatalf("API server accepted invalid Sandbox.spec.pool %q", invalidPool)
+		}
+	}
+
+	config := platformFixtureConfig()
+	config.NativeExecution = true
+	config.TeamAssignments = nil
+	config.AdminGroups = []string{"system:masters"}
+	for _, obj := range []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}},
+	} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rcKata := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "test-kata"}, Handler: "kata"}
+	rcFlex := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a"}, Handler: "runc"}
+	scKata := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "test-home"}, Provisioner: "storage.example.com/csi"}
+	scFlexA := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a"}, Provisioner: "nfs.csi.k8s.io"}
+	scFlexB := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b"}, Provisioner: "nfs.csi.k8s.io"}
+	for _, obj := range []client.Object{rcKata, rcFlex, scKata, scFlexA, scFlexB} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc := platformFixtureDocument(f, rcKata.UID, scKata.UID)
+	skillsOff := false
+	doc.Version = "v2"
+	doc.RuntimeClasses[rcFlex.Name] = sandboxplatform.RuntimePrerequisite{UID: rcFlex.UID, Handler: rcFlex.Handler}
+	doc.StorageClasses[scFlexA.Name] = sandboxplatform.StoragePrerequisite{UID: scFlexA.UID, Provisioner: scFlexA.Provisioner}
+	doc.StorageClasses[scFlexB.Name] = sandboxplatform.StoragePrerequisite{UID: scFlexB.UID, Provisioner: scFlexB.Provisioner}
+	flexPlatform := doc.Platforms[api.SandboxKata]
+	flexPlatform.Adapter = sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "1.20.5", Available: true}
+	doc.Pools = map[string]sandboxplatform.PoolConfiguration{
+		"flex-site-a": {
+			Type: api.SandboxContainer,
+			Registration: sandbox.Registration{
+				Available: true,
+				Capabilities: sandbox.Capabilities{
+					Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: rcFlex.Name, Revision: "flex-rev",
+					HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+					ReadOnlyRootFilesystem: true,
+					HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+					IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+					Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+					GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+					AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
+				},
+			},
+			Platform:                  flexPlatform,
+			AllowedHomeStorageClasses: []string{scFlexA.Name},
+			AllowedTeams:              []string{"flex-team-a"},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.PlatformConfigMapName, Namespace: config.PlatformNamespace},
+		Data:       map[string]string{sandboxplatform.ConfigurationKey: string(raw)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := NewHandler(cl, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(ValidationPath, &admission.Webhook{Handler: admission.HandlerFunc(handler.Validate)})
+	mux.Handle(DefaultingPath, &admission.Webhook{Handler: admission.HandlerFunc(handler.DefaultAgent)})
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	validating, mutating := renderedWebhooks(t, ca)
+	for i := range validating.Webhooks {
+		url := server.URL + *validating.Webhooks[i].ClientConfig.Service.Path
+		validating.Webhooks[i].ClientConfig.Service, validating.Webhooks[i].ClientConfig.URL = nil, &url
+	}
+	for i := range mutating.Webhooks {
+		url := server.URL + *mutating.Webhooks[i].ClientConfig.Service.Path
+		mutating.Webhooks[i].ClientConfig.Service, mutating.Webhooks[i].ClientConfig.URL = nil, &url
+	}
+	if err := cl.Create(ctx, validating); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Create(ctx, mutating); err != nil {
+		t.Fatal(err)
+	}
+
+	policy := f.policy.DeepCopy()
+	policy.ObjectMeta = metav1.ObjectMeta{Name: "flex-policy"}
+	policy.Spec.Skills.Allowed = []string{"pdf-tools"}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := cl.Create(ctx, policy.DeepCopy())
+		if err == nil || apierrors.IsAlreadyExists(err) {
+			return true, nil
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatalf("webhook never became ready: %v", err)
+	}
+
+	// Wrong-site StorageClass must be rejected by served Sandbox admission.
+	wrongSC := f.box.DeepCopy()
+	wrongSC.ObjectMeta = metav1.ObjectMeta{Name: "flex-wrong-sc"}
+	wrongSC.Spec.Type, wrongSC.Spec.Pool = api.SandboxContainer, "flex-site-a"
+	wrongSC.Spec.Storage.Home.StorageClassName = scFlexB.Name
+	if err := cl.Create(ctx, wrongSC); err == nil || !strings.Contains(err.Error(), "not allowed for pool") {
+		t.Fatalf("expected served rejection for wrong-site StorageClass, got %v", err)
+	}
+
+	// Valid Flex pool Sandbox, Team, and Agent succeed.
+	flexBox := f.box.DeepCopy()
+	flexBox.ObjectMeta = metav1.ObjectMeta{Name: "flex-box-a"}
+	flexBox.Spec.Type, flexBox.Spec.Pool = api.SandboxContainer, "flex-site-a"
+	flexBox.Spec.Storage.Home.StorageClassName = scFlexA.Name
+	if err := cl.Create(ctx, flexBox); err != nil {
+		t.Fatalf("valid Flex Sandbox rejected: %v", err)
+	}
+
+	disallowedTeam := &api.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-other"},
+		Spec:       api.TeamSpec{AgentPolicyRef: policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
+	}
+	if err := cl.Create(ctx, disallowedTeam); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("expected allowedTeams rejection, got %v", err)
+	}
+
+	flexTeam := &api.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-a"},
+		Spec:       api.TeamSpec{AgentPolicyRef: policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
+	}
+	if err := cl.Create(ctx, flexTeam); err != nil {
+		t.Fatalf("valid Flex Team rejected: %v", err)
+	}
+
+	flexAgent := f.agent.DeepCopy()
+	flexAgent.ObjectMeta = metav1.ObjectMeta{Name: "flex-agent-a", Finalizers: []string{api.Finalizer}}
+	flexAgent.Spec.Team, flexAgent.Spec.SandboxRef = flexTeam.Name, ""
+	if err := cl.Create(ctx, flexAgent); err != nil {
+		t.Fatalf("valid Flex Agent rejected: %v", err)
+	}
+
+	// Updating Team skills after a Flex Agent exists must be rejected.
+	updatedTeam := flexTeam.DeepCopy()
+	updatedTeam.Spec.Skills = []string{"pdf-tools"}
+	if err := cl.Update(ctx, updatedTeam); err == nil || !strings.Contains(err.Error(), "does not support Team skills") {
+		t.Fatalf("expected post-Agent Team skills update rejection, got %v", err)
+	}
+
+	// Updating Agent skillOverrides.add on skillsStorage=false pool must be rejected.
+	updatedAgent := flexAgent.DeepCopy()
+	updatedAgent.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	if err := cl.Update(ctx, updatedAgent); err == nil || !strings.Contains(err.Error(), "skillOverrides.add") {
+		t.Fatalf("expected Agent skillOverrides.add rejection, got %v", err)
 	}
 }

@@ -90,6 +90,9 @@ func Build(input Input) (*Bundle, error) {
 	if err := input.SkillsMode.ValidateIdentity(skillsIdentity(input.Skills)); err != nil {
 		return nil, err
 	}
+	if !input.Resolution.Capabilities.SkillsStorageSupported() && input.SkillsMode != SkillsModeEmpty {
+		return nil, fmt.Errorf("Sandbox pool does not support skills storage; empty skills mode is required")
+	}
 	if input.SkillsMode == SkillsModeEmpty {
 		if input.Skills != nil || input.GatewayKey == nil || (input.AgentType != "openclaw" && !input.Reconciled) {
 			return nil, fmt.Errorf("empty skills require native Gateway inputs without a skills PVC")

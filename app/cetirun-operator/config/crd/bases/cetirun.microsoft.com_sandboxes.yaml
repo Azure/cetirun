@@ -54,6 +54,14 @@ spec:
             description: SandboxSpec defines reusable runtime, resource and private-storage
               settings.
             properties:
+              pool:
+                description: |-
+                  Pool optionally selects a named pool registered in platform configuration.
+                  Empty uses the default registration for Type.
+                maxLength: 63
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
               resources:
                 properties:
                   agent:

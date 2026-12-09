@@ -548,24 +548,43 @@ func (r *AgentReconciler) desiredSandboxPolicyRevision(ctx context.Context, agen
 		return "", err
 	}
 	selected := resources.Sandboxes[agent.Spec.SandboxRef]
-	registration, exists := snapshot.Registrations[selected.Spec.Type]
-	if !exists {
-		return "", fmt.Errorf("Sandbox runtime %q has no registered policy compiler", selected.Spec.Type)
+	selectedSpec := sandbox.DefaultSandbox(selected.Spec)
+	registry := snapshot.Registry()
+	lookup := registry.Lookup(selectedSpec.Type, selectedSpec.Pool)
+	if !lookup.Found || lookup.TypeMismatch {
+		if selectedSpec.Pool != "" {
+			return "", fmt.Errorf("Sandbox runtime %q pool %q has no registered policy compiler", selectedSpec.Type, selectedSpec.Pool)
+		}
+		return "", fmt.Errorf("Sandbox runtime %q has no registered policy compiler", selectedSpec.Type)
 	}
-	registration.Available = true
-	registrations := make(map[api.SandboxType]sandbox.Registration, len(snapshot.Registrations))
-	for key, value := range snapshot.Registrations {
+	registrations := make(map[api.SandboxType]sandbox.Registration, len(registry.Types))
+	for key, value := range registry.Types {
 		registrations[key] = value
 	}
-	registrations[selected.Spec.Type] = registration
+	var pools map[string]sandbox.PoolRegistration
+	if len(registry.Pools) != 0 {
+		pools = make(map[string]sandbox.PoolRegistration, len(registry.Pools))
+		for key, value := range registry.Pools {
+			pools[key] = value
+		}
+	}
+	if selectedSpec.Pool != "" {
+		entry := pools[selectedSpec.Pool]
+		entry.Registration.Available = true
+		pools[selectedSpec.Pool] = entry
+	} else {
+		registration := lookup.Registration
+		registration.Available = true
+		registrations[selectedSpec.Type] = registration
+	}
 	resolution, err := sandbox.Resolve(sandbox.ResolveInput{
 		NativeExecution: r.SandboxPreparation.NativeExecution,
-		Agent:           agent, Team: team, Resources: resources, Registrations: registrations, AuthorizedBinding: authorized,
+		Agent:           agent, Team: team, Resources: resources, Registrations: registrations, Pools: pools, AuthorizedBinding: authorized,
 	})
 	if err != nil {
 		return "", err
 	}
-	platform, exists := snapshot.Platforms[resolution.Sandbox.Type]
+	platform, exists := snapshot.PlatformFor(resolution.Sandbox.Type, resolution.Sandbox.Pool)
 	if !exists {
 		return "", policyDependency("Sandbox platform configuration for %q is unavailable", resolution.Sandbox.Type)
 	}
