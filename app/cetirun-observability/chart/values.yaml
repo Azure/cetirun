@@ -31,18 +31,36 @@ logs:
   # -- Namespaces of the platform, whose Pods' logs go to the Platform table.
   # The release namespace is always included. kube-system is left out, as in
   # Container Insights by default; add it, with the namespaces below, to
-  # collect the logs of CoreDNS, the CSI drivers and Cilium.
+  # collect the logs of CoreDNS, the CSI drivers and Cilium, or select some of
+  # its Pods in platformPods. Keep a standalone Agent release that nameOverride
+  # renames out of these namespaces: the Agent routes do not recognize its
+  # Pods, so its conversations would go to the Platform table.
   platformNamespaces:
     - cetirun-credentials
     - cetirun-istio
     - aks-istio-system
+  # -- Pods of the platform in other namespaces, whose logs go to the Platform
+  # table. Each entry has a namespace and labels, and selects the Pods of that
+  # namespace that have all these labels: for example, the Pods of the Cilium
+  # agent in kube-system have the label k8s-app: cilium. One of the labels must
+  # be a label that Agent Pods do not have, because an Agent can have any
+  # app.kubernetes.io/name. A Pod that the routes of Agents, of the ingress
+  # gateway or of the platform namespaces select keeps that route.
+  platformPods: []
   # -- Namespace of the Istio ingress gateway, whose access log goes to the
-  # Ingress table. Empty leaves its logs out.
+  # Ingress table. Empty leaves its logs out. Its route collects every Pod of
+  # the namespace: keep a standalone Agent release that nameOverride renames
+  # out of it, or its conversations would go to the Ingress table.
   ingressNamespace: aks-istio-ingress
   agents:
     # -- Collect the logs of every Agent Pod, Custom terminal and GitHub
     # Copilot proxy into the Agent logs database. Agent logs can hold
-    # conversation content.
+    # conversation content. With false, the collector reads nothing from these
+    # Pods, also when a platform namespace or platformPods selects them. The
+    # routes recognize an Agent Pod by app.kubernetes.io/name: cetirun, which a
+    # standalone release that nameOverride renames does not have: a platform
+    # namespace or the ingress namespace collects its output into the Platform
+    # or Ingress table in both modes.
     enabled: true
   node:
     # -- Collect the journal of the kubelet and of containerd on every node,

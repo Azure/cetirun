@@ -74,6 +74,118 @@ class ObservabilityChartTests(unittest.TestCase):
         documented = re.search(r"        platformNamespaces:\n((?:          - [\w-]+\n)+)```", observability)[1]
         self.assertEqual(re.findall(r"- ([\w-]+)", documented), namespaces)
 
+    def test_platform_pods_add_only_the_selected_pods_of_a_namespace(self):
+        # As the observability page shows: the Cilium agent and operator, and csi-driver-nfs, without the rest of kube-system.
+        observability = (ROOT / "site/content/en/docs/operations/observability.md").read_text()
+        example = next(block for block in re.findall(r"```yaml\n(.*?)```", observability, re.S) if "platformPods:" in block)
+        pods = yaml.safe_load(example)["platform"]["values"]["cetirun-observability"]["logs"]["platformPods"]
+        self.assertEqual(pods, [{"namespace": "kube-system", "labels": {"k8s-app": "cilium"}},
+                                {"namespace": "kube-system", "labels": {"io.cilium/app": "operator"}},
+                                {"namespace": "kube-system", "labels": {"app": "csi-nfs-controller"}},
+                                {"namespace": "kube-system", "labels": {"app": "csi-nfs-node"}}])
+
+        def routes(*extra):
+            targets = self.collector_config(self.render(*extra))["host-log"][0]["static-pod-target"]
+            return [(target.get("namespace", ""), target.get("label-targets", {}), target["destination"]) for target in targets]
+
+        default = routes()
+        selected = routes("--set-json", "logs.platformPods=" + json.dumps(pods))
+        # The other routes keep their order and come first: a Pod that one of them selects keeps its route.
+        self.assertEqual(selected[:len(default)], default)
+        self.assertEqual(selected[len(default):], [(pod["namespace"], pod["labels"], "CetiRunLogs:Platform") for pod in pods])
+        self.assertNotIn("kube-system", {namespace for namespace, labels, _ in selected if not labels})
+
+    def test_platform_pods_are_checked(self):
+        cases = [
+            ('{"namespace": "kube-system", "labels": {"k8s-app": "cilium"}}', "logs.platformPods must be a list"),
+            ('["kube-system"]', "logs.platformPods[0] must have a namespace and labels"),
+            ('[{"namespace": "kube-system", "selector": {"k8s-app": "cilium"}}]',
+             "logs.platformPods[0].selector is not a value of a platform Pod"),
+            ('[{"labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "Kube_System", "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "kube-system"}]', "logs.platformPods[0].labels must have at least one label"),
+            ('[{"namespace": "kube-system", "labels": {}}]', "logs.platformPods[0].labels must have at least one label"),
+            ('[{"namespace": "kube-system", "labels": {"k8s app": "cilium"}}]', 'logs.platformPods[0].labels has "k8s app"'),
+            # The routes keep each value as YAML reads it: a namespace that is false or 0 would leave its route without
+            # a namespace, so that the route matches the labels in every namespace.
+            ('[{"namespace": false, "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": 0, "labels": {"k8s-app": "cilium"}}]', "logs.platformPods[0].namespace must be a namespace"),
+            ('[{"namespace": "kube-system", "labels": {"k8s-app": true}}]',
+             "logs.platformPods[0].labels.k8s-app must be a label value"),
+            # ADX-Mon compares each value with the Pod's label, which is empty when the Pod does not have the label: an
+            # empty value would also select the Pods of the namespace without it.
+            ('[{"namespace": "kube-system", "labels": {"k8s-app": ""}}]',
+             "logs.platformPods[0].labels.k8s-app must be a label value that is not empty"),
+            # An Agent of the agent chart can have any app.kubernetes.io/name, and its Pods have only the labels of the
+            # chart, CetiRun, Kubernetes and Istio: an entry needs a label that Agent Pods do not have.
+            ('[{"namespace": "kube-system", "labels": {"app.kubernetes.io/name": "csi-driver-nfs"}}]',
+             "logs.platformPods[0].labels must include a label that Agent Pods do not have"),
+            ('[{"namespace": "kube-system", "labels": {"app.kubernetes.io/instance": "example", '
+             '"topology.kubernetes.io/zone": "example-1", "controller-revision-hash": "example-0"}}]',
+             "logs.platformPods[0].labels must include a label that Agent Pods do not have"),
+            ('[{"namespace": "kube-system", "labels": {"sandbox.cetirun.microsoft.com/agent-uid": "example", '
+             '"service.istio.io/canonical-name": "example"}}]',
+             "logs.platformPods[0].labels must include a label that Agent Pods do not have"),
+            ('[{"namespace": "kube-system", "labels": {"statefulset.kubernetes.io/pod-name": "example-0", '
+             '"azure.workload.identity/use": "true", "helm.sh/chart": "example-1.0.0"}}]',
+             "logs.platformPods[0].labels must include a label that Agent Pods do not have"),
+        ]
+        for value, message in cases:
+            result = subprocess.run(["helm", "template", "observability", str(CHART), *BASE, "--set-json", f"logs.platformPods={value}"],
+                                    env=OFFLINE, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn(message, result.stderr, value)
+        # A label that Agent Pods do not have is enough, also next to app.kubernetes.io/name.
+        self.render("--set-json", 'logs.platformPods=[{"namespace": "kube-system", '
+                                  '"labels": {"app.kubernetes.io/name": "csi-driver-nfs", "app": "csi-nfs-node"}}]')
+
+    def test_platform_namespaces_are_checked(self):
+        # A namespace that YAML reads as false or 0, or an empty one, would leave its route without a namespace: the
+        # route would send the logs of every Pod that no earlier route selects to the Platform table.
+        for value in ('[false]', '[0]', '[""]', '["Kube_System"]'):
+            result = subprocess.run(["helm", "template", "observability", str(CHART), *BASE,
+                                     "--set-json", f"logs.platformNamespaces={value}"],
+                                    env=OFFLINE, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn("logs.platformNamespaces[0] must be a namespace", result.stderr, value)
+
+    def test_agent_pods_stay_out_of_the_platform_routes_also_without_agent_logs(self):
+        # ADX-Mon gives a Pod the destination of the first route that matches it: the namespace of the route, if it
+        # names one, and each of its labels must be the Pod's. It collects nothing from a Pod whose destination is empty.
+        def destination(targets, namespace, labels):
+            for target in targets:
+                if target.get("namespace", namespace) == namespace and all(
+                        labels.get(key) == value for key, value in target.get("label-targets", {}).items()):
+                    return target["destination"]
+            return None
+
+        selectors = {
+            "platform Pods": ["--set-json", 'logs.platformPods=[{"namespace": "cetirun-example", '
+                                            '"labels": {"app.kubernetes.io/instance": "example", "tier": "tools"}}]'],
+            "platform namespaces": ["--set-json", 'logs.platformNamespaces=["cetirun-example"]'],
+        }
+        workloads = ("cetirun", "cetirun-terminal", "cetirun-copilot-proxy")
+        labels = lambda name: {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": "example"}
+        # A standalone Agent renamed with nameOverride, with the labels that Kubernetes and Istio add to its Pod.
+        renamed = {**labels("example-agent"), "controller-revision-hash": "example-agent-0", "apps.kubernetes.io/pod-index": "0",
+                   "statefulset.kubernetes.io/pod-name": "example-agent-0", "topology.kubernetes.io/zone": "example-1",
+                   "security.istio.io/tlsMode": "istio", "service.istio.io/canonical-name": "example-agent"}
+        for selector, extra in selectors.items():
+            for enabled, expected in (("true", ["CetiRunAgents:AgentLogs", "CetiRunAgents:AgentLogs", "CetiRunAgents:CopilotProxy"]),
+                                      ("false", ["", "", ""])):
+                with self.subTest(selector=selector, agents=enabled):
+                    config = self.collector_config(self.render("--set", f"logs.agents.enabled={enabled}", *extra))
+                    targets = config["host-log"][0]["static-pod-target"]
+                    self.assertEqual([destination(targets, "cetirun-example", labels(name)) for name in workloads], expected)
+                    # A Pod of the namespace that is not an Agent workload is still collected.
+                    tool = {**labels("example-tool"), "tier": "tools"}
+                    self.assertEqual(destination(targets, "cetirun-example", tool), "CetiRunLogs:Platform")
+                    if selector == "platform Pods":
+                        # The entry has a label that Agent Pods do not have, so it never selects the renamed Agent.
+                        self.assertIsNone(destination(targets, "cetirun-example", renamed))
+                    if enabled == "false":
+                        self.assertNotIn("CetiRunAgents", json.dumps(targets))
+
     def test_collector_has_no_write_endpoint_and_keeps_only_listed_metrics(self):
         config = self.collector_config(self.render())
         for section in ("otel-log", "otel-metric", "prometheus-remote-write", "kubelet-discovery"):
