@@ -139,10 +139,11 @@ outside this repository.
    `nfs.csi.k8s.io` `StorageClass` objects.
 
 3. **Stage 2 governance verification (`verify-governance`):** orchestrates
-   `scripts/sandbox-platform-qualify.py` and `scripts/native-network-check.py`
-   across mandatory baseline checks and optional capability probes
-   (`blockedFQDNs`, `mutualTLS`, `homeAccessModes`). Every receipt keeps
-   `qualifiesExecution: false`.
+   `scripts/sandbox-platform-qualify.py` (TCP and UDP smoke with
+   `--server-system-pool`) plus pool/runtime-scoped Flex CIDR, DNS, mTLS,
+   tunnel, and NFS probes on the target `--runtime-class`, and optional
+   capability probes (`blockedFQDNs`, `mutualTLS`, `homeAccessModes`). Every
+   receipt keeps `qualifiesExecution: false`.
 
    ```bash
    python3 -B scripts/flex-cilium.py verify-governance \
@@ -155,18 +156,34 @@ outside this repository.
      --runtime-handler runc \
      --storage-class flex-nfs-site-a \
      --probe-image "$PINNED_PYTHON_IMAGE" \
-     --network-check-plan "$PRIVATE_DIR/network-plan.json" \
-     --network-check-result "$PRIVATE_DIR/network-result.json" \
+     --site-type non-azure \
      --management-target "$MANAGEMENT_IP_PORT" \
      --recovery-evidence-file "$PRIVATE_DIR/wireguard-recovery.json" \
      --isolation-evidence-file "$PRIVATE_DIR/nfs-isolation.json"
    ```
 
-   Pass `--network-check-plan` + `--network-check-result`, `--management-target`,
-   `--recovery-evidence-file`, and `--isolation-evidence-file` to complete CIDR
-   verification, management denial, WireGuard recovery, and cross-pool NFS
-   isolation evidence; omitting any of them leaves the corresponding check
-   honestly `not-run`.
+   Use `--site-type azure` when Flex hosts run on Azure VMs (requiring IMDS and
+   WireServer positive controls + denials) or `--site-type non-azure` (with
+   optional `--metadata-target <IPv4:PORT>`) for on-premises hosts where Azure
+   fabric endpoints do not exist. Pass `--management-target`,
+   `--recovery-evidence-file`, and `--isolation-evidence-file` (each bound to
+   the tested `clusterUID`, `runtimeClassName`, and `storageClassName`) to
+   complete management denial, WireGuard recovery, and cross-pool NFS isolation
+   evidence; omitting any leaves that check honestly `not-run`.
+
+   On mixed clusters with a Kata pool, you may additionally supply all four
+   phase reports from `scripts/native-network-check.py` (Kata comparison does
+   not substitute for the Flex pool's own CIDR probes):
+
+   ```bash
+   python3 -B scripts/flex-cilium.py verify-governance \
+     ... \
+     --network-check-plan "$PRIVATE_DIR/network-plan.json" \
+     --network-check-result "$PRIVATE_DIR/control-before.json" \
+     --network-check-result "$PRIVATE_DIR/cidr.json" \
+     --network-check-result "$PRIVATE_DIR/ports.json" \
+     --network-check-result "$PRIVATE_DIR/control-after.json"
+   ```
 
 4. **Generate `platform.json` v2 draft (`registration-draft`):** builds a
    fail-closed v2 draft matching [`platform-v2.json.example`](platform-v2.json.example)

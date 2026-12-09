@@ -856,7 +856,7 @@ def network_scripts(protocol):
     raise QualificationError("Network smoke protocol must be TCP or UDP")
 
 
-def pod(namespace, run, role, image, runtime_class, protocol="TCP"):
+def pod(namespace, run, role, image, runtime_class, protocol="TCP", *, server_system_pool=False):
     server, readiness, _ = network_scripts(protocol)
     spec = {
         "automountServiceAccountToken": False, "restartPolicy": "Never",
@@ -877,6 +877,9 @@ def pod(namespace, run, role, image, runtime_class, protocol="TCP"):
     if role == "probe":
         spec["runtimeClassName"] = runtime_class
     else:
+        if server_system_pool:
+            spec["nodeSelector"] = {"kubernetes.io/os": "linux", "kubernetes.azure.com/mode": "system"}
+            spec["tolerations"] = [{"key": "CriticalAddonsOnly", "operator": "Exists"}]
         spec["containers"][0]["env"] = [{
             "name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
         }]
@@ -966,11 +969,12 @@ def cleanup(kube, namespace, uid, run, timeout=120):
     raise QualificationError("Cleanup timed out; no finalizers were removed")
 
 
-def network_smoke(kube, image, runtime_class, result, protocol="TCP"):
+def network_smoke(kube, image, runtime_class, result, protocol="TCP", *, server_system_pool=False):
     network_scripts(protocol)
     if not re.fullmatch(PINNED_IMAGE, image):
         raise QualificationError("Network probes require an explicit digest-pinned image with Python 3")
     result["networkProtocol"] = protocol
+    result["runtimeClass"] = runtime_class
     run = uuid.uuid4().hex
     namespace = "cetirun-sandbox-probe-" + run[:12]
     result["testNamespace"] = namespace
@@ -987,7 +991,9 @@ def network_smoke(kube, image, runtime_class, result, protocol="TCP"):
     try:
         pod_uids = {}
         for role in ("server", "probe"):
-            created_pod = kube.create(pod(namespace, run, role, image, runtime_class, protocol))
+            created_pod = kube.create(
+                pod(namespace, run, role, image, runtime_class, protocol, server_system_pool=server_system_pool)
+            )
             pod_uid = created_pod.get("metadata", {}).get("uid")
             if not isinstance(pod_uid, str) or not pod_uid.strip():
                 raise QualificationError("Synthetic Pod creation identity is unknown; no test results may be accepted")
@@ -1951,6 +1957,8 @@ def main(argv=None):
     parser.add_argument("--probe-image")
     parser.add_argument("--network-protocol", choices=("TCP", "UDP"),
                         help="network-smoke transport (default TCP); not valid for read-only modes")
+    parser.add_argument("--server-system-pool", action="store_true",
+                        help="schedule the network-smoke server Pod onto the AKS system pool (tolerating CriticalAddonsOnly without Flex taints)")
     parser.add_argument("--allow-test-resources", action="store_true")
     deployment = parser.add_argument_group("deployment-preflight (explicit workload pins required)")
     deployment.add_argument("--allow-aks-system-exclusions", action="store_true",
@@ -1969,6 +1977,10 @@ def main(argv=None):
         print(json.dumps({"version": "v1", "mode": args.mode, "status": "blocked", "qualifiesExecution": False,
                           "error": "--network-protocol requires network-smoke"}))
         return 2
+    if args.server_system_pool and args.mode != "network-smoke":
+        print(json.dumps({"version": "v1", "mode": args.mode, "status": "blocked", "qualifiesExecution": False,
+                          "error": "--server-system-pool requires network-smoke"}))
+        return 2
     if args.allow_aks_system_exclusions and args.mode != "deployment-preflight":
         print(json.dumps({"version": "v1", "mode": args.mode, "status": "blocked", "qualifiesExecution": False,
                           "error": "--allow-aks-system-exclusions requires deployment-preflight"}))
@@ -1986,7 +1998,8 @@ def main(argv=None):
         kube = Kubernetes(args.kubeconfig, args.context, args.cluster_uid)
         result["preflight"] = preflight(kube, args.runtime_class, args.runtime_handler, args.storage_class)
         if args.mode == "network-smoke":
-            network_smoke(kube, args.probe_image, args.runtime_class, result, args.network_protocol or "TCP")
+            network_smoke(kube, args.probe_image, args.runtime_class, result, args.network_protocol or "TCP",
+                          server_system_pool=args.server_system_pool)
         result["status"] = "completed"
     except (QualificationError, ValueError) as error:
         result["error"] = str(error)

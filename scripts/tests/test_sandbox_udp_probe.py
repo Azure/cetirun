@@ -307,6 +307,40 @@ class SandboxUDPProbeTests(unittest.TestCase):
                 self.assertFalse(client.called)
                 self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
 
+    def test_server_system_pool_flag_schedules_only_server_on_system_pool_and_rejects_readonly(self):
+        for mode in ("preflight", "deployment-preflight"):
+            args = [mode, "--kubeconfig", "/example/test-config", "--context", "explicit",
+                    "--cluster-uid", "expected", "--server-system-pool"]
+            with self.subTest(mode=mode), \
+                    patch.object(qualify, "Kubernetes") as client, \
+                    patch.object(qualify, "DeploymentKubernetes") as deployment, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(qualify.main(args), 2)
+                self.assertFalse(client.called)
+                self.assertFalse(deployment.called)
+            self.assertIn("--server-system-pool requires network-smoke", json.loads(output.getvalue())["error"])
+
+        kube = FakeKubernetes()
+        kube.handler = "runc"
+        args = ["network-smoke", "--kubeconfig", "/example/test-config", "--context", "explicit",
+                "--cluster-uid", "expected", "--runtime-class", "flex-site-a", "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a", "--probe-image", IMAGE,
+                "--network-protocol", "TCP", "--server-system-pool", "--allow-test-resources"]
+        with patch.object(qualify, "Kubernetes", return_value=kube), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(qualify.main(args), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["runtimeClass"], "flex-site-a")
+        server_pod = next(doc for doc in kube.created if doc.get("kind") == "Pod" and doc["metadata"]["name"] == "server")
+        probe_pod = next(doc for doc in kube.created if doc.get("kind") == "Pod" and doc["metadata"]["name"] == "probe")
+        self.assertEqual(server_pod["spec"]["nodeSelector"], {
+            "kubernetes.io/os": "linux", "kubernetes.azure.com/mode": "system",
+        })
+        self.assertEqual(server_pod["spec"]["tolerations"], [{"key": "CriticalAddonsOnly", "operator": "Exists"}])
+        self.assertNotIn("nodeSelector", probe_pod["spec"])
+        self.assertNotIn("tolerations", probe_pod["spec"])
+        self.assertEqual(probe_pod["spec"]["runtimeClassName"], "flex-site-a")
+
 
 if __name__ == "__main__":
     unittest.main()
