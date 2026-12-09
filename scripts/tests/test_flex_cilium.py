@@ -921,11 +921,20 @@ def _synthetic_live_measurements(*, path_mtu=1500):
     }
 
 
-def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=True, use_native_network_check=False):
+def _make_healthy_live_runner(
+    *,
+    smoke_cleanup_complete=True,
+    delete_succeeds=True,
+    use_native_network_check=False,
+    inject_sidecars=True,
+    plaintext_rejected=True,
+    collector_label="cetirun-adx-mon-collector",
+):
     """Build a synthetic ExplicitTargetRunner backed by healthy Kubernetes, Azure, and delegated responses."""
     created_ns = {}
     created_pods = {}
     created_pvcs = {}
+    created_peer_auths = {}
     recorded_timeouts = []
     deleted_namespaces = []
 
@@ -977,6 +986,9 @@ def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=Tr
                     obj["metadata"]["resourceVersion"] = "10"
                     created_ns[name] = obj
                     return completed(json.dumps(obj))
+                if kind == "PeerAuthentication":
+                    created_peer_auths[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
+                    return completed(json.dumps(manifest))
                 if kind == "PersistentVolumeClaim":
                     obj = copy.deepcopy(manifest)
                     obj["metadata"]["uid"] = f"pvc-uid-{name}"
@@ -986,13 +998,33 @@ def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=Tr
                 if kind == "Pod":
                     obj = copy.deepcopy(manifest)
                     obj["metadata"]["uid"] = f"pod-uid-{name}"
-                    ip_map = {"aks-witness": "10.83.1.10", "flex-probe": "10.83.2.10", "kata-witness": "10.83.1.20"}
+                    ns_name = manifest["metadata"]["namespace"]
+                    ns_labels = created_ns.get(ns_name, {}).get("metadata", {}).get("labels", {})
+                    pod_annots = manifest["metadata"].get("annotations", {})
+                    ip_map = {
+                        "aks-witness": "10.83.1.10",
+                        "flex-probe": "10.83.2.10",
+                        "plaintext-client": "10.83.2.11",
+                        "kata-witness": "10.83.1.20",
+                    }
+                    container_statuses = [
+                        {"name": c["name"], "ready": True}
+                        for c in obj["spec"]["containers"]
+                    ]
+                    if (
+                        inject_sidecars
+                        and ns_labels.get("istio.io/rev")
+                        and pod_annots.get("sidecar.istio.io/inject") != "false"
+                    ):
+                        obj["spec"]["containers"].append({"name": "istio-proxy", "image": "mcr.microsoft.com/oss/istio/proxyv2:1.31"})
+                        container_statuses.append({"name": "istio-proxy", "ready": True})
                     obj["status"] = {
                         "phase": "Running",
                         "podIP": ip_map.get(name, "10.83.1.99"),
                         "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": container_statuses,
                     }
-                    created_pods[(manifest["metadata"]["namespace"], name)] = obj
+                    created_pods[(ns_name, name)] = obj
                     return completed(json.dumps(obj))
                 return completed(json.dumps(manifest))
             if "delete" in cmd and "--raw" in cmd:
@@ -1004,6 +1036,12 @@ def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=Tr
                 created_ns.pop(ns_name, None)
                 return completed(json.dumps({"status": "Success"}))
             if "exec" in cmd:
+                pod_name = cmd[cmd.index("-n") + 2]
+                ns_name = cmd[cmd.index("-n") + 1]
+                if pod_name == "plaintext-client":
+                    strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
+                    is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
+                    return completed(json.dumps({"plaintextRejected": bool(plaintext_rejected and is_strict)}))
                 out = {
                     "nfsMountRW": True,
                     "crossTunnelAllowed": True,
@@ -1022,6 +1060,10 @@ def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=Tr
                     if ns_name in created_ns:
                         return completed(json.dumps(created_ns[ns_name]))
                     return completed("", returncode=1, stderr="Error from server (NotFound): namespaces not found")
+                if "configmaps" in cmd and "aks-istio-system" in cmd:
+                    return completed(json.dumps({
+                        "items": [{"metadata": {"name": "istio-asm-1-31", "labels": {"istio.io/rev": "asm-1-31"}}}],
+                    }))
                 if "configmap" in cmd and "cilium-config" in cmd:
                     return completed(json.dumps({
                         "data": {
@@ -1117,22 +1159,31 @@ def _make_healthy_live_runner(*, smoke_cleanup_complete=True, delete_succeeds=Tr
                 if "pods" in cmd and "app.kubernetes.io/component=copilot-proxy" in cmd:
                     return completed(json.dumps({
                         "items": [{
-                            "metadata": {"name": "copilot-proxy-0"},
+                            "metadata": {
+                                "name": "copilot-proxy-0",
+                                "labels": {"app.kubernetes.io/component": "copilot-proxy"},
+                            },
                             "spec": {"nodeName": "aks-system-0"},
                             "status": {"conditions": [{"type": "Ready", "status": "True"}]},
                         }],
                     }))
-                if "pods" in cmd and "app=collector" in cmd:
-                    return completed(json.dumps({
-                        "items": [{
-                            "metadata": {"name": "collector-flex-0"},
-                            "spec": {
-                                "nodeName": "flex-site-a-01",
-                                "volumes": [{"name": "varlog", "hostPath": {"path": "/var/log/pods"}}],
-                            },
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
-                        }],
-                    }))
+                if "pods" in cmd and "-l" in cmd:
+                    selector = cmd[cmd.index("-l") + 1]
+                    if selector == "app.kubernetes.io/name=cetirun-adx-mon-collector" and collector_label == "cetirun-adx-mon-collector":
+                        return completed(json.dumps({
+                            "items": [{
+                                "metadata": {
+                                    "name": "cetirun-adx-mon-collector-flex-0",
+                                    "labels": {"app.kubernetes.io/name": "cetirun-adx-mon-collector"},
+                                },
+                                "spec": {
+                                    "nodeName": "flex-site-a-01",
+                                    "volumes": [{"name": "varlog", "hostPath": {"path": "/var/log"}}],
+                                },
+                                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            }],
+                        }))
+                    return completed(json.dumps({"items": []}))
                 if "pvc" in cmd:
                     pvc_name = cmd[cmd.index("pvc") + 1]
                     ns_name = cmd[cmd.index("-n") + 1]
@@ -1296,6 +1347,60 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
                     "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
                 },
             )
+
+    def test_live_verify_governance_requires_sidecar_strict_mtls_and_chart_collector_label(self):
+        # Without istio-proxy sidecar injection, bare HTTP must NOT pass sidecar-strict-mtls-clusterip.
+        runner_no_sidecar, _, _ = _make_healthy_live_runner(inject_sidecars=False)
+        res_no_sidecar = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_no_sidecar,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_no_sidecar["status"], "failed")
+        self.assertEqual(res_no_sidecar["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["status"], "failed")
+        self.assertEqual(
+            res_no_sidecar["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["reason"],
+            "istio-proxy-sidecar-not-injected-or-unready",
+        )
+
+        # If plaintext traffic is NOT rejected by STRICT PeerAuthentication, the case must fail.
+        runner_plaintext_ok, _, _ = _make_healthy_live_runner(plaintext_rejected=False)
+        res_plaintext_ok = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_plaintext_ok,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_plaintext_ok["status"], "failed")
+        self.assertEqual(res_plaintext_ok["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["status"], "failed")
+        self.assertEqual(
+            res_plaintext_ok["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["reason"],
+            "strict-mtls-did-not-reject-plaintext",
+        )
+
+        # If the collector lacks the chart's cetirun-adx-mon-collector label, adx-mon-flex-mounts must fail.
+        runner_wrong_collector, _, _ = _make_healthy_live_runner(collector_label="other")
+        res_wrong_collector = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_wrong_collector,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_wrong_collector["status"], "failed")
+        self.assertEqual(res_wrong_collector["mandatoryBaseline"]["adx-mon-flex-mounts"]["status"], "failed")
 
 
 class DelegatedTimeoutAndCleanupTests(unittest.TestCase):

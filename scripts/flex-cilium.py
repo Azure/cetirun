@@ -1904,13 +1904,18 @@ def _check_live_cluster_baseline_cases(target, runner):
     # adx-mon-flex-mounts
     collector_pods_doc = (
         runner.kubectl_get_absent_ok(
-            target, ["get", "pods", "-A", "-l", "app=collector", "-o", "json"]
+            target,
+            ["get", "pods", "-A", "-l", "app.kubernetes.io/name=cetirun-adx-mon-collector", "-o", "json"],
         )
         or {}
     )
     collector_pods = [p for p in collector_pods_doc.get("items", []) if isinstance(p, dict)]
     ready_flex_collectors = set()
     for pod in collector_pods:
+        meta = pod.get("metadata", {}) if isinstance(pod.get("metadata"), dict) else {}
+        labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+        if labels.get("app.kubernetes.io/name") != "cetirun-adx-mon-collector":
+            continue
         spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
         node_name = spec.get("nodeName", "")
         if node_name not in flex_nodes:
@@ -2072,6 +2077,57 @@ def _stage2_flex_probe_script(
     )
 
 
+def _pod_has_ready_sidecar(pod, container_name="istio-proxy"):
+    if not isinstance(pod, dict):
+        return False
+    spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+    status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+    containers = spec.get("containers", []) if isinstance(spec.get("containers"), list) else []
+    in_spec = any(isinstance(c, dict) and c.get("name") == container_name for c in containers)
+    if not in_spec:
+        return False
+    statuses = status.get("containerStatuses", []) if isinstance(status.get("containerStatuses"), list) else []
+    return any(
+        isinstance(cs, dict) and cs.get("name") == container_name and cs.get("ready") is True
+        for cs in statuses
+    )
+
+
+def _discover_istio_revision(target, runner):
+    """Discover a unique active Istio revision label from aks-istio-system ConfigMaps (asm-1-30+)."""
+    cms = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "configmaps", "-n", "aks-istio-system", "-l", "istio.io/rev", "-o", "json"]
+        )
+        or {}
+    )
+    revs = sorted({
+        cm.get("metadata", {}).get("labels", {}).get("istio.io/rev", "")
+        for cm in cms.get("items", [])
+        if isinstance(cm, dict)
+        and isinstance(cm.get("metadata", {}).get("labels"), dict)
+        and cm["metadata"]["labels"].get("istio.io/rev")
+    })
+    min_rev = parse_istio_revision(PINNED_VERSION_MATRIX["managedIstioMinRevision"])
+    valid_revs = [rev for rev in revs if (parse_istio_revision(rev) or (-1, -1)) >= min_rev]
+    if len(valid_revs) != 1:
+        return ""
+    return valid_revs[0]
+
+
+def _stage2_plaintext_probe_script(service_host):
+    return (
+        "import json,urllib.request\n"
+        f"svc_host={service_host!r}\n"
+        "try:\n"
+        " with urllib.request.urlopen(f'http://{svc_host}:8080/health',timeout=5) as r:\n"
+        "  rejected=(r.status!=200)\n"
+        "except Exception:\n"
+        " rejected=True\n"
+        "print(json.dumps({'plaintextRejected':rejected}))\n"
+    )
+
+
 def _run_live_stage2_probe_namespace(
     target,
     runner,
@@ -2081,7 +2137,8 @@ def _run_live_stage2_probe_namespace(
     probe_image,
     kata_pool_present,
     kata_runtime_class,
-    run_dns_and_host_denials,
+    istio_revision="",
+    run_dns_and_host_denials=False,
     poll_interval=1.0,
 ):
     """Create a disposable UID-pinned Flex verification namespace, execute witness probes, and verify cleanup."""
@@ -2096,17 +2153,44 @@ def _run_live_stage2_probe_namespace(
         sc_obj = runner.kubectl_json(target, ["get", "storageclass", storage_class, "-o", "json"])
         sc_provisioner = sc_obj.get("provisioner", "")
 
+        resolved_istio_rev = istio_revision or _discover_istio_revision(target, runner)
+        min_rev = parse_istio_revision(PINNED_VERSION_MATRIX["managedIstioMinRevision"])
+        istio_rev_valid = (
+            bool(resolved_istio_rev)
+            and (parse_istio_revision(resolved_istio_rev) or (-1, -1)) >= min_rev
+        )
+
+        ns_labels = {STAGE2_RUN_LABEL: run}
+        if istio_rev_valid:
+            ns_labels["istio.io/rev"] = resolved_istio_rev
         ns_obj = runner.probe_create_json(target, {
             "apiVersion": "v1",
             "kind": "Namespace",
             "metadata": {
                 "name": probe_ns,
-                "labels": {STAGE2_RUN_LABEL: run},
+                "labels": ns_labels,
             },
         })
         ns_uid = ns_obj.get("metadata", {}).get("uid", "")
         if not valid_uid(ns_uid):
             raise FlexCiliumError("probe-namespace-uid-missing")
+
+        peer_auth_created = False
+        if istio_rev_valid:
+            runner.probe_create_json(target, {
+                "apiVersion": "security.istio.io/v1",
+                "kind": "PeerAuthentication",
+                "metadata": {
+                    "name": "strict-mtls-witness",
+                    "namespace": probe_ns,
+                    "labels": {STAGE2_RUN_LABEL: run},
+                },
+                "spec": {
+                    "selector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"}},
+                    "mtls": {"mode": "STRICT"},
+                },
+            })
+            peer_auth_created = True
 
         pvc_obj = runner.probe_create_json(target, {
             "apiVersion": "v1",
@@ -2146,7 +2230,7 @@ def _run_live_stage2_probe_namespace(
             "metadata": {"name": "aks-witness", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
             "spec": {
                 "selector": {STAGE2_RUN_LABEL: run, "role": "aks-witness"},
-                "ports": [{"port": 8080, "targetPort": 8080, "protocol": "TCP"}],
+                "ports": [{"name": "http", "port": 8080, "targetPort": 8080, "protocol": "TCP"}],
             },
         })
 
@@ -2171,6 +2255,28 @@ def _run_live_stage2_probe_namespace(
             },
         })
         flex_pod_uid = flex_pod_obj.get("metadata", {}).get("uid", "")
+
+        # Non-sidecar control Pod on Flex used to prove STRICT mTLS rejects plaintext traffic.
+        plaintext_pod_obj = runner.probe_create_json(target, {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "plaintext-client",
+                "namespace": probe_ns,
+                "labels": {STAGE2_RUN_LABEL: run, "role": "plaintext-client"},
+                "annotations": {"sidecar.istio.io/inject": "false"},
+            },
+            "spec": {
+                "runtimeClassName": runtime_class,
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "client",
+                    "image": probe_image,
+                    "command": ["python3", "-c", "import time; time.sleep(600)"],
+                }],
+            },
+        })
+        plaintext_pod_uid = plaintext_pod_obj.get("metadata", {}).get("uid", "")
 
         kata_pod_uid = ""
         if kata_pool_present:
@@ -2203,7 +2309,10 @@ def _run_live_stage2_probe_namespace(
             "spec": {
                 "endpointSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"}},
                 "ingress": [{
-                    "fromEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "flex-probe"}}],
+                    "fromEndpoints": [
+                        {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "flex-probe"}},
+                        {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "plaintext-client"}},
+                    ],
                     "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
                 }],
             },
@@ -2211,7 +2320,10 @@ def _run_live_stage2_probe_namespace(
 
         _wait_probe_pvc_bound(target, runner, probe_ns, "flex-home-probe", pvc_uid, poll_interval=poll_interval)
         aks_ready = _wait_probe_pod_ready(target, runner, probe_ns, "aks-witness", aks_pod_uid, poll_interval=poll_interval)
-        _wait_probe_pod_ready(target, runner, probe_ns, "flex-probe", flex_pod_uid, poll_interval=poll_interval)
+        flex_ready = _wait_probe_pod_ready(target, runner, probe_ns, "flex-probe", flex_pod_uid, poll_interval=poll_interval)
+        plaintext_ready = _wait_probe_pod_ready(
+            target, runner, probe_ns, "plaintext-client", plaintext_pod_uid, poll_interval=poll_interval
+        )
         aks_ip = aks_ready.get("status", {}).get("podIP", "")
         if parse_ipv4_address(aks_ip) is None:
             raise FlexCiliumError("aks-witness-pod-ip-missing")
@@ -2234,6 +2346,12 @@ def _run_live_stage2_probe_namespace(
                 aks_ip, service_host, kata_ip, run_dns_and_host_denials=run_dns_and_host_denials
             ),
         )
+        plaintext_out = runner.probe_exec_json(
+            target,
+            probe_ns,
+            "plaintext-client",
+            _stage2_plaintext_probe_script(service_host),
+        )
 
         # pool-scoped-nfs-provisioning
         nfs_ok = sc_provisioner == "nfs.csi.k8s.io" and probe_out.get("nfsMountRW") is True
@@ -2253,12 +2371,38 @@ def _run_live_stage2_probe_namespace(
             "delegatedTo": "flex-cilium-stage2-probe",
         }
 
-        # sidecar-strict-mtls-clusterip
-        mtls_ok = probe_out.get("serviceClusterIPReachable") is True
+        # sidecar-strict-mtls-clusterip: requires valid Istio revision, STRICT PeerAuthentication,
+        # ready istio-proxy sidecars on both witness and Flex probe, no sidecar on plaintext control,
+        # successful mesh ClusterIP request, and rejected plaintext request.
+        aks_sidecar = _pod_has_ready_sidecar(aks_ready)
+        flex_sidecar = _pod_has_ready_sidecar(flex_ready)
+        plaintext_no_sidecar = not _pod_has_ready_sidecar(plaintext_ready)
+        mesh_reachable = probe_out.get("serviceClusterIPReachable") is True
+        plaintext_rejected = plaintext_out.get("plaintextRejected") is True
+        mtls_ok = (
+            istio_rev_valid
+            and peer_auth_created
+            and aks_sidecar
+            and flex_sidecar
+            and plaintext_no_sidecar
+            and mesh_reachable
+            and plaintext_rejected
+        )
+        mtls_reason = "sidecar-strict-mtls-clusterip-verified"
+        if not istio_rev_valid or not peer_auth_created:
+            mtls_reason = "istio-revision-or-strict-peer-authentication-missing"
+        elif not (aks_sidecar and flex_sidecar):
+            mtls_reason = "istio-proxy-sidecar-not-injected-or-unready"
+        elif not plaintext_no_sidecar:
+            mtls_reason = "plaintext-control-pod-unexpectedly-injected"
+        elif not mesh_reachable:
+            mtls_reason = "mesh-clusterip-service-unreachable"
+        elif not plaintext_rejected:
+            mtls_reason = "strict-mtls-did-not-reject-plaintext"
         cases["sidecar-strict-mtls-clusterip"] = {
             "status": "passed" if mtls_ok else "failed",
-            "witnessReachable": mtls_ok,
-            "reason": "clusterip-service-verified" if mtls_ok else "clusterip-service-unreachable",
+            "witnessReachable": bool(mesh_reachable and aks_sidecar and flex_sidecar),
+            "reason": mtls_reason,
             "delegatedTo": "flex-cilium-stage2-probe",
         }
 
@@ -2318,6 +2462,7 @@ def evaluate_verify_governance(
     probe_image=None,
     kata_pool_present=True,
     kata_runtime_class="kata-vm-isolation",
+    istio_revision="",
     network_check_plan=None,
     network_check_results=None,
     evidence=None,
@@ -2466,6 +2611,7 @@ def evaluate_verify_governance(
                         probe_image=probe_image,
                         kata_pool_present=kata_pool_present,
                         kata_runtime_class=kata_runtime_class,
+                        istio_revision=istio_revision,
                         run_dns_and_host_denials=not used_native_network_check,
                         poll_interval=poll_interval,
                     )
@@ -3562,6 +3708,7 @@ def build_parser():
     verify_p.add_argument("--probe-image", help="Digest-pinned Python probe image for delegated network-smoke and Flex witness checks")
     verify_p.add_argument("--no-kata-pool", action="store_true", help="Indicate cluster has no AKS Kata pool")
     verify_p.add_argument("--kata-runtime-class", default="kata-vm-isolation", help="AKS Kata RuntimeClass name when a Kata pool is present")
+    verify_p.add_argument("--istio-revision", default="", help="Optional Istio revision label (e.g. asm-1-31); auto-discovered from aks-istio-system if omitted")
     verify_p.add_argument("--network-check-plan", help="Private plan file for delegated native-network-check verify")
     verify_p.add_argument("--network-check-result", action="append", default=[], help="Probe result file(s) for native-network-check verify")
     verify_p.add_argument("--optional-evidence-file", help="Optional capability probe results JSON (blockedFQDNs, mutualTLS, homeAccessModes)")
@@ -3640,6 +3787,7 @@ def main(argv=None, *, runner=None):
                 probe_image=args.probe_image,
                 kata_pool_present=not args.no_kata_pool,
                 kata_runtime_class=args.kata_runtime_class,
+                istio_revision=args.istio_revision,
                 network_check_plan=args.network_check_plan,
                 network_check_results=args.network_check_result or None,
                 evidence=evidence,
