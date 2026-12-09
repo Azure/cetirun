@@ -155,18 +155,25 @@ outside this repository.
      --runtime-handler runc \
      --storage-class flex-nfs-site-a \
      --probe-image "$PINNED_PYTHON_IMAGE" \
-     --management-target "$MANAGEMENT_IP_PORT"
+     --network-check-plan "$PRIVATE_DIR/network-plan.json" \
+     --network-check-result "$PRIVATE_DIR/network-result.json" \
+     --management-target "$MANAGEMENT_IP_PORT" \
+     --recovery-evidence-file "$PRIVATE_DIR/wireguard-recovery.json" \
+     --isolation-evidence-file "$PRIVATE_DIR/nfs-isolation.json"
    ```
 
-   Pass `--management-target <IPv4:PORT>` for a reachable endpoint on the site
-   management network so the helper can verify positive reachability and
-   governed denial; omitting it leaves `node-host-metadata-management-denials`
-   as `not-run`.
+   Pass `--network-check-plan` + `--network-check-result`, `--management-target`,
+   `--recovery-evidence-file`, and `--isolation-evidence-file` to complete CIDR
+   verification, management denial, WireGuard recovery, and cross-pool NFS
+   isolation evidence; omitting any of them leaves the corresponding check
+   honestly `not-run`.
 
 4. **Generate `platform.json` v2 draft (`registration-draft`):** builds a
    fail-closed v2 draft matching [`platform-v2.json.example`](platform-v2.json.example)
-   with live RuntimeClass/StorageClass UID pins, only passed optional
-   capabilities enabled, `skillsStorage: false`, and `Available: false`:
+   with live RuntimeClass/StorageClass UID pins (including default registrations),
+   per-pool report identity binding, only passed optional capabilities enabled,
+   `skillsStorage: false`, and `Available: false`. Repeat `--report` once for
+   each tested pool/storage pair:
 
    ```bash
    python3 -B scripts/flex-cilium.py registration-draft \

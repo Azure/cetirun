@@ -56,7 +56,14 @@ podAnnotations:
   adx-mon/path: "/metrics"
 
 operator:
-  # Keep cilium-operator on AKS system nodes (no Flex NoSchedule toleration).
+  # Keep cilium-operator on AKS system nodes (tolerate CriticalAddonsOnly;
+  # never add Flex NoSchedule tolerations).
   replicas: 2
+  nodeSelector:
+    kubernetes.io/os: linux
+    kubernetes.azure.com/mode: system
+  tolerations:
+    - key: CriticalAddonsOnly
+      operator: Exists
   prometheus:
     enabled: true

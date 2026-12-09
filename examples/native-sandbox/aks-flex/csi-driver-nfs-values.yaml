@@ -11,10 +11,14 @@
 
 controller:
   replicas: 2
-  # Do NOT add Flex taint tolerations here.
-  tolerations: []
+  # Keep csi-nfs-controller on the AKS system pool (tolerate CriticalAddonsOnly;
+  # never add Flex taint tolerations here).
+  tolerations:
+    - key: CriticalAddonsOnly
+      operator: Exists
   nodeSelector:
     kubernetes.io/os: linux
+    kubernetes.azure.com/mode: system
 
 node:
   # Allow csi-nfs-node DaemonSet Pods onto tainted Flex worker pools.
