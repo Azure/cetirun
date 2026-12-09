@@ -2502,7 +2502,13 @@ these actions:
   `openai/team/gpt-4o`. Declared levels decide over `supports_reasoning`: with
   `reasoning_effort_levels: []`, a turn to such a name loses its reasoning,
   because the model takes no effort that a request selects. Over HTTP, the
-  mapper refuses that reasoning, and the guard removes it.
+  mapper refuses that reasoning, and the guard removes it. With
+  `reasoning_effort_levels: []`, a turn to any model loses its effort first,
+  also to a model that reasons by LiteLLM's price table, such as
+  `openai/gpt-5`. The rest of the `reasoning` object, such as `summary`, stays
+  where the mapper takes reasoning for the model. With `drop_params`, the
+  guard judges such a deployment as it does without it, on a turn and over
+  HTTP.
 - It removes `reasoning_effort: none` from a Chat Completions request to an
   Azure deployment of the GPT-5 or GPT-6 series. This applies when LiteLLM's
   price table does not mark the model of the deployment as one that takes this
