@@ -2145,6 +2145,11 @@ func TestHelmMaintenanceResumeRetriesItsChecks(t *testing.T) {
 		t.Fatalf("the same resume did not retry its checks: handled %v, error %v, status %+v, applies %d",
 			handled, err, f.agentCurrent().Status.HelmMaintenance, f.h.applies)
 	}
+	// The record of the resumed handoff keeps the format of earlier Operators.
+	object, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if err != nil || record == nil || !record.Resumed || strings.Contains(object.Data[maintenanceRecordKey], "resumeGeneration") {
+		t.Fatalf("the resumed record kept its acknowledgement: %+v %v", record, err)
+	}
 }
 
 // The Custom context of the platform changes while a Custom handoff is Held.
