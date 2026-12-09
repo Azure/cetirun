@@ -454,7 +454,7 @@ COST_MAP_MODULE = "litellm.litellm_core_utils.get_model_cost_map"
 # declares (nearest_declared_reasoning_effort).
 EFFORT_STRENGTH_MODULE = "litellm.litellm_core_utils.reasoning_effort_strength"
 # LiteLLM's module that tells if it sends a Chat Completions call through its
-# Responses API (chat_completion_ends_in_responses_api), and the one that reads
+# Responses API (responses_api_bridge_check), and the one that reads
 # the reasoning summary that a call asks for (peek_reasoning_summary_aliases).
 BRIDGE_CHECK_MODULE = "litellm.responses.bridge_check"
 PARAM_HELPER_MODULE = "litellm.litellm_core_utils.model_param_helper"
@@ -1986,7 +1986,10 @@ def exercise_reasoning_rules():
     with a function tool, and xhigh as its strongest level on another. LiteLLM sends a call with a function tool to
     gpt-5.4 on an OpenAI-compatible endpoint of its own through its Responses API with low, not with none or without
     an effort, and on OpenAI's endpoint also without one; and one with an effort and a reasoning summary in extra_body,
-    unless the call's additional_drop_params remove extra_body or the summary. A deployment that declares no level
+    unless the call's additional_drop_params remove extra_body or the summary. LiteLLM resolves the provider of a call
+    with the call's own api_base over a process-wide one: gpt-5.4 with a function tool stays on Chat Completions on
+    Azure AI Foundry's own endpoint and goes through the Responses API on Azure OpenAI's, whatever litellm.api_base
+    names. A deployment that declares no level
     takes none, and so does one that says that its model does not reason; one that rounds down gets low for medium as
     LiteLLM rounds it, and the catalog as loaded declares levels for a model of its own."""
     azure_gpt5 = {"litellm_params": {"model": "azure/gpt-5"}, "model_info": {}}
@@ -2026,6 +2029,19 @@ def exercise_reasoning_rules():
     def foundry(model, api_base, base_model=None):
         params = {"model": f"azure_ai/{model}", "api_base": api_base}
         return {"litellm_params": {**params, "base_model": base_model} if base_model else params}
+
+    # LiteLLM resolves the provider of a call with the call's own api_base over a process-wide one (litellm.api_base):
+    # gpt-5.4 on Azure AI Foundry's own endpoint keeps a call with a function tool on Chat Completions, which take the
+    # tool while the model reasons there, and on an Azure OpenAI endpoint sends it through the Responses API.
+    routes, previous = {}, getattr(litellm, "api_base", None)
+    call = {"tools": tool, "reasoning_effort": "max"}
+    try:
+        for default in (EXERCISE_AZURE_OPENAI, EXERCISE_FOUNDRY):
+            litellm.api_base = default
+            routes[default] = [chat_ends_in_responses(call, foundry("gpt-5.4", base))
+                               for base in (EXERCISE_FOUNDRY, EXERCISE_AZURE_OPENAI)]
+    finally:
+        litellm.api_base = previous
 
     return (reasoning_rules("openai", "OpenAIGPT5Config") is not None
             and reasoning_rules("azure", "AzureOpenAIGPT5Config") is not None
@@ -2099,7 +2115,8 @@ def exercise_reasoning_rules():
             and taken_effort("medium", ("low", "high"), effort_rounding(rounded)) == nearest("medium", ("low", "high"),
                                                                                              "down") == "low"
             and listed is not None and catalog_efforts({"litellm_params": {"model": listed}, "model_info": {}})
-            == tuple(effort for effort in REASONING_EFFORTS if effort in loaded[listed][DECLARED_EFFORTS]))
+            == tuple(effort for effort in REASONING_EFFORTS if effort in loaded[listed][DECLARED_EFFORTS])
+            and routes == {EXERCISE_AZURE_OPENAI: [False, True], EXERCISE_FOUNDRY: [False, True]})
 
 
 def exercise_call_changes():
@@ -3343,16 +3360,20 @@ def refuses_effort(deployment, level, request_kwargs=None):
 
 
 def chat_ends_in_responses(request_kwargs, deployment):
-    """Whether LiteLLM sends a Chat Completions call to the deployment through its Responses API: its own answer
-    (chat_completion_ends_in_responses_api), from the deployment's model, provider, model_info and api_base, and the
-    call's tools, reasoning effort (also one in extra_body) and reasoning summary. LiteLLM does so for a model of the
-    GPT-5 or GPT-6 series that reasons with function tools, for example, and for a deployment that asks for it. Not
-    for the Chat Completions call that LiteLLM makes for a Responses API call (_skip_responses_api_bridge), which it
-    keeps on Chat Completions whatever it answers, also with route_all_chat_openai_to_responses. LiteLLM reads the
-    summary and extra_body from the parameters that the call's additional_drop_params leave, by name or by path, a name
-    also in extra_body (chat_extra_body), and the tools and reasoning_effort from the call itself. False when the guard
-    cannot tell. The guard asks for a deployment of OpenAI, Azure or Azure AI Foundry only (refuses_effort), none of
-    which signs in on the lookup of a call's provider."""
+    """Whether LiteLLM sends a Chat Completions call to the deployment through its Responses API: its own bridge check
+    (responses_api_bridge_check) for the model, the provider and the api_base that it resolves for the call
+    (resolved_call), as litellm.completion asks it, the deployment's model_info, and the call's tools, reasoning effort
+    (also one in extra_body) and reasoning summary. LiteLLM's own predicate (chat_completion_ends_in_responses_api)
+    resolves the provider without the call's api_base, so a process-wide endpoint, such as AZURE_AI_API_BASE, decides
+    there whether an Azure AI Foundry deployment goes through Azure: the guard takes the endpoint of the call, as
+    LiteLLM does when it calls it. LiteLLM does so for a model of the GPT-5 or GPT-6 series that reasons with function
+    tools on OpenAI or Azure, for example, and for a deployment that asks for it. Not for the Chat Completions call that
+    LiteLLM makes for a Responses API call (_skip_responses_api_bridge), which it keeps on Chat Completions whatever it
+    answers, also with route_all_chat_openai_to_responses. LiteLLM reads the summary and extra_body from the parameters
+    that the call's additional_drop_params leave, by name or by path, a name also in extra_body (chat_extra_body), and
+    the tools and reasoning_effort from the call itself. False when the guard cannot tell. The guard asks for a
+    deployment of OpenAI, Azure or Azure AI Foundry only (refuses_effort), none of which signs in on the lookup of a
+    call's provider."""
     params = deployment["litellm_params"]
     kwargs = request_kwargs if isinstance(request_kwargs, dict) else {}
     if kwargs.get(SKIP_RESPONSES_BRIDGE):
@@ -3364,14 +3385,18 @@ def chat_ends_in_responses(request_kwargs, deployment):
         kept["extra_body"] = extra
     provider = params.get("custom_llm_provider")
     provider = provider if isinstance(provider, str) and provider else None
-    api_base = params.get("api_base") if isinstance(params.get("api_base"), str) else None
+    found = resolved_call(params["model"], provider, params.get("api_base"))
+    if found is None:
+        return False
+    model, provider, api_base = found
     try:
         bridge = importlib.import_module(BRIDGE_CHECK_MODULE)
         summary = importlib.import_module(PARAM_HELPER_MODULE).peek_reasoning_summary_aliases(kept)
-        return bool(bridge.chat_completion_ends_in_responses_api(
-            params["model"], provider, deployment.get("model_info"), tools=kwargs.get("tools"),
+        info, _ = bridge.responses_api_bridge_check(
+            model=model, custom_llm_provider=provider, tools=kwargs.get("tools"),
             reasoning_effort=bridge.bridge_reasoning_effort(kwargs.get("reasoning_effort"), kept.get("extra_body")),
-            reasoning_summary=summary, api_base=api_base))
+            reasoning_summary=summary, api_base=api_base, deployment_model_info=deployment.get("model_info"))
+        return isinstance(info, dict) and info.get("mode") == "responses"
     except Exception:  # noqa: BLE001
         return False
 
@@ -3738,9 +3763,11 @@ def deployment_provider(deployment):
     return name, provider, base if isinstance(base, str) and base else None
 
 
-def resolved_provider(model, provider, api_base):
-    """The model and the provider that LiteLLM resolves for a call (get_llm_provider), from the call's model,
-    custom_llm_provider and api_base, as LiteLLM's deployment hook does; None when LiteLLM cannot tell.
+def resolved_call(model, provider, api_base):
+    """The model, the provider and the api_base that LiteLLM resolves for a call (get_llm_provider), from the call's
+    model, custom_llm_provider and api_base, as LiteLLM does before it calls the deployment; None when LiteLLM cannot
+    tell. Without an api_base of the call's own, LiteLLM takes a process-wide one, such as AZURE_AI_API_BASE for Azure
+    AI Foundry, and that endpoint can decide the provider.
 
     A provider that signs in on that lookup (github_copilot, chatgpt) is taken from the deployment, as LiteLLM's other
     callers take it (declared_authenticating_provider): the lookup would start a sign-in in the Gateway.
@@ -3748,11 +3775,20 @@ def resolved_provider(model, provider, api_base):
     try:
         if importlib.import_module(PROVIDER_LOGIC_MODULE).declared_authenticating_provider(model, provider) is not None:
             return None
-        name, found, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider,
-                                                     api_base=api_base if isinstance(api_base, str) else None)
+        name, found, _, base = litellm.get_llm_provider(model=model, custom_llm_provider=provider,
+                                                        api_base=api_base if isinstance(api_base, str) else None)
     except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
         return None
-    return (name, found) if isinstance(name, str) and name and isinstance(found, str) and found else None
+    if not (isinstance(name, str) and name and isinstance(found, str) and found):
+        return None
+    return name, found, base if isinstance(base, str) and base else None
+
+
+def resolved_provider(model, provider, api_base):
+    """The model and the provider that LiteLLM resolves for a call (resolved_call), as LiteLLM's deployment hook does;
+    None when LiteLLM cannot tell."""
+    found = resolved_call(model, provider, api_base)
+    return found[:2] if found is not None else None
 
 
 def supported_parameters(deployment):

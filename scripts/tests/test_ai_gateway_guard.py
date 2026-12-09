@@ -2311,19 +2311,22 @@ class GuardTest(unittest.TestCase):
                         else setattr(utils, "get_optional_params_responses_api", previous))
         return asked
 
-    def with_provider_resolution(self, catalogued=("gpt-4o", "gpt-5", "gpt-4.1"), foundry_endpoint=True,
+    def with_provider_resolution(self, catalogued=("gpt-4o", "gpt-5", "gpt-4.1", "gpt-5.4"), foundry_endpoint=True,
                                  keeps_prefix=True):
-        """LiteLLM's resolution of the model and the provider of a call (get_llm_provider), where it changes the
-        provider: it calls an azure_ai deployment of a model that OpenAI's catalogue lists through the azure provider,
-        unless its api_base is Foundry's model inference endpoint (a host under services.ai.azure.com, outside
-        /openai/deployments; without foundry_endpoint, also then), and such a model without a provider through openai.
-        With custom_llm_provider, the model keeps the prefix of another provider (unless keeps_prefix is off). And
-        LiteLLM's helper that names a provider that signs in on that lookup (declared_authenticating_provider). The
-        lookups, as (model, custom_llm_provider, api_base)."""
+        """LiteLLM's resolution of the model, the provider and the api_base of a call (get_llm_provider), where it
+        changes the provider: it calls an azure_ai deployment of a model that OpenAI's catalogue lists through the
+        azure provider, unless its api_base is Foundry's model inference endpoint (a host under services.ai.azure.com,
+        outside /openai/deployments; without foundry_endpoint, also then), and such a model without a provider through
+        openai. A call without an api_base of its own takes the process-wide one (litellm.api_base). With
+        custom_llm_provider, the model keeps the prefix of another provider (unless keeps_prefix is off). And LiteLLM's
+        helper that names a provider that signs in on that lookup (declared_authenticating_provider). The lookups, as
+        (model, custom_llm_provider, api_base)."""
         asked = []
+        module = self.module
 
         def get_llm_provider(model, custom_llm_provider=None, api_base=None, api_key=None, litellm_params=None):
             asked.append((model, custom_llm_provider, api_base))
+            api_base = api_base or getattr(module.litellm, "api_base", None)
             if custom_llm_provider and model.split("/", 1)[0] != custom_llm_provider:
                 model = f"{custom_llm_provider}/{model}" if keeps_prefix else f"{custom_llm_provider}/{model.split('/')[-1]}"
             if "/" not in model and model in catalogued:
@@ -2388,31 +2391,42 @@ class GuardTest(unittest.TestCase):
         return asked
 
     def with_chat_bridge(self):
-        """LiteLLM 1.110.1's answer to whether it sends a Chat Completions call through its Responses API
-        (chat_completion_ends_in_responses_api), where the guard asks it: for a model of the GPT-5 or GPT-6 series with
-        a function tool that reasons, by an effort other than none, or without an effort on an endpoint that refuses
-        function tools on Chat Completions while the model reasons (Azure, or OpenAI's own, the default without an
-        api_base), for such a model on OpenAI or Azure with an effort and a reasoning summary, and for a deployment
-        pinned to that API (mode: responses); its effort of a call, also from extra_body (bridge_reasoning_effort); and
-        its reader of a call's reasoning summary (peek_reasoning_summary_aliases). The calls asked about, as (model,
-        provider, tools, effort, summary, api_base).
+        """LiteLLM 1.110.1's bridge check of a Chat Completions call to the model and the provider that it resolved
+        (responses_api_bridge_check), where the guard asks it: on OpenAI or Azure, for a model of the GPT-5 or GPT-6
+        series with a function tool that reasons, by an effort other than none, or without an effort on an endpoint
+        that refuses function tools on Chat Completions while the model reasons (Azure, or OpenAI's own, the default
+        without an api_base), and for such a model with an effort and a reasoning summary; on Azure AI Foundry's own
+        endpoints, whose Chat Completions take function tools while the model reasons before GPT-5.6, from GPT-5.6 with
+        an effort and from GPT-6 without one, and with an effort and a summary; and for a deployment pinned to that API
+        (mode: responses). Its effort of a call, also from extra_body (bridge_reasoning_effort); and its reader of a
+        call's reasoning summary (peek_reasoning_summary_aliases). The calls asked about, as (model, provider, tools,
+        effort, summary, api_base).
         """
         asked = []
 
-        def chat_completion_ends_in_responses_api(model, custom_llm_provider, deployment_model_info=None, *, tools=None,
-                                                  reasoning_effort=None, reasoning_summary=None, api_base=None):
+        def responses_api_bridge_check(model, custom_llm_provider, web_search_options=None, tools=None,
+                                       reasoning_effort=None, reasoning_summary=None, api_base=None,
+                                       deployment_model_info=None):
             asked.append((model, custom_llm_provider, tools, reasoning_effort, reasoning_summary, api_base))
             if isinstance(deployment_model_info, dict) and deployment_model_info.get("mode") == "responses":
-                return True
+                return {"mode": "responses"}, model
             effort = reasoning_effort.get("effort") if isinstance(reasoning_effort, dict) else reasoning_effort
             function = any(isinstance(tool, dict) and tool.get("type") == "function" for tool in tools or ())
-            provider = custom_llm_provider or model.partition("/")[0]
-            enforcing = provider == "azure" or urllib.parse.urlparse(api_base or "https://api.openai.com/v1").hostname \
-                == "api.openai.com"
-            reasons = effort != "none" if effort is not None else enforcing
-            series = "gpt-5" in model or "gpt-6" in model
-            summarized = provider in ("openai", "azure") and effort is not None and reasoning_summary is not None
-            return series and ((function and reasons) or summarized)
+            host = urllib.parse.urlparse(api_base or "https://api.openai.com/v1").hostname or ""
+            version = re.match(r"gpt-(\d+)(?:\.(\d+))?", model.rsplit("/", 1)[-1])
+            release = (int(version.group(1)), int(version.group(2) or 0)) if version else None
+            series = release is not None and release[0] in (5, 6)
+            if custom_llm_provider in ("openai", "azure"):
+                reasons = effort != "none" if effort is not None else custom_llm_provider == "azure" or \
+                    host == "api.openai.com"
+                rejects = function and reasons
+            elif custom_llm_provider == "azure_ai" and host.endswith((".services.ai.azure.com", ".openai.azure.com")):
+                rejects = function and series and (release >= (5, 6) if effort not in (None, "none")
+                                                    else effort is None and release >= (6, 0))
+            else:
+                return {}, model
+            summarized = effort is not None and reasoning_summary is not None
+            return ({"mode": "responses"} if series and (rejects or summarized) else {}), model
 
         def bridge_reasoning_effort(reasoning_effort, extra_body):
             if reasoning_effort is not None or not isinstance(extra_body, dict):
@@ -2426,8 +2440,7 @@ class GuardTest(unittest.TestCase):
                         return source[name]
             return None
 
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
-                                  chat_completion_ends_in_responses_api)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", responses_api_bridge_check)
         self.set_module_attribute(BRIDGE_CHECK, "bridge_reasoning_effort", bridge_reasoning_effort)
         self.set_module_attribute(PARAM_HELPER, "peek_reasoning_summary_aliases", peek_reasoning_summary_aliases)
         return asked
@@ -3003,6 +3016,48 @@ class GuardTest(unittest.TestCase):
                               "takes none, low, medium, high.", logs.output[0])
                 self.assertIn("removed temperature, logprobs from", logs.output[1])
 
+    def test_the_route_of_a_chat_completions_call_is_judged_at_the_deployments_own_endpoint(self):
+        # Seventh review of #752: LiteLLM's predicate of the bridge to its Responses API resolves the provider of a call
+        # without the call's api_base, so a process-wide endpoint decided there. azure_ai/gpt-5.4 on an endpoint of
+        # Azure AI Foundry of its own, with an Azure OpenAI endpoint as litellm.api_base, was taken for an Azure OpenAI
+        # deployment, which sends a call with a function tool through the Responses API, so it kept max; LiteLLM called
+        # Foundry, whose Chat Completions take the tool while gpt-5.4 reasons, and refuse max. The other way round, the
+        # guard took an Azure OpenAI endpoint of its own for Foundry's, and lowered max, which the Responses API takes.
+        # The guard now resolves the call with its own endpoint, as litellm.completion does, and asks LiteLLM's bridge
+        # check about the model, the provider and the endpoint resolved.
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        call = {"tools": tools, "reasoning_effort": "max"}
+        foundry_endpoint = "https://example.services.ai.azure.com/models"
+        foundry = {"litellm_params": {"model": "azure_ai/gpt-5.4", "api_base": foundry_endpoint},
+                   "model_info": {"supports_max_reasoning_effort": True}}
+        openai = copy.deepcopy(foundry)
+        openai["litellm_params"]["api_base"] = "https://example.openai.azure.com"
+        missing = object()
+        previous = getattr(self.module.litellm, "api_base", missing)
+        self.addCleanup(lambda: delattr(self.module.litellm, "api_base") if previous is missing
+                        else setattr(self.module.litellm, "api_base", previous))
+        for default, target, ends in ((openai["litellm_params"]["api_base"], foundry, False),
+                                      (foundry_endpoint, openai, True), (None, foundry, False), (None, openai, True)):
+            self.module.litellm.api_base = default
+            with self.subTest(default=default, endpoint=target["litellm_params"]["api_base"]):
+                self.assertIs(self.module.chat_ends_in_responses(call, target), ends)
+                self.assertEqual(asked[-1][:2], ("gpt-5.4", "azure" if ends else "azure_ai"))
+                self.assertEqual(asked[-1][5], target["litellm_params"]["api_base"])
+        # Without an endpoint of its own, the call goes to the process-wide one, as LiteLLM resolves it.
+        own = copy.deepcopy(foundry)
+        own["litellm_params"].pop("api_base")
+        for default, ends in ((openai["litellm_params"]["api_base"], True), (foundry_endpoint, False)):
+            self.module.litellm.api_base = default
+            with self.subTest(default=default):
+                self.assertIs(self.module.chat_ends_in_responses(call, own), ends)
+                self.assertEqual(asked[-1][5], default)
+        # Without LiteLLM's resolution, the guard cannot tell, and the call counts as one on Chat Completions.
+        self.addCleanup(setattr, self.module, "resolved_call", self.module.resolved_call)
+        self.module.resolved_call = lambda model, provider, api_base: None
+        self.assertIs(self.module.chat_ends_in_responses(call, openai), False)
+
     def test_on_chat_completions_max_becomes_the_strongest_other_level(self):
         # First review of #752: LiteLLM's rules for the series leave max to the route (ROUTE_SPECIFIC_REASONING_EFFORTS):
         # its Responses API takes it, Chat Completions refuses it with 400, and LiteLLM's check passes it on. A plain
@@ -3025,7 +3080,7 @@ class GuardTest(unittest.TestCase):
         with self.assertNoLogs(LOGGER, level="WARNING"):
             call = self.called(self.routed(reasoning_effort="max", tools=tools), sol)
         self.assertEqual(call["reasoning_effort"], "max")
-        self.assertEqual(asked[-1][:4], ("azure/gpt-6-sol", None, tools, "max"))
+        self.assertEqual(asked[-1][:4], ("gpt-6-sol", "azure", tools, "max"))
         pinned = copy.deepcopy(sol)
         pinned["model_info"]["mode"] = "responses"
         with self.assertNoLogs(LOGGER, level="WARNING"):
@@ -3047,7 +3102,7 @@ class GuardTest(unittest.TestCase):
             call = self.called(self.routed(reasoning_effort="max", tools=tools), unknown)
         self.assertEqual(call["reasoning_effort"], "max")
         # Without LiteLLM's answer, a call counts as one that does not end in the Responses API.
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", None)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", None)
         with self.assertLogs(LOGGER, level="WARNING"):
             self.assertEqual(self.called(self.routed(reasoning_effort="max", tools=tools), sol)["reasoning_effort"],
                              "xhigh")
@@ -3302,6 +3357,7 @@ class GuardTest(unittest.TestCase):
         # Completions; LiteLLM still sends it through the Responses API where it would without an effort too.
         self.with_efforts()
         self.with_gpt5_rules()
+        self.with_provider_resolution()
         asked = self.with_chat_bridge()
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
         compatible = self.model_deployment("gpt-5.4", "openai/gpt-5.4")
@@ -3313,7 +3369,7 @@ class GuardTest(unittest.TestCase):
         self.assertIn("removed reasoning_effort none from a request the router auto sent to gpt-5.4, which takes low, "
                       "high: with one of these, LiteLLM would send the call through its Responses API, which the "
                       "deployment does not list in model_info.supported_endpoints", logs.output[0])
-        self.assertIn(("openai/gpt-5.4", None, tools, "low", None, "https://compatible.example.com/v1"), asked)
+        self.assertIn(("gpt-5.4", "openai", tools, "low", None, "https://compatible.example.com/v1"), asked)
         # A call without a function tool stays on Chat Completions with low.
         with self.assertLogs(LOGGER, level="WARNING"):
             self.assertEqual(self.called(self.routed(reasoning_effort="none"), compatible)["reasoning_effort"], "low")
@@ -3336,14 +3392,15 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual(call["reasoning_effort"], "low")
                 self.assertIn("sent reasoning_effort none as low", logs.output[0])
         # Without LiteLLM's answer, the call gets low.
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", None)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", None)
         with self.assertLogs(LOGGER, level="WARNING"):
             self.assertEqual(self.called(self.routed(reasoning_effort="none", tools=tools), compatible)
                              ["reasoning_effort"], "low")
         # A LiteLLM that sends the call through its Responses API with none, but not without an effort, takes it there
         # either way: the level does not change the API of the call, and the call gets low.
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
-                                  lambda *args, reasoning_effort=None, **kwargs: reasoning_effort is not None)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, reasoning_effort=None, **kwargs: (
+                                      {"mode": "responses"} if reasoning_effort is not None else {}, model))
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             self.assertEqual(self.called(self.routed(reasoning_effort="none", tools=tools), compatible)
                              ["reasoning_effort"], "low")
@@ -6868,20 +6925,31 @@ class GuardTest(unittest.TestCase):
         # Second review of #752: nor a LiteLLM that sends a call with a function tool to gpt-5.4 on OpenAI's endpoint
         # through Chat Completions without an effort: the guard would remove none from such a call, which goes
         # through the Responses API also without one.
-        bridge = sys.modules[BRIDGE_CHECK].chat_completion_ends_in_responses_api
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
-                                  lambda *args, reasoning_effort=None, **kwargs: reasoning_effort not in (None, "none")
-                                  and bridge(*args, reasoning_effort=reasoning_effort, **kwargs))
+        bridge = sys.modules[BRIDGE_CHECK].responses_api_bridge_check
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, reasoning_effort=None, **kwargs: bridge(
+                                      model, *args, reasoning_effort=reasoning_effort, **kwargs)
+                                  if reasoning_effort not in (None, "none") else ({}, model))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", bridge)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", bridge)
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # First review of #752: nor one that sends no call to Azure's gpt-6-sol through its Responses API: the guard
         # would remove max, which that API takes, from such a call with a function tool.
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api",
-                                  lambda model, *args, **kwargs: not model.startswith("azure/")
-                                  and bridge(model, *args, **kwargs))
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, custom_llm_provider, *args, **kwargs: ({}, model)
+                                  if custom_llm_provider == "azure" else bridge(model, custom_llm_provider, *args,
+                                                                                **kwargs))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", bridge)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", bridge)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Seventh review of #752: nor a guard that asks LiteLLM's bridge with the provider that LiteLLM resolves
+        # without the call's own endpoint: a process-wide one decides there.
+        resolve = self.module.resolved_call
+        self.module.resolved_call = lambda model, provider, api_base: resolve(model, provider, None)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.resolved_call = resolve
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Nor one that leaves the field at a path that a call's additional_drop_params name.
         self.set_module_attribute(NESTED_PATHS, "delete_nested_value", lambda data, path: dict(data))
@@ -7047,7 +7115,8 @@ class GuardTest(unittest.TestCase):
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         azure_rules.ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset(("max",))
         self.assertIs(self.module.exercise_reasoning_rules(), True)
-        self.set_module_attribute(BRIDGE_CHECK, "chat_completion_ends_in_responses_api", lambda *args, **kwargs: False)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, **kwargs: ({}, model))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_chat_bridge()
         self.with_loaded_catalog(EFFORT_ROWS)
