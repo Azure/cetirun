@@ -545,17 +545,44 @@ func TestFlexMultiPoolContainerReconciliationAndIsolation(t *testing.T) {
 
 func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testing.T) {
 	ctx := context.Background()
+	// Add a skills-capable pool sharing the same HOME StorageClass, configure a skills catalog,
+	// and approve distinct Entra ServiceAccounts on each pool so we also verify that rejecting
+	// the empty-only pool happens before bootstrap persists a dedicated ServiceAccount.
+	skillsOn := true
 	withSkillsPublicationOnPool := func(r *AgentReconciler, kube client.Client) {
 		var teams api.TeamList
 		if err := kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
 			t.Fatal(err)
 		}
 		team := &teams.Items[0]
-		skillsOn := true
+		var agents api.AgentList
+		if err := kube.List(ctx, &agents); err != nil || len(agents.Items) != 1 {
+			t.Fatal(err)
+		}
+		agent := &agents.Items[0]
+		identityApproval := func(saName string) sandboxpolicy.ApprovedIdentity {
+			return sandboxpolicy.ApprovedIdentity{
+				AgentUID:           agent.UID,
+				Namespace:          instanceNamespace(agent.Name),
+				ServiceAccountName: saName,
+				Revision:           "id-rev",
+				Entra: &sandboxpolicy.EntraIdentity{
+					ClientID: "00000000-0000-0000-0000-000000000001",
+					TenantID: "00000000-0000-0000-0000-000000000002",
+				},
+			}
+		}
 		updateContainerPlatformForTest(t, r, kube, func(document *SandboxPlatformConfiguration) {
-			pool := document.Pools["flex-site-a"]
-			pool.Registration.Capabilities.SkillsStorage = &skillsOn
-			document.Pools["flex-skills-a"] = pool
+			emptyPool := document.Pools["flex-site-a"]
+			emptyPool.Registration.Capabilities.EntraID = true
+			emptyPool.Platform.KubernetesAudience = "https://kubernetes.default.svc"
+			emptyPool.Platform.Identities = []sandboxpolicy.ApprovedIdentity{identityApproval("flex-empty-sa")}
+			document.Pools["flex-site-a"] = emptyPool
+
+			skillsPool := emptyPool
+			skillsPool.Registration.Capabilities.SkillsStorage = &skillsOn
+			skillsPool.Platform.Identities = []sandboxpolicy.ApprovedIdentity{identityApproval("flex-skills-sa")}
+			document.Pools["flex-skills-a"] = skillsPool
 		})
 		rawCatalog, err := json.Marshal(map[string]any{
 			"version": "v1",
@@ -613,12 +640,21 @@ func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testi
 		t.Fatal(err)
 	}
 
-	// Clear Team skillStorage and move the Sandbox to the empty-only pool with the same HOME StorageClass.
+	// Clear Team skillStorage, enable EntraID so resume requests a dedicated ServiceAccount for
+	// the first time, and move the Sandbox to the empty-only pool with the same HOME StorageClass.
 	var teams api.TeamList
 	if err := f.kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
 		t.Fatal(err)
 	}
 	team := &teams.Items[0]
+	policy := &api.AgentPolicy{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: team.Spec.AgentPolicyRef}, policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.Spec.EntraID.Enabled = true
+	if err := f.kube.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
 	team.Spec.SkillStorage = nil
 	if err := f.kube.Update(ctx, team); err != nil {
 		t.Fatal(err)
@@ -632,7 +668,21 @@ func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testi
 		t.Fatal(err)
 	}
 
-	// Both bootstrap and preparation must reject incompatible empty-only placement without discarding retained storage.
+	// Simulate resume from suspension (workload quiesced at 0 replicas) so ServiceAccount
+	// upgrade would succeed if empty-only placement were not rejected first.
+	workload := f.workload(t)
+	workload.Spec.Replicas = ptr.To(int32(0))
+	if err := f.kube.Update(ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Status.ObservedGeneration = workload.Generation
+	workload.Status.Replicas, workload.Status.ReadyReplicas, workload.Status.CurrentReplicas, workload.Status.UpdatedReplicas = 0, 0, 0, 0
+	if err := f.kube.Status().Update(ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both bootstrap and preparation must reject incompatible empty-only placement without discarding
+	// retained storage or persisting the empty-only pool's ServiceAccount name into the receipt.
 	if err := f.r.bootstrapReconciledSandbox(ctx, f.current(t)); !errors.Is(err, w.ErrStorageTransitionRequired) {
 		t.Fatalf("bootstrapReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
 	}
@@ -640,9 +690,9 @@ func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testi
 		t.Fatalf("prepareReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
 	}
 
-	// Retained receipt, skills PVC, and skills PV must remain untouched.
+	// Retained receipt (including nil ServiceAccount), skills PVC, and skills PV must remain untouched.
 	_, receiptAfter, err := f.r.readSandboxBootstrap(ctx, f.current(t))
-	if err != nil || !equality.Semantic.DeepEqual(receiptBefore, receiptAfter) {
+	if err != nil || receiptAfter.ServiceAccount != nil || !equality.Semantic.DeepEqual(receiptBefore, receiptAfter) {
 		t.Fatalf("retained skills receipt changed or lost: before=%+v after=%+v err=%v", receiptBefore, receiptAfter, err)
 	}
 	skillsClaimAfter := &corev1.PersistentVolumeClaim{}
@@ -652,5 +702,21 @@ func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testi
 	skillsPVAfter := &corev1.PersistentVolume{}
 	if err := f.kube.Get(ctx, client.ObjectKey{Name: receiptBefore.Objects[6].Name}, skillsPVAfter); err != nil || skillsPVAfter.UID != skillsPVBefore.UID {
 		t.Fatalf("retained skills PV changed or lost: err=%v", err)
+	}
+
+	// Moving back to the skills-capable pool succeeds and records flex-skills-sa without immutable-name failure.
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: box.Name}, box); err != nil {
+		t.Fatal(err)
+	}
+	box.Spec.Pool = "flex-skills-a"
+	if err := f.kube.Update(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.r.bootstrapReconciledSandbox(ctx, f.current(t)); err != nil {
+		t.Fatalf("moving back to skills-capable pool failed: %v", err)
+	}
+	_, receiptRecovered, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || receiptRecovered.ServiceAccount == nil || receiptRecovered.ServiceAccount.Name != "flex-skills-sa" {
+		t.Fatalf("expected flex-skills-sa after moving back, got receipt=%+v err=%v", receiptRecovered, err)
 	}
 }
