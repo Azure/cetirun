@@ -3154,6 +3154,71 @@ class GuardTest(unittest.TestCase):
                 call = self.called(self.routed(temperature=0, additional_drop_params=[drop]), undeclared)
             self.assertEqual(call["temperature"], 0)
 
+    def test_the_sampling_of_a_responses_api_call_is_judged_by_the_reasoning_of_its_extra_body(self):
+        # Sixth review of #752: gpt-5.1 that declares low and high, with a default reasoning object of {effort: none}
+        # in extra_body, got low there, while the check of the sampling gave LiteLLM's mapper the call's own reasoning,
+        # none of it, so gpt-5.1's default effort, none, which keeps temperature 0. LiteLLM lays the extra_body over the
+        # request that its mapper built, and the provider got low with temperature 0, which it refuses. The sampling of
+        # a Responses API call is now judged by the reasoning that the provider gets, as the guard left it, and by the
+        # call's own, which LiteLLM's mapper judges first. The deployment's default serves other attempts as it is.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        extra_body = {"reasoning": {"effort": "none"}}
+        gpt51["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}})
+        self.assertNotIn("temperature", call)
+        self.assertEqual(extra_body, {"reasoning": {"effort": "none"}})
+        self.assertIn("sent extra_body.reasoning.effort none as low", logs.output[0])
+        self.assertIn("removed temperature from a request", logs.output[1])
+        # Without the declaration, gpt-5.1 gets none, which it takes: the temperature stays.
+        undeclared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "none"}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), undeclared)
+        self.assertEqual((call["extra_body"], call["temperature"]), ({"reasoning": {"effort": "none"}}, 0))
+        # A default with which the model reasons takes the temperature away, also one that the guard left as it is,
+        # and over a call's own none, which that object replaces on the wire.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "high"}}
+        for own in ({}, {"reasoning": {"effort": "none"}}):
+            with self.subTest(own=own), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0, **own),
+                                      undeclared)
+            self.assertEqual(call["extra_body"], {"reasoning": {"effort": "high"}})
+            self.assertNotIn("temperature", call)
+            self.assertEqual(len(logs.output), 1)
+        # An object without an effort leaves gpt-5.1 at its default, none: the temperature stays, unless the call's own
+        # reasoning has LiteLLM's mapper refuse it first.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"summary": "auto"}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), undeclared)
+        self.assertEqual(call["temperature"], 0)
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "high"}), undeclared)
+        self.assertNotIn("temperature", call)
+        # The call's additional_drop_params do not reach that object: LiteLLM lays it over the request as it is.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "high"}}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              additional_drop_params=["reasoning.effort"]), undeclared)
+        self.assertNotIn("temperature", call)
+        # An empty object replaces the call's own too: gpt-5.5, which takes none but defaults to another level, then
+        # reasons at that level, beside which it refuses temperature 0.
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["extra_body"] = {"reasoning": {}}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "none"}), gpt55)
+        self.assertNotIn("temperature", call)
+        gpt55["litellm_params"].pop("extra_body")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "none"}), gpt55)
+        self.assertEqual(call["temperature"], 0)
+
     def test_the_reasoning_object_in_the_extra_body_of_a_responses_api_call_gets_a_level_that_the_model_takes(self):
         # Fifth review of #752: LiteLLM's Responses API lays the call's extra_body over the request that it built, so a
         # deployment's extra_body.reasoning {effort: none, summary: auto} reached gpt-6-astra, which takes no none, on
@@ -6307,14 +6372,15 @@ class GuardTest(unittest.TestCase):
         # summary that the call drops by its name, xhigh for the default max in the extra_body of another deployment
         # of Azure's gpt-6-sol, and that max gone for a model of the series whose levels are not known, low for the
         # default none of gpt-5.1 that declares low and high, and then its sampling; minimal for the default none of
-        # the reasoning object in the extra_body of gpt-5 on the Responses API; then, for the Responses API calls that
+        # the reasoning object in the extra_body of gpt-5 on the Responses API, and low for the default none of such an
+        # object of gpt-5.1 that declares low and high, and then its sampling; then, for the Responses API calls that
         # LiteLLM makes through Chat Completions, kept off its Responses API, max that goes from the Chat Completions
         # call to a model of the GPT-6 series whose levels are not known, and low for none to a deployment that
         # declares low and high before its drop_params drop none. Nothing from the deployments that LiteLLM calls
         # through Azure for gpt-4o, from the other Responses API calls that LiteLLM makes through Chat Completions or
         # to Foundry's api_base, among them none for gpt-6-astra that model_alias_map renames to gpt-5.1 on Chat
         # Completions, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 31)
+        self.assertEqual(len(logs.output), 33)
         self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
@@ -6349,10 +6415,13 @@ class GuardTest(unittest.TestCase):
         self.assertIn("removed temperature from a request for cetirun-exercise-low-default,", logs.output[27])
         self.assertIn("sent extra_body.reasoning.effort none as minimal in a request for "
                       "cetirun-exercise-responses-default", logs.output[28])
+        self.assertIn("sent extra_body.reasoning.effort none as low in a request for "
+                      "cetirun-exercise-responses-low-default", logs.output[29])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses-low-default,", logs.output[30])
         self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
-                      "take it", logs.output[29])
+                      "take it", logs.output[31])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
-                      logs.output[30])
+                      logs.output[32])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -6397,12 +6466,15 @@ class GuardTest(unittest.TestCase):
         # beside low for gpt-5.1; one that did not judge a reasoning object in the extra_body of a Responses API call
         # sent none to gpt-5; and one that gave a Responses API call through Chat Completions a level before LiteLLM's
         # model_alias_map named the model there sent low for none to gpt-6-astra, which the map renames to gpt-5.1.
+        # Sixth review of #752: and one that judged the sampling of a Responses API call without the reasoning object of
+        # its extra_body left temperature 0 beside low for gpt-5.1.
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
         sent = self.module.chat_sent_effort
         levels = self.module.requested_levels
+        overlaid = self.module.overlaid_reasoning
         hook = self.module.Guard.async_pre_call_deployment_hook
 
         async def early(guard, kwargs, call_type):
@@ -6418,7 +6490,8 @@ class GuardTest(unittest.TestCase):
                 ("overlay", "requested_levels", lambda kwargs, responses=False: {
                     field: level for field, level in levels(kwargs, responses).items()
                     if field != self.module.EXTRA_BODY_REASONING}),
-                ("early", None, early)):
+                ("early", None, early),
+                ("responses sampling", "overlaid_reasoning", lambda kwargs: None)):
             if attribute is None:
                 self.module.Guard.async_pre_call_deployment_hook = mutated
             else:
@@ -6428,6 +6501,7 @@ class GuardTest(unittest.TestCase):
                     self.assertIs(self.module.exercise_call_changes(), False)
             finally:
                 self.module.chat_sent_effort, self.module.requested_levels = sent, levels
+                self.module.overlaid_reasoning = overlaid
                 self.module.Guard.async_pre_call_deployment_hook = hook
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
@@ -6993,6 +7067,22 @@ class GuardTest(unittest.TestCase):
                                   lambda level, declared, rounding="up": declared[-1])
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         self.with_effort_strength()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that reads an empty declaration as none for the levels that a deployment takes, or that judges the
+        # sampling of a Responses API call by an effort that the call's additional_drop_params remove: each has a check
+        # of its own in the rules' exercise.
+        declaration, sent = self.module.deployment_declaration, self.module.responses_sent
+        for name, attribute, mutated in (
+                ("empty declaration", "deployment_declaration", lambda deployment: declaration(deployment) or None),
+                ("drops", "responses_sent", lambda kwargs, deployment, overlaid=False: sent(
+                    {key: value for key, value in kwargs.items() if key != self.module.ADDITIONAL_DROPS}, deployment,
+                    overlaid))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.deployment_declaration, self.module.responses_sent = declaration, sent
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Fourth review of #752: nor a guard that asks LiteLLM whether a call goes through its Responses API with the
         # reasoning summary that the call's additional_drop_params remove.

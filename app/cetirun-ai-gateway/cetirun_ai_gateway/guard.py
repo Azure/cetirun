@@ -2129,7 +2129,10 @@ def exercise_call_changes():
     gets low for none, before its drop_params have LiteLLM drop none as it builds that call. Without a mock response,
     which would answer the first call, LiteLLM's call of the endpoint fails. A default effort of max in the extra_body
     of gpt-6-sol becomes xhigh, as LiteLLM sends it as it is to a Chat Completions call without an effort of its
-    own, and goes for a model of the GPT-6 series whose levels the guard does not know."""
+    own, and goes for a model of the GPT-6 series whose levels the guard does not know. A default reasoning object
+    with none in the extra_body of a Responses API call to gpt-5.1 that declares low and high gets low, and the call
+    loses temperature 0, which the model refuses beside low, although LiteLLM's mapper keeps it for the call's own
+    reasoning."""
 
     def deployment(name, model, info=None, **params):
         params = {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
@@ -2270,15 +2273,18 @@ def exercise_call_changes():
     # A default of none in the extra_body of gpt-5.1, which declares low and high: low there, from a new extra_body,
     # and temperature 0 goes, which the model refuses while it reasons. And a reasoning object in the extra_body of gpt-5
     # on the Responses API, which LiteLLM lays over the request that it built: gpt-5's weakest level for none, with the
-    # rest of the object.
+    # rest of the object; and such an object with none for gpt-5.1 that declares low and high: low there, and
+    # temperature 0 goes, which LiteLLM's mapper keeps for the call's own reasoning, but the model refuses beside low.
     lowered = deployment(f"{EXERCISE_MODEL}-low-default", "openai/gpt-5.1", {DECLARED_EFFORTS: ["low", "high"]},
                          extra_body={"reasoning_effort": "none"})
     overlaid = deployment(f"{EXERCISE_MODEL}-responses-default", "openai/gpt-5",
                           extra_body={"reasoning": {"effort": "none", "summary": "auto"}})
+    overlaid_low = deployment(f"{EXERCISE_MODEL}-responses-low-default", "openai/gpt-5.1",
+                              {DECLARED_EFFORTS: ["low", "high"]}, extra_body={"reasoning": {"effort": "none"}})
     router = importlib.import_module(ROUTER_MODULE).Router(
         model_list=[*(target for target, _ in (*refused, *kept)),
                     *(target for target, _, _ in (*responses, *levels, *inner)), *relayed, defaulted, undeclared,
-                    lowered, overlaid])
+                    lowered, overlaid, overlaid_low])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -2311,6 +2317,7 @@ def exercise_call_changes():
         await router.acompletion(model=lowered["model_name"], messages=[{"role": "user", "content": EXERCISE_MODEL}],
                                  temperature=0)
         await router.aresponses(model=overlaid["model_name"], input=EXERCISE_MODEL)
+        await router.aresponses(model=overlaid_low["model_name"], input=EXERCISE_MODEL, temperature=0)
         for target, params, _ in inner:
             with contextlib.suppress(Exception):
                 await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, num_retries=0, **params)
@@ -2350,12 +2357,14 @@ def exercise_call_changes():
     unknown_default = (seen.get((undeclared["model_name"], "chat")) or {}).get("extra_body")
     low_default = seen.get((lowered["model_name"], "chat")) or {}
     overlay = (seen.get((overlaid["model_name"], "responses")) or {}).get("extra_body")
+    low_overlay = seen.get((overlaid_low["model_name"], "responses")) or {}
     return (answered and all(call is not None and call.get("temperature") == 0 for call in (*left, *sent))
             and all(call is not None and changed_as_expected(call, params, changed) for call, params, changed in judged)
             and efforts == [effort for _, _, effort in (*levels, *inner)] and default == {"reasoning_effort": "xhigh"}
             and unknown_default == {}
             and low_default.get("extra_body") == {"reasoning_effort": "low"} and "temperature" not in low_default
-            and overlay == {"reasoning": {"summary": "auto", "effort": "minimal"}})
+            and overlay == {"reasoning": {"summary": "auto", "effort": "minimal"}}
+            and low_overlay.get("extra_body") == {"reasoning": {"effort": "low"}} and "temperature" not in low_overlay)
 
 
 def exercise_websocket_turns():
@@ -3010,18 +3019,30 @@ def responses_route(request_kwargs, deployment):
     return (config, name) if config is not None else CHAT_COMPLETIONS
 
 
-def responses_sent(request_kwargs, deployment):
+def responses_sent(request_kwargs, deployment, overlaid=False):
     """The sampling parameters and the reasoning that LiteLLM's Responses API gives its mapper for a call to the
     deployment: the reasoning that it sends (responses_reasoning), without what the call's additional_drop_params
-    remove, a whole parameter or a field such as reasoning.effort (without_configured_drops)."""
+    remove, a whole parameter or a field such as reasoning.effort (without_configured_drops). With overlaid, the
+    reasoning that the provider gets in its place: a reasoning object of the call's extra_body (overlaid_reasoning)."""
     params = {key: request_kwargs[key] for key in RESPONSES_SAMPLING_PARAMETERS if request_kwargs.get(key) is not None}
     reasoning = responses_reasoning(request_kwargs, deployment)[0]
     if reasoning is not None:
         params["reasoning"] = reasoning
-    return without_configured_drops(params, configured_drops(request_kwargs))
+    sent = without_configured_drops(params, configured_drops(request_kwargs))
+    overlay = overlaid_reasoning(request_kwargs) if overlaid else None
+    return sent if overlay is None else {**sent, "reasoning": overlay}
 
 
-def responses_mapped(request_kwargs, deployment):
+def overlaid_reasoning(request_kwargs):
+    """The reasoning object of a Responses API call's extra_body (EXTRA_BODY_REASONING), or None. LiteLLM lays the
+    call's extra_body over the request that its mapper built, as it is, without the call's drop settings, so the
+    provider gets that object in place of the reasoning that the mapper judged."""
+    extra = request_kwargs.get("extra_body")
+    reasoning = extra.get("reasoning") if isinstance(extra, dict) else None
+    return reasoning if isinstance(reasoning, dict) else None
+
+
+def responses_mapped(request_kwargs, deployment, overlaid=False):
     """What LiteLLM's Responses API sends of a call's sampling parameters and its reasoning (responses_sent) to the
     deployment, or None when LiteLLM makes the call through Chat Completions or the guard cannot run its mapper.
 
@@ -3030,13 +3051,14 @@ def responses_mapped(request_kwargs, deployment):
     also when the call allows it (allowed_openai_params): the guard runs the mapper on a copy with drop_params, so that
     it removes what LiteLLM would refuse. With the call's drop_params, LiteLLM drops it, and then puts back a parameter
     that the call allows as the call gives it: the guard asks LiteLLM for these final parameters
-    (get_optional_params_responses_api).
+    (get_optional_params_responses_api). With overlaid, the mapper judges the reasoning that the provider gets
+    (responses_sent), as the provider judges the sampling parameters beside it.
     """
     route = responses_route(request_kwargs, deployment)
     if not isinstance(route, tuple):
         return None
     config, name = route
-    params, declared = responses_sent(request_kwargs, deployment), tuple(declared_efforts(deployment))
+    params, declared = responses_sent(request_kwargs, deployment, overlaid), tuple(declared_efforts(deployment))
     try:
         utils = importlib.import_module(RESPONSES_UTILS_MODULE)
         if drops_params(request_kwargs):
@@ -3082,6 +3104,11 @@ def responses_refused_sampling(request_kwargs, deployment):
     top_p, unless the effort that the mapper gets resolves to none; it refuses them with 400 before it calls the
     provider, also when the call allows them, unless the call's drop_params have LiteLLM drop them and put back those
     that the call allows. A parameter that the call's additional_drop_params name is LiteLLM's to remove.
+
+    LiteLLM then lays the call's extra_body over the request that its mapper built, so a reasoning object there reaches
+    the provider in place of the call's own (overlaid_reasoning), and the provider refuses the sampling parameters
+    that the mapper refuses beside it. A parameter goes when the mapper refuses it with either reasoning: the call's
+    own, which LiteLLM's mapper judges first, or the one that the provider gets.
     """
     sent = responses_sent(request_kwargs, deployment)
     present = [name for name in RESPONSES_SAMPLING_PARAMETERS
@@ -3091,7 +3118,9 @@ def responses_refused_sampling(request_kwargs, deployment):
     mapped = responses_mapped(request_kwargs, deployment)
     if mapped is None:
         return []
-    return [name for name in present if name not in mapped]
+    provided = (responses_mapped(request_kwargs, deployment, True) if overlaid_reasoning(request_kwargs) is not None
+                else None)
+    return [name for name in present if name not in mapped or (provided is not None and name not in provided)]
 
 
 def strip_sampling(request_kwargs, deployment, responses=False):

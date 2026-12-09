@@ -478,13 +478,28 @@ The model then reasons at its default effort. On Chat Completions, a deployment
 can set a default effort in `litellm_params.extra_body.reasoning_effort`.
 LiteLLM sends it as it is to a request without its own `reasoning_effort`, so
 the guard changes that default in the same way. A request's own
-`reasoning_effort` replaces the default. The guard sends a level that the
-deployment takes also with `drop_params`. With `drop_params` alone, LiteLLM
-drops a level that the model does not take, and the model reasons at its
-default effort. The guard sends that level before it removes the effort from a
-deployment whose model does not reason. So a deployment that lists levels in
-`reasoning_effort_levels` gets one of them, also for a model that the price
-table says does not reason.
+`reasoning_effort` replaces the default. On the Responses API, a deployment can
+set a default `reasoning` object in `litellm_params.extra_body.reasoning`.
+LiteLLM lays `extra_body` over the request that it built, so that object
+replaces the request's own `reasoning`. The guard changes its effort in the
+same way, and keeps its other fields, such as `summary`. It makes these changes
+in a copy of `extra_body`, so the deployment's default stays as it is for
+other requests.
+
+The guard judges the sampling parameters by the effort that the model gets. For
+example, `gpt-5.1` that declares `low` and `high`, with a default effort of
+`none` in `extra_body`, gets `low`, and a `temperature` of `0` goes, because
+the model refuses it while it reasons. On the Responses API, a sampling
+parameter also goes when LiteLLM's mapper refuses it for the request's own
+reasoning, because LiteLLM checks that reasoning before it lays `extra_body`
+over the request.
+
+The guard sends a level that the deployment takes also with `drop_params`.
+With `drop_params` alone, LiteLLM drops a level that the model does not take,
+and the model reasons at its default effort. The guard sends that level before
+it removes the effort from a deployment whose model does not reason. So a
+deployment that lists levels in `reasoning_effort_levels` gets one of them,
+also for a model that the price table says does not reason.
 
 LiteLLM sends a Chat Completions request with function tools to a model of the
 GPT-5.4 series or later through its Responses API when the request asks for an
