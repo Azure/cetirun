@@ -7223,8 +7223,20 @@ class GuardTest(unittest.TestCase):
         # Nor a LiteLLM that calls Foundry's deployment on Foundry's own endpoint through Azure.
         self.with_provider_resolution(foundry_endpoint=False)
         self.assertIs(self.module.exercise_reasoning_rules(), False)
-        # Nor one that calls Foundry's deployment of gpt-4o on an Azure OpenAI endpoint through Foundry.
-        self.with_provider_resolution(catalogued=("gpt-5",))
+        # Nor a guard that judges each Foundry deployment by the rules of one that LiteLLM calls through Azure, also on
+        # Foundry's own endpoint. The route of a call is resolved apart (resolved_call), so the routes do not tell it.
+        self.with_provider_resolution()
+        provider_of = self.module.resolved_provider
+        self.module.resolved_provider = lambda model, provider, api_base: (
+            lambda found: (found[0], "azure") if found is not None and found[1] == "azure_ai" else found)(
+            provider_of(model, provider, api_base))
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.resolved_provider = provider_of
+        # Nor one that calls Foundry's deployment of gpt-4o on an Azure OpenAI endpoint through Foundry. The catalogue
+        # keeps gpt-5.4, whose routes the exercise asks about too, so only the rules for gpt-4o tell it.
+        self.with_provider_resolution(catalogued=("gpt-5", "gpt-5.4"))
         self.assertIs(self.module.exercise_reasoning_rules(), False)
         # Nor one whose Responses API drops the prefix of Foundry's deployment that it calls through Azure, by which
         # its mapper reads the price table's azure_ai/ row.
