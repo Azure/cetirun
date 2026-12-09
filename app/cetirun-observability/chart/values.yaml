@@ -92,6 +92,12 @@ metrics:
     - ^container_fs_(limit_bytes|usage_bytes|inodes_total|inodes_free|io_time_seconds_total|sector_reads_total|sector_writes_total)$
     # Every process: CPU, memory, restarts
     - ^process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)$
+    # Cilium agent health: dropped packets by reason, endpoints by state,
+    # unreachable nodes and health endpoints, and failing controllers. The
+    # collector scrapes only Pods with the adx-mon/scrape annotation, which a
+    # Cilium that the cluster administrator installs can have; the Cilium that
+    # AKS manages has none.
+    - ^cilium_(drop_count_total|endpoint_state|unreachable_nodes|unreachable_health_endpoints|controllers_failing)$
     # ADX-Mon itself: backlog, drops and upload failures
     - ^adxmon_
   # -- Regular expressions of metric names that are dropped even when a keep

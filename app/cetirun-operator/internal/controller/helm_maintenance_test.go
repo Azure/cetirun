@@ -50,6 +50,7 @@ type maintenanceTestHelm struct {
 	lostReply     bool
 	readErr       error
 	quiescenceErr error
+	historyFull   bool
 	appliedValues map[string]any
 	created       []cetiadmin.ManagedResource
 }
@@ -82,6 +83,13 @@ func (h *maintenanceTestHelm) CurrentRelease(context.Context, string, string) (*
 
 func (h *maintenanceTestHelm) MaintenanceQuiescent(context.Context, string, string) error {
 	return h.quiescenceErr
+}
+
+func (h *maintenanceTestHelm) MaintenanceHistoryRoom(context.Context, string, string) error {
+	if h.historyFull {
+		return errors.New("synthetic full Helm history")
+	}
+	return nil
 }
 
 func (h *maintenanceTestHelm) render(prepared *helm.PreparedRelease, revision int) *release.Release {
@@ -376,6 +384,11 @@ type maintenanceFixture struct {
 	target    cetiadmin.TargetIdentity
 }
 
+const (
+	maintenanceOwnerTenantID = "11111111-1111-4111-8111-111111111111"
+	maintenanceOwnerObjectID = "22222222-2222-4222-8222-222222222222"
+)
+
 func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture {
 	t.Helper()
 	f := &maintenanceFixture{cetiAdminFixture: newCetiAdminFixture(t), agentName: "maintenance-target", gateway: newFakeAIGateway()}
@@ -394,7 +407,7 @@ func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture
 	labelAgentSecret(model, agent)
 	f.seed(model)
 	f.gateway.keys[f.token] = &aigateway.Key{Alias: aiGatewayKeyAlias(agent), Models: []string{aiGatewaySharedAccessGroup},
-		TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: agent.Spec.User.Alias, AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
+		TeamID: aiGatewayTeamID(agent.Spec.Team), UserID: maintenanceOwnerTenantID + "/" + maintenanceOwnerObjectID, AllowedRoutes: slices.Clone(aigateway.KeyRoutes)}
 	agent.Status = api.AgentStatus{Phase: api.PhaseReady, Namespace: namespace.Name, HelmReleaseName: helmReleaseName(agent.Name),
 		AIGateway: &api.AIGatewayStatus{Phase: api.AIGatewayPhaseReady, Routed: true, KeyID: f.token[:aiGatewayKeyIDLength], KeySecretName: aiGatewayKeySecretName,
 			AccessGroups: []string{aiGatewaySharedAccessGroup}, Models: []string{testSharedModelOne}, DefaultModel: testSharedModelOne}}
@@ -402,9 +415,13 @@ func newMaintenanceFixture(t *testing.T, kind api.AgentType) *maintenanceFixture
 		t.Fatal(err)
 	}
 	if agent.Spec.GatewayTokenSecretRef != "" {
-		f.seed(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: agent.Spec.GatewayTokenSecretRef, Namespace: namespace.Name,
-			OwnerReferences: []metav1.OwnerReference{registryauth.Owner(agent)}}, Type: corev1.SecretTypeOpaque,
-			Data: map[string][]byte{"CETIRUN_AUTH_KEY": []byte("synthetic-native-auth"), "API_SERVER_KEY": []byte("synthetic-native-auth")}})
+		// The Operator creates this Secret without an owner reference.
+		native, err := r.newGatewayTokenSecret(agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native.Namespace = namespace.Name
+		f.seed(native)
 	}
 	team := &api.Team{}
 	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: agent.Spec.Team}, team); err != nil {
@@ -540,6 +557,11 @@ func TestHelmMaintenanceGuardRequiresPersistedSnapshot(t *testing.T) {
 
 func (f *maintenanceFixture) targetAgent(kind api.AgentType) (*api.Agent, *corev1.Namespace) {
 	agent, namespace := f.cetiAdminFixture.target(f.agentName, "ordinary-team", kind, kind != api.AgentTypeCustom)
+	// A Portal-created Agent carries its owner's IDs, which name the user of its Gateway key.
+	if agent.Annotations == nil {
+		agent.Annotations = map[string]string{}
+	}
+	agent.Annotations[api.AnnotationOwnerTenantID], agent.Annotations[api.AnnotationOwnerObjectID] = maintenanceOwnerTenantID, maintenanceOwnerObjectID
 	agent.Spec.Helm.Version = f.r.ChartVersion
 	chart, err := loader.Load("../../../cetirun-chart")
 	if err != nil {
@@ -1120,6 +1142,92 @@ func TestHelmMaintenanceExternalKeyBlockSurvivesRelease(t *testing.T) {
 	}
 }
 
+func TestHelmMaintenanceReleaseMatchesTheGatewayUserOfTheKey(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		unbound  bool
+		user     func(*api.Agent) string
+		released bool
+	}{
+		{"owner IDs", false, func(*api.Agent) string { return maintenanceOwnerTenantID + "/" + maintenanceOwnerObjectID }, true},
+		{"unbound Agent", true, func(a *api.Agent) string { return "agent:" + string(a.UID) }, true},
+		{"owner alias", false, func(a *api.Agent) string { return a.Spec.User.Alias }, false},
+		{"another owner", false, func(*api.Agent) string { return maintenanceOwnerTenantID + "/33333333-3333-4333-8333-333333333333" }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			if test.unbound {
+				f.updateAgent(func(a *api.Agent) {
+					delete(a.Annotations, api.AnnotationOwnerTenantID)
+					delete(a.Annotations, api.AnnotationOwnerObjectID)
+				})
+			}
+			f.gateway.keys[f.token].UserID = test.user(f.agentCurrent())
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if test.released {
+				f.reach(api.HelmMaintenancePhaseReleased)
+				return
+			}
+			f.requireReleaseRefused("a key of another user")
+		})
+	}
+}
+
+func TestHelmMaintenanceReleaseAcceptsTheNativeAuthSecretOfTheOperator(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		mutate   func(*corev1.Secret, *api.Agent)
+		released bool
+	}{
+		{"created by the Operator", func(*corev1.Secret, *api.Agent) {}, true},
+		{"owned by the Agent", func(s *corev1.Secret, a *api.Agent) {
+			s.OwnerReferences = []metav1.OwnerReference{registryauth.Owner(a)}
+		}, true},
+		{"labels of another owner", func(s *corev1.Secret, _ *api.Agent) { s.Labels["app.kubernetes.io/instance"] = "another-owner" }, false},
+		{"owned by another object", func(s *corev1.Secret, _ *api.Agent) {
+			s.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "another-owner", UID: "another-owner-uid"}}
+		}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			agent, native := f.agentCurrent(), &corev1.Secret{}
+			if err := f.kube.Get(f.ctx, client.ObjectKey{Namespace: f.target.Namespace.Name, Name: agent.Spec.GatewayTokenSecretRef}, native); err != nil {
+				t.Fatal(err)
+			}
+			test.mutate(native, agent)
+			if err := f.kube.Update(f.ctx, native); err != nil {
+				t.Fatal(err)
+			}
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			if test.released {
+				f.reach(api.HelmMaintenancePhaseReleased)
+				return
+			}
+			f.requireReleaseRefused("a native authentication Secret of another owner")
+		})
+	}
+}
+
+func (f *maintenanceFixture) requireReleaseRefused(cause string) {
+	f.t.Helper()
+	var refused error
+	for range 3 {
+		handled, err := f.runMaintenance()
+		if !handled {
+			f.t.Fatal("maintenance released its target")
+		}
+		if err != nil {
+			refused = err
+		}
+	}
+	if status := f.agentCurrent().Status.HelmMaintenance; refused == nil || status == nil || status.Phase != api.HelmMaintenancePhaseBlocked ||
+		status.Reason != "MaintenanceConfigurationUnavailable" || f.h.applies != 0 {
+		f.t.Fatalf("%s did not block the release: %v %+v, applies %d", cause, refused, status, f.h.applies)
+	}
+}
+
 func TestHelmMaintenanceRejectsReplacedNamespaceAndWorkload(t *testing.T) {
 	for _, resource := range []string{"namespace", "workload"} {
 		t.Run(resource, func(t *testing.T) {
@@ -1273,6 +1381,10 @@ type maintenanceStorageOnly struct {
 
 func (h maintenanceStorageOnly) CurrentRelease(ctx context.Context, namespace, name string) (*release.Release, error) {
 	return h.backend.CurrentRelease(ctx, namespace, name)
+}
+
+func (h maintenanceStorageOnly) MaintenanceHistoryRoom(ctx context.Context, namespace, name string) error {
+	return h.backend.MaintenanceHistoryRoom(ctx, namespace, name)
 }
 
 func (h maintenanceStorageOnly) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {
@@ -1657,6 +1769,94 @@ func TestHelmMaintenanceKeepsAHandoffAcrossAnOperatorUpdate(t *testing.T) {
 				t.Fatalf("the record of an earlier Operator lost its check: %+v, applies %d", status, f.h.applies)
 			}
 		})
+	}
+}
+
+func TestHelmMaintenanceNeedsHistoryRoomForItsRelease(t *testing.T) {
+	t.Run("a new request keeps the Released record", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		_, released, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+		if err != nil || released == nil {
+			t.Fatal("no Released record", err)
+		}
+		f.h.historyFull = true
+		f.updateAgent(func(a *api.Agent) {
+			a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: 2}
+		})
+		for range 3 {
+			handled, _ := f.runMaintenance()
+			_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if status := f.agentCurrent().Status.HelmMaintenance; !handled || status == nil || status.Reason != "MaintenanceHistoryFull" ||
+				err != nil || record == nil || record.Phase != api.HelmMaintenancePhaseReleased || record.Request != released.Request {
+				t.Fatalf("a request without history room replaced the Released record: status %+v, record %+v %v", status, record, err)
+			}
+			f.observeStopped()
+		}
+		f.h.historyFull = false
+		f.reach(api.HelmMaintenancePhaseHeld)
+	})
+	t.Run("a first request stops the Agent before the grant checks the room", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.historyFull = true
+		f.requireStoppedBeforeTheRoomCheck("maintenance-request-one")
+	})
+	t.Run("a request after a resume stops the Agent before the grant checks the room", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+		if handled, err := f.runMaintenance(); err != nil || handled {
+			t.Fatal("the handoff did not resume", handled, err)
+		}
+		if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || !record.Resumed {
+			t.Fatal("the resumed handoff left no resumed record", err)
+		}
+		// The ordinary reconciliation runs the Agent again.
+		workload := &appsv1.StatefulSet{}
+		if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil {
+			t.Fatal(err)
+		}
+		workload.Spec.Replicas = ptr.To[int32](1)
+		if err := f.kube.Update(f.ctx, workload); err != nil {
+			t.Fatal(err)
+		}
+		f.gateway.keys[f.token].Blocked = false
+		f.h.historyFull = true
+		f.updateAgent(func(a *api.Agent) {
+			a.Spec.Suspended = true
+			a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+		})
+		f.requireStoppedBeforeTheRoomCheck("maintenance-request-two")
+	})
+}
+
+// requireStoppedBeforeTheRoomCheck checks that a request on a running Agent
+// stops it and blocks its startup and Gateway key, and that the grant then
+// refuses Held without history room.
+func (f *maintenanceFixture) requireStoppedBeforeTheRoomCheck(requestID string) {
+	f.t.Helper()
+	for range 4 {
+		_, _ = f.runMaintenance()
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Phase == api.HelmMaintenancePhaseHeld {
+			f.t.Fatal("a handoff without room for its release reached Held")
+		}
+		f.observeStopped()
+	}
+	workload := &appsv1.StatefulSet{}
+	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}, workload); err != nil ||
+		workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 || !f.marked() || !f.gateway.keys[f.token].Blocked {
+		f.t.Fatal("the request did not stop the Agent and block its startup and Gateway key", err)
+	}
+	if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil ||
+		record.Phase != api.HelmMaintenancePhaseRequested || record.Request.RequestID != requestID {
+		f.t.Fatal("the request did not record itself", err)
+	}
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceHistoryFull" {
+		f.t.Fatalf("the grant did not report the full history: %+v", status)
 	}
 }
 

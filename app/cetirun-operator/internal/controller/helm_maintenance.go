@@ -48,6 +48,7 @@ import (
 // manager's confirmation that its prior release writer has finished.
 type helmMaintenanceClient interface {
 	CurrentRelease(context.Context, string, string) (*release.Release, error)
+	MaintenanceHistoryRoom(context.Context, string, string) error
 	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error) error
 }
 
@@ -223,6 +224,29 @@ func (r *CetiAdminReconciler) MaintenanceTargetForAgent(ctx context.Context, exp
 func (r *AgentReconciler) maintenanceKey(agent *api.Agent) client.ObjectKey {
 	hash := sha256.Sum256([]byte(agent.UID))
 	return client.ObjectKey{Namespace: r.OperatorNamespace, Name: "cetiadmin-maintenance-" + hex.EncodeToString(hash[:16])}
+}
+
+// retireHelmMaintenance deletes the Helm maintenance record of a deleting
+// Agent. A deleting Agent cannot reach Held, so the record authorizes no Helm
+// write. An Agent that is deleted with orphan propagation would otherwise
+// leave the record without its owner, and only the Operator may delete it.
+func (r *AgentReconciler) retireHelmMaintenance(ctx context.Context, agent *api.Agent) error {
+	if r.OperatorNamespace == "" {
+		return nil
+	}
+	object := &corev1.ConfigMap{}
+	if err := r.customReader().Get(ctx, r.maintenanceKey(agent), object); apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("read the Helm maintenance record of a deleting Agent: %w", err)
+	}
+	if object.DeletionTimestamp != nil {
+		return nil
+	}
+	if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete the Helm maintenance record of a deleting Agent: %w", err)
+	}
+	return nil
 }
 
 func (r *AgentReconciler) readMaintenance(ctx context.Context, agent *api.Agent) (*corev1.ConfigMap, *helmMaintenanceRecord, error) {
@@ -599,6 +623,17 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		if err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceManifestUnavailable", err)
 		}
+		// The reapply that releases a handoff adds one revision and prunes none.
+		// Without room for it, a Released record that has not resumed stays as
+		// it is, so that the Agent can still resume; its workload is already
+		// stopped and its startup is still blocked. A first request, and a
+		// request after a resume, stop the running Agent first, and the grant
+		// below checks the room.
+		if fresh && !record.Resumed && maintenanceAvailable && backend != nil {
+			if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
+				return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
+			}
+		}
 		record = &helmMaintenanceRecord{Version: 1, Target: target, Request: request, RequestGeneration: current.Generation,
 			IntentHash: intent, Phase: api.HelmMaintenancePhaseRequested, PreviousRequestID: previousID}
 		if err := r.ensureMaintenanceMarkers(ctx, record); err != nil {
@@ -657,6 +692,9 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		}
 		if int64(rel.Version) != request.ExpectedRevision {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceRevisionChanged", nil)
+		}
+		if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
+			return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
 		}
 		restoration, err := r.maintenanceHandoffManifest(ctx, rel, record.Target)
 		if err != nil {
@@ -1516,7 +1554,11 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	if err != nil {
 		return nil, err
 	}
-	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != agent.Spec.User.Alias ||
+	userID, err := aiGatewayUserID(agent)
+	if err != nil {
+		return nil, err
+	}
+	if key.TeamID != aiGatewayTeamID(agent.Spec.Team) || key.UserID != userID ||
 		!aigateway.KeyRoutesCurrent(key.AllowedRoutes) || !slices.Equal(sortedCopy(key.Models), sortedCopy(aiGatewayKeyModels(agent.Status.AIGateway.AccessGroups))) ||
 		len(key.Models) == 0 || slices.Contains(key.Models, aigateway.NoModels) {
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")
@@ -1569,7 +1611,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	values["memoryOptions"] = r.memoryOptions()
 	native := &corev1.Secret{}
 	if agent.Spec.GatewayTokenSecretRef == "" || r.customReader().Get(ctx, client.ObjectKey{Namespace: record.Target.Namespace.Name, Name: agent.Spec.GatewayTokenSecretRef}, native) != nil ||
-		!attributableRuntimeObject(native, agent, record.Target.Release) {
+		!maintenanceNativeAuthSecret(native, agent, record.Target.Release) {
 		return nil, fmt.Errorf("maintenance native authentication binding is unavailable")
 	}
 	values["agentRequest"].(map[string]any)["tailscaleEnabled"] = len(native.Data[api.TailscaleAuthKeyField]) > 0
@@ -1592,6 +1634,18 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 	}
 	r.applyCopilotChartValues(values, agent, prepared)
 	return r.HelmClient.Refresh(prepared, values)
+}
+
+// maintenanceNativeAuthSecret also accepts the native authentication Secret in
+// the form that ensureGatewayToken creates it: Operator labels with the
+// owner's alias and no owner reference. Native auth rotation admission
+// identifies this Secret the same way.
+func maintenanceNativeAuthSecret(secret *corev1.Secret, agent *api.Agent, release string) bool {
+	if attributableRuntimeObject(secret, agent, release) {
+		return true
+	}
+	return secret.UID != "" && secret.DeletionTimestamp == nil && len(secret.OwnerReferences) == 0 &&
+		secret.Labels["app.kubernetes.io/managed-by"] == "cetirun-operator" && secret.Labels["app.kubernetes.io/instance"] == agent.Spec.User.Alias
 }
 
 func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord) (*helm.PreparedRelease, error) {

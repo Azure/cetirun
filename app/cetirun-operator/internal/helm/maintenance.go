@@ -54,6 +54,24 @@ func (c *Client) CurrentRelease(ctx context.Context, namespace, name string) (*r
 	return history[0], nil
 }
 
+// MaintenanceHistoryRoom fails when the release keeps as many revisions as a
+// handoff reads back. The reapply that releases a handoff adds one revision
+// and prunes none, so a handoff needs room for it before it starts.
+func (c *Client) MaintenanceHistoryRoom(ctx context.Context, namespace, name string) error {
+	history, err := c.ReleaseHistory(ctx, namespace, name, maintenanceHistoryLimit)
+	if err != nil {
+		return err
+	}
+	return maintenanceHistoryRoom(history)
+}
+
+func maintenanceHistoryRoom(history []*release.Release) error {
+	if len(history) >= maintenanceHistoryLimit {
+		return fmt.Errorf("Helm history keeps %d revisions and has no room for the reapply of a handoff", len(history))
+	}
+	return nil
+}
+
 // ReleaseHistory returns newest first, with at most limit entries. Inspection
 // fails rather than truncating an unknown inventory beyond 100 stored revisions.
 func (c *Client) ReleaseHistory(ctx context.Context, namespace, name string, limit int) ([]*release.Release, error) {
@@ -226,7 +244,7 @@ func (c *Client) InstallOrUpgradeMaintenance(ctx context.Context, namespace, nam
 
 func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int,
 	guard func(context.Context) error, configure func(context.Context, string, func(context.Context) error) (*action.Configuration, error),
-) error {
+) (err error) {
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
 		return errors.Join(ErrMaintenanceNotSubmitted, err)
 	}
@@ -235,13 +253,27 @@ func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, nam
 		prepared.sandboxBundle != nil || prepared.sandboxReconcile != nil || prepared.Values["sandboxWorkload"] != nil {
 		return errors.Join(ErrMaintenanceNotSubmitted, configurationError(fmt.Errorf("maintenance requires a bound ordinary zero-replica preparation, a positive revision and a guard")))
 	}
+	// The write holds the writer lock of the release, and the revision that it
+	// creates becomes the completed revision of this process, so that the next
+	// handoff of the release can reach Held. It leaves no receipt label: the
+	// Operator reads the revision back before it releases the handoff.
+	state, done, err := c.beginReleaseWrite(namespace, name)
+	if err != nil {
+		return errors.Join(ErrMaintenanceNotSubmitted, err)
+	}
+	defer func() { err = errors.Join(err, done()) }()
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
 	copy := *prepared
 	mode := &maintenanceMode{ctx: ctx, guard: guard, source: prepared, input: prepared.inputDigest(), namespace: namespace, name: name, revision: expectedRevision}
 	copy.maintenance = mode
-	err := c.installOrUpgrade(namespace, name, &copy, func(namespace string) (*action.Configuration, error) {
-		return configure(ctx, namespace, func(context.Context) error { return mode.check() })
+	err = c.installOrUpgrade(namespace, name, &copy, func(namespace string) (*action.Configuration, error) {
+		cfg, err := configure(ctx, namespace, func(context.Context) error { return mode.check() })
+		if err != nil {
+			return nil, err
+		}
+		trackCreatedRevision(cfg, state)
+		return cfg, nil
 	})
 	return mode.result(err)
 }

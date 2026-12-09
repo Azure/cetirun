@@ -144,6 +144,29 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertIn("--hostname=$(NODE_NAME)", args)
         self.assertFalse([arg for arg in args if arg.startswith("--host-ip")])
 
+    def test_only_the_health_metrics_of_the_cilium_agent_are_kept(self):
+        # As the observability page shows: the collector keeps these metrics of a Cilium agent whose Pods have the
+        # ADX-Mon annotations of the page, and no other Cilium metric.
+        scrape = self.collector_config(self.render())["prometheus-scrape"]
+        keep = [re.compile(pattern) for pattern in scrape["keep-metrics"]]
+        drop = [re.compile(pattern) for pattern in scrape["drop-metrics"]]
+
+        def collected(name):
+            return any(p.search(name) for p in keep) and not any(p.search(name) for p in drop)
+
+        observability = (ROOT / "site/content/en/docs/operations/observability.md").read_text()
+        names = re.findall(r"`(cilium_\w+)`", observability)
+        self.assertEqual(names, ["cilium_drop_count_total", "cilium_endpoint_state", "cilium_unreachable_nodes",
+                                 "cilium_unreachable_health_endpoints", "cilium_controllers_failing"])
+        for name in names:
+            self.assertTrue(collected(name), name)
+        for name in ("cilium_forward_count_total", "cilium_drop_bytes_total", "cilium_bpf_map_ops_total",
+                     "cilium_endpoint_regenerations_total", "cilium_policy_l7_total"):
+            self.assertFalse(collected(name), name)
+        values = next(block for block in re.findall(r"```yaml\n(.*?)```", observability, re.S) if "adx-mon/scrape" in block)
+        self.assertEqual(yaml.safe_load(values), {"prometheus": {"enabled": True},
+                                                  "podAnnotations": {"adx-mon/scrape": "true", "adx-mon/port": "9962"}})
+
     def test_roles_read_only_what_collection_needs(self):
         documents = self.render()
         rules = {doc["metadata"]["name"]: doc["rules"] for doc in documents if doc["kind"] in ("ClusterRole", "Role")}

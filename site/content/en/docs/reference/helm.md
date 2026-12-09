@@ -1043,7 +1043,7 @@ procedure, see [Monitoring and logs](../../operations/observability/).
 | `logs.ingressNamespace` | `aks-istio-ingress`. Empty leaves out the ingress gateway's access log. |
 | `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. |
 | `logs.node.enabled` | `true`. The journal of the kubelet and containerd on every node, into the `Kubelet` and `Containerd` tables of the logs database. |
-| `metrics.scrapeInterval`, `metrics.keep`, `metrics.drop` | `60` seconds; the regular expressions of the metric names that are kept, and of those that are dropped even when kept. Every other metric is dropped. By default, `metrics.drop` drops the series that ADX-Mon reports for each table, and the buckets of its histograms. |
+| `metrics.scrapeInterval`, `metrics.keep`, `metrics.drop` | `60` seconds; the regular expressions of the metric names that are kept, and of those that are dropped even when kept. Every other metric is dropped. By default, `metrics.drop` drops the series that ADX-Mon reports for each table, and the buckets of its histograms. The default `metrics.keep` also keeps five health metrics of the Cilium agent, from Cilium Pods with ADX-Mon annotations only. |
 | `collector.maxDiskUsage`, `collector.hostPath` | `2147483648` bytes; `/var/lib/cetirun-adx-mon`. The write-ahead log and the log file positions on each node. |
 | `collector.tolerations` | Every taint, so that the collector runs on every node. |
 | `ingestor.storage.size`, `ingestor.maxDiskUsage` | `16Gi`; `12884901888` bytes. |
