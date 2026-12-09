@@ -116,7 +116,8 @@ type helmMaintenanceRecord struct {
 	Resumed            bool                        `json:"resumed,omitempty"`
 	Restoration        *helmMaintenanceRestoration `json:"restoration,omitempty"`
 	// ResumeGeneration is the generation of the resume that the Operator
-	// acknowledged with the Released status of this handoff.
+	// acknowledged with the Released status of this handoff, until it records
+	// the resume.
 	ResumeGeneration int64 `json:"resumeGeneration,omitempty"`
 }
 
@@ -1739,7 +1740,9 @@ func (r *AgentReconciler) resumeHelmMaintenance(ctx context.Context, agent *api.
 	}
 	// Persist the separately observed resume before removing the fence. A lost
 	// patch reply retries current evidence; it never starts work from a timer.
-	record.Resumed = true
+	// The record of a resumed handoff drops the acknowledgement, which Resumed
+	// replaces, and keeps the format that earlier Operators read.
+	record.Resumed, record.ResumeGeneration = true, 0
 	if err := r.saveMaintenance(ctx, agent, object, record); err != nil {
 		return r.maintenanceBlocked(ctx, agent, record.Request, "MaintenanceCheckpointUnconfirmed", err)
 	}
