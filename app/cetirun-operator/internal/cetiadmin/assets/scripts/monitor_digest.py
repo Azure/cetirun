@@ -20,9 +20,10 @@ check runs the whole task and cannot commit an earlier run's state.
 
 commit --check-id, at the end of a run that completed and saved monitor-state.json, reads the state again. Only when
 both the state and the change markers that Kubernetes keeps for the objects behind it (resource versions,
-generations, condition transitions) are still the ones that the run's check read does it commit that digest, with the
-hash of the saved issue state; a change during the run, also one that a later change reversed, leaves the next run
-complete. It never takes the pending digest of another check.
+generations, condition transitions, and the writes to a node that its managedFields records) are still the ones that
+the run's check read does it commit that digest, with the hash of the saved issue state; a change during the run,
+also one that a later change reversed, leaves the next run complete. It never takes the pending digest of another
+check.
 
 Each command prints one JSON object. Nothing reads a Secret or prints command output.
 """
@@ -271,11 +272,13 @@ class Kubectl:
             return 1, "", "failed"
         return result.returncode, result.stdout, failure_class(result.stderr) if result.returncode else None
 
-    def items(self, resource, namespace=None, names=()):
+    def items(self, resource, namespace=None, names=(), managed_fields=False):
         """The objects of a resource, and None; or None and a failure class."""
         args = ["get", resource, *names, "--output=json"]
         if names:
             args.append("--ignore-not-found=true")
+        if managed_fields:
+            args.append("--show-managed-fields=true")
         if namespace:
             args += ["--namespace", namespace]
         code, out, failure = self.run(*args)
@@ -442,6 +445,20 @@ def transitions(item):
                            for c in (item.get("status") or {}).get("conditions") or [] if isinstance(c, dict)))
 
 
+def node_mark(node):
+    """The change marker of a node. Its heartbeats rewrite its status, so its resourceVersion moves on while its state
+    stays the same: the transitions of its conditions mark a change of them, and managedFields marks a change of its
+    spec, such as a cordon. It records each writer of the node itself, not of its status, with the time of its last
+    change; a change that a later change reverses sets or modifies a field, which moves that time on. A node without
+    that record has its resourceVersion instead."""
+    meta = node.get("metadata") or {}
+    writes = sorted(f"{entry.get('manager')}/{entry.get('operation')}@{entry.get('time')}"
+                    for entry in meta.get("managedFields") or []
+                    if isinstance(entry, dict) and not entry.get("subresource"))
+    spec = " ".join(writes) or f"resourceVersion={meta.get('resourceVersion')}"
+    return f"node {meta.get('name')} {meta.get('uid')} {transitions(node)} {spec}"
+
+
 def namespace_lines(kubectl, namespace, optional):
     """The state lines of a namespace, and the change markers of the objects behind them."""
     resources = [*NAMESPACED, *optional]
@@ -506,11 +523,9 @@ def collect(kubectl, config):
         installed = {(crd.get("metadata") or {}).get("name") for crd in crds}
     optional = [resource for resource in (ROUTES, CILIUM) if resource in installed]
 
-    nodes, failure = kubectl.items("nodes")
+    nodes, failure = kubectl.items("nodes", managed_fields=True)
     sections["nodes"] = [f"error nodes {failure}"] if failure is not None else sorted(map(node_line, nodes))
-    # A node's heartbeats rewrite it: the transitions of its conditions mark a change.
-    marks["nodes"] = [] if failure is not None else sorted(
-        f"node {(node.get('metadata') or {}).get('name')} {transitions(node)}" for node in nodes)
+    marks["nodes"] = [] if failure is not None else sorted(map(node_mark, nodes))
     if CILIUM_CLUSTER in installed:
         policies, failure = kubectl.items(CILIUM_CLUSTER)
         if failure is not None:

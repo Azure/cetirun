@@ -100,7 +100,13 @@ def agent_objects(namespace, name):
 
 
 def node(name, ready="True"):
-    return {"kind": "Node", "metadata": {"name": name, "resourceVersion": "1"}, "spec": {},
+    # managedFields records the writers of the node itself, such as its registration, and of its status.
+    writes = [{"manager": "kubelet", "operation": "Update", "time": WHEN, "fieldsV1": {"f:metadata": {"f:labels": {}}}},
+              {"manager": "kubelet", "operation": "Update", "subresource": "status", "time": WHEN,
+               "fieldsV1": {"f:status": {"f:conditions": {}}}}]
+    return {"kind": "Node", "metadata": {"name": name, "uid": f"{name}-uid", "resourceVersion": "1",
+                                         "managedFields": writes},
+            "spec": {},
             "status": {"conditions": [
                 {"type": "Ready", "status": ready, "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN},
                 {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN}]}}
@@ -154,11 +160,16 @@ def kubectl_double():
         raise SystemExit(1)
 
     def listing(items):
+        if not managed:
+            # Like kubectl without --show-managed-fields=true: the objects without their managedFields.
+            items = [{**item, "metadata": {key: value for key, value in (item.get("metadata") or {}).items()
+                                           if key != "managedFields"}} for item in items]
         sys.stdout.write(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
 
     if argv[:2] != ["--context=cetiadmin", "--request-timeout=15s"]:
         fail("unexpected")
-    args = argv[2:]
+    managed = "--show-managed-fields=true" in argv
+    args = [arg for arg in argv[2:] if arg != "--show-managed-fields=true"]
     if len(args) == 6 and args[:4] == ["auth", "can-i", "list", "pods"] and args[4] == "--namespace":
         if "can-i:" + args[5] in failures:
             fail(failures["can-i:" + args[5]])
@@ -532,6 +543,8 @@ class MonitorDigestTests(unittest.TestCase):
             "workload": lambda value: value["objects"]["cetirun-system"][0]["metadata"].update(generation=3),
             "Agent condition": lambda value: value["agents"][1]["status"]["conditions"][0].update(lastTransitionTime=later),
             "node condition": lambda value: value["nodes"][0]["status"]["conditions"][0].update(lastTransitionTime=later),
+            "node spec": lambda value: value["nodes"][0]["metadata"]["managedFields"][0].update(time=later),
+            "node replaced": lambda value: value["nodes"][0]["metadata"].update(uid="node-a-replacement"),
             "cluster policy": lambda value: value["ccnp"][0]["metadata"].update(generation=3),
         }
         for name, flip in flips.items():
@@ -561,6 +574,7 @@ class MonitorDigestTests(unittest.TestCase):
                 entry["message"] = "reconciled again"
         for item in value["nodes"]:
             item["metadata"]["resourceVersion"] = "300"
+            item["metadata"]["managedFields"][1]["time"] = "2030-01-02T00:00:00Z"  # the heartbeat's status write
             for entry in item["status"]["conditions"]:
                 entry["lastHeartbeatTime"] = "2030-01-02T00:00:00Z"
         for item in value["objects"]["cetirun-alpha"]:
@@ -569,6 +583,66 @@ class MonitorDigestTests(unittest.TestCase):
         self.write_cluster(value)
         self.save_assessment("after")
         self.assertEqual(self.commit(), {"result": "committed"})
+
+    def test_a_cordon_that_the_run_did_not_see_is_not_committed(self):
+        def cordon(value, at):
+            # kubectl cordon sets spec.unschedulable, and the node controller adds its taint. managedFields records
+            # each writer with its fields and the time of its last change; an uncordon removes the cordon's record.
+            item = value["nodes"][0]
+            item["spec"] = {"unschedulable": True,
+                            "taints": [{"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"}]}
+            item["metadata"]["managedFields"] += [
+                {"manager": "kubectl-cordon", "operation": "Update", "time": at,
+                 "fieldsV1": {"f:spec": {"f:unschedulable": {}}}},
+                {"manager": "kube-controller-manager", "operation": "Update", "time": at,
+                 "fieldsV1": {"f:metadata": {"f:annotations": {}}, "f:spec": {"f:taints": {}}}}]
+            return value
+
+        def controller(value, at):
+            # The node controller's record, which a taint that it added and then removed leaves at the later time.
+            value["nodes"][0]["metadata"]["managedFields"].append(
+                {"manager": "kube-controller-manager", "operation": "Update", "time": at,
+                 "fieldsV1": {"f:metadata": {"f:annotations": {}}}})
+            return value
+
+        later = "2030-01-02T00:05:00Z"
+        runs = {
+            # Cordoned at step 0, uncordoned while the run diagnosed the node, and cordoned again before the commit.
+            "cordoned at both reads": (cordon(cluster(), "2030-01-02T00:00:00Z"), cordon(cluster(), later)),
+            # Schedulable at both reads, and cordoned for a while during the run.
+            "schedulable at both reads": (controller(cluster(), WHEN), controller(cluster(), later)),
+        }
+        for index, (name, (start, end)) in enumerate(runs.items()):
+            with self.subTest(run=name):
+                self.state_dir = self.home / f"cetiadmin-{index}"
+                self.state_dir.mkdir(mode=0o700)
+                self.write_cluster(start)
+                self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+                self.save_assessment("what the run saw")
+                self.write_cluster(end)
+                self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
+                self.assertFalse((self.state_dir / "monitor-digest.json").exists())
+                # The next run is complete, and a run that both reads see the same way commits.
+                self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+                self.save_assessment("the node as it is")
+                self.assertEqual(self.commit(), {"result": "committed"})
+                self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_a_node_without_a_record_of_its_writes_has_its_resource_version_as_marker(self):
+        def bare(version):
+            value = cluster()
+            for item in value["nodes"]:
+                del item["metadata"]["managedFields"]
+                item["metadata"]["resourceVersion"] = version
+            return value
+
+        self.write_cluster(bare("1"))
+        self.baseline()
+        self.save_assessment("again")
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+        self.write_cluster(bare("2"))
+        self.save_assessment("after any write")
+        self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
 
     def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
         self.baseline()
@@ -693,6 +767,8 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(namespaces, {"cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system"})
         asked = {call[-1] for call in calls if call[2] == "auth"}
         self.assertEqual(asked, {"cetirun-system", "kube-system", "default"})
+        # Only the nodes read keeps the managedFields that kubectl otherwise leaves out.
+        self.assertEqual({tuple(call[2:4]) for call in calls if "--show-managed-fields=true" in call}, {("get", "nodes")})
 
 
 if __name__ == "kubectl_double":
