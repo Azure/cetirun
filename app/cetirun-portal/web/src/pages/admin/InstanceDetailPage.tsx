@@ -38,7 +38,7 @@ import { GovernanceNotice } from "../../components/GovernanceNotice";
 import { ChartUnavailableNotice } from "../../components/ChartUnavailableNotice";
 import { useFeatures } from "../../hooks/useFeatures";
 import { AgentPhase } from "../../components/Lifecycle";
-import { BudgetSummary } from "../../components/UsageBlock";
+import { BudgetReachedLabel, BudgetSummary } from "../../components/UsageBlock";
 import { UsageHistory } from "../../components/UsageHistory";
 import { agentTypeLabel } from "../../utils/instance";
 
@@ -311,6 +311,7 @@ export function InstanceDetailPage({ instanceName }: { instanceName?: string } =
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, marginBottom: 16 }}>
       <h1 className="portal-detail-title">{detail.displayName || detail.name}</h1>
       <AgentPhase phase={deletionInProgress ? "Deleting" : detail.phase || "Unknown"} />
+      <BudgetReachedLabel budget={detail.aiGatewayBudget} />
       <span className="portal-detail-owner">{detail.alias}{detail.team ? ` · ${detail.team}` : ""}</span>
       {!cetiAdmin && <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
         <Button appearance="secondary" icon={<Edit20Regular />} onClick={startEditing} disabled={deletionInProgress || editing || updateMutation.isPending}>Edit</Button>

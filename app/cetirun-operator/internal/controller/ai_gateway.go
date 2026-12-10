@@ -84,6 +84,14 @@ const (
 	// aiGatewayReasonDisabled reports an Agent whose chart takes its models
 	// only from the Gateway in a deployment that has not enabled it.
 	aiGatewayReasonDisabled = "AIGatewayDisabled"
+	// The reasons of AIGatewayBudgetAvailable. BudgetExceeded is named after
+	// the budget_exceeded error type of the Gateway's answer.
+	aiGatewayReasonBudgetExceeded = "BudgetExceeded"
+	aiGatewayReasonWithinBudget   = "WithinBudget"
+	aiGatewayReasonNoBudget       = "NoBudget"
+	// aiGatewayReasonKeyBlocked reports a key that is blocked outside a
+	// CetiRun suspension or policy transition, for example in the console.
+	aiGatewayReasonKeyBlocked = "KeyBlocked"
 )
 
 var errAIGatewayKeySecretLost = errors.New("the recorded AI Gateway key value is no longer available in its Secret")
@@ -598,6 +606,7 @@ func aiGatewayDegraded(instance *cetirunv1alpha1.Agent, reason string, err error
 	if !aiGatewayOperatorOwnedBlock(status.Reason) {
 		status.Reason = reason
 	}
+	withholdAIGatewayBudget(instance, reason)
 	setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayReady,
 		metav1.ConditionFalse, reason, err.Error())
 	return err
@@ -912,6 +921,7 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 	} else {
 		status.BudgetResetAt = nil
 	}
+	r.reportAIGatewayBudget(instance)
 	if instance.Status.Policy != nil {
 		status.PolicyRevision = instance.Status.Policy.Enforcement.Gateway.DesiredRevision
 	} else {
@@ -1001,6 +1011,105 @@ func aiGatewayOperatorOwnedBlock(reason string) bool {
 	return reason == aiGatewayReasonSuspended || reason == aiGatewayReasonNoModels || reason == aiGatewayReasonPolicyReprojection
 }
 
+// reportAIGatewayBudget reports in AIGatewayBudgetAvailable whether the spend
+// of the current period, as the Gateway just reported it, reached the budget
+// of the key. The Gateway then refuses each model request of the key until
+// the budget resets. The key is not blocked, so AIGatewayReady and the phase
+// stay as they are; the condition, and an Event at each change, make the
+// spent budget visible. The message names the budget, the spend, and the
+// reset, as the Gateway's budget_exceeded error does.
+func (r *AgentReconciler) reportAIGatewayBudget(instance *cetirunv1alpha1.Agent) {
+	status := instance.Status.AIGateway
+	// A blocked key is refused whatever it spent: the block decides.
+	if status.Blocked {
+		reason := aiGatewayReasonKeyBlocked
+		if instance.Spec.Suspended {
+			reason = aiGatewayReasonSuspended
+		}
+		withholdAIGatewayBudget(instance, reason)
+		return
+	}
+	previous := apimeta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable)
+	wasExceeded := previous != nil && previous.Status == metav1.ConditionFalse
+	budget, budgetErr := strconv.ParseFloat(status.BudgetUSD, 64)
+	spend, spendErr := 0.0, error(nil)
+	if status.SpendUSD != "" {
+		spend, spendErr = strconv.ParseFloat(status.SpendUSD, 64)
+	}
+	// The Gateway refuses a key once its spend is at least its budget.
+	if budgetErr == nil && spendErr == nil && spend >= budget {
+		period := ""
+		if status.BudgetDuration == aiGatewayBudgetDuration {
+			period = " this month"
+		} else if status.BudgetDuration != "" {
+			period = " this period"
+		}
+		reset := ""
+		if status.BudgetResetAt != nil {
+			reset = " on " + status.BudgetResetAt.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		message := fmt.Sprintf("The Agent has spent %s USD of its %s USD budget%s. "+
+			"The AI Gateway refuses its model requests until the budget resets%s. "+
+			"Retrying or restarting the Agent does not help; a CetiRun administrator can raise the budget sooner. "+
+			"The budget is set in the AI Gateway of CetiRun, not by a model provider.",
+			aiGatewayUSD(spend), aiGatewayUSD(budget), period, reset)
+		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
+			metav1.ConditionFalse, aiGatewayReasonBudgetExceeded, message)
+		if !wasExceeded {
+			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "AIGatewayBudgetExceeded", message)
+		}
+		return
+	}
+	reason, message := aiGatewayReasonWithinBudget, "The spend of the current period is below the budget of the AI Gateway key."
+	if status.BudgetUSD == "" {
+		reason, message = aiGatewayReasonNoBudget, "The AI Gateway key has no budget."
+	}
+	setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
+		metav1.ConditionTrue, reason, message)
+	if wasExceeded {
+		r.EventRecorder.Event(instance, corev1.EventTypeNormal, "AIGatewayBudgetAvailable",
+			"The AI Gateway accepts the Agent's model requests again. "+message)
+	}
+}
+
+// withholdAIGatewayBudget reports AIGatewayBudgetAvailable as Unknown, with
+// the reason, while something other than the budget decides whether the
+// Gateway accepts the key: its record is lost, it is blocked by an
+// administrator, for a suspension, or for a policy hold, or the policy grants
+// no model. Callers report only what a Gateway read confirmed. The last spend
+// stays in status.aiGateway for diagnosis, and no Event says that the budget
+// is available again: that is not known.
+func withholdAIGatewayBudget(instance *cetirunv1alpha1.Agent, reason string) {
+	message, refused := map[string]string{
+		aiGatewayReasonKeyRecordLost: "The AI Gateway has no record of the Agent's key, so the budget does not decide its model access. " +
+			"A budget reset or a larger budget does not restore the key: an administrator must recover it.",
+		aiGatewayReasonKeyBlocked: "The AI Gateway key is blocked outside CetiRun, so the budget does not decide the Agent's model access while the block lasts.",
+		aiGatewayReasonNoModels:   "The effective Agent Policy grants the Agent no model, so the budget of its key does not decide its model access.",
+		aiGatewayReasonSuspended:  "The AI Gateway key is blocked while the Agent is suspended, so the budget does not decide its model access now.",
+		aiGatewayReasonPolicyReprojection: "CetiRun blocked the AI Gateway key while it holds the Agent for a change or a denial of its Agent Policy, " +
+			"so the budget does not decide its model access now.",
+	}[reason]
+	if refused {
+		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
+			metav1.ConditionUnknown, reason, message)
+	}
+}
+
+// aiGatewayUSD formats an amount of the Gateway as the Portal shows it:
+// rounded to cents, or to two significant digits under a cent. An amount
+// under a billionth of a dollar is a floating-point residue of the Gateway's
+// sum, and is 0.
+func aiGatewayUSD(amount float64) string {
+	if math.Abs(amount) < 1e-9 {
+		amount = 0
+	}
+	if amount > 0 && amount < 0.01 {
+		rounded, _ := strconv.ParseFloat(strconv.FormatFloat(amount, 'e', 1, 64), 64)
+		return strconv.FormatFloat(rounded, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(amount, 'f', 2, 64)
+}
+
 // recordAIGatewayBlockIntent durably records why CetiRun is allowed to own a
 // blocked key before changing the external Gateway. A restart can then finish
 // the transition without adopting an administrator's pre-existing block.
@@ -1052,7 +1161,8 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	}
 	if key == nil {
 		if aiGatewayKeyWasIssued(instance) {
-			return fmt.Errorf("the previously issued AI Gateway key record is missing")
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyRecordLost)
+			return errors.Join(fmt.Errorf("the previously issued AI Gateway key record is missing"), r.updateStatus(ctx, instance))
 		}
 		return nil
 	}
@@ -1062,7 +1172,9 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	status := ensureAIGatewayStatus(instance)
 	if key.Blocked && !aiGatewayOperatorOwnedBlock(status.Reason) {
 		if !denied {
-			return fmt.Errorf("the AI Gateway key is already blocked outside an operator policy reprojection")
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyBlocked)
+			return errors.Join(fmt.Errorf("the AI Gateway key is already blocked outside an operator policy reprojection"),
+				r.updateStatus(ctx, instance))
 		}
 		status.Blocked = true
 		status.Routed = false
@@ -1107,6 +1219,7 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	status.Routed = false
 	status.Reason = reason
 	status.Phase = cetirunv1alpha1.AIGatewayPhaseReady
+	withholdAIGatewayBudget(instance, reason)
 	if instance.Spec.Suspended {
 		// The suspension hold also reports workload shutdown on this condition.
 		// Preserve its current receipt rather than overwriting its message and
@@ -1149,14 +1262,21 @@ func (r *AgentReconciler) blockAIGatewayKeyIfPresent(ctx context.Context, client
 	}
 	token := aigateway.Token(value)
 	key, err := client.GetKey(ctx, token)
-	if err != nil || key == nil {
+	if err != nil {
 		return false, err
+	}
+	if key == nil {
+		if aiGatewayKeyWasIssued(instance) {
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyRecordLost)
+		}
+		return false, nil
 	}
 	if key.Alias != aiGatewayKeyAlias(instance) {
 		return false, fmt.Errorf("the AI Gateway key Secret identifies another key alias")
 	}
 	status := ensureAIGatewayStatus(instance)
 	if key.Blocked && !aiGatewayOperatorOwnedBlock(status.Reason) {
+		withholdAIGatewayBudget(instance, aiGatewayReasonKeyBlocked)
 		if reason == aiGatewayReasonSuspended {
 			// Suspension is already enforced. Do not take ownership of an
 			// administrator's block or make it eligible for automatic resume.
@@ -1185,6 +1305,9 @@ func (r *AgentReconciler) blockAIGatewayKeyIfPresent(ctx context.Context, client
 	if key == nil || !key.Blocked {
 		return false, fmt.Errorf("the AI Gateway key was not blocked")
 	}
+	// Callers write the status after the block, also the suspension paths that
+	// return before reconcileAIGateway reads the budget.
+	withholdAIGatewayBudget(instance, reason)
 	return true, nil
 }
 
