@@ -222,6 +222,105 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     self.assertFalse(helper.ensure_store_delete_for_nfs(submount_wal))
                 self.assertEqual(submount_wal.read_bytes()[18], 2)
 
+                # Transient single stat failure on an in-HOME WAL store retries and converts instead of skipping.
+                home_wal_resolved = Path(os.path.realpath(home_wal))
+                failed_once = {"done": False}
+
+                def flaky_once_stat(p, *args, **kwargs):
+                    if Path(os.path.abspath(os.fspath(p))) == home_wal_resolved and not failed_once["done"]:
+                        failed_once["done"] = True
+                        raise OSError("transient ESTALE")
+                    return real_stat(p, *args, **kwargs)
+
+                with mock.patch.object(helper.os, "stat", side_effect=flaky_once_stat):
+                    self.assertTrue(helper.is_path_on_governed_home(home_wal))
+                    self.assertTrue(helper.ensure_store_delete_for_nfs(home_wal))
+                _assert_delete_on_disk(self, home_wal)
+
+                # Persistent stat failure on an in-HOME store refuses fail-closed instead of returning False.
+                persistent_wal = home_dir / "workspace/unverifiable.db"
+                c = sqlite3.connect(str(persistent_wal), isolation_level=None)
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    c.execute("CREATE TABLE t (x INT)")
+                finally:
+                    c.close()
+                persistent_resolved = Path(os.path.realpath(persistent_wal))
+
+                def persistent_fail_stat(p, *args, **kwargs):
+                    if Path(os.path.abspath(os.fspath(p))) == persistent_resolved:
+                        raise OSError("persistent EIO")
+                    return real_stat(p, *args, **kwargs)
+
+                with mock.patch.object(helper.os, "stat", side_effect=persistent_fail_stat):
+                    with self.assertRaisesRegex(ValueError, "cannot verify governed HOME mount device"):
+                        helper.is_path_on_governed_home(persistent_wal)
+                    with self.assertRaisesRegex(ValueError, "cannot verify governed HOME mount device"):
+                        helper.ensure_store_delete_for_nfs(persistent_wal)
+                self.assertEqual(persistent_wal.read_bytes()[18], 2)
+
+                # Live path must never swallow DatabaseError after observing WAL with no sidecars.
+                live_err_db = home_dir / "workspace/live-err.db"
+                c = sqlite3.connect(str(live_err_db), isolation_level=None)
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    c.execute("CREATE TABLE t (x INT)")
+                finally:
+                    c.close()
+                self.assertFalse(live_err_db.with_name(live_err_db.name + "-wal").exists())
+
+                class _FailingCheckpointConn:
+                    def execute(self, sql, *args, **kwargs):
+                        cur = mock.MagicMock()
+                        if sql == "PRAGMA journal_mode":
+                            cur.fetchone.return_value = ("wal",)
+                            return cur
+                        if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                            raise sqlite3.DatabaseError("database disk image is malformed")
+                        return cur
+
+                    def close(self):
+                        pass
+
+                with mock.patch.object(helper.sqlite3, "connect", return_value=_FailingCheckpointConn()):
+                    with self.assertRaisesRegex(ValueError, "exclusive conversion failed: database disk image is malformed"):
+                        helper.ensure_store_delete_for_nfs(live_err_db)
+
+            # Optional memory-fallback stores (response_store.db / runs_idempotency.db):
+            # non-symlink directories without recovery sidecars are skipped so native constructors can
+            # fall back to :memory:, while orphan sidecars, symlinks, unreadable files, and required
+            # stores as directories are all refused fail-closed.
+            opt_root = Path(directory) / "optional-fallback"
+            opt_root.mkdir()
+            (opt_root / "response_store.db").mkdir()
+            (opt_root / "runs_idempotency.db").mkdir()
+            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+                self.assertEqual(helper.prepare_imported_profile_for_nfs(opt_root), [])
+
+            opt_wal = opt_root / "response_store.db-wal"
+            opt_wal.write_bytes(b"orphan-response-wal")
+            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+                with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
+                    helper.prepare_imported_profile_for_nfs(opt_root)
+            self.assertEqual(opt_wal.read_bytes(), b"orphan-response-wal")
+            opt_wal.unlink()
+
+            sym_root = Path(directory) / "optional-symlink"
+            sym_root.mkdir()
+            target_dir = Path(directory) / "external-dir"
+            target_dir.mkdir()
+            (sym_root / "response_store.db").symlink_to(target_dir)
+            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+                with self.assertRaisesRegex(ValueError, "database path is a symlink"):
+                    helper.prepare_imported_profile_for_nfs(sym_root)
+
+            req_dir_root = Path(directory) / "required-dir"
+            req_dir_root.mkdir()
+            (req_dir_root / "state.db").mkdir()
+            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+                with self.assertRaisesRegex(ValueError, "database path is not a regular file"):
+                    helper.prepare_imported_profile_for_nfs(req_dir_root)
+
 
 def _find_helm() -> str | None:
     if os.environ.get("HELM_BIN"):
@@ -416,6 +515,11 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 ro_profile.chmod(0o555)
 
                 try:
+                    # Optional response_store.db and runs_idempotency.db directories (with no sidecars)
+                    # must not block NFS startup/check so their native constructors can reach :memory: fallback.
+                    (hermes_dir / "response_store.db").mkdir()
+                    (hermes_dir / "runs_idempotency.db").mkdir()
+
                     # Run CetiRun's real init-home helper with --nfs-home (apply + --check).
                     apply_env = {**os.environ, "PYTHONPATH": str(self.source)}
                     for extra in (

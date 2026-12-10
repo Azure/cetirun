@@ -1140,6 +1140,25 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
         finally:
             conn.close()
 
+        # Optional memory-fallback stores (response_store.db, runs_idempotency.db) as directories
+        # without sidecars must allow startup so native constructors can reach :memory: fallback;
+        # orphan sidecars alongside those directories must still refuse startup without deleting them.
+        resp_dir = agent["target"] / ".hermes/response_store.db"
+        idem_dir = agent["target"] / ".hermes/runs_idempotency.db"
+        resp_dir.mkdir()
+        idem_dir.mkdir()
+        opt_ok = run(agent)
+        assert opt_ok.returncode == 0, opt_ok.stderr
+        resp_wal = agent["target"] / ".hermes/response_store.db-wal"
+        resp_wal.write_bytes(b"orphan-resp-wal")
+        opt_orphan = run(agent)
+        assert opt_orphan.returncode != 0
+        assert "orphan WAL sidecar" in opt_orphan.stderr
+        assert resp_wal.read_bytes() == b"orphan-resp-wal"
+        resp_wal.unlink()
+        resp_dir.rmdir()
+        idem_dir.rmdir()
+
         # --check --nfs-home rejects a WAL database introduced after apply.
         _create_wal_sqlite_db(state_db, [(1, "drifted-back-to-wal")])
         apply_script = agent["config"] / "hermes-apply-config.py"

@@ -215,10 +215,27 @@ class WebappRuntimeTests(unittest.TestCase):
                     conn.close()
 
             try:
+                # Optional memory-fallback stores as non-symlink directories with no sidecars
+                # must allow gateway restart so native stores can fall back to :memory:.
+                resp_dir = self.home / "response_store.db"
+                idem_dir = self.home / "runs_idempotency.db"
+                resp_dir.mkdir()
+                idem_dir.mkdir()
                 runtime.remove_home_overrides()
                 actual = yaml.safe_load(path.read_text())
                 self.assertEqual(actual["database"], {"journal_mode": "delete", "busy_timeout": 5000})
                 self.assertEqual(actual["preferences"], {"theme": "dark"})
+                # Orphan sidecar beside an optional directory store must still refuse restart.
+                resp_wal = self.home / "response_store.db-wal"
+                resp_wal.write_bytes(b"orphan-resp-wal")
+                try:
+                    with self.assertRaisesRegex(ValueError, "^RetainedSQLiteWALDatabase$"):
+                        runtime.remove_home_overrides()
+                    self.assertEqual(resp_wal.read_bytes(), b"orphan-resp-wal")
+                finally:
+                    resp_wal.unlink(missing_ok=True)
+                    resp_dir.rmdir()
+                    idem_dir.rmdir()
                 # Profile configs are never mutated; the read-only managed overlay enforces delete.
                 self.assertEqual((profile_dir / "config.yaml").read_text(), profile_cfg_text)
                 # User backup database in .hermes/memories stays untouched in WAL mode.

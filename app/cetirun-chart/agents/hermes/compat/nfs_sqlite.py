@@ -28,6 +28,12 @@ PROFILE_SQLITE_DATABASES = (
     Path("gateway/discord_message_recovery.db"),
     Path("telemetry/shared_metrics/metrics.sqlite3"),
 )
+# Optional stores whose native constructors fall back to :memory: when disk open fails
+# (for example when the target path is a non-symlink directory without recovery sidecars).
+MEMORY_FALLBACK_SQLITE_DATABASES = frozenset({
+    Path("response_store.db"),
+    Path("runs_idempotency.db"),
+})
 
 
 class RetainedWALError(ValueError):
@@ -48,13 +54,34 @@ def nfs_delete_enforced() -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "delete"
 
 
-def _existing_ancestor(path: Path) -> Path | None:
+def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
+    """Resolve canonical path, retrying transient OSError before failing closed."""
+    for attempt in range(retries + 1):
+        try:
+            return Path(os.path.realpath(path))
+        except OSError:
+            if attempt == retries:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _path_device(path: Path, *, retries: int = 1) -> int | None:
+    """Return st_dev for path or its nearest existing ancestor, retrying transient stat errors.
+
+    Never walks past a non-ENOENT/ENOTDIR stat error (such as ESTALE, EIO, or EACCES), so an
+    unverifiable path inside HOME cannot fall back to '/' and appear to be a different volume.
+    """
     current = path
     while True:
-        try:
-            if current.exists():
-                return current
-        except OSError:
+        for attempt in range(retries + 1):
+            try:
+                return os.stat(current).st_dev
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            except OSError:
+                if attempt == retries:
+                    return None
+        else:
             return None
         parent = current.parent
         if parent == current:
@@ -62,74 +89,92 @@ def _existing_ancestor(path: Path) -> Path | None:
         current = parent
 
 
-def _path_device(path: Path) -> int | None:
-    existing = _existing_ancestor(path)
-    if existing is None:
-        return None
-    try:
-        return os.stat(existing).st_dev
-    except OSError:
-        return None
+def _governed_home_boundary() -> tuple[Path | None, Path | None]:
+    """Return (scope_root, device_anchor) for the Agent's governed HOME storage mount.
 
-
-def governed_home_root() -> Path | None:
-    """Return the canonical governed HOME storage root for this Agent, or None if unavailable."""
+    When HERMES_HOME resides inside HOME (or a non-temp parent of .hermes) and device lookup
+    cannot verify whether they are on separate volumes, keep the wider HOME directory as
+    scope_root while anchoring mount-device verification on HERMES_HOME so in-HOME opens fail
+    closed rather than looking like a separate scratch mount.
+    """
     explicit = os.environ.get("CETIRUN_HERMES_HOME_ROOT", "").strip()
     if explicit:
-        return Path(os.path.realpath(explicit))
+        explicit_real = _realpath_with_retry(Path(explicit))
+        return explicit_real, explicit_real
 
     hermes_raw = os.environ.get("HERMES_HOME", "").strip()
     hermes_real: Path | None = None
     if hermes_raw:
-        hermes_real = Path(os.path.realpath(hermes_raw))
+        hermes_real = _realpath_with_retry(Path(hermes_raw))
     else:
         try:
             from hermes_constants import get_hermes_home
-            hermes_real = Path(os.path.realpath(get_hermes_home()))
+            hermes_real = _realpath_with_retry(Path(get_hermes_home()))
         except Exception:
             hermes_real = None
 
     home_raw = os.environ.get("HOME", "").strip()
-    home_real = Path(os.path.realpath(home_raw)) if home_raw else None
+    home_real = _realpath_with_retry(Path(home_raw)) if home_raw else None
 
     if hermes_real is not None and home_real is not None:
         if hermes_real == home_real or hermes_real.is_relative_to(home_real):
             h_dev = _path_device(hermes_real)
             u_dev = _path_device(home_real)
-            if h_dev is not None and h_dev == u_dev:
-                return home_real
+            if h_dev is not None and u_dev is not None:
+                if h_dev == u_dev:
+                    return home_real, home_real
+                return hermes_real, hermes_real
+            return home_real, hermes_real
 
     if hermes_real is not None:
         parent = hermes_real.parent
         temp_roots = {Path("/"), Path(os.path.realpath("/tmp")), Path(os.path.realpath(tempfile.gettempdir()))}
-        if (
-            hermes_real.name == ".hermes"
-            and parent not in temp_roots
-            and _path_device(hermes_real) is not None
-            and _path_device(hermes_real) == _path_device(parent)
-        ):
-            return parent
-        return hermes_real
+        if hermes_real.name == ".hermes" and parent not in temp_roots:
+            h_dev = _path_device(hermes_real)
+            p_dev = _path_device(parent)
+            if h_dev is not None and p_dev is not None:
+                if h_dev == p_dev:
+                    return parent, parent
+                return hermes_real, hermes_real
+            return parent, hermes_real
+        return hermes_real, hermes_real
 
-    return home_real
+    return home_real, home_real
+
+
+def governed_home_root() -> Path | None:
+    """Return the canonical governed HOME storage root for this Agent, or None if unavailable."""
+    try:
+        return _governed_home_boundary()[0]
+    except OSError:
+        return None
 
 
 def is_path_on_governed_home(path: Path) -> bool:
-    """Return True only when path resolves onto the governed HOME storage mount."""
-    root = governed_home_root()
-    if root is None:
-        return False
-    root_dev = _path_device(root)
-    if root_dev is None:
-        return False
+    """Return True when path is on the governed HOME mount; return False only when proven
+    outside HOME or on a known different volume, and raise RetainedWALError if an in-HOME
+    mount cannot be verified."""
     try:
-        target_real = Path(os.path.realpath(path))
-    except OSError:
+        scope_root, anchor = _governed_home_boundary()
+    except OSError as exc:
+        raise RetainedWALError(
+            wal_recovery_message(None, path, f"cannot verify governed HOME root: {type(exc).__name__}")
+        ) from exc
+    if scope_root is None or anchor is None:
+        raise RetainedWALError(wal_recovery_message(None, path, "cannot determine governed HOME root"))
+    try:
+        target_real = _realpath_with_retry(path)
+    except OSError as exc:
+        raise RetainedWALError(
+            wal_recovery_message(scope_root, path, f"cannot resolve database path: {type(exc).__name__}")
+        ) from exc
+    if target_real != scope_root and not target_real.is_relative_to(scope_root):
         return False
-    if target_real != root and not target_real.is_relative_to(root):
-        return False
+    anchor_dev = _path_device(anchor)
     target_dev = _path_device(target_real)
-    return target_dev is not None and target_dev == root_dev
+    if anchor_dev is None or target_dev is None:
+        raise RetainedWALError(wal_recovery_message(scope_root, path, "cannot verify governed HOME mount device"))
+    return target_dev == anchor_dev
 
 
 def wal_recovery_message(display_root: Path | None, path: Path, detail: str) -> str:
@@ -157,7 +202,13 @@ def _check_sidecar_paths(display_root: Path | None, path: Path) -> bool:
     return wal_path.exists() or shm_path.exists()
 
 
-def resolve_database(display_root: Path, base: Path, relative: Path) -> Path | None:
+def resolve_database(
+    display_root: Path,
+    base: Path,
+    relative: Path,
+    *,
+    allow_directory_fallback: bool = False,
+) -> Path | None:
     current = base
     for part in relative.parts[:-1]:
         current = current / part
@@ -174,6 +225,10 @@ def resolve_database(display_root: Path, base: Path, relative: Path) -> Path | N
             raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
         return None
     if not target.is_file():
+        if allow_directory_fallback and target.is_dir():
+            if has_sidecars:
+                raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
+            return None
         raise RetainedWALError(wal_recovery_message(display_root, target, "database path is not a regular file"))
     return target
 
@@ -183,7 +238,12 @@ def iter_profile_databases(profile_root: Path, *, display_root: Path | None = No
     root = display_root if display_root is not None else profile_root
     candidates: list[Path] = []
     for relative in PROFILE_SQLITE_DATABASES:
-        found = resolve_database(root, profile_root, relative)
+        found = resolve_database(
+            root,
+            profile_root,
+            relative,
+            allow_directory_fallback=relative in MEMORY_FALLBACK_SQLITE_DATABASES,
+        )
         if found is not None:
             candidates.append(found)
     return candidates
@@ -217,6 +277,52 @@ def sqlite_wal_status(display_root: Path | None, path: Path) -> tuple[bool, bool
         return False, False, False
     header_is_wal = header[18] == 2 or header[19] == 2
     return True, header_is_wal, has_sidecars
+
+
+def _checkpoint_and_switch_open_connection_to_delete(
+    display_root: Path | None,
+    path: Path,
+    conn: sqlite3.Connection,
+) -> None:
+    """Quiesce WAL frames and switch an already-locked open SQLite connection to DELETE."""
+    ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if not ckpt or len(ckpt) < 3 or int(ckpt[0]) != 0 or int(ckpt[1]) != int(ckpt[2]):
+        raise RetainedWALError(wal_recovery_message(display_root, path, "WAL checkpoint did not quiesce all frames"))
+    mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+    actual = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else "unknown"
+    if actual != "delete":
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"journal_mode remained {actual}"))
+
+
+def _verify_converted_delete_mode(
+    display_root: Path | None,
+    path: Path,
+    *,
+    check_raw_header: bool,
+) -> None:
+    """Verify no WAL sidecars (or WAL header bytes on quiescent stores) remain and read back DELETE."""
+    if check_raw_header:
+        is_sqlite, header_is_wal, has_sidecars = sqlite_wal_status(display_root, path)
+        if not is_sqlite or header_is_wal or has_sidecars:
+            raise RetainedWALError(wal_recovery_message(display_root, path, "WAL header or sidecar files remain after conversion"))
+    elif _check_sidecar_paths(display_root, path):
+        raise RetainedWALError(wal_recovery_message(display_root, path, "WAL sidecar files remain after conversion"))
+
+    verify_conn: sqlite3.Connection | None = None
+    try:
+        verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
+        verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
+        actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
+        if actual != "delete":
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"verified journal_mode is {actual or 'unknown'}"))
+    except RetainedWALError:
+        raise
+    except sqlite3.Error as exc:
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"post-conversion verification failed: {exc}")) from exc
+    finally:
+        if verify_conn is not None:
+            verify_conn.close()
 
 
 def _inspect_or_convert_live_store(
@@ -255,67 +361,50 @@ def _inspect_or_convert_live_store(
         return False
 
     conn: sqlite3.Connection | None = None
-    observed_wal = False
     try:
         rw_uri = f"file:{quote(str(path), safe='/')}?mode=rw"
-        conn = sqlite3.connect(rw_uri, uri=True, timeout=0.0, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout=0")
-        row = conn.execute("PRAGMA journal_mode").fetchone()
-        mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
-        needs_conversion = mode == "wal" or has_sidecars
-        if not needs_conversion:
+        try:
+            conn = sqlite3.connect(rw_uri, uri=True, timeout=0.0, isolation_level=None)
+            conn.execute("PRAGMA busy_timeout=0")
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and not has_sidecars:
+                # In WAL mode, PRAGMA journal_mode succeeds even under an active EXCLUSIVE writer
+                # and sidecars exist on disk. A lock error before observing WAL with no sidecars
+                # indicates an active DELETE EXCLUSIVE transaction; leave it undisturbed.
+                return False
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
+        except sqlite3.DatabaseError:
+            if has_sidecars:
+                raise RetainedWALError(
+                    wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside invalid database file")
+                )
             return False
-        observed_wal = True
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
+
+        mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
+        if mode != "wal" and not has_sidecars:
+            return False
         if not convert:
             return True
 
         # Convert in-place on this same SQLite-managed connection so SQLite deletes -wal/-shm cleanly.
-        conn.execute("BEGIN EXCLUSIVE")
-        conn.execute("COMMIT")
-        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if not ckpt or len(ckpt) < 3 or int(ckpt[0]) != 0 or int(ckpt[1]) != int(ckpt[2]):
-            raise RetainedWALError(wal_recovery_message(display_root, path, "WAL checkpoint did not quiesce all frames"))
-        mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
-        actual = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else "unknown"
-        if actual != "delete":
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"journal_mode remained {actual}"))
-    except RetainedWALError:
-        raise
-    except sqlite3.OperationalError as exc:
-        msg = str(exc).lower()
-        if ("locked" in msg or "busy" in msg) and not observed_wal and not has_sidecars:
-            # In WAL mode, PRAGMA journal_mode succeeds even under an active EXCLUSIVE writer
-            # and sidecars exist on disk. A lock error before observing WAL with no sidecars
-            # indicates an active DELETE EXCLUSIVE transaction; leave it undisturbed.
-            return False
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
-    except sqlite3.DatabaseError:
-        if has_sidecars:
-            raise RetainedWALError(
-                wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside invalid database file")
-            )
-        return False
+        # Once WAL or WAL sidecars are observed, every conversion failure must abort fail-closed.
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("COMMIT")
+            _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
+        except RetainedWALError:
+            raise
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
     finally:
         if conn is not None:
             conn.close()
 
-    if _check_sidecar_paths(display_root, path):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "WAL sidecar files remain after conversion"))
-    verify_conn: sqlite3.Connection | None = None
-    try:
-        verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
-        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
-        verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
-        actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
-        if actual != "delete":
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"verified journal_mode is {actual or 'unknown'}"))
-    except RetainedWALError:
-        raise
-    except sqlite3.Error as exc:
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"post-conversion verification failed: {exc}")) from exc
-    finally:
-        if verify_conn is not None:
-            verify_conn.close()
+    _verify_converted_delete_mode(display_root, path, check_raw_header=False)
     return True
 
 
@@ -332,13 +421,7 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         # opener fails fast instead of losing uncheckpointed WAL frames.
         conn.execute("BEGIN EXCLUSIVE")
         conn.execute("COMMIT")
-        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if not ckpt or len(ckpt) < 3 or int(ckpt[0]) != 0 or int(ckpt[1]) != int(ckpt[2]):
-            raise RetainedWALError(wal_recovery_message(display_root, path, "WAL checkpoint did not quiesce all frames"))
-        mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
-        if not mode_row or str(mode_row[0]).strip().lower() != "delete":
-            actual = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else "unknown"
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"journal_mode remained {actual}"))
+        _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
         conn.execute("PRAGMA locking_mode=NORMAL")
         conn.execute("SELECT 1").fetchone()
     except RetainedWALError:
@@ -349,25 +432,7 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         if conn is not None:
             conn.close()
 
-    is_sqlite, header_is_wal, has_sidecars = sqlite_wal_status(display_root, path)
-    if not is_sqlite or header_is_wal or has_sidecars:
-        raise RetainedWALError(wal_recovery_message(display_root, path, "WAL header or sidecar files remain after conversion"))
-
-    verify_conn: sqlite3.Connection | None = None
-    try:
-        verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
-        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
-        verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
-        actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
-        if actual != "delete":
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"verified journal_mode is {actual or 'unknown'}"))
-    except RetainedWALError:
-        raise
-    except sqlite3.Error as exc:
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"post-conversion verification failed: {exc}")) from exc
-    finally:
-        if verify_conn is not None:
-            verify_conn.close()
+    _verify_converted_delete_mode(display_root, path, check_raw_header=True)
 
 
 def find_wal_databases(display_root: Path | None, paths: list[Path]) -> list[Path]:
