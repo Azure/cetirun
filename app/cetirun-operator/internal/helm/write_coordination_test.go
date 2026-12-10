@@ -142,12 +142,45 @@ func TestMaintenanceQuiescenceRecoversTerminalReleaseForFreshClient(t *testing.T
 			if err := done(); err != nil {
 				t.Fatal(err)
 			}
-			next := &release.Release{Name: "example", Namespace: "test", Version: 8, Info: &release.Info{Status: status}}
+			// A later revision of another writer that is still pending does not
+			// inherit the proof of the earlier one.
+			next := &release.Release{Name: "example", Namespace: "test", Version: 8, Info: &release.Info{Status: release.StatusPendingUpgrade}}
 			if err := stored.Create(next); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.maintenanceQuiescent(context.Background(), "test", "example", read); err == nil {
 				t.Fatal("a replacement revision inherited the recovered completion proof")
+			}
+			// Its own terminal status proves it, also after this process
+			// completed an earlier revision.
+			ended := sandboxReleaseCopy(next)
+			ended.Info.Status = status
+			if err := stored.Update(ended); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+				t.Fatalf("the terminal status of a later revision did not count: %v", err)
+			}
+		})
+	}
+}
+
+// This Operator Pod completed revision 7; another one completed revision 8
+// and left its completion receipt. The evidence of the current revision counts
+// before the revision that this process remembers.
+func TestMaintenanceQuiescenceAcceptsTheReceiptOfALaterRevision(t *testing.T) {
+	for _, status := range []release.Status{release.StatusDeployed, release.StatusFailed, release.StatusPendingUpgrade} {
+		t.Run(string(status), func(t *testing.T) {
+			labels := writerLabels(otherWriter, 8)
+			labels[completedRevisionLabel] = "8"
+			current := &release.Release{Name: "example", Namespace: "test", Version: 8, Labels: labels, Info: &release.Info{Status: status}}
+			read := func(context.Context, string, string) (*release.Release, error) { return current, nil }
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(runningWriter(), nil))
+			heldRevisionSecret(c, current)
+			c.releaseWrite("test", "example").completedRevision = 7
+			if err := c.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
+				t.Fatalf("the receipt of a later revision did not count: %v", err)
 			}
 		})
 	}

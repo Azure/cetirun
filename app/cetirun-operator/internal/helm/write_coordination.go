@@ -181,19 +181,21 @@ func unsettledRevisions(view *action.Configuration, name string) ([]*release.Rel
 // reads the history before it creates its revision, also to prune it. If
 // another writer changed the latest revision since, for example because its
 // pending upgrade failed meanwhile, the upgrade fails before it writes, and the
-// next write decides again.
+// next write decides again. attempted shows whether Helm tried to create its
+// revision.
 type revisionBoundDriver struct {
 	driver.Driver
-	name    string
-	version int
-	status  release.Status
-	created bool
+	name               string
+	version            int
+	status             release.Status
+	attempted, created bool
 }
 
-func revisionBound(cfg *action.Configuration, name string, latest *release.Release) *action.Configuration {
+func revisionBound(cfg *action.Configuration, name string, latest *release.Release) (*action.Configuration, *revisionBoundDriver) {
 	bound := *cfg
-	bound.Releases = storage.Init(&revisionBoundDriver{Driver: cfg.Releases.Driver, name: name, version: latest.Version, status: latest.Info.Status})
-	return &bound
+	d := &revisionBoundDriver{Driver: cfg.Releases.Driver, name: name, version: latest.Version, status: latest.Info.Status}
+	bound.Releases = storage.Init(d)
+	return &bound, d
 }
 
 func (d *revisionBoundDriver) Query(labels map[string]string) ([]*release.Release, error) {
@@ -215,6 +217,7 @@ func (d *revisionBoundDriver) Query(labels map[string]string) ([]*release.Releas
 }
 
 func (d *revisionBoundDriver) Create(key string, rel *release.Release) error {
+	d.attempted = true
 	if err := d.Driver.Create(key, rel); err != nil {
 		return err
 	}
@@ -823,18 +826,22 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 }
 
 // writerQuiescent confirms that the writer of the current revision completed
-// or ended.
+// or ended. The caller holds the writer lock of the release in this process.
+// Evidence on the current revision itself, its completion receipt or a
+// terminal status, counts before the revision that this process completed
+// last: another Operator Pod can complete a later revision.
 func (c *Client) writerQuiescent(ctx context.Context, state *releaseWriteState, current *release.Release) error {
 	if c.writerEnded(ctx, current) {
 		state.completedRevision = current.Version
 		return nil
 	}
-	if state.completedRevision < 1 {
-		terminal := current.Info != nil && (current.Info.Status == release.StatusDeployed || current.Info.Status == release.StatusFailed)
-		if !terminal && current.Labels[completedRevisionLabel] != strconv.Itoa(current.Version) {
-			return fmt.Errorf("the current revision has no confirmed completed writer")
-		}
+	terminal := current.Info != nil && (current.Info.Status == release.StatusDeployed || current.Info.Status == release.StatusFailed)
+	if terminal || current.Labels[completedRevisionLabel] == strconv.Itoa(current.Version) {
 		state.completedRevision = current.Version
+		return nil
+	}
+	if state.completedRevision < 1 {
+		return fmt.Errorf("the current revision has no confirmed completed writer")
 	}
 	if current.Version != state.completedRevision {
 		return fmt.Errorf("the Helm revision changed after its writer completed")

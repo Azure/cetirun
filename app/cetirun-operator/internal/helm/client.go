@@ -404,6 +404,17 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
 		}
+		// A write that stops before Helm could write its revision gives its
+		// claim up, so that another Operator Pod need not wait for work that
+		// ended. Once Helm may have written, the claim stays until this Pod ends.
+		var claimed *release.Release
+		claims := cfg
+		giveUp := func(err error) error {
+			if claimed == nil {
+				return err
+			}
+			return errors.Join(err, c.releaseSettlement(ctx, claims, namespace, claimed))
+		}
 		if len(unsettled) > 0 {
 			latest := abandoned
 			if latest == nil {
@@ -412,10 +423,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			if err := c.claimSettlement(ctx, cfg, namespace, latest); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
+			claimed = latest
 			// A maintenance request that came before the claim has its handoff
 			// hold the claim instead, so the write gives it up and stops.
 			if err := prepared.CheckSettlement(ctx); err != nil {
-				return errors.Join(fmt.Errorf("helm upgrade %s: %w", releaseName, err), c.releaseSettlement(ctx, cfg, namespace, latest))
+				return giveUp(fmt.Errorf("helm upgrade %s: %w", releaseName, err))
 			}
 		}
 		previous, err := view.Releases.Deployed(releaseName)
@@ -423,11 +435,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			previous, err = view.Releases.Last(releaseName)
 		}
 		if err != nil {
-			return fmt.Errorf("read previous release for registry rollout classification")
+			return giveUp(fmt.Errorf("read previous release for registry rollout classification"))
 		}
 		last, err := view.Releases.Last(releaseName)
 		if err != nil {
-			return fmt.Errorf("read latest release for registry rollout classification")
+			return giveUp(fmt.Errorf("read latest release for registry rollout classification"))
 		}
 		pullOnly := prepared.maintenance == nil && registryBindingOnly(previous, chrt, values)
 		noHooks := hooklessUpgrade(previous, last, chrt, values, pullOnly)
@@ -438,7 +450,7 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		}
 		if len(unsettled) > 0 {
 			if err := settleRevisions(ctx, view, namespace, releaseName, unsettled, chrt, values); err != nil {
-				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+				return giveUp(fmt.Errorf("helm upgrade %s: %w", releaseName, err))
 			}
 		}
 		if abandoned != nil {
@@ -446,9 +458,10 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 				return err
 			}
 		}
+		var bound *revisionBoundDriver
 		if decided != nil && decided.Info != nil {
 			// The view reads an abandoned revision as failed, as it is now.
-			cfg = revisionBound(cfg, releaseName, decided)
+			cfg, bound = revisionBound(cfg, releaseName, decided)
 		}
 		upgrade := action.NewUpgrade(cfg)
 		upgrade.Namespace = namespace
@@ -465,7 +478,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			upgrade.PostRenderer = reconciledSandboxRenderer{prepared}
 		}
 		if _, err := upgrade.RunWithContext(ctx, releaseName, chrt, values); err != nil {
-			return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			err = fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			if bound != nil && !bound.attempted {
+				return giveUp(err)
+			}
+			return err
 		}
 	} else {
 		install := action.NewInstall(cfg)

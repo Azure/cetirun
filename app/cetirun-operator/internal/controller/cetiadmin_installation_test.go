@@ -76,7 +76,10 @@ type cetiAdminFixture struct {
 	before   func(string, client.Object) error
 	after    func(string, client.Object) error
 	getError func(client.ObjectKey, client.Object) error
-	result   ctrl.Result
+	// dryRun answers a dry run of a patch, which writes nothing, for example
+	// as the validation of the API server would.
+	dryRun func(client.Object, client.Patch) error
+	result ctrl.Result
 }
 
 func newCetiAdminFixture(t *testing.T) *cetiAdminFixture {
@@ -118,6 +121,14 @@ func newCetiAdminFixture(t *testing.T) *cetiAdminFixture {
 				return nil
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+				if dryRun := (&client.PatchOptions{}).ApplyOptions(options).DryRun; len(dryRun) == 1 && dryRun[0] == metav1.DryRunAll {
+					if f.dryRun != nil {
+						if err := f.dryRun(object, patch); err != nil {
+							return err
+						}
+					}
+					return c.Patch(ctx, object, patch, options...)
+				}
 				if f.before != nil {
 					if err := f.before("patch", object); err != nil {
 						return err

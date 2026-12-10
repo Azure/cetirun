@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,6 +36,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1235,6 +1238,192 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	// The restoration sends the update of Helm of each object that it writes
+	// as a dry run first. This test double of the API server refuses what
+	// Kubernetes refuses in the objects that the update leaves here: one name
+	// for two ports of a Service, and two handlers of a probe.
+	validation := func(f *maintenanceFixture) func(client.Object, client.Patch) error {
+		return func(object client.Object, patch client.Patch) error {
+			live, ok := object.(*unstructured.Unstructured)
+			if !ok {
+				return nil
+			}
+			typed, err := f.r.Runtime.Scheme.New(live.GroupVersionKind())
+			if err != nil {
+				return err
+			}
+			data, err := patch.Data(object)
+			if err != nil {
+				return err
+			}
+			current, err := live.MarshalJSON()
+			if err != nil {
+				return err
+			}
+			merged, err := strategicpatch.StrategicMergePatch(current, data, typed)
+			if err != nil {
+				return err
+			}
+			var problems field.ErrorList
+			switch live.GetKind() {
+			case "Service":
+				service := &corev1.Service{}
+				if err := json.Unmarshal(merged, service); err != nil {
+					return err
+				}
+				names := map[string]bool{}
+				for _, port := range service.Spec.Ports {
+					if names[port.Name] {
+						problems = append(problems, field.Duplicate(field.NewPath("spec", "ports").Child("name"), port.Name))
+					}
+					names[port.Name] = true
+				}
+			case "StatefulSet":
+				set := &appsv1.StatefulSet{}
+				if err := json.Unmarshal(merged, set); err != nil {
+					return err
+				}
+				for _, container := range set.Spec.Template.Spec.Containers {
+					for _, probe := range []*corev1.Probe{container.LivenessProbe, container.ReadinessProbe, container.StartupProbe} {
+						if probe == nil {
+							continue
+						}
+						if handlers := slices.DeleteFunc([]bool{probe.Exec != nil, probe.HTTPGet != nil, probe.TCPSocket != nil, probe.GRPC != nil},
+							func(set bool) bool { return !set }); len(handlers) > 1 {
+							problems = append(problems, field.Forbidden(field.NewPath("spec", "template", "spec", "containers"), "may not specify more than 1 handler type"))
+						}
+					}
+				}
+			}
+			if len(problems) > 0 {
+				return apierrors.NewInvalid(live.GroupVersionKind().GroupKind(), live.GetName(), problems)
+			}
+			return nil
+		}
+	}
+	boundObject := func(f *maintenanceFixture, kind string) *unstructured.Unstructured {
+		f.t.Helper()
+		for _, ref := range f.target.Resources {
+			if ref.Kind == kind {
+				object := &unstructured.Unstructured{}
+				object.SetAPIVersion(ref.APIVersion)
+				object.SetKind(ref.Kind)
+				if err := f.kube.Get(f.ctx, client.ObjectKey{Name: ref.Name, Namespace: ref.Namespace}, object); err != nil {
+					f.t.Fatal(err)
+				}
+				return object
+			}
+		}
+		f.t.Fatalf("the runtime fixture has no bound %s", kind)
+		return nil
+	}
+	// A live port of the Service with the name of a planned port, and another
+	// number: the update merges ports by number and keeps the live one.
+	portDrift := func(f *maintenanceFixture) {
+		f.t.Helper()
+		service := boundObject(f, "Service")
+		ports, _, _ := unstructured.NestedSlice(service.Object, "spec", "ports")
+		if len(ports) == 0 {
+			f.t.Fatal("the runtime fixture has a Service without ports")
+		}
+		port := ports[0].(map[string]any)
+		port["port"] = port["port"].(int64) + 1
+		if err := unstructured.SetNestedSlice(service.Object, ports, "spec", "ports"); err != nil {
+			f.t.Fatal(err)
+		}
+		if err := f.kube.Update(f.ctx, service); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	// swapProbe gives the first probe of the containers of a workload another
+	// handler, the same one for the same probe.
+	swapProbe := func(t *testing.T, workload map[string]any) {
+		t.Helper()
+		containers, _, _ := unstructured.NestedSlice(workload, "spec", "template", "spec", "containers")
+		for i := range containers {
+			container := containers[i].(map[string]any)
+			for _, name := range []string{"livenessProbe", "readinessProbe", "startupProbe"} {
+				probe, ok := container[name].(map[string]any)
+				if !ok {
+					continue
+				}
+				swapped := map[string]any{"exec": map[string]any{"command": []any{"true"}}}
+				if probe["exec"] != nil {
+					swapped = map[string]any{"tcpSocket": map[string]any{"port": int64(8080)}}
+				}
+				for _, handler := range []string{"exec", "httpGet", "tcpSocket", "grpc"} {
+					delete(probe, handler)
+				}
+				maps.Copy(probe, swapped)
+				if err := unstructured.SetNestedSlice(workload, containers, "spec", "template", "spec", "containers"); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatal("the runtime fixture has no probe")
+	}
+	t.Run("a live port of a Service with the name of a planned port", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.dryRun = validation(f)
+		portDrift(f)
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	t.Run("a live handler of a probe beside the planned one", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.dryRun = validation(f)
+		set := boundObject(f, "StatefulSet")
+		swapProbe(t, set.Object)
+		if err := f.kube.Update(f.ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		f.requireGrantRefused("MaintenanceRestorationIncompatible")
+	})
+	// The held revision, the baseline of the update, has the live handler, so
+	// the update deletes it.
+	t.Run("a handler of a probe that the held revision changed", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		f.dryRun = validation(f)
+		set := boundObject(f, "StatefulSet")
+		swapProbe(t, set.Object)
+		if err := f.kube.Update(f.ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		objects, err := maintenanceManifest(f.h.current.Manifest, f.target.Namespace.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var documents []string
+		for i := range objects {
+			if objects[i].GetKind() == "StatefulSet" && objects[i].GetName() == set.GetName() {
+				swapProbe(t, objects[i].Object)
+			}
+			document, err := json.Marshal(objects[i].Object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			documents = append(documents, string(document))
+		}
+		f.h.current.Manifest = strings.Join(documents, "\n---\n")
+		f.reach(api.HelmMaintenancePhaseHeld)
+	})
+	t.Run("admission that cannot run a dry run", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		dryRuns := 0
+		f.dryRun = func(client.Object, client.Patch) error {
+			dryRuns++
+			return apierrors.NewBadRequest(`admission webhook "policy.example.com" does not support dry run`)
+		}
+		portDrift(f)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		if dryRuns == 0 {
+			t.Fatal("the restoration sent no dry run")
+		}
 	})
 	t.Run("live Service name of the StatefulSet", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)

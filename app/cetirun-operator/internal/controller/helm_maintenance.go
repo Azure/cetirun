@@ -1719,13 +1719,13 @@ func (r *AgentReconciler) maintenanceLiveObjects(ctx context.Context, manifest, 
 	return nil
 }
 
-// maintenanceObjectWritable checks the fields of an object that the
-// restoration writes that Kubernetes does not let a write change: the data of
-// an immutable ConfigMap; the selector, Service name, claim templates, and Pod
-// management policy of a StatefulSet; the selector of a Deployment; and the
-// cluster IPs of a Service. The write of the restoration would fail on such a
-// field after Held. original is the version that the update of Helm patches
-// from.
+// maintenanceObjectWritable checks that Kubernetes accepts the write of an
+// object that the restoration writes, which would otherwise fail after Held.
+// It checks the fields that Kubernetes does not let a write change: the data
+// of an immutable ConfigMap; the selector, Service name, claim templates, and
+// Pod management policy of a StatefulSet; the selector of a Deployment; and
+// the cluster IPs of a Service. Then it sends the write as a dry run.
+// original is the version that the update of Helm patches from.
 func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, original *unstructured.Unstructured) error {
 	gvk := want.GroupVersionKind()
 	planned := want.Object
@@ -1752,7 +1752,9 @@ func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, o
 	var fields [][]string
 	switch {
 	case gvk.Group == "" && gvk.Kind == "ConfigMap":
-		return maintenanceConfigMapWritable(original, want, live)
+		if err := maintenanceConfigMapWritable(original, want, live); err != nil {
+			return err
+		}
 	case gvk.Group == "apps" && gvk.Kind == "StatefulSet":
 		fields = [][]string{{"spec", "selector"}, {"spec", "serviceName"}, {"spec", "volumeClaimTemplates"}, {"spec", "podManagementPolicy"}}
 	case gvk.Group == "apps" && gvk.Kind == "Deployment":
@@ -1774,7 +1776,70 @@ func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, o
 			return refused(strings.Join(path, "."))
 		}
 	}
-	return nil
+	return r.maintenanceDryRun(ctx, original, want, live)
+}
+
+// maintenanceDryRun sends the patch that the update of Helm sends for an
+// object, a three-way strategic merge from the version that Helm patches from
+// to the planned one, to the live object as a dry run. Kubernetes then checks
+// the object that the patch leaves, with the fields that only the live object
+// has, as it will check the write of the restoration: for example two ports of
+// a Service with one name, after a merge of the ports by number, or two
+// handlers of a probe. The dry run writes nothing. A cluster whose admission
+// cannot run a dry run keeps only the checks above.
+func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, planned, live *unstructured.Unstructured) error {
+	gvk := planned.GroupVersionKind()
+	typed, err := r.Scheme.New(gvk)
+	if err != nil {
+		return err
+	}
+	schema, err := strategicpatch.NewPatchMetaFromStruct(typed)
+	if err != nil {
+		return err
+	}
+	from, err := json.Marshal(original.Object)
+	if err != nil {
+		return err
+	}
+	to, err := json.Marshal(planned.Object)
+	if err != nil {
+		return err
+	}
+	current, err := json.Marshal(live.Object)
+	if err != nil {
+		return err
+	}
+	patch, err := strategicpatch.CreateThreeWayMergePatch(from, to, current, schema, true)
+	if err != nil {
+		return err
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(patch, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		// Helm sends no patch that changes nothing.
+		return nil
+	}
+	// Bound to the live object that the checks above read.
+	metadata, _ := fields["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["resourceVersion"] = live.GetResourceVersion()
+	fields["metadata"] = metadata
+	if patch, err = json.Marshal(fields); err != nil {
+		return err
+	}
+	err = r.Patch(ctx, live.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, patch), client.DryRunAll)
+	switch {
+	case err == nil:
+		return nil
+	case apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "does not support dry run"):
+		return nil
+	default:
+		return fmt.Errorf("the write of the restoration to the live %s %s failed its dry run: %w", gvk.Kind, planned.GetName(), err)
+	}
 }
 
 // maintenanceConfigMapWritable checks the ConfigMap that the update of Helm

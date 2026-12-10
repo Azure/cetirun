@@ -1390,6 +1390,92 @@ func TestOrdinaryUpgradeKeepsHomeBeforeItPatchesAStatefulSet(t *testing.T) {
 	}
 }
 
+// An ordinary upgrade claimed the settlement of a failed revision and stopped
+// before Helm could write its next revision. It gives the claim up, so that
+// another Operator Pod need not wait for work that ended; once Helm may have
+// written, it keeps the claim.
+func TestOrdinaryUpgradeGivesUpItsClaimBeforeItWrites(t *testing.T) {
+	const proxy = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-proxy
+  namespace: cetirun-example
+spec:
+  replicas: 1
+`
+	for _, test := range []struct {
+		name     string
+		stop     func(*testing.T, *PreparedRelease, *action.Configuration, *sandboxActionKube)
+		released bool
+	}{
+		{"a planning error", func(_ *testing.T, p *PreparedRelease, _ *action.Configuration, _ *sandboxActionKube) {
+			p.chart.Templates = append(p.chart.Templates, &chart.File{Name: "templates/fail.yaml", Data: []byte(`{{ fail "synthetic planning failure" }}`)})
+		}, true},
+		{"a read error", func(_ *testing.T, _ *PreparedRelease, _ *action.Configuration, kube *sandboxActionKube) {
+			kube.readError = errors.New("synthetic read failure")
+		}, true},
+		{"a revision that changed before Helm read the history", func(t *testing.T, _ *PreparedRelease, cfg *action.Configuration, kube *sandboxActionKube) {
+			changed := false
+			kube.reachable = func() {
+				// Helm starts its upgrade once the settlement removed the proxy.
+				if changed || len(kube.removed) == 0 {
+					return
+				}
+				changed = true
+				failed, err := cfg.Releases.Get(maintenanceReleaseName, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				superseded := sandboxReleaseCopy(failed)
+				superseded.Info.Status = release.StatusSuperseded
+				if err := cfg.Releases.Update(superseded); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, true},
+		{"a failure after Helm created its revision", func(_ *testing.T, _ *PreparedRelease, _ *action.Configuration, kube *sandboxActionKube) {
+			kube.failAt = 1
+		}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, false)
+			deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := sandboxReleaseCopy(deployed)
+			failed.Version, failed.Info.Status = 2, release.StatusFailed
+			failed.Manifest += proxy
+			if err := cfg.Releases.Create(failed); err != nil {
+				t.Fatal(err)
+			}
+			object := &unstructured.Unstructured{}
+			object.SetAPIVersion("apps/v1")
+			object.SetKind("Deployment")
+			object.SetName("copilot-proxy")
+			object.SetNamespace(maintenanceNamespace)
+			object.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "Helm"})
+			object.SetAnnotations(map[string]string{"meta.helm.sh/release-name": maintenanceReleaseName, "meta.helm.sh/release-namespace": maintenanceNamespace})
+			object.SetUID("synthetic-copilot-proxy")
+			kube.objects[sandboxTestPath(object)] = object
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			claimableRevisions(t, c, cfg)
+			test.stop(t, p, cfg, kube)
+			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			claim, getErr := cfg.Releases.Get(maintenanceReleaseName, 2)
+			if err == nil || getErr != nil {
+				t.Fatalf("the upgrade did not stop: %v %v", err, getErr)
+			}
+			if settler, ok := settlerOf(claim); test.released == (ok && settler == testWriter) {
+				t.Fatalf("the claim after the stop: %v, want it given up: %t", claim.Labels, test.released)
+			}
+		})
+	}
+}
+
 // A handoff and an ordinary upgrade of another Operator Pod both find revision
 // v2, whose writer ended. The claim of its settlement excludes them from each
 // other over the whole transition of the handoff to Held.
