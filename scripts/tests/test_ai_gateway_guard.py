@@ -3849,6 +3849,15 @@ class GuardTest(unittest.TestCase):
         plain["litellm_params"]["extra_body"] = {"top_logprobs": 2}
         with self.assertNoLogs(LOGGER, "WARNING"):
             self.assertEqual(self.called(self.routed(), plain)["extra_body"], {"top_logprobs": 2})
+        # A top_logprobs that the call's additional_drop_params name, at the top or by a path into extra_body, is
+        # LiteLLM's to remove.
+        for drop, params, where in ((["top_logprobs"], {"top_logprobs": 2}, "own"),
+                                    (["extra_body.top_logprobs"], {}, "extra_body")):
+            with self.subTest(drop=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.called(self.routed(logprobs=True, additional_drop_params=drop, **params), split)
+            self.assertNotIn("logprobs", call)
+            self.assertEqual(call.get("top_logprobs") if where == "own" else call["extra_body"].get("top_logprobs"), 2)
+            self.assertFalse(any("top_logprobs" in line for line in logs.output), logs.output)
 
     def test_a_reasoning_field_that_additional_drop_params_name_goes_before_litellms_chat_check(self):
         # Second review of #752: LiteLLM removes a field that additional_drop_params name by a path only after its check
@@ -5443,12 +5452,30 @@ class GuardTest(unittest.TestCase):
             defaulted(early, deployment)
             return judged_turn(early, deployment, model, allowed)
 
+        # A frame's own turn has its type; LiteLLM fills a nested one without it.
+        def default_before_fold_flat(turn, deployment, model, allowed):
+            return (default_before_fold if "type" in turn else judged_turn)(turn, deployment, model, allowed)
+
+        def default_before_fold_nested(turn, deployment, model, allowed):
+            return (judged_turn if "type" in turn else default_before_fold)(turn, deployment, model, allowed)
+
+        def folded_as_asked(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            alias, own, sent = turn.get("reasoning_effort"), turn.get("reasoning"), kept.get("reasoning")
+            if (isinstance(alias, str) and not (isinstance(own, dict) and "effort" in own) and isinstance(sent, dict)
+                    and "effort" in sent):
+                kept["reasoning"] = {**sent, "effort": alias}
+            return kept
+
         for name, attribute, mutated in (
                 ("the allowed reasoning put back as asked with drop_params", "judged_turn", put_back_with_drops),
                 ("an empty declaration's effort left to LiteLLM with drop_params", "send_taken_effort",
                  left_with_drops),
                 ("a nested turn's sampling judged beside the effort that it asks for", "judged_turn", nested_as_asked),
                 ("default removed before the fold", "judged_turn", default_before_fold),
+                ("default removed before the fold on a frame's own turn", "judged_turn", default_before_fold_flat),
+                ("default removed before the fold on a nested turn", "judged_turn", default_before_fold_nested),
+                ("a level folded from reasoning_effort sent as asked", "judged_turn", folded_as_asked),
                 ("default removed for an empty declaration only", "strip_default_effort",
                  lambda request_kwargs, deployment: defaulted(request_kwargs, deployment)
                  if self.module.deployment_declaration(deployment) == () else []),
@@ -7342,7 +7369,13 @@ class GuardTest(unittest.TestCase):
         overlay_sampling = self.module.strip_extra_body_sampling
         refused_responses, mapped = self.module.responses_refused_sampling, self.module.responses_mapped
         strip = self.module.strip_sampling
+        unpaired, resolved = self.module.strip_unpaired_top_logprobs, self.module.resolved_chat_reasoning
         module = self.module
+
+        def raw_for_the_bridge(request_kwargs, deployment):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                return request_kwargs.get("reasoning_effort"), False
+            return resolved(request_kwargs, deployment)
 
         def effort_only(request_kwargs, field, value):
             if field == self.module.EXTRA_BODY_REASONING and isinstance(value, dict):
@@ -7415,7 +7448,13 @@ class GuardTest(unittest.TestCase):
                      kwargs, deployment, overlaid, sampling)),
                 ("the call's sampling beside the effort of extra_body as asked", None, as_asked),
                 ("the provider's check only where drop_params put back a sampling parameter",
-                 "responses_refused_sampling", restored_only)):
+                 "responses_refused_sampling", restored_only),
+                # Review 6274290271 of #752: gpt-5.1 sent top_logprobs of extra_body without the call's logprobs, which
+                # the guard removed; and gpt-5.4 on an endpoint of its own got low for the none of extra_body, which
+                # took a call with a function tool to the Responses API, as the guard asked the bridge with default.
+                ("top_logprobs left without the logprobs that the guard removed", "strip_unpaired_top_logprobs",
+                 lambda request_kwargs, asked: []),
+                ("the bridge asked with the call's raw effort", "resolved_chat_reasoning", raw_for_the_bridge)):
             if attribute is None:
                 self.module.Guard.async_pre_call_deployment_hook = mutated
             else:
@@ -7429,6 +7468,7 @@ class GuardTest(unittest.TestCase):
                 self.module.strip_extra_body_sampling = overlay_sampling
                 self.module.responses_refused_sampling, self.module.responses_mapped = refused_responses, mapped
                 self.module.strip_sampling = strip
+                self.module.strip_unpaired_top_logprobs, self.module.resolved_chat_reasoning = unpaired, resolved
                 self.module.Guard.async_pre_call_deployment_hook = hook
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertIs(self.module.exercise_call_changes(), True)
@@ -7864,6 +7904,21 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_reasoning_rules(), False)
         finally:
             self.module.refuses_effort = refuses
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Review 6274290271 of #752: nor one that asks the bridge with the call's raw effort, where LiteLLM resolves a
+        # default of default to no effort for a deployment that declares its levels first.
+        resolved = self.module.resolved_chat_reasoning
+
+        def raw_for_the_bridge(request_kwargs, deployment):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                return request_kwargs.get("reasoning_effort"), False
+            return resolved(request_kwargs, deployment)
+
+        self.module.resolved_chat_reasoning = raw_for_the_bridge
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.resolved_chat_reasoning = resolved
         self.assertIs(self.module.exercise_reasoning_rules(), True)
         # Seventh review of #752: nor a guard that asks LiteLLM's bridge with the provider that LiteLLM resolves
         # without the call's own endpoint: a process-wide one decides there.
