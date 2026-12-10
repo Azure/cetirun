@@ -2493,9 +2493,12 @@ these actions:
   frame does not set them, and sends the frame without its mapper. The guard
   keeps the defaults, and judges each turn as a Responses API request. A turn
   that sets its own value keeps it, and a turn that reasons loses a default
-  `temperature` that the model then refuses. A parameter that the deployment
-  allows with `allowed_openai_params` stays. As the turn does not go through
-  the mapper, a deployment that declares levels in
+  `temperature` that the model then refuses. Reasoning that the deployment
+  allows with `allowed_openai_params` stays. The guard judges the sampling
+  parameters beside the reasoning that the turn then sends, as the turn gives
+  it, so an allowed sampling parameter also goes where the model refuses it
+  beside that reasoning, because the provider refuses it. As the turn does not
+  go through the mapper, a deployment that declares levels in
   `model_info.reasoning_effort_levels` keeps the reasoning of a turn that these
   levels take. A deployment that declares no levels keeps it with
   `model_info.supports_reasoning: true`, also under a name such as

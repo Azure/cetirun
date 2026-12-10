@@ -1474,13 +1474,17 @@ def judged_turn(turn, deployment, model, allowed):
     a call do not apply to it, and the provider gets what the mapper would refuse; and a deployment that declares
     levels that take the turn's effort, or declares none and says that its model reasons, keeps its reasoning,
     whatever the mapper says of the model's name. First, a deployment that declares that it takes no level loses the
-    effort of the turn (strip_undeclared_effort). A parameter that the deployment allows (allowed_openai_params) stays,
-    as LiteLLM's Responses API sends it with drop_params."""
+    effort of the turn (strip_undeclared_effort). Reasoning that the deployment allows (allowed_openai_params) stays,
+    as LiteLLM's Responses API sends it with drop_params. The sampling parameters are then judged beside the reasoning
+    that the turn sends, as it is (taking_turn_effort): LiteLLM rounds an effort to the deployment's declaration over
+    HTTP, not on a turn. An allowance does not keep a sampling parameter that the model refuses beside that reasoning,
+    as the provider refuses it."""
     judged = {name: value for name, value in turn.items() if name not in LITELLM_CALL_SETTINGS}
     unlisted = [name for name in strip_undeclared_effort(judged, deployment) if name.partition(".")[0] not in allowed]
     dropped = [name for name in strip_refused_reasoning(judged, deployment, True, mapped=False) if name not in allowed]
-    removed = [name for name in strip_sampling(judged, deployment, True) if name not in allowed]
-    judged.update({name: turn[name] for name in (*allowed, *LITELLM_CALL_SETTINGS) if name in turn})
+    judged.update({name: turn[name] for name in allowed if name in REASONING_PARAMETERS and name in turn})
+    removed = strip_sampling(judged, taking_turn_effort(deployment, judged), True)
+    judged.update({name: turn[name] for name in LITELLM_CALL_SETTINGS if name in turn})
     if unlisted:
         verbose_proxy_logger.warning(
             "CetiRun guard: removed %s from a turn of a Responses WebSocket for %s, whose reasoning_effort_levels "
@@ -2037,6 +2041,16 @@ def exercise_websocket_turns():
     def turn(defaults, frame):
         return streaming._with_request_defaults(SimpleNamespace(request_defaults=defaults), frame)
 
+    def dropping(defaults, frame):
+        # With drop_params for the process, which a turn of its own cannot set: LiteLLM drops the effort of a
+        # deployment that declares no level over HTTP, not on a turn.
+        previous = getattr(litellm, "drop_params", None)
+        litellm.drop_params = True
+        try:
+            return turn(defaults, frame)
+        finally:
+            litellm.drop_params = previous
+
     gpt55 = connection("openai/gpt-5.5", reasoning={"effort": "none"}, temperature=0)
     sampled = connection("openai/gpt-5.5", temperature=0)
     gpt4o = connection("openai/gpt-4o")
@@ -2044,6 +2058,10 @@ def exercise_websocket_turns():
     reasons = connection("openai/team/gpt-4o", {"supports_reasoning": True})
     unlisted = connection("openai/team/gpt-4o", {"supports_reasoning": True, "reasoning_effort_levels": []})
     empty = connection("openai/gpt-5", {"reasoning_effort_levels": []})
+    allowed = connection("openai/gpt-5.1", {"reasoning_effort_levels": []}, allowed_openai_params=["reasoning"],
+                         temperature=0)
+    allows_sampling = connection("openai/gpt-5.5", allowed_openai_params=["temperature"], temperature=0)
+    beyond = connection("openai/gpt-5.1", {"reasoning_effort_levels": ["low", "xhigh"]}, temperature=0)
     create = {"type": "response.create", "input": EXERCISE_MODEL}
     none, high = {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}
     nested = {"type": "response.create", "response": {"input": EXERCISE_MODEL}}
@@ -2053,7 +2071,10 @@ def exercise_websocket_turns():
     # level, or says that its model reasons, keeps it, although LiteLLM's mapper of the Responses API, which a turn does
     # not go through, judges its name as that of a model that does not reason; but not one that says so and declares no
     # level, in either form; and gpt-5, which reasons, loses the effort of a turn where it declares no level, and keeps
-    # the summary. Without the guard's defaults, LiteLLM would send each turn as it fills it in.
+    # the summary; gpt-5.1 that declares no level and allows reasoning keeps the effort, and loses the deployment's
+    # temperature beside it, in either form, as gpt-5.5 does where the deployment allows the temperature, and gpt-5.1
+    # beside xhigh, which it declares and the price table does not mark. Without the guard's defaults, LiteLLM would
+    # send each turn as it fills it in.
     return (turn(gpt55, {**create}) == {**create, **none, "temperature": 0}
             and turn(gpt55, {**create, **none, "temperature": 0.5}) == {**create, **none, "temperature": 0.5}
             and turn(sampled, {**create, **high}) == {**create, **high}
@@ -2064,7 +2085,13 @@ def exercise_websocket_turns():
             and turn(unlisted, {**nested, "response": {**nested["response"], **high}}) == nested
             and turn(empty, {**create, "reasoning": {"effort": "low", "summary": "auto"}})
             == {**create, "reasoning": {"summary": "auto"}}
-            and turn(empty, {**nested, "response": {**nested["response"], **high}}) == nested)
+            and turn(empty, {**nested, "response": {**nested["response"], **high}}) == nested
+            and dropping(allowed, {**create, **high}) == {**create, **high}
+            and turn(allowed, {**nested, "response": {**nested["response"], **high}})
+            == {**nested, "response": {**nested["response"], **high}}
+            and turn(allows_sampling, {**create, **high}) == {**create, **high}
+            and turn(beyond, {**create, "reasoning": {"effort": "xhigh"}})
+            == {**create, "reasoning": {"effort": "xhigh"}})
 
 
 def exercise_patches():
@@ -2858,6 +2885,24 @@ def declares_levels(deployment):
         return importlib.import_module(EFFORT_CAPABILITY_MODULE).deployment_reasoning_effort_levels(info) is not None
     except Exception:  # noqa: BLE001
         return False
+
+
+def taking_turn_effort(deployment, request_kwargs):
+    """The deployment for LiteLLM's rules of a turn of a native Responses WebSocket: one whose declared levels
+    (reasoning_effort_levels) also take the efforts that the turn sends, in a copy. LiteLLM rounds a call's effort to
+    the declaration over HTTP (resolve_deployment_reasoning_effort), and drops it there with drop_params, but sends a
+    turn as it is; its mapper then judges the turn's sampling parameters beside the effort that the provider gets,
+    which a declaration has it take also where the price table does not mark it. Without a declaration, LiteLLM leaves
+    an effort as it is; LiteLLM reads a declaration without a value that is not one of its levels."""
+    info = deployment.get("model_info") if isinstance(deployment, dict) else None
+    declared = info.get("reasoning_effort_levels") if isinstance(info, dict) else None
+    if not isinstance(declared, list) or not declares_levels(deployment):
+        return deployment
+    sent = [effort_level(request_kwargs.get(name)) for name in REASONING_PARAMETERS]
+    added = [level for level in sent if level is not None and level not in declared]
+    if not added:
+        return deployment
+    return {**deployment, "model_info": {**info, "reasoning_effort_levels": [*declared, *added]}}
 
 
 def strip_undeclared_effort(request_kwargs, deployment):

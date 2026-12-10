@@ -3309,9 +3309,66 @@ class GuardTest(unittest.TestCase):
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertNotIn("temperature", self.called({"temperature": 0}, gpt4o))
 
+    def test_a_responses_websocket_turn_has_its_sampling_judged_beside_the_reasoning_that_it_sends(self):
+        # Review 6263346919 of #729: gpt-5.1 that declares reasoning_effort_levels: [] and allows reasoning, with a
+        # default temperature of 0. A turn with high lost its effort first, so its sampling was judged without one, at
+        # gpt-5.1's default of none, which keeps 0; the allowance then put high back, and the provider got high beside
+        # temperature 0, which it refuses. The reasoning that the deployment allows now comes back first, and the
+        # sampling is judged beside the reasoning that the turn sends, as it is, flat or nested: LiteLLM rounds an
+        # effort to the declaration over HTTP, not on a turn.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        allowed = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        allowed["model_info"]["reasoning_effort_levels"] = []
+        allowed["litellm_params"].update(allowed_openai_params=["reasoning"], temperature=0)
+        _, defaults = self.opened_websocket(allowed, opened)
+        flat = {"type": "response.create", "input": "hi", "reasoning": {"effort": "high"}}
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        # Also with drop_params for the process, by which LiteLLM drops that effort over HTTP, not on a turn.
+        missing = object()
+        previous = getattr(self.module.litellm, "drop_params", missing)
+        self.addCleanup(lambda: delattr(self.module.litellm, "drop_params") if previous is missing
+                        else setattr(self.module.litellm, "drop_params", previous))
+        for drop in (False, True):
+            self.module.litellm.drop_params = drop
+            with self.subTest(drop_params=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertEqual(self.websocket_turn(defaults, flat), flat)
+                self.assertEqual(self.websocket_turn(defaults, nested), nested)
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn("removed temperature from a turn of a Responses WebSocket for gpt-5.1, which LiteLLM's "
+                          "mapper of the Responses API refuses while the model reasons.", logs.output[0])
+        self.module.litellm.drop_params = False
+        # Without the allowance, the turn loses the effort, and temperature 0 stays beside gpt-5.1's default of none.
+        plain = copy.deepcopy(allowed)
+        plain["litellm_params"].pop("allowed_openai_params")
+        _, defaults = self.opened_websocket(plain, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, flat),
+                             {"type": "response.create", "input": "hi", "temperature": 0})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("removed reasoning.effort from a turn", logs.output[0])
+        # A turn with an effort of none keeps temperature 0 beside it.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(self.opened_websocket(allowed, opened)[1],
+                                                 {**flat, "reasoning": {"effort": "none"}}),
+                             {**flat, "reasoning": {"effort": "none"}, "temperature": 0})
+        # A level that the deployment declares and the price table does not mark, as xhigh for gpt-5.1: LiteLLM's mapper
+        # takes it by the declaration, and judges the temperature beside it.
+        beyond = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        beyond["model_info"]["reasoning_effort_levels"] = ["low", "xhigh"]
+        beyond["litellm_params"]["temperature"] = 0
+        xhigh = {**flat, "reasoning": {"effort": "xhigh"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(self.opened_websocket(beyond, opened)[1], xhigh), xhigh)
+        self.assertIn("removed temperature from a turn", logs.output[0])
+        # The deployment's own declaration stays as it is.
+        self.assertEqual(allowed["model_info"]["reasoning_effort_levels"], [])
+        self.assertEqual(beyond["model_info"]["reasoning_effort_levels"], ["low", "xhigh"])
+
     def test_a_responses_websocket_turn_is_judged_as_litellm_sends_it(self):
         # LiteLLM sends a turn without its mapper: drop settings in a frame do not drop anything, and go on as they
-        # are; a parameter that the deployment allows stays, as LiteLLM's Responses API sends it with drop_params.
+        # are. Review 6263346919 of #729: an allowance of the deployment does not keep a sampling parameter that the
+        # model refuses beside the turn's reasoning, as the provider refuses it.
         self.with_litellms_rules()
         opened = self.with_responses_websocket()
         gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
@@ -3325,9 +3382,15 @@ class GuardTest(unittest.TestCase):
         allowed = copy.deepcopy(gpt55)
         allowed["litellm_params"]["allowed_openai_params"] = ["temperature"]
         _, defaults = self.opened_websocket(allowed, opened)
-        with self.assertNoLogs(LOGGER, "WARNING"):
+        with self.assertLogs(LOGGER, "WARNING") as logs:
             turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
                                                   "reasoning": {"effort": "high"}})
+        self.assertNotIn("temperature", turn)
+        self.assertIn("removed temperature from a turn", logs.output[0])
+        # Beside an effort of none, the model takes it.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "none"}})
         self.assertEqual(turn["temperature"], 0)
 
     def test_a_responses_websocket_turn_goes_as_it_is_when_the_guard_cannot_judge_it(self):
@@ -3517,6 +3580,46 @@ class GuardTest(unittest.TestCase):
                     self.assertIs(self.module.exercise_websocket_turns(), False)
             finally:
                 self.module.judged_turn = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Review 6263346919 of #729: nor one that judges a turn's sampling beside its reasoning as LiteLLM rounds it to
+        # the declaration over HTTP, or without the reasoning that the deployment allows.
+        as_sent, strip = self.module.taking_turn_effort, self.module.strip_sampling
+
+        def without_reasoning(request, deployment, responses=False):
+            refused = self.module.refused_sampling(
+                {key: value for key, value in request.items() if key != "reasoning"}, deployment, responses)
+            for name in refused:
+                request.pop(name, None)
+            return refused
+
+        for name, attribute, mutated in (
+                ("rounded", "taking_turn_effort", lambda deployment, request_kwargs: deployment),
+                ("without the allowed reasoning", "strip_sampling", without_reasoning),
+                # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                ("without the allowed reasoning in a nested turn", "strip_sampling",
+                 lambda request, deployment, responses=False: (strip if "type" in request else without_reasoning)(
+                     request, deployment, responses))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.taking_turn_effort, self.module.strip_sampling = as_sent, strip
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that puts back a sampling parameter that the deployment allows beside reasoning that refuses it.
+        judged = self.module.judged_turn
+
+        def put_back(turn, deployment, model, allowed):
+            kept = judged(turn, deployment, model, allowed)
+            kept.update({name: turn[name] for name in allowed if name in turn})
+            return kept
+
+        self.module.judged_turn = put_back
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.judged_turn = judged
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
