@@ -5421,7 +5421,10 @@ class GuardTest(unittest.TestCase):
         # one that it sends: that gpt-5.1 would lose temperature 0. Nor one that removes an effort of default only for
         # one kind of declaration, or before reasoning_effort goes into the reasoning object (review 6274290271 of #752:
         # the default of reasoning_effort then took the place of the default that the turn selects), or folds an object
-        # of reasoning_effort only into a turn's own reasoning object. Here every call of send_taken_effort is a turn's.
+        # of reasoning_effort only into a turn's own reasoning object. Nor one that lets the other fields of an object
+        # of reasoning_effort override the turn's own, leaves a scalar reasoning_effort beside a turn's own reasoning
+        # object without an effort, or takes the levels only from a declaration, not from LiteLLM's for the model's
+        # name (gpt-5 would keep none). Here every call of send_taken_effort is a turn's.
         judged_turn = self.module.judged_turn
 
         def dropping():
@@ -5467,6 +5470,14 @@ class GuardTest(unittest.TestCase):
                 kept["reasoning"] = {**sent, "effort": alias}
             return kept
 
+        def fields_of_reasoning_effort_first(request_kwargs):
+            value, own = request_kwargs.get("reasoning_effort"), request_kwargs.get("reasoning")
+            moved = folded(request_kwargs)
+            if isinstance(value, dict) and isinstance(own, dict):
+                request_kwargs["reasoning"] = {**request_kwargs["reasoning"],
+                                               **{name: item for name, item in value.items() if name != "effort"}}
+            return moved
+
         for name, attribute, mutated in (
                 ("the allowed reasoning put back as asked with drop_params", "judged_turn", put_back_with_drops),
                 ("an empty declaration's effort left to LiteLLM with drop_params", "send_taken_effort",
@@ -5485,7 +5496,19 @@ class GuardTest(unittest.TestCase):
                 ("an object of reasoning_effort folded only into a turn's own reasoning object", "fold_turn_effort",
                  lambda request_kwargs: False if (isinstance(request_kwargs.get("reasoning_effort"), dict)
                                                   and not isinstance(request_kwargs.get("reasoning"), dict))
-                 else folded(request_kwargs))):
+                 else folded(request_kwargs)),
+                ("the other fields of an object of reasoning_effort over the turn's own", "fold_turn_effort",
+                 fields_of_reasoning_effort_first),
+                ("a scalar reasoning_effort left beside a turn's own reasoning object without an effort",
+                 "fold_turn_effort",
+                 lambda request_kwargs: False if (isinstance(request_kwargs.get("reasoning_effort"), str)
+                                                  and isinstance(request_kwargs.get("reasoning"), dict)
+                                                  and "effort" not in request_kwargs["reasoning"])
+                 else folded(request_kwargs)),
+                ("the levels taken only from a declaration", "send_taken_effort",
+                 lambda request_kwargs, deployment, responses=False: ([], None)
+                 if self.module.deployment_declaration(deployment) is None
+                 else taken(request_kwargs, deployment, responses))):
             setattr(self.module, attribute, mutated)
             try:
                 with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
@@ -5494,7 +5517,8 @@ class GuardTest(unittest.TestCase):
                 self.module.judged_turn, self.module.send_taken_effort = judged_turn, taken
                 self.module.strip_default_effort, self.module.fold_turn_effort = defaulted, folded
         self.assertIs(self.module.exercise_websocket_turns(), True)
-        # Nor one that puts back a sampling parameter that the deployment allows beside reasoning that refuses it.
+        # Nor one that puts back a sampling parameter that the deployment allows beside reasoning that refuses it, also
+        # where it puts back no reasoning that the deployment allows.
         judged = self.module.judged_turn
 
         def put_back(turn, deployment, model, allowed):
@@ -5502,12 +5526,19 @@ class GuardTest(unittest.TestCase):
             kept.update({name: turn[name] for name in allowed if name in turn})
             return kept
 
-        self.module.judged_turn = put_back
-        try:
-            with self.assertLogs(LOGGER, "WARNING"):
-                self.assertIs(self.module.exercise_websocket_turns(), False)
-        finally:
-            self.module.judged_turn = judged
+        def sampling_put_back(turn, deployment, model, allowed):
+            kept = judged(turn, deployment, model, allowed)
+            kept.update({name: turn[name] for name in allowed
+                         if name in turn and name not in self.module.REASONING_PARAMETERS})
+            return kept
+
+        for name, mutated in (("every allowed parameter", put_back), ("the allowed sampling", sampling_put_back)):
+            self.module.judged_turn = mutated
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn = judged
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one whose opening has no plain function under its decorator.
         opening = main._aresponses_websocket
@@ -7486,11 +7517,20 @@ class GuardTest(unittest.TestCase):
         finally:
             self.module.chat_extra_body = extra_body
         self.assertIs(self.module.exercise_reasoning_rules(), True)
-        self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params",
-                                  lambda optional_params, passed_params, custom_llm_provider, openai_params,
-                                  additional_drop_params=None: {**optional_params,
-                                                                "extra_body": dict(passed_params.get("extra_body") or {})})
-        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor a LiteLLM whose builder drops nothing from extra_body, or one that packs a call's summary into it and
+        # drops it whole but leaves there each bare name that additional_drop_params list, which the guard's
+        # chat_extra_body leaves out as LiteLLM 1.110.1 does.
+        for name, builder in (
+                ("drops nothing", lambda optional_params, passed_params, custom_llm_provider, openai_params,
+                 additional_drop_params=None: {**optional_params,
+                                               "extra_body": dict(passed_params.get("extra_body") or {})}),
+                ("leaves the bare names", lambda optional_params, passed_params, custom_llm_provider, openai_params,
+                 additional_drop_params=None: add_provider_specific_params_to_optional_params(
+                     optional_params, passed_params, custom_llm_provider, openai_params,
+                     [drop for drop in additional_drop_params or () if drop == "extra_body"]))):
+            self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params", builder)
+            with self.subTest(name):
+                self.assertIs(self.module.exercise_reasoning_rules(), False)
         # Review 6266566001 of #752: nor one that reads a call's summary at its top where LiteLLM packs it into
         # extra_body before the drops, or a LiteLLM that does not pack it there.
         self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params",
