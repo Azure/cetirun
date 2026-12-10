@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
@@ -706,13 +707,40 @@ func removeUnsettledObject(info *resource.Info, namespace, name string) error {
 }
 
 type releaseWriteState struct {
-	mu                sync.Mutex
-	seen              atomic.Int64
-	completedRevision int
+	mu sync.Mutex
+	// created is the revision that the current write created.
+	created atomic.Pointer[revisionIdentity]
+	// completed is the revision that this process completed last: one that a
+	// write of this process created, or that a check found finished.
+	completed revisionIdentity
 	// cfg reads the release Secrets of a write that records its completion
 	// receipt.
 	cfg    *action.Configuration
 	writer WriterIdentity
+}
+
+// revisionIdentity names one revision of one release: its number, and the
+// times of the first deployment of its release and of its own creation, which
+// Helm records in the revision and keeps when it updates its status. A release
+// that is deleted and installed again under its name numbers its revisions
+// from one again, with another first deployment.
+type revisionIdentity struct {
+	version        int
+	first, created time.Time
+}
+
+func revisionIdentityOf(rel *release.Release) revisionIdentity {
+	if rel == nil || rel.Info == nil {
+		return revisionIdentity{}
+	}
+	return revisionIdentity{version: rel.Version, first: rel.Info.FirstDeployed.Time, created: rel.Info.LastDeployed.Time}
+}
+
+// names reports whether the identity names the given revision. Helm records
+// both times in every revision that it writes.
+func (id revisionIdentity) names(rel *release.Release) bool {
+	other := revisionIdentityOf(rel)
+	return id.version > 0 && id.version == other.version && id.first.Equal(other.first) && id.created.Equal(other.created)
 }
 
 func (c *Client) releaseWrite(namespace, name string) *releaseWriteState {
@@ -733,20 +761,20 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 	if !state.mu.TryLock() {
 		return nil, nil, fmt.Errorf("a Helm writer for this release is still active")
 	}
-	state.seen.Store(0)
+	state.created.Store(nil)
 	state.cfg = nil
 	state.writer = c.writer
 	return state, func() error {
 		defer state.mu.Unlock()
-		revision := int(state.seen.Load())
-		if revision == 0 {
+		created := state.created.Load()
+		if created == nil {
 			return nil
 		}
-		state.completedRevision = revision
+		state.completed = *created
 		if state.cfg == nil {
 			return nil
 		}
-		return c.recordCompletion(state.cfg, namespace, name, revision)
+		return c.recordCompletion(state.cfg, namespace, name, created.version)
 	}, nil
 }
 
@@ -829,21 +857,23 @@ func (c *Client) maintenanceQuiescent(ctx context.Context, namespace, name strin
 // or ended. The caller holds the writer lock of the release in this process.
 // Evidence on the current revision itself, its completion receipt or a
 // terminal status, counts before the revision that this process completed
-// last: another Operator Pod can complete a later revision.
+// last: another Operator Pod can complete a later revision. That remembered
+// revision counts only for the very revision, not for another one of its
+// number, for example of a release that was deleted and installed again.
 func (c *Client) writerQuiescent(ctx context.Context, state *releaseWriteState, current *release.Release) error {
 	if c.writerEnded(ctx, current) {
-		state.completedRevision = current.Version
+		state.completed = revisionIdentityOf(current)
 		return nil
 	}
 	terminal := current.Info != nil && (current.Info.Status == release.StatusDeployed || current.Info.Status == release.StatusFailed)
 	if terminal || current.Labels[completedRevisionLabel] == strconv.Itoa(current.Version) {
-		state.completedRevision = current.Version
+		state.completed = revisionIdentityOf(current)
 		return nil
 	}
-	if state.completedRevision < 1 {
+	if state.completed.version < 1 {
 		return fmt.Errorf("the current revision has no confirmed completed writer")
 	}
-	if current.Version != state.completedRevision {
+	if !state.completed.names(current) {
 		return fmt.Errorf("the Helm revision changed after its writer completed")
 	}
 	return nil
@@ -936,6 +966,7 @@ func (d *releaseWriteDriver) Create(key string, rel *release.Release) error {
 	if err := d.Driver.Create(key, rel); err != nil {
 		return err
 	}
-	d.state.seen.Store(int64(rel.Version))
+	created := revisionIdentityOf(rel)
+	d.state.created.Store(&created)
 	return nil
 }

@@ -801,6 +801,12 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		if err != nil || !stopped {
 			return notHeld("MaintenanceWriterUnconfirmed", err)
 		}
+		// The restoration, and the repair of the held revision, require every
+		// Job of the namespace to have ended, also a suspended one that never
+		// started, which the check above lets pass.
+		if stopped, err = maintenanceComputeStopped(ctx, r.customReader(), target.Namespace.Name); err != nil || !stopped {
+			return notHeld("MaintenanceWriterUnconfirmed", err)
+		}
 		if reason, err := r.maintenanceRestorationPlan(ctx, current, record, rel); err != nil {
 			return notHeld(reason, err)
 		}
@@ -1677,27 +1683,32 @@ func (r *AgentReconciler) maintenanceObjectApplied(ctx context.Context, want *un
 	if !identityMatches(ref.ObjectIdentity, actual) {
 		return false, fmt.Errorf("Helm maintenance object identity changed during readback")
 	}
-	// Compare declarative fields, allowing API defaults. Server status and
-	// unrelated metadata remain owned by their existing writers.
+	return maintenanceObjectMatches(want, actual), nil
+}
+
+// maintenanceObjectMatches compares the declarative fields of a normalized
+// object of a release with a live or admitted object, allowing API defaults.
+// Server status and unrelated metadata remain owned by their existing writers.
+func maintenanceObjectMatches(want, actual *unstructured.Unstructured) bool {
 	for key, value := range want.Object {
 		if key == "metadata" || key == "status" || key == "apiVersion" || key == "kind" {
 			continue
 		}
 		if !equality.Semantic.DeepDerivative(value, actual.Object[key]) {
-			return false, nil
+			return false
 		}
 	}
 	for key, value := range want.GetLabels() {
 		if actual.GetLabels()[key] != value {
-			return false, nil
+			return false
 		}
 	}
 	for key, value := range want.GetAnnotations() {
 		if actual.GetAnnotations()[key] != value {
-			return false, nil
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 // maintenanceLiveObjects checks before Held that the restoration can bring the
@@ -1801,7 +1812,7 @@ func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, o
 			return refused(strings.Join(path, "."))
 		}
 	}
-	return r.maintenanceDryRun(ctx, original, want, live)
+	return r.maintenanceDryRun(ctx, original, want, &unstructured.Unstructured{Object: planned}, live)
 }
 
 // maintenanceDryRun sends the patch that the update of Helm sends for an
@@ -1810,9 +1821,14 @@ func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, o
 // the object that the patch leaves, with the fields that only the live object
 // has, as it will check the write of the restoration: for example two ports of
 // a Service with one name, after a merge of the ports by number, or two
-// handlers of a probe. The dry run writes nothing. A cluster whose admission
-// cannot run a dry run keeps only the checks above.
-func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, planned, live *unstructured.Unstructured) error {
+// handlers of a probe. Admission can also change that object, for example a
+// policy that sets the pull policy of every image, and the readback of the
+// restoration would then wait for fields that the cluster never keeps, so the
+// object of the dry run must match the release as the readback compares it.
+// normalized is the planned object in the form that the readback compares.
+// The dry run writes nothing. A cluster whose admission cannot run a dry run
+// keeps only the checks above.
+func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, planned, normalized, live *unstructured.Unstructured) error {
 	gvk := planned.GroupVersionKind()
 	typed, err := r.Scheme.New(gvk)
 	if err != nil {
@@ -1856,15 +1872,19 @@ func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, plann
 	if patch, err = json.Marshal(fields); err != nil {
 		return err
 	}
-	err = r.Patch(ctx, live.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, patch), client.DryRunAll)
+	admitted := live.DeepCopy()
+	err = r.Patch(ctx, admitted, client.RawPatch(types.StrategicMergePatchType, patch), client.DryRunAll)
 	switch {
 	case err == nil:
-		return nil
 	case apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "does not support dry run"):
 		return nil
 	default:
 		return fmt.Errorf("the write of the restoration to the live %s %s failed its dry run: %w", gvk.Kind, planned.GetName(), err)
 	}
+	if !maintenanceObjectMatches(normalized, admitted) {
+		return fmt.Errorf("the cluster changes the write of the restoration to the live %s %s, so its readback could not finish", gvk.Kind, planned.GetName())
+	}
+	return nil
 }
 
 // maintenanceConfigMapWritable checks the ConfigMap that the update of Helm

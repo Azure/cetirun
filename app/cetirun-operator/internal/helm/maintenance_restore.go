@@ -59,6 +59,9 @@ func (m *maintenanceMode) inspectRestoration(client kube.Interface, manifest str
 			if !maintenanceRestorable(info) {
 				return configurationError(fmt.Errorf("maintenance cannot restore missing %s", obj.GetKind()))
 			}
+			if err := m.createAdmitted(info, expected); err != nil {
+				return err
+			}
 			continue
 		}
 		if err != nil {
@@ -68,6 +71,39 @@ func (m *maintenanceMode) inspectRestoration(client kube.Interface, manifest str
 		if err != nil || metadata.GetUID() == "" || metadata.GetName() != info.Name || metadata.GetNamespace() != info.Namespace || metadata.GetDeletionTimestamp() != nil {
 			return configurationError(fmt.Errorf("maintenance object identity is missing or terminating"))
 		}
+	}
+	return nil
+}
+
+// createAdmitted sends the create of a missing object, which the update of
+// Helm makes only after it recorded the next revision, as a dry run first,
+// with the ownership that Helm gives the object. A refusal, for example of a
+// quota without room, then comes before the attempt writes anything, so the
+// handoff can try it again. The preflight before Held skips it: the startup
+// block admits the creates of a restoration only once the handoff records it.
+func (m *maintenanceMode) createAdmitted(info *resource.Info, expected *unstructured.Unstructured) error {
+	if m.preflight {
+		return nil
+	}
+	object := expected.DeepCopy()
+	labels, annotations := object.GetLabels(), object.GetAnnotations()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	labels["app.kubernetes.io/managed-by"] = "Helm"
+	annotations["meta.helm.sh/release-name"], annotations["meta.helm.sh/release-namespace"] = m.name, m.namespace
+	object.SetLabels(labels)
+	object.SetAnnotations(annotations)
+	if _, err := resource.NewHelper(info.Client, info.Mapping).DryRun(true).Create(info.Namespace, true, object); err != nil {
+		if apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "does not support dry run") {
+			// Admission that cannot run a dry run leaves the check to the
+			// create itself, as before.
+			return nil
+		}
+		return fmt.Errorf("Kubernetes refuses the create of the missing %s %s: %w", object.GetKind(), object.GetName(), err)
 	}
 	return nil
 }

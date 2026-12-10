@@ -36,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1243,30 +1242,18 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 	// as a dry run first. This test double of the API server refuses what
 	// Kubernetes refuses in the objects that the update leaves here: one name
 	// for two ports of a Service, and two handlers of a probe.
-	validation := func(f *maintenanceFixture) func(client.Object, client.Patch) error {
-		return func(object client.Object, patch client.Patch) error {
-			live, ok := object.(*unstructured.Unstructured)
+	validation := func(f *maintenanceFixture) func(client.Object) error {
+		return func(object client.Object) error {
+			admitted, ok := object.(*unstructured.Unstructured)
 			if !ok {
 				return nil
 			}
-			typed, err := f.r.Runtime.Scheme.New(live.GroupVersionKind())
-			if err != nil {
-				return err
-			}
-			data, err := patch.Data(object)
-			if err != nil {
-				return err
-			}
-			current, err := live.MarshalJSON()
-			if err != nil {
-				return err
-			}
-			merged, err := strategicpatch.StrategicMergePatch(current, data, typed)
+			merged, err := admitted.MarshalJSON()
 			if err != nil {
 				return err
 			}
 			var problems field.ErrorList
-			switch live.GetKind() {
+			switch admitted.GetKind() {
 			case "Service":
 				service := &corev1.Service{}
 				if err := json.Unmarshal(merged, service); err != nil {
@@ -1297,7 +1284,7 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 				}
 			}
 			if len(problems) > 0 {
-				return apierrors.NewInvalid(live.GroupVersionKind().GroupKind(), live.GetName(), problems)
+				return apierrors.NewInvalid(admitted.GroupVersionKind().GroupKind(), admitted.GetName(), problems)
 			}
 			return nil
 		}
@@ -1415,7 +1402,7 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)
 		f.h.current.Info.Status = release.StatusPendingUpgrade
 		dryRuns := 0
-		f.dryRun = func(client.Object, client.Patch) error {
+		f.dryRun = func(client.Object) error {
 			dryRuns++
 			return apierrors.NewBadRequest(`admission webhook "policy.example.com" does not support dry run`)
 		}
@@ -1424,6 +1411,77 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		if dryRuns == 0 {
 			t.Fatal("the restoration sent no dry run")
 		}
+	})
+	// The live pull policy of the runtime differs, so the restoration sets the
+	// planned one. Admission can change that write again, here a policy that
+	// sets the pull policy of every image: the readback of the restoration
+	// would then wait for the planned policy.
+	pullPolicy := func(t *testing.T, workload map[string]any, policy string) {
+		t.Helper()
+		containers, _, _ := unstructured.NestedSlice(workload, "spec", "template", "spec", "containers")
+		if len(containers) == 0 {
+			t.Fatal("the runtime fixture has no container")
+		}
+		for i := range containers {
+			containers[i].(map[string]any)["imagePullPolicy"] = policy
+		}
+		if err := unstructured.SetNestedSlice(workload, containers, "spec", "template", "spec", "containers"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		changes bool
+	}{
+		{"a write that admission keeps", false},
+		{"a write that admission changes", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.h.current.Info.Status = release.StatusPendingUpgrade
+			set := boundObject(f, "StatefulSet")
+			pullPolicy(t, set.Object, string(corev1.PullNever))
+			if err := f.kube.Update(f.ctx, set); err != nil {
+				t.Fatal(err)
+			}
+			dryRuns := 0
+			f.dryRun = func(object client.Object) error {
+				if admitted, ok := object.(*unstructured.Unstructured); ok && admitted.GetKind() == "StatefulSet" {
+					dryRuns++
+					if test.changes {
+						pullPolicy(t, admitted.Object, string(corev1.PullNever))
+					}
+				}
+				return nil
+			}
+			if test.changes {
+				f.requireGrantRefused("MaintenanceRestorationIncompatible")
+			} else {
+				f.reach(api.HelmMaintenancePhaseHeld)
+			}
+			if dryRuns == 0 {
+				t.Fatal("the restoration sent no dry run of the StatefulSet")
+			}
+		})
+	}
+	// The restoration, and the repair of the held revision, require every Job
+	// of the namespace to have ended, also one that is suspended.
+	t.Run("a suspended Job that never started", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.h.current.Info.Status = release.StatusPendingUpgrade
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "suspended", Namespace: f.target.Namespace.Name},
+			Spec: batchv1.JobSpec{Suspend: ptr.To(true), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever,
+				Containers: []corev1.Container{{Name: "job", Image: "example.com/job:1"}}}}}}
+		f.seed(job)
+		f.requireGrantRefused("MaintenanceWriterUnconfirmed")
+		if err := f.kube.Get(f.ctx, client.ObjectKeyFromObject(job), job); err != nil {
+			t.Fatal(err)
+		}
+		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		if err := f.kube.Status().Update(f.ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		f.reach(api.HelmMaintenancePhaseHeld)
 	})
 	t.Run("live Service name of the StatefulSet", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)

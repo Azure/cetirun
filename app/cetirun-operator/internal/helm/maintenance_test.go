@@ -145,6 +145,17 @@ func maintenanceApply(ctx context.Context, p *PreparedRelease, cfg *action.Confi
 
 func allowMaintenance(context.Context) error { return nil }
 
+// maintenanceFirstRevision is the identity of the first revision of the
+// fixture, as a write of this process that created it would remember it.
+func maintenanceFirstRevision(t *testing.T, cfg *action.Configuration) revisionIdentity {
+	t.Helper()
+	first, err := cfg.Releases.Get(maintenanceReleaseName, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return revisionIdentityOf(first)
+}
+
 func maintenanceSeedHistory(t *testing.T, cfg *action.Configuration, count int) {
 	t.Helper()
 	first, err := cfg.Releases.Last(maintenanceReleaseName)
@@ -1153,6 +1164,111 @@ spec:
 	}
 }
 
+// historyHook runs a write of another Operator Pod once, right after the given
+// read of the full history of the release.
+type historyHook struct {
+	driver.Driver
+	reads, after int
+	run          func()
+}
+
+func (d *historyHook) Query(labels map[string]string) ([]*release.Release, error) {
+	found, err := d.Driver.Query(labels)
+	if len(labels) == 2 && labels["name"] != "" && labels["owner"] == "helm" {
+		if d.reads++; d.reads == d.after && d.run != nil {
+			d.run()
+		}
+	}
+	return found, err
+}
+
+// The ordinary upgrade reads the history to find an abandoned revision, and
+// again to decide on its settlement. Another Operator Pod writes between these
+// reads: it recovers the abandoned revision and deploys the next one with the
+// same intent, or it deploys a newer intent of the Agent. This Pod writes
+// nothing from a decision on an older revision or from its older intent, and
+// the next pass decides again.
+func TestOrdinaryUpgradeDecidesOnOneRevision(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		abandoned bool
+	}{
+		{"an abandoned revision that another Pod recovered", true},
+		{"a newer intent that another Pod deployed", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, _ := maintenanceFixture(t, false)
+			deployed, err := cfg.Releases.Last(maintenanceReleaseName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			latest := deployed.Version
+			if test.abandoned {
+				pending := sandboxReleaseCopy(deployed)
+				pending.Version, pending.Info.Status, pending.Labels = 2, release.StatusPendingUpgrade, writerLabels(otherWriter, 2)
+				if err := cfg.Releases.Create(pending); err != nil {
+					t.Fatal(err)
+				}
+				latest = 2
+			}
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(nil, apierrors.NewNotFound(corev1.Resource("pods"), otherWriter.Name)))
+			claimableRevisions(t, c, cfg)
+			other := storage.Init(cfg.Releases.Driver)
+			changed := false
+			p.GuardSettlement(func(context.Context) error {
+				if changed {
+					return errors.New("synthetic newer intent of the Agent")
+				}
+				return nil
+			})
+			const recovered = "recovered by another Operator Pod"
+			// The reads: whether the release exists, the search for an
+			// abandoned revision, and the decision.
+			cfg.Releases = storage.Init(&historyHook{Driver: cfg.Releases.Driver, after: 2, run: func() {
+				if test.abandoned {
+					abandoned, err := other.Get(maintenanceReleaseName, 2)
+					if err != nil {
+						t.Fatal(err)
+					}
+					failed := sandboxReleaseCopy(abandoned)
+					failed.Info.Status, failed.Info.Description = release.StatusFailed, recovered
+					if err := other.Update(failed); err != nil {
+						t.Fatal(err)
+					}
+				}
+				superseded := sandboxReleaseCopy(deployed)
+				superseded.Info.Status = release.StatusSuperseded
+				if err := other.Update(superseded); err != nil {
+					t.Fatal(err)
+				}
+				next := sandboxReleaseCopy(deployed)
+				next.Version, next.Info.Status, next.Labels = latest+1, release.StatusDeployed, writerLabels(otherWriter, latest+1)
+				if err := other.Create(next); err != nil {
+					t.Fatal(err)
+				}
+				// The recovery redeploys the same intent; a newer one comes
+				// from a change of the Agent.
+				changed = !test.abandoned
+			}})
+			err = c.installOrUpgrade(maintenanceNamespace, maintenanceReleaseName, p, func(string) (*action.Configuration, error) { return cfg, nil })
+			history, historyErr := other.History(maintenanceReleaseName)
+			if historyErr != nil {
+				t.Fatal(historyErr)
+			}
+			if err == nil || len(history) != latest+1 || len(kube.writes) != 0 {
+				t.Fatalf("the upgrade wrote from a decision on an older revision: %v, %d revisions, %d object writes", err, len(history), len(kube.writes))
+			}
+			if test.abandoned {
+				abandoned, err := other.Get(maintenanceReleaseName, 2)
+				if err != nil || abandoned.Info.Description != recovered {
+					t.Fatalf("the upgrade marked a revision failed that another Pod had recovered: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // A failed first install listed the Copilot proxy, which another release has
 // replaced since. Without a deployed revision, Helm compares that install with
 // the new revision and would delete the replacement by its name.
@@ -1826,6 +1942,84 @@ func TestMaintenanceHistoryRoomMatchesTheReapply(t *testing.T) {
 	}
 }
 
+// After Held, Kubernetes refuses a write of the restoration, for example
+// because a quota of the namespace has no room. A refusal of the revision, the
+// first write of the attempt, or of the dry run of a create that the
+// restoration makes after it, leaves the attempt unsubmitted, so the handoff
+// tries it again once the quota has room. A failure without an answer of the
+// API server may have stored the revision and keeps the attempt.
+func TestMaintenanceRetriesAWriteThatKubernetesRefused(t *testing.T) {
+	quota := apierrors.NewForbidden(corev1.Resource("secrets"), "sh.helm.release.v1.cetirun-example.v2", errors.New("exceeded quota"))
+	t.Run("the revision, refused by a quota", func(t *testing.T) {
+		p, cfg, kube, store := maintenanceFixture(t, false)
+		store.createError = quota
+		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); !errors.Is(err, ErrMaintenanceNotSubmitted) || len(kube.writes) != 0 {
+			t.Fatalf("a refused revision counted as submitted: %v, %d object writes", err, len(kube.writes))
+		}
+		store.createError = nil
+		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil {
+			t.Fatal(err)
+		}
+		if latest, err := cfg.Releases.Last(maintenanceReleaseName); err != nil || latest.Version != 2 || latest.Info.Status != release.StatusDeployed {
+			t.Fatal("the attempt after the refusal did not restore the release", err)
+		}
+	})
+	t.Run("the revision, without an answer", func(t *testing.T) {
+		p, cfg, _, store := maintenanceFixture(t, false)
+		store.createError = errors.New("synthetic lost reply")
+		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err == nil || errors.Is(err, ErrMaintenanceNotSubmitted) {
+			t.Fatalf("a revision without an answer counted as unsubmitted: %v", err)
+		}
+	})
+	// An interrupted install did not create the runtime ConfigMap.
+	missing := func(t *testing.T, kube *sandboxActionKube) string {
+		t.Helper()
+		config := &unstructured.Unstructured{}
+		config.SetAPIVersion("v1")
+		config.SetKind("ConfigMap")
+		config.SetName("runtime-config")
+		config.SetNamespace(maintenanceNamespace)
+		path := sandboxTestPath(config)
+		if kube.objects[path] == nil {
+			t.Fatal("the fixture has no runtime ConfigMap")
+		}
+		delete(kube.objects, path)
+		return path
+	}
+	t.Run("a missing object, refused by a quota", func(t *testing.T) {
+		p, cfg, kube, store := maintenanceFixture(t, false)
+		path := missing(t, kube)
+		kube.dryRunRefusal = &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: metav1.StatusFailure,
+			Code: http.StatusForbidden, Reason: metav1.StatusReasonForbidden, Message: `configmaps "runtime-config" is forbidden: exceeded quota`}
+		// The preflight before Held sends no create.
+		if _, _, err := maintenancePreflight(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1,
+			func(context.Context, string) (*action.Configuration, error) { return cfg, nil }); err != nil || len(kube.dryRunCreates) != 0 {
+			t.Fatalf("the preflight sent a create: %v, %v", err, kube.dryRunCreates)
+		}
+		err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance)
+		if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(kube.writes) != 0 || !slices.Equal(kube.dryRunCreates, []string{path}) {
+			t.Fatalf("a refused create counted as submitted: %v, %d revision writes, %d object writes, dry runs %v",
+				err, store.writes, len(kube.writes), kube.dryRunCreates)
+		}
+		kube.dryRunRefusal = nil
+		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil {
+			t.Fatal(err)
+		}
+		if kube.objects[path] == nil {
+			t.Fatal("the attempt after the refusal did not create the missing ConfigMap")
+		}
+	})
+	t.Run("a missing object, and admission that cannot run a dry run", func(t *testing.T) {
+		p, cfg, kube, _ := maintenanceFixture(t, false)
+		path := missing(t, kube)
+		kube.dryRunRefusal = &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: metav1.StatusFailure,
+			Code: http.StatusBadRequest, Reason: metav1.StatusReasonBadRequest, Message: `admission webhook "policy.example.com" does not support dry run`}
+		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil || kube.objects[path] == nil {
+			t.Fatalf("the restoration did not create the missing ConfigMap without its dry run: %v", err)
+		}
+	})
+}
+
 func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
 	configure := func(cfg *action.Configuration) func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
 		return func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
@@ -1842,7 +2036,7 @@ func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
 		p, cfg, _, _ := maintenanceFixture(t, true)
 		c := &Client{}
 		// An earlier write of this process completed the first revision.
-		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completedRevision = 1
+		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completed = maintenanceFirstRevision(t, cfg)
 		if err := c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, allowMaintenance, configure(cfg)); err != nil {
 			t.Fatal(err)
 		}
@@ -1857,7 +2051,7 @@ func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
 	t.Run("revision without a recorded result", func(t *testing.T) {
 		p, cfg, _, store := maintenanceFixture(t, true)
 		c := &Client{}
-		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completedRevision = 1
+		c.releaseWrite(maintenanceNamespace, maintenanceReleaseName).completed = maintenanceFirstRevision(t, cfg)
 		failure, calls := errors.New("synthetic withdrawn maintenance authority"), 0
 		err := c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, func(context.Context) error {
 			calls++

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,6 +92,14 @@ func (k *restorationSDKKube) request(request *http.Request) (*http.Response, err
 		}
 		if k.objects[sandboxTestPath(obj)] != nil {
 			return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonAlreadyExists)
+		}
+		if request.URL.Query().Get("dryRun") == metav1.DryRunAll {
+			// A dry run stores nothing.
+			k.dryRunCreates = append(k.dryRunCreates, sandboxTestPath(obj))
+			if k.dryRunRefusal != nil {
+				return sandboxSDKResponse(int(k.dryRunRefusal.Code), k.dryRunRefusal)
+			}
+			return sandboxSDKResponse(http.StatusCreated, obj)
 		}
 		written, err := k.writeObject(obj)
 		if err != nil {
@@ -178,6 +187,10 @@ func TestMaintenanceRestoresOnlyMissingOriginalRuntimeObjects(t *testing.T) {
 			}
 			if len(k.created) != 1 || k.created[0] != kind+"/"+removed.GetName() || len(k.missing) == 0 {
 				t.Fatalf("missing object did not take the SDK creation path: %v", k.created)
+			}
+			// Its create went as a dry run first, before the attempt wrote anything.
+			if !slices.Equal(k.dryRunCreates, []string{sandboxTestPath(removed)}) {
+				t.Fatalf("the restoration did not send the create of the missing object as a dry run first: %v", k.dryRunCreates)
 			}
 			restored := k.objects[sandboxTestPath(removed)]
 			if restored == nil || restored.GetUID() == removed.GetUID() {

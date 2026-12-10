@@ -24,6 +24,7 @@ import (
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -337,7 +338,7 @@ func maintenancePreflight(ctx context.Context, namespace, name string, prepared 
 	planned := heldRevisionView(cfg, heldRevision)
 	copy := *prepared
 	mode := &maintenanceMode{ctx: ctx, guard: func(context.Context) error { return nil }, source: prepared, input: prepared.inputDigest(),
-		namespace: namespace, name: name, revision: heldRevision}
+		namespace: namespace, name: name, revision: heldRevision, preflight: true}
 	if _, err := mode.prepare(planned, &copy); err != nil {
 		return "", "", err
 	}
@@ -427,14 +428,16 @@ type maintenanceMode struct {
 	source                 *PreparedRelease
 	input, namespace, name string
 	revision               int
-	latest, base           *release.Release
-	objects                map[string]*unstructured.Unstructured
-	mutable                map[string]bool
-	hooks                  []*release.Hook
-	manifest               string
-	mu                     sync.Mutex
-	err                    error
-	writeAttempted         bool
+	// preflight plans the restoration before Held, which writes nothing.
+	preflight      bool
+	latest, base   *release.Release
+	objects        map[string]*unstructured.Unstructured
+	mutable        map[string]bool
+	hooks          []*release.Hook
+	manifest       string
+	mu             sync.Mutex
+	err            error
+	writeAttempted bool
 }
 
 func (m *maintenanceMode) result(err error) error {
@@ -458,6 +461,29 @@ func (m *maintenanceMode) startWrite() error {
 	}
 	m.writeAttempted = true
 	return nil
+}
+
+func (m *maintenanceMode) attempted() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.writeAttempted
+}
+
+// unsubmit takes back the first write of the attempt, which the API server
+// refused without storing anything.
+func (m *maintenanceMode) unsubmit() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writeAttempted = false
+}
+
+// maintenanceRefused reports a refusal of the API server, which stored
+// nothing: for example a quota without room, admission, or validation. A
+// failure without such an answer, for example a timeout, may have stored the
+// write.
+func maintenanceRefused(err error) bool {
+	return err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) ||
+		apierrors.IsRequestEntityTooLargeError(err))
 }
 
 func (m *maintenanceMode) failure() error {
@@ -837,10 +863,18 @@ func (d *maintenanceDriver) Create(key string, rel *release.Release) error {
 	if len(history) == 0 || !sameJSON(history[0], d.mode.latest) || rel.Name != d.mode.name || rel.Namespace != d.mode.namespace || rel.Version != d.mode.revision+1 {
 		return d.mode.stop(ErrMaintenanceConflict)
 	}
+	first := !d.mode.attempted()
 	if err := d.mode.startWrite(); err != nil {
 		return err
 	}
-	return d.mode.stop(d.Driver.Create(key, rel))
+	err = d.Driver.Create(key, rel)
+	if first && maintenanceRefused(err) {
+		// The upgrade writes no object before its revision, and the API server
+		// stored nothing: the attempt submitted nothing, and the handoff can
+		// try it again, for example once a quota has room.
+		d.mode.unsubmit()
+	}
+	return d.mode.stop(err)
 }
 
 func (d *maintenanceDriver) Update(key string, rel *release.Release) error {

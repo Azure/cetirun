@@ -174,6 +174,11 @@ type sandboxActionKube struct {
 	deletes     int
 	removed     []string
 	deleteError error
+	// dryRunCreates keeps the paths of the creates sent as a dry run;
+	// dryRunRefusal, if set, answers them, for example as a quota without
+	// room does.
+	dryRunCreates []string
+	dryRunRefusal *metav1.Status
 	// helmDeleteFails makes the deletions of Update fail, which Helm only
 	// logs.
 	helmDeleteFails bool
@@ -314,6 +319,25 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					delete(k.objects, request.URL.Path)
 					k.removed = append(k.removed, request.URL.Path)
 					return sandboxSDKResponse(http.StatusOK, current)
+				}
+				if request.Method == http.MethodPost && request.URL.Query().Get("dryRun") == metav1.DryRunAll {
+					raw, err := io.ReadAll(request.Body)
+					if err != nil {
+						return nil, err
+					}
+					created := &unstructured.Unstructured{}
+					if err := created.UnmarshalJSON(raw); err != nil {
+						return nil, err
+					}
+					path := sandboxTestPath(created)
+					k.dryRunCreates = append(k.dryRunCreates, path)
+					if k.dryRunRefusal != nil {
+						return sandboxSDKResponse(int(k.dryRunRefusal.Code), k.dryRunRefusal)
+					}
+					if k.objects[path] != nil {
+						return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonAlreadyExists)
+					}
+					return sandboxSDKResponse(http.StatusCreated, created)
 				}
 				if request.Method != http.MethodGet {
 					return nil, fmt.Errorf("unexpected fake API request %s", request.Method)

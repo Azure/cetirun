@@ -178,7 +178,7 @@ func TestMaintenanceQuiescenceAcceptsTheReceiptOfALaterRevision(t *testing.T) {
 			c := &Client{}
 			c.SetWriter(testWriter, writerPods(runningWriter(), nil))
 			heldRevisionSecret(c, current)
-			c.releaseWrite("test", "example").completedRevision = 7
+			c.releaseWrite("test", "example").completed = rememberedRevision(7)
 			if err := c.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
 				t.Fatalf("the receipt of a later revision did not count: %v", err)
 			}
@@ -256,6 +256,47 @@ func writerPods(pod *corev1.Pod, err error) func(context.Context, string, string
 			return nil, fmt.Errorf("unexpected Pod read %s/%s", namespace, name)
 		}
 		return pod, err
+	}
+}
+
+// rememberedRevision is the identity of a revision that this process completed
+// earlier.
+func rememberedRevision(version int) revisionIdentity {
+	installed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return revisionIdentity{version: version, first: installed, created: installed.Add(time.Duration(version) * time.Minute)}
+}
+
+// This Operator Pod completed revision 3 of a release. The Agent was deleted
+// and created again under its name, and another running Operator Pod still
+// writes revision 3 of the new release. The completion that this Pod
+// remembers counts only for its own revision 3.
+func TestMaintenanceQuiescenceBindsItsCompletionToTheRevision(t *testing.T) {
+	stored := storage.Init(driver.NewMemory())
+	c := &Client{}
+	state, done, err := c.beginReleaseWrite("test", "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &action.Configuration{Releases: stored}
+	trackCreatedRevision(cfg, state)
+	installed := time.Now().Add(-time.Hour)
+	if err := cfg.Releases.Create(&release.Release{Name: "example", Namespace: "test", Version: 3, Info: &release.Info{Status: release.StatusPendingUpgrade,
+		FirstDeployed: helmtime.Time{Time: installed}, LastDeployed: helmtime.Time{Time: installed.Add(time.Minute)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := done(); err != nil {
+		t.Fatal(err)
+	}
+	completed := func(context.Context, string, string) (*release.Release, error) { return stored.Get("example", 3) }
+	if err := c.maintenanceQuiescent(context.Background(), "test", "example", completed); err != nil {
+		t.Fatalf("the revision that this process completed did not count: %v", err)
+	}
+	recreated := &release.Release{Name: "example", Namespace: "test", Version: 3, Labels: writerLabels(otherWriter, 3),
+		Info: &release.Info{Status: release.StatusPendingUpgrade, FirstDeployed: helmtime.Time{Time: installed.Add(30 * time.Minute)},
+			LastDeployed: helmtime.Time{Time: installed.Add(40 * time.Minute)}}}
+	read := func(context.Context, string, string) (*release.Release, error) { return recreated, nil }
+	if c.maintenanceQuiescent(context.Background(), "test", "example", read) == nil {
+		t.Fatal("a revision of another release with the number that this process completed was accepted")
 	}
 }
 
@@ -538,13 +579,13 @@ func TestMaintenanceQuiescenceAcceptsARevisionWhoseWriterEnded(t *testing.T) {
 	}
 	completed := &Client{}
 	completed.SetWriter(testWriter, gone)
-	completed.releaseWrite("test", "example").completedRevision = 7
+	completed.releaseWrite("test", "example").completed = rememberedRevision(7)
 	if err := completed.maintenanceQuiescent(context.Background(), "test", "example", read); err != nil {
 		t.Fatalf("a client whose last write was the previous revision did not accept a revision whose writer ended: %v", err)
 	}
 	active := &Client{}
 	active.SetWriter(testWriter, writerPods(runningWriter(), nil))
-	active.releaseWrite("test", "example").completedRevision = 7
+	active.releaseWrite("test", "example").completed = rememberedRevision(7)
 	if active.maintenanceQuiescent(context.Background(), "test", "example", read) == nil {
 		t.Fatal("an hour-old revision of a running Operator Pod was accepted")
 	}

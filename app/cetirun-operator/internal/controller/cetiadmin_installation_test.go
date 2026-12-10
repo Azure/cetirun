@@ -26,9 +26,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -76,9 +78,9 @@ type cetiAdminFixture struct {
 	before   func(string, client.Object) error
 	after    func(string, client.Object) error
 	getError func(client.ObjectKey, client.Object) error
-	// dryRun answers a dry run of a patch, which writes nothing, for example
-	// as the validation of the API server would.
-	dryRun func(client.Object, client.Patch) error
+	// dryRun answers a dry run of a patch with the object that the patch
+	// leaves, as admission sees it: it may change that object, or refuse it.
+	dryRun func(client.Object) error
 	result ctrl.Result
 }
 
@@ -122,12 +124,15 @@ func newCetiAdminFixture(t *testing.T) *cetiAdminFixture {
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, object client.Object, patch client.Patch, options ...client.PatchOption) error {
 				if dryRun := (&client.PatchOptions{}).ApplyOptions(options).DryRun; len(dryRun) == 1 && dryRun[0] == metav1.DryRunAll {
-					if f.dryRun != nil {
-						if err := f.dryRun(object, patch); err != nil {
-							return err
-						}
+					// The API server answers a dry run with the object that the
+					// patch leaves, and stores nothing.
+					if err := applyDryRunPatch(c.Scheme(), object, patch); err != nil {
+						return err
 					}
-					return c.Patch(ctx, object, patch, options...)
+					if f.dryRun != nil {
+						return f.dryRun(object)
+					}
+					return nil
 				}
 				if f.before != nil {
 					if err := f.before("patch", object); err != nil {
@@ -233,6 +238,47 @@ func newCetiAdminFixture(t *testing.T) *cetiAdminFixture {
 		OperatorImage: "registry.example.com/operator:0.1.1-test.1", ChartVersion: "0.1.1-test.1", AdmissionReady: func(context.Context) error { return nil }}
 	f.r.GrantAccess, f.r.RevokeAccess = f.r.GrantInstallationAccess, f.r.RevokeInstallationAccess
 	return f
+}
+
+// applyDryRunPatch applies a strategic merge patch to an object in memory, as
+// the API server does for a dry run. The server decodes the patched object into
+// its type, which normalizes it, for example a quantity to its canonical form,
+// and answers with that object.
+func applyDryRunPatch(scheme *runtime.Scheme, object client.Object, patch client.Patch) error {
+	if patch.Type() != types.StrategicMergePatchType {
+		return fmt.Errorf("unsupported dry-run patch type %s", patch.Type())
+	}
+	data, err := patch.Data(object)
+	if err != nil {
+		return err
+	}
+	current, err := json.Marshal(object)
+	if err != nil {
+		return err
+	}
+	gvk := object.GetObjectKind().GroupVersionKind()
+	typed, err := scheme.New(gvk)
+	if err != nil {
+		return err
+	}
+	merged, err := strategicpatch.StrategicMergePatch(current, data, typed)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(merged, typed); err != nil {
+		return err
+	}
+	answer, ok := object.(*unstructured.Unstructured)
+	if !ok {
+		return scheme.Convert(typed, object, nil)
+	}
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+	if err != nil {
+		return err
+	}
+	answer.SetUnstructuredContent(content)
+	answer.SetGroupVersionKind(gvk)
+	return nil
 }
 
 func cetiAdminTestMapper() *meta.DefaultRESTMapper {

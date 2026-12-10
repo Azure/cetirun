@@ -123,7 +123,11 @@ disconnect, unknown command result, incomplete old writer, revision conflict,
 or incompatible immutable field leaves the target stopped for inspection.
 `Blocked` records missing or conflicting completion evidence. It does not permit
 aborting a handoff that reached `Held`. The Operator retries a failed preflight
-only when no write was submitted. Do not clear the request or resume merely
+only when no write was submitted. A first write that Kubernetes refused, for
+example while a quota of the namespace has no room for the next revision or
+for an object that the restoration creates, submitted nothing: the request
+shows `Blocked` with `MaintenanceApplyUnconfirmed` until a retry succeeds.
+Do not clear the request or resume merely
 because a timeout elapsed. Another administrator can continue the same request
 after it reaches `Held`. A request that stays `Blocked` before `Held`, for
 example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
@@ -167,13 +171,16 @@ checks of the restoration: the objects and hooks of the release, the fields
 that it may change, the live objects that it binds, the live state of the
 objects that it does not write, such as NetworkPolicies, which must already
 match the release, and the objects that it writes, as the update of Helm writes
-them, which Kubernetes must accept; the Operator sends each such update as a
-dry run first. The update keeps the fields that only the live object has, such
-as a key of a ConfigMap or a Service port with another number, so it may not
-change the data of an immutable ConfigMap, put a key in both the data and the
-binary data of a ConfigMap, or leave two Service ports with one name. If the
-restoration could not release the handoff, the request stays `Blocked` before
-`Held`, for example with `MaintenanceRestorationIncompatible`,
+them, which Kubernetes must accept and keep as the release has them; the
+Operator sends each such update as a dry run first. The update keeps the fields
+that only the live object has, such as a key of a ConfigMap or a Service port
+with another number, so it may not change the data of an immutable ConfigMap,
+put a key in both the data and the binary data of a ConfigMap, or leave two
+Service ports with one name. Admission may not change such an update either,
+for example to another image pull policy, since the restoration then could not
+confirm its readback. If the restoration could not release the handoff, the
+request stays `Blocked` before `Held`, for example with
+`MaintenanceRestorationIncompatible`,
 `MaintenanceManifestUnbound`, or `MaintenanceConfigurationUnavailable`.
 Withdraw it as described above. The Operator marks a pending revision `failed`
 in the next ordinary upgrade of the Agent once the Operator Pod that wrote it
@@ -209,8 +216,11 @@ upgrade of the Agent also recovers the revision by itself. The age of a
 revision is no such evidence, and a revision that names no Operator Pod, for
 example one written with the Helm CLI, stays pending. The request also waits
 while another Operator Pod cleans up after a failed or abandoned revision of
-the release, until that Pod has finished or ended. Do not run Helm writes
-outside the handoff; report a request that stays `Blocked` to an administrator.
+the release, until that Pod has finished or ended. It also waits while a Job in
+the Agent's namespace has not finished, also a suspended Job that never
+started, because the restoration and the repair helper require every Job there
+to have finished. Do not run Helm writes outside the handoff; report a request
+that stays `Blocked` to an administrator.
 
 ## Release failed
 

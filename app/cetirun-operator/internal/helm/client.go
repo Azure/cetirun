@@ -403,6 +403,13 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			if unsettled, decided, err = unsettledRevisions(view, releaseName); err != nil {
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
+			// The decision and the write rest on one latest revision: an
+			// abandoned one must still be the latest revision of the history
+			// that the decision read. Another Operator Pod can have recovered
+			// it, and written the next revision, between the two reads.
+			if abandoned != nil && (decided == nil || decided.Version != abandoned.Version) {
+				return fmt.Errorf("helm upgrade %s: the latest Helm revision changed while the Operator decided on its settlement", releaseName)
+			}
 		}
 		// A write that stops before Helm could write its revision gives its
 		// claim up, so that another Operator Pod need not wait for work that
@@ -424,8 +431,14 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
 			}
 			claimed = latest
-			// A maintenance request that came before the claim has its handoff
-			// hold the claim instead, so the write gives it up and stops.
+		}
+		// The intent of the write is checked again once the decision is made,
+		// and once the write holds the claim of its settlement: another
+		// Operator Pod can have deployed a newer intent of the Agent before the
+		// history that the decision read, and a maintenance request that came
+		// before the claim has its handoff hold the claim instead. A write whose
+		// intent changed gives the claim up and stops.
+		if ordinary {
 			if err := prepared.CheckSettlement(ctx); err != nil {
 				return giveUp(fmt.Errorf("helm upgrade %s: %w", releaseName, err))
 			}

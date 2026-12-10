@@ -65,10 +65,12 @@ type PreparedRelease struct {
 	settlementGuard       func(context.Context) error
 }
 
-// GuardSettlement sets the check that an ordinary upgrade runs once it holds
-// the claim of the settlement of failed or abandoned revisions, before it
-// changes any object. The check fails when the intent of the write no longer
-// holds, for example because a maintenance request came meanwhile.
+// GuardSettlement sets the check that an ordinary upgrade runs once it decided
+// from the history of its release, and once it holds the claim of the
+// settlement of failed or abandoned revisions, before it changes any object.
+// The check fails when the intent of the write no longer holds, for example
+// because another Operator Pod deployed a newer intent of the Agent, or a
+// maintenance request came meanwhile.
 func (p *PreparedRelease) GuardSettlement(guard func(context.Context) error) {
 	if p != nil {
 		p.settlementGuard = guard
