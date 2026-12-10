@@ -3743,14 +3743,19 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(self.called(self.routed(reasoning_effort="xhigh", tools=tools), compatible)
                              ["reasoning_effort"], "high")
         # A deployment that lists /v1/responses gets low, and so does OpenAI's own endpoint, through which LiteLLM sends
-        # such a call through the Responses API also without an effort, and Azure.
+        # such a call through the Responses API also without an effort, and Azure; with drop_params, LiteLLM drops none
+        # for the declaration before it asks its bridge, and without them, its bridge sees none, which keeps the call on
+        # Chat Completions, so that only a call without an effort would go through the Responses API there.
         listed = copy.deepcopy(compatible)
         listed["model_info"]["supported_endpoints"] = ["/v1/chat/completions", "/v1/responses"]
         own = copy.deepcopy(compatible)
         own["litellm_params"].pop("api_base")
         azure = copy.deepcopy(compatible)
         azure["litellm_params"].update(model="azure/gpt-5.4", api_base="https://example.openai.azure.com")
-        for target in (listed, own, azure):
+        undropped = [copy.deepcopy(target) for target in (own, azure)]
+        for target in undropped:
+            target["litellm_params"].pop("drop_params")
+        for target in (listed, own, azure, *undropped):
             with self.subTest(target=target["litellm_params"]):
                 with self.assertLogs(LOGGER, level="WARNING") as logs:
                     call = self.called(self.routed(reasoning_effort="none", tools=tools), target)
