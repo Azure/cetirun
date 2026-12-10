@@ -595,13 +595,13 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return ctrl.Result{}, true, err
 		}
 	}
-	// A resumed handoff completes once its markers are gone: at the generation
-	// of the resume that it acknowledged, or later while the Agent runs, after
-	// an ordinary change of its spec. A later request that was blocked before it
-	// replaced the record, also one that reuses its ID, keeps the Agent
-	// suspended and is withdrawn below instead, with the checks of the writers.
-	if status := current.Status.HelmMaintenance; record != nil && record.Resumed && current.Spec.Helm.Maintenance == nil &&
-		(current.Generation == record.ReleasedGeneration+1 || !current.Spec.Suspended) && (status == nil || status.RequestID == record.Request.RequestID) {
+	// A resumed handoff completes once its markers are gone while the status
+	// is still its own, at any later generation: the Agent can be paused, or
+	// its spec changed, after the resume removed the markers and before the
+	// Operator cleared the status. A later request, also one that reuses the
+	// ID, writes its own status first and is withdrawn below instead, with the
+	// checks of the writers.
+	if record != nil && record.Resumed && current.Spec.Helm.Maintenance == nil && maintenanceResumedStatus(current.Status.HelmMaintenance, record) {
 		namespace := &corev1.Namespace{}
 		if err := r.customReader().Get(ctx, client.ObjectKey{Name: record.Target.Namespace.Name}, namespace); err != nil {
 			return r.maintenanceBlocked(ctx, current, record.Request, "MaintenanceNamespaceUnavailable", err)
@@ -828,12 +828,21 @@ func maintenanceGranted(status *api.HelmMaintenanceStatus) bool {
 
 // maintenanceLaterRequest reports a status of a request that came after the
 // Released handoff of the record: one of another ID, or, after the resume of
-// that handoff, one at a later generation than the resume, which may reuse
-// the ID once the completed resume cleared the status.
+// that handoff, one that is not its own, which may reuse the ID once the
+// completed resume cleared the status.
 func maintenanceLaterRequest(agent *api.Agent, record *helmMaintenanceRecord) bool {
 	status := agent.Status.HelmMaintenance
 	return record != nil && record.Phase == api.HelmMaintenancePhaseReleased && status != nil &&
-		(status.RequestID != record.Request.RequestID || (record.Resumed && agent.Generation != record.ReleasedGeneration+1))
+		(status.RequestID != record.Request.RequestID || (record.Resumed && !maintenanceResumedStatus(status, record)))
+}
+
+// maintenanceResumedStatus reports a status that a resumed handoff can still
+// clear as its own: none, or the status of its request from its Released
+// generation or from its resume, one generation later. A later request comes
+// with another change of the spec, so the Operator writes its status at a
+// later generation, also when it reuses the ID.
+func maintenanceResumedStatus(status *api.HelmMaintenanceStatus, record *helmMaintenanceRecord) bool {
+	return status == nil || (status.RequestID == record.Request.RequestID && status.ObservedGeneration <= record.ReleasedGeneration+1)
 }
 
 // maintenanceReleaseVerified checks a Released handoff that has not resumed:
@@ -957,7 +966,13 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 			return blocked("MaintenanceWithdrawalUnconfirmed", err)
 		}
 	}
-	if object != nil {
+	// The record of a resumed handoff proves that its release completed. A
+	// later request that reuses its ID keeps the revision of its status, which
+	// without the record would block the Agent for good, so that record goes
+	// only once the status is clear. An Operator that stops between the two
+	// finds a resumed record without a status, which it completes again.
+	resumed := record != nil && record.Resumed
+	if object != nil && !resumed {
 		if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 			return blocked("MaintenanceWithdrawalUnconfirmed", err)
 		}
@@ -965,7 +980,14 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 	if err := r.releaseMaintenanceSettlement(ctx, namespace.Name, release); err != nil {
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
 	}
-	return r.completeHelmMaintenance(ctx, agent, current)
+	result, handled, err := r.completeHelmMaintenance(ctx, agent, current)
+	if err != nil || handled || object == nil || !resumed {
+		return result, handled, err
+	}
+	if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, true, err
+	}
+	return result, handled, nil
 }
 
 // withdrawalQuiescent confirms that the prior Operator writer of the release
