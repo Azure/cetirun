@@ -127,3 +127,349 @@ func TestAdminSandboxStorageOptionsRefreshesApproval(t *testing.T) {
 		}
 	}
 }
+
+func multiPoolStorageFixture() (*corev1.ConfigMap, []client.Object, config.Config) {
+	platformJSON := `{
+		"version": "v2",
+		"registrations": {
+			"kata": {
+				"Capabilities": {
+					"runtimeClassName": "kata-vm-isolation",
+					"revision": "kata-rev",
+					"hostResourceLimits": true,
+					"readOnlyRootFilesystem": true,
+					"homeAccessModes": ["ReadWriteOncePod"],
+					"ipFamilies": ["IPv4"],
+					"protocols": ["TCP", "UDP"],
+					"guestExternalNetwork": true,
+					"denyPrecedence": true,
+					"nodeTraffic": true,
+					"dnsIPRestrictions": true,
+					"authenticatedIngress": true,
+					"disabledIngress": true,
+					"enforcementObservation": true,
+					"restrictiveFailure": true
+				},
+				"Available": true
+			}
+		},
+		"platforms": {
+			"kata": {
+				"adapter": {"name": "azure-cni-overlay-cilium", "revision": "kata-net", "qualified": true, "available": true},
+				"topology": {
+					"revision": "top-kata", "managedPeersComplete": true,
+					"podCIDRs": ["10.244.0.0/16"], "serviceCIDRs": ["10.96.0.0/16"], "nodeCIDRs": ["10.240.0.0/16"],
+					"managementCIDRs": ["10.1.0.0/24"], "metadataCIDRs": ["169.254.169.254/32"],
+					"dnsResolverIPs": ["10.96.0.10"],
+					"dns": [{"name": "kube-dns", "namespace": "kube-system", "uid": "dns-uid", "ips": ["10.96.0.10"]}],
+					"gateway": [{"peer": {"name": "gw", "namespace": "cetirun-system", "uid": "gw-uid", "ips": ["10.96.1.10"]}, "ports": [{"port": 4000, "protocol": "TCP"}]}],
+					"ingress": [{"peer": {"name": "ing", "namespace": "aks-istio-ingress", "uid": "ing-uid", "ips": ["10.96.1.20"]}, "ports": [{"port": 8080, "protocol": "TCP"}]}]
+				}
+			}
+		},
+		"pools": {
+			"flex-site-a": {
+				"type": "container",
+				"registration": {
+					"Capabilities": {
+						"profile": "native-single-start",
+						"runtimeClassName": "flex-site-a",
+						"revision": "rev-a",
+						"hostResourceLimits": true,
+						"perContainerResourceLimits": true,
+						"requirePerContainerResourceLimits": true,
+						"readOnlyRootFilesystem": true,
+						"homeAccessModes": ["ReadWriteOncePod"],
+						"ipFamilies": ["IPv4"],
+						"protocols": ["TCP", "UDP"],
+						"guestExternalNetwork": true,
+						"denyPrecedence": true,
+						"nodeTraffic": true,
+						"dnsIPRestrictions": true,
+						"authenticatedIngress": true,
+						"disabledIngress": true,
+						"skillsStorage": false
+					},
+					"Available": true
+				},
+				"platform": {
+					"adapter": {"name": "cilium", "revision": "1.20.5", "available": true},
+					"topology": {
+						"revision": "top-a", "managedPeersComplete": true,
+						"podCIDRs": ["10.83.0.0/16"], "serviceCIDRs": ["10.84.0.0/16"], "nodeCIDRs": ["10.81.0.0/16"],
+						"managementCIDRs": ["10.90.1.0/24"], "metadataCIDRs": ["169.254.169.254/32"],
+						"dnsResolverIPs": ["10.84.0.10"],
+						"dns": [{"name": "kube-dns", "namespace": "kube-system", "uid": "dns-uid", "ips": ["10.84.0.10"]}],
+						"gateway": [{"peer": {"name": "gw", "namespace": "cetirun-system", "uid": "gw-uid", "ips": ["10.84.1.10"]}, "ports": [{"port": 4000, "protocol": "TCP"}]}],
+						"ingress": [{"peer": {"name": "ing", "namespace": "aks-istio-ingress", "uid": "ing-uid", "ips": ["10.84.1.20"]}, "ports": [{"port": 8080, "protocol": "TCP"}]}]
+					}
+				},
+				"allowedHomeStorageClasses": ["nfs-site-a"],
+				"allowedTeams": ["team-a"]
+			},
+			"flex-site-b": {
+				"type": "container",
+				"registration": {
+					"Capabilities": {
+						"profile": "native-single-start",
+						"runtimeClassName": "flex-site-b",
+						"revision": "rev-b",
+						"hostResourceLimits": true,
+						"perContainerResourceLimits": true,
+						"requirePerContainerResourceLimits": true,
+						"readOnlyRootFilesystem": true,
+						"homeAccessModes": ["ReadWriteOnce"],
+						"ipFamilies": ["IPv4"],
+						"protocols": ["TCP", "UDP"],
+						"guestExternalNetwork": true,
+						"denyPrecedence": true,
+						"nodeTraffic": true,
+						"dnsIPRestrictions": true,
+						"authenticatedIngress": true,
+						"disabledIngress": true,
+						"skillsStorage": false
+					},
+					"Available": true
+				},
+				"platform": {
+					"adapter": {"name": "cilium", "revision": "1.20.5", "available": true},
+					"topology": {
+						"revision": "top-b", "managedPeersComplete": true,
+						"podCIDRs": ["10.83.0.0/16"], "serviceCIDRs": ["10.84.0.0/16"], "nodeCIDRs": ["10.81.0.0/16"],
+						"managementCIDRs": ["10.90.2.0/24"], "metadataCIDRs": ["169.254.169.254/32"],
+						"dnsResolverIPs": ["10.84.0.10"],
+						"dns": [{"name": "kube-dns", "namespace": "kube-system", "uid": "dns-uid", "ips": ["10.84.0.10"]}],
+						"gateway": [{"peer": {"name": "gw", "namespace": "cetirun-system", "uid": "gw-uid", "ips": ["10.84.1.10"]}, "ports": [{"port": 4000, "protocol": "TCP"}]}],
+						"ingress": [{"peer": {"name": "ing", "namespace": "aks-istio-ingress", "uid": "ing-uid", "ips": ["10.84.1.20"]}, "ports": [{"port": 8080, "protocol": "TCP"}]}]
+					}
+				},
+				"allowedHomeStorageClasses": ["nfs-site-b"]
+			}
+		},
+		"runtimeClasses": {
+			"kata-vm-isolation": {"UID": "rc-kata-uid", "Handler": "kata"},
+			"flex-site-a": {"UID": "rc-a-uid", "Handler": "runc"},
+			"flex-site-b": {"UID": "rc-b-uid", "Handler": "runc"}
+		},
+		"storageClasses": {
+			"aks-premium": {"UID": "sc-aks-uid", "Provisioner": "disk.csi.azure.com"},
+			"nfs-site-a": {"UID": "sc-a-uid", "Provisioner": "nfs.csi.k8s.io"},
+			"nfs-site-b": {"UID": "sc-b-uid", "Provisioner": "nfs.csi.k8s.io"}
+		}
+	}`
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-platform", Namespace: "operator-system", UID: "platform-v2-uid", ResourceVersion: "1"},
+		Data:       map[string]string{"platform.json": platformJSON},
+	}
+	classes := []client.Object{
+		cm,
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "aks-premium", UID: "sc-aks-uid", ResourceVersion: "1"}, Provisioner: "disk.csi.azure.com", AllowVolumeExpansion: ptr.To(true)},
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-a-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io", AllowVolumeExpansion: ptr.To(false)},
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b", UID: "sc-b-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io", AllowVolumeExpansion: ptr.To(false)},
+	}
+	cfg := config.Config{
+		SandboxStoragePlatformNamespace:     cm.Namespace,
+		SandboxStoragePlatformConfigMapName: cm.Name,
+		SandboxStorageDefaultClassName:      "aks-premium",
+	}
+	return cm, classes, cfg
+}
+
+func TestAdminSandboxStorageOptionsFiltersByTypeAndPool(t *testing.T) {
+	_, objects, cfg := multiPoolStorageFixture()
+	h := &AdminSandboxHandler{Kube: kube.NewClient(newFakeClient(objects...)), Config: cfg}
+
+	for _, tc := range []struct {
+		name        string
+		query       string
+		wantClasses []string
+		wantModes   []corev1.PersistentVolumeAccessMode
+		wantDefault string
+	}{
+		{
+			name:        "pool A",
+			query:       "?type=container&pool=flex-site-a",
+			wantClasses: []string{"nfs-site-a"},
+			wantModes:   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+			wantDefault: "",
+		},
+		{
+			name:        "pool B",
+			query:       "?type=container&pool=flex-site-b",
+			wantClasses: []string{"nfs-site-b"},
+			wantModes:   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			wantDefault: "",
+		},
+		{
+			name:        "default kata",
+			query:       "?type=kata",
+			wantClasses: []string{"aks-premium", "nfs-site-a", "nfs-site-b"},
+			wantModes:   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+			wantDefault: "aks-premium",
+		},
+		{
+			name:        "unregistered default container",
+			query:       "?type=container",
+			wantClasses: []string{},
+			wantModes:   nil,
+			wantDefault: "",
+		},
+		{
+			name:        "pool type mismatch",
+			query:       "?type=kata&pool=flex-site-a",
+			wantClasses: []string{},
+			wantModes:   nil,
+			wantDefault: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.GetStorageOptions(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/sandbox-storage-options"+tc.query, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			var dto sandboxStorageOptionsDTO
+			if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+				t.Fatal(err)
+			}
+			gotClasses := make([]string, 0, len(dto.StorageClasses))
+			for _, sc := range dto.StorageClasses {
+				gotClasses = append(gotClasses, sc.Name)
+			}
+			if fmt.Sprint(gotClasses) != fmt.Sprint(tc.wantClasses) {
+				t.Fatalf("classes = %v, want %v", gotClasses, tc.wantClasses)
+			}
+			var gotModes []corev1.PersistentVolumeAccessMode
+			for _, modes := range dto.HomeAccessModes {
+				gotModes = modes
+			}
+			if fmt.Sprint(gotModes) != fmt.Sprint(tc.wantModes) {
+				t.Fatalf("modes = %v, want %v", gotModes, tc.wantModes)
+			}
+			if dto.DefaultStorageClassName != tc.wantDefault || len(dto.Pools) != 2 {
+				t.Fatalf("unexpected dto: %+v", dto)
+			}
+		})
+	}
+
+	for _, badQuery := range []string{"?type=unknown", "?type=", "?pool=flex-site-a", "?type=container&pool=Bad_Pool"} {
+		w := httptest.NewRecorder()
+		h.GetStorageOptions(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/sandbox-storage-options"+badQuery, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("query %q accepted: %d %s", badQuery, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestAdminSandboxRejectsCrossPoolStorageClassAndAccessMode(t *testing.T) {
+	_, objects, cfg := multiPoolStorageFixture()
+	kc := newFakeClient(objects...)
+	h := &AdminSandboxHandler{Kube: kube.NewClient(kc), Config: cfg}
+
+	validPoolA := adminSandboxFixture()
+	validPoolA.Type = "container"
+	validPoolA.Pool = "flex-site-a"
+	validPoolA.Storage.Home.StorageClassName = "nfs-site-a"
+	validPoolA.Storage.Home.AccessMode = corev1.ReadWriteOncePod
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SandboxUpsertRequest)
+		substr string
+	}{
+		{
+			name:   "pool B StorageClass on pool A",
+			mutate: func(r *SandboxUpsertRequest) { r.Storage.Home.StorageClassName = "nfs-site-b" },
+			substr: `StorageClass "nfs-site-b" is not approved for pool "flex-site-a"`,
+		},
+		{
+			name:   "AKS StorageClass on pool A",
+			mutate: func(r *SandboxUpsertRequest) { r.Storage.Home.StorageClassName = "aks-premium" },
+			substr: `StorageClass "aks-premium" is not approved for pool "flex-site-a"`,
+		},
+		{
+			name:   "unsupported access mode on pool A",
+			mutate: func(r *SandboxUpsertRequest) { r.Storage.Home.AccessMode = corev1.ReadWriteOnce },
+			substr: `access mode "ReadWriteOnce" is not supported by pool "flex-site-a"`,
+		},
+		{
+			name: "unsupported access mode on pool B",
+			mutate: func(r *SandboxUpsertRequest) {
+				r.Pool = "flex-site-b"
+				r.Storage.Home.StorageClassName = "nfs-site-b"
+				r.Storage.Home.AccessMode = corev1.ReadWriteOncePod
+			},
+			substr: `access mode "ReadWriteOncePod" is not supported by pool "flex-site-b"`,
+		},
+		{
+			name:   "unregistered pool",
+			mutate: func(r *SandboxUpsertRequest) { r.Pool = "flex-site-c" },
+			substr: `pool "flex-site-c" is not registered`,
+		},
+		{
+			name:   "pool runtime mismatch",
+			mutate: func(r *SandboxUpsertRequest) { r.Type = "kata" },
+			substr: `kata does not match registered pool "flex-site-a"`,
+		},
+		{
+			name:   "unpooled container when only named pools are registered",
+			mutate: func(r *SandboxUpsertRequest) { r.Pool = "" },
+			substr: `runtime "container" is not registered`,
+		},
+	} {
+		t.Run("create/"+tc.name, func(t *testing.T) {
+			req := SandboxUpsertRequest{Name: "rejected-box", SandboxSpec: *validPoolA.DeepCopy()}
+			tc.mutate(&req)
+			w := httptest.NewRecorder()
+			h.CreateSandbox(w, sandboxRequest(t, http.MethodPost, "", req))
+			var resp ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode error response: %v (%s)", err, w.Body.String())
+			}
+			if w.Code != http.StatusUnprocessableEntity || resp.Error.Code != "invalid_sandbox" || !strings.Contains(resp.Error.Message, tc.substr) {
+				t.Fatalf("status=%d resp=%+v, want 422 invalid_sandbox containing %q", w.Code, resp, tc.substr)
+			}
+			boxes, err := h.Kube.ListSandboxes(context.Background())
+			if err != nil || len(boxes) != 0 {
+				t.Fatalf("rejected Sandbox was persisted: %v %+v", err, boxes)
+			}
+		})
+	}
+
+	// Valid create on pool A succeeds.
+	createReq := SandboxUpsertRequest{Name: "flex-a-box", SandboxSpec: *validPoolA.DeepCopy()}
+	w := httptest.NewRecorder()
+	h.CreateSandbox(w, sandboxRequest(t, http.MethodPost, "", createReq))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("valid pool A create failed: %d %s", w.Code, w.Body.String())
+	}
+	var created SandboxDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating with omitted "pool" while swapping StorageClass to pool B's class is rejected against preserved pool A.
+	omitUpdate := SandboxUpsertRequest{
+		Name: created.Name, UID: created.UID, ResourceVersion: created.ResourceVersion,
+		SandboxSpec: *created.SandboxSpec.DeepCopy(),
+	}
+	omitUpdate.Storage.Home.StorageClassName = "nfs-site-b"
+	raw, err := json.Marshal(omitUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var omitBody map[string]any
+	if err := json.Unmarshal(raw, &omitBody); err != nil {
+		t.Fatal(err)
+	}
+	delete(omitBody, "pool")
+	w = httptest.NewRecorder()
+	h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, created.Name, omitBody))
+	var omitResp ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &omitResp); err != nil {
+		t.Fatalf("decode error response: %v (%s)", err, w.Body.String())
+	}
+	if w.Code != http.StatusUnprocessableEntity || omitResp.Error.Code != "invalid_sandbox" || !strings.Contains(omitResp.Error.Message, `StorageClass "nfs-site-b" is not approved for pool "flex-site-a"`) {
+		t.Fatalf("omitted-pool cross-pool StorageClass accepted: %d %+v", w.Code, omitResp)
+	}
+}

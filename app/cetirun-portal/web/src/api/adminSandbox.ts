@@ -51,6 +51,15 @@ export interface SandboxStorageOptions {
   homeAccessModes: Partial<Record<SandboxSpec["type"], SandboxHomeAccessMode[]>>;
   pools?: SandboxPoolOption[];
 }
+export interface SandboxStorageTargetQuery {
+  type: SandboxSpec["type"];
+  pool?: string;
+}
+export { filterSandboxStorageOptions, type FilteredSandboxStorageOptions } from "./sandboxStorageFilter";
+
+function isTargetQuery(value: unknown): value is SandboxStorageTargetQuery {
+  return !!value && typeof value === "object" && "type" in value && typeof (value as SandboxStorageTargetQuery).type === "string";
+}
 
 async function request(path: string, method = "GET", body?: unknown): Promise<Response> {
   const response = await apiFetch(`/api/v1/admin/sandboxes${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -75,8 +84,16 @@ export async function deleteSandbox(box: Pick<SandboxDTO, "name" | "uid" | "reso
   await request(`/${encodeURIComponent(box.name)}`, "DELETE", { uid: box.uid, resourceVersion: box.resourceVersion });
 }
 
-export async function getSandboxStorageOptions(): Promise<SandboxStorageOptions> {
-  const response = await apiFetch("/api/v1/admin/sandbox-storage-options");
+export async function getSandboxStorageOptions(target?: SandboxStorageTargetQuery | unknown): Promise<SandboxStorageOptions> {
+  let url = "/api/v1/admin/sandbox-storage-options";
+  if (isTargetQuery(target)) {
+    const params = new URLSearchParams({ type: target.type });
+    if (target.pool?.trim()) {
+      params.set("pool", target.pool.trim());
+    }
+    url += `?${params.toString()}`;
+  }
+  const response = await apiFetch(url);
   if (!response.ok) {
     throw await adminResponseError(response, "Unable to load approved Sandbox StorageClasses");
   }

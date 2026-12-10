@@ -186,6 +186,9 @@ func (h *AdminSandboxHandler) CreateSandbox(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_sandbox", msg)
 		return
 	}
+	if !h.validateTargetStorage(w, r, req.SandboxSpec) {
+		return
+	}
 	box, err := h.Kube.CreateSandbox(r.Context(), &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: req.Name}, Spec: req.SandboxSpec})
 	if err != nil {
 		writeConfigurationError(w, "create", "Sandbox", req.Name, err)
@@ -218,6 +221,18 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 	version, valid := configurationVersion(req.UID, req.ResourceVersion)
 	if !valid {
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
+		return
+	}
+	effectiveSpec := req.SandboxSpec
+	if !poolProvided && h.sandboxStorageConfigured() {
+		current, err := h.Kube.GetSandbox(r.Context(), name)
+		if err != nil {
+			writeConfigurationError(w, "update", "Sandbox", name, err)
+			return
+		}
+		effectiveSpec.Pool = current.Spec.Pool
+	}
+	if !h.validateTargetStorage(w, r, effectiveSpec) {
 		return
 	}
 	var (
