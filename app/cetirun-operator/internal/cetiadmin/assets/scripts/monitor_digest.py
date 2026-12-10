@@ -6,17 +6,20 @@
 
 check reads, with read-only kubectl requests in context cetiadmin, the state that the monitor task checks: each
 Agent's phase, suspension, maintenance, and conditions; in each Agent namespace and in each other namespace whose
-Pods CetiAdmin may list, the workloads, Pods, PVCs, Service endpoints, routes, and network policies; the nodes; and
-the cluster-wide Cilium policies. CetiAdmin's own Agent and namespace are left out, and so are times, messages,
-addresses, and other values that change while the state stays the same; each container's restart count stays in.
-check prints {"result": "unchanged"} only when the digest of that state equals the one that the last completed run
-committed, that run checked less than FULL_RUN_INTERVAL ago, and no Slack report waits for its delivery check.
-Otherwise it prints {"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that
-checkId. A check first ends the pending digest of any earlier check, and a failure is a change without a pending
-digest, so a run that cannot check runs the whole task and cannot commit an earlier run's state.
+Pods CetiAdmin may list, the workloads, Pods, PVCs, Services with their ports and endpoints, routes, and network
+policies; the nodes; the cluster-wide Cilium policies; and the delivery destination of the monitor. CetiAdmin's own
+Agent and namespace are left out, and so are times, messages, addresses, the names of healthy Pods, and other values
+that change while the state stays the same; an unhealthy Pod keeps its name and UID, and each container's restart
+count stays in. check prints {"result": "unchanged"} only when the digest of that state equals the one that the last
+completed run committed, that run checked less than FULL_RUN_INTERVAL ago, monitor-state.json is still the issue
+state that it saved, and no Slack report waits for its delivery check. Otherwise it prints
+{"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that checkId. A check first ends
+the pending digest of any earlier check, and a failure is a change without a pending digest, so a run that cannot
+check runs the whole task and cannot commit an earlier run's state.
 
-commit --check-id, at the end of a run that completed, makes the pending digest of that run's check the committed
-one; it does not take the pending digest of another check.
+commit --check-id, at the end of a run that completed and saved monitor-state.json, reads the state again. Only when
+it is still the one that the run's check read does it commit that digest, with the hash of the saved issue state;
+it never takes the pending digest of another check.
 
 Each command prints one JSON object. Nothing reads a Secret or prints command output.
 """
@@ -46,6 +49,7 @@ PENDING = "monitor-digest-pending.json"
 ISSUE_STATE = "monitor-state.json"
 DIGEST_FIELDS = {"version", "instanceUID", "digest", "sections", "checkedAt"}
 PENDING_FIELDS = DIGEST_FIELDS | {"checkId"}
+COMMITTED_FIELDS = DIGEST_FIELDS | {"assessment"}
 MAX_FILE_BYTES = 1 << 20
 KUBECONFIG = "/var/run/cetirun/kubernetes/config"
 REQUEST_TIMEOUT = "15s"
@@ -57,7 +61,7 @@ DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 HEX = re.compile(r"[0-9a-f]{64}")
 CHECK_ID = re.compile(r"[0-9a-f]{16}")
-NAMESPACED = ("deployments.apps", "statefulsets.apps", "daemonsets.apps", "pods", "persistentvolumeclaims",
+NAMESPACED = ("deployments.apps", "statefulsets.apps", "daemonsets.apps", "pods", "persistentvolumeclaims", "services",
               "endpointslices.discovery.k8s.io", "networkpolicies.networking.k8s.io")
 # Optional APIs, read only where their CRD exists.
 ROUTES = "virtualservices.networking.istio.io"
@@ -94,8 +98,9 @@ def read_config(path):
             raise DigestError("invalid_config")
     if monitor.get("deliver") not in {"local", "slack"}:
         raise DigestError("invalid_config")
+    destination = "local" if monitor["deliver"] == "local" else "slack:" + str(monitor.get("slackChannel") or "")
     return {"name": instance["name"], "namespace": instance["namespace"], "uid": instance["uid"],
-            "deliver": monitor["deliver"]}
+            "deliver": monitor["deliver"], "destination": destination}
 
 
 def state_directory(path):
@@ -175,7 +180,7 @@ def remove_private(directory, directory_fd, name):
         os.fsync(directory_fd)
 
 
-def read_digest(directory, name, instance_uid, fields=DIGEST_FIELDS):
+def read_digest(directory, name, instance_uid, fields):
     """A digest record of this instance, or None when there is none."""
     value = read_json_file(directory / name, "state_conflict")
     if value is None:
@@ -183,7 +188,8 @@ def read_digest(directory, name, instance_uid, fields=DIGEST_FIELDS):
     if (set(value) != fields or value["version"] != VERSION or not isinstance(value["digest"], str)
             or not HEX.fullmatch(value["digest"]) or not isinstance(value["sections"], dict)
             or not all(isinstance(key, str) and isinstance(item, str) for key, item in value["sections"].items())
-            or ("checkId" in fields and not (isinstance(value["checkId"], str) and CHECK_ID.fullmatch(value["checkId"])))):
+            or not all(isinstance(value[key], str) and pattern.fullmatch(value[key])
+                       for key, pattern in (("checkId", CHECK_ID), ("assessment", HEX)) if key in fields)):
         raise DigestError("state_conflict")
     try:
         checked = datetime.strptime(value["checkedAt"], TIME_FORMAT).replace(tzinfo=timezone.utc)
@@ -192,6 +198,22 @@ def read_digest(directory, name, instance_uid, fields=DIGEST_FIELDS):
     if value["instanceUID"] != instance_uid:
         return None
     return {**value, "checkedAt": checked}
+
+
+def assessment_hash(directory):
+    """The SHA-256 of the issue state that the monitor saved, monitor-state.json, or None when it is missing or not
+    a private file of at most MAX_FILE_BYTES."""
+    try:
+        descriptor = os.open(directory / ISSUE_STATE, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
+            return None
+        data = handle.read(MAX_FILE_BYTES + 1)
+    return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
 
 
 def pending_delivery(directory):
@@ -348,8 +370,22 @@ def object_line(item):
         containers = [container_summary(group, entry)
                       for group, key in (("init", "initContainerStatuses"), ("container", "containerStatuses"))
                       for entry in status.get(key) or [] if isinstance(entry, dict)]
-        return (f"pod {owner} phase={status.get('phase') or '-'} ready={ready} reason={status.get('reason') or '-'} "
-                f"terminating={'deletionTimestamp' in meta} {' '.join(sorted(containers))}")
+        healthy = (status.get("phase") == "Running" and ready == "True" and "deletionTimestamp" not in meta
+                   and all(entry.get("ready") and "running" in (entry.get("state") or {})
+                           for entry in status.get("containerStatuses") or [] if isinstance(entry, dict)))
+        # The monitor keys an issue by the Pod's name, and a same-name replacement is a new identity, so an
+        # unhealthy Pod keeps its name and UID. The replacement of a healthy Pod is churn, not a change.
+        identity = "" if healthy else f" pod={meta.get('name')}/{meta.get('uid')}"
+        return (f"pod {owner}{identity} phase={status.get('phase') or '-'} ready={ready} "
+                f"reason={status.get('reason') or '-'} terminating={'deletionTimestamp' in meta} "
+                f"{' '.join(sorted(containers))}")
+    if kind == "Service":
+        # A Service port that leads to no port of its Pods breaks the route while every Pod stays Ready.
+        ports = sorted(f"{port.get('name') or '-'}:{port.get('port')}/{port.get('protocol') or 'TCP'}"
+                       f"->{port.get('targetPort', port.get('port'))}"
+                       for port in spec.get("ports") or [] if isinstance(port, dict))
+        return (f"service {name} type={spec.get('type') or 'ClusterIP'} selector={short_hash(spec.get('selector'))} "
+                f"ports={','.join(ports) or '-'}")
     if kind == "PersistentVolumeClaim":
         requested = ((spec.get("resources") or {}).get("requests") or {}).get("storage", "-")
         return (f"pvc {name} phase={status.get('phase') or '-'} "
@@ -369,13 +405,16 @@ def endpoint_lines(slices):
         service = ((item.get("metadata") or {}).get("labels") or {}).get("kubernetes.io/service-name")
         if not service:
             continue
-        ready, total = counts.get(service, (0, 0))
+        ready, total, ports = counts.get(service, (0, 0, set()))
         for endpoint in item.get("endpoints") or []:
             if isinstance(endpoint, dict):
                 total += 1
                 ready += (endpoint.get("conditions") or {}).get("ready") is True
-        counts[service] = (ready, total)
-    return [f"endpoints {service} ready={ready} total={total}" for service, (ready, total) in counts.items()]
+        ports |= {f"{port.get('name') or '-'}:{port.get('port')}/{port.get('protocol') or 'TCP'}"
+                  for port in item.get("ports") or [] if isinstance(port, dict)}
+        counts[service] = (ready, total, ports)
+    return [f"endpoints {service} ready={ready} total={total} ports={','.join(sorted(ports)) or '-'}"
+            for service, (ready, total, ports) in counts.items()]
 
 
 def namespace_lines(kubectl, namespace, optional):
@@ -406,7 +445,8 @@ def node_line(node):
 
 def collect(kubectl, config):
     """The checked state, by section: sorted lines without values that change while the state stays the same."""
-    sections = {}
+    # A new destination has no record of the issues that the old one got: its first run must be complete.
+    sections = {"delivery": [f"deliver {config['destination']}"]}
     agents, failure = kubectl.items("agents.cetirun.microsoft.com")
     agent_namespaces = set()
     if failure is not None:
@@ -469,7 +509,7 @@ def check(config, directory):
         # A pending digest belongs to the run whose check wrote it. A new check ends it first, also when the new
         # check then fails, so that no later commit can take a state that the current run did not read.
         remove_private(directory, directory_fd, PENDING)
-        committed = read_digest(directory, COMMITTED, config["uid"])
+        committed = read_digest(directory, COMMITTED, config["uid"], COMMITTED_FIELDS)
         sections = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
         digest, hashes = digest_of(sections)
         reasons, changed = [], []
@@ -483,6 +523,10 @@ def check(config, directory):
             age = checked - committed["checkedAt"]
             if age >= FULL_RUN_INTERVAL or age < timedelta(0):
                 reasons.append("full_run_due")
+            # A skip relies on the issue state that the committing run saved. A later run that saved its own
+            # without a commit, for example after a failed check or before an interruption, makes this run complete.
+            if assessment_hash(directory) != committed["assessment"]:
+                reasons.append("assessment_changed")
         if config["deliver"] == "slack" and pending_delivery(directory):
             reasons.append("pending_delivery")
         if not reasons:
@@ -504,10 +548,19 @@ def commit(config, directory, check_id):
         # read.
         if pending is None or pending["checkId"] != check_id:
             return {"result": "nothing_to_commit"}
-        record = {key: value for key, value in pending.items() if key != "checkId"}
-        write_private_json(directory, directory_fd, COMMITTED,
-                           {**record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT)})
+        # A pending digest serves one commit, also one that then declines or fails.
         remove_private(directory, directory_fd, PENDING)
+        assessment = assessment_hash(directory)
+        if assessment is None:
+            return {"result": "not_committed", "reasons": ["no_assessment"]}
+        # The run assessed the state while it ran. Its check read the state at its start, so that digest stands for
+        # the saved assessment only when the state at its end is the same; otherwise the next run is complete.
+        digest, _ = digest_of(collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config))
+        if digest != pending["digest"]:
+            return {"result": "not_committed", "reasons": ["state_changed_during_run"]}
+        record = {key: value for key, value in pending.items() if key != "checkId"}
+        write_private_json(directory, directory_fd, COMMITTED, {
+            **record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT), "assessment": assessment})
         return {"result": "committed"}
 
 

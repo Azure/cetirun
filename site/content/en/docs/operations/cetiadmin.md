@@ -118,17 +118,22 @@ request, but no output of earlier commands.
 
 Each monitor run starts with a change check, a script that sends no model
 request. It reads the state that the monitor checks: the phase, suspension,
-maintenance, and conditions of each Agent; the workloads, Pods, PVCs, Service
-endpoints, routes, and network policies in the Agent namespaces and in the
-other namespaces whose Pods CetiAdmin may list, such as those of
-`cetiadmin.platformReadNamespaces`; the nodes; and the cluster-wide Cilium
-policies. It leaves out CetiAdmin itself, times, messages, and addresses, but a
-container restart is a change.
+maintenance, and conditions of each Agent; the workloads, Pods, PVCs, Services
+with their ports and endpoints, routes, and network policies in the Agent
+namespaces and in the other namespaces whose Pods CetiAdmin may list, such as
+those of `cetiadmin.platformReadNamespaces`; the nodes; the cluster-wide Cilium
+policies; and the delivery destination of the monitor. It leaves out CetiAdmin
+itself, times, messages, addresses, and the replacement of a healthy Pod. An
+unhealthy Pod counts with its name and UID, and a container restart is a
+change.
 
 The run ends after the check when that state is the same as in the last
-complete run, that run is less than 24 hours old, and no Slack report waits for
-its delivery check. Otherwise the run is complete, and at its end it records
-the state that its check read. A check that fails makes the run complete.
+complete run, that run is less than 24 hours old, the issue state that it saved
+is unchanged, and no Slack report waits for its delivery check. Otherwise the
+run is complete. At its end, it reads the state again, and it records that
+state with the issue state that it saved only when the state did not change
+while it ran. A check that fails makes the run complete, and after a complete
+run that could not record its state, the next run is complete too.
 
 So the monitor reports a change of that state at the next run, as before. A
 problem that does not change that state waits for the next complete run, within

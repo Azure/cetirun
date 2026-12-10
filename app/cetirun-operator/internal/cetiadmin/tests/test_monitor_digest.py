@@ -21,7 +21,7 @@ CILIUM = "ciliumnetworkpolicies.cilium.io"
 CILIUM_CLUSTER = "ciliumclusterwidenetworkpolicies.cilium.io"
 KINDS = {
     "deployments.apps": "Deployment", "statefulsets.apps": "StatefulSet", "daemonsets.apps": "DaemonSet",
-    "pods": "Pod", "persistentvolumeclaims": "PersistentVolumeClaim",
+    "pods": "Pod", "persistentvolumeclaims": "PersistentVolumeClaim", "services": "Service",
     "endpointslices.discovery.k8s.io": "EndpointSlice", "networkpolicies.networking.k8s.io": "NetworkPolicy",
     ROUTES: "VirtualService", CILIUM: "CiliumNetworkPolicy",
 }
@@ -72,9 +72,10 @@ def pod(namespace, name, owner_kind, owner_name, *, labels=None, restarts=0, wai
     }
 
 
-def endpoint_slice(namespace, service, *ready):
+def endpoint_slice(namespace, service, *ready, port=9120):
     return {"kind": "EndpointSlice",
             "metadata": meta(namespace, f"{service}-x1", labels={"kubernetes.io/service-name": service}),
+            "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
             "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": item}, "targetRef": {"name": "p"}}
                           for item in ready]}
 
@@ -92,6 +93,9 @@ def agent_objects(namespace, name):
              {"match": [{"uri": {"prefix": f"/ui/{name}/"}}],
               "route": [{"destination": {"host": f"{name}.{namespace}.svc.cluster.local", "port": {"number": 9120}}}]}]}},
         {"kind": "NetworkPolicy", "metadata": meta(namespace, name), "spec": {"podSelector": {}, "policyTypes": ["Egress"]}},
+        {"kind": "Service", "metadata": meta(namespace, name),
+         "spec": {"type": "ClusterIP", "clusterIP": "10.0.1.10", "selector": {"app": name},
+                  "ports": [{"name": "http", "port": 9120, "protocol": "TCP", "targetPort": 9120}]}},
     ]
 
 
@@ -239,8 +243,15 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(code, 0)
         return output
 
+    def save_assessment(self, marker):
+        """Step 6 of a complete run: the monitor saves its issue state, a private file."""
+        path = self.state_dir / "monitor-state.json"
+        path.write_text(json.dumps({"version": 1, "lastCheck": marker, "pendingDeliveries": {}, "knownIssues": {}}))
+        path.chmod(0o600)
+
     def baseline(self):
         self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+        self.save_assessment("baseline")
         self.assertEqual(self.commit(), {"result": "committed"})
         return (self.state_dir / "monitor-digest.json").read_bytes()
 
@@ -253,13 +264,15 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
         self.assert_private(self.state_dir / "monitor-digest-pending.json")
         self.assertFalse((self.state_dir / "monitor-digest.json").exists())
+        self.save_assessment("first")
         self.assertEqual(self.commit(), {"result": "committed"})
         self.assert_private(self.state_dir / "monitor-digest.json")
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
         self.assertEqual(self.check(), {"result": "unchanged"})
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
         self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
-        self.assertEqual(sorted(path.name for path in self.state_dir.iterdir()), ["monitor-digest.json"])
+        self.assertEqual(sorted(path.name for path in self.state_dir.iterdir()),
+                         ["monitor-digest.json", "monitor-state.json"])
 
     def test_values_that_change_without_a_change_of_state_keep_the_digest(self):
         self.baseline()
@@ -289,6 +302,9 @@ class MonitorDigestTests(unittest.TestCase):
         value["objects"]["kube-system"][1:3] = [pod("kube-system", f"csi-node-{s}", "DaemonSet", "csi-node")
                                                 for s in ("r7", "r8")]
         value["nodes"][0]["status"]["conditions"][0]["lastHeartbeatTime"] = "2030-01-02T00:00:00Z"
+        # A healthy same-name replacement and a new Service address are churn.
+        value["objects"]["cetirun-alpha"][1]["metadata"]["uid"] = "replaced-uid"
+        value["objects"]["cetirun-alpha"][6]["spec"]["clusterIP"] = "10.0.1.99"
         # CetiAdmin's own Agent and namespace are not monitor targets.
         value["agents"][0]["status"]["phase"] = "Provisioning"
         value["objects"]["cetirun-cetiadmin"][1]["status"]["containerStatuses"][0]["restartCount"] = 4
@@ -345,9 +361,19 @@ class MonitorDigestTests(unittest.TestCase):
         def cluster_policy(value):
             value["ccnp"][0]["spec"] = {"endpointSelector": {"matchLabels": {"app": "x"}}}
 
+        def service_target_port(value):
+            objects(value, "cetirun-alpha")[6]["spec"]["ports"][0]["targetPort"] = 9999
+
+        def service_port(value):
+            objects(value, "cetirun-alpha")[6]["spec"]["ports"][0]["port"] = 80
+
+        def endpoint_port(value):
+            objects(value, "cetirun-alpha")[3]["ports"][0]["port"] = 9999
+
         cases = {
             "agents": (agent_phase, condition_reason, new_agent, resumed),
-            "namespace/cetirun-alpha": (restart, crash, pvc_pending, endpoint_not_ready, route_drift, deny_dns),
+            "namespace/cetirun-alpha": (restart, crash, pvc_pending, endpoint_not_ready, route_drift, deny_dns,
+                                        service_target_port, service_port, endpoint_port),
             "namespace/cetirun-system": (platform_rollout_stuck,),
             "nodes": (node_not_ready,),
             "namespaces": (new_grant,),
@@ -382,19 +408,101 @@ class MonitorDigestTests(unittest.TestCase):
                 self.assertEqual(self.check(), {"reasons": ["full_run_due"], "result": "changed"})
 
     def test_a_slack_report_that_waits_for_its_delivery_check_runs_the_task(self):
-        state = self.state_dir / "monitor-state.json"
-        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
-        state.chmod(0o600)
-        self.baseline()
-        self.assertEqual(self.check(), {"result": "unchanged"})
         slack = copy.deepcopy(CONFIG)
         slack["monitor"].update(deliver="slack", slackChannel="C0123456789", slackSecretName="slack")
         self.write_config(slack)
+        state = self.state_dir / "monitor-state.json"
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
+        state.chmod(0o600)
+        self.assertEqual(self.check(), {"reasons": ["first_check", "pending_delivery"], "result": "changed"})
+        self.assertEqual(self.commit(), {"result": "committed"})
         self.assertEqual(self.check(), {"reasons": ["pending_delivery"], "result": "changed"})
-        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {}}))
+        # The next complete run confirmed the delivery and saved its issue state.
+        self.save_assessment("delivered")
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+        self.assertEqual(self.commit(), {"result": "committed"})
         self.assertEqual(self.check(), {"result": "unchanged"})
         state.chmod(0o644)
-        self.assertEqual(self.check(), {"reasons": ["pending_delivery"], "result": "changed"})
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed", "pending_delivery"], "result": "changed"})
+        # Local delivery has no delivery check to wait for.
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
+        self.write_config(CONFIG)
+        self.assertEqual(self.check(), {"reasons": ["state_changed", "assessment_changed"], "result": "changed",
+                                        "sections": ["delivery"]})
+
+    def test_a_new_delivery_destination_runs_the_task(self):
+        self.baseline()
+        for monitor in ({"deliver": "slack", "slackChannel": "C0123456789", "slackSecretName": "slack"},
+                        {"deliver": "slack", "slackChannel": "C9876543210", "slackSecretName": "slack"},
+                        {"deliver": "local"}):
+            with self.subTest(monitor=monitor):
+                config = copy.deepcopy(CONFIG)
+                config["monitor"].update(monitor)
+                self.write_config(config)
+                self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                                "sections": ["delivery"]})
+                self.assertEqual(self.commit(), {"result": "committed"})
+                self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_an_unhealthy_pod_keeps_its_identity(self):
+        def operator(first, second, second_uid=None):
+            value = cluster()
+            system = value["objects"]["cetirun-system"]
+            for index, (suffix, waiting) in enumerate((("a1", first), ("b2", second)), start=1):
+                system[index] = pod("cetirun-system", f"operator-5d4f-{suffix}", "ReplicaSet", "operator-5d4f",
+                                    labels={"pod-template-hash": "5d4f"}, waiting=waiting)
+            if second_uid:
+                system[2]["metadata"]["uid"] = second_uid
+            return value
+
+        self.write_cluster(operator("CrashLoopBackOff", None))
+        self.check()
+        self.save_assessment("a unhealthy")
+        self.assertEqual(self.commit(), {"result": "committed"})
+        # One recovers as the other fails: the same counts, another Pod to diagnose.
+        self.write_cluster(operator(None, "CrashLoopBackOff"))
+        self.assertEqual(self.check()["sections"], ["namespace/cetirun-system"])
+        self.save_assessment("b unhealthy")
+        self.assertEqual(self.commit(), {"result": "committed"})
+        # A replacement with the same name and the same symptom is a new identity.
+        self.write_cluster(operator(None, "CrashLoopBackOff", second_uid="replacement-uid"))
+        self.assertEqual(self.check()["sections"], ["namespace/cetirun-system"])
+
+    def test_a_commit_takes_the_state_only_when_the_run_ends_on_it(self):
+        committed = self.baseline()
+        for start, end in ((lambda value: value["nodes"].pop(), lambda value: None),
+                           (lambda value: None, lambda value: value["nodes"].pop())):
+            with self.subTest(start=start, end=end):
+                (self.state_dir / "monitor-digest.json").write_bytes(committed)
+                value = cluster()
+                start(value)
+                self.write_cluster(value)
+                self.check()
+                # The state changes while the run assesses it, and the run saves its issue state.
+                value = cluster()
+                end(value)
+                self.write_cluster(value)
+                self.save_assessment(f"run {start}")
+                self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
+                self.assertEqual((self.state_dir / "monitor-digest.json").read_bytes(), committed)
+                self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+                self.assertIn("assessment_changed", self.check()["reasons"])
+
+    def test_an_issue_state_saved_without_a_commit_makes_the_next_run_complete(self):
+        self.baseline()
+        # A complete run without a checkId, or one that stopped between saving and committing.
+        self.save_assessment("later run")
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        (self.state_dir / "monitor-state.json").unlink()
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+
+    def test_a_commit_needs_the_saved_issue_state(self):
+        self.check()
+        self.assertEqual(self.commit(), {"reasons": ["no_assessment"], "result": "not_committed"})
+        self.assertFalse((self.state_dir / "monitor-digest.json").exists())
+        self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
 
     def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
         self.baseline()
