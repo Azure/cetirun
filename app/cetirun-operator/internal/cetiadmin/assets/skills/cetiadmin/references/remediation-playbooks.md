@@ -186,19 +186,32 @@ an alias subdomain, or port 18789.
 
 A route that differs from the Agent's Service, for example a VirtualService
 destination port that the Service does not have, can come from a write outside
-the Operator. Before you name a cause, read who wrote the route:
+the Operator. The standard route of an Agent is the VirtualService
+`cetirun-<Agent name>` in the namespace of the Agent. Read only its path
+prefixes, its destinations, and its managed-field entries. Do not print other
+routes or the rest of this one: headers and annotations can hold values that
+must not reach the model and, by default, the spend logs of the AI Gateway.
 
 ```sh
-kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservices --show-managed-fields -o yaml
+kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservice "cetirun-$CETIADMIN_TARGET_NAME" --show-managed-fields -o jsonpath='{range .spec.http[*]}{.match[*].uri.prefix} {.route[*].destination.host}:{.route[*].destination.port.number}{"\n"}{end}{range .metadata.managedFields[*]}{.manager} {.operation} {.time} {.fieldsV1}{"\n"}{end}'
 ```
 
-Each entry of `metadata.managedFields` names a manager, an operation, and the
-time of the write. A manager whose name starts with `kubectl`, for example
-`kubectl-patch` or `kubectl-edit`, made a change with kubectl; the Operator does
-not use kubectl. The Operator checks the standard route of a Ready Agent about
-every 10 minutes and writes it again when it differs, so such a change lasts at
-most until that check. Report the change with its manager and time. Report an
-Operator defect only when the route is still wrong 10 minutes later.
+Each managed-field entry names a manager and, in `fieldsV1`, the fields that
+this manager wrote last. The HTTP routes are one field, `f:http` under `f:spec`:
+only the entry that has it can have set the wrong destination. A manager whose
+name starts with `kubectl`, for example `kubectl-patch`, used kubectl, which the
+Operator does not use. The `time` of an entry is the last write of its manager
+to any of its fields, for example an annotation, so it does not date the wrong
+value. When no entry has the field, or you cannot tell which one has it, report
+the mismatch and leave the writer and the time unknown.
+
+Report the outage when you observe it. When the Operator checks the standard
+route of a Ready Agent, about every 10 minutes, it writes the hosts, the
+gateways, and the HTTP routes again, but not every field: for example, it does
+not restore `exportTo` of an ordinary built-in Agent. The check can also fail,
+with `IngressReady` `False` and the reason `VirtualServiceFailed`. So read the
+route again later, and report whether the affected field was restored and which
+entry has it now. Do not infer an Operator defect from the time that passed.
 
 For a standard route that drifted, correct only permitted authoritative Agent
 intent and let the Operator regenerate the route. Observe a current
