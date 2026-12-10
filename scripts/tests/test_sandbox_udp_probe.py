@@ -352,6 +352,62 @@ class SandboxUDPProbeTests(unittest.TestCase):
         self.assertNotIn("tolerations", probe_pod["spec"])
         self.assertEqual(probe_pod["spec"]["runtimeClassName"], "flex-site-a")
 
+    def test_run_id_and_interrupt_during_cleanup_ownership_check_preserve_identity_and_uid_guard(self):
+        # --run-id is rejected for read-only modes and for malformed values.
+        for bad_args in (
+            ["preflight", "--kubeconfig", "/example/test-config", "--context", "explicit",
+             "--cluster-uid", "expected", "--run-id", "a" * 32],
+            ["network-smoke", "--kubeconfig", "/example/test-config", "--context", "explicit",
+             "--cluster-uid", "expected", "--run-id", "not-32-hex"],
+        ):
+            with self.subTest(bad_args=bad_args), \
+                    patch.object(qualify, "Kubernetes") as client, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(qualify.main(bad_args), 2)
+                self.assertFalse(client.called)
+                self.assertIn("--run-id", json.loads(output.getvalue())["error"])
+
+        # Interrupting network-smoke during cleanup's namespace ownership check still prints
+        # valid JSON containing testRun, testNamespace, testNamespaceUID, and cleanupComplete=False,
+        # without issuing an unguarded delete.
+        run_id = "0123456789abcdef0123456789abcdef"
+        kube = FakeKubernetes()
+        kube.handler = "runc"
+        orig_get = kube.get
+        orig_run = kube.run
+        delete_calls = []
+
+        def interrupt_on_cleanup_ownership_get(resource, name, namespace=None, absent_ok=False):
+            if resource == "namespace" and absent_ok:
+                raise KeyboardInterrupt("interrupted during cleanup ownership check")
+            val = orig_get(resource, name, namespace, absent_ok)
+            if resource == "runtimeclass":
+                return {**val, "metadata": {"uid": "live-rc-flex-a-uid"}}
+            return val
+
+        def record_run(args, document=None):
+            if args and args[0] == "delete":
+                delete_calls.append(args)
+            return orig_run(args, document)
+
+        kube.get = interrupt_on_cleanup_ownership_get
+        kube.run = record_run
+        args = ["network-smoke", "--kubeconfig", "/example/test-config", "--context", "explicit",
+                "--cluster-uid", "expected", "--runtime-class", "flex-site-a", "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a", "--probe-image", IMAGE,
+                "--network-protocol", "UDP", "--run-id", run_id, "--allow-test-resources"]
+        with patch.object(qualify, "Kubernetes", return_value=kube), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = qualify.main(args)
+        self.assertEqual(code, 130)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["testRun"], run_id)
+        self.assertEqual(result["testNamespace"], f"cetirun-sandbox-probe-{run_id[:12]}")
+        self.assertEqual(result["testNamespaceUID"], "namespace-uid")
+        self.assertFalse(result["cleanupComplete"])
+        self.assertEqual(delete_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

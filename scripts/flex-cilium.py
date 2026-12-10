@@ -256,10 +256,11 @@ MANDATORY_EXCLUSION_CIDRS = (
 class FlexCiliumError(Exception):
     """Sanitized failure that never exposes upstream credentials or endpoints."""
 
-    def __init__(self, reason, status="blocked"):
+    def __init__(self, reason, status="blocked", *, cleanup=None):
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.cleanup = copy.deepcopy(cleanup) if isinstance(cleanup, dict) else None
 
 
 class FlexCiliumInterruptedError(KeyboardInterrupt):
@@ -738,8 +739,10 @@ class ExplicitTargetRunner:
                     check=False,
                     env=env,
                 )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
+            except OSError as error:
+                raise FlexCiliumError("delegated-script-spawn-failed") from error
+            except subprocess.TimeoutExpired as error:
+                raise FlexCiliumError("delegated-script-timed-out") from error
             return {
                 "returncode": completed.returncode,
                 "document": self._parse_delegated_output(completed.stdout),
@@ -760,7 +763,7 @@ class ExplicitTargetRunner:
                 popen_kwargs["start_new_session"] = True
             proc = self._popen(command, **popen_kwargs)
         except OSError as error:
-            raise FlexCiliumError("delegated-script-unavailable-or-timed-out") from error
+            raise FlexCiliumError("delegated-script-spawn-failed") from error
 
         timed_out = False
         cancelled = False
@@ -1332,8 +1335,17 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "kubeProxyReplacement": kpr_enabled,
             "wireguardEnabled": str(cilium_data.get("enable-wireguard", "")).lower() == "true",
             "strictModeEgress": str(
-                cilium_data.get("enable-encryption-strict-mode", cilium_data.get("enable-encryption-strict-mode-egress", ""))
+                cilium_data.get(
+                    "enable-encryption-strict-mode-egress",
+                    cilium_data.get("enable-encryption-strict-mode", ""),
+                )
             ).lower() == "true",
+            "strictModeEgressCIDR": str(
+                cilium_data.get(
+                    "encryption-strict-egress-cidr",
+                    cilium_data.get("encryption-strict-mode-cidr", ""),
+                )
+            ).strip(),
             "strictModeIngress": str(
                 cilium_data.get("enable-encryption-strict-mode-ingress", "")
             ).lower() == "true",
@@ -2152,13 +2164,13 @@ def build_qualify_preflight_cmd(target, runtime_class, runtime_handler, storage_
 
 
 def build_qualify_network_smoke_cmd(
-    target, runtime_class, runtime_handler, storage_class, probe_image, protocol
+    target, runtime_class, runtime_handler, storage_class, probe_image, protocol, *, run_id=None
 ):
     if protocol not in ("TCP", "UDP"):
         raise FlexCiliumError("invalid-network-smoke-protocol")
     if not isinstance(probe_image, str) or not PINNED_IMAGE_RE.fullmatch(probe_image):
         raise FlexCiliumError("digest-pinned-probe-image-required")
-    return [
+    cmd = [
         sys.executable,
         "-B",
         str(QUALIFY_SCRIPT),
@@ -2182,6 +2194,11 @@ def build_qualify_network_smoke_cmd(
         "--server-system-pool",
         "--allow-test-resources",
     ]
+    if run_id is not None:
+        if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise FlexCiliumError("invalid-network-smoke-run-id")
+        cmd.extend(["--run-id", run_id])
+    return cmd
 
 
 def build_native_network_verify_cmd(target, plan_path, result_paths):
@@ -4370,13 +4387,26 @@ def evaluate_verify_governance(
     }
     smoke_invs = []
     if probe_image is not None:
+        used_smoke_runs = set()
         for protocol in ("TCP", "UDP"):
+            run_id = uuid.uuid4().hex
+            while run_id in used_smoke_runs or run_id[:12] in {r[:12] for r in used_smoke_runs}:
+                run_id = uuid.uuid4().hex
+            used_smoke_runs.add(run_id)
             smoke_invs.append({
                 "tool": "scripts/sandbox-platform-qualify.py",
                 "purpose": f"network-smoke-{protocol.lower()}",
                 "timeout": DELEGATED_SMOKE_TIMEOUT,
+                "run": run_id,
+                "expectedNamespace": f"cetirun-sandbox-probe-{run_id[:12]}",
                 "argv": build_qualify_network_smoke_cmd(
-                    target, runtime_class, runtime_handler, storage_class, probe_image, protocol
+                    target,
+                    runtime_class,
+                    runtime_handler,
+                    storage_class,
+                    probe_image,
+                    protocol,
+                    run_id=run_id,
                 ),
             })
     verify_inv = None
@@ -4514,8 +4544,37 @@ def evaluate_verify_governance(
 
         mandatory_live = {}
         remaining_resources = []
+        smoke_runs = {}
         had_active_probes = False
         all_cleanup_ok = True
+        delegated_launch_error = ""
+
+        def _record_smoke_outcome(inv, *, receipt=None, interrupted=False, launch_error=None):
+            nonlocal all_cleanup_ok
+            purpose = inv["purpose"]
+            rec = receipt if isinstance(receipt, dict) else {}
+            ns = rec.get("testNamespace") if isinstance(rec.get("testNamespace"), str) and rec.get("testNamespace").strip() else inv["expectedNamespace"]
+            run_val = rec.get("testRun") if isinstance(rec.get("testRun"), str) and rec.get("testRun").strip() else inv["run"]
+            uid_val = rec.get("testNamespaceUID") if isinstance(rec.get("testNamespaceUID"), str) and rec.get("testNamespaceUID").strip() else None
+            cleanup_ok = rec.get("cleanupComplete") is True
+            spawn_failed = launch_error == "delegated-script-spawn-failed"
+            entry = {
+                "run": run_val,
+                "namespace": ns,
+                "cleanupComplete": cleanup_ok,
+                **({"namespaceUID": uid_val} if uid_val else {}),
+                **({"interrupted": True} if interrupted else {}),
+                **({"started": False} if spawn_failed else {}),
+                **({"error": launch_error} if launch_error else {}),
+            }
+            smoke_runs[purpose] = entry
+            if not cleanup_ok:
+                all_cleanup_ok = False
+                if not spawn_failed:
+                    id_suffix = f"(run={run_val},uid={uid_val})" if uid_val else f"(run={run_val})"
+                    item = f"{purpose}:{ns}{id_suffix}"
+                    if item not in remaining_resources:
+                        remaining_resources.append(item)
 
         try:
             # Always run delegated preflight first.
@@ -4555,6 +4614,8 @@ def evaluate_verify_governance(
             if not preflight_gate_reason:
                 for inv in (*smoke_invs, *([verify_inv] if verify_inv else [])):
                     purpose = inv["purpose"]
+                    if purpose.startswith("network-smoke-"):
+                        had_active_probes = True
                     try:
                         run_out = runner.run_delegated_script(
                             inv["argv"],
@@ -4564,31 +4625,34 @@ def evaluate_verify_governance(
                     except KeyboardInterrupt as child_exc:
                         if purpose.startswith("network-smoke-"):
                             child_doc = child_exc.document if isinstance(child_exc, FlexCiliumInterruptedError) else None
-                            if not (isinstance(child_doc, dict) and child_doc.get("cleanupComplete") is True):
-                                all_cleanup_ok = False
-                                ns = child_doc.get("testNamespace") if isinstance(child_doc, dict) else None
-                                item = f"{purpose}:{ns or 'unconfirmed'}"
-                                if item not in remaining_resources:
-                                    remaining_resources.append(item)
+                            _record_smoke_outcome(inv, receipt=child_doc, interrupted=True)
                         raise
+                    except FlexCiliumError as child_err:
+                        delegated_receipts[purpose] = {
+                            "returncode": 1,
+                            "receipt": None,
+                            "timedOut": child_err.reason == "delegated-script-timed-out",
+                            "cleanupGraceExhausted": False,
+                            "error": child_err.reason,
+                        }
+                        if purpose.startswith("network-smoke-"):
+                            _record_smoke_outcome(inv, receipt=None, launch_error=child_err.reason)
+                        else:
+                            all_cleanup_ok = False
+                        delegated_launch_error = child_err.reason
+                        break
                     delegated_receipts[purpose] = {
                         "returncode": run_out["returncode"],
                         "receipt": run_out["document"],
                         "timedOut": bool(run_out.get("timedOut", False)),
                         "cleanupGraceExhausted": bool(run_out.get("cleanupGraceExhausted", False)),
                     }
-                    # Record each child's cleanup outcome immediately as it arrives so a later
-                    # cancellation never drops an already-reported leftover namespace.
+                    # Record each child's run, namespace, and cleanup outcome immediately as it arrives
+                    # so a later cancellation or launch failure never drops earlier leftovers.
                     if purpose.startswith("network-smoke-"):
-                        rec = run_out["document"]
-                        if not (isinstance(rec, dict) and rec.get("cleanupComplete") is True):
-                            all_cleanup_ok = False
-                            ns = rec.get("testNamespace") if isinstance(rec, dict) else None
-                            item = f"{purpose}:{ns or 'unconfirmed'}"
-                            if item not in remaining_resources:
-                                remaining_resources.append(item)
+                        _record_smoke_outcome(inv, receipt=run_out["document"])
 
-                if probe_image is not None:
+                if probe_image is not None and not delegated_launch_error:
                     had_active_probes = True
                     tcp_entry = delegated_receipts.get("network-smoke-tcp", {})
                     udp_entry = delegated_receipts.get("network-smoke-udp", {})
@@ -4697,6 +4761,13 @@ def evaluate_verify_governance(
                         },
                         **({"cidrObservation": cidr_obs} if cidr_obs is not None else {}),
                     }
+                elif probe_image is not None and delegated_launch_error:
+                    mandatory_live["default-deny-precedence-cidr-ports"] = {
+                        "status": "failed",
+                        "witnessReachable": False,
+                        "reason": delegated_launch_error,
+                        "delegatedTo": "scripts/sandbox-platform-qualify.py",
+                    }
             else:
                 mandatory_live["default-deny-precedence-cidr-ports"] = {
                     "status": "failed",
@@ -4712,6 +4783,10 @@ def evaluate_verify_governance(
                     if item not in rem:
                         rem.append(item)
                 merged["remainingResources"] = rem
+                if smoke_runs:
+                    merged["smokeRuns"] = copy.deepcopy(smoke_runs)
+                for key, val in probe_cleanup_meta.items():
+                    merged.setdefault(key, val)
                 if rem:
                     merged["complete"] = False
                     merged["verified"] = False
@@ -4720,9 +4795,21 @@ def evaluate_verify_governance(
                 "complete": False,
                 "verified": False,
                 "remainingResources": list(remaining_resources),
+                **({"smokeRuns": copy.deepcopy(smoke_runs)} if smoke_runs else {}),
                 **probe_cleanup_meta,
             }
             raise FlexCiliumInterruptedError(cleanup_info, "verify-governance-interrupted") from exc
+        except FlexCiliumError as exc:
+            if remaining_resources or smoke_runs or probe_cleanup_meta:
+                cleanup_info = {
+                    "complete": False,
+                    "verified": False,
+                    "remainingResources": list(remaining_resources),
+                    **({"smokeRuns": copy.deepcopy(smoke_runs)} if smoke_runs else {}),
+                    **probe_cleanup_meta,
+                }
+                raise FlexCiliumError(exc.reason, exc.status, cleanup=cleanup_info) from exc
+            raise
         finally:
             if installed_sigterm and previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
@@ -4744,6 +4831,7 @@ def evaluate_verify_governance(
                 "complete": cleanup_complete,
                 "verified": cleanup_complete,
                 "remainingResources": remaining_resources,
+                **({"smokeRuns": copy.deepcopy(smoke_runs)} if smoke_runs else {}),
                 **probe_cleanup_meta,
             },
         }
@@ -4948,7 +5036,7 @@ def evaluate_verify_governance(
             "verified": verified,
             "remainingResources": remaining,
         }
-        for extra_key in ("probeNamespace", "probeNamespaceUID", "run", "probePVC", "boundPV"):
+        for extra_key in ("probeNamespace", "probeNamespaceUID", "run", "probePVC", "boundPV", "smokeRuns"):
             if extra_key in raw_cleanup:
                 cleanup_status[extra_key] = copy.deepcopy(raw_cleanup[extra_key])
 
@@ -6197,6 +6285,89 @@ def evaluate_status(target, snapshot):
             **({"driftedPods": csi_drifted_pods} if csi_drifted_pods else {}),
         })
 
+    # Ready plugin coverage across expected workers and Ready CSI controller on AKS system pool
+    aks_node_names = sorted({
+        node.get("name", "")
+        for node in aks_nodes
+        if isinstance(node, dict) and node.get("name")
+    })
+    aks_system_names = {
+        node.get("name", "")
+        for node in aks_nodes
+        if isinstance(node, dict)
+        and node.get("name")
+        and isinstance(node.get("labels"), dict)
+        and node["labels"].get("kubernetes.azure.com/mode") == "system"
+    }
+    csi = snapshot.get("csi")
+    nfs_driver_present = False
+    nfs_ctrl_on_flex = False
+    nfs_ctrl_ready_system = False
+    nfs_node_ready_flex = False
+    missing_nfs_flex = []
+    if not isinstance(csi, dict):
+        add_finding("csiCoverage", "error", "missing-csi-observation")
+    else:
+        drivers = csi.get("drivers", [])
+        nfs_driver_present = isinstance(drivers, list) and "nfs.csi.k8s.io" in drivers
+        if not nfs_driver_present:
+            add_finding("csiCoverage", "error", "nfs-csi-driver-required", {
+                "drivers": drivers if isinstance(drivers, list) else [],
+            })
+        nfs_ctrl_on_flex = csi.get("nfsControllerOnFlex") is True
+        nfs_ctrl_ready_system = csi.get("nfsControllerReadyOnSystem") is True
+        nfs_node_ready_flex = csi.get("nfsNodeReadyOnFlex") is True
+        missing_nfs_flex = sorted({
+            n for n in (csi.get("missingNfsNodeFlexNodes") or [])
+            if isinstance(n, str) and n
+        })
+        if isinstance(csi_node_pods, dict) and live_flex_names:
+            ready_csi_node_flex = {
+                info.get("node", "")
+                for info in csi_node_pods.values()
+                if isinstance(info, dict) and info.get("ready") is True and info.get("node") in set(live_flex_names)
+            }
+            pod_missing_csi_flex = sorted(set(live_flex_names) - ready_csi_node_flex)
+            if pod_missing_csi_flex:
+                nfs_node_ready_flex = False
+                missing_nfs_flex = sorted(set(missing_nfs_flex) | set(pod_missing_csi_flex))
+        if isinstance(csi_ctrl_pods, dict):
+            has_ready_ctrl_on_system = False
+            for info in csi_ctrl_pods.values():
+                if not isinstance(info, dict):
+                    continue
+                node_name = info.get("node", "")
+                if node_name in set(live_flex_names):
+                    nfs_ctrl_on_flex = True
+                if node_name not in aks_system_names:
+                    nfs_ctrl_ready_system = False
+                elif info.get("ready") is True:
+                    has_ready_ctrl_on_system = True
+            if not has_ready_ctrl_on_system:
+                nfs_ctrl_ready_system = False
+        if nfs_ctrl_on_flex:
+            add_finding("csiCoverage", "error", "csi-nfs-controller-must-run-on-aks-system-nodes")
+        elif not nfs_ctrl_ready_system:
+            add_finding("csiCoverage", "error", "csi-nfs-controller-not-ready-on-aks-system-pool")
+        if not nfs_node_ready_flex or missing_nfs_flex:
+            add_finding("csiCoverage", "error", "csi-nfs-node-not-ready-on-flex-nodes", {
+                "missingFlexNodes": missing_nfs_flex,
+            })
+
+    missing_cilium_nodes = []
+    expected_cilium_nodes = sorted(set(live_flex_names) | set(aks_node_names))
+    if isinstance(cilium_running_pods, dict) and expected_cilium_nodes:
+        ready_cilium_nodes = {
+            info.get("node", "")
+            for info in cilium_running_pods.values()
+            if isinstance(info, dict) and info.get("ready") is True and info.get("node")
+        }
+        missing_cilium_nodes = [n for n in expected_cilium_nodes if n not in ready_cilium_nodes]
+        if missing_cilium_nodes:
+            add_finding("ownership", "error", "cilium-not-ready-on-all-nodes", {
+                "missingNodes": missing_cilium_nodes,
+            })
+
     host_readiness = snapshot.get("flexHostReadiness")
     min_kernel = tuple(int(part) for part in PINNED_VERSION_MATRIX["hostKernelMin"].split("."))
     kernel_drifted_nodes = []
@@ -6235,9 +6406,30 @@ def evaluate_status(target, snapshot):
         add_finding("socketLB", "error", "bpf-lb-sock-hostns-only-not-true", {"observed": sock_str or "missing"})
 
     # 3. WireGuard strict mode & MTU health
+    aks_pod_cidr = parse_ipv4_cidr(aks.get("podCidr"))
+    cilium_pool_cidr = parse_ipv4_cidr(cilium.get("clusterPoolIPv4CIDR"))
+    expected_pod_cidr = aks_pod_cidr if aks_pod_cidr is not None else cilium_pool_cidr
+
     wg_enabled = cilium.get("wireguardEnabled") is True
     strict_egress = cilium.get("strictModeEgress") is True
     strict_ingress = cilium.get("strictModeIngress") is True
+    raw_strict_egress_cidr = cilium.get("strictModeEgressCIDR")
+    if not isinstance(raw_strict_egress_cidr, str) or not raw_strict_egress_cidr.strip():
+        cilium_cm = cilium.get("configMap") if isinstance(cilium.get("configMap"), dict) else {}
+        raw_strict_egress_cidr = str(
+            cilium_cm.get(
+                "encryption-strict-egress-cidr",
+                cilium_cm.get("encryption-strict-mode-cidr", ""),
+            )
+        ).strip()
+    else:
+        raw_strict_egress_cidr = raw_strict_egress_cidr.strip()
+    strict_egress_cidr_net = parse_ipv4_cidr(raw_strict_egress_cidr)
+    strict_egress_cidr_aligned = (
+        strict_egress_cidr_net is not None
+        and expected_pod_cidr is not None
+        and strict_egress_cidr_net == expected_pod_cidr
+    )
     configured_mtu = cilium.get("mtu")
     measured_mtu = snapshot.get("measuredPathMTU")
     mtu_match = type(configured_mtu) is int and type(measured_mtu) is int and configured_mtu == measured_mtu
@@ -6249,6 +6441,16 @@ def evaluate_status(target, snapshot):
     if not (strict_egress and strict_ingress):
         add_finding("wireguardAndMTU", "error", "wireguard-strict-mode-incomplete", {
             "strictModeEgress": strict_egress, "strictModeIngress": strict_ingress,
+        })
+    if strict_egress_cidr_net is None:
+        add_finding("wireguardAndMTU", "drift", "wireguard-strict-egress-cidr-missing-or-invalid", {
+            "observedStrictEgressCidr": raw_strict_egress_cidr or "missing",
+            "expectedPodCidr": str(expected_pod_cidr) if expected_pod_cidr is not None else (aks.get("podCidr") or "missing"),
+        })
+    elif expected_pod_cidr is not None and strict_egress_cidr_net != expected_pod_cidr:
+        add_finding("wireguardAndMTU", "drift", "wireguard-strict-egress-cidr-drift", {
+            "observedStrictEgressCidr": str(strict_egress_cidr_net),
+            "expectedPodCidr": str(expected_pod_cidr),
         })
     if not mtu_match:
         add_finding("wireguardAndMTU", "drift", "cilium-mtu-differs-from-measured-underlay-path-mtu", {
@@ -6272,8 +6474,6 @@ def evaluate_status(target, snapshot):
         add_finding("nodeMembership", "error", taint_check["reason"], taint_check.get("details"))
 
     # 5. CIDR drift (podCidr alignment, 5-network overlap, unregistered Flex node IPs)
-    aks_pod_cidr = parse_ipv4_cidr(aks.get("podCidr"))
-    cilium_pool_cidr = parse_ipv4_cidr(cilium.get("clusterPoolIPv4CIDR"))
     pod_cidr_aligned = aks_pod_cidr is not None and cilium_pool_cidr is not None and aks_pod_cidr == cilium_pool_cidr
     if not pod_cidr_aligned:
         add_finding("cidrDrift", "error", "pod-cidr-cilium-cluster-pool-drift", {
@@ -6366,12 +6566,29 @@ def evaluate_status(target, snapshot):
         "wireguardAndMTU": {
             "wireguardEnabled": wg_enabled,
             "strictModeEgress": strict_egress,
+            "strictModeEgressCIDR": str(strict_egress_cidr_net) if strict_egress_cidr_net is not None else (raw_strict_egress_cidr or "missing"),
+            "strictModeEgressCIDRMatchesPodCIDR": strict_egress_cidr_aligned,
             "strictModeIngress": strict_ingress,
             "configuredCiliumMTU": configured_mtu,
             "measuredPathMTU": measured_mtu,
             "mtuMatchesUnderlay": mtu_match,
             "unreachableNodes": unreachable_nodes,
             "controllersFailing": failing_controllers,
+        },
+        "csiCoverage": {
+            "nfsDriverPresent": nfs_driver_present,
+            "nfsControllerOnFlex": nfs_ctrl_on_flex,
+            "nfsControllerReadyOnSystem": nfs_ctrl_ready_system,
+            "nfsNodeReadyOnFlex": nfs_node_ready_flex,
+            "missingNfsNodeFlexNodes": missing_nfs_flex,
+            "compliant": (
+                isinstance(csi, dict)
+                and nfs_driver_present
+                and not nfs_ctrl_on_flex
+                and nfs_ctrl_ready_system
+                and nfs_node_ready_flex
+                and len(missing_nfs_flex) == 0
+            ),
         },
         "nodeMembership": {
             "aksNodeCount": len(aks_nodes),
@@ -6386,8 +6603,9 @@ def evaluate_status(target, snapshot):
             "unregisteredFlexNodeIPs": unregistered_flex_ips,
         },
         "ownership": {
-            "compliant": ownership_check["status"] == "passed",
+            "compliant": ownership_check["status"] == "passed" and len(missing_cilium_nodes) == 0,
             "reason": ownership_check["reason"],
+            **({"missingCiliumNodes": missing_cilium_nodes} if missing_cilium_nodes else {}),
             "details": ownership_check.get("details", {}),
             "supportBoundary": "customer-or-vendor-cni-operations",
         },
@@ -6643,6 +6861,7 @@ def main(argv=None, *, runner=None):
             "status": error.status,
             "qualifiesExecution": False,
             "error": error.reason,
+            **({"cleanup": error.cleanup} if error.cleanup is not None else {}),
         }, sort_keys=True))
         return 1
 

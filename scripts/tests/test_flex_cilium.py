@@ -104,6 +104,7 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
             "kubeProxyReplacement": True,
             "wireguardEnabled": True,
             "strictModeEgress": True,
+            "strictModeEgressCIDR": "10.83.0.0/16",
             "strictModeIngress": True,
             "mtu": path_mtu,
             "unreachableNodes": 0,
@@ -1055,6 +1056,7 @@ def _make_healthy_live_runner(
     smoke_tcp_cleanup_complete=None,
     smoke_interrupt_protocol=None,
     smoke_interrupt_doc=None,
+    smoke_spawn_error_protocol=None,
     smoke_omit_runtime_class=False,
     smoke_cluster_uid_override=None,
     smoke_rc_uid_override=None,
@@ -1079,6 +1081,8 @@ def _make_healthy_live_runner(
     nfs_ctrl_pod_version="4.11.0",
     nfs_node_flex_pod_version="4.11.0",
     cilium_flex_pod_version="1.20.5",
+    pod_cidr="10.83.0.0/16",
+    strict_egress_cidr="10.83.0.0/16",
     pv_volume_handle_override=None,
     pre_existing_available_pv=False,
     pv_reclaims_on_ns_delete=True,
@@ -1093,7 +1097,9 @@ def _make_healthy_live_runner(
     subnet_fail_ids=None,
     aks_subnets=None,
     csi_node_flex_ready=True,
+    csi_node_ready_nodes=None,
     csi_controller_on_system=True,
+    csi_controller_ready=True,
     kpr_enabled=True,
     kube_proxy_on_flex=False,
     rc_tolerations=None,
@@ -1353,7 +1359,7 @@ def _make_healthy_live_runner(
                     "autoUpgradeProfile": {"upgradeChannel": "patch"},
                     "networkProfile": {
                         "networkPlugin": "none",
-                        "podCidr": "10.83.0.0/16",
+                        "podCidr": pod_cidr,
                         "serviceCidr": "10.84.0.0/16",
                     },
                     "serviceMeshProfile": {
@@ -1696,17 +1702,18 @@ def _make_healthy_live_runner(
                         "items": [{"metadata": {"name": "istio-asm-1-31", "labels": {"istio.io/rev": "asm-1-31"}}}],
                     }))
                 if "configmap" in cmd and "cilium-config" in cmd:
-                    return completed(json.dumps({
-                        "data": {
-                            "cluster-pool-ipv4-cidr": "10.83.0.0/16",
-                            "bpf-lb-sock-hostns-only": "true",
-                            "kube-proxy-replacement": "true" if kpr_enabled else "false",
-                            "enable-wireguard": "true",
-                            "enable-encryption-strict-mode": "true",
-                            "enable-encryption-strict-mode-ingress": "true",
-                            "mtu": "1500",
-                        },
-                    }))
+                    cm_data = {
+                        "cluster-pool-ipv4-cidr": pod_cidr,
+                        "bpf-lb-sock-hostns-only": "true",
+                        "kube-proxy-replacement": "true" if kpr_enabled else "false",
+                        "enable-wireguard": "true",
+                        "enable-encryption-strict-mode-egress": "true",
+                        "enable-encryption-strict-mode-ingress": "true",
+                        "mtu": "1500",
+                    }
+                    if strict_egress_cidr is not None:
+                        cm_data["encryption-strict-egress-cidr"] = strict_egress_cidr
+                    return completed(json.dumps({"data": cm_data}))
                 if "nodes" in cmd:
                     return completed(json.dumps({"items": _cluster_nodes()}))
                 if "csidrivers" in cmd:
@@ -1796,8 +1803,12 @@ def _make_healthy_live_runner(
                                 }],
                             },
                             "status": {
-                                "conditions": [{"type": "Ready", "status": "True"}],
-                                "containerStatuses": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_ctrl_pod_version}", "ready": True}],
+                                "conditions": [{"type": "Ready", "status": "True" if csi_controller_ready else "False"}],
+                                "containerStatuses": [{
+                                    "name": "nfs",
+                                    "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_ctrl_pod_version}",
+                                    "ready": bool(csi_controller_ready),
+                                }],
                             },
                         })
                     return completed(json.dumps({"items": ctrl_items}))
@@ -1810,30 +1821,40 @@ def _make_healthy_live_runner(
                             "containerStatuses": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0", "ready": True}],
                         },
                     }]
-                    if csi_node_flex_ready:
+                    flex_names_all = ["flex-site-a-01"] + [extra["metadata"]["name"] for extra in (extra_flex_nodes or [])]
+                    if csi_node_ready_nodes is not None:
+                        ready_set = set(csi_node_ready_nodes)
+                    elif csi_node_flex_ready:
+                        ready_set = set(flex_names_all)
+                    else:
+                        ready_set = set()
+                    for idx_fn, fn in enumerate(flex_names_all):
+                        if fn not in ready_set:
+                            continue
+                        pod_name = "csi-nfs-node-flex-0" if idx_fn == 0 else f"csi-nfs-node-{fn}"
+                        pod_ver = nfs_node_flex_pod_version if idx_fn == 0 else "4.11.0"
                         items.append({
-                            "metadata": {"name": "csi-nfs-node-flex-0"},
-                            "spec": {"nodeName": "flex-site-a-01"},
+                            "metadata": {"name": pod_name},
+                            "spec": {"nodeName": fn},
                             "status": {
                                 "conditions": [{"type": "Ready", "status": "True"}],
-                                "containerStatuses": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_node_flex_pod_version}", "ready": True}],
+                                "containerStatuses": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{pod_ver}", "ready": True}],
                             },
                         })
-                        for extra in (extra_flex_nodes or []):
-                            items.append({
-                                "metadata": {"name": f"csi-nfs-node-{extra['metadata']['name']}"},
-                                "spec": {"nodeName": extra["metadata"]["name"]},
-                                "status": {
-                                    "conditions": [{"type": "Ready", "status": "True"}],
-                                    "containerStatuses": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0", "ready": True}],
-                                },
-                            })
                     return completed(json.dumps({"items": items}))
                 if "pods" in cmd and "k8s-app=cilium" in cmd:
                     items = [
                         {
                             "metadata": {"name": "cilium-aks-0"},
                             "spec": {"nodeName": "aks-system-0"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
+                        },
+                        {
+                            "metadata": {"name": "cilium-aks-kata-0"},
+                            "spec": {"nodeName": "aks-kata-0"},
                             "status": {
                                 "conditions": [{"type": "Ready", "status": "True"}],
                                 "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
@@ -1929,6 +1950,9 @@ def _make_healthy_live_runner(
                 proto = cmd[cmd.index("--network-protocol") + 1]
                 rc_val = cmd[cmd.index("--runtime-class") + 1]
                 cl_uid = cmd[cmd.index("--cluster-uid") + 1]
+                run_arg = cmd[cmd.index("--run-id") + 1] if "--run-id" in cmd else ""
+                if smoke_spawn_error_protocol and proto == smoke_spawn_error_protocol:
+                    raise OSError(f"simulated spawn failure for {proto}")
                 if smoke_interrupt_protocol and proto == smoke_interrupt_protocol:
                     if smoke_interrupt_doc is not None:
                         raise flex.FlexCiliumInterruptedError(
@@ -1949,7 +1973,8 @@ def _make_healthy_live_runner(
                     "qualifiesExecution": False,
                     "clusterUID": cl_uid if smoke_cluster_uid_override is None else smoke_cluster_uid_override,
                     "networkProtocol": proto,
-                    "testNamespace": f"cetirun-sandbox-probe-{proto.lower()}",
+                    "testNamespace": f"cetirun-sandbox-probe-{run_arg[:12]}" if run_arg else f"cetirun-sandbox-probe-{proto.lower()}",
+                    **({"testRun": run_arg} if run_arg else {}),
                     "cleanupComplete": this_cleanup,
                     "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
                 }
@@ -3943,8 +3968,14 @@ class Round7ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertEqual(payload["status"], "cancelled")
         rem = payload["cleanup"]["remainingResources"]
-        self.assertIn("network-smoke-tcp:cetirun-sandbox-probe-tcp", rem)
-        self.assertIn("network-smoke-udp:cetirun-sandbox-probe-udp-leftover", rem)
+        smoke_runs = payload["cleanup"]["smokeRuns"]
+        tcp_run = smoke_runs["network-smoke-tcp"]["run"]
+        tcp_ns = smoke_runs["network-smoke-tcp"]["namespace"]
+        self.assertIn(f"network-smoke-tcp:{tcp_ns}(run={tcp_run})", rem)
+        self.assertTrue(
+            any(item.startswith("network-smoke-udp:cetirun-sandbox-probe-udp-leftover(run=") for item in rem),
+            rem,
+        )
 
         # Also test real Popen cancellation path in run_delegated_script captures final stdout document.
         class CancelWithFinalDocProc:
@@ -4119,6 +4150,199 @@ class Round7ReviewHardeningTests(unittest.TestCase):
             any(p["pod"] == "csi-nfs-node-flex-0" and p["observed"] == "4.10.0" for p in cp_finding["details"]["driftedPods"]),
             cp_finding,
         )
+
+
+class Round8ReviewHardeningTests(unittest.TestCase):
+    """Regression coverage for PR #766 Round 8 review findings."""
+
+    def test_smoke_interrupt_without_output_and_second_smoke_spawn_failure_preserve_run_and_namespace(self):
+        # 1. Smoke child interrupted after namespace creation with NO JSON output at all:
+        # parent passed --run-id and must report exact run + namespace (never bare 'unconfirmed').
+        runner_int, _, _ = _make_healthy_live_runner(
+            smoke_interrupt_protocol="UDP",
+            smoke_interrupt_doc=None,
+        )
+        code_i, payload_i = invoke_cli(
+            [
+                "verify-governance",
+                *target_argv(),
+                "--runtime-class", "flex-site-a",
+                "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a",
+                "--probe-image", EXAMPLE_PROBE_IMAGE,
+                "--no-kata-pool",
+            ],
+            runner=runner_int,
+        )
+        self.assertEqual(code_i, 130, payload_i)
+        self.assertEqual(payload_i["status"], "cancelled")
+        udp_info = payload_i["cleanup"]["smokeRuns"]["network-smoke-udp"]
+        self.assertRegex(udp_info["run"], r"^[0-9a-f]{32}$")
+        self.assertEqual(udp_info["namespace"], f"cetirun-sandbox-probe-{udp_info['run'][:12]}")
+        self.assertIn(
+            f"network-smoke-udp:{udp_info['namespace']}(run={udp_info['run']})",
+            payload_i["cleanup"]["remainingResources"],
+        )
+        self.assertFalse(any("unconfirmed" in item for item in payload_i["cleanup"]["remainingResources"]))
+
+        # 2. First smoke child (TCP) leaves behind a namespace, then second smoke child (UDP)
+        # fails to start (OSError). Report must NOT discard the TCP leftover or either run/namespace.
+        runner_spawn, _, _ = _make_healthy_live_runner(
+            smoke_tcp_cleanup_complete=False,
+            smoke_spawn_error_protocol="UDP",
+        )
+        code_s, payload_s = invoke_cli(
+            [
+                "verify-governance",
+                *target_argv(),
+                "--runtime-class", "flex-site-a",
+                "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a",
+                "--probe-image", EXAMPLE_PROBE_IMAGE,
+                "--no-kata-pool",
+            ],
+            runner=runner_spawn,
+        )
+        self.assertEqual(code_s, 1, payload_s)
+        self.assertEqual(payload_s["status"], "failed")
+        cl = payload_s["cleanup"]
+        self.assertFalse(cl["complete"])
+        self.assertFalse(cl["verified"])
+        tcp_run = cl["smokeRuns"]["network-smoke-tcp"]
+        udp_run = cl["smokeRuns"]["network-smoke-udp"]
+        self.assertRegex(tcp_run["run"], r"^[0-9a-f]{32}$")
+        self.assertEqual(tcp_run["namespace"], f"cetirun-sandbox-probe-{tcp_run['run'][:12]}")
+        self.assertFalse(tcp_run["cleanupComplete"])
+        self.assertRegex(udp_run["run"], r"^[0-9a-f]{32}$")
+        self.assertEqual(udp_run["namespace"], f"cetirun-sandbox-probe-{udp_run['run'][:12]}")
+        self.assertNotEqual(tcp_run["run"], udp_run["run"])
+        self.assertIs(udp_run["started"], False)
+        self.assertEqual(udp_run["error"], "delegated-script-spawn-failed")
+        self.assertIn(
+            f"network-smoke-tcp:{tcp_run['namespace']}(run={tcp_run['run']})",
+            cl["remainingResources"],
+        )
+
+    def test_status_requires_ready_csi_node_on_every_flex_worker_and_ready_controller_on_system_pool(self):
+        second_flex = {
+            "metadata": {
+                "name": "flex-site-a-02",
+                "labels": {
+                    "kubernetes.io/os": "linux",
+                    "node-restriction.kubernetes.io/cetirun-pool": "flex-site-a",
+                    "aks-flex-node.azure.com/version": "0.4.0",
+                },
+            },
+            "spec": {
+                "providerID": "",
+                "taints": [{"key": "cetirun.microsoft.com/flex", "value": "flex-site-a", "effect": "NoSchedule"}],
+            },
+            "status": {
+                "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
+                "addresses": [{"type": "InternalIP", "address": "10.82.1.12"}],
+            },
+        }
+        meas = _synthetic_live_measurements()
+        meas["flexHostReadiness"].append({
+            "node": "flex-site-a-02",
+            "kernelVersion": "7.0.0-1020-azure",
+            "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
+            "iptablesMode": "nft",
+            "iptablesNftNetAdminOnly": True,
+        })
+
+        # 1. Two Flex workers, all images pinned to 4.11.0, but Ready csi-nfs-node on only ONE worker.
+        runner_partial, _, _ = _make_healthy_live_runner(
+            extra_flex_nodes=[second_flex],
+            csi_node_ready_nodes=["flex-site-a-01"],
+        )
+        with patch.object(flex, "read_json_file", return_value=copy.deepcopy(meas)):
+            code_p, out_p = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_partial,
+            )
+        self.assertEqual(code_p, 1, out_p)
+        self.assertEqual(out_p["status"], "drifted")
+        node_finding = next(f for f in out_p["findings"] if f["reason"] == "csi-nfs-node-not-ready-on-flex-nodes")
+        self.assertEqual(node_finding["details"]["missingFlexNodes"], ["flex-site-a-02"])
+        self.assertFalse(out_p["csiCoverage"]["compliant"])
+
+        # 2. Both workers covered, all images pinned, but csi-nfs-controller on system pool is NOT Ready.
+        runner_ctrl, _, _ = _make_healthy_live_runner(
+            extra_flex_nodes=[second_flex],
+            csi_controller_ready=False,
+        )
+        with patch.object(flex, "read_json_file", return_value=copy.deepcopy(meas)):
+            code_c, out_c = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_ctrl,
+            )
+        self.assertEqual(code_c, 1, out_c)
+        self.assertEqual(out_c["status"], "drifted")
+        self.assertTrue(
+            any(f["reason"] == "csi-nfs-controller-not-ready-on-aks-system-pool" for f in out_c["findings"]),
+            out_c["findings"],
+        )
+
+        # 3. Both workers covered with Ready csi-nfs-node AND Ready controller on system pool -> healthy.
+        runner_ok, _, _ = _make_healthy_live_runner(extra_flex_nodes=[second_flex])
+        with patch.object(flex, "read_json_file", return_value=copy.deepcopy(meas)):
+            code_ok, out_ok = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_ok,
+            )
+        self.assertEqual(code_ok, 0, out_ok)
+        self.assertEqual(out_ok["status"], "healthy")
+        self.assertTrue(out_ok["csiCoverage"]["compliant"])
+
+    def test_status_reports_missing_or_stale_wireguard_strict_egress_cidr_as_drift(self):
+        # 1. Pod CIDR moved to 10.93.0.0/16 in both AKS and Cilium cluster-pool, both strict switches are true,
+        # but encryption-strict-egress-cidr still points at the old 10.83.0.0/16 range -> drift!
+        runner_stale, _, _ = _make_healthy_live_runner(
+            pod_cidr="10.93.0.0/16",
+            strict_egress_cidr="10.83.0.0/16",
+        )
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_s, out_s = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_stale,
+            )
+        self.assertEqual(code_s, 1, out_s)
+        self.assertEqual(out_s["status"], "drifted")
+        self.assertTrue(out_s["cidrDrift"]["podCidrAligned"])
+        self.assertFalse(out_s["wireguardAndMTU"]["strictModeEgressCIDRMatchesPodCIDR"])
+        stale_finding = next(f for f in out_s["findings"] if f["reason"] == "wireguard-strict-egress-cidr-drift")
+        self.assertEqual(stale_finding["severity"], "drift")
+        self.assertEqual(stale_finding["details"]["observedStrictEgressCidr"], "10.83.0.0/16")
+        self.assertEqual(stale_finding["details"]["expectedPodCidr"], "10.93.0.0/16")
+
+        # 2. encryption-strict-egress-cidr omitted -> drift!
+        runner_missing, _, _ = _make_healthy_live_runner(strict_egress_cidr=None)
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_m, out_m = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_missing,
+            )
+        self.assertEqual(code_m, 1, out_m)
+        self.assertEqual(out_m["status"], "drifted")
+        self.assertTrue(
+            any(f["reason"] == "wireguard-strict-egress-cidr-missing-or-invalid" for f in out_m["findings"]),
+            out_m["findings"],
+        )
+
+        # 3. encryption-strict-egress-cidr updated to match the new 10.93.0.0/16 Pod CIDR -> healthy!
+        runner_aligned, _, _ = _make_healthy_live_runner(
+            pod_cidr="10.93.0.0/16",
+            strict_egress_cidr="10.93.0.0/16",
+        )
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_ok, out_ok = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_aligned,
+            )
+        self.assertEqual(code_ok, 0, out_ok)
+        self.assertEqual(out_ok["status"], "healthy")
+        self.assertTrue(out_ok["wireguardAndMTU"]["strictModeEgressCIDRMatchesPodCIDR"])
 
 
 if __name__ == "__main__":
