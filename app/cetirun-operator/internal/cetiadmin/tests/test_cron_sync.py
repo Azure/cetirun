@@ -369,23 +369,87 @@ class CronSyncCLITest(unittest.TestCase):
         self.assertEqual(self.run_cli(success=False)["code"], "job_conflict")
         self.assertEqual(self.store.read_bytes(), before)
 
-    def test_uncertain_create_is_not_retried_even_when_no_job_is_visible(self):
+    def test_a_create_that_wrote_no_job_runs_again_at_the_next_start(self):
+        # The binding was saved, and the create stopped before Hermes saved a job.
         self.assertEqual(self.run_cli(fault="create_before_write", success=False)["code"], "create_uncertain")
-        self.assertEqual(self.run_cli(success=False)["code"], "create_uncertain")
+        self.assertEqual(json.loads(self.binding.read_text())["phase"], "creating")
+        result = self.run_cli()
+        self.assertEqual(result["status"], "created")
+        self.assertEqual([job["id"] for job in self.jobs()], [result["jobId"]])
+        self.assertTrue(self.jobs()[0]["enabled"])
+        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(json.loads(self.binding.read_text())["jobId"], result["jobId"])
+
+    def test_a_create_that_wrote_no_job_does_not_stop_a_start_without_the_monitor(self):
+        self.assertEqual(self.run_cli(fault="create_before_write", success=False)["code"], "create_uncertain")
+        self.config["monitor"]["enabled"] = False
+        self.assertEqual(self.run_cli()["status"], "disabled")
+        self.assertFalse(self.binding.exists())
         self.assertEqual(self.jobs(), [])
         self.assertEqual(len(self.calls("create")), 1)
 
-    def test_uncertain_create_after_write_preserves_paused_job_without_adoption(self):
+    def test_a_created_job_that_was_not_bound_is_bound_at_the_next_start(self):
+        # Hermes saved the job, and the create stopped before the binding got its ID.
         self.assertEqual(self.run_cli(fault="create_after_write", success=False)["code"], "create_uncertain")
-        self.assertEqual(self.run_cli(success=False)["code"], "create_uncertain")
-        self.assertEqual(len(self.jobs()), 1)
+        job_id = self.jobs()[0]["id"]
+        self.assertEqual(self.calls("resume"), [])
+        result = self.run_cli()
+        self.assertEqual((result["status"], result["jobId"]), ("created", job_id))
+        self.assertEqual([job["id"] for job in self.jobs()], [job_id])
+        self.assertTrue(self.jobs()[0]["enabled"])
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(json.loads(self.binding.read_text())["jobId"], job_id)
+
+    def test_a_created_job_that_was_not_bound_stays_paused_without_the_monitor(self):
+        self.assertEqual(self.run_cli(fault="create_after_write", success=False)["code"], "create_uncertain")
+        job_id = self.jobs()[0]["id"]
+        self.config["monitor"]["enabled"] = False
+        self.assertEqual(self.run_cli(), {"status": "paused", "jobId": job_id, "timezone": "UTC"})
+        self.assertEqual(json.loads(self.binding.read_text())["jobId"], job_id)
         self.assertFalse(self.jobs()[0]["enabled"])
         self.assertEqual(self.calls("resume"), [])
+        self.assertEqual(len(self.calls("create")), 1)
 
     def test_invalid_create_id_does_not_escape_state_or_duplicate(self):
         self.assertEqual(self.run_cli(fault="create_bad_id", success=False)["code"], "create_uncertain")
-        self.assertEqual(self.run_cli(success=False)["code"], "create_uncertain")
+        self.assertIsNone(json.loads(self.binding.read_text())["jobId"])
+        # The next start binds the job that Hermes saved, by its own ID.
+        self.assertEqual(self.run_cli()["jobId"], self.jobs()[0]["id"])
         self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_an_unbound_job_of_the_name_without_the_creation_marker_is_not_bound(self):
+        changes = ({"enabled": True, "state": "scheduled", "paused_at": None, "paused_reason": None},
+                   {"enabled": True, "state": "scheduled", "paused_at": None},
+                   {"paused_reason": "paused by the owner"}, {"model": "main-model"}, {"name": "CetiAdmin-Monitor"})
+        for fields in changes:
+            with self.subTest(fields=fields):
+                self.store.unlink(missing_ok=True)
+                self.binding.unlink(missing_ok=True)
+                self.trace.unlink(missing_ok=True)
+                self.config["monitor"]["enabled"] = True
+                self.assertEqual(self.run_cli(fault="create_after_write", success=False)["code"], "create_uncertain")
+                self.change_job(**fields)
+                before = self.store.read_bytes(), self.binding.read_bytes()
+                for enabled in (True, False):
+                    self.config["monitor"]["enabled"] = enabled
+                    self.assertEqual(self.run_cli(success=False)["code"], "job_conflict")
+                self.assertEqual((self.store.read_bytes(), self.binding.read_bytes()), before)
+                self.assertEqual(len(self.calls("create")), 1)
+
+    def test_two_jobs_of_the_name_for_an_unbound_create_are_a_conflict(self):
+        self.assertEqual(self.run_cli(fault="create_after_write", success=False)["code"], "create_uncertain")
+        self.store.write_text(json.dumps(self.jobs() + [{**self.jobs()[0], "id": "abcdef012345"}]))
+        before = self.store.read_bytes(), self.binding.read_bytes()
+        self.assertEqual(self.run_cli(success=False)["code"], "job_conflict")
+        self.assertEqual((self.store.read_bytes(), self.binding.read_bytes()), before)
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_a_creating_binding_with_an_id_is_a_state_conflict(self):
+        self.run_cli()
+        saved = json.loads(self.binding.read_text())
+        self.binding.write_text(json.dumps({**saved, "phase": "creating"}))
+        self.assertEqual(self.run_cli(success=False)["code"], "state_conflict")
         self.assertEqual(len(self.calls("create")), 1)
 
     def test_create_readback_collision_stays_paused(self):

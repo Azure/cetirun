@@ -31,18 +31,36 @@ logs:
   # -- Namespaces of the platform, whose Pods' logs go to the Platform table.
   # The release namespace is always included. kube-system is left out, as in
   # Container Insights by default; add it, with the namespaces below, to
-  # collect the logs of CoreDNS, the CSI drivers and Cilium.
+  # collect the logs of CoreDNS, the CSI drivers and Cilium, or select some of
+  # its Pods in platformPods. Keep a standalone Agent release that nameOverride
+  # renames out of these namespaces: the Agent routes do not recognize its
+  # Pods, so its conversations would go to the Platform table.
   platformNamespaces:
     - cetirun-credentials
     - cetirun-istio
     - aks-istio-system
+  # -- Pods of the platform in other namespaces, whose logs go to the Platform
+  # table. Each entry has a namespace and labels, and selects the Pods of that
+  # namespace that have all these labels: for example, the Pods of the Cilium
+  # agent in kube-system have the label k8s-app: cilium. One of the labels must
+  # be a label that Agent Pods do not have, because an Agent can have any
+  # app.kubernetes.io/name. A Pod that the routes of Agents, of the ingress
+  # gateway or of the platform namespaces select keeps that route.
+  platformPods: []
   # -- Namespace of the Istio ingress gateway, whose access log goes to the
-  # Ingress table. Empty leaves its logs out.
+  # Ingress table. Empty leaves its logs out. Its route collects every Pod of
+  # the namespace: keep a standalone Agent release that nameOverride renames
+  # out of it, or its conversations would go to the Ingress table.
   ingressNamespace: aks-istio-ingress
   agents:
     # -- Collect the logs of every Agent Pod, Custom terminal and GitHub
     # Copilot proxy into the Agent logs database. Agent logs can hold
-    # conversation content.
+    # conversation content. With false, the collector reads nothing from these
+    # Pods, also when a platform namespace or platformPods selects them. The
+    # routes recognize an Agent Pod by app.kubernetes.io/name: cetirun, which a
+    # standalone release that nameOverride renames does not have: a platform
+    # namespace or the ingress namespace collects its output into the Platform
+    # or Ingress table in both modes.
     enabled: true
   node:
     # -- Collect the journal of the kubelet and of containerd on every node,
@@ -92,6 +110,12 @@ metrics:
     - ^container_fs_(limit_bytes|usage_bytes|inodes_total|inodes_free|io_time_seconds_total|sector_reads_total|sector_writes_total)$
     # Every process: CPU, memory, restarts
     - ^process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)$
+    # Cilium agent health: dropped packets by reason, endpoints by state,
+    # unreachable nodes and health endpoints, and failing controllers. The
+    # collector scrapes only Pods with the adx-mon/scrape annotation, which a
+    # Cilium that the cluster administrator installs can have; the Cilium that
+    # AKS manages has none.
+    - ^cilium_(drop_count_total|endpoint_state|unreachable_nodes|unreachable_health_endpoints|controllers_failing)$
     # ADX-Mon itself: backlog, drops and upload failures
     - ^adxmon_
   # -- Regular expressions of metric names that are dropped even when a keep
@@ -109,8 +133,8 @@ metrics:
 collector:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/collector
-    tag: v0.4.1
-    digest: sha256:a568d9b70403dc6b201f42fbd8947bb0988e74e1ba2b5e317f9144a64bbc8b1b
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:e173e342efedf05da0797eb8e5536f98331eea5362014ab52a4e77f994f48d41
     pullPolicy: IfNotPresent
   # -- Host directory of the collector's write-ahead log and log file
   # cursors. It outlives the Pod, so a new Pod continues where the previous
@@ -137,8 +161,8 @@ collector:
 ingestor:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/ingestor
-    tag: v0.4.1
-    digest: sha256:68f5bf83453ad5598886d2fe82337e568001fbd6c57267523a40206693bcca68
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:f2f53ac516d8f9b4234bb3e7fc1bf954d1c80325ee0d7bfd6fa4c0291a6f30c9
     pullPolicy: IfNotPresent
   replicas: 1
   serviceAccount:
@@ -177,8 +201,8 @@ ingestor:
 alerter:
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/adx-mon/alerter
-    tag: v0.4.1
-    digest: sha256:e800d2f7992fe1b343f41ed6a0109a6f847fb645a976707334e49c3e5cfb62e6
+    tag: v0.4.1-ca3.0.0-20.20261207
+    digest: sha256:7539482ecf9a5e883e6a1944eac45456a6d7422de5252e8a0546cde639f5d7dd
     pullPolicy: IfNotPresent
   # -- Base URL of the service that receives the alerts. The alerter posts each
   # alert as JSON to <endpoint>/alerts and counts only 201 Created as

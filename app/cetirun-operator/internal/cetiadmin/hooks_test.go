@@ -446,6 +446,35 @@ func TestHookUsesOrdinaryConditionAndRetainedSuspensionConventions(t *testing.T)
 	}
 }
 
+// A check that waits for a CetiAdmin whose API token the API server refuses
+// names the refusal when it times out. It also waits when the Agent is Ready
+// again without a check of the token, for example after its Pod recovered in a
+// pass that could not download its chart.
+func TestHookNamesARefusedAPIToken(t *testing.T) {
+	refusal := "The API server refuses the token of ServiceAccount cetirun-cetiadmin/cetirun-cetiadmin for audience api://example-wrong-audience"
+	refused := metav1.Condition{Type: api.ConditionKubernetesAPIReady, Status: metav1.ConditionFalse, Reason: "APITokenRefused", Message: refusal}
+	for name, failed := range map[string]bool{"Failed": true, "Ready without a check": false} {
+		t.Run(name, func(t *testing.T) {
+			kube, options, _, state := hookTestFixture(t, true)
+			agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: state.Agent.Name}}
+			hookTestUpdate(t, kube, agent, func() {
+				if failed {
+					agent.Status.Phase = api.PhaseFailed
+					agent.Status.Conditions = []metav1.Condition{
+						{Type: api.ConditionReady, Status: metav1.ConditionFalse, Reason: "KubernetesAPITokenRefused", Message: refusal}}
+				}
+				agent.Status.Conditions = append(agent.Status.Conditions, refused)
+			})
+			if err := RunHook(context.Background(), kube, options); err == nil || !strings.Contains(err.Error(), "waiting for the CetiAdmin Agent: "+refusal) {
+				t.Fatalf("the check did not name the refused API token: %v", err)
+			}
+			if kube.patches != 0 {
+				t.Fatal("check hook wrote an object")
+			}
+		})
+	}
+}
+
 func TestHookConsumesActualChartConfigAndWaitsForItsObservation(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("local Helm is required for the source serialization check")

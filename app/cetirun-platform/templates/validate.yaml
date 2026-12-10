@@ -75,6 +75,18 @@
 {{- if not $portal.istio.internalAuthMTLS }}
 {{- fail "CetiAdmin UI access requires cetirun-portal.istio.internalAuthMTLS=true and the separate Istio chart's portalAuth.mtls configuration" }}
 {{- end }}
+{{- /* The Portal shows CetiAdmin under Admin only, so its owner must be a
+       Portal administrator. make deploy adds the owner to the list. */}}
+{{- $ownerObjectID := lower (toString ((($operator.cetiadmin).owner | default dict).objectID | default "")) }}
+{{- if $ownerObjectID }}
+{{- $adminObjectIDs := list }}
+{{- range (($portal.admins | default dict).objectIDs | default list) }}
+{{- $adminObjectIDs = append $adminObjectIDs (lower (toString .)) }}
+{{- end }}
+{{- if not (has $ownerObjectID $adminObjectIDs) }}
+{{- fail "The Portal shows CetiAdmin only to Portal administrators: add cetirun-operator.cetiadmin.owner.objectID to cetirun-portal.admins.objectIDs" }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $operatorSources := $operator.sandboxSources | default dict }}
 {{- if and $portal.enabled $operator.enabled $operatorSources.enabled }}

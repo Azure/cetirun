@@ -430,8 +430,8 @@ Source: [app/cetirun-operator/chart/values.yaml]({{< repo "app/cetirun-operator/
 | `cetiadmin.azureWorkloadIdentity.enabled` | `false` |  |
 | `cetiadmin.azureWorkloadIdentity.clientId` | `""` |  |
 | `cetiadmin.sharedSkills.enabled` | `false` |  |
-| `cetiadmin.monitor.enabled` | `false` |  |
-| `cetiadmin.monitor.schedule` | `"every 30m"` |  |
+| `cetiadmin.monitor.enabled` | `true` |  |
+| `cetiadmin.monitor.schedule` | `"every 6h"` |  |
 | `cetiadmin.monitor.timezone` | `"UTC"` |  |
 | `cetiadmin.monitor.deliver` | `"local"` |  |
 | `cetiadmin.monitor.slackChannel` | `""` |  |

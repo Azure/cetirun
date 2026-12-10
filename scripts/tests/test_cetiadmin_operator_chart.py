@@ -139,9 +139,13 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
                 examples.append(admin)
         self.assertEqual(len(examples), 1)
         inputs = self.values()
-        inputs["cetiadmin"] = examples[0]
+        # The example leaves the API audience and addresses to make deploy,
+        # which reads them from the target.
+        example = copy.deepcopy(examples[0])
+        example["kubernetes"] = {**inputs["cetiadmin"]["kubernetes"], **example["kubernetes"]}
+        inputs["cetiadmin"] = example
         config = self.config(self.render(inputs))
-        self.assertEqual(config["platformReadNamespaces"], ["cetirun-system"])
+        self.assertEqual(config["platformReadNamespaces"], [])
         for field in ("scope", "teamNames", "targets", "accessHash"):
             self.assertNotIn(field, config)
 
@@ -187,7 +191,9 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
         self.assertEqual(config["runtime"], {"version": runtime_version})
         self.assertEqual(config["model"], {"default": "auto", "githubCopilot": False, "initialMonthlyBudgetUSD": "100"})
         self.assertNotIn("hookTimeoutSeconds", config)
-        self.assertFalse(config["monitor"]["enabled"])
+        self.assertTrue(config["monitor"]["enabled"])
+        self.assertEqual(config["monitor"]["schedule"], "every 6h")
+        self.assertEqual(config["monitor"]["deliver"], "local")
 
     def test_hooks_share_image_exact_source_hash_and_separate_narrow_accounts(self):
         inputs = self.values()
@@ -468,10 +474,14 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
                            env=OFFLINE, capture_output=True, check=True, timeout=30)
             operator = self.values()
             operator["sandboxAdmission"]["portalServiceAccount"] = "cetirun-portal"
+            # An object ID with letters, so that the case of the IDs is tested below.
+            operator["cetiadmin"]["owner"]["objectID"] = "abcdef12-2222-2222-2222-222222222222"
             inputs = {"istio": {"enabled": True}, "cetirun-operator": copy.deepcopy(operator),
                       "cetirun-portal": {"istio": {"host": "portal.example.com"},
                                          "agentIdentity": {"tenantId": operator["cetiadmin"]["owner"]["tenantID"],
                                                            "portalClientId": "33333333-3333-3333-3333-333333333333"},
+                                         # The owner is a Portal administrator; the case of the ID does not matter.
+                                         "admins": {"objectIDs": [operator["cetiadmin"]["owner"]["objectID"].upper()]},
                                          "aiGateway": {"catalogNamespace": NAMESPACE}}}
             direct, umbrella = self.render(operator), self.render(inputs, chart=chart)
             for key, obj in direct.items():
@@ -483,6 +493,10 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
                 ("agentIdentity", "portalClientId", "", "agentIdentity.portalClientId"),
                 ("agentIdentity", "tenantId", "44444444-4444-4444-4444-444444444444", "must match"),
                 ("istio", "internalAuthMTLS", False, "internalAuthMTLS=true"),
+                # The Portal shows CetiAdmin only under Admin.
+                ("admins", "objectIDs", ["55555555-5555-5555-5555-555555555555"],
+                 "add cetirun-operator.cetiadmin.owner.objectID to cetirun-portal.admins.objectIDs"),
+                ("admins", "objectIDs", [], "add cetirun-operator.cetiadmin.owner.objectID to cetirun-portal.admins.objectIDs"),
             ):
                 with self.subTest(section=section, field=field, value=value):
                     invalid = copy.deepcopy(inputs)
@@ -490,6 +504,11 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
                     rejected = self.helm(invalid, chart=chart)
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertIn(message, rejected.stderr)
+            # The owner is also found when only the owner's ID is in capitals.
+            capitals = copy.deepcopy(inputs)
+            capitals["cetirun-operator"]["cetiadmin"]["owner"]["objectID"] = operator["cetiadmin"]["owner"]["objectID"].upper()
+            capitals["cetirun-portal"]["admins"]["objectIDs"] = [operator["cetiadmin"]["owner"]["objectID"]]
+            self.render(capitals, chart=chart)
             disabled = copy.deepcopy(inputs)
             disabled["cetirun-operator"]["cetiadmin"]["enabled"] = False
             disabled["cetirun-portal"]["agentIdentity"] = {}

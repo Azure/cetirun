@@ -124,22 +124,29 @@ export function InstanceListPage() {
                 </TableCell>
               </TableRow>
             )}
-            {agents.map((ins) => (
-              <TableRow key={ins.name}>
-                <TableCell><Link to={`/admin/instances/${encodeURIComponent(ins.name)}`}>{ins.name}</Link></TableCell>
-                <TableCell>{ins.alias}</TableCell>
-                <TableCell>{ins.displayName || "—"}</TableCell>
-                <TableCell>{ins.team || "—"}</TableCell>
-                <TableCell>{agentTypeLabel(ins.agent.type)}</TableCell>
-                <TableCell>
-                  <AgentPhase phase={ins.phase || "Unknown"} state={listedState(ins)} />
-                  <GovernanceNotice instance={ins} compact />
-                </TableCell>
-                <TableCell><BudgetCell budget={ins.aiGatewayBudget} /></TableCell>
-                <TableCell>{formatAge(ins.createdAt)}</TableCell>
-                <TableCell><Link to={`/admin/instances/${encodeURIComponent(ins.name)}`}>View details</Link></TableCell>
-              </TableRow>
-            ))}
+            {agents.map((ins) => {
+              // CetiAdmin has its own page under Admin.
+              const detailPath = ins.cetiAdmin ? "/admin/cetiadmin" : `/admin/instances/${encodeURIComponent(ins.name)}`;
+              return (
+                <TableRow key={ins.name}>
+                  <TableCell>
+                    <Link to={detailPath}>{ins.name}</Link>
+                    {ins.cetiAdmin && <> <StatusLabel tone="informative" size="small">CetiAdmin</StatusLabel></>}
+                  </TableCell>
+                  <TableCell>{ins.alias}</TableCell>
+                  <TableCell>{ins.displayName || "—"}</TableCell>
+                  <TableCell>{ins.team || "—"}</TableCell>
+                  <TableCell>{agentTypeLabel(ins.agent.type)}</TableCell>
+                  <TableCell>
+                    <AgentPhase phase={ins.phase || "Unknown"} state={listedState(ins)} />
+                    <GovernanceNotice instance={ins} compact />
+                  </TableCell>
+                  <TableCell><BudgetCell budget={ins.aiGatewayBudget} /></TableCell>
+                  <TableCell>{formatAge(ins.createdAt)}</TableCell>
+                  <TableCell><Link to={detailPath}>View details</Link></TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table></div>
         </>

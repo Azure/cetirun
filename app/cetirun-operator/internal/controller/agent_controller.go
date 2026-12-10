@@ -51,6 +51,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
+	"github.com/Azure/CetiRun/app/internal/instanceinitialization"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 )
 
@@ -131,6 +132,9 @@ type AgentReconciler struct {
 	// aiGatewayClientFactory is test-only dependency injection. A nil factory
 	// reads the master key Secret and calls the configured Gateway.
 	aiGatewayClientFactory func(context.Context) (aiGatewayKeyClient, error)
+	// cetiAdminTokenCheck is test-only dependency injection. A nil check is
+	// checkCetiAdminAPIToken.
+	cetiAdminTokenCheck func(context.Context, *cetirunv1alpha1.Agent) (string, error)
 	// aiGatewayCatalog is the operator's view of the Gateway's models, kept
 	// fresh by reconciles and the catalog publisher.
 	aiGatewayCatalog aiGatewayCatalog
@@ -261,6 +265,15 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 		return ctrl.Result{}, fmt.Errorf("get Agent: %w", err)
 	}
+	if _, pending := instance.Annotations[cetirunv1alpha1.AnnotationInitializationPending]; pending ||
+		controllerutil.ContainsFinalizer(instance, cetirunv1alpha1.FinalizerInitializationWriter) {
+		return r.reconcileInstanceInitialization(ctx, instance)
+	}
+	if !instance.DeletionTimestamp.IsZero() {
+		if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+			return result, err
+		}
+	}
 	// The phase stored when this reconcile started. Lifecycle events report
 	// transitions from it, so that the periodic full reconcile of an Agent
 	// at steady state records no events.
@@ -281,6 +294,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	if !instance.DeletionTimestamp.IsZero() {
 		if allowed, result, err := r.reconcileMigration(ctx, instance, false); !allowed {
 			return result, err
+		}
+		if err := r.retireHelmMaintenance(ctx, instance); err != nil {
+			return ctrl.Result{}, err
 		}
 		recorded, readErr := r.recordedReconciledSandbox(ctx, instance)
 		if readErr == nil && recorded {
@@ -1348,6 +1364,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	setCondition(&instance.Status.Conditions, builtInPrerequisitesReady,
 		metav1.ConditionTrue, "PrerequisitesResolved", "Blocking Agent prerequisites reconciled")
 	workloadReady, workloadResult, err := r.observeWorkload(ctx, instance)
+	// The Ready condition before this pass marks the workload. Step 11a keeps
+	// it for an unchanged refusal of the CetiAdmin API token.
+	readyBefore := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionReady).DeepCopy()
 	setWorkloadReadiness(instance, workloadReady)
 	if !workloadReady {
 		if statusErr := r.updateStatus(ctx, instance); err != nil || statusErr != nil {
@@ -1357,6 +1376,61 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			err = r.recoverStalledRollout(ctx, instance, team)
 		}
 		return workloadResult, err
+	}
+
+	// A requeue calculated once serves the Ready path and the path of a refused
+	// CetiAdmin, so that a refusal of its API token does not delay an earlier
+	// pass that the AI Gateway or ingress mTLS needs.
+	requeueAfter := 10 * time.Minute
+	if controls, ok := prepared.Values["sandboxWorkload"].(map[string]any); ok && controls["ingressMTLS"] == true {
+		requeueAfter = 5 * time.Second
+	}
+	if aiGatewayRequeueAfter > 0 && aiGatewayRequeueAfter < requeueAfter {
+		requeueAfter = aiGatewayRequeueAfter
+	}
+
+	// 11a. A running CetiAdmin needs the API server to accept its API token.
+	apiBefore := meta.FindStatusCondition(instance.Status.Conditions, cetirunv1alpha1.ConditionKubernetesAPIReady).DeepCopy()
+	checkToken := r.checkCetiAdminAPIToken
+	if r.cetiAdminTokenCheck != nil {
+		checkToken = r.cetiAdminTokenCheck
+	}
+	refusal, err := checkToken(ctx, instance)
+	if err != nil {
+		// Without its binding, nothing tells whether an earlier refusal still
+		// holds, so the Agent is not published Ready.
+		return ctrl.Result{}, err
+	}
+	if refusal != "" {
+		refusedBefore := func(before *metav1.Condition, reason string) bool {
+			return before != nil && before.Status == metav1.ConditionFalse && before.Reason == reason && sameAPITokenRefusal(before.Message, refusal)
+		}
+		instance.Status.Phase = cetirunv1alpha1.PhaseFailed
+		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionReady, metav1.ConditionFalse, "KubernetesAPITokenRefused", refusal)
+		// As a steady Ready Agent does, a CetiAdmin whose token the API server
+		// refuses again for the same ServiceAccount and audience keeps its status
+		// for ten minutes. Its own status event then does not start the next
+		// check before the timer.
+		if refusedBefore(readyBefore, "KubernetesAPITokenRefused") && refusedBefore(apiBefore, "APITokenRefused") &&
+			instance.Status.LastReconcileTime != nil {
+			if elapsed := reconciledAt.Sub(instance.Status.LastReconcileTime.Time); elapsed >= 0 && elapsed < 10*time.Minute {
+				reconciledAt = *instance.Status.LastReconcileTime
+				restoreCondition(instance.Status.Conditions, *readyBefore)
+				restoreCondition(instance.Status.Conditions, *apiBefore)
+			}
+		}
+		instance.Status.Namespace = ns
+		instance.Status.HelmReleaseName = releaseName
+		instance.Status.LastReconcileTime = &reconciledAt
+		if err := r.updateStatus(ctx, instance); err != nil {
+			logger.Error(err, "Failed to update status after a refused CetiAdmin API token", "alias", alias)
+			return ctrl.Result{}, err
+		}
+		if !refusedBefore(apiBefore, "APITokenRefused") {
+			r.EventRecorder.Event(instance, corev1.EventTypeWarning, "KubernetesAPITokenRefused", refusal)
+		}
+		// As for a Ready Agent: a change of the configuration reconciles at once.
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	// 12. Persist Ready after prerequisites and workload observation.
@@ -1372,18 +1446,14 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		r.EventRecorder.Event(instance, corev1.EventTypeNormal, "InstanceReady", "Agent fully operational")
 	}
 	logger.Info("Reconciliation complete", "alias", alias, "accessURL", accessURLPathBased(instance.Name, r.DomainSuffix))
-	requeueAfter := 10 * time.Minute
-	if controls, ok := prepared.Values["sandboxWorkload"].(map[string]any); ok && controls["ingressMTLS"] == true {
-		requeueAfter = 5 * time.Second
-	}
-	if aiGatewayRequeueAfter > 0 && aiGatewayRequeueAfter < requeueAfter {
-		requeueAfter = aiGatewayRequeueAfter
-	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // handleDelete performs cleanup and removes the finalizer.
 func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1alpha1.Agent) (ctrl.Result, error) {
+	if handled, result, err := r.deleteRetainedNamespaceReplacement(ctx, instance); handled {
+		return result, err
+	}
 	logger := log.FromContext(ctx)
 	alias := instance.Spec.User.Alias
 	reconciledSandbox, err := r.recordedReconciledSandbox(ctx, instance)
@@ -1417,9 +1487,14 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			if !errors.IsNotFound(err) {
 				return ctrl.Result{}, fmt.Errorf("read namespace ownership before cleanup: %w", err)
 			}
-		} else if len(namespace.OwnerReferences) != 0 {
-			if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+		} else {
+			if err := instanceinitialization.ValidateNamespace(namespace); err != nil {
 				return ctrl.Result{}, err
+			}
+			if len(namespace.OwnerReferences) != 0 {
+				if err := validateConnectionsMCPBrokerNamespaceOwner(namespace, instance); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 		}
 	}
@@ -1497,6 +1572,9 @@ func (r *AgentReconciler) handleDelete(ctx context.Context, instance *cetirunv1a
 			return ctrl.Result{}, fmt.Errorf("get namespace %s for deletion: %w", ns, err)
 		}
 	} else {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return ctrl.Result{}, err
+		}
 		if !reconciledSandbox && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, instance); err != nil {
 				return ctrl.Result{}, err
@@ -1748,6 +1826,9 @@ func (r *AgentReconciler) ensureNamespace(ctx context.Context, ns, alias string,
 	nsObj := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, nsObj)
 	if err == nil {
+		if err := instanceinitialization.ValidateNamespace(nsObj); err != nil {
+			return err
+		}
 		if len(owner) > 0 && owner[0] != nil && len(nsObj.OwnerReferences) != 0 {
 			if err := validateConnectionsMCPBrokerNamespaceOwner(nsObj, owner[0]); err != nil {
 				return err

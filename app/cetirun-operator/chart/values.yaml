@@ -90,10 +90,16 @@ cetiadmin:
     tenantID: ""
     objectID: ""
   # Extra platform diagnostics only. All ordinary managed Agents are included
-  # automatically, regardless of their Team or namespace.
+  # automatically, regardless of their Team or namespace, and CetiAdmin always
+  # reads its own namespace. When the environment file leaves this list out,
+  # make deploy sets the platform, Istio, and kube-system namespaces.
   platformReadNamespaces: []
   kubernetes:
     apiServer: https://kubernetes.default.svc
+    # A token audience that the API server accepts, and the API server
+    # addresses after Service translation. When the environment file leaves
+    # them out, make deploy reads them from the target and verifies the audience.
+    # It reads the addresses only when apiServer is the in-cluster Service.
     apiAudience: ""
     caConfigMapName: kube-root-ca.crt
     apiEgressCIDRs: []
@@ -114,8 +120,10 @@ cetiadmin:
   sharedSkills:
     enabled: false
   monitor:
-    enabled: false
-    schedule: every 30m
+    enabled: true
+    # Each run reads about one million input tokens, also when nothing changed: every 6h is 4 runs a day. Choose the
+    # schedule, the model, and model.initialMonthlyBudgetUSD together.
+    schedule: every 6h
     timezone: UTC
     deliver: local
     slackChannel: ""

@@ -90,6 +90,10 @@ export function WorkspacePage() {
   ) {
     return <Navigate to={`/instances/${instanceName}/overview`} replace />;
   }
+  // CetiAdmin is under Admin → CetiAdmin, not among the Agents of its owner.
+  if (instance?.cetiAdmin && !isError) {
+    return <Navigate to="/admin/cetiadmin" replace />;
+  }
 
   const externalUrls = {
     agent: instance && !isError ? agentUIUrl(instance) : undefined,

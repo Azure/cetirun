@@ -30,9 +30,14 @@ func (r *CetiAdminReconciler) reconcileDiagnosticAccess(ctx context.Context, sta
 	owner := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: state.Agent.Name, UID: state.Agent.UID}}
 	seen := map[string]bool{}
 	var failures []error
-	for _, namespaceName := range config.PlatformReadNamespaces {
-		if seen[namespaceName] || namespaceName == state.Namespace.Name ||
-			(config.MigrationSource != nil && namespaceName == config.MigrationSource.Namespace.Name) {
+	// CetiAdmin reads its own namespace with the same read-only role, to examine
+	// its own Pod, events and logs. It still gets no write access there.
+	namespaces := config.PlatformReadNamespaces
+	if state.Namespace.Name != "" {
+		namespaces = append([]string{state.Namespace.Name}, namespaces...)
+	}
+	for _, namespaceName := range namespaces {
+		if seen[namespaceName] || (config.MigrationSource != nil && namespaceName == config.MigrationSource.Namespace.Name) {
 			continue
 		}
 		seen[namespaceName] = true

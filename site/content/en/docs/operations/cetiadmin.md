@@ -30,12 +30,19 @@ its policy-bound Team. Refer to
 - The operator creates an Agent and a Team with the name in
   `cetiadmin.instanceName`, `cetiadmin` by default. The Agent runs in the
   namespace `cetirun-<instanceName>`.
-- The owner is the user in `cetiadmin.owner`. The owner opens CetiAdmin in the
-  Portal in the same way as the other Agents of the owner. **Agent UI** signs
-  the owner in to the Hermes Webapp. If the owner opens the Webapp address
-  directly, the Webapp asks for a username and a password. Use the username
-  `cetirun` and the **Hermes API / Webapp Key** from the **Overview** tab.
-  Refer to [Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+- The owner is the user in `cetiadmin.owner`, and must be a Portal
+  administrator. The owner opens CetiAdmin in the Portal under
+  **Admin → CetiAdmin**. **My Agents** does not list it. The page has the
+  **Overview** of the Agent and the buttons **Agent UI**, **Terminal**, and
+  **Desktop**.
+- **Agent UI** signs the owner in to the Hermes Webapp. If the owner opens the
+  Webapp address directly, the Webapp asks for a username and a password. Use
+  the username `cetirun` and the **Hermes API / Webapp Key** from the
+  **Overview**. Refer to
+  [Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+- Other Portal administrators see the status, the conditions, the
+  configuration, and the usage of CetiAdmin on the same page. Only the owner
+  can open CetiAdmin, and restart, suspend, or resume it.
 - The deployment configures CetiAdmin. In the Portal, the owner can restart,
   suspend, and resume CetiAdmin, but cannot edit, upgrade, or delete it. The
   **Admin → Agents** pages do not edit or delete it either. Admission refuses
@@ -52,10 +59,15 @@ its policy-bound Team. Refer to
 - The built-in `cetiadmin` skill gives the model the operations procedures.
 - CetiAdmin manages all standard Agents of this operator. There is no Agent or
   Team allowlist.
-- The optional monitor (`cetiadmin.monitor.enabled`) runs scheduled health
-  checks. It keeps the results in CetiAdmin, or it sends them to one Slack
-  channel. `cetiadmin.monitor.model` can run it on another model than
-  `model.default`; see [Model use and budget](#model-use-and-budget).
+- The monitor (`cetiadmin.monitor.enabled`) runs scheduled health checks. It is
+  on by default and runs every 6 hours (`cetiadmin.monitor.schedule`). It keeps
+  the results in CetiAdmin, or it sends them to one Slack channel.
+  `cetiadmin.monitor.model` can run it on another model than `model.default`;
+  see [Model use and budget](#model-use-and-budget).
+- CetiAdmin needs the admission server. The operator stops CetiAdmin while no
+  replica of the admission Deployment is available, or while Pods of its
+  earlier version remain. It starts CetiAdmin again after that. One replaced
+  admission Pod, for example during a node drain, does not stop CetiAdmin.
 
 The `cetiadmin` Team supplies only context. Users can select this Team for
 their own Agents, but the Team gives these Agents no CetiAdmin access.
@@ -76,11 +88,16 @@ finds:
 - With the `auto` router as `model.default`, every request of a monitor run
   went to the `REASONING` tier, the most expensive tier of that installation.
   The classifier of the router took the long monitor prompt for a reasoning
-  task. Set `cetiadmin.monitor.model` to a fixed model, and the monitor runs on
-  that model. Interactive work keeps `model.default`.
-- The default schedule, `every 30m`, is 48 runs a day, or about 48 million
-  input tokens. Choose the schedule and the budget together. For example,
-  `every 6h` is 4 runs a day.
+  task. Set `cetiadmin.monitor.model` to a fixed model that the key of
+  CetiAdmin may use, for example a mid-tier model, and the monitor runs on that
+  model. Interactive work keeps `model.default`. The chart has no default for
+  `cetiadmin.monitor.model`, because the models differ in each installation.
+- The default schedule, `every 6h`, is 4 runs a day: about 4 million input
+  tokens a day, or about 120 million in a month of 30 days. For example, at 2
+  USD for each million input tokens, the input of the monitor alone costs about
+  240 USD a month, more than a monthly budget of 100 USD. Choose the schedule,
+  the model of the monitor, and the budget together. To turn the monitor off,
+  set `cetiadmin.monitor.enabled: false`.
 - `cetiadmin.model.initialMonthlyBudgetUSD` is the monthly budget of the AI
   Gateway key of CetiAdmin when the operator creates the key. A platform
   administrator can change it later in the AI Gateway console; refer to
@@ -97,6 +114,7 @@ The operator gives the CetiAdmin ServiceAccount these Kubernetes permissions:
 | --- | --- |
 | Namespace of each standard Agent | Read all Secrets (`get`, `list`, `watch`). Run `kubectl exec` in the Agent Pods. Delete Pods to restart them. Create and change Secrets and ConfigMaps. Change Services, StatefulSets, and Deployments. Write Events. Expand PVCs. Read Pod logs and the diagnostic resources. |
 | Namespace of each Sandbox Agent | Read Pod logs and the diagnostic resources. Write Events. Expand PVCs. No Secret access and no `kubectl exec`. |
+| Namespace of CetiAdmin, `cetirun-<instanceName>` | Read Pod logs and the diagnostic resources. No Secret access, no `kubectl exec`, and no writes. |
 | Namespaces in `cetiadmin.platformReadNamespaces` | Read Pod logs and the diagnostic resources. |
 | Cluster | Read the cluster-scoped diagnostic resources. Create, update, and patch Agent resources. |
 
@@ -105,11 +123,26 @@ The diagnostic resources are an explicit list of resource types, with `get`,
 RBAC objects, CustomResourceDefinitions, admission configuration, and network,
 Istio, storage, and CetiRun resources. The list does not include Secrets.
 
+When the environment file does not set `cetiadmin.platformReadNamespaces`,
+`make deploy` sets it to the namespaces that it installs or uses. These are the
+platform namespace, the Istio namespaces of the environment file, and
+`kube-system`.
+CetiAdmin can then examine the operator, the AI Gateway, the Portal, the
+admission server, Istio, and CoreDNS. To give it no platform namespace, set the
+list to `[]`. A chart installation without `make deploy` uses `[]` by default.
+A change of the list restarts CetiAdmin once.
+
 Kubernetes RBAC and the CetiAdmin admission webhooks enforce these
 permissions. The admission webhooks check writes and `kubectl exec`, for
 example the target Pod and the fields that CetiAdmin can change. They do not
 check reads. CetiAdmin gets no write access to itself, to the platform
 components, to the credential stores, or to a retained migration source.
+
+At least every 30 seconds, the operator checks the registration of these
+webhooks, and makes a server-side dry run to check that they answer. When a call
+fails before the webhooks answer, for example because the network drops it, the
+operator tries two more times. When the check fails, the operator withdraws the
+access of CetiAdmin and stops it until the check passes again.
 
 CetiAdmin can create an Agent only for an owner whom the platform already
 knows. A live Agent of that owner must have both owner annotations,
@@ -172,13 +205,15 @@ The skill also sets rate limits, for example 30 Kubernetes API writes and 10
 
 With `make deploy`, configure CetiAdmin under
 `platform.values.cetirun-operator.cetiadmin` in the environment file. When
-CetiAdmin is enabled, its owner, its initial monthly budget, and its Kubernetes
-API audience and addresses are necessary.
+CetiAdmin is enabled, its owner and its initial monthly budget are necessary.
+`make deploy` reads the Kubernetes API audience and addresses from the cluster,
+unless you set them.
 [CetiAdmin values](../../reference/helm/#cetiadmin-values) gives the format and
 the default of each value. `make deploy` also examines these rules:
 
 - `owner.alias` is equal to `ownerAlias`.
 - `owner.tenantID` is equal to `identity.tenantId`.
+- The API server accepts a ServiceAccount token for `kubernetes.apiAudience`.
 
 For a complete example, the monitor, Slack delivery, and the migration from an
 older administration Agent, refer to
@@ -197,10 +232,42 @@ requires the Portal's `istio.internalAuthMTLS` and the separate Istio chart's
 `portalAuth.mtls` configuration. `make deploy` supplies these settings; the
 platform chart rejects an incompatible bundled CetiAdmin/Portal configuration.
 
-The API audience is cluster-specific. Replace the example placeholder with an
-audience accepted by the target API server. Neither its DNS address nor an OIDC
-issuer URL is a portable default. The configuration and verification steps are
-in the [platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+The Portal shows CetiAdmin only under **Admin**, so the owner must be a Portal
+administrator. `make deploy` adds `owner.objectID` to the Portal's
+`admins.objectIDs`. For separate chart installations, add it yourself. The
+platform chart refuses a configuration that enables CetiAdmin and the Portal
+without it.
+
+The Portal reads `admins.objectIDs` only when it starts. A Helm upgrade that
+changes the list, for example the `make deploy` run that enables CetiAdmin,
+restarts the Portal Pods. If you change the ConfigMap of the list in another
+way, restart the Portal, so that the owner can open the **Admin** pages:
+
+```bash
+kubectl rollout restart deployment/cetirun-portal -n cetirun-system
+```
+
+The API audience is cluster-specific. When the environment file does not set
+`cetiadmin.kubernetes.apiAudience`, `make deploy` uses the service account
+issuer that the API server publishes. Before it writes, `make deploy` asks the
+API server to review a ten-minute token for the audience. It does so for an
+explicit audience too. If the API server refuses the token, `make deploy` stops
+and asks for an audience that the API server accepts.
+
+Without `cetiadmin.kubernetes.apiEgressCIDRs`, `make deploy` reads the ready
+addresses of the API server from the EndpointSlices of the `default/kubernetes`
+Service. It does so only for the default `cetiadmin.kubernetes.apiServer`, the
+in-cluster Service. For another API server address, set the addresses that it
+resolves to.
+
+While CetiAdmin runs, the operator does the same check about every ten minutes.
+When the API server refuses the token, the CetiAdmin Agent is `Failed`. Its
+`KubernetesAPIReady` condition gives the audience and the answer of the API
+server. If a later check cannot run, or the Pod restarts, the refusal stays
+until a review accepts the token. The check of a Helm installation or upgrade
+then waits for CetiAdmin, and names the refusal if it times out. The
+configuration steps of a chart installation are in the
+[platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
 
 ## Disable CetiAdmin
 

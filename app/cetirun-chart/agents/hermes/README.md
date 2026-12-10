@@ -164,6 +164,16 @@ need the updated Hermes image, and open browser tabs need a reload. This closes
 the Desktop plugin entry points; it does not provide a separate browser origin
 for Agent content.
 
+`compat/apply_workload_mcp.py` checks the pinned MCP transport and run loop
+sources. It adds the workload authentication of Connections MCP to the
+transport.
+
+Hermes connects to its MCP servers before it starts its gateway. A starting
+Agent is not Ready yet at that time, so Connections MCP refuses it.
+Hermes then parks the server and probes it again every five minutes. For ten
+minutes after its first connection, a parked Connections MCP server probes
+again every 15 seconds. Other MCP servers keep the Hermes interval.
+
 In managed ingress mTLS mode, both application listeners bind to loopback.
 External TLS `15443` forwards API requests to the configured API port; TLS `15444` forwards Webapp
 requests to `9120`. The target registration must explicitly approve the new

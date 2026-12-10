@@ -18,6 +18,7 @@ import { PolicyEditPage } from "./pages/admin/PolicyEditPage";
 import { SkillMarketplacePage } from "./pages/admin/SkillMarketplacePage";
 import { InstanceListPage as AdminInstanceListPage } from "./pages/admin/InstanceListPage";
 import { InstanceDetailPage as AdminInstanceDetailPage } from "./pages/admin/InstanceDetailPage";
+import { CetiAdminPage } from "./pages/admin/CetiAdminPage";
 import { UsagePage } from "./pages/UsagePage";
 import { UsagePage as AdminUsagePage } from "./pages/admin/UsagePage";
 import "./styles/portal.css";
@@ -52,6 +53,7 @@ export default function App() {
               <Route path="skills" element={<SkillMarketplacePage />} />
               <Route path="instances" element={<AdminInstanceListPage />} />
               <Route path="instances/:name" element={<AdminInstanceDetailPage />} />
+              <Route path="cetiadmin" element={<CetiAdminPage />} />
               <Route path="usage" element={<AdminUsagePage />} />
             </Route>
           </Route>

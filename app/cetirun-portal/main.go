@@ -101,7 +101,12 @@ func main() {
 	requireAdmin := auth.RequireAdmin()
 
 	// Create handlers.
-	kubeClient := kube.NewClient(k8sClient)
+	initializationCreator, err := kube.NewInitializationCreator(restConfig, k8sClient)
+	if err != nil {
+		slog.Error("Failed to configure single-attempt initialization", "error", err)
+		os.Exit(1)
+	}
+	kubeClient := kube.NewClient(k8sClient, initializationCreator)
 	kubeClient.SetSandboxStateNamespace(cfg.SandboxStateNamespace)
 	if cfg.ConfigurationCoordinationName != "" || cfg.ConfigurationCoordinationNamespace != "" || cfg.ConfigurationCoordinationUID != "" {
 		coordination, err := configurationcoordination.New(k8sClient, k8sClient, configurationcoordination.Authority{

@@ -21,6 +21,8 @@ export interface AdminInstanceSummary {
   createdAt: string;
   /** The current period of the key's budget; absent before the operator read the key. */
   aiGatewayBudget?: AIGatewayBudget;
+  /** The operator installed this Agent for CetiAdmin. The deployment configures it, so the Portal does not edit or delete it, and shows it under Admin, not among the Agents of its owner. */
+  cetiAdmin?: boolean;
 }
 
 export interface AdminInstanceDetail extends AdminInstanceSummary {
@@ -38,8 +40,6 @@ export interface AdminInstanceDetail extends AdminInstanceSummary {
   tailscaleEnabled: boolean;
   registryAuthConfigured: boolean;
   conditions: ConditionStatus[];
-  /** The operator installed this Agent for CetiAdmin. The deployment configures it, so the Portal does not edit or delete it. */
-  cetiAdmin?: boolean;
 }
 
 export interface AdminInstanceStatus extends StatusResponse {

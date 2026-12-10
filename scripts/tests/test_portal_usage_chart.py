@@ -42,6 +42,11 @@ class PortalUsageChartTests(unittest.TestCase):
     def find(objects, kind):
         return next(value for value in objects if value["kind"] == kind and value["metadata"]["name"] == "cetirun-portal")
 
+    @staticmethod
+    def usage_annotations(pod):
+        # checksum/admins is on every Portal Pod; see test_portal_ownership_chart.
+        return {key: value for key, value in (pod.get("annotations") or {}).items() if key != "checksum/admins"}
+
     def usage_env(self, objects):
         container = self.find(objects, "Deployment")["spec"]["template"]["spec"]["containers"][0]
         return {item["name"]: item["value"] for item in container["env"] if item["name"].startswith("USAGE_")}
@@ -51,7 +56,7 @@ class PortalUsageChartTests(unittest.TestCase):
         self.assertEqual(self.usage_env(objects), {})
         pod = self.find(objects, "Deployment")["spec"]["template"]["metadata"]
         self.assertNotIn("azure.workload.identity/use", pod["labels"])
-        self.assertFalse(pod.get("annotations"))
+        self.assertEqual(self.usage_annotations(pod), {})
         self.assertNotIn("annotations", self.find(objects, "ServiceAccount")["metadata"])
 
     def test_enabled_names_the_identity_and_the_logs_database(self):
@@ -65,9 +70,9 @@ class PortalUsageChartTests(unittest.TestCase):
         pod = self.find(objects, "Deployment")["spec"]["template"]["metadata"]
         self.assertEqual(pod["labels"]["azure.workload.identity/use"], "true")
         # The webhook sets the client ID when it creates a Pod: another client ID rolls the Pods.
-        self.assertEqual(pod["annotations"], {"cetirun.microsoft.com/usage-client-id": "99999999-9999-9999-9999-999999999999"})
+        self.assertEqual(self.usage_annotations(pod), {"cetirun.microsoft.com/usage-client-id": "99999999-9999-9999-9999-999999999999"})
         changed = self.render({"usage": {**USAGE, "adx": {**USAGE["adx"], "clientId": "88888888-8888-8888-8888-888888888888"}}})
-        self.assertEqual(self.find(changed, "Deployment")["spec"]["template"]["metadata"]["annotations"],
+        self.assertEqual(self.usage_annotations(self.find(changed, "Deployment")["spec"]["template"]["metadata"]),
                          {"cetirun.microsoft.com/usage-client-id": "88888888-8888-8888-8888-888888888888"})
         self.assertEqual(self.find(objects, "ServiceAccount")["metadata"]["annotations"], {
             "example.com/owner": "platform", "azure.workload.identity/client-id": "99999999-9999-9999-9999-999999999999"})

@@ -282,3 +282,83 @@ func TestSandboxReadinessRequiresCurrentObservation(t *testing.T) {
 		t.Fatal("current Ready was lost")
 	}
 }
+
+func TestAdminSandboxUpdatePreservesOmittedPoolAndAllowsExplicitPoolChanges(t *testing.T) {
+	h := &AdminSandboxHandler{Kube: kube.NewClient(newFakeClient())}
+	initial := adminSandboxFixture()
+	initial.Type = api.SandboxContainer
+	initial.Pool = "flex-site-a"
+	stored, err := h.Kube.CreateSandbox(context.Background(), &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-box"}, Spec: initial,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating only CPU while omitting "pool" (as an older editor payload does) preserves spec.pool.
+	omitReq := SandboxUpsertRequest{
+		Name: stored.Name, UID: string(stored.UID), ResourceVersion: stored.ResourceVersion,
+		SandboxSpec: *stored.Spec.DeepCopy(),
+	}
+	omitReq.Pool = ""
+	omitReq.Resources.Agent.Requests[corev1.ResourceCPU] = resource.MustParse("250m")
+	raw, err := json.Marshal(omitReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var omitBody map[string]any
+	if err := json.Unmarshal(raw, &omitBody); err != nil {
+		t.Fatal(err)
+	}
+	delete(omitBody, "pool")
+	w := httptest.NewRecorder()
+	h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, stored.Name, omitBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("omitted-pool update failed: %d %s", w.Code, w.Body.String())
+	}
+	var dto SandboxDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	cpu := dto.Resources.Agent.Requests[corev1.ResourceCPU]
+	if dto.Pool != "flex-site-a" || cpu.String() != "250m" {
+		t.Fatalf("omitted-pool update lost pool or edit: %+v", dto)
+	}
+
+	// Explicit null or invalid DNS label pool is rejected without mutating stored Sandbox.
+	for _, invalid := range []any{nil, "Bad_Pool"} {
+		body := map[string]any{}
+		for k, v := range omitBody {
+			body[k] = v
+		}
+		body["resourceVersion"] = dto.ResourceVersion
+		body["pool"] = invalid
+		w = httptest.NewRecorder()
+		h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, stored.Name, body))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid pool %v accepted: %d %s", invalid, w.Code, w.Body.String())
+		}
+	}
+
+	// Explicit pool change and explicit pool clear ("") are applied.
+	for _, nextPool := range []string{"flex-site-b", ""} {
+		body := map[string]any{}
+		for k, v := range omitBody {
+			body[k] = v
+		}
+		body["resourceVersion"] = dto.ResourceVersion
+		body["pool"] = nextPool
+		w = httptest.NewRecorder()
+		h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, stored.Name, body))
+		if w.Code != http.StatusOK {
+			t.Fatalf("explicit pool %q update failed: %d %s", nextPool, w.Code, w.Body.String())
+		}
+		dto = SandboxDTO{}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.Pool != nextPool {
+			t.Fatalf("explicit pool %q was not persisted: got %q", nextPool, dto.Pool)
+		}
+	}
+}

@@ -6,8 +6,12 @@ package sandboxadmission
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,8 +20,50 @@ import (
 
 func (h *Handler) validateCoordinated(ctx context.Context, request admission.Request) admission.Response {
 	response := h.validate(ctx, request)
-	if !response.Allowed || h.coordination == nil || request.SubResource != "" ||
-		(request.Operation != admissionv1.Update && request.Operation != admissionv1.Delete) {
+	if !response.Allowed || h.coordination == nil || request.SubResource != "" {
+		return response
+	}
+	if request.Resource.Resource == "agents" && (request.Operation == admissionv1.Create || request.Operation == admissionv1.Update) {
+		object, previous, err := decodeRequest(request, h.config.ValidationMode)
+		if err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		agent := object.(*api.Agent)
+		var old *api.Agent
+		if previous != nil {
+			old = previous.(*api.Agent)
+		}
+		if agent.Spec.SandboxRef != "" && len(agent.Spec.SkillOverrides.Add) > 0 &&
+			(old == nil || !slices.Equal(agent.Spec.SkillOverrides.Add, old.Spec.SkillOverrides.Add) ||
+				agent.Spec.SandboxRef != old.Spec.SandboxRef) {
+			if err := h.coordination.AuthorizeSandboxDependency(ctx, agent.Spec.SandboxRef); err != nil {
+				if errors.Is(err, sandboxcoordination.ErrConflict) {
+					return coordinationConflictResponse(fmt.Sprintf("CoordinationConflict: Sandbox %q has a configuration change in progress; retry against the committed Sandbox state", agent.Spec.SandboxRef))
+				}
+				return dependencyError(ctx, err)
+			}
+		}
+		return response
+	}
+	if request.Resource.Resource == "teams" && request.Operation == admissionv1.Create {
+		object, _, err := decodeRequest(request, ValidationStrict)
+		if err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		team := object.(*api.Team)
+		if sandbox.TeamPolicyConfigured(team) {
+			for _, box := range team.Spec.SandboxRefs {
+				if err := h.coordination.AuthorizeSandboxDependency(ctx, box); err != nil {
+					if errors.Is(err, sandboxcoordination.ErrConflict) {
+						return coordinationConflictResponse(fmt.Sprintf("CoordinationConflict: Sandbox %q has a configuration change in progress; retry against the committed Sandbox state", box))
+					}
+					return dependencyError(ctx, err)
+				}
+			}
+		}
+		return response
+	}
+	if request.Operation != admissionv1.Update && request.Operation != admissionv1.Delete {
 		return response
 	}
 	switch request.Resource.Resource {
@@ -64,4 +110,18 @@ func (h *Handler) validateCoordinated(ctx context.Context, request admission.Req
 		return dependencyError(ctx, err)
 	}
 	return response
+}
+
+func coordinationConflictResponse(message string) admission.Response {
+	return admission.Response{
+		AdmissionResponse: admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Status:  metav1.StatusFailure,
+				Reason:  metav1.StatusReasonConflict,
+				Code:    http.StatusConflict,
+				Message: message,
+			},
+		},
+	}
 }

@@ -359,6 +359,7 @@ does not use can be absent or `False`.
 | `TerminalConfigured` | The terminal access of the Agent is configured. |
 | `HelmMaintenanceReady` | Present only while `spec.helm.maintenance` is set. `True` when the controller holds the release for the requested revision. |
 | `PlannedMigrationReady` | The state of the planned migration that `spec.plannedMigration` requests. |
+| `KubernetesAPIReady` | Present only on the CetiAdmin Agent. `True` when the API server accepts the token of its ServiceAccount for `cetiadmin.kubernetes.apiAudience`. `False` with `APITokenRefused` when the API server authenticates another identity, or does not authenticate that token although it authenticates a token of the same ServiceAccount for its own audiences right before and after. The Agent is then `Failed`, with `Ready` reason `KubernetesAPITokenRefused`. A ready Pod does not end the refusal; only a check that accepts the token does. `Unknown` with `APITokenCheckFailed` means that the operator could not run the check, or that the API server could not check the tokens of the ServiceAccount. After a refusal, such a check keeps the refusal of the same ServiceAccount and audience. |
 
 While a built-in Agent runs, the operator continues to observe its StatefulSet.
 Each full reconciliation downloads the chart again. If the chart of an
@@ -561,8 +562,13 @@ message:
 | `sandbox_not_found` | The selected Sandbox was not found. |
 | `sandbox_invalid` | The selected Sandbox is invalid. |
 | `runtime_not_registered` | The Sandbox runtime is not registered by the platform. |
+| `pool_not_registered` | The Sandbox pool is not registered by the platform. |
+| `pool_type_mismatch` | The Sandbox type does not match the registered pool. |
+| `pool_team_not_allowed` | The Team is not permitted to use the selected Sandbox pool. |
 | `execution_profile_unsupported` | The Sandbox execution profile is not enabled by this platform. |
+| `home_storage_class_unsupported` | The Sandbox HOME StorageClass is not allowed for this pool. |
 | `home_access_mode_unsupported` | The Sandbox HOME access mode is not supported by this platform. |
+| `skills_storage_unsupported` | The selected Sandbox pool does not support Team skills or skill storage. |
 | `network_address_family_unsupported` | The Policy requests a network address family that the Sandbox does not support. |
 | `network_protocol_unsupported` | The Policy requests a network protocol that the Sandbox does not support. |
 | `read_only_root_filesystem_unsupported` | The Sandbox does not support the Policy read-only root filesystem requirement. |
@@ -613,6 +619,7 @@ spec:
 
 | Field | Type | Default | Validation | Description |
 | --- | --- | --- | --- | --- |
+| `pool` | string |  | Pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`. 1 to 63 characters. | Pool optionally selects a named pool registered in platform configuration. Empty uses the default registration for Type. |
 | `resources` | object |  | Required. | Resource budgets of the Agent and its helper containers. |
 | `resources.agent` | object |  | Required. Rule: resource requests must not exceed their limits. | Requests and limits of the main Agent container. |
 | `resources.agent.limits` | map[string]quantity |  | Required. Exactly 3 keys. Rule: exactly cpu, memory and ephemeral-storage are required. Rule: resource quantities must be positive. | Limits of `cpu`, `memory`, and `ephemeral-storage`. |

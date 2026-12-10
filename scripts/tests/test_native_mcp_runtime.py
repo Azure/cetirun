@@ -143,6 +143,8 @@ async function rejects(action, expected) { try { await action(); } catch (error)
         hermes = HERMES_INSTALLER.read_text(encoding="utf-8")
         openclaw = OPENCLAW_INSTALLER.read_text(encoding="utf-8")
         self.assertIn("EXPECTED_SHA256", hermes)
+        self.assertIn("SERVER_RUN_SHA256", hermes)
+        self.assertIn("timeout=parked_retry_interval(self._config, _core._PARKED_RETRY_INTERVAL))", hermes)
         self.assertIn(
             '"follow_redirects": not getattr(oauth_auth, "is_cetirun_workload", False)',
             hermes,
@@ -160,6 +162,20 @@ async function rejects(action, expected) { try { await action(); } catch (error)
         self.assertIn('resolved.sslVerify === false', openclaw)
         self.assertIn('resolved.transportType !== "streamable-http"', openclaw)
         self.assertIn("--check", openclaw)
+
+    def test_hermes_parked_platform_server_probes_sooner_after_its_first_connection(self):
+        interval = self.hermes.parked_retry_interval
+        with mock.patch.dict(os.environ, {"CETIRUN_CONNECTIONS_MCP_URL": TARGET}, clear=True):
+            self.assertEqual(interval({"url": TARGET}, 300), self.hermes.PLATFORM_PARKED_RETRY_SECONDS)
+            self.assertEqual(interval({"url": TARGET}, 5), 5)
+            for config in ({"url": "https://other.example.invalid/mcp"}, {"command": "server"}, None):
+                self.assertEqual(interval(config, 300), 300)
+            # One second past the window: a large monotonic clock loses precision in the sum.
+            later = self.hermes._LOADED + self.hermes.PLATFORM_STARTUP_SECONDS + 1
+            with mock.patch.object(self.hermes.time, "monotonic", return_value=later):
+                self.assertEqual(interval({"url": TARGET}, 300), 300)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(interval({"url": TARGET}, 300), 300)
 
     def test_hermes_platform_ca_extends_default_trust_only_for_platform_endpoint(self):
         context = mock.Mock()

@@ -46,3 +46,27 @@ func TestReaderStorageOptions(t *testing.T) {
 		t.Fatalf("catalog JSON = %s", encoded)
 	}
 }
+
+func TestReaderStorageOptionsNamedPools(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := storagev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"version":"v2","registrations":{},"platforms":{},"pools":{"flex-a":{"type":"container","registration":{"Capabilities":{"profile":"native-single-start","runtimeClassName":"flex-a","revision":"rev","hostResourceLimits":true,"perContainerResourceLimits":true,"requirePerContainerResourceLimits":true,"readOnlyRootFilesystem":true,"homeAccessModes":["ReadWriteOncePod"],"ipFamilies":["IPv4"],"protocols":["TCP","UDP"],"guestExternalNetwork":true,"denyPrecedence":true,"nodeTraffic":true,"dnsIPRestrictions":true,"authenticatedIngress":true,"disabledIngress":true,"skillsStorage":false},"Available":true},"platform":{"adapter":{"name":"cilium","revision":"1.20.5","available":true},"topology":{"revision":"t","managedPeersComplete":true,"podCIDRs":["10.83.0.0/16"],"serviceCIDRs":["10.84.0.0/16"],"nodeCIDRs":["10.81.0.0/16"],"managementCIDRs":["10.90.0.0/24"],"metadataCIDRs":["169.254.169.254/32"],"dnsResolverIPs":["10.84.0.10"],"dns":[{"name":"dns","namespace":"kube-system","uid":"d","ips":["10.84.0.10"]}],"gateway":[{"peer":{"name":"gw","namespace":"ns","uid":"g","ips":["10.84.1.10"]},"ports":[{"port":4000,"protocol":"TCP"}]}],"ingress":[{"peer":{"name":"ing","namespace":"ns","uid":"i","ips":["10.84.1.20"]},"ports":[{"port":8080,"protocol":"TCP"}]}]}},"allowedHomeStorageClasses":["nfs-a"],"allowedTeams":["team-a"]}},"runtimeClasses":{"flex-a":{"UID":"rc-uid","Handler":"runc"}},"storageClasses":{"nfs-a":{"UID":"sc-uid","Provisioner":"nfs.csi.k8s.io"}}}`
+	configuration := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "platform-system", Name: "sandbox-platform", UID: "configuration-uid", ResourceVersion: "1",
+	}, Data: map[string]string{sandboxplatform.ConfigurationKey: raw}}
+	storageClass := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-a", UID: "sc-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"}
+	reader := Reader{APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(configuration, storageClass).Build(), Namespace: "platform-system", Name: "sandbox-platform"}
+	options, err := reader.StorageOptions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options.Pools) != 1 || options.Pools[0].Name != "flex-a" || options.Pools[0].SkillsStorage ||
+		len(options.Pools[0].AllowedHomeStorageClasses) != 1 || options.Pools[0].AllowedHomeStorageClasses[0] != "nfs-a" {
+		t.Fatalf("unexpected pool catalog options: %+v", options.Pools)
+	}
+}

@@ -60,6 +60,15 @@ class SyntheticCluster(DEPLOY.Deployment):
                                   (config["istio"]["ingressNamespace"], config["istio"]["ingressDeployment"])}
         for namespace in (config["platform"]["namespace"], config["broker"]["namespace"]):
             self.objects[("namespace", "", namespace)] = {"name": namespace, "uid": f"uid-{namespace}", "labels": {}}
+        # The API servers of the default/kubernetes Service, the service account issuer that the API server
+        # publishes, and the token audiences that it accepts.
+        self.api_endpoints = [{"addresses": ["192.0.2.20"], "conditions": {"ready": True}},
+                              {"addresses": ["192.0.2.21"], "conditions": {"ready": False}}]
+        self.api_issuer = "https://issuer.example.invalid/cluster/"
+        self.api_audiences = {self.api_issuer}
+        # The identity of an accepted token, and the error of a refused one.
+        self.api_review_username = "system:serviceaccount:default:default"
+        self.api_review_error = 'token audiences ["{audience}"] is invalid for the target audiences'
 
     def seed_references(self):
         for kind, namespace, name, key in self.references():
@@ -157,6 +166,25 @@ class SyntheticCluster(DEPLOY.Deployment):
             return "successfully rolled out\n"
         if args == ["api-versions"]:
             return "\n".join(sorted({api for api, _ in self.served_kinds()} - self.unserved)) + "\n"
+        if args[:3] == ["get", "--raw", "/.well-known/openid-configuration"]:
+            return json.dumps({"issuer": self.api_issuer})
+        if args[:2] == ["get", "endpointslices"]:
+            if args[2:] != ["--namespace", "default", "--selector", "kubernetes.io/service-name=kubernetes", "-o", "json"]:
+                raise AssertionError(command)
+            return json.dumps({"items": [{"addressType": "IPv4", "endpoints": self.api_endpoints}]})
+        if args[:2] == ["create", "token"]:
+            # A TokenRequest persists nothing; the synthetic token names its audience.
+            if args[2:5] != ["default", "--namespace", "default"] or args[5] != "--audience" or args[7:] != ["--duration", "10m"]:
+                raise AssertionError(command)
+            return "synthetic-token-for " + args[6] + "\n"
+        if args in (["create", "-f", "-", "-o", "json"],
+                    ["create", "--raw", "/apis/authentication.k8s.io/v1/tokenreviews?fieldValidation=Strict", "-f", "-"]) \
+                and json.loads(input_text).get("kind") == "TokenReview":
+            token = json.loads(input_text)["spec"]["token"]
+            audience = token.removeprefix("synthetic-token-for ")
+            if audience in self.api_audiences:
+                return json.dumps({"status": {"authenticated": True, "user": {"username": self.api_review_username}}})
+            return json.dumps({"status": {"authenticated": False, "error": self.api_review_error.format(audience=audience, token=token)}})
         if args[:2] == ["get", "--raw"]:
             api = args[2].removeprefix("/apis/").removeprefix("/api/")
             if api in self.unserved:

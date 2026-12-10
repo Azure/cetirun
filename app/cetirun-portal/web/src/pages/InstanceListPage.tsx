@@ -18,8 +18,10 @@ export function InstanceListPage() {
   const [showCreate, setShowCreate] = useState(false);
 
   const maxInstances = features?.maxInstancesPerUser ?? 1;
-  // The operator installs CetiAdmin for its owner, so the limit does not count it.
-  const ownInstances = instances?.filter((instance) => !instance.cetiAdmin).length ?? 0;
+  // CetiAdmin is under Admin → CetiAdmin, not among the Agents of its owner,
+  // and the limit does not count it.
+  const agents = instances?.filter((instance) => !instance.cetiAdmin);
+  const ownInstances = agents?.length ?? 0;
   const atLimit = maxInstances > 0 && ownInstances >= maxInstances;
 
   return (
@@ -28,11 +30,11 @@ export function InstanceListPage() {
         <div className="portal-page-head">
           <div>
             <h1 className="portal-page-title">My Agents</h1>
-            {instances && features && (
+            {agents && features && (
               <p className="portal-page-count">
                 {maxInstances > 0
                   ? `${ownInstances} of ${maxInstances} agents`
-                  : `${instances.length} agent${instances.length === 1 ? "" : "s"}`}
+                  : `${ownInstances} agent${ownInstances === 1 ? "" : "s"}`}
               </p>
             )}
           </div>
@@ -68,15 +70,15 @@ export function InstanceListPage() {
             </section>
           )}
 
-          {instances && instances.length === 0 && !showCreate && (
+          {agents && agents.length === 0 && !showCreate && (
             <div className="portal-empty">
               You don&apos;t have any agents yet. Create one to get started.
             </div>
           )}
 
-          {!!instances?.length && (
+          {!!agents?.length && (
             <div className="portal-panel agent-list">
-              {instances.map((inst) => (
+              {agents.map((inst) => (
                 <div key={inst.instanceName} role="group" aria-label={inst.instanceName} className="agent-row">
                   <LifecycleGlyph state={lifecycleState(inst.phase)} size={18} />
                   <div>
@@ -84,11 +86,6 @@ export function InstanceListPage() {
                       {inst.instanceName}
                     </Link>
                     <span className="agent-row-display">{inst.displayName}</span>
-                    {inst.cetiAdmin && (
-                      <span className="agent-row-display">
-                        CetiAdmin. The platform manages it.{maxInstances > 0 ? " It does not count toward your limit of agents." : ""}
-                      </span>
-                    )}
                     <GovernanceNotice instance={inst} compact />
                   </div>
                   <div className="agent-row-facts">

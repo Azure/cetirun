@@ -482,7 +482,7 @@ values of the chart, see [Platform chart values](../chart-values/#platform-chart
 | `cetirun-observability.enabled` | `false`. Installs the ADX-Mon collection. `make deploy` sets `true` and needs the `observability` block of the environment file. See [Observability chart](#observability-chart). |
 | `istio.oauth2Proxy.name`, `istio.oauth2Proxy.namespace` | `oauth2-proxy`, `cetirun-istio`. `make deploy` sets `namespace` to the namespace of the CetiRun Istio release. |
 | `cetirun-operator.enabled`, `cetirun-portal.enabled` | `true`. You can disable each component. |
-| `cetirun-operator.cetiadmin` | CetiAdmin. `enabled` is `true`, and an enabled CetiAdmin needs inputs. See [CetiAdmin values](#cetiadmin-values). |
+| `cetirun-operator.cetiadmin` | CetiAdmin. `enabled` is `true`, and an enabled CetiAdmin needs inputs. See [CetiAdmin values](#cetiadmin-values). The Portal shows CetiAdmin only under **Admin**, so with the Portal enabled, `cetirun-portal.admins.objectIDs` must contain `cetiadmin.owner.objectID`. `make deploy` adds it. |
 | `cetirun-operator.namespace` | `cetirun-system`. Align it with the Helm release namespace. This is necessary for the bundled AI Gateway. |
 | `cetirun-portal.aiGateway.catalogNamespace` | `cetirun-system`. It must equal `cetirun-operator.namespace`, where the operator publishes the shared models. `make deploy` sets both from `platform.namespace`. A standalone portal keeps its own value. |
 | `cetirun-ai-gateway.enabled` | `true`. Disable it only when an AI Gateway is installed separately in the operator namespace. `make deploy` refuses `false`. |
@@ -892,12 +892,12 @@ operations Agent that the operator installs. The platform chart and
 | --- | --- |
 | `cetiadmin.enabled` | `true`. To install the operator without CetiAdmin, set `false`. |
 | `cetiadmin.instanceName` | `cetiadmin`, at most 44 characters. The name of the Agent and of its Team. The Agent runs in the namespace `cetirun-<instanceName>`. |
-| `cetiadmin.owner.alias`, `cetiadmin.owner.tenantID`, `cetiadmin.owner.objectID` | Empty. Necessary when CetiAdmin is enabled. The Portal alias, the Entra tenant ID, and the Entra object ID of an owner that already exists. |
+| `cetiadmin.owner.alias`, `cetiadmin.owner.tenantID`, `cetiadmin.owner.objectID` | Empty. Necessary when CetiAdmin is enabled. The Portal alias, the Entra tenant ID, and the Entra object ID of an owner that already exists. The owner opens CetiAdmin under **Admin → CetiAdmin** in the Portal, so the owner must also be in `admins.objectIDs` of the Portal chart. |
 | `cetiadmin.model.default`, `cetiadmin.model.initialMonthlyBudgetUSD`, `cetiadmin.model.githubCopilot` | `auto`, empty, and `false`. The budget is necessary when CetiAdmin is enabled. It is a nonnegative decimal string, for example `"100"`. |
 | `cetiadmin.kubernetes.apiServer`, `cetiadmin.kubernetes.caConfigMapName` | `https://kubernetes.default.svc` and `kube-root-ca.crt` |
-| `cetiadmin.kubernetes.apiAudience`, `cetiadmin.kubernetes.apiEgressCIDRs` | Empty and `[]`. Both are necessary when CetiAdmin is enabled: a token audience that the API server accepts and that is different from the Connections MCP audience, and the endpoint addresses of the API server as `/32` or `/128` CIDRs. |
-| `cetiadmin.platformReadNamespaces` | `[]`. Other namespaces for read-only diagnostics. |
-| `cetiadmin.monitor.enabled` | `false`. Scheduled health checks. `monitor.deliver` is `local` or `slack`. |
+| `cetiadmin.kubernetes.apiAudience`, `cetiadmin.kubernetes.apiEgressCIDRs` | Empty and `[]`. Both are necessary when CetiAdmin is enabled: a token audience that the API server accepts and that is different from the Connections MCP audience, and the endpoint addresses of the API server as `/32` or `/128` CIDRs. When the environment file leaves them out, `make deploy` reads them from the cluster and verifies the audience. It reads the addresses only when `cetiadmin.kubernetes.apiServer` is the in-cluster Service. |
+| `cetiadmin.platformReadNamespaces` | `[]`. Other namespaces for read-only diagnostics. When the environment file leaves it out, `make deploy` sets the platform namespace, the Istio namespaces, and `kube-system`. CetiAdmin always reads its own namespace. |
+| `cetiadmin.monitor.enabled`, `cetiadmin.monitor.schedule` | `true` and `every 6h`. Scheduled health checks. `monitor.deliver` is `local` or `slack`. Each run reads about one million input tokens; see [Model use and budget](../../operations/cetiadmin/#model-use-and-budget). |
 | `cetiadmin.monitor.model` | Empty. The model of the scheduled health checks. When it is empty, they run on `cetiadmin.model.default`, or on a model that the owner chose for the job in CetiAdmin. Agent charts 0.2.2 and earlier do not accept it, so leave it empty when `cetiadmin.runtime.version` selects one. See [Model use and budget](../../operations/cetiadmin/#model-use-and-budget). |
 | `cetiadmin.runtime.version`, `cetiadmin.runtime.image`, `cetiadmin.runtime.port` | Empty. CetiAdmin then uses the agent chart and the Hermes profile of the same release. |
 | `cetiadmin.sharedSkills.enabled`, `cetiadmin.azureWorkloadIdentity.enabled` | `false` |
@@ -930,7 +930,7 @@ For all values and their defaults, see
 | `istio.gateway` | `aks-istio-ingress/cetirun-gateway` |
 | `istio.gatewayNamespace`, `istio.gatewayServiceAccount` | `aks-istio-ingress`, `aks-istio-ingressgateway-external`. The access controls use them. |
 | `istio.sidecarInjection` | `true`. Injection must be enabled on the namespace. |
-| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. |
+| `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. The Portal reads the list when it starts, so a Helm upgrade that changes it restarts the Portal Pods. |
 | `admins.aliases` | Legacy aliases, used only without a token verifier. Ignored in verified deployments. |
 | `features.tailscaleEnabled` | `false` |
 | `features.maxInstancesPerUser` | `1`. `0` means unlimited. |
@@ -1039,11 +1039,12 @@ procedure, see [Monitoring and logs](../../operations/observability/).
 | `ingestor.clientId` | Necessary. The client ID of the managed identity that the ingestor uses through workload identity. |
 | `collector.image`, `ingestor.image`, `alerter.image` | The ADX-Mon images on MCR, `mcr.microsoft.com/aks/ai-runtime/adx-mon/<program>`, pinned by tag and digest. CetiRun does not build them. For a mirror, set their `repository`, `tag`, and `digest`. |
 | `global.registry`, `global.version` | Empty. With a registry, the telemetry program's image is `<registry>/cetirun-operator`. Its tag is `telemetry.image.tag`, then `global.version`, then the `appVersion` of the chart. The other images stay as pinned. |
-| `logs.platformNamespaces` | `cetirun-credentials`, `cetirun-istio`, `aks-istio-system`. The release namespace is always included. |
-| `logs.ingressNamespace` | `aks-istio-ingress`. Empty leaves out the ingress gateway's access log. |
-| `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. |
+| `logs.platformNamespaces` | `cetirun-credentials`, `cetirun-istio`, `aks-istio-system`. The release namespace is always included. Keep a standalone Agent release that `nameOverride` renames out of these namespaces: its conversations would go to the `Platform` table. |
+| `logs.platformPods` | Empty. Pods of other namespaces whose logs go to the `Platform` table. Each entry has a `namespace` and `labels`, and selects the Pods of that namespace that have all these labels, such as `k8s-app: cilium` for the Cilium agent. One of its labels must be a label that Agent Pods do not have, because an Agent can have any `app.kubernetes.io/name`. |
+| `logs.ingressNamespace` | `aks-istio-ingress`. Empty leaves out the ingress gateway's access log. Its route collects every Pod of the namespace: keep a standalone Agent release that `nameOverride` renames out of it, or its conversations would go to the `Ingress` table. |
+| `logs.agents.enabled` | `true`. The output of every container of Agent Pods, Custom terminals and GitHub Copilot proxies, into the Agent logs database. With `false`, the collector reads nothing from these Pods, also when a platform namespace or `logs.platformPods` selects them. The routes recognize an Agent Pod by `app.kubernetes.io/name: cetirun`. A standalone release that `nameOverride` renames does not have it, so a platform namespace or the ingress namespace collects its output into the `Platform` or `Ingress` table, also with `false`. |
 | `logs.node.enabled` | `true`. The journal of the kubelet and containerd on every node, into the `Kubelet` and `Containerd` tables of the logs database. |
-| `metrics.scrapeInterval`, `metrics.keep`, `metrics.drop` | `60` seconds; the regular expressions of the metric names that are kept, and of those that are dropped even when kept. Every other metric is dropped. By default, `metrics.drop` drops the series that ADX-Mon reports for each table, and the buckets of its histograms. |
+| `metrics.scrapeInterval`, `metrics.keep`, `metrics.drop` | `60` seconds; the regular expressions of the metric names that are kept, and of those that are dropped even when kept. Every other metric is dropped. By default, `metrics.drop` drops the series that ADX-Mon reports for each table, and the buckets of its histograms. The default `metrics.keep` also keeps five health metrics of the Cilium agent, from Cilium Pods with ADX-Mon annotations only. |
 | `collector.maxDiskUsage`, `collector.hostPath` | `2147483648` bytes; `/var/lib/cetirun-adx-mon`. The write-ahead log and the log file positions on each node. |
 | `collector.tolerations` | Every taint, so that the collector runs on every node. |
 | `ingestor.storage.size`, `ingestor.maxDiskUsage` | `16Gi`; `12884901888` bytes. |

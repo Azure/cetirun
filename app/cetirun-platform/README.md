@@ -287,6 +287,8 @@ manifests before choosing this mode. All other preflight, ownership, TLS,
 artifact, rollout, and admission checks remain active. The final Team probe
 uses the fixed API collection with `dryRun=All&fieldValidation=Strict`, so it
 still checks strict server validation and admission without a schema download.
+The review of the CetiAdmin API audience also uses its fixed API collection,
+with `fieldValidation=Strict`.
 The offline plan reports this choice. There is no automatic fallback after a
 validation error.
 
@@ -400,8 +402,8 @@ The helper does not grant itself more permissions.
 ### Configure CetiAdmin
 
 Merge this subtree into the platform values of the environment file. These
-identities, budget, and API address are synthetic examples. Replace them with
-the environment's approved inputs before deployment.
+identities and the budget are synthetic examples. Replace them with the
+environment's approved inputs before deployment.
 
 ```yaml
 platform:
@@ -414,23 +416,20 @@ platform:
           alias: example-owner
           tenantID: "11111111-1111-1111-1111-111111111111"
           objectID: "88888888-8888-8888-8888-888888888888"
-        platformReadNamespaces: [cetirun-system]
         kubernetes:
           apiServer: https://kubernetes.default.svc
-          apiAudience: REPLACE_WITH_API_SERVER_AUDIENCE
           caConfigMapName: kube-root-ca.crt
-          apiEgressCIDRs: [192.0.2.10/32]
         model:
           default: auto
-          initialMonthlyBudgetUSD: "100"
+          initialMonthlyBudgetUSD: "300"
           githubCopilot: false
         azureWorkloadIdentity:
           enabled: false
         sharedSkills:
           enabled: false
         monitor:
-          enabled: false
-          schedule: every 30m
+          enabled: true
+          schedule: every 6h
           timezone: UTC
           deliver: local
 ```
@@ -443,9 +442,15 @@ of identity. Owner access still uses SSO claims that match the assigned
 identity.
 
 When CetiAdmin is enabled, `make deploy` adds this owner's object ID to
-`cetirun-portal.admins.objectIDs`. Without CetiAdmin, configure Portal
-administrators explicitly under `platform.values.cetirun-portal.admins.objectIDs`.
-They must belong to `identity.tenantId`; `admins.aliases` is ignored.
+`cetirun-portal.admins.objectIDs`. The Portal shows CetiAdmin only under
+**Admin → CetiAdmin**, so its owner must be a Portal administrator. A direct
+install of the platform chart refuses a configuration that enables CetiAdmin
+and the Portal without the owner in that list. The Portal reads the list when it
+starts, so a Helm upgrade that changes the list restarts the Portal Pods.
+Without CetiAdmin, configure
+Portal administrators explicitly under
+`platform.values.cetirun-portal.admins.objectIDs`. They must belong to
+`identity.tenantId`; `admins.aliases` is ignored.
 
 Portal access requires verified owner identity, not only a matching alias.
 `make deploy` configures this. For component-chart installations, set the Portal's
@@ -459,21 +464,39 @@ identify the Portal ServiceAccount. The platform chart rejects a bundled
 CetiAdmin/Portal combination that lacks these Portal inputs or uses a different
 owner tenant. Separate releases need the same configuration.
 
-Replace `REPLACE_WITH_API_SERVER_AUDIENCE` with a ServiceAccount token audience
-accepted by the target API server, distinct from the Connections MCP audience.
-The API server's DNS address is not necessarily its audience. An AKS OIDC issuer
-URL is a candidate only if that cluster accepts it; it is not a universal value.
-Obtain the accepted audience from the cluster administrator. During an authorized
-runtime check, run `kubectl --context=cetiadmin auth whoami` with CetiAdmin's
-generated kubeconfig to verify the projected token without printing it. The
-returned identity must be CetiAdmin's ServiceAccount. Offline chart checks and
-the Agent's Ready state do not establish this API authentication.
+When the file leaves out `kubernetes.apiAudience` or `kubernetes.apiEgressCIDRs`,
+`make deploy` reads them from the target. The audience is the service account
+issuer that the API server publishes. The addresses are the ready addresses in
+the EndpointSlices of the `default/kubernetes` Service. They are the addresses
+of the in-cluster Service, so `make deploy` reads them only when
+`kubernetes.apiServer` is that Service, which is the default. For another
+`kubernetes.apiServer`, for example a private endpoint of the API server, set
+`kubernetes.apiEgressCIDRs` to the addresses that it resolves to. Without them,
+`make deploy` stops. Before it writes, `make deploy` asks the API server to
+review a ten-minute token of the `default` ServiceAccount for the audience. It
+does so for an explicit audience too, and it stops if the API server refuses the
+token.
+
+For a component-chart installation, set both values. The API server's DNS
+address is not necessarily its audience. An AKS OIDC issuer URL is a candidate
+only if that cluster accepts it; it is not a universal value. While CetiAdmin
+runs, the operator reviews a token of its ServiceAccount about every ten
+minutes. When the API server refuses it, the CetiAdmin Agent is `Failed`, and
+its `KubernetesAPIReady` condition gives the audience and the answer. If a later
+check cannot run, or the Pod restarts, the refusal stays until a review accepts
+the token. The post-install and post-upgrade checks then wait, and name the
+refusal if they time out.
 
 CetiAdmin automatically manages all standard Agents owned by this Operator,
-regardless of their Team. There is no Agent or Team allowlist. The optional
+regardless of their Team. There is no Agent or Team allowlist. The
 `platformReadNamespaces` list adds read-only platform diagnostics. It does not
-select managed Agents and is not passed to the runtime. If you do not want
-diagnostics for other platform namespaces, omit it or use `[]`.
+select managed Agents.
+
+When the file leaves the list out, `make deploy` sets the platform namespace,
+the Istio namespaces of the file, and `kube-system`. A component-chart
+installation keeps `[]`. If you do not want diagnostics for platform
+namespaces, set `[]`. A change of the list restarts CetiAdmin once. CetiAdmin
+always reads its own namespace, without Secrets, `exec`, or writes.
 
 The namespaces of Custom Sandbox Agents use their exact Agent owner reference
 and Agent UID/name protection markers. They do not require the ownership
@@ -533,12 +556,14 @@ The budget is an explicit nonnegative decimal string with at most six fractional
 digits. It initializes the model key for the new Agent UID. It does not reset
 keys or historical consumption on an upgrade.
 
-Supply the API audience that this cluster accepts. It must be different from the
-Connections MCP audience. Also supply the single-host `/32` or `/128` API egress
-addresses, and make sure that they are correct. Loopback, link-local, multicast,
-and unspecified addresses are rejected. The API origin must be the configured
-target or the in-cluster Kubernetes Service. Format checks do not prove that the
-audience, network path, or owner is usable.
+The API audience must be different from the Connections MCP audience. The API
+egress addresses are single-host `/32` or `/128` addresses; if you set them,
+make sure that they are correct. Loopback, link-local, multicast, and
+unspecified addresses are rejected, also when `make deploy` reads them from the
+target. The API origin must be the configured target or the in-cluster
+Kubernetes Service. The token review of `make deploy` shows that the API server
+accepts the audience. It does not prove that the network path or the owner is
+usable.
 
 CetiAdmin uses the Operator image and the agent chart of the same release. It
 does not add an image, a chart, or an entry point for publication. Optional
@@ -584,10 +609,11 @@ are disabled. For optional Workload Identity, set
 identity must have a federation for the new recorded ServiceAccount. CetiAdmin
 does not reuse the Operator identity automatically.
 
-`monitor.deliver` accepts only `local` or `slack`. For Slack, set an exact
-channel in `monitor.slackChannel`. Also set `monitor.slackSecretName` to a
-Secret in `cetirun-<instanceName>` with the `SLACK_BOT_TOKEN` and
-`SLACK_APP_TOKEN` keys. The helper examines key names, not values.
+The monitor is on by default and runs `every 6h`. `monitor.deliver` accepts
+only `local` or `slack`. For Slack, set an exact channel in
+`monitor.slackChannel`. Also set `monitor.slackSecretName` to a Secret in
+`cetirun-<instanceName>` with the `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` keys.
+The helper examines key names, not values.
 
 `monitor.model` optionally names the model of the scheduled runs, for example a
 fixed model that the CetiAdmin key may use. Without it, the runs use
@@ -597,10 +623,10 @@ when nothing changed, so choose the schedule and `initialMonthlyBudgetUSD`
 together. Refer to
 [Model use and budget](../../site/content/en/docs/operations/cetiadmin.md#model-use-and-budget).
 
-For a new namespace, install with `monitor.enabled: false`. After the Operator
-creates the namespace, provision the Secret through the approved workflow. Then
-set `monitor.enabled: true`. No Teams settings or credentials are accepted or
-created.
+For Slack in a new namespace, install with `monitor.enabled: false`. After the
+Operator creates the namespace, provision the Secret through the approved
+workflow. Then set `monitor.enabled: true`. No Teams settings or credentials are
+accepted or created.
 
 If an OpenClaw administrator already exists, keep its original Agent and HOME.
 Before the migration, complete the approved backup and restoration checks. Then
@@ -746,7 +772,9 @@ The bundled Operator chart manages the four CetiRun CRDs as Helm templates. It
 also manages their schema upgrades. Use values that explicitly confirm the
 Istio prerequisites that are installed separately. Supply `cetirun-operator.cetiadmin`
 and the shared admission TLS inputs in an umbrella values file, not the
-deployment environment file. For a fresh installation without CetiAdmin, set
+deployment environment file. With CetiAdmin, also add its
+`owner.objectID` to `cetirun-portal.admins.objectIDs` in that file. For a fresh
+installation without CetiAdmin, set
 `cetirun-operator.cetiadmin.enabled: false` explicitly in that values file.
 
 After deployment is authorized, use that file with the chart:

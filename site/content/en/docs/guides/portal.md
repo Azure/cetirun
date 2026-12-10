@@ -44,6 +44,10 @@ Agent row shows these items:
 
 To create an Agent, select **New Agent**. To open an Agent, select its row.
 
+**My Agents** does not list [CetiAdmin](../../operations/cetiadmin/), the
+operations Agent of the platform. Its owner opens it under
+**Admin → CetiAdmin**.
+
 ## Agent sidebar
 
 When you open an Agent, a sidebar shows on the left side of the page.

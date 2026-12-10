@@ -1,7 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Install request-time authentication into the immutable Hermes MCP transport."""
+"""Install request-time authentication into the immutable Hermes MCP transport, and an earlier
+self-probe of a parked platform MCP server into its run loop."""
 
 import argparse
 import hashlib
@@ -51,21 +52,41 @@ REPLACEMENTS = (
 )
 
 
-def prepare_patch(source):
+SERVER_RUN_SHA256 = "fc05e142e0dedc888e9dfe78c8044cfe4a55de874799c31ffd17d47b4c5fb712"
+SERVER_RUN_REPLACEMENTS = (
+    (
+        '            outcome = await self._wait_for_reconnect_or_shutdown(\n'
+        '                timeout=_core._PARKED_RETRY_INTERVAL)\n',
+        '            from cetirun_compat.workload_mcp import parked_retry_interval\n'
+        '            outcome = await self._wait_for_reconnect_or_shutdown(\n'
+        '                timeout=parked_retry_interval(self._config, _core._PARKED_RETRY_INTERVAL))\n',
+    ),
+)
+
+
+def _prepare(source, expected, replacements):
     if isinstance(source, bytes):
         source = source.decode("utf-8")
     original = source
-    for before, after in reversed(REPLACEMENTS):
+    for before, after in reversed(replacements):
         if after in original:
             original = original.replace(after, before, 1)
-    if hashlib.sha256(original.encode("utf-8")).hexdigest() != EXPECTED_SHA256:
+    if hashlib.sha256(original.encode("utf-8")).hexdigest() != expected:
         raise ValueError("Unsupported Hermes MCP source; review the pinned integration")
     updated = original
-    for before, after in REPLACEMENTS:
+    for before, after in replacements:
         if updated.count(before) != 1:
             raise ValueError("Hermes MCP integration point changed")
         updated = updated.replace(before, after, 1)
     return updated
+
+
+def prepare_patch(source):
+    return _prepare(source, EXPECTED_SHA256, REPLACEMENTS)
+
+
+def prepare_server_run_patch(source):
+    return _prepare(source, SERVER_RUN_SHA256, SERVER_RUN_REPLACEMENTS)
 
 
 def main():
@@ -73,11 +94,14 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    path = args.root / "tools/mcp_tool_transport.py"
+    patches = ((args.root / "tools/mcp_tool_transport.py", prepare_patch),
+               (args.root / "tools/mcp_tool_server_run.py", prepare_server_run_patch))
     try:
-        updated = prepare_patch(path.read_bytes())
+        # Prepare both before writing either, so that a refused source changes nothing.
+        updated = [(path, prepare(path.read_bytes())) for path, prepare in patches]
         if not args.check:
-            path.write_text(updated, encoding="utf-8")
+            for path, text in updated:
+                path.write_text(text, encoding="utf-8")
     except (OSError, ValueError) as error:
         parser.exit(1, str(error) + "\n")
 

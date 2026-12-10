@@ -77,7 +77,7 @@ func TestAuditWritesRecordWhatTookEffectBeforeAFailure(t *testing.T) {
 func TestAuditOwnerUpdateNamesTheSecretWrittenBeforeAConflict(t *testing.T) {
 	instance := sampleInstance()
 	instance.Annotations = map[string]string{api.AnnotationOwnerTenantID: managementTenant, api.AnnotationOwnerObjectID: managementOwner}
-	storage := newGatewayFakeClient(instance).(client.WithWatch)
+	storage := newGatewayFakeClient(instance, credentialEditNamespace(instance)).(client.WithWatch)
 	current := &api.Agent{}
 	if err := storage.Get(context.Background(), client.ObjectKeyFromObject(instance), current); err != nil {
 		t.Fatal(err)
@@ -122,10 +122,8 @@ func TestAuditOwnerUpdateNamesTheSecretWrittenBeforeAConflict(t *testing.T) {
 	}
 }
 
-// A create with a gateway token writes its Secret before the Agent. When the
-// namespace cannot be bound to the Agent that was created, the line records
-// the creation, with the error of the answer. When the Agent create fails,
-// the line keeps the outcome of the answer and names the written Secret.
+// Creation reserves the Agent before writing credentials. A later initialization
+// failure records that creation; a failed Agent CREATE has no credential writes.
 func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 	const body = `{"instanceName":"research","agent":{"type":"hermes"},"team":"aks","gatewayToken":"synthetic-gateway-token"}`
 	for _, tc := range []struct {
@@ -134,15 +132,16 @@ func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 		outcome string
 		uid     string
 		applied []string
+		code    string
 	}{
-		{"the namespace cannot be bound", interceptor.Funcs{
+		{"the namespace pin cannot be released", interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				if _, ok := obj.(*corev1.Namespace); ok {
-					return errors.New("synthetic bind failure")
+					return errors.New("synthetic namespace release failure")
 				}
 				return c.Patch(ctx, obj, patch, opts...)
 			},
-		}, auditSucceeded, "uid-alice-research", []string{}},
+		}, auditSucceeded, "uid-alice-research", []string{}, "initialization_failed"},
 		{"the Agent create fails", interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if _, ok := obj.(*api.Agent); ok {
@@ -150,7 +149,15 @@ func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 				}
 				return c.Create(ctx, obj, opts...)
 			},
-		}, "failed", "", []string{kube.FieldGatewayToken}},
+		}, "failed", "", []string{}, "initialization_unconfirmed"},
+		{"a credential write is unconfirmed", interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return errors.New("synthetic lost credential response")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}, auditSucceeded, "uid-alice-research", []string{}, "initialization_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			storage := fake.NewClientBuilder().WithScheme(newScheme()).WithStatusSubresource(&api.Agent{}).
@@ -165,7 +172,8 @@ func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 					}
 					return c.Create(ctx, obj, opts...)
 				}}).Build()
-			h := &InstanceHandler{Kube: kube.NewClient(interceptor.NewClient(storage, tc.funcs)), Config: config.Config{MaxInstancesPerUser: 1,
+			writer := interceptor.NewClient(storage, tc.funcs)
+			h := &InstanceHandler{Kube: kube.NewClient(writer, writer.Create), Config: config.Config{MaxInstancesPerUser: 1,
 				PortalOrigin: "https://portal.example.com", AIGatewayEnabled: true, AIGatewayCatalogNamespace: "cetirun-system"}}
 			routes := NewAPIMux()
 			routes.HandleChange("POST /api/v1/instances", AgentChange("agent.create", NameFromHandler), h.CreateInstance)
@@ -177,7 +185,7 @@ func TestAuditCreateRecordsWhatTookEffectBeforeAFailure(t *testing.T) {
 			}
 			entry := oneAuditEntry(t, logs)
 			if entry.Action != "agent.create" || entry.Outcome != tc.outcome || entry.Status != http.StatusInternalServerError ||
-				entry.ErrorCode != "internal_error" || entry.Target.UID != tc.uid || !reflect.DeepEqual(entry.AppliedFields, tc.applied) {
+				entry.ErrorCode != tc.code || entry.Target.UID != tc.uid || !reflect.DeepEqual(entry.AppliedFields, tc.applied) {
 				t.Fatalf("unexpected audit line: %s", entry.raw)
 			}
 			if strings.Contains(entry.raw, "synthetic-gateway-token") {

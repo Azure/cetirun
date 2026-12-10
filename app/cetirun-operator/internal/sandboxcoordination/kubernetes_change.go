@@ -488,21 +488,11 @@ func newConfigurationChange(before, after client.Object, admission bool) (*confi
 			// Reserve the whole Team rather than inventing a selection scope.
 			return change, nil
 		}
-		oldInputs, err := w.ExecutionTeamInputs(team)
+		teamChange, err := newTeamChange(team, afterTeam)
 		if err != nil {
 			return nil, err
 		}
-		newInputs, err := w.ExecutionTeamInputs(afterTeam)
-		if err != nil {
-			return nil, err
-		}
-		if err := oldInputs.Validate(); err != nil {
-			return nil, err
-		}
-		if err := newInputs.Validate(); err != nil {
-			return nil, err
-		}
-		change.team = &TeamChange{Before: oldInputs, After: newInputs}
+		change.team = teamChange
 	} else {
 		oldDigest, err := w.ExecutionObjectDigest(oldImage.object)
 		if err != nil {

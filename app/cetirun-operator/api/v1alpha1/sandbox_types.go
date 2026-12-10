@@ -26,6 +26,14 @@ type SandboxSpec struct {
 	// +optional
 	Type SandboxType `json:"type,omitempty"`
 
+	// Pool optionally selects a named pool registered in platform configuration.
+	// Empty uses the default registration for Type.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	Pool string `json:"pool,omitempty"`
+
 	Resources SandboxResources `json:"resources"`
 	Storage   SandboxStorage   `json:"storage"`
 }

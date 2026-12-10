@@ -81,6 +81,60 @@ names the value to set.
 {{- if lt (int .Values.metrics.scrapeInterval) 10 }}
 {{- fail "metrics.scrapeInterval must be at least 10 seconds" }}
 {{- end }}
+{{- /* The routes keep each value as YAML reads it. A namespace that YAML reads
+   as false or 0 would leave its route without a namespace, so that the route
+   matches every namespace: namespaces and label values must be strings. */}}
+{{- range $index, $namespace := .Values.logs.platformNamespaces }}
+{{- if not (and (kindIs "string" $namespace) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($namespace | toString))) }}
+{{- fail (printf "logs.platformNamespaces[%d] must be a namespace, as a quoted string if YAML reads it as a number or a boolean: lowercase letters, digits and hyphens, at most 63 characters" $index) }}
+{{- end }}
+{{- end }}
+{{- $pods := .Values.logs.platformPods | default list }}
+{{- if not (kindIs "slice" $pods) }}
+{{- fail "logs.platformPods must be a list of Pods of the platform, each with a namespace and labels" }}
+{{- end }}
+{{- range $index, $pod := $pods }}
+{{- $name := printf "logs.platformPods[%d]" $index }}
+{{- if not (kindIs "map" $pod) }}
+{{- fail (printf "%s must have a namespace and labels, such as namespace: kube-system and labels: {k8s-app: cilium}" $name) }}
+{{- end }}
+{{- range $key, $_ := $pod }}
+{{- if not (has $key (list "namespace" "labels")) }}
+{{- fail (printf "%s.%s is not a value of a platform Pod: its values are namespace and labels" $name $key) }}
+{{- end }}
+{{- end }}
+{{- if not (and (kindIs "string" $pod.namespace) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($pod.namespace | toString))) }}
+{{- fail (printf "%s.namespace must be a namespace, as a quoted string if YAML reads it as a number or a boolean: lowercase letters, digits and hyphens, at most 63 characters" $name) }}
+{{- end }}
+{{- if not (and (kindIs "map" $pod.labels) $pod.labels) }}
+{{- fail (printf "%s.labels must have at least one label of the Pods, such as k8s-app: cilium" $name) }}
+{{- end }}
+{{- range $label, $value := $pod.labels }}
+{{- if not (regexMatch "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $label) }}
+{{- fail (printf "%s.labels has %q, which is not the name of a Kubernetes label" $name $label) }}
+{{- end }}
+{{- /* ADX-Mon compares each value with the Pod's label, which is empty when
+   the Pod does not have the label. */}}
+{{- if not (and (kindIs "string" $value) (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" ($value | toString))) }}
+{{- fail (printf "%s.labels.%s must be a label value that is not empty, as a quoted string if YAML reads it as a number or a boolean: an empty value also selects the Pods without the label" $name $label) }}
+{{- end }}
+{{- end }}
+{{- /* A Pod matches an entry only when it has all its labels. An Agent of the
+   agent chart can have any app.kubernetes.io/name, and the chart, CetiRun,
+   Kubernetes, and Istio give its Pods only the labels below. An entry with
+   another label therefore never selects an Agent Pod, also a renamed one. */}}
+{{- $agentPrefixes := list "app.kubernetes.io" "apps.kubernetes.io" "statefulset.kubernetes.io" "topology.kubernetes.io" "helm.sh" "azure.workload.identity" "security.istio.io" "service.istio.io" "cetirun.microsoft.com" }}
+{{- $selective := false }}
+{{- range $label, $_ := $pod.labels }}
+{{- $prefix := ternary (first (splitList "/" $label)) "" (contains "/" $label) }}
+{{- if not (or (has $label (list "controller-revision-hash" "pod-template-hash")) (has $prefix $agentPrefixes) (hasSuffix ".cetirun.microsoft.com" $prefix)) }}
+{{- $selective = true }}
+{{- end }}
+{{- end }}
+{{- if not $selective }}
+{{- fail (printf "%s.labels must include a label that Agent Pods do not have, such as k8s-app: cilium. An Agent can have any app.kubernetes.io/name, and labels under app.kubernetes.io/, helm.sh/, CetiRun, Azure workload identity, Istio, topology.kubernetes.io/, or those that Kubernetes adds to StatefulSet Pods can be on its Pods" $name) }}
+{{- end }}
+{{- end }}
 {{- if hasKey .Values "image" }}
 {{- fail "image is replaced by collector.image and ingestor.image: the chart runs the ADX-Mon images on MCR" }}
 {{- end }}
@@ -198,19 +252,27 @@ A TOML string: JSON string escapes are valid TOML basic string escapes.
 {{/*
 The log routes, in order: the first route that matches a Pod decides where all
 its containers' logs go. Agent routes come first and match by Pod label in any
-namespace, so an Agent's logs always reach the Agent logs database. Platform
-routes match the release namespace and the configured platform namespaces.
-Pods that match no route are not collected; kube-system is not collected.
+namespace, so an Agent's logs always reach the Agent logs database. With
+logs.agents.enabled false, they stay first without a destination: ADX-Mon then
+collects nothing from these Pods, and no later route can select them. Platform
+routes match the release namespace and the configured platform namespaces, and
+then the platform Pods that logs.platformPods selects by namespace and labels.
+Pods that match no route are not collected; by default, kube-system is not
+collected.
 */}}
 {{- define "cetirun-observability.logRoutes" -}}
 {{- $logs := .Values.adx.databases.logs -}}
 {{- $agents := .Values.adx.databases.agentLogs -}}
-{{- $routes := list -}}
+{{- $agentLogs := "" -}}
+{{- $copilotProxy := "" -}}
 {{- if .Values.logs.agents.enabled }}
-{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun") "destination" (printf "%s:AgentLogs" $agents)) -}}
-{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun-terminal") "destination" (printf "%s:AgentLogs" $agents)) -}}
-{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun-copilot-proxy") "destination" (printf "%s:CopilotProxy" $agents)) -}}
+{{- $agentLogs = printf "%s:AgentLogs" $agents -}}
+{{- $copilotProxy = printf "%s:CopilotProxy" $agents -}}
 {{- end }}
+{{- $routes := list -}}
+{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun") "destination" $agentLogs) -}}
+{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun-terminal") "destination" $agentLogs) -}}
+{{- $routes = append $routes (dict "labels" (dict "app.kubernetes.io/name" "cetirun-copilot-proxy") "destination" $copilotProxy) -}}
 {{- $routes = append $routes (dict "namespace" .Release.Namespace "labels" (dict "app.kubernetes.io/name" "cetirun-ai-gateway" "app.kubernetes.io/component" "gateway") "destination" (printf "%s:Gateway" $logs)) -}}
 {{- $routes = append $routes (dict "namespace" .Release.Namespace "labels" (dict "app.kubernetes.io/name" (include "cetirun-observability.telemetryName" .)) "destination" (printf "%s:Telemetry" $logs)) -}}
 {{- with .Values.logs.ingressNamespace }}
@@ -218,6 +280,9 @@ Pods that match no route are not collected; kube-system is not collected.
 {{- end }}
 {{- range (prepend .Values.logs.platformNamespaces .Release.Namespace | uniq) }}
 {{- $routes = append $routes (dict "namespace" . "destination" (printf "%s:Platform" $logs)) -}}
+{{- end }}
+{{- range .Values.logs.platformPods }}
+{{- $routes = append $routes (dict "namespace" .namespace "labels" .labels "destination" (printf "%s:Platform" $logs)) -}}
 {{- end }}
 {{- toJson $routes -}}
 {{- end }}

@@ -10,6 +10,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
+	"github.com/Azure/CetiRun/app/internal/registryauth"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -30,6 +32,13 @@ func newScheme() *runtime.Scheme {
 
 func newFakeClientWith(objs ...client.Object) client.Client {
 	return newFakeClient(objs...)
+}
+
+func credentialEditNamespace(instance *cetirunv1alpha1.Agent) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "cetirun-" + instance.Name, UID: types.UID("namespace-" + instance.Name),
+		OwnerReferences: []metav1.OwnerReference{registryauth.Owner(instance)},
+	}}
 }
 
 func newFakeClient(objs ...client.Object) client.Client {

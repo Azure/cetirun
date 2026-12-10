@@ -27,7 +27,7 @@ component.
 | Agent activity | Prompts, responses, files, tool arguments/results, session history, and user/team context | Agent process and HOME storage. Configured model, tool, and channel services. The AI Gateway's database, or its Azure Data Explorer content database when `content.enabled` is on, for seven days by default. Possibly container logs. |
 | Authentication material | The OpenClaw gateway token, the Hermes API key, the AI Gateway virtual key, provider credentials, OAuth device-flow state, and optional Tailscale credentials | Kubernetes Secrets, mounted configuration, agent home files, process memory, and the services that authenticate them |
 | Browser and terminal | Commands/output, visited pages, downloads, screenshots, browsing history, and browser login state | Agent processes and HOME storage. Websites or services that the browser/tools contact. Terminal/desktop streams that go to the user. |
-| CetiAdmin | The operations Agent, enabled by default. It can read the Secrets and, through `kubectl exec`, the HOME files of each standard Agent, which does not run in a Sandbox. It can also read the Pod logs and diagnostic resources of the Agents that it manages, and of each namespace in `cetiadmin.platformReadNamespaces`. When this list contains the platform namespace, CetiAdmin can read the logs of the AI Gateway, the Portal, and the operator. Refer to [CetiAdmin](site/content/en/docs/operations/cetiadmin.md). | The CetiAdmin Agent and its HOME. Its model context, the configured model provider, and the AI Gateway's database, for seven days by default. The container log of its session logger, which the ADX-Mon collection can copy. The Slack channel of the monitor, when `cetiadmin.monitor.deliver` is `slack`. |
+| CetiAdmin | The operations Agent, enabled by default. It can read the Secrets and, through `kubectl exec`, the HOME files of each standard Agent, which does not run in a Sandbox. It can also read the Pod logs and diagnostic resources of the Agents that it manages, of its own namespace, and of each namespace in `cetiadmin.platformReadNamespaces`. Unless the environment file sets this list, `make deploy` puts the platform namespace, the Istio namespaces, and `kube-system` in it, so CetiAdmin can read the logs of the AI Gateway, the Portal, and the operator. Refer to [CetiAdmin](site/content/en/docs/operations/cetiadmin.md). | The CetiAdmin Agent and its HOME. Its model context, the configured model provider, and the AI Gateway's database, for seven days by default. The container log of its session logger, which the ADX-Mon collection can copy. The Slack channel of the monitor, when `cetiadmin.monitor.deliver` is `slack`. |
 | Agent memory | Facts and lessons that the Agent keeps from its sessions. All sessions that the agent admits can read and write them, also channel and group chats. A reply in a group can quote them. | The `$HOME/.cetirun/memory` directory on the HOME volume. The AI Gateway receives the model calls that use the notes. |
 | Connections | The external accounts that an owner connects to an Agent, for example GitHub, Google, or Azure, and the encrypted tokens of these accounts | The Agent Identity Broker, in Kubernetes Secrets of the Broker namespace and of the Agent namespace. Connections MCP and the connected services, for each call that the Agent makes. |
 | Portal Chat history | The conversations of an owner with a Custom Agent in Portal Chat | The IndexedDB database `cetirun-portal-chat` in the owner's browser. The Custom Agent. |
@@ -196,14 +196,20 @@ The cluster template turns Container Insights and managed Prometheus off.
 Kubernetes events and metrics to Azure Data Explorer with ADX-Mon. Its
 collector reads the container output of the platform namespaces into the
 `CetiRunLogs` database. An administrator can add namespaces to them, such as
-`kube-system`. This database also receives the access log of the
+`kube-system`, or only the Pods of a namespace that have given labels. This
+database also receives the access log of the
 ingress gateway and the request log of the AI Gateway. The collector reads the
 output of every container of the Agent Pods, Custom terminals, and GitHub
 Copilot proxies into the `CetiRunAgents` database. That output includes the
 session logger's output that is described above and what Agents print
-themselves. This output can include conversation text. The collector reads
-container output from the node logs and does not copy container environment
-variables. It also reads the node journal of the kubelet and containerd into
+themselves. This output can include conversation text. The collector
+recognizes an Agent Pod by the label `app.kubernetes.io/name: cetirun`. A
+standalone Agent release that `nameOverride` renames does not have this label,
+so a platform namespace or the ingress namespace that contains it copies its
+output into `CetiRunLogs`.
+The collector reads container output from the node logs and does not copy
+container environment variables. It also reads the node journal of the
+kubelet and containerd into
 the `Kubelet` and `Containerd` tables of `CetiRunLogs`. These entries name
 Pods, containers, and images, and the errors of their starts.
 

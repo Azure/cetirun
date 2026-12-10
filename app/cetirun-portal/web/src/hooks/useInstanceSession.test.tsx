@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { fetchInstanceByName } from "../api/instance";
-import { SESSION_EXPIRED_MESSAGE } from "../api/fetch";
+import { PortalError, SESSION_EXPIRED_MESSAGE } from "../api/fetch";
 import type { Instance } from "../types/instance";
 import { useInstanceByNameQuery } from "./useInstance";
 
@@ -19,7 +19,29 @@ vi.mock("../api/instance", async (importOriginal) => ({
   fetchInstanceByName: vi.fn(),
 }));
 
-afterEach(() => { viewerError = null; vi.resetAllMocks(); });
+afterEach(() => { viewerError = null; vi.resetAllMocks(); vi.useRealTimers(); });
+
+// A denial because the viewer does not own the Agent does not change when the
+// query asks again. A request that failed is retried and polled as before.
+it("neither retries nor polls an ownership denial", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  for (const [status, calls] of [[403, 1], [500, 2]] as const) {
+    vi.mocked(fetchInstanceByName).mockReset().mockRejectedValue(new PortalError("Failed to fetch instance bob", status));
+    const client = new QueryClient();
+    const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    const hook = renderHook(() => useInstanceByNameQuery("bob"), { wrapper });
+    try {
+      await waitFor(() => expect(hook.result.current.error).toBeInstanceOf(PortalError), { timeout: 5000 });
+      expect(fetchInstanceByName).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(31_000);
+      if (status === 403) expect(fetchInstanceByName).toHaveBeenCalledTimes(1);
+      else expect(vi.mocked(fetchInstanceByName).mock.calls.length).toBeGreaterThan(calls);
+    } finally {
+      hook.unmount();
+      client.clear();
+    }
+  }
+});
 
 it("keeps the same viewer cache after session expiry without hiding the refetch error", async () => {
   const instance: Instance = {

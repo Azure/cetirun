@@ -30,6 +30,7 @@ let mockInstanceError: Error | null = null;
 let mockViewerError: Error | null = null;
 let mockHasInstance = true;
 let mockChatError: string | undefined;
+let mockCetiAdmin = false;
 vi.mock("../context/MeContext", () => ({
   useMe: () => ({ me: { alias: "testuser", email: "testuser@example.com" }, isLoading: false, error: mockViewerError }),
 }));
@@ -37,7 +38,10 @@ vi.mock("../chat/ChatAccount", () => ({
   useChatAccount: () => ({ error: mockChatError }),
 }));
 vi.mock("../hooks/useInstance", () => ({
-  useInstanceByNameQuery: () => ({ data: mockHasInstance ? mockInstance : undefined, isLoading: false, isError: !!mockInstanceError, error: mockInstanceError }),
+  useInstanceByNameQuery: () => ({
+    data: mockHasInstance ? { ...mockInstance, ...(mockCetiAdmin ? { agent: { type: "hermes" }, cetiAdmin: true } : {}) } : undefined,
+    isLoading: false, isError: !!mockInstanceError, error: mockInstanceError,
+  }),
   useDeleteInstanceByName: () => ({
     mutate: vi.fn(),
     isPending: false,
@@ -76,6 +80,7 @@ function renderAt(path: string) {
             element={<WorkspacePage />}
           />
           <Route path="/instances/:instanceName" element={<WorkspacePage />} />
+          <Route path="/admin/cetiadmin" element={<div>CetiAdmin under Admin</div>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -88,7 +93,14 @@ describe("WorkspacePage", () => {
     mockViewerError = null;
     mockHasInstance = true;
     mockChatError = undefined;
+    mockCetiAdmin = false;
     vi.mocked(signInToHermes).mockReset();
+  });
+  it("sends the owner of CetiAdmin to its page under Admin", () => {
+    mockCetiAdmin = true;
+    renderAt("/instances/testuser/overview");
+    expect(screen.getByText("CetiAdmin under Admin")).toBeInTheDocument();
+    expect(screen.queryByText("All Agents")).not.toBeInTheDocument();
   });
   it("shows a session expiry from a background Agent refetch", () => {
     mockInstanceError = new Error("Session expired, please refresh the page");

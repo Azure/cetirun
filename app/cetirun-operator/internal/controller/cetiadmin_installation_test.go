@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
@@ -497,8 +498,9 @@ func TestCetiAdminInstallationLostCreateResponses(t *testing.T) {
 				identities = append(identities, resource.UID)
 			}
 			if kind == "RoleBinding" {
+				// The first diagnostics binding is the one in the namespace of CetiAdmin.
 				bindings := &rbacv1.RoleBindingList{}
-				if err := f.kube.List(f.ctx, bindings, client.InNamespace(f.source.Namespace)); err != nil {
+				if err := f.kube.List(f.ctx, bindings); err != nil {
 					t.Fatal(err)
 				}
 				for _, binding := range bindings.Items {
@@ -557,6 +559,29 @@ func TestCetiAdminInstallationRejectsForeignPreexistingObjects(t *testing.T) {
 			}
 			f.noBindings()
 		})
+	}
+}
+
+// One admission call that the network drops does not stop CetiAdmin: the check
+// tries again and CetiAdmin keeps running with its access.
+func TestCetiAdminDroppedAdmissionCallKeepsCetiAdminRunning(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	f.converge()
+	calls := 0
+	f.r.AdmissionReady = func(ctx context.Context) error {
+		return retryIncompleteAdmissionCheck(ctx, []time.Duration{time.Millisecond}, func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return fmt.Errorf("CetiAdmin served admission dry-run failed: %w", cetiAdminDroppedWebhookCall)
+			}
+			return nil
+		})
+	}
+	if err := f.run(); err != nil {
+		t.Fatal("a dropped admission call failed the installation:", err)
+	}
+	if calls < 2 || !f.state().CanRun() || f.agent().Spec.Suspended {
+		t.Fatalf("a dropped admission call stopped CetiAdmin: calls %d, state %+v", calls, f.state())
 	}
 }
 
