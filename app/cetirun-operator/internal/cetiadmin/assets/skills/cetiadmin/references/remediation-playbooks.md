@@ -188,27 +188,37 @@ A route that differs from the Agent's Service, for example a VirtualService
 destination port that the Service does not have, can come from a write outside
 the Operator. A route can also fail with the right destination: its `hosts` or
 `gateways` no longer bind it to the host and the ingress Gateway of the
-platform, or its `exportTo` hides it from the ingress gateway. The standard
-route of an Agent is the VirtualService `cetirun-<Agent name>` in the namespace
-of the Agent. Read only its hosts, gateways, `exportTo`, path prefixes,
-destinations, and managed-field entries. Do not print other routes or the rest
-of this one: headers and annotations can hold values that must not reach the
-model and, by default, the spend logs of the AI Gateway.
+platform, its `exportTo` hides it from the ingress gateway, or a rule matches
+other requests or does something else with them. The standard route of an
+Agent is the VirtualService `cetirun-<Agent name>` in the namespace of the
+Agent. Read only its hosts, gateways, `exportTo`, the match and the action of
+each HTTP rule, and its managed-field entries. Do not print other routes or the
+rest of this one: headers and annotations can hold values that must not reach
+the model and, by default, the spend logs of the AI Gateway.
 
 ```sh
-kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservice "cetirun-$CETIADMIN_TARGET_NAME" --show-managed-fields -o jsonpath='hosts={.spec.hosts} gateways={.spec.gateways} exportTo={.spec.exportTo}{"\n"}{range .spec.http[*]}{.match[*].uri.prefix} {.route[*].destination.host}:{.route[*].destination.port.number}{"\n"}{end}{range .metadata.managedFields[*]}{.manager} {.operation} {.time} {.fieldsV1}{"\n"}{end}'
+kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservice "cetirun-$CETIADMIN_TARGET_NAME" --show-managed-fields -o jsonpath='hosts={.spec.hosts} gateways={.spec.gateways} exportTo={.spec.exportTo}{"\n"}{range .spec.http[*]}match={.match[*].uri} upgrade={.match[*].headers.upgrade} rewrite={.rewrite.uri} redirect={.redirect.uri} {.redirect.redirectCode} route={.route[*].destination.host}:{.route[*].destination.port.number}{"\n"}{end}{range .metadata.managedFields[*]}{.manager} {.operation} {.time} {.fieldsV1}{"\n"}{end}'
 ```
+
+Each rule prints its URI match with its type, `exact` or `prefix`, and its path;
+the `upgrade` header match, which only the WebSocket rule of an OpenClaw Agent
+has; and its action: a rewrite URI, a redirect URI and code, or a destination.
+Several rules can match the same path. For example, the WebSocket rule and the
+301 redirect of an OpenClaw Agent both match `/ui/<Agent name>` exactly: when the
+match of the WebSocket rule drifts, its requests reach the redirect, and only
+the match type, the path, or the action shows it. The command prints no other
+header matches and no header operations of a rule.
 
 Each managed-field entry names a manager and, in `fieldsV1`, the fields that
 this manager owns now. The HTTP routes are one field, `f:http` under `f:spec`,
 so their owner is the last manager that wrote any part of them, for example a
-path, and not necessarily the one that set the wrong destination. Report that
-owner as the last writer of the HTTP routes; the same holds for `f:hosts`,
-`f:gateways`, and `f:exportTo`. A manager whose name starts with `kubectl`, for
-example `kubectl-patch`, used kubectl, which the Operator does not use. The
-`time` of an entry is the last write of its manager to any of its fields, so it
-does not date the wrong value either. Leave who introduced the wrong value, and
-when, unknown, unless a record of that change shows it.
+path, and not necessarily the one that set the wrong match, action, or
+destination. Report that owner as the last writer of the HTTP routes; the same
+holds for `f:hosts`, `f:gateways`, and `f:exportTo`. A manager whose name starts
+with `kubectl`, for example `kubectl-patch`, used kubectl, which the Operator
+does not use. The `time` of an entry is the last write of its manager to any of
+its fields, so it does not date the wrong value either. Leave who introduced
+the wrong value, and when, unknown, unless a record of that change shows it.
 
 Report the outage when you observe it. When the Operator checks the standard
 route of a Ready Agent, about every 10 minutes, it writes the hosts, the
