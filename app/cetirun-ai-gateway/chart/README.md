@@ -505,7 +505,10 @@ LiteLLM lays `extra_body` over the request. Sampling parameters in
 copy of `extra_body` where the model refuses them beside the effort that it
 gets, and stay beside `none`. For example, `gpt-5.1` with a default of `high`
 at the top level, and `none` and `logprobs: true` in `extra_body`, keeps
-`logprobs`, because the model gets `none`.
+`logprobs`, because the model gets `none`. The provider refuses `top_logprobs`
+without `logprobs: true`. So when the guard removes `logprobs`, it also
+removes `top_logprobs`, also where the two come from the request and from
+`extra_body`, unless `logprobs: true` still reaches the model.
 
 The guard sends a level that the deployment takes also with `drop_params`.
 With `drop_params` alone, LiteLLM drops a level that the model does not take,
@@ -521,7 +524,10 @@ might not serve the Responses API. So when a level in place of `none` makes
 LiteLLM change the API of such a request, and LiteLLM sends the request with
 `none` or without an effort through Chat Completions, the guard removes `none`.
 The model then reasons at its default effort. To get the level instead, list
-`/v1/responses` in the deployment's `model_info.supported_endpoints`.
+`/v1/responses` in the deployment's `model_info.supported_endpoints`. The guard
+judges the API with the effort that LiteLLM resolves before it decides. For
+example, a default of `default` at the top level is no effort for a deployment
+that declares its levels, so a default of `none` in `extra_body` decides.
 
 The guard reads the levels of a deployment from its own
 `model_info.reasoning_effort_levels`, as LiteLLM does to round an effort.
@@ -2715,14 +2721,16 @@ these actions:
   becomes a level that the deployment takes, as the next item tells, and the
   rest of the `reasoning` object stays. A turn can carry `reasoning_effort`
   beside the `reasoning` object, for example from the deployment's
-  `extra_body`, which LiteLLM lays over each turn. Both get a level that the
-  deployment takes. Then the guard moves `reasoning_effort` into the
-  `reasoning` object, because the Responses API refuses `reasoning_effort` as a
-  field of its own. The fields of the turn's own `reasoning` object stay. An
-  effort of `default` goes from a turn to a deployment that declares its levels
-  in `model_info.reasoning_effort_levels`, also `[]`, and the rest of the
-  object stays. Over HTTP, LiteLLM sends no effort for `default` to such a
-  deployment, and the model reasons at its own default. This also applies to a
+  `extra_body`, which LiteLLM lays over each turn. First, the guard moves
+  `reasoning_effort` into the `reasoning` object, because the Responses API
+  refuses `reasoning_effort` as a field of its own. The fields of the turn's
+  own `reasoning` object win, also an effort of `default` that the turn
+  selects. So a default effort in the deployment's `extra_body` does not take
+  the place of `default`. Then the effort gets a level that the deployment
+  takes. An effort of `default` goes from a turn to a deployment that declares
+  its levels in `model_info.reasoning_effort_levels`, also `[]`, and the rest
+  of the object stays. Over HTTP, LiteLLM sends no effort for `default` to such
+  a deployment, and the model reasons at its own default. This also applies to a
   default `reasoning_effort` of the deployment, which LiteLLM fills into the
   `reasoning` object of a turn. A deployment that declares no levels keeps
   `default`, as over HTTP. Reasoning that the deployment allows
