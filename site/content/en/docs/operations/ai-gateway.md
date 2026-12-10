@@ -193,9 +193,32 @@ chart that has the value.
 The operator reads from the AI Gateway if a model reasons
 (`supports_reasoning`). OpenClaw offers reasoning levels, and sends a reasoning
 effort, only for the models that reason. The AI Gateway removes the reasoning
-effort from a request when LiteLLM knows that no deployment that can answer the
-request takes it. This also applies to the requests that a router sends to its
+effort from a request to a deployment when LiteLLM knows that the deployment
+does not take it. This also applies to the requests that a router sends to its
 tiers.
+
+A request or a deployment that allows the effort with `allowed_openai_params`
+keeps it, because LiteLLM then sends it. The Responses API is an exception: for
+an OpenAI model that does not reason, LiteLLM refuses the effort, also when it is
+allowed. The AI Gateway removes it there, unless `drop_params` is set: LiteLLM
+then sends what is allowed. On the Responses API, LiteLLM sends the effort in
+the `reasoning` parameter, so allow `reasoning` there. A deployment that lists
+the levels that it takes in `model_info.reasoning_effort_levels` also keeps an
+effort that these levels take.
+
+The AI Gateway also removes the sampling parameters that LiteLLM refuses while a
+model reasons, such as `temperature: 0`. It judges each request as LiteLLM does.
+It uses the provider that LiteLLM resolves for the request, and the rules of its
+endpoint, Chat Completions or the Responses API. It also uses the effort and the
+parameters that are left after `drop_params` and `additional_drop_params`.
+
+LiteLLM sends an Anthropic Messages API request to an OpenAI deployment through
+another endpoint. The AI Gateway judges the request on that endpoint. A
+deployment that serves the Messages API itself gets the request with its
+sampling parameters. On a native Responses WebSocket, the AI Gateway judges
+each turn, with the defaults that LiteLLM adds from the deployment. For the
+rules, refer to the chart README's
+[The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
 
 A model that reasons under a name that is not in the LiteLLM price table needs
 one more setting. Set `model_info.base_model` on an `azure/` deployment, or
