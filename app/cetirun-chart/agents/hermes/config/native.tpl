@@ -39,6 +39,59 @@ Licensed under the MIT License.
       "models" $models) }}
 {{- $_ := set $config "providers" $providers }}
 {{- $_ := set $config "model" (dict "default" $model "provider" "cetirun-gateway") }}
+{{- /* Whether each Gateway model reasons, from aiGateway.reasoningModels:
+   Hermes sends its default reasoning effort, medium, only to a model that
+   does, and its Webapp offers reasoning levels only for those. Hermes reads
+   the request's value under its runtime provider, custom, and the Webapp's
+   under the provider's name. An effort the owner sets reaches any model;
+   the Gateway sends each a level it takes. Hermes takes the entry of a
+   model's exact name, else of a name that differs in case only, first in
+   order; and the provider's _default, else the global one, only for a model
+   without an entry, as these providers have no catalog. So the flag joins
+   the entry that Hermes would take, and a new entry starts from that
+   _default, without its context_window: Hermes takes the context window
+   of an entry over the Gateway's, and that of a _default only where
+   nothing else gives one. A range over a map visits its names in sorted
+   order. */}}
+{{- $reasoningModels := dig "reasoningModels" (list) $gateway }}
+{{- $overrides := dig "model_overrides" (dict) $config }}
+{{- range $provider := list "custom" "cetirun-gateway" }}
+{{- $section := dig $provider (dict) $overrides }}
+{{- if not (kindIs "map" $section) }}
+{{- $section = dict }}
+{{- end }}
+{{- $default := index $section "_default" }}
+{{- if not (kindIs "map" $default) }}
+{{- $default = dig "_default" (dict) $overrides }}
+{{- end }}
+{{- range (dig "models" (list) $gateway) }}
+{{- $id := printf "%v" .id }}
+{{- $key := "" }}
+{{- if kindIs "map" (index $section $id) }}
+{{- $key = $id }}
+{{- else }}
+{{- range $name, $entry := $section }}
+{{- if and (not $key) (ne $name "_default") (eq (lower $name) (lower $id)) (kindIs "map" $entry) }}
+{{- $key = $name }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $override := dict }}
+{{- if $key }}
+{{- $override = index $section $key }}
+{{- else }}
+{{- $key = $id }}
+{{- if kindIs "map" $default }}
+{{- $override = deepCopy $default }}
+{{- $_ := unset $override "context_window" }}
+{{- end }}
+{{- end }}
+{{- $_ := set $override "supports_reasoning" (has .id $reasoningModels) }}
+{{- $_ := set $section $key $override }}
+{{- end }}
+{{- $_ := set $overrides $provider $section }}
+{{- end }}
+{{- $_ := set $config "model_overrides" $overrides }}
 {{- /* Ends a turn at the AI Gateway's answer that a provider refused its
    credentials, which Hermes would otherwise retry for minutes. */}}
 {{- $plugins := dig "plugins" (dict) $config }}

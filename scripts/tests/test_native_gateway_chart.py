@@ -845,6 +845,89 @@ class OpenClawGatewayProviderTests(unittest.TestCase):
         values["aiGateway"]["reasoningModels"] = [""]
         render(RUNTIME_CHART, values, error="reasoningModels")
 
+    def test_models_that_reason_offer_the_levels_they_take(self):
+        # The operator knows the levels of gpt-5.4-nano: OpenClaw offers those
+        # only, xhigh too, and neither off nor minimal, which it does not take.
+        # The levels of a model that does not reason change nothing.
+        values = reasoning_values()
+        values["aiGateway"]["reasoningEfforts"] = {
+            "gpt-5.4-nano": ["low", "medium", "high", "xhigh"], "gpt-4.1-mini": ["low"],
+        }
+        provider = rendered_openclaw_config(values)["models"]["providers"]["cetirun"]
+        models = {model["id"]: model for model in provider["models"]}
+        self.assertEqual(models["gpt-5.4-nano"]["compat"], {
+            "supportsReasoningEffort": True, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"],
+        })
+        self.assertEqual(models["gpt-5.4-nano"]["thinkingLevelMap"], {"off": None, "minimal": None})
+        self.assertIs(models["gpt-4.1-mini"]["reasoning"], False)
+        self.assertNotIn("compat", models["gpt-4.1-mini"])
+        self.assertNotIn("thinkingLevelMap", models["gpt-4.1-mini"])
+
+    def test_reasoning_efforts_must_be_known_levels(self):
+        for efforts in ({"gpt-5.4-nano": ["ultra"]}, {"gpt-5.4-nano": ["low", "low"]}, {"gpt-5.4-nano": "low"}):
+            values = reasoning_values()
+            values["aiGateway"]["reasoningEfforts"] = efforts
+            render(RUNTIME_CHART, values, error="reasoningEfforts")
+
+    def test_hermes_sends_its_default_effort_to_the_models_that_reason(self):
+        # Hermes reads whether a model reasons under its runtime provider,
+        # custom, and its Webapp under the provider's name.
+        values = reasoning_values()
+        values["agentType"] = "hermes"
+        objects = render(RUNTIME_CHART, values)
+        config = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])
+        for provider in ("custom", "cetirun-gateway"):
+            self.assertEqual(config["model_overrides"][provider], {
+                "gpt-5.4-nano": {"supports_reasoning": True}, "gpt-4.1-mini": {"supports_reasoning": False},
+            })
+
+    def test_hermes_keeps_the_overrides_that_it_would_take_for_each_model(self):
+        # Second review of #752: Hermes takes the entry of a model's exact name, else of a name that differs in case
+        # only, and the provider's _default, else the global one, only for a model without an entry. A new entry of
+        # the exact name with the flag alone hid Team-Model's context window, and the _default's settings. Fourth
+        # review: a new entry that took the _default's context_window put it over the Gateway's context window, which
+        # Hermes takes over a _default's; a new entry takes the _default's other settings only.
+        values = reasoning_values()
+        values["agentType"] = "hermes"
+        values["aiGateway"]["models"].append({"id": "team-model", "name": "team-model", "contextWindow": 8192})
+        values["aiGateway"]["reasoningModels"].append("team-model")
+        values.setdefault("hermes", {}).setdefault("config", {})["model_overrides"] = {
+            "_default": {"context_window": 32768, "supports_vision": True},
+            "custom": {"Team-Model": {"context_window": 4096}, "_default": {"context_window": 16384,
+                                                                            "supports_tools": False}},
+        }
+        objects = render(RUNTIME_CHART, values)
+        config = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])
+        overrides = config["model_overrides"]
+        self.assertEqual(overrides["custom"], {
+            "_default": {"context_window": 16384, "supports_tools": False},
+            "Team-Model": {"context_window": 4096, "supports_reasoning": True},
+            "gpt-5.4-nano": {"supports_tools": False, "supports_reasoning": True},
+            "gpt-4.1-mini": {"supports_tools": False, "supports_reasoning": False},
+        })
+        self.assertEqual(overrides["cetirun-gateway"], {
+            "team-model": {"supports_vision": True, "supports_reasoning": True},
+            "gpt-5.4-nano": {"supports_vision": True, "supports_reasoning": True},
+            "gpt-4.1-mini": {"supports_vision": True, "supports_reasoning": False},
+        })
+        self.assertEqual(overrides["_default"], {"context_window": 32768, "supports_vision": True})
+        self.assertEqual(config["providers"]["cetirun-gateway"]["models"]["team-model"], {"context_length": 8192})
+        # Of two names that differ in case only, Hermes takes the first in the file's order, which is sorted.
+        values["hermes"]["config"]["model_overrides"] = {"custom": {"team-MODEL": {}, "Team-model": {"x": 1}}}
+        objects = render(RUNTIME_CHART, values)
+        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        self.assertEqual(overrides["custom"]["Team-model"], {"x": 1, "supports_reasoning": True})
+        self.assertEqual(overrides["custom"]["team-MODEL"], {})
+        self.assertNotIn("team-model", overrides["custom"])
+        # A model whose name differs from _default in case only gets an entry of its own, as Hermes takes _default for
+        # no model by name, and _default stays.
+        values["aiGateway"]["models"].append({"id": "_DEFAULT", "name": "_DEFAULT"})
+        values["hermes"]["config"]["model_overrides"] = {"custom": {"_default": {"context_window": 16384}}}
+        objects = render(RUNTIME_CHART, values)
+        overrides = yaml.safe_load(object_of_kind(objects, "ConfigMap")["data"]["hermes-config.yaml"])["model_overrides"]
+        self.assertEqual(overrides["custom"]["_default"], {"context_window": 16384})
+        self.assertEqual(overrides["custom"]["_DEFAULT"], {"supports_reasoning": False})
+
 
 def reasoning_values():
     # gpt-5.4-nano reasons and gpt-4.1-mini does not, as the operator reads

@@ -395,6 +395,10 @@ type Deployment struct {
 	// reasons: supports_reasoning is true. LiteLLM takes the value as for
 	// Vision.
 	Reasoning bool
+	// ReasoningEfforts are the reasoning efforts LiteLLM says the deployment
+	// takes (deploymentEfforts): nil for a deployment that does not reason,
+	// or whose levels LiteLLM does not know.
+	ReasoningEfforts []string
 	// Routing is how LiteLLM weighs the deployment against the others of its
 	// model name.
 	Routing Routing
@@ -543,7 +547,10 @@ func (c *Client) ListModels(ctx context.Context) ([]Deployment, error) {
 			Model:  stringValue(item.LiteLLMParams["model"]), BaseModel: stringValue(info.BaseModel),
 			Vision:    fields["supports_vision"] == true,
 			Reasoning: fields["supports_reasoning"] == true,
-			Routing:   routing(item.LiteLLMParams), Router: parseRouter(item.LiteLLMParams),
+			// Read only for a model that reasons, as the operator offers an
+			// effort for no other.
+			ReasoningEfforts: deploymentEfforts(fields),
+			Routing:          routing(item.LiteLLMParams), Router: parseRouter(item.LiteLLMParams),
 		})
 	}
 	return deployments, nil
@@ -667,6 +674,11 @@ type ModelRequest struct {
 	// rotation, since routing leaves out only deployments whose last probe
 	// failed.
 	NoBackgroundHealthCheck bool
+	// ReasoningEfforts, for an Agent's GitHub Copilot route, sets
+	// model_info.cetirun_reasoning_efforts: the reasoning efforts GitHub takes
+	// for the model, which the Gateway's guard sends the route instead of the
+	// levels it does not take. Nil leaves it out: the levels are not known.
+	ReasoningEfforts *[]string
 }
 
 // AddModel registers a deployment. The Gateway rejects a second deployment
@@ -684,6 +696,9 @@ func (c *Client) AddModel(ctx context.Context, req ModelRequest) error {
 	}
 	if req.NoBackgroundHealthCheck {
 		info["disable_background_health_check"] = true
+	}
+	if req.ReasoningEfforts != nil {
+		info["cetirun_reasoning_efforts"] = append([]string{}, *req.ReasoningEfforts...)
 	}
 	params := map[string]any{"model": req.Model, "api_base": req.APIBase}
 	if req.APIKey != "" {
@@ -723,6 +738,10 @@ type PriceTable struct {
 	// Reasoning are the names whose entry says the model reasons
 	// (supports_reasoning), read like Vision.
 	Reasoning map[string]bool
+	// Efforts are, by name, the reasoning efforts an entry marks one by one
+	// (supports_<level>_reasoning_effort), true or false; a level it does not
+	// mark is not in its map.
+	Efforts map[string]map[string]bool
 }
 
 // PriceTable reads the Gateway's model price table.
@@ -733,11 +752,17 @@ func (c *Client) PriceTable(ctx context.Context) (PriceTable, error) {
 		// Read leniently: one odd entry must not fail the whole table.
 		SupportsVision    json.RawMessage `json:"supports_vision"`
 		SupportsReasoning json.RawMessage `json:"supports_reasoning"`
+		None              json.RawMessage `json:"supports_none_reasoning_effort"`
+		Minimal           json.RawMessage `json:"supports_minimal_reasoning_effort"`
+		Low               json.RawMessage `json:"supports_low_reasoning_effort"`
+		XHigh             json.RawMessage `json:"supports_xhigh_reasoning_effort"`
+		Max               json.RawMessage `json:"supports_max_reasoning_effort"`
 	}
 	if _, err := c.doLimit(ctx, http.MethodGet, "/public/litellm_model_cost_map", nil, &table, listLimit); err != nil {
 		return PriceTable{}, err
 	}
-	out := PriceTable{Priced: make(map[string]bool, len(table)), Vision: map[string]bool{}, Reasoning: map[string]bool{}}
+	out := PriceTable{Priced: make(map[string]bool, len(table)), Vision: map[string]bool{}, Reasoning: map[string]bool{},
+		Efforts: map[string]map[string]bool{}}
 	for name, entry := range table {
 		if positive(entry.InputCostPerToken) || positive(entry.OutputCostPerToken) {
 			out.Priced[name] = true
@@ -747,6 +772,15 @@ func (c *Client) PriceTable(ctx context.Context) (PriceTable, error) {
 		}
 		if string(entry.SupportsReasoning) == "true" {
 			out.Reasoning[name] = true
+		}
+		for level, raw := range map[string]json.RawMessage{"none": entry.None, "minimal": entry.Minimal, "low": entry.Low,
+			"xhigh": entry.XHigh, "max": entry.Max} {
+			if flag := string(raw); flag == "true" || flag == "false" {
+				if out.Efforts[name] == nil {
+					out.Efforts[name] = map[string]bool{}
+				}
+				out.Efforts[name][level] = flag == "true"
+			}
 		}
 	}
 	return out, nil

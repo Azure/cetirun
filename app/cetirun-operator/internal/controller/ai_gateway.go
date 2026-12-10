@@ -476,6 +476,10 @@ const (
 	// reasoning effort for; older charts do not declare it, and would reject
 	// it.
 	aiGatewayChartReasoningValue = "reasoningModels"
+	// aiGatewayChartReasoningEffortsValue maps the models of
+	// aiGatewayChartReasoningValue whose levels are known to the reasoning
+	// efforts the Agent can set for them; older charts do not declare it.
+	aiGatewayChartReasoningEffortsValue = "reasoningEfforts"
 )
 
 // chartValuePaths is the part of a prepared release that reports the values
@@ -1637,6 +1641,35 @@ func (r *AgentReconciler) applyAIGatewayReasoningModels(values map[string]any, i
 	r.applyAIGatewayModelIDs(values, instance, prepared, aiGatewayChartReasoningValue, func(entry aiGatewayModelEntry) bool { return entry.Reasoning })
 }
 
+// applyAIGatewayReasoningEfforts tells a chart that takes it the reasoning
+// efforts the Agent can set for each of its models that reason, where they are
+// known (aiGatewayModelEntries): those that every model the Agent's requests
+// for the name may reach takes. The harness then offers these levels only;
+// the Gateway sends a model one it takes for any other level. The map is
+// empty rather than absent when no levels are known.
+func (r *AgentReconciler) applyAIGatewayReasoningEfforts(values map[string]any, instance *cetirunv1alpha1.Agent, prepared chartValuePaths) {
+	if !prepared.SupportsValuePath(aiGatewayChartValue, aiGatewayChartReasoningEffortsValue) {
+		return
+	}
+	gateway, _ := values[aiGatewayChartValue].(map[string]any)
+	if gateway == nil {
+		return
+	}
+	entries, _, _ := r.aiGatewayModelEntries(instance)
+	efforts := map[string]any{}
+	for _, entry := range entries {
+		if !entry.Reasoning || entry.ReasoningEfforts == nil {
+			continue
+		}
+		levels := make([]any, 0, len(entry.ReasoningEfforts))
+		for _, level := range entry.ReasoningEfforts {
+			levels = append(levels, level)
+		}
+		efforts[entry.ID] = levels
+	}
+	gateway[aiGatewayChartReasoningEffortsValue] = efforts
+}
+
 // applyAIGatewayModelIDs sets the chart value aiGateway.<value> to the sorted
 // IDs of the Agent's models that pick selects, when the chart declares the
 // value.
@@ -1778,12 +1811,16 @@ func (r *AgentReconciler) aiGatewayRevision(instance *cetirunv1alpha1.Agent) str
 			for _, route := range copilotRoutes(status.Copilot) {
 				part := route.Model + "=" + route.Name
 				// A route that accepts images lets the Agent send them under
-				// its name, and one that reasons lets it set an effort.
+				// its name, and one that reasons lets it set an effort, of the
+				// levels it records where they are known.
 				if route.Vision {
 					part += ":vision"
 				}
 				if route.Reasoning {
 					part += ":reasoning"
+					if len(route.ReasoningEfforts) > 0 {
+						part += "=" + strings.Join(route.ReasoningEfforts, "+")
+					}
 				}
 				routes = append(routes, part)
 			}
@@ -1837,6 +1874,16 @@ func (r *AgentReconciler) aiGatewayRevision(instance *cetirunv1alpha1.Agent) str
 		if len(reasoning) > 0 {
 			parts = append(parts, "reasoning", strings.Join(reasoning, ","))
 		}
+		// And the levels of those that reason, where they are known.
+		var efforts []string
+		for _, model := range shared {
+			if model.Reasoning && model.ReasoningEfforts != nil {
+				efforts = append(efforts, model.Name+"="+strings.Join(model.ReasoningEfforts, "+"))
+			}
+		}
+		if len(efforts) > 0 {
+			parts = append(parts, "reasoning-efforts", strings.Join(efforts, ","))
+		}
 		// The limits of each router configured in the Gateway that the Agent
 		// is configured with, lowered by the Agent's Copilot routes under its
 		// models' names, as in its configuration.
@@ -1864,6 +1911,20 @@ func (r *AgentReconciler) aiGatewayRevision(instance *cetirunv1alpha1.Agent) str
 			// The routers that reason, but not for this Agent.
 			if reasoningFolds := r.aiGatewayRouterReasoningFolds(entitled, routes); len(reasoningFolds) > 0 {
 				parts = append(parts, "gateway-router-reasoning", strings.Join(slices.Sorted(maps.Keys(reasoningFolds)), ","))
+			}
+			// And the levels that the routers take for this Agent where its
+			// Copilot routes take part: a router whose models change can
+			// change them without a change above.
+			if effortFolds := r.aiGatewayRouterEffortFolds(entitled, routes); len(effortFolds) > 0 {
+				var levels []string
+				for _, name := range slices.Sorted(maps.Keys(effortFolds)) {
+					known := "?"
+					if effortFolds[name] != nil {
+						known = strings.Join(effortFolds[name], "+")
+					}
+					levels = append(levels, name+"="+known)
+				}
+				parts = append(parts, "gateway-router-reasoning-efforts", strings.Join(levels, ","))
 			}
 		}
 	}

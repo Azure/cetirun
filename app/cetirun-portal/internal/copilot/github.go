@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -281,6 +282,9 @@ func ParseModels(body []byte) ([]cetirunv1alpha1.CopilotModel, error) {
 				MaxPromptTokens        int64 `json:"max_prompt_tokens"`
 				MaxOutputTokens        int64 `json:"max_output_tokens"`
 			} `json:"limits"`
+			// Supports is kept raw: a field of another form must not drop
+			// the model, only leave its reasoning efforts unknown.
+			Supports json.RawMessage `json:"supports"`
 		} `json:"capabilities"`
 	}
 	models := []cetirunv1alpha1.CopilotModel{}
@@ -330,7 +334,8 @@ func ParseModels(body []byte) ([]cetirunv1alpha1.CopilotModel, error) {
 		models = append(models, cetirunv1alpha1.CopilotModel{
 			ID: id, Name: name, ContextWindow: max(contextWindow, 0), MaxOutputTokens: max(m.Capabilities.Limits.MaxOutputTokens, 0),
 			// Copilot refuses chat completions for these; the proxy bridges.
-			ResponsesOnly: responses && !completions,
+			ResponsesOnly:    responses && !completions,
+			ReasoningEfforts: reasoningEfforts(m.Capabilities.Supports),
 		})
 		seen[id] = true
 		if len(models) == MaxModels {
@@ -338,4 +343,32 @@ func ParseModels(body []byte) ([]cetirunv1alpha1.CopilotModel, error) {
 		}
 	}
 	return models, nil
+}
+
+// reasoningEfforts reads the reasoning efforts GitHub Copilot takes for a
+// model from the model's capabilities.supports: the levels that
+// reasoning_effort lists and CetiRun knows, in CetiRun's order. A model whose
+// capabilities name no reasoning_effort takes none (an empty list). Without
+// capabilities, or with a reasoning_effort of another form, they are not known
+// (nil), as for a sign-in that did not read them.
+func reasoningEfforts(supports json.RawMessage) *[]string {
+	var fields map[string]json.RawMessage
+	if len(supports) == 0 || json.Unmarshal(supports, &fields) != nil || fields == nil {
+		return nil
+	}
+	levels := []string{}
+	raw, found := fields["reasoning_effort"]
+	if !found {
+		return &levels
+	}
+	var listed []string
+	if json.Unmarshal(raw, &listed) != nil || listed == nil {
+		return nil
+	}
+	for _, level := range cetirunv1alpha1.ReasoningEffortLevels {
+		if slices.Contains(listed, level) {
+			levels = append(levels, level)
+		}
+	}
+	return &levels
 }
