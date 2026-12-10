@@ -237,6 +237,7 @@ def passing_governance_evidence(
         elif case_id == "node-host-metadata-management-denials":
             entry["siteControls"] = {
                 "siteType": site_type,
+                "managementTarget": "10.250.10.5:443",
                 "azureFabric": "verified" if site_type == "azure" else "not-applicable",
                 "metadataTarget": "not-configured",
             }
@@ -1019,6 +1020,10 @@ class ExampleAssetsTests(unittest.TestCase):
 
 def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
     data = {
+        "target": {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "clusterId": EXAMPLE_CLUSTER_ID,
+        },
         "firewall": {name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
         "connectivity": {"directPrivateL3": True, "boundaryTunnel": False, "natOnlyWithoutVPN": False},
         "measuredPathMTU": path_mtu,
@@ -1047,6 +1052,9 @@ EXAMPLE_AKS_FQDN = "example-flex-aks.hcp.eastus2.azmk8s.io"
 def _make_healthy_live_runner(
     *,
     smoke_cleanup_complete=True,
+    smoke_tcp_cleanup_complete=None,
+    smoke_interrupt_protocol=None,
+    smoke_interrupt_doc=None,
     smoke_omit_runtime_class=False,
     smoke_cluster_uid_override=None,
     smoke_rc_uid_override=None,
@@ -1067,9 +1075,16 @@ def _make_healthy_live_runner(
     sc_parameters=None,
     nfs_controller_default_on_delete="",
     nfs_controller_args=None,
+    nfs_node_ds_version="4.11.0",
+    nfs_ctrl_pod_version="4.11.0",
+    nfs_node_flex_pod_version="4.11.0",
+    cilium_flex_pod_version="1.20.5",
     pv_volume_handle_override=None,
     pre_existing_available_pv=False,
     pv_reclaims_on_ns_delete=True,
+    pvc_create_hides_volume_name=False,
+    pv_lookup_fails=False,
+    pvc_lookup_fails=False,
     ns_create_response_lost=False,
     ns_lookup_after_lost_create_fails=False,
     extra_flex_nodes=None,
@@ -1085,6 +1100,7 @@ def _make_healthy_live_runner(
     azure_fabric_reachable=True,
     policy_cidr_match_mode="",
     np_propagation_enabled=True,
+    interrupt_on_create_pod=None,
     interrupt_on_exec_pod=None,
     cidr_restricted_reachable=True,
     cidr_outside_reachable=True,
@@ -1458,8 +1474,14 @@ def _make_healthy_live_runner(
                         },
                         "status": {"phase": "Bound"},
                     }
-                    return completed(json.dumps(obj))
+                    ret_obj = copy.deepcopy(obj)
+                    if pvc_create_hides_volume_name:
+                        ret_obj["spec"].pop("volumeName", None)
+                        ret_obj["status"] = {"phase": "Pending"}
+                    return completed(json.dumps(ret_obj))
                 if kind == "Pod":
+                    if interrupt_on_create_pod and name == interrupt_on_create_pod:
+                        raise KeyboardInterrupt(f"simulated interrupt during create {name}")
                     obj = copy.deepcopy(manifest)
                     obj["metadata"]["uid"] = f"pod-uid-{name}"
                     ns_name = manifest["metadata"]["namespace"]
@@ -1658,6 +1680,8 @@ def _make_healthy_live_runner(
                         return completed("")
                     return completed("", returncode=1, stderr="Error from server (NotFound): namespaces not found")
                 if "pv" in cmd:
+                    if pv_lookup_fails and len(created_pvcs) > 0:
+                        return completed("", returncode=1, stderr="pv api unavailable")
                     pv_idx = cmd.index("pv")
                     if pv_idx + 1 < len(cmd) and not cmd[pv_idx + 1].startswith("-"):
                         pv_name = cmd[pv_idx + 1]
@@ -1696,7 +1720,7 @@ def _make_healthy_live_runner(
                         },
                         {
                             "metadata": {"name": "csi-nfs-node"},
-                            "spec": {"template": {"spec": {"containers": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}]}}},
+                            "spec": {"template": {"spec": {"containers": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_node_ds_version}"}]}}},
                             "status": {"desiredNumberScheduled": 2, "numberReady": 2},
                         },
                     ]
@@ -1767,30 +1791,42 @@ def _make_healthy_live_runner(
                                 "nodeName": "aks-system-0",
                                 "containers": [{
                                     "name": "nfs",
-                                    "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                                    "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_ctrl_pod_version}",
                                     "args": ctrl_args,
                                 }],
                             },
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_ctrl_pod_version}", "ready": True}],
+                            },
                         })
                     return completed(json.dumps({"items": ctrl_items}))
                 if "pods" in cmd and "app=csi-nfs-node" in cmd:
                     items = [{
                         "metadata": {"name": "csi-nfs-node-aks-0"},
                         "spec": {"nodeName": "aks-system-0"},
-                        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        "status": {
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                            "containerStatuses": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0", "ready": True}],
+                        },
                     }]
                     if csi_node_flex_ready:
                         items.append({
                             "metadata": {"name": "csi-nfs-node-flex-0"},
                             "spec": {"nodeName": "flex-site-a-01"},
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "nfs", "image": f"registry.k8s.io/sig-storage/nfsplugin:v{nfs_node_flex_pod_version}", "ready": True}],
+                            },
                         })
                         for extra in (extra_flex_nodes or []):
                             items.append({
                                 "metadata": {"name": f"csi-nfs-node-{extra['metadata']['name']}"},
                                 "spec": {"nodeName": extra["metadata"]["name"]},
-                                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0", "ready": True}],
+                                },
                             })
                     return completed(json.dumps({"items": items}))
                 if "pods" in cmd and "k8s-app=cilium" in cmd:
@@ -1798,19 +1834,28 @@ def _make_healthy_live_runner(
                         {
                             "metadata": {"name": "cilium-aks-0"},
                             "spec": {"nodeName": "aks-system-0"},
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
                         },
                         {
                             "metadata": {"name": "cilium-flex-0"},
                             "spec": {"nodeName": "flex-site-a-01"},
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": f"quay.io/cilium/cilium:v{cilium_flex_pod_version}", "ready": True}],
+                            },
                         },
                     ]
                     for extra in (extra_flex_nodes or []):
                         items.append({
                             "metadata": {"name": f"cilium-{extra['metadata']['name']}"},
                             "spec": {"nodeName": extra["metadata"]["name"]},
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
                         })
                     return completed(json.dumps({"items": items}))
                 if "pods" in cmd and "k8s-app=kube-proxy" in cmd:
@@ -1855,6 +1900,8 @@ def _make_healthy_live_runner(
                         }))
                     return completed(json.dumps({"items": []}))
                 if "pvc" in cmd:
+                    if pvc_lookup_fails:
+                        return completed("", returncode=1, stderr="pvc api unavailable")
                     pvc_name = cmd[cmd.index("pvc") + 1]
                     ns_name = cmd[cmd.index("-n") + 1]
                     return completed(json.dumps(created_pvcs[(ns_name, pvc_name)]))
@@ -1882,6 +1929,19 @@ def _make_healthy_live_runner(
                 proto = cmd[cmd.index("--network-protocol") + 1]
                 rc_val = cmd[cmd.index("--runtime-class") + 1]
                 cl_uid = cmd[cmd.index("--cluster-uid") + 1]
+                if smoke_interrupt_protocol and proto == smoke_interrupt_protocol:
+                    if smoke_interrupt_doc is not None:
+                        raise flex.FlexCiliumInterruptedError(
+                            {"complete": False, "verified": False, "remainingResources": []},
+                            "delegated-script-interrupted",
+                            document=copy.deepcopy(smoke_interrupt_doc),
+                        )
+                    raise KeyboardInterrupt(f"simulated interrupt during {proto} smoke")
+                this_cleanup = (
+                    smoke_tcp_cleanup_complete
+                    if (proto == "TCP" and smoke_tcp_cleanup_complete is not None)
+                    else smoke_cleanup_complete
+                )
                 smoke_doc = {
                     "version": "v1",
                     "mode": "network-smoke",
@@ -1890,7 +1950,7 @@ def _make_healthy_live_runner(
                     "clusterUID": cl_uid if smoke_cluster_uid_override is None else smoke_cluster_uid_override,
                     "networkProtocol": proto,
                     "testNamespace": f"cetirun-sandbox-probe-{proto.lower()}",
-                    "cleanupComplete": smoke_cleanup_complete,
+                    "cleanupComplete": this_cleanup,
                     "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
                 }
                 if not smoke_omit_runtime_class:
@@ -3791,6 +3851,274 @@ class Round6ReviewHardeningTests(unittest.TestCase):
         tampered["mandatoryBaseline"]["node-host-metadata-management-denials"]["siteControls"]["azureFabric"] = "not-applicable"
         with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-case-contradicts-results"):
             flex.generate_registration_draft(tampered, sample_topology_input(), sample_pins())
+
+
+class Round7ReviewHardeningTests(unittest.TestCase):
+    def test_interrupt_after_pvc_create_before_pv_uid_read_tracks_claim_and_marks_unverified(self):
+        # Case 1: PVC binds on server, run is interrupted during Pod creation BEFORE PV UID is read,
+        # and PVC/PV recovery fails -> cleanup MUST NOT report complete=True / verified=True!
+        runner_unrec, _, _ = _make_healthy_live_runner(
+            pvc_create_hides_volume_name=True,
+            interrupt_on_create_pod="aks-witness",
+            pvc_lookup_fails=True,
+            pv_lookup_fails=True,
+        )
+        with self.assertRaises(flex.FlexCiliumInterruptedError) as raised1:
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                runner=runner_unrec,
+                poll_interval=0.0,
+            )
+        cl1 = raised1.exception.cleanup
+        self.assertFalse(cl1["complete"])
+        self.assertFalse(cl1["verified"])
+        self.assertEqual(cl1["probePVC"]["name"], "flex-home-probe")
+        self.assertTrue(
+            any("pvc/" in item and "flex-home-probe" in item for item in cl1["remainingResources"]),
+            cl1["remainingResources"],
+        )
+
+        # Case 2: PVC binds on server, run is interrupted BEFORE main flow reads PV UID,
+        # finally recovers PV binding before deleting Namespace, and PV fails to reclaim ->
+        # cleanup reports the surviving PV UID rather than silently skipping PV reclamation!
+        runner_rec, _, _ = _make_healthy_live_runner(
+            pvc_create_hides_volume_name=True,
+            interrupt_on_create_pod="aks-witness",
+            pv_reclaims_on_ns_delete=False,
+        )
+        with self.assertRaises(flex.FlexCiliumInterruptedError) as raised2:
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                runner=runner_rec,
+                poll_interval=0.0,
+                cleanup_timeout=0.05,
+            )
+        cl2 = raised2.exception.cleanup
+        self.assertFalse(cl2["complete"])
+        self.assertFalse(cl2["verified"])
+        self.assertEqual(cl2["boundPV"], {"name": "pv-flex-home-probe", "uid": "pv-uid-flex-home-probe"})
+        self.assertTrue(
+            any("pv/pv-flex-home-probe(uid=pv-uid-flex-home-probe)" in item for item in cl2["remainingResources"]),
+            cl2["remainingResources"],
+        )
+
+    def test_first_smoke_leftover_and_second_smoke_cancellation_result_preserved(self):
+        # First smoke (TCP) leaves a leftover namespace; second smoke (UDP) is interrupted and
+        # returns its final JSON during cleanup grace -> cancellation preserves BOTH namespaces!
+        udp_final = {
+            "version": "v1",
+            "mode": "network-smoke",
+            "status": "blocked",
+            "qualifiesExecution": False,
+            "testNamespace": "cetirun-sandbox-probe-udp-leftover",
+            "cleanupComplete": False,
+        }
+        runner, _, _ = _make_healthy_live_runner(
+            smoke_tcp_cleanup_complete=False,
+            smoke_interrupt_protocol="UDP",
+            smoke_interrupt_doc=udp_final,
+        )
+        code, payload = invoke_cli(
+            [
+                "verify-governance",
+                *target_argv(),
+                "--runtime-class", "flex-site-a",
+                "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a",
+                "--probe-image", EXAMPLE_PROBE_IMAGE,
+                "--no-kata-pool",
+            ],
+            runner=runner,
+        )
+        self.assertEqual(code, 130)
+        self.assertEqual(payload["status"], "cancelled")
+        rem = payload["cleanup"]["remainingResources"]
+        self.assertIn("network-smoke-tcp:cetirun-sandbox-probe-tcp", rem)
+        self.assertIn("network-smoke-udp:cetirun-sandbox-probe-udp-leftover", rem)
+
+        # Also test real Popen cancellation path in run_delegated_script captures final stdout document.
+        class CancelWithFinalDocProc:
+            def __init__(self, *_a, **_kw):
+                self.pid = 424242
+                self.returncode = 130
+                self._calls = 0
+
+            def communicate(self, timeout=None):
+                self._calls += 1
+                if self._calls == 1:
+                    raise KeyboardInterrupt
+                return (json.dumps(udp_final), "")
+
+            def send_signal(self, _sig):
+                pass
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        popen_runner = flex.ExplicitTargetRunner(subprocess_popen=CancelWithFinalDocProc)
+        with self.assertRaises(flex.FlexCiliumInterruptedError) as raised:
+            popen_runner.run_delegated_script(["python3", "-B", "scripts/sandbox-platform-qualify.py", "network-smoke"])
+        self.assertEqual(raised.exception.document["testNamespace"], "cetirun-sandbox-probe-udp-leftover")
+
+    def test_measurements_file_must_match_live_cluster_uid_and_id(self):
+        runner, _, _ = _make_healthy_live_runner()
+        # Missing clusterUID in measurements file must be rejected.
+        m_missing = _synthetic_live_measurements()
+        m_missing.pop("target", None)
+        with self.assertRaisesRegex(flex.FlexCiliumError, "measurements-cluster-uid-mismatch"):
+            flex.collect_live_snapshot(valid_target(), runner, measurements=m_missing)
+
+        # Wrong clusterUID (another cluster's measurements file) must be rejected.
+        m_wrong_uid = _synthetic_live_measurements()
+        m_wrong_uid["target"]["clusterUID"] = "other-cluster-uid"
+        with self.assertRaisesRegex(flex.FlexCiliumError, "measurements-cluster-uid-mismatch"):
+            flex.collect_live_snapshot(valid_target(), runner, measurements=m_wrong_uid)
+
+        # Wrong clusterId must be rejected.
+        m_wrong_id = _synthetic_live_measurements()
+        m_wrong_id["target"]["clusterId"] = "/subscriptions/other/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/other"
+        with self.assertRaisesRegex(flex.FlexCiliumError, "measurements-cluster-id-mismatch"):
+            flex.collect_live_snapshot(valid_target(), runner, measurements=m_wrong_id)
+
+    def test_platform_control_input_budget_1024_enforced_before_writing_draft(self):
+        report = flex.evaluate_verify_governance(
+            valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
+            storage_class="flex-nfs-site-a", evidence=passing_governance_evidence(),
+        )
+        # 130 peers x 8 IPs each = 130 + 1040 = 1170 entries > 1024 Operator budget,
+        # while staying well under the 512 KiB byte cap, 16K JSON token cap, and 128 object cap.
+        topo_over = sample_topology_input()
+        peers = []
+        for idx in range(130):
+            base_octet = 100 + idx
+            peers.append({
+                "name": f"peer-{idx:03d}",
+                "namespace": "cetirun",
+                "uid": f"live-peer-uid-{idx:03d}",
+                "ips": [f"10.200.{base_octet}.{host}" for host in range(1, 9)],
+            })
+        topo_over["pools"]["flex-site-a"]["topology"]["peers"] = peers
+        with self.assertRaisesRegex(flex.FlexCiliumError, "platform-control-input-budget-exceeded"):
+            flex.generate_registration_draft(report, topo_over, sample_pins())
+
+    def test_imported_governance_report_verifies_requested_management_metadata_and_cidr_targets(self):
+        ev = passing_governance_evidence()
+        # 1. Requesting a different management_target leaves node-host-metadata-management-denials not-run.
+        res_mgmt = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            management_target="10.250.99.99:443",
+            evidence=ev,
+        )
+        case_m = res_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]
+        self.assertEqual(case_m["status"], "not-run", case_m)
+        self.assertEqual(case_m["reason"], "management-target-mismatch")
+        self.assertNotEqual(res_mgmt["status"], "passed")
+
+        # 2. Report omitting managementTarget identity in siteControls cannot pass import or draft.
+        ev_no_mgmt = copy.deepcopy(ev)
+        ev_no_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]["siteControls"].pop("managementTarget", None)
+        res_no_mgmt = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            evidence=ev_no_mgmt,
+        )
+        self.assertEqual(res_no_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"], "not-run")
+        self.assertEqual(res_no_mgmt["mandatoryBaseline"]["node-host-metadata-management-denials"]["reason"], "management-target-identity-unrecorded")
+
+        # 3. Requesting different CIDR witnesses leaves default-deny-precedence-cidr-ports not-run.
+        res_cidr = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            cidr_restricted_witness="203.0.113.99:8080",
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            evidence=ev,
+        )
+        case_c = res_cidr["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]
+        self.assertEqual(case_c["status"], "not-run", case_c)
+        self.assertEqual(case_c["reason"], "cidr-restricted-witness-target-mismatch")
+
+        # 4. Non-azure import requesting a different metadata_target leaves case not-run.
+        ev_non_az = passing_governance_evidence(site_type="non-azure")
+        ev_non_az["mandatoryBaseline"]["node-host-metadata-management-denials"]["siteControls"]["metadataTarget"] = "verified"
+        ev_non_az["mandatoryBaseline"]["node-host-metadata-management-denials"]["siteControls"]["metadataTargetAddress"] = "10.250.10.254:80"
+        res_meta = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            site_type="non-azure",
+            metadata_target="10.250.99.254:80",
+            evidence=ev_non_az,
+        )
+        self.assertEqual(res_meta["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"], "not-run")
+        self.assertEqual(res_meta["mandatoryBaseline"]["node-host-metadata-management-denials"]["reason"], "metadata-target-mismatch")
+
+    def test_status_detects_nfs_node_ds_drift_and_stalled_cilium_or_csi_worker_pod_rollout(self):
+        # 1. Pinned csi-nfs-controller (4.11.0) must NOT mask a drifted csi-nfs-node DaemonSet (4.9.0).
+        runner_ds, _, _ = _make_healthy_live_runner(nfs_node_ds_version="4.9.0")
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_ds, out_ds = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_ds,
+            )
+        self.assertEqual(code_ds, 1, out_ds)
+        self.assertEqual(out_ds["status"], "drifted")
+        csi_finding = next(f for f in out_ds["findings"] if f["reason"] == "csi-driver-nfs-version-drift")
+        self.assertEqual(csi_finding["details"]["nodeTemplate"], "4.9.0")
+
+        # 2. Stalled Cilium rollout: DS template shows 1.20.5, but Ready Flex Pod still runs 1.19.1.
+        runner_cil, _, _ = _make_healthy_live_runner(cilium_flex_pod_version="1.19.1")
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_cil, out_cil = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_cil,
+            )
+        self.assertEqual(code_cil, 1, out_cil)
+        self.assertEqual(out_cil["status"], "drifted")
+        cil_finding = next(f for f in out_cil["findings"] if f["reason"] == "cilium-version-drift")
+        self.assertTrue(
+            any(p["pod"] == "cilium-flex-0" and p["observed"] == "1.19.1" for p in cil_finding["details"]["driftedPods"]),
+            cil_finding,
+        )
+
+        # 3. Stalled CSI node rollout: DS template shows 4.11.0, but Ready Flex Pod still runs 4.10.0.
+        runner_csi_pod, _, _ = _make_healthy_live_runner(nfs_node_flex_pod_version="4.10.0")
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_cp, out_cp = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_csi_pod,
+            )
+        self.assertEqual(code_cp, 1, out_cp)
+        self.assertEqual(out_cp["status"], "drifted")
+        cp_finding = next(f for f in out_cp["findings"] if f["reason"] == "csi-driver-nfs-version-drift")
+        self.assertTrue(
+            any(p["pod"] == "csi-nfs-node-flex-0" and p["observed"] == "4.10.0" for p in cp_finding["details"]["driftedPods"]),
+            cp_finding,
+        )
 
 
 if __name__ == "__main__":

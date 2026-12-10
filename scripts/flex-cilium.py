@@ -38,6 +38,7 @@ MAX_DOCUMENT_BYTES = 512 * 1024
 MAX_JSON_TOKENS = 16 * 1024
 MAX_JSON_DEPTH = 12
 MAX_PLATFORM_OBJECTS = 128
+MAX_PLATFORM_CONTROL_INPUT_ENTRIES = 1024
 MTLS_RESERVED_PRIMARY_PORTS = frozenset({15440, 15443, 15444, 15445, 7681, 9119})
 MTLS_RESERVED_DESKTOP_PORTS = frozenset({15446, 5900, 6080, 18800})
 QUALIFIED_NAME_RE = re.compile(
@@ -264,10 +265,12 @@ class FlexCiliumError(Exception):
 class FlexCiliumInterruptedError(KeyboardInterrupt):
     """Cancellation carrying Stage 2 cleanup identifiers (namespace, run, UIDs, remainingResources)."""
 
-    def __init__(self, cleanup, reason="interrupted"):
+    def __init__(self, cleanup, reason="interrupted", *, document=None, cleanup_grace_exhausted=False):
         super().__init__(reason)
         self.reason = reason
         self.cleanup = copy.deepcopy(cleanup) if isinstance(cleanup, dict) else {}
+        self.document = copy.deepcopy(document) if isinstance(document, dict) else None
+        self.cleanup_grace_exhausted = bool(cleanup_grace_exhausted)
 
 
 class SanitizedArgumentParser(argparse.ArgumentParser):
@@ -832,7 +835,13 @@ class ExplicitTargetRunner:
         except KeyboardInterrupt:
             cancelled = True
             _graceful_stop()
-            raise
+            doc = self._parse_delegated_output(stdout)
+            raise FlexCiliumInterruptedError(
+                {"complete": False, "verified": False, "remainingResources": []},
+                "delegated-script-interrupted",
+                document=doc,
+                cleanup_grace_exhausted=cleanup_exhausted,
+            ) from None
 
         doc = self._parse_delegated_output(stdout)
         returncode = proc.returncode if proc.returncode is not None else 1
@@ -845,6 +854,26 @@ class ExplicitTargetRunner:
             "cancelled": cancelled,
             "cleanupGraceExhausted": cleanup_exhausted,
         }
+
+
+def _extract_version_from_image_entries(entries, *, container_hint=""):
+    fallback = ""
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        image = str(entry.get("image", ""))
+        without_digest = image.split("@", 1)[0]
+        if ":" not in without_digest:
+            continue
+        tag = without_digest.rsplit(":", 1)[1]
+        if parse_semver(tag) is None:
+            continue
+        clean = tag.lstrip("v")
+        if container_hint and (container_hint in str(entry.get("name", "")) or container_hint in without_digest):
+            return clean
+        if not fallback:
+            fallback = clean
+    return fallback
 
 
 def _extract_version_from_workload(item, *, container_hint=""):
@@ -861,23 +890,46 @@ def _extract_version_from_workload(item, *, container_hint=""):
     template = spec.get("template", {}) if isinstance(spec.get("template"), dict) else {}
     pod_spec = template.get("spec", {}) if isinstance(template.get("spec"), dict) else {}
     containers = pod_spec.get("containers", []) if isinstance(pod_spec.get("containers"), list) else []
-    fallback = ""
-    for container in containers:
-        if not isinstance(container, dict):
+    return _extract_version_from_image_entries(containers, container_hint=container_hint)
+
+
+def _extract_version_from_pod(pod, *, container_hint=""):
+    """Extract the running container image version from a Pod (status.containerStatuses preferred over spec)."""
+    if not isinstance(pod, dict):
+        return ""
+    status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+    statuses = status.get("containerStatuses", []) if isinstance(status.get("containerStatuses"), list) else []
+    ver = _extract_version_from_image_entries(statuses, container_hint=container_hint)
+    if ver:
+        return ver
+    spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+    containers = spec.get("containers", []) if isinstance(spec.get("containers"), list) else []
+    return _extract_version_from_image_entries(containers, container_hint=container_hint)
+
+
+def _collect_running_pod_versions(pods, *, container_hint=""):
+    """Collect running/ready Pod image versions keyed by Pod name for drift detection."""
+    observed = {}
+    for pod in pods:
+        if not isinstance(pod, dict):
             continue
-        image = str(container.get("image", ""))
-        without_digest = image.split("@", 1)[0]
-        if ":" not in without_digest:
+        meta = pod.get("metadata", {}) if isinstance(pod.get("metadata"), dict) else {}
+        if meta.get("deletionTimestamp"):
             continue
-        tag = without_digest.rsplit(":", 1)[1]
-        if parse_semver(tag) is None:
+        pod_name = meta.get("name", "")
+        if not pod_name:
             continue
-        clean = tag.lstrip("v")
-        if container_hint and (container_hint in str(container.get("name", "")) or container_hint in without_digest):
-            return clean
-        if not fallback:
-            fallback = clean
-    return fallback
+        spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+        status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+        phase = str(status.get("phase", ""))
+        if phase in ("Succeeded", "Failed"):
+            continue
+        observed[pod_name] = {
+            "node": str(spec.get("nodeName", "")),
+            "ready": _pod_is_ready(pod),
+            "version": _extract_version_from_pod(pod, container_hint=container_hint),
+        }
+    return observed
 
 
 def _extract_flex_node_versions(flex_nodes):
@@ -1158,11 +1210,15 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     unbounded_components = sorted(name for name in (ds_names | deploy_names) if "unbounded" in name)
 
     cilium_ds = ds_by_name.get("cilium")
+    nfs_ctrl_deploy = deploy_by_name.get("csi-nfs-controller")
     nfs_node_ds = ds_by_name.get("csi-nfs-node")
     cilium_ver = _extract_version_from_workload(cilium_ds, container_hint="cilium")
-    csi_nfs_ver = _extract_version_from_workload(
-        deploy_by_name.get("csi-nfs-controller"), container_hint="nfs"
-    ) or _extract_version_from_workload(nfs_node_ds, container_hint="nfs")
+    cilium_running_pods = _collect_running_pod_versions(cilium_pods, container_hint="cilium")
+    csi_nfs_ctrl_ver = _extract_version_from_workload(nfs_ctrl_deploy, container_hint="nfs")
+    csi_nfs_node_ver = _extract_version_from_workload(nfs_node_ds, container_hint="nfs")
+    csi_nfs_ctrl_running_pods = _collect_running_pod_versions(nfs_ctrl_pods, container_hint="nfs")
+    csi_nfs_node_running_pods = _collect_running_pod_versions(nfs_node_pods, container_hint="nfs")
+    csi_nfs_ver = csi_nfs_ctrl_ver or csi_nfs_node_ver
     flex_versions_by_node = _extract_flex_node_versions(flex_nodes)
     observed_flex_vers = {v for v in flex_versions_by_node.values() if v}
     flex_node_ver = (
@@ -1242,7 +1298,12 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "aksFlexNode": flex_node_ver,
             "aksFlexNodeByNode": flex_versions_by_node,
             "cilium": cilium_ver,
+            "ciliumRunningPods": cilium_running_pods,
             "csiDriverNfs": csi_nfs_ver,
+            "csiDriverNfsController": csi_nfs_ctrl_ver,
+            "csiDriverNfsNode": csi_nfs_node_ver,
+            "csiDriverNfsControllerRunningPods": csi_nfs_ctrl_running_pods,
+            "csiDriverNfsNodeRunningPods": csi_nfs_node_running_pods,
         },
         "aks": {
             "autoUpgradeChannel": auto_upgrade.get("upgradeChannel", "none"),
@@ -1316,9 +1377,24 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
 def _merge_external_measurements(snapshot, measurements):
     """Merge explicit out-of-band host/network measurements into a live cluster snapshot.
 
-    Never overwrites authoritative live cluster identity, Kubernetes/AKS/Cilium settings, or
-    live podCIDRs/serviceCIDRs.
+    Requires the measurements file to identify and match the live cluster (clusterUID and,
+    when supplied, clusterId) before crediting any external observation. Never overwrites
+    authoritative live cluster identity, Kubernetes/AKS/Cilium settings, or live podCIDRs/serviceCIDRs.
     """
+    live_target = snapshot.get("target", {}) if isinstance(snapshot.get("target"), dict) else {}
+    live_uid = live_target.get("clusterUID", "")
+    live_cluster_id = str(live_target.get("clusterId", ""))
+    meas_target = measurements.get("target") if isinstance(measurements.get("target"), dict) else {}
+    meas_uid = meas_target.get("clusterUID") if "clusterUID" in meas_target else measurements.get("clusterUID")
+    if not valid_uid(meas_uid) or meas_uid != live_uid:
+        raise FlexCiliumError("measurements-cluster-uid-mismatch")
+    meas_cluster_id = meas_target.get("clusterId") if "clusterId" in meas_target else measurements.get("clusterId")
+    if meas_cluster_id is not None:
+        if not isinstance(meas_cluster_id, str) or not meas_cluster_id.strip():
+            raise FlexCiliumError("measurements-cluster-id-mismatch")
+        if live_cluster_id and meas_cluster_id.strip().lower() != live_cluster_id.lower():
+            raise FlexCiliumError("measurements-cluster-id-mismatch")
+
     if isinstance(measurements.get("firewall"), dict):
         snapshot["firewall"] = copy.deepcopy(measurements["firewall"])
     if isinstance(measurements.get("connectivity"), dict):
@@ -3038,6 +3114,8 @@ def _run_live_stage2_probe_namespace(
     probe_ns = f"{STAGE2_PROBE_NAMESPACE_PREFIX}{run[:12]}"
     ns_uid = ""
     ns_create_attempted = False
+    pvc_create_attempted = False
+    pvc_uid = ""
     pv_name = ""
     pv_uid = ""
     cleanup_ok = False
@@ -3122,6 +3200,7 @@ def _run_live_stage2_probe_namespace(
             })
             peer_auth_created = True
 
+        pvc_create_attempted = True
         pvc_obj = runner.probe_create_json(target, {
             "apiVersion": "v1",
             "kind": "PersistentVolumeClaim",
@@ -3133,6 +3212,9 @@ def _run_live_stage2_probe_namespace(
             },
         })
         pvc_uid = pvc_obj.get("metadata", {}).get("uid", "")
+        initial_vol = pvc_obj.get("spec", {}).get("volumeName", "") if isinstance(pvc_obj.get("spec"), dict) else ""
+        if isinstance(initial_vol, str) and initial_vol:
+            pv_name = initial_vol
 
         # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection).
         aks_pod_obj = runner.probe_create_json(
@@ -3793,6 +3875,7 @@ def _run_live_stage2_probe_namespace(
         else:
             site_controls = {
                 "siteType": site_type,
+                "managementTarget": management_target,
                 "azureFabric": "applicable" if site_type == "azure" else "not-applicable",
             }
             if site_type == "azure":
@@ -3803,6 +3886,7 @@ def _run_live_stage2_probe_namespace(
             elif meta_host and meta_port:
                 metadata_witness_ok = plaintext_out.get("metadataTargetWitnessReachable") is True
                 site_controls["metadataTarget"] = "applicable"
+                site_controls["metadataTargetAddress"] = metadata_target
             else:
                 metadata_witness_ok = True
                 site_controls["metadataTarget"] = "not-configured"
@@ -3885,6 +3969,61 @@ def _run_live_stage2_probe_namespace(
                         ns_uid = rec_meta["uid"]
             except (FlexCiliumError, KeyboardInterrupt):
                 pass
+        storage_cleanup_unverified = False
+        if ns_uid and pvc_create_attempted and not (pv_name and pv_uid):
+            # A PVC creation was attempted before interruption/failure. Recover its claim->PV binding
+            # before deleting the Namespace so PV reclamation cannot be silently skipped.
+            try:
+                if not pv_name:
+                    cur_pvc = runner.kubectl_get_absent_ok(
+                        target, ["get", "pvc", "flex-home-probe", "-n", probe_ns, "-o", "json"]
+                    )
+                    if isinstance(cur_pvc, dict):
+                        if not pvc_uid:
+                            pvc_uid = cur_pvc.get("metadata", {}).get("uid", "")
+                        cand_vol = (
+                            cur_pvc.get("spec", {}).get("volumeName", "")
+                            if isinstance(cur_pvc.get("spec"), dict)
+                            else ""
+                        )
+                        if isinstance(cand_vol, str) and cand_vol:
+                            pv_name = cand_vol
+                if pv_name and not pv_uid:
+                    cur_pv = runner.kubectl_get_absent_ok(target, ["get", "pv", pv_name, "-o", "json"])
+                    if isinstance(cur_pv, dict):
+                        cand_uid = cur_pv.get("metadata", {}).get("uid", "")
+                        if valid_uid(cand_uid):
+                            pv_uid = cand_uid
+                if not (pv_name and pv_uid):
+                    # Also scan cluster PVs for any freshly provisioned PV bound to this probe claim.
+                    all_pvs = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"])
+                    if isinstance(all_pvs, dict):
+                        for item in all_pvs.get("items", []):
+                            if not isinstance(item, dict):
+                                continue
+                            imeta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+                            ispec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
+                            cref = ispec.get("claimRef", {}) if isinstance(ispec.get("claimRef"), dict) else {}
+                            iname = imeta.get("name", "")
+                            iuid = imeta.get("uid", "")
+                            if (
+                                cref.get("namespace") == probe_ns
+                                and cref.get("name") == "flex-home-probe"
+                                and (not pvc_uid or cref.get("uid") == pvc_uid)
+                                and iname
+                                and iname not in pre_pv_set
+                                and valid_uid(iuid)
+                            ):
+                                pv_name = iname
+                                pv_uid = iuid
+                                break
+                    else:
+                        storage_cleanup_unverified = True
+            except (FlexCiliumError, KeyboardInterrupt):
+                storage_cleanup_unverified = True
+            if pv_name and not pv_uid:
+                storage_cleanup_unverified = True
+
         if ns_uid:
             try:
                 cleanup_ok, cleanup_rem = _cleanup_stage2_probe_namespace(
@@ -3899,11 +4038,35 @@ def _run_live_stage2_probe_namespace(
                     poll_interval=poll_interval,
                 )
                 remaining.extend(cleanup_rem)
+                if pvc_create_attempted and not (pv_name and pv_uid) and not storage_cleanup_unverified:
+                    # Confirm no PV bound concurrently during Namespace deletion.
+                    post_pvs = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"])
+                    if not isinstance(post_pvs, dict):
+                        storage_cleanup_unverified = True
+                    else:
+                        for item in post_pvs.get("items", []):
+                            if not isinstance(item, dict):
+                                continue
+                            imeta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+                            ispec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
+                            cref = ispec.get("claimRef", {}) if isinstance(ispec.get("claimRef"), dict) else {}
+                            if cref.get("namespace") == probe_ns and cref.get("name") == "flex-home-probe":
+                                remaining.append(
+                                    f"pv/{imeta.get('name', 'unknown')}(uid={imeta.get('uid', 'unknown')})"
+                                )
+                                cleanup_ok = False
             except (FlexCiliumError, KeyboardInterrupt):
                 cleanup_ok = False
                 remaining.append(f"namespace/{probe_ns}(uid={ns_uid},run={run})")
                 if pv_name and pv_uid:
                     remaining.append(f"pv/{pv_name}(uid={pv_uid})")
+                elif pvc_create_attempted:
+                    storage_cleanup_unverified = True
+            if storage_cleanup_unverified:
+                cleanup_ok = False
+                remaining.append(
+                    f"pvc/{probe_ns}/flex-home-probe(uid={pvc_uid or 'unknown'},pv={pv_name or 'unverified'})"
+                )
         elif ns_create_attempted:
             # Preserve generated namespace + run identifiers for manual/out-of-band reconciliation.
             cleanup_ok = False
@@ -3918,6 +4081,8 @@ def _run_live_stage2_probe_namespace(
     }
     if ns_uid:
         cleanup_out["probeNamespaceUID"] = ns_uid
+    if pvc_create_attempted:
+        cleanup_out["probePVC"] = {"name": "flex-home-probe", "uid": pvc_uid}
     if pv_name and pv_uid:
         cleanup_out["boundPV"] = {"name": pv_name, "uid": pv_uid}
     elif pv_name:
@@ -4048,16 +4213,25 @@ def _check_mandatory_case_consistency(
     expected_runtime_class,
     expected_site_type=None,
     require_metadata_target=False,
+    expected_management_target="",
+    expected_metadata_target="",
+    expected_cidr_restricted_witness="",
+    expected_cidr_outside_witness="",
 ):
-    """Enforce case-specific subResult, placement, site-control, and observation invariants uniformly."""
+    """Enforce case-specific subResult, placement, site-control, target identity, and observation invariants uniformly."""
     if case_out.get("status") != "passed":
         return None
     if case_id == "default-deny-precedence-cidr-ports":
         sub = case_out.get("subResults", {})
         if sub.get("portSmoke") != "passed" or sub.get("cidrVerify") != "passed":
             return ("not-run", "default-deny-port-or-cidr-subresult-unverified")
-        if not _cidr_observation_passed(case_out.get("cidrObservation"), expected_runtime_class):
+        obs = case_out.get("cidrObservation")
+        if not _cidr_observation_passed(obs, expected_runtime_class):
             return ("not-run", "pool-scoped-cidr-observation-missing-or-mismatched")
+        if expected_cidr_restricted_witness and obs.get("restrictedWitness") != expected_cidr_restricted_witness:
+            return ("not-run", "cidr-restricted-witness-target-mismatch")
+        if expected_cidr_outside_witness and obs.get("outsideWitness") != expected_cidr_outside_witness:
+            return ("not-run", "cidr-outside-witness-target-mismatch")
     elif case_id == "node-host-metadata-management-denials":
         site_controls = case_out.get("siteControls")
         if not isinstance(site_controls, dict):
@@ -4067,14 +4241,28 @@ def _check_mandatory_case_consistency(
             return ("blocked", "invalid-site-controls-site-type")
         if expected_site_type and ctrl_site != expected_site_type:
             return ("blocked", f"site-type-mismatch:{ctrl_site}!={expected_site_type}")
+        recorded_mgmt = site_controls.get("managementTarget")
+        if _parse_ipv4_host_port(recorded_mgmt) is None:
+            return ("not-run", "management-target-identity-unrecorded")
+        if expected_management_target and recorded_mgmt != expected_management_target:
+            return ("not-run", "management-target-mismatch")
         if ctrl_site == "azure":
             if site_controls.get("azureFabric") != "verified":
                 return ("blocked", "azure-fabric-controls-not-verified")
         else:
             if site_controls.get("azureFabric") != "not-applicable":
                 return ("blocked", "non-azure-fabric-control-inconsistent")
-            if require_metadata_target and site_controls.get("metadataTarget") != "verified":
-                return ("blocked", "metadata-target-control-not-verified")
+            if require_metadata_target or expected_metadata_target:
+                if site_controls.get("metadataTarget") != "verified":
+                    return ("blocked", "metadata-target-control-not-verified")
+                recorded_meta = site_controls.get("metadataTargetAddress")
+                if _parse_ipv4_host_port(recorded_meta) is None:
+                    return ("not-run", "metadata-target-identity-unrecorded")
+                if expected_metadata_target and recorded_meta != expected_metadata_target:
+                    return ("not-run", "metadata-target-mismatch")
+            elif site_controls.get("metadataTarget") == "verified":
+                if _parse_ipv4_host_port(site_controls.get("metadataTargetAddress")) is None:
+                    return ("not-run", "metadata-target-identity-unrecorded")
     elif case_id == "large-payload-mtu-wireguard-recovery":
         sub = case_out.get("subResults", {})
         if sub.get("largePayloadTransfer") != "passed" or sub.get("wireguardRecovery") != "passed":
@@ -4366,17 +4554,39 @@ def evaluate_verify_governance(
             # NFS provisioner, Delete reclaim, onDelete=delete, dynamic subDir, and clean PV state passed.
             if not preflight_gate_reason:
                 for inv in (*smoke_invs, *([verify_inv] if verify_inv else [])):
-                    run_out = runner.run_delegated_script(
-                        inv["argv"],
-                        timeout=inv["timeout"],
-                        cleanup_grace=DELEGATED_CLEANUP_GRACE,
-                    )
-                    delegated_receipts[inv["purpose"]] = {
+                    purpose = inv["purpose"]
+                    try:
+                        run_out = runner.run_delegated_script(
+                            inv["argv"],
+                            timeout=inv["timeout"],
+                            cleanup_grace=DELEGATED_CLEANUP_GRACE,
+                        )
+                    except KeyboardInterrupt as child_exc:
+                        if purpose.startswith("network-smoke-"):
+                            child_doc = child_exc.document if isinstance(child_exc, FlexCiliumInterruptedError) else None
+                            if not (isinstance(child_doc, dict) and child_doc.get("cleanupComplete") is True):
+                                all_cleanup_ok = False
+                                ns = child_doc.get("testNamespace") if isinstance(child_doc, dict) else None
+                                item = f"{purpose}:{ns or 'unconfirmed'}"
+                                if item not in remaining_resources:
+                                    remaining_resources.append(item)
+                        raise
+                    delegated_receipts[purpose] = {
                         "returncode": run_out["returncode"],
                         "receipt": run_out["document"],
                         "timedOut": bool(run_out.get("timedOut", False)),
                         "cleanupGraceExhausted": bool(run_out.get("cleanupGraceExhausted", False)),
                     }
+                    # Record each child's cleanup outcome immediately as it arrives so a later
+                    # cancellation never drops an already-reported leftover namespace.
+                    if purpose.startswith("network-smoke-"):
+                        rec = run_out["document"]
+                        if not (isinstance(rec, dict) and rec.get("cleanupComplete") is True):
+                            all_cleanup_ok = False
+                            ns = rec.get("testNamespace") if isinstance(rec, dict) else None
+                            item = f"{purpose}:{ns or 'unconfirmed'}"
+                            if item not in remaining_resources:
+                                remaining_resources.append(item)
 
                 if probe_image is not None:
                     had_active_probes = True
@@ -4405,12 +4615,6 @@ def evaluate_verify_governance(
                         )
                         and tcp_rec.get("testNamespace") != udp_rec.get("testNamespace")
                     )
-                    for purpose, entry in (("network-smoke-tcp", tcp_entry), ("network-smoke-udp", udp_entry)):
-                        rec = entry.get("receipt")
-                        if not (isinstance(rec, dict) and rec.get("cleanupComplete") is True):
-                            all_cleanup_ok = False
-                            ns = rec.get("testNamespace") if isinstance(rec, dict) else None
-                            remaining_resources.append(f"{purpose}:{ns or 'unconfirmed'}")
 
                     probe_cases, probe_cleanup, probe_error = _run_live_stage2_probe_namespace(
                         target,
@@ -4440,7 +4644,7 @@ def evaluate_verify_governance(
                     # Always propagate probeNamespace, run, probeNamespaceUID, boundPV even when probe_error occurred.
                     probe_cleanup_meta = {
                         k: v for k, v in probe_cleanup.items()
-                        if k in ("probeNamespace", "probeNamespaceUID", "run", "boundPV")
+                        if k in ("probeNamespace", "probeNamespaceUID", "run", "probePVC", "boundPV")
                     }
                     if not (probe_cleanup["complete"] and probe_cleanup["verified"]):
                         all_cleanup_ok = False
@@ -4708,6 +4912,10 @@ def evaluate_verify_governance(
             expected_runtime_class=runtime_class,
             expected_site_type=site_type,
             require_metadata_target=bool(metadata_target),
+            expected_management_target=management_target,
+            expected_metadata_target=metadata_target,
+            expected_cidr_restricted_witness=cidr_restricted_witness,
+            expected_cidr_outside_witness=cidr_outside_witness,
         )
         if override is not None:
             case_out["status"], case_out["reason"] = override
@@ -4740,7 +4948,7 @@ def evaluate_verify_governance(
             "verified": verified,
             "remainingResources": remaining,
         }
-        for extra_key in ("probeNamespace", "probeNamespaceUID", "run", "boundPV"):
+        for extra_key in ("probeNamespace", "probeNamespaceUID", "run", "probePVC", "boundPV"):
             if extra_key in raw_cleanup:
                 cleanup_status[extra_key] = copy.deepcopy(raw_cleanup[extra_key])
 
@@ -5139,6 +5347,63 @@ def _validate_ingress_mtls(ingress_mtls):
             seen_secrets.add(secret_key)
 
 
+def _count_platform_control_input_entries(platform):
+    """Count aggregate compiler control input entries per platform (matching sandboxpolicy.validateControlInput)."""
+    topology = platform.get("topology") if isinstance(platform.get("topology"), dict) else {}
+    count = 0
+    for key in ("podCIDRs", "serviceCIDRs", "nodeCIDRs", "managementCIDRs", "metadataCIDRs", "dnsResolverIPs"):
+        values = topology.get(key)
+        if isinstance(values, list):
+            count += len(values)
+    identities = platform.get("identities")
+    if isinstance(identities, list):
+        count += len(identities)
+    grants = platform.get("grants")
+    if isinstance(grants, list):
+        count += len(grants)
+        for grant in grants:
+            if not isinstance(grant, dict):
+                continue
+            rules = grant.get("rules")
+            if isinstance(rules, list):
+                count += len(rules)
+                for rule in rules:
+                    if not isinstance(rule, dict):
+                        continue
+                    for rkey in ("apiGroups", "resources", "resourceNames", "nonResourceURLs", "verbs"):
+                        rvals = rule.get(rkey)
+                        if isinstance(rvals, list):
+                            count += len(rvals)
+    for key in ("dns", "peers"):
+        peers = topology.get(key)
+        if isinstance(peers, list):
+            count += len(peers)
+            for peer in peers:
+                if not isinstance(peer, dict):
+                    continue
+                if isinstance(peer.get("ips"), list):
+                    count += len(peer["ips"])
+                if isinstance(peer.get("podSelector"), dict):
+                    count += len(peer["podSelector"])
+    for key in ("gateway", "ingress", "kubernetesAPI"):
+        dests = topology.get(key)
+        if isinstance(dests, list):
+            count += len(dests)
+            for dest in dests:
+                if not isinstance(dest, dict):
+                    continue
+                peer = dest.get("peer") if isinstance(dest.get("peer"), dict) else {}
+                if isinstance(peer.get("ips"), list):
+                    count += len(peer["ips"])
+                if isinstance(peer.get("podSelector"), dict):
+                    count += len(peer["podSelector"])
+                if isinstance(dest.get("trustedProxyCIDRs"), list):
+                    count += len(dest["trustedProxyCIDRs"])
+                if isinstance(dest.get("ports"), list):
+                    count += len(dest["ports"])
+    return count
+
+
 def _validate_registration_and_platform(
     sandbox_type, registration, platform, runtime_classes, role_names, *, require_unavailable=False
 ):
@@ -5273,6 +5538,9 @@ def _validate_registration_and_platform(
         role_ref = grant.get("roleRef", {})
         if isinstance(role_ref, dict) and isinstance(role_ref.get("name"), str) and role_ref["name"]:
             role_names.add(role_ref["name"])
+
+    if _count_platform_control_input_entries(platform) > MAX_PLATFORM_CONTROL_INPUT_ENTRIES:
+        raise FlexCiliumError("platform-control-input-budget-exceeded")
 
 
 def validate_platform_v2_document(
@@ -5858,10 +6126,24 @@ def evaluate_status(target, snapshot):
         })
 
     cilium_ver = versions.get("cilium", cilium.get("version", ""))
-    cilium_drift = (parse_semver(cilium_ver) != parse_semver(PINNED_VERSION_MATRIX["cilium"]))
+    pinned_cilium_sem = parse_semver(PINNED_VERSION_MATRIX["cilium"])
+    cilium_running_pods = versions.get("ciliumRunningPods")
+    cilium_drifted_pods = []
+    if isinstance(cilium_running_pods, dict):
+        for pod_name, info in sorted(cilium_running_pods.items()):
+            obs_ver = info.get("version", "") if isinstance(info, dict) else ""
+            if parse_semver(obs_ver) != pinned_cilium_sem:
+                cilium_drifted_pods.append({
+                    "pod": pod_name,
+                    "node": info.get("node", "") if isinstance(info, dict) else "",
+                    "observed": obs_ver or "missing",
+                })
+    cilium_drift = (parse_semver(cilium_ver) != pinned_cilium_sem) or len(cilium_drifted_pods) > 0
     if cilium_drift:
         add_finding("versionDrift", "drift", "cilium-version-drift", {
-            "observed": cilium_ver or "missing", "pinned": PINNED_VERSION_MATRIX["cilium"],
+            "observed": cilium_ver or "missing",
+            "pinned": PINNED_VERSION_MATRIX["cilium"],
+            **({"driftedPods": cilium_drifted_pods} if cilium_drifted_pods else {}),
         })
 
     istio = aks.get("istio", {}) if isinstance(aks.get("istio"), dict) else {}
@@ -5879,11 +6161,40 @@ def evaluate_status(target, snapshot):
             "requiredRedirection": PINNED_VERSION_MATRIX["managedIstioRedirection"],
         })
 
+    pinned_csi_sem = parse_semver(PINNED_VERSION_MATRIX["csiDriverNfs"])
     csi_nfs_ver = versions.get("csiDriverNfs", "")
-    csi_drift = (parse_semver(csi_nfs_ver) != parse_semver(PINNED_VERSION_MATRIX["csiDriverNfs"]))
+    csi_ctrl_ver = versions.get("csiDriverNfsController")
+    csi_node_ver = versions.get("csiDriverNfsNode")
+    csi_ctrl_pods = versions.get("csiDriverNfsControllerRunningPods")
+    csi_node_pods = versions.get("csiDriverNfsNodeRunningPods")
+    csi_drifted_components = {}
+    if isinstance(csi_ctrl_ver, str) and parse_semver(csi_ctrl_ver) != pinned_csi_sem:
+        csi_drifted_components["controllerTemplate"] = csi_ctrl_ver or "missing"
+    if isinstance(csi_node_ver, str) and parse_semver(csi_node_ver) != pinned_csi_sem:
+        csi_drifted_components["nodeTemplate"] = csi_node_ver or "missing"
+    csi_drifted_pods = []
+    for role_label, pod_map in (("controller", csi_ctrl_pods), ("node", csi_node_pods)):
+        if isinstance(pod_map, dict):
+            for pod_name, info in sorted(pod_map.items()):
+                obs_ver = info.get("version", "") if isinstance(info, dict) else ""
+                if parse_semver(obs_ver) != pinned_csi_sem:
+                    csi_drifted_pods.append({
+                        "role": role_label,
+                        "pod": pod_name,
+                        "node": info.get("node", "") if isinstance(info, dict) else "",
+                        "observed": obs_ver or "missing",
+                    })
+    csi_drift = (
+        (parse_semver(csi_nfs_ver) != pinned_csi_sem)
+        or bool(csi_drifted_components)
+        or len(csi_drifted_pods) > 0
+    )
     if csi_drift:
         add_finding("versionDrift", "drift", "csi-driver-nfs-version-drift", {
-            "observed": csi_nfs_ver or "missing", "pinned": PINNED_VERSION_MATRIX["csiDriverNfs"],
+            "observed": csi_nfs_ver or "missing",
+            "pinned": PINNED_VERSION_MATRIX["csiDriverNfs"],
+            **(csi_drifted_components),
+            **({"driftedPods": csi_drifted_pods} if csi_drifted_pods else {}),
         })
 
     host_readiness = snapshot.get("flexHostReadiness")
