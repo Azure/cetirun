@@ -7,9 +7,11 @@ import copy
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -39,6 +41,8 @@ EXAMPLE_PROBE_IMAGE = "registry.example.com/cetirun/probe@sha256:" + "a" * 64
 EXAMPLE_ENVOY_IMAGE = "registry.example.com/cetirun/envoy@sha256:" + "b" * 64
 EXAMPLE_INIT_IMAGE = "registry.example.com/cetirun/iptables-nft-init@sha256:" + "c" * 64
 EXAMPLE_OTHER_ENVOY = "registry.example.com/cetirun/envoy@sha256:" + "d" * 64
+EXAMPLE_CIDR_RESTRICTED_WITNESS = "203.0.113.10:8080"
+EXAMPLE_CIDR_OUTSIDE_WITNESS = "198.51.100.20:8080"
 
 
 def target_argv():
@@ -218,8 +222,11 @@ def passing_governance_evidence(
             entry["cidrObservation"] = {
                 "runtimeClassName": runtime_class,
                 "flexNode": "flex-site-a-01",
-                "aksWitnessNode": "aks-system-0",
-                "cidrWitnessReachable": True,
+                "restrictedWitness": EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                "outsideWitness": EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                "nonEndpointVerified": True,
+                "cidrRestrictedWitnessReachable": True,
+                "cidrOutsideWitnessReachable": True,
                 "cidrOutsideAllowed": True,
                 "cidrRestrictedBlocked": True,
                 "cidrDenyOverOverlappingAllow": True,
@@ -1025,6 +1032,7 @@ EXAMPLE_AKS_FQDN = "example-flex-aks.hcp.eastus2.azmk8s.io"
 def _make_healthy_live_runner(
     *,
     smoke_cleanup_complete=True,
+    smoke_omit_runtime_class=False,
     delete_succeeds=True,
     inject_sidecars=True,
     plaintext_rejected=True,
@@ -1035,9 +1043,14 @@ def _make_healthy_live_runner(
     kata_overrides=None,
     kube_server_host=EXAMPLE_AKS_FQDN,
     preflight_rc=0,
+    rc_uid="live-rc-flex-a-uid",
+    sc_uid="live-sc-nfs-a-uid",
     sc_provisioner="nfs.csi.k8s.io",
     sc_reclaim_policy="Delete",
     sc_parameters=None,
+    nfs_controller_default_on_delete="",
+    nfs_controller_args=None,
+    pv_volume_handle_override=None,
     pre_existing_available_pv=False,
     pv_reclaims_on_ns_delete=True,
     ns_create_response_lost=False,
@@ -1053,8 +1066,11 @@ def _make_healthy_live_runner(
     kube_proxy_on_flex=False,
     rc_tolerations=None,
     azure_fabric_reachable=True,
+    policy_cidr_match_mode="",
+    cidr_restricted_reachable=True,
+    cidr_outside_reachable=True,
 ):
-    """Build a scheduling-aware synthetic ExplicitTargetRunner backed by realistic Kubernetes & Azure responses."""
+    """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     created_ns = {}
     created_pods = {}
     created_pvcs = {}
@@ -1173,6 +1189,116 @@ def _make_healthy_live_runner(
                 return node
         return None
 
+    pod_cidr_net = ipaddress.IPv4Network("10.83.0.0/16")
+
+    def _cilium_egress_allowed(ns_name, src_pod_name, dst_ip, dst_port, proto="TCP"):
+        """Evaluate Cilium 1.20.5 egress + egressDeny + K8s NetworkPolicy with CIDR-vs-endpoint identity semantics."""
+        src_pod = created_pods.get((ns_name, src_pod_name))
+        if not src_pod:
+            return False
+        src_labels = src_pod.get("metadata", {}).get("labels", {})
+        dst_addr = ipaddress.IPv4Address(dst_ip)
+        node_ips = {
+            addr["address"]
+            for node in _cluster_nodes()
+            for addr in node.get("status", {}).get("addresses", [])
+            if addr.get("address")
+        }
+        pod_by_ip = {
+            p.get("status", {}).get("podIP"): p
+            for (p_ns, _), p in created_pods.items()
+            if p_ns == ns_name and p.get("status", {}).get("podIP")
+        }
+        dst_pod = pod_by_ip.get(dst_ip)
+        dst_is_pod = dst_pod is not None or dst_addr in pod_cidr_net
+        dst_is_node = dst_ip in node_ips
+
+        def _selector_matches(selector, labels):
+            if not selector:
+                return True
+            ml = selector.get("matchLabels", {})
+            return all(labels.get(k) == v for k, v in ml.items())
+
+        def _cidr_matches(cidrs):
+            # Cilium 1.20.5 excludes Pod identities from CIDR selectors unless policyCIDRMatchMode == "pods",
+            # and excludes Node identities unless policyCIDRMatchMode == "nodes".
+            if dst_is_pod and policy_cidr_match_mode != "pods":
+                return False
+            if dst_is_node and policy_cidr_match_mode != "nodes":
+                return False
+            for cidr in cidrs or []:
+                if dst_addr in ipaddress.IPv4Network(cidr, strict=False):
+                    return True
+            return False
+
+        def _ports_match(to_ports):
+            if not to_ports:
+                return True
+            for rule in to_ports:
+                for p in rule.get("ports", []):
+                    if str(p.get("port")) == str(dst_port) and str(p.get("protocol", "TCP")).upper() == proto.upper():
+                        return True
+            return False
+
+        def _endpoints_match(to_endpoints):
+            for ep in to_endpoints or []:
+                ml = ep.get("matchLabels", {})
+                if ml.get("k8s:io.kubernetes.pod.namespace") == "kube-system" and ml.get("k8s-app") == "kube-dns":
+                    if dst_ip == "10.84.0.10":
+                        return True
+                elif dst_pod is not None:
+                    d_labels = dst_pod.get("metadata", {}).get("labels", {})
+                    if all(d_labels.get(k) == v for k, v in ml.items()):
+                        return True
+            return False
+
+        def _entities_match(to_entities):
+            for ent in to_entities or []:
+                if ent in ("host", "remote-node") and dst_is_node:
+                    return True
+                if ent == "all":
+                    return True
+                if ent == "world" and not dst_is_pod and not dst_is_node:
+                    return True
+            return False
+
+        selecting_cnps = [
+            cnp for (c_ns, _), cnp in created_cnps.items()
+            if c_ns == ns_name and _selector_matches(cnp.get("spec", {}).get("endpointSelector"), src_labels)
+        ]
+        selecting_nps = [
+            np for (n_ns, _), np in created_nps.items()
+            if n_ns == ns_name
+            and "Egress" in (np.get("spec", {}).get("policyTypes") or [])
+            and _selector_matches(np.get("spec", {}).get("podSelector"), src_labels)
+        ]
+        if not selecting_cnps and not selecting_nps:
+            return True
+
+        # 1. Explicit egressDeny in CiliumNetworkPolicy takes precedence over all allow rules (CNP and K8s NP).
+        for cnp in selecting_cnps:
+            for deny_rule in cnp.get("spec", {}).get("egressDeny", []) or []:
+                if not _ports_match(deny_rule.get("toPorts")):
+                    continue
+                if _entities_match(deny_rule.get("toEntities")) or _cidr_matches(deny_rule.get("toCIDR")) or _endpoints_match(deny_rule.get("toEndpoints")):
+                    return False
+
+        # 2. Allow rules in CiliumNetworkPolicy.
+        for cnp in selecting_cnps:
+            for allow_rule in cnp.get("spec", {}).get("egress", []) or []:
+                if not _ports_match(allow_rule.get("toPorts")):
+                    continue
+                if _endpoints_match(allow_rule.get("toEndpoints")) or _cidr_matches(allow_rule.get("toCIDR")) or _entities_match(allow_rule.get("toEntities")):
+                    return True
+
+        # 3. Allow rules in Kubernetes NetworkPolicy (e.g. egress: [{}] allows all destinations).
+        for np in selecting_nps:
+            for allow_rule in np.get("spec", {}).get("egress", []) or []:
+                if allow_rule == {}:
+                    return True
+
+        return False
+
     def fake_run(cmd, *, input=None, timeout=None, **_kwargs):
         exe = cmd[0]
         if exe == "az":
@@ -1256,20 +1382,48 @@ def _make_healthy_live_runner(
                     obj = copy.deepcopy(manifest)
                     pvc_uid = f"pvc-uid-{name}"
                     pv_name = f"pv-{name}"
+                    pvc_ns = manifest["metadata"]["namespace"]
                     obj["metadata"]["uid"] = pvc_uid
                     obj["spec"]["volumeName"] = pv_name
                     obj["status"] = {"phase": "Bound"}
-                    created_pvcs[(manifest["metadata"]["namespace"], name)] = obj
-                    pv_attrs = {"onDelete": "delete"}
-                    if isinstance(sc_parameters, dict):
-                        for pk, pv_val in sc_parameters.items():
-                            if isinstance(pv_val, str):
-                                pv_val = (
-                                    pv_val.replace("${pv.metadata.name}", pv_name)
-                                    .replace("${pvc.metadata.uid}", pvc_uid)
-                                    .replace("${pvc.metadata.namespace}", manifest["metadata"]["namespace"])
-                                )
-                            pv_attrs[pk] = pv_val
+                    created_pvcs[(pvc_ns, name)] = obj
+                    # Match csi-driver-nfs v4.11.0 newNFSVolume() + getVolumeIDFromNfsVol() exactly:
+                    # only ${pvc.metadata.name}, ${pvc.metadata.namespace}, and ${pv.metadata.name}
+                    # are substituted (NOT ${pvc.metadata.uid}!). Effective onDelete falls back to
+                    # controller defaultOnDeletePolicy and is encoded in volumeHandle segment 5 only
+                    # when 'retain' or 'archive'.
+                    raw_params = copy.deepcopy(sc_parameters) if isinstance(sc_parameters, dict) else {}
+                    raw_subdir = ""
+                    raw_on_delete = ""
+                    for pk, pv_val in raw_params.items():
+                        if isinstance(pk, str) and pk.lower() == "subdir":
+                            raw_subdir = str(pv_val)
+                        elif isinstance(pk, str) and pk.lower() == "ondelete":
+                            raw_on_delete = str(pv_val)
+                    if not raw_subdir:
+                        resolved_subdir = pv_name
+                        vol_uuid = ""
+                    else:
+                        resolved_subdir = (
+                            raw_subdir
+                            .replace("${pvc.metadata.name}", name)
+                            .replace("${pvc.metadata.namespace}", pvc_ns)
+                            .replace("${pv.metadata.name}", pv_name)
+                        )
+                        vol_uuid = pv_name
+                    effective_on_delete = raw_on_delete or nfs_controller_default_on_delete
+                    handle_on_delete = (
+                        effective_on_delete
+                        if effective_on_delete.lower() in ("retain", "archive")
+                        else ""
+                    )
+                    volume_handle = (
+                        pv_volume_handle_override
+                        if pv_volume_handle_override is not None
+                        else f"nfs.example.internal#exports/flex-a#{resolved_subdir}#{vol_uuid}#{handle_on_delete}"
+                    )
+                    pv_attrs = dict(raw_params)
+                    pv_attrs["subDir"] = resolved_subdir
                     created_pvs[pv_name] = {
                         "metadata": {
                             "name": pv_name,
@@ -1278,9 +1432,9 @@ def _make_healthy_live_runner(
                         },
                         "spec": {
                             "storageClassName": manifest["spec"]["storageClassName"],
-                            "claimRef": {"namespace": manifest["metadata"]["namespace"], "name": name, "uid": pvc_uid},
+                            "claimRef": {"namespace": pvc_ns, "name": name, "uid": pvc_uid},
                             "persistentVolumeReclaimPolicy": sc_reclaim_policy,
-                            "csi": {"driver": sc_provisioner, "volumeHandle": f"nfs#{pv_name}", "volumeAttributes": pv_attrs},
+                            "csi": {"driver": sc_provisioner, "volumeHandle": volume_handle, "volumeAttributes": pv_attrs},
                         },
                         "status": {"phase": "Bound"},
                     }
@@ -1362,7 +1516,6 @@ def _make_healthy_live_runner(
                     out = {
                         "plaintextRejected": bool(plaintext_rejected and is_strict),
                         "crossTunnelDeniedBlocked": denied_ok,
-                        "cidrWitnessReachable": True,
                         "nonCoreDnsUdpReachable": True,
                         "nonCoreDnsTcpReachable": True,
                         "localHostWitnessReachable": True,
@@ -1372,37 +1525,79 @@ def _make_healthy_live_runner(
                         "metadataTargetWitnessReachable": True,
                         "managementWitnessReachable": True,
                     }
+                    cr_match = re.search(r"cidr_restricted_host='([^']+)'", script_src)
+                    co_match = re.search(r"cidr_outside_host='([^']+)'", script_src)
+                    if cr_match and cr_match.group(1):
+                        out["cidrRestrictedWitnessReachable"] = bool(cidr_restricted_reachable)
+                    if co_match and co_match.group(1):
+                        out["cidrOutsideWitnessReachable"] = bool(cidr_outside_reachable)
                     if control_overrides:
                         out.update(control_overrides)
                     return completed(json.dumps(out))
                 if pod_name == "egress-governed-probe":
+                    cr_h_m = re.search(r"cidr_restricted_host='([^']*)'", script_src)
+                    cr_p_m = re.search(r"cidr_restricted_port=(\d+)", script_src)
+                    co_h_m = re.search(r"cidr_outside_host='([^']*)'", script_src)
+                    co_p_m = re.search(r"cidr_outside_port=(\d+)", script_src)
+                    cr_h = cr_h_m.group(1) if cr_h_m else ""
+                    cr_p = int(cr_p_m.group(1)) if cr_p_m else 0
+                    co_h = co_h_m.group(1) if co_h_m else ""
+                    co_p = int(co_p_m.group(1)) if co_p_m else 0
                     if "outsideAllowed" in script_src:
-                        has_np = (ns_name, "egress-governed-overlapping-allow") in created_nps
-                        out = {"outsideAllowed": has_np, "restrictedBlocked": has_np}
+                        out = {
+                            "outsideAllowed": (
+                                bool(cidr_outside_reachable)
+                                and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
+                            ) if co_h and co_p else False,
+                            "restrictedBlocked": (
+                                not (
+                                    bool(cidr_restricted_reachable)
+                                    and _cilium_egress_allowed(ns_name, pod_name, cr_h, cr_p, "TCP")
+                                )
+                            ) if cr_h and cr_p else False,
+                        }
                         if cidr_overlap_overrides:
                             out.update(cidr_overlap_overrides)
                         return completed(json.dumps(out))
-                    egress_cnp = created_cnps.get((ns_name, "egress-governed-probe-policy"), {})
-                    has_policy = bool(egress_cnp.get("spec", {}).get("egressDeny"))
                     targets_plain = "10.83.1.11" in script_src
                     targets_strict = "10.83.1.10" in script_src
-                    witness_ok = targets_plain and not targets_strict
+                    plain_allowed = targets_plain and not targets_strict and _cilium_egress_allowed(
+                        ns_name, pod_name, "10.83.1.11", 8080, "TCP"
+                    )
+                    mgmt_h_m = re.search(r"mgmt_host='([^']*)'", script_src)
+                    mgmt_p_m = re.search(r"mgmt_port=(\d+)", script_src)
+                    meta_h_m = re.search(r"meta_host='([^']*)'", script_src)
+                    meta_p_m = re.search(r"meta_port=(\d+)", script_src)
+                    mgmt_h = mgmt_h_m.group(1) if mgmt_h_m else ""
+                    mgmt_p = int(mgmt_p_m.group(1)) if mgmt_p_m else 0
+                    meta_h = meta_h_m.group(1) if meta_h_m else ""
+                    meta_p = int(meta_p_m.group(1)) if meta_p_m else 0
                     out = {
-                        "governedWitnessReachable": witness_ok,
-                        "crossTunnelAllowed": witness_ok,
-                        "cidrOutsideAllowed": witness_ok,
-                        "cidrRestrictedBlocked": has_policy,
-                        "coreDnsUdpResolved": True,
-                        "coreDnsTcpResolved": True,
-                        "nonCoreDnsUdpBlocked": has_policy,
-                        "nonCoreDnsTcpBlocked": has_policy,
-                        "localHostBlocked": has_policy,
-                        "remoteNodeBlocked": has_policy,
-                        "imdsBlocked": has_policy,
-                        "wireserverBlocked": has_policy,
-                        "metadataTargetBlocked": has_policy,
-                        "managementBlocked": has_policy,
+                        "governedWitnessReachable": plain_allowed,
+                        "crossTunnelAllowed": plain_allowed,
+                        "coreDnsUdpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", 53, "UDP"),
+                        "coreDnsTcpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", 53, "TCP"),
+                        "nonCoreDnsUdpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", 53, "UDP"),
+                        "nonCoreDnsTcpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", 53, "TCP"),
+                        "localHostBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.82.1.11", 10250, "TCP"),
+                        "remoteNodeBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.81.1.4", 10250, "TCP"),
+                        "imdsBlocked": not _cilium_egress_allowed(ns_name, pod_name, "169.254.169.254", 80, "TCP"),
+                        "wireserverBlocked": not _cilium_egress_allowed(ns_name, pod_name, "168.63.129.16", 80, "TCP"),
                     }
+                    if co_h and co_p:
+                        out["cidrOutsideAllowed"] = (
+                            bool(cidr_outside_reachable)
+                            and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
+                        )
+                    if cr_h and cr_p:
+                        out["cidrRestrictedBlocked"] = not (
+                            bool(cidr_restricted_reachable)
+                            and _cilium_egress_allowed(ns_name, pod_name, cr_h, cr_p, "TCP")
+                        )
+                    if meta_h and meta_p:
+                        out["metadataTargetBlocked"] = not _cilium_egress_allowed(ns_name, pod_name, meta_h, meta_p, "TCP")
+                    if mgmt_h and mgmt_p:
+                        out["managementBlocked"] = not _cilium_egress_allowed(ns_name, pod_name, mgmt_h, mgmt_p, "TCP")
                     if governed_overrides:
                         out.update(governed_overrides)
                     return completed(json.dumps(out))
@@ -1515,13 +1710,13 @@ def _make_healthy_live_runner(
                 if "runtimeclass" in cmd:
                     rc_name = cmd[cmd.index("runtimeclass") + 1]
                     return completed(json.dumps({
-                        "metadata": {"name": rc_name, "uid": "live-rc-flex-a-uid"},
+                        "metadata": {"name": rc_name, "uid": rc_uid},
                         "handler": "runc",
                     }))
                 if "storageclass" in cmd:
                     sc_name = cmd[cmd.index("storageclass") + 1]
                     sc_doc = {
-                        "metadata": {"name": sc_name, "uid": "live-sc-nfs-a-uid"},
+                        "metadata": {"name": sc_name, "uid": sc_uid},
                         "provisioner": sc_provisioner,
                         "reclaimPolicy": sc_reclaim_policy,
                     }
@@ -1531,9 +1726,25 @@ def _make_healthy_live_runner(
                 if "pods" in cmd and "app=csi-nfs-controller" in cmd:
                     ctrl_items = []
                     if csi_controller_on_system:
+                        ctrl_args = (
+                            list(nfs_controller_args)
+                            if nfs_controller_args is not None
+                            else (
+                                [f"--default-ondelete-policy={nfs_controller_default_on_delete}"]
+                                if nfs_controller_default_on_delete
+                                else ["--v=5"]
+                            )
+                        )
                         ctrl_items.append({
                             "metadata": {"name": "csi-nfs-controller-0"},
-                            "spec": {"nodeName": "aks-system-0"},
+                            "spec": {
+                                "nodeName": "aks-system-0",
+                                "containers": [{
+                                    "name": "nfs",
+                                    "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                                    "args": ctrl_args,
+                                }],
+                            },
                             "status": {"conditions": [{"type": "Ready", "status": "True"}]},
                         })
                     return completed(json.dumps({"items": ctrl_items}))
@@ -1644,17 +1855,19 @@ def _make_healthy_live_runner(
                 recorded_smoke_cmds.append(list(cmd))
                 proto = cmd[cmd.index("--network-protocol") + 1]
                 rc_val = cmd[cmd.index("--runtime-class") + 1]
-                return completed(json.dumps({
+                smoke_doc = {
                     "version": "v1",
                     "mode": "network-smoke",
                     "status": "completed",
                     "qualifiesExecution": False,
                     "networkProtocol": proto,
-                    "runtimeClass": rc_val,
                     "testNamespace": f"cetirun-sandbox-probe-{proto.lower()}",
                     "cleanupComplete": smoke_cleanup_complete,
                     "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
-                }))
+                }
+                if not smoke_omit_runtime_class:
+                    smoke_doc["runtimeClass"] = rc_val
+                return completed(json.dumps(smoke_doc))
         if len(cmd) >= 4 and str(cmd[2]).endswith("native-network-check.py"):
             recorded_timeouts.append(("verify", timeout))
             return completed(json.dumps({
@@ -1668,7 +1881,9 @@ def _make_healthy_live_runner(
     runner = flex.ExplicitTargetRunner(subprocess_run=fake_run)
     runner._test_allocations = allocations
     runner._test_created_pods = created_pods
+    runner._test_created_pvs = created_pvs
     runner._test_smoke_cmds = recorded_smoke_cmds
+    runner._test_cilium_egress_allowed = _cilium_egress_allowed
     return runner, recorded_timeouts, deleted_namespaces
 
 
@@ -1715,6 +1930,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         recovery_ev = {
             "clusterUID": EXAMPLE_CLUSTER_UID,
             "runtimeClassName": "flex-site-a",
+            "runtimeClassUID": "live-rc-flex-a-uid",
             "interruptionObserved": True,
             "recovered": True,
             "encryptedVerified": True,
@@ -1722,7 +1938,9 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         isolation_ev = {
             "clusterUID": EXAMPLE_CLUSTER_UID,
             "runtimeClassName": "flex-site-a",
+            "runtimeClassUID": "live-rc-flex-a-uid",
             "storageClassName": "flex-nfs-site-a",
+            "storageClassUID": "live-sc-nfs-a-uid",
             "crossPoolDenied": True,
             "otherPoolWitnessReachable": True,
         }
@@ -1734,6 +1952,8 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
             probe_image=EXAMPLE_PROBE_IMAGE,
             kata_pool_present=True,
             management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
             recovery_evidence=recovery_ev,
             isolation_evidence=isolation_ev,
             runner=runner,
@@ -1759,7 +1979,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
                 self.assertIs(app_container["securityContext"]["allowPrivilegeEscalation"], False)
                 self.assertIs(app_container["securityContext"]["readOnlyRootFilesystem"], True)
                 self.assertEqual(app_container["securityContext"]["capabilities"], {"drop": ["ALL"]})
-                if pod_name in ("aks-witness", "aks-plain-witness", "aks-cidr-witness", "non-coredns-dns"):
+                if pod_name in ("aks-witness", "aks-plain-witness", "non-coredns-dns"):
                     self.assertEqual(pod_obj["spec"]["nodeName"], "aks-system-0")
                     self.assertEqual(pod_obj["spec"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
                     self.assertTrue(any(t["key"] == "CriticalAddonsOnly" for t in pod_obj["spec"]["tolerations"]))
@@ -1782,9 +2002,10 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertFalse(draft["pools"]["flex-site-a"]["registration"]["Capabilities"]["skillsStorage"])
         self.assertTrue(draft["pools"]["flex-site-a"]["registration"]["Capabilities"]["authenticatedIngress"])
 
-        # Without optional external observations (--management-target, --recovery-evidence-file,
-        # --isolation-evidence-file), those unverified parts stay honestly not-run while container-only
-        # pool-scoped CIDR + port enforcement STILL passes without Kata Agents!
+        # Without optional external observations (--cidr-restricted-witness/--cidr-outside-witness,
+        # --management-target, --recovery-evidence-file, --isolation-evidence-file), those unverified
+        # parts stay honestly not-run while container-only pool-scoped non-endpoint CIDR + port
+        # enforcement passes once non-endpoint witnesses are provided (without requiring Kata Agents).
         runner2, _, _ = _make_healthy_live_runner()
         result_partial = flex.evaluate_verify_governance(
             valid_target(),
@@ -1793,6 +2014,8 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
             storage_class="flex-nfs-site-a",
             probe_image=EXAMPLE_PROBE_IMAGE,
             kata_pool_present=False,
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
             runner=runner2,
             poll_interval=0.0,
         )
@@ -2374,6 +2597,7 @@ class Round3ReviewHardeningTests(unittest.TestCase):
             recovery_evidence={
                 "clusterUID": EXAMPLE_CLUSTER_UID,
                 "runtimeClassName": "flex-site-a",
+                "runtimeClassUID": "live-rc-flex-a-uid",
                 "interruptionObserved": True,
                 "recovered": True,
                 "encryptedVerified": True,
@@ -2381,7 +2605,9 @@ class Round3ReviewHardeningTests(unittest.TestCase):
             isolation_evidence={
                 "clusterUID": EXAMPLE_CLUSTER_UID,
                 "runtimeClassName": "flex-site-a",
+                "runtimeClassUID": "live-rc-flex-a-uid",
                 "storageClassName": "flex-nfs-site-a",
+                "storageClassUID": "live-sc-nfs-a-uid",
                 "crossPoolDenied": True,
                 "otherPoolWitnessReachable": True,
             },
@@ -2923,6 +3149,413 @@ class Round4ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(scheduled["status"]["phase"], "Running")
         self.assertEqual(scheduled["spec"]["nodeName"], "aks-system-0")
         self.assertFalse(any(t.get("key") == "cetirun.microsoft.com/flex" for t in scheduled["spec"]["tolerations"]))
+
+
+class Round5ReviewHardeningTests(unittest.TestCase):
+    def test_cilium_cidr_vs_endpoint_semantics_and_non_endpoint_witness_validation(self):
+        # 1. Synthetic runner enforces Cilium 1.20.5 CIDR-vs-endpoint identity semantics:
+        #    without policyCIDRMatchMode=pods, egressDeny.toCIDR does NOT match a Pod IP,
+        #    so an overlapping K8s NetworkPolicy allow-all permits that Pod IP while still
+        #    denying a non-endpoint CIDR witness IP.
+        runner_sim, _, _ = _make_healthy_live_runner()
+        ns = "cetirun-flex-verify-cidrsim"
+        runner_sim.probe_create_json(valid_target(), {
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": ns, "labels": {flex.STAGE2_RUN_LABEL: "run-sim"}},
+        })
+        runner_sim.probe_create_json(
+            valid_target(),
+            flex._stage2_probe_pod_manifest(
+                ns, "run-sim", "aks-plain-witness", "aks-plain-witness",
+                EXAMPLE_PROBE_IMAGE, ["python3", "-c", "pass"], aks_system_pool=True,
+            ),
+        )
+        runner_sim.probe_create_json(
+            valid_target(),
+            flex._stage2_probe_pod_manifest(
+                ns, "run-sim", "egress-governed-probe", "egress-governed-probe",
+                EXAMPLE_PROBE_IMAGE, ["python3", "-c", "pass"], runtime_class="flex-site-a",
+            ),
+        )
+        runner_sim.probe_create_json(valid_target(), {
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": {"name": "deny-pod-and-external", "namespace": ns},
+            "spec": {
+                "endpointSelector": {"matchLabels": {flex.STAGE2_RUN_LABEL: "run-sim", "role": "egress-governed-probe"}},
+                "egress": [{"toCIDR": ["198.51.100.20/32", "203.0.113.10/32"]}],
+                "egressDeny": [{"toCIDR": ["10.83.1.11/32", "203.0.113.10/32"]}],
+            },
+        })
+        runner_sim.probe_create_json(valid_target(), {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "allow-all", "namespace": ns},
+            "spec": {
+                "podSelector": {"matchLabels": {flex.STAGE2_RUN_LABEL: "run-sim", "role": "egress-governed-probe"}},
+                "policyTypes": ["Egress"],
+                "egress": [{}],
+            },
+        })
+        # Pod IP 10.83.1.11 is NOT matched by egressDeny.toCIDR -> K8s allow-all permits it!
+        self.assertTrue(runner_sim._test_cilium_egress_allowed(ns, "egress-governed-probe", "10.83.1.11", 8080, "TCP"))
+        # Non-endpoint restricted CIDR 203.0.113.10 IS matched by egressDeny.toCIDR -> denied despite K8s allow-all!
+        self.assertFalse(runner_sim._test_cilium_egress_allowed(ns, "egress-governed-probe", "203.0.113.10", 8080, "TCP"))
+        # Non-endpoint outside CIDR 198.51.100.20 IS allowed!
+        self.assertTrue(runner_sim._test_cilium_egress_allowed(ns, "egress-governed-probe", "198.51.100.20", 8080, "TCP"))
+
+        # 2. Cluster Pod IP, Node IP, Service IP, identical IPs, and half-pair are rejected before allocation.
+        for label, cr, co, expected_err in (
+            ("pod-cidr-ip", "10.83.1.12:8080", EXAMPLE_CIDR_OUTSIDE_WITNESS, "cidr-witness-must-be-non-endpoint-ip"),
+            ("node-ip", "10.81.1.4:8080", EXAMPLE_CIDR_OUTSIDE_WITNESS, "cidr-witness-must-be-non-endpoint-ip"),
+            ("service-cidr-ip", EXAMPLE_CIDR_RESTRICTED_WITNESS, "10.84.0.10:53", "cidr-witness-must-be-non-endpoint-ip"),
+            ("same-ip", "203.0.113.10:8080", "203.0.113.10:8081", "distinct-cidr-witness-ips-required"),
+            ("half-pair", EXAMPLE_CIDR_RESTRICTED_WITNESS, "", "cidr-witness-pair-required"),
+        ):
+            with self.subTest(case=label):
+                runner_bad, _, _ = _make_healthy_live_runner()
+                with self.assertRaisesRegex(flex.FlexCiliumError, expected_err):
+                    flex.evaluate_verify_governance(
+                        valid_target(),
+                        runtime_class="flex-site-a",
+                        runtime_handler="runc",
+                        storage_class="flex-nfs-site-a",
+                        probe_image=EXAMPLE_PROBE_IMAGE,
+                        kata_pool_present=False,
+                        cidr_restricted_witness=cr,
+                        cidr_outside_witness=co,
+                        runner=runner_bad,
+                        poll_interval=0.0,
+                    )
+                self.assertEqual(runner_bad._test_allocations, [])
+
+        # 3. Omitting CIDR witnesses leaves default-deny-precedence-cidr-ports honestly not-run (never passed).
+        runner_none, _, _ = _make_healthy_live_runner()
+        res_none = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_none,
+            poll_interval=0.0,
+        )
+        case_none = res_none["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]
+        self.assertEqual(case_none["status"], "not-run", case_none)
+        self.assertEqual(case_none["reason"], "cidr-witnesses-not-provided")
+        self.assertEqual(case_none["subResults"], {"portSmoke": "passed", "cidrVerify": "not-run"})
+
+        # 4. Unreachable restricted or outside non-endpoint witness blocks (never counts unreachable as denial).
+        for label, kwargs in (
+            ("restricted-unreachable", {"cidr_restricted_reachable": False}),
+            ("outside-unreachable", {"cidr_outside_reachable": False}),
+        ):
+            with self.subTest(case=label):
+                runner_unreach, _, _ = _make_healthy_live_runner(**kwargs)
+                res_unreach = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    runner=runner_unreach,
+                    poll_interval=0.0,
+                )
+                case_u = res_unreach["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]
+                self.assertEqual(case_u["status"], "blocked", case_u)
+                self.assertEqual(case_u["reason"], "pool-scoped-cidr-witness-unreachable")
+
+    def test_nfs_controller_default_ondelete_volume_handle_and_v411_subdir_placeholders(self):
+        # 1. Omitted StorageClass onDelete with controller default retain/archive (or explicit SC onDelete=delete
+        #    while controller default is retain, because csi-driver-nfs v4.11.0 DeleteVolume falls back to
+        #    defaultOnDeletePolicy when volumeHandle segment 5 is empty) must fail BEFORE allocating PVC/Pods.
+        for label, kwargs, expected_err in (
+            (
+                "omitted-sc-controller-retain",
+                {"nfs_controller_default_on_delete": "retain"},
+                "storageclass-nfs-controller-default-ondelete-must-be-delete:retain",
+            ),
+            (
+                "omitted-sc-controller-archive-spaced-flag",
+                {"nfs_controller_args": ["-default-ondelete-policy", "archive"]},
+                "storageclass-nfs-controller-default-ondelete-must-be-delete:archive",
+            ),
+            (
+                "explicit-sc-delete-but-controller-retain",
+                {"sc_parameters": {"onDelete": "delete"}, "nfs_controller_default_on_delete": "retain"},
+                "storageclass-nfs-controller-default-ondelete-must-be-delete:retain",
+            ),
+            (
+                "controller-unavailable",
+                {"csi_controller_on_system": False},
+                "storageclass-nfs-effective-ondelete-unverified:nfs-controller-pods-unavailable",
+            ),
+            (
+                "unsupported-pvc-uid-placeholder",
+                {"sc_parameters": {"subDir": "${pvc.metadata.uid}"}},
+                "storageclass-unsupported-nfs-subdir-placeholder",
+            ),
+            (
+                "unsupported-pvc-uid-with-prefix",
+                {"sc_parameters": {"subDir": "pool-a/${pvc.metadata.uid}"}},
+                "storageclass-unsupported-nfs-subdir-placeholder",
+            ),
+            (
+                "pvc-name-only-not-cross-namespace-unique",
+                {"sc_parameters": {"subDir": "${pvc.metadata.name}"}},
+                "storageclass-fixed-subdir-forbids-probe-isolation",
+            ),
+        ):
+            with self.subTest(case=label):
+                runner, _, _ = _make_healthy_live_runner(**kwargs)
+                res = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res["status"], "failed", res)
+                self.assertEqual(runner._test_allocations, [])
+                self.assertTrue(
+                    any(expected_err in f for f in res["delegatedReceiptFailures"]),
+                    res["delegatedReceiptFailures"],
+                )
+
+        # 2. Fake provisioner matches csi-driver-nfs v4.11.0: ${pvc.metadata.uid} stays literal (NOT substituted).
+        runner_lit, _, _ = _make_healthy_live_runner(sc_parameters={"subDir": "${pvc.metadata.uid}"})
+        runner_lit.probe_create_json(valid_target(), {
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "flex-home-probe", "namespace": "cetirun-flex-verify-lit"},
+            "spec": {"storageClassName": "flex-nfs-site-a"},
+        })
+        pv_lit = runner_lit._test_created_pvs["pv-flex-home-probe"]
+        self.assertIn("#${pvc.metadata.uid}#", pv_lit["spec"]["csi"]["volumeHandle"])
+
+        # 3. Supported unique subDir (${pvc.metadata.namespace}/${pvc.metadata.name}) succeeds.
+        runner_ok, _, _ = _make_healthy_live_runner(
+            sc_parameters={"subDir": "${pvc.metadata.namespace}/${pvc.metadata.name}", "onDelete": "delete"}
+        )
+        res_ok = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_ok,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_ok["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["subResults"]["provisioning"], "passed")
+
+        # 4. Post-bind PV volumeHandle encoding #retain or #archive fails closed even when volumeAttributes has no onDelete.
+        for bad_handle in (
+            "nfs.example.internal#exports/flex-a#pv-flex-home-probe##retain",
+            "nfs.example.internal#exports/flex-a#pv-flex-home-probe##archive",
+        ):
+            with self.subTest(volume_handle=bad_handle):
+                runner_vh, _, _ = _make_healthy_live_runner(pv_volume_handle_override=bad_handle)
+                res_vh = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_vh,
+                    poll_interval=0.0,
+                )
+                self.assertNotEqual(res_vh["status"], "passed")
+                self.assertFalse(res_vh["cleanup"]["verified"])
+                self.assertTrue(
+                    any("probe-pv-not-fresh-isolated-dynamic-nfs-volume" in r for r in res_vh["cleanup"]["remainingResources"]),
+                    res_vh["cleanup"]["remainingResources"],
+                )
+
+    def test_supplemental_evidence_requires_live_uids_and_rejects_replaced_runtime_or_storage_class(self):
+        # 1. Missing runtimeClassUID on recovery, isolation, or optional evidence must be rejected.
+        runner, _, _ = _make_healthy_live_runner()
+        with self.assertRaisesRegex(flex.FlexCiliumError, "supplemental-evidence-missing-runtimeclass-uid:recovery"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                recovery_evidence={
+                    "clusterUID": EXAMPLE_CLUSTER_UID,
+                    "runtimeClassName": "flex-site-a",
+                    "interruptionObserved": True,
+                    "recovered": True,
+                    "encryptedVerified": True,
+                },
+                runner=runner,
+                poll_interval=0.0,
+            )
+
+        # 2. Missing storageClassUID on isolation or optional homeAccessModes must be rejected.
+        with self.assertRaisesRegex(flex.FlexCiliumError, "supplemental-evidence-missing-storageclass-uid:isolation"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                isolation_evidence={
+                    "clusterUID": EXAMPLE_CLUSTER_UID,
+                    "runtimeClassName": "flex-site-a",
+                    "runtimeClassUID": "live-rc-flex-a-uid",
+                    "storageClassName": "flex-nfs-site-a",
+                    "crossPoolDenied": True,
+                    "otherPoolWitnessReachable": True,
+                },
+                runner=runner,
+                poll_interval=0.0,
+            )
+
+        with self.assertRaisesRegex(flex.FlexCiliumError, "supplemental-evidence-missing-storageclass-uid:optional"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                optional_evidence={
+                    "testedTarget": {
+                        "clusterUID": EXAMPLE_CLUSTER_UID,
+                        "runtimeClassName": "flex-site-a",
+                        "runtimeClassUID": "live-rc-flex-a-uid",
+                        "storageClassName": "flex-nfs-site-a",
+                    },
+                    "optionalCapabilities": {
+                        "homeAccessModes": {
+                            "status": "passed",
+                            "witnessReachable": True,
+                            "testedAccessModes": ["ReadWriteOncePod", "ReadWriteOnce"],
+                        },
+                    },
+                },
+                runner=runner,
+                poll_interval=0.0,
+            )
+
+        # 3. After RuntimeClass replacement (same name, new live UID), stale recovery observation is rejected.
+        runner_rc_replaced, _, _ = _make_healthy_live_runner(rc_uid="live-rc-flex-a-uid-replaced")
+        with self.assertRaisesRegex(flex.FlexCiliumError, "supplemental-evidence-runtimeclass-uid-mismatch:recovery"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                recovery_evidence={
+                    "clusterUID": EXAMPLE_CLUSTER_UID,
+                    "runtimeClassName": "flex-site-a",
+                    "runtimeClassUID": "live-rc-flex-a-uid",
+                    "interruptionObserved": True,
+                    "recovered": True,
+                    "encryptedVerified": True,
+                },
+                runner=runner_rc_replaced,
+                poll_interval=0.0,
+            )
+
+        # 4. After StorageClass replacement (same name, new live UID), stale homeAccessModes observation
+        #    cannot enable ReadWriteOncePod on the untested replacement StorageClass.
+        runner_sc_replaced, _, _ = _make_healthy_live_runner(sc_uid="live-sc-nfs-a-uid-replaced")
+        with self.assertRaisesRegex(flex.FlexCiliumError, "supplemental-evidence-storageclass-uid-mismatch:optional"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                optional_evidence={
+                    "testedTarget": {
+                        "clusterUID": EXAMPLE_CLUSTER_UID,
+                        "runtimeClassName": "flex-site-a",
+                        "runtimeClassUID": "live-rc-flex-a-uid",
+                        "storageClassName": "flex-nfs-site-a",
+                        "storageClassUID": "live-sc-nfs-a-uid",
+                    },
+                    "optionalCapabilities": {
+                        "homeAccessModes": {
+                            "status": "passed",
+                            "witnessReachable": True,
+                            "testedAccessModes": ["ReadWriteOncePod", "ReadWriteOnce"],
+                        },
+                    },
+                },
+                runner=runner_sc_replaced,
+                poll_interval=0.0,
+            )
+
+    def test_smoke_receipt_missing_runtime_class_is_rejected_everywhere(self):
+        # 1. Imported smoke receipt lacking runtimeClass must be rejected by both _smoke_network_checks_passed
+        #    and evaluate_verify_governance (never bound to the enclosing report's current target).
+        ev_missing_rc = passing_governance_evidence()
+        ev_missing_rc["delegatedReceipts"]["network-smoke-tcp"].pop("runtimeClass", None)
+        self.assertFalse(
+            flex._smoke_network_checks_passed(
+                ev_missing_rc["delegatedReceipts"]["network-smoke-tcp"],
+                expected_protocol="TCP",
+                expected_runtime_class="flex-site-a",
+            )
+        )
+        res_imp = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            evidence=ev_missing_rc,
+        )
+        self.assertEqual(res_imp["status"], "failed", res_imp)
+        self.assertTrue(
+            any("network-smoke-tcp:runtime-class-mismatch" in f for f in res_imp["delegatedReceiptFailures"]),
+            res_imp["delegatedReceiptFailures"],
+        )
+        self.assertEqual(res_imp["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]["status"], "failed")
+
+        # 2. Live delegated producer omitting runtimeClass must also fail closed.
+        runner_no_rc, _, _ = _make_healthy_live_runner(smoke_omit_runtime_class=True)
+        res_live = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            runner=runner_no_rc,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_live["status"], "failed", res_live)
+        self.assertTrue(
+            any("runtime-class-mismatch" in f for f in res_live["delegatedReceiptFailures"]),
+            res_live["delegatedReceiptFailures"],
+        )
+
+        # 3. registration-draft rejects a report whose embedded delegatedReceipts omit runtimeClass.
+        good_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            evidence=passing_governance_evidence(),
+        )
+        tampered = copy.deepcopy(good_report)
+        tampered["delegatedReceipts"] = copy.deepcopy(ev_missing_rc["delegatedReceipts"])
+        with self.assertRaisesRegex(flex.FlexCiliumError, "report-smoke-receipt-invalid:network-smoke-tcp"):
+            flex.generate_registration_draft(tampered, sample_topology_input(), sample_pins())
 
 
 if __name__ == "__main__":

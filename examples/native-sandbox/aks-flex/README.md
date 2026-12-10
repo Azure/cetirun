@@ -157,6 +157,8 @@ outside this repository.
      --storage-class flex-nfs-site-a \
      --probe-image "$PINNED_PYTHON_IMAGE" \
      --site-type non-azure \
+     --cidr-restricted-witness "$CIDR_RESTRICTED_IP_PORT" \
+     --cidr-outside-witness "$CIDR_OUTSIDE_IP_PORT" \
      --management-target "$MANAGEMENT_IP_PORT" \
      --recovery-evidence-file "$PRIVATE_DIR/wireguard-recovery.json" \
      --isolation-evidence-file "$PRIVATE_DIR/nfs-isolation.json"
@@ -165,11 +167,16 @@ outside this repository.
    Use `--site-type azure` when Flex hosts run on Azure VMs (requiring IMDS and
    WireServer positive controls + denials) or `--site-type non-azure` (with
    optional `--metadata-target <IPv4:PORT>`) for on-premises hosts where Azure
-   fabric endpoints do not exist. Pass `--management-target`,
-   `--recovery-evidence-file`, and `--isolation-evidence-file` (each bound to
-   the tested `clusterUID`, `runtimeClassName`, and `storageClassName`) to
-   complete management denial, WireGuard recovery, and cross-pool NFS isolation
-   evidence; omitting any leaves that check honestly `not-run`.
+   fabric endpoints do not exist. Pass `--cidr-restricted-witness` and
+   `--cidr-outside-witness` pointing to two distinct reachable **non-endpoint,
+   non-node** IPv4:PORT targets (Cilium 1.20.5 excludes Pod and Node identities
+   from CIDR selectors by default unless `policyCIDRMatchMode` is altered). Pass
+   `--management-target`, `--recovery-evidence-file`, and
+   `--isolation-evidence-file` (each pinned to the live `clusterUID`,
+   `runtimeClassName`, `runtimeClassUID`, and when applicable `storageClassName`
+   and `storageClassUID`) to complete management denial, WireGuard recovery, and
+   cross-pool NFS isolation evidence; omitting any leaves that check honestly
+   `not-run`.
 
    On mixed clusters with a Kata pool, you may additionally supply all four
    phase reports from `scripts/native-network-check.py` (Kata comparison does

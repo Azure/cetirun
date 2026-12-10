@@ -54,6 +54,16 @@ AKS_SYSTEM_NODE_SELECTOR = {
 }
 AKS_SYSTEM_TOLERATIONS = [{"key": "CriticalAddonsOnly", "operator": "Exists"}]
 HOME_POD_UID_GID = 1024
+SUPPORTED_NFS_SUBDIR_TOKENS = frozenset({
+    "${pv.metadata.name}",
+    "${pvc.metadata.namespace}",
+    "${pvc.metadata.name}",
+})
+UNIQUE_NFS_SUBDIR_TOKENS = frozenset({
+    "${pv.metadata.name}",
+    "${pvc.metadata.namespace}",
+})
+
 # Go net/url.shouldEscape(c, encodePath) leaves unreserved chars plus "$&+,/:;=@" unescaped.
 GO_URL_PATH_SAFE = "/:@$&+,;=-._~"
 
@@ -2137,10 +2147,8 @@ def _smoke_network_checks_passed(receipt, *, expected_protocol=None, expected_ru
         return False
     if expected_protocol is not None and receipt.get("networkProtocol") != expected_protocol:
         return False
-    if expected_runtime_class is not None:
-        observed_rc = receipt.get("runtimeClass")
-        if observed_rc is not None and observed_rc != expected_runtime_class:
-            return False
+    if expected_runtime_class is not None and receipt.get("runtimeClass") != expected_runtime_class:
+        return False
     test_ns = receipt.get("testNamespace")
     if not isinstance(test_ns, str) or not test_ns.startswith("cetirun-sandbox-probe-"):
         return False
@@ -2166,10 +2174,11 @@ def _is_flex_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     )
 
 
-def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
+def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, nodes_doc=None):
     """Run read-only Stage 2 placement and ADX-Mon Flex mount baseline checks."""
     results = {}
-    nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
+    if nodes_doc is None:
+        nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
     flex_nodes = set()
     aks_nodes = set()
     for item in nodes_doc.get("items", []):
@@ -2474,6 +2483,74 @@ def _parse_ipv4_host_port(value):
     return host, port
 
 
+def _parse_non_special_ipv4_host_port(value):
+    parsed = _parse_ipv4_host_port(value)
+    if parsed is None:
+        return None
+    host, port = parsed
+    addr = ipaddress.IPv4Address(host)
+    if addr.is_multicast or addr.is_unspecified or addr.is_loopback or addr.is_link_local:
+        return None
+    return host, port
+
+
+def _ensure_non_endpoint_cidr_witnesses(cidr_hosts, aks, nodes_doc, cilium_cm, kube_dns_svc):
+    """Reject any CIDR witness IP that belongs to cluster Pod/Service CIDRs or cluster Node/Service IPs.
+
+    Cilium 1.20.5 excludes Pod and Node identities from CIDR selectors unless policyCIDRMatchMode
+    is explicitly changed. CIDR precedence probes therefore require non-endpoint, non-node IPs.
+    """
+    forbidden_networks = []
+    forbidden_ips = set()
+
+    def _add_cidr_values(raw_val):
+        if isinstance(raw_val, str):
+            parts = [p.strip() for p in re.split(r"[\s,]+", raw_val) if p.strip()]
+        elif isinstance(raw_val, list):
+            parts = [str(p).strip() for p in raw_val if isinstance(p, str) and p.strip()]
+        else:
+            parts = []
+        for entry in parts:
+            net = parse_ipv4_cidr(entry)
+            if net is not None:
+                forbidden_networks.append(net)
+
+    net_prof = aks.get("networkProfile", {}) if isinstance(aks, dict) and isinstance(aks.get("networkProfile"), dict) else {}
+    _add_cidr_values(net_prof.get("podCidr"))
+    _add_cidr_values(net_prof.get("podCidrs"))
+    _add_cidr_values(net_prof.get("serviceCidr"))
+    _add_cidr_values(net_prof.get("serviceCidrs"))
+
+    cm_data = cilium_cm.get("data", {}) if isinstance(cilium_cm, dict) and isinstance(cilium_cm.get("data"), dict) else {}
+    _add_cidr_values(cm_data.get("cluster-pool-ipv4-cidr"))
+    _add_cidr_values(cm_data.get("ipv4-native-routing-cidr"))
+
+    if isinstance(nodes_doc, dict):
+        for node in nodes_doc.get("items", []):
+            if not isinstance(node, dict):
+                continue
+            spec = node.get("spec", {}) if isinstance(node.get("spec"), dict) else {}
+            _add_cidr_values(spec.get("podCIDR"))
+            _add_cidr_values(spec.get("podCIDRs"))
+            status = node.get("status", {}) if isinstance(node.get("status"), dict) else {}
+            for addr in status.get("addresses", []):
+                if isinstance(addr, dict):
+                    ip_obj = parse_ipv4_address(addr.get("address"))
+                    if ip_obj is not None:
+                        forbidden_ips.add(ip_obj)
+
+    if isinstance(kube_dns_svc, dict):
+        dns_spec = kube_dns_svc.get("spec", {}) if isinstance(kube_dns_svc.get("spec"), dict) else {}
+        dns_ip = parse_ipv4_address(dns_spec.get("clusterIP"))
+        if dns_ip is not None:
+            forbidden_ips.add(dns_ip)
+
+    for host in cidr_hosts:
+        ip_obj = parse_ipv4_address(host)
+        if ip_obj is None or ip_obj in forbidden_ips or any(ip_obj in net for net in forbidden_networks):
+            raise FlexCiliumError("cidr-witness-must-be-non-endpoint-ip")
+
+
 def _stage2_non_coredns_dns_server_script():
     """Minimal unprivileged UDP+TCP DNS responder on port 5353 (exposed via Service port 53)."""
     return (
@@ -2590,13 +2667,16 @@ def _stage2_dns_query_helpers_src():
 def _stage2_plaintext_control_script(
     strict_service_host,
     aks_plain_ip,
-    aks_cidr_ip,
     non_coredns_ip,
     flex_host_ip,
     aks_host_ip,
     mgmt_host,
     mgmt_port,
     *,
+    cidr_restricted_host="",
+    cidr_restricted_port=0,
+    cidr_outside_host="",
+    cidr_outside_port=0,
     site_type="azure",
     meta_host="",
     meta_port=0,
@@ -2604,7 +2684,9 @@ def _stage2_plaintext_control_script(
     return (
         "import json,socket,struct,urllib.error,urllib.request\n"
         + _stage2_dns_query_helpers_src()
-        + f"strict_svc={strict_service_host!r}; aks_plain_ip={aks_plain_ip!r}; aks_cidr_ip={aks_cidr_ip!r}; "
+        + f"strict_svc={strict_service_host!r}; aks_plain_ip={aks_plain_ip!r}; "
+        f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port or 0)!r}; "
+        f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port or 0)!r}; "
         f"non_coredns_ip={non_coredns_ip!r}; flex_host_ip={flex_host_ip!r}; aks_host_ip={aks_host_ip!r}; "
         f"mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}; site_type={site_type!r}; "
         f"meta_host={meta_host!r}; meta_port={int(meta_port or 0)!r}\n"
@@ -2615,8 +2697,10 @@ def _stage2_plaintext_control_script(
         "except Exception:\n"
         " out['plaintextRejected']=True\n"
         "out['crossTunnelDeniedBlocked']=not http_reachable(f'http://{aks_plain_ip}:8080/health',timeout=3)\n"
-        "if aks_cidr_ip:\n"
-        " out['cidrWitnessReachable']=http_reachable(f'http://{aks_cidr_ip}:8080/health',timeout=3)\n"
+        "if cidr_restricted_host and cidr_restricted_port:\n"
+        " out['cidrRestrictedWitnessReachable']=tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        "if cidr_outside_host and cidr_outside_port:\n"
+        " out['cidrOutsideWitnessReachable']=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
         "if non_coredns_ip:\n"
         " out['nonCoreDnsUdpReachable']=dns_udp(non_coredns_ip,strict_svc)\n"
         " out['nonCoreDnsTcpReachable']=dns_tcp(non_coredns_ip,strict_svc)\n"
@@ -2637,7 +2721,6 @@ def _stage2_plaintext_control_script(
 
 def _stage2_governed_egress_probe_script(
     aks_plain_ip,
-    aks_cidr_ip,
     service_host,
     kube_dns_ip,
     non_coredns_ip,
@@ -2646,6 +2729,10 @@ def _stage2_governed_egress_probe_script(
     mgmt_host,
     mgmt_port,
     *,
+    cidr_restricted_host="",
+    cidr_restricted_port=0,
+    cidr_outside_host="",
+    cidr_outside_port=0,
     site_type="azure",
     meta_host="",
     meta_port=0,
@@ -2653,7 +2740,9 @@ def _stage2_governed_egress_probe_script(
     return (
         "import json,socket,struct,urllib.error,urllib.request\n"
         + _stage2_dns_query_helpers_src()
-        + f"aks_plain_ip={aks_plain_ip!r}; aks_cidr_ip={aks_cidr_ip!r}; svc_host={service_host!r}; "
+        + f"aks_plain_ip={aks_plain_ip!r}; svc_host={service_host!r}; "
+        f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port or 0)!r}; "
+        f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port or 0)!r}; "
         f"kube_dns_ip={kube_dns_ip!r}; non_coredns_ip={non_coredns_ip!r}; flex_host_ip={flex_host_ip!r}; "
         f"aks_host_ip={aks_host_ip!r}; mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}; "
         f"site_type={site_type!r}; meta_host={meta_host!r}; meta_port={int(meta_port or 0)!r}\n"
@@ -2664,9 +2753,10 @@ def _stage2_governed_egress_probe_script(
         "except Exception:\n"
         " out['governedWitnessReachable']=False\n"
         "out['crossTunnelAllowed']=out['governedWitnessReachable']\n"
-        "out['cidrOutsideAllowed']=out['governedWitnessReachable']\n"
-        "if aks_cidr_ip:\n"
-        " out['cidrRestrictedBlocked']=not http_reachable(f'http://{aks_cidr_ip}:8080/health',timeout=3)\n"
+        "if cidr_outside_host and cidr_outside_port:\n"
+        " out['cidrOutsideAllowed']=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        "if cidr_restricted_host and cidr_restricted_port:\n"
+        " out['cidrRestrictedBlocked']=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
         "if kube_dns_ip:\n"
         " out['coreDnsUdpResolved']=dns_udp(kube_dns_ip,svc_host)\n"
         " out['coreDnsTcpResolved']=dns_tcp(kube_dns_ip,svc_host)\n"
@@ -2688,14 +2778,15 @@ def _stage2_governed_egress_probe_script(
     )
 
 
-def _stage2_cidr_overlap_probe_script(aks_plain_ip, aks_cidr_ip):
+def _stage2_cidr_overlap_probe_script(cidr_outside_host, cidr_outside_port, cidr_restricted_host, cidr_restricted_port):
     return (
         "import json,socket,struct,urllib.error,urllib.request\n"
         + _stage2_dns_query_helpers_src()
-        + f"aks_plain_ip={aks_plain_ip!r}; aks_cidr_ip={aks_cidr_ip!r}\n"
+        + f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port)!r}; "
+        f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port)!r}\n"
         "out={\n"
-        " 'outsideAllowed': http_reachable(f'http://{aks_plain_ip}:8080/health',timeout=3),\n"
-        " 'restrictedBlocked': not http_reachable(f'http://{aks_cidr_ip}:8080/health',timeout=3),\n"
+        " 'outsideAllowed': tcp_open(cidr_outside_host,cidr_outside_port,timeout=3),\n"
+        " 'restrictedBlocked': not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3),\n"
         "}\n"
         "print(json.dumps(out))\n"
     )
@@ -2739,8 +2830,109 @@ def _discover_istio_revision(target, runner):
     return valid_revs[0]
 
 
-def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_class):
-    """Verify StorageClass uses nfs.csi.k8s.io, Delete reclaim, delete onDelete, dynamic per-PV subDir, and no Available static PV."""
+def _nfs_param_ci(params, target_lower):
+    """Read a case-insensitive csi-driver-nfs parameter, rejecting conflicting duplicate casings."""
+    if not isinstance(params, dict):
+        return "", ""
+    matches = []
+    for k, v in params.items():
+        if isinstance(k, str) and k.lower() == target_lower:
+            matches.append((k, "" if v is None else str(v).strip()))
+    if len(matches) > 1:
+        return "", f"storageclass-duplicate-case-insensitive-param:{target_lower}"
+    if not matches:
+        return "", ""
+    return matches[0][1], ""
+
+
+def _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc):
+    """Inspect csi-nfs-controller Pods for --default-ondelete-policy (csi-driver-nfs v4.11.0).
+
+    In csi-driver-nfs v4.11.0, getVolumeIDFromNfsVol() encodes only 'retain' or 'archive'
+    in volumeHandle; 'delete' leaves the 5th segment empty, and DeleteVolume() falls back
+    to cs.Driver.defaultOnDeletePolicy whenever that segment is empty. Therefore backend
+    deletion requires confirming the controller default policy is empty or 'delete'.
+    """
+    if not isinstance(nfs_ctrl_pods_doc, dict):
+        return "unknown", "nfs-controller-pods-unavailable"
+    pods = [
+        p for p in nfs_ctrl_pods_doc.get("items", [])
+        if isinstance(p, dict) and not (isinstance(p.get("metadata"), dict) and p["metadata"].get("deletionTimestamp"))
+    ]
+    if not pods:
+        return "unknown", "nfs-controller-pods-unavailable"
+    ready_count = 0
+    observed_policies = set()
+    for pod in pods:
+        status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+        conds = status.get("conditions", []) if isinstance(status.get("conditions"), list) else []
+        if any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+            ready_count += 1
+        spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+        containers = spec.get("containers", []) if isinstance(spec.get("containers"), list) else []
+        nfs_container = None
+        for cont in containers:
+            if not isinstance(cont, dict):
+                continue
+            cname = str(cont.get("name", ""))
+            image = str(cont.get("image", ""))
+            if cname == "nfs" or "nfsplugin" in image or "csi-driver-nfs" in image:
+                nfs_container = cont
+                break
+        if nfs_container is None:
+            return "unknown", "nfs-controller-container-missing"
+        tokens = []
+        for field in ("command", "args"):
+            raw_list = nfs_container.get(field)
+            if isinstance(raw_list, list):
+                tokens.extend(str(item) for item in raw_list)
+        raw_default = ""
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("--default-ondelete-policy", "-default-ondelete-policy"):
+                if idx + 1 >= len(tokens):
+                    return "unknown", "nfs-controller-default-ondelete-flag-missing-value"
+                raw_default = tokens[idx + 1].strip()
+                idx += 2
+                continue
+            for prefix in ("--default-ondelete-policy=", "-default-ondelete-policy="):
+                if tok.startswith(prefix):
+                    raw_default = tok[len(prefix):].strip()
+                    break
+            idx += 1
+        norm = raw_default.lower()
+        if norm in ("", "delete"):
+            observed_policies.add("delete")
+        elif norm in ("retain", "archive"):
+            observed_policies.add(norm)
+        else:
+            return "unknown", f"nfs-controller-default-ondelete-unrecognized:{norm}"
+    if ready_count == 0:
+        return "unknown", "nfs-controller-pods-not-ready"
+    if len(observed_policies) != 1:
+        return "unknown", "nfs-controller-default-ondelete-inconsistent"
+    return next(iter(observed_policies)), "ok"
+
+
+def _parse_nfs_volume_handle(volume_handle):
+    """Parse csi-driver-nfs v4.11.0 volumeHandle: server#baseDir#subDir[#uuid[#onDelete]]."""
+    if not isinstance(volume_handle, str) or "#" not in volume_handle:
+        return None
+    segments = volume_handle.split("#")
+    if len(segments) < 3 or not segments[0].strip():
+        return None
+    return {
+        "server": segments[0].strip(),
+        "baseDir": segments[1].strip(),
+        "subDir": segments[2].strip(),
+        "uuid": segments[3].strip() if len(segments) >= 4 else "",
+        "onDelete": segments[4].strip().lower() if len(segments) >= 5 else "",
+    }
+
+
+def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_class, *, nfs_ctrl_pods_doc=None):
+    """Verify StorageClass uses nfs.csi.k8s.io, Delete reclaim, effective delete onDelete, supported unique subDir, and no Available PV."""
     sc_uid = sc_obj.get("metadata", {}).get("uid", "")
     sc_provisioner = sc_obj.get("provisioner", "")
     sc_reclaim = sc_obj.get("reclaimPolicy", "")
@@ -2749,13 +2941,29 @@ def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_clas
         return "storageclass-must-use-nfs-csi-provisioner"
     if sc_reclaim != "Delete":
         return f"storageclass-reclaim-policy-must-be-Delete:{sc_reclaim or 'missing'}"
-    on_delete = str(params.get("onDelete", "")).strip().lower()
+    raw_on_delete, dup_err = _nfs_param_ci(params, "ondelete")
+    if dup_err:
+        return dup_err
+    on_delete = raw_on_delete.lower()
     if on_delete not in ("", "delete"):
         return f"storageclass-nfs-ondelete-must-be-delete:{on_delete}"
-    sub_dir = str(params.get("subDir", "")).strip()
+    ctrl_default, ctrl_reason = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
+    if ctrl_default in ("retain", "archive"):
+        return f"storageclass-nfs-controller-default-ondelete-must-be-delete:{ctrl_default}"
+    if ctrl_default != "delete":
+        return f"storageclass-nfs-effective-ondelete-unverified:{ctrl_reason}"
+
+    sub_dir, subdir_dup_err = _nfs_param_ci(params, "subdir")
+    if subdir_dup_err:
+        return subdir_dup_err
     if sub_dir:
-        unique_tokens = ("${pv.metadata.name}", "${pvc.metadata.uid}", "${pvc.metadata.namespace}")
-        if not any(tok in sub_dir for tok in unique_tokens):
+        if "#" in sub_dir or ".." in sub_dir.split("/") or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir):
+            return "storageclass-invalid-nfs-subdir-template"
+        tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
+        for tok in tokens:
+            if tok not in SUPPORTED_NFS_SUBDIR_TOKENS:
+                return f"storageclass-unsupported-nfs-subdir-placeholder:{tok}"
+        if not any(tok in UNIQUE_NFS_SUBDIR_TOKENS for tok in tokens):
             return "storageclass-fixed-subdir-forbids-probe-isolation"
     if isinstance(existing_pvs_doc, dict):
         for pv in existing_pvs_doc.get("items", []):
@@ -2784,6 +2992,8 @@ def _run_live_stage2_probe_namespace(
     management_target="",
     site_type="azure",
     metadata_target="",
+    cidr_restricted_witness="",
+    cidr_outside_witness="",
     pre_existing_pv_names=None,
     recovery_evidence=None,
     isolation_evidence=None,
@@ -2820,6 +3030,20 @@ def _run_live_stage2_probe_namespace(
         if parsed_meta is None:
             raise FlexCiliumError("invalid-metadata-target")
         meta_host, meta_port = parsed_meta
+
+    cidr_restricted_host, cidr_restricted_port = ("", 0)
+    cidr_outside_host, cidr_outside_port = ("", 0)
+    if bool(cidr_restricted_witness) != bool(cidr_outside_witness):
+        raise FlexCiliumError("cidr-witness-pair-required")
+    if cidr_restricted_witness and cidr_outside_witness:
+        parsed_cr = _parse_non_special_ipv4_host_port(cidr_restricted_witness)
+        parsed_co = _parse_non_special_ipv4_host_port(cidr_outside_witness)
+        if parsed_cr is None or parsed_co is None:
+            raise FlexCiliumError("invalid-cidr-witness")
+        if parsed_cr[0] == parsed_co[0]:
+            raise FlexCiliumError("distinct-cidr-witness-ips-required")
+        cidr_restricted_host, cidr_restricted_port = parsed_cr
+        cidr_outside_host, cidr_outside_port = parsed_co
 
     try:
         kube_dns_svc = runner.kubectl_get_absent_ok(
@@ -2935,23 +3159,6 @@ def _run_live_stage2_probe_namespace(
                 "ports": [{"name": "http", "port": 8080, "targetPort": 8080, "protocol": "TCP"}],
             },
         })
-
-        # Distinct AKS system-pool witness Pod for Flex pool/runtime-scoped CIDR deny-precedence checks.
-        aks_cidr_pod_obj = runner.probe_create_json(
-            target,
-            _stage2_probe_pod_manifest(
-                probe_ns,
-                run,
-                "aks-cidr-witness",
-                "aks-cidr-witness",
-                probe_image,
-                ["python3", "-c", _stage2_witness_server_script()],
-                aks_system_pool=True,
-                inject_sidecar=False,
-                ports=[{"containerPort": 8080}],
-            ),
-        )
-        aks_cidr_pod_uid = aks_cidr_pod_obj.get("metadata", {}).get("uid", "")
 
         # Unprivileged non-CoreDNS UDP+TCP DNS witness (Service port 53 -> container port 5353) on AKS system pool.
         non_coredns_pod_obj = runner.probe_create_json(
@@ -3100,26 +3307,32 @@ def _run_live_stage2_probe_namespace(
         pv_annots = pv_meta.get("annotations", {}) if isinstance(pv_meta.get("annotations"), dict) else {}
         pv_csi = pv_spec.get("csi", {}) if isinstance(pv_spec.get("csi"), dict) else {}
         pv_attrs = pv_csi.get("volumeAttributes", {}) if isinstance(pv_csi.get("volumeAttributes"), dict) else {}
-        pv_on_delete = str(pv_attrs.get("onDelete", "")).strip().lower()
-        pv_subdir = str(pv_attrs.get("subDir", "")).strip()
+        parsed_handle = _parse_nfs_volume_handle(pv_csi.get("volumeHandle", ""))
+        pv_attr_on_delete, _ = _nfs_param_ci(pv_attrs, "ondelete")
+        pv_attr_on_delete = pv_attr_on_delete.lower()
+        pv_attr_subdir, _ = _nfs_param_ci(pv_attrs, "subdir")
+        handle_subdir = parsed_handle["subDir"] if parsed_handle is not None else ""
+        handle_on_delete = parsed_handle["onDelete"] if parsed_handle is not None else ""
         if (
             not valid_uid(pv_uid)
             or claim_ref.get("uid") != pvc_uid
             or claim_ref.get("namespace") != probe_ns
             or pv_annots.get("pv.kubernetes.io/provisioned-by") != "nfs.csi.k8s.io"
             or pv_csi.get("driver") != "nfs.csi.k8s.io"
+            or parsed_handle is None
             or pv_spec.get("persistentVolumeReclaimPolicy") != "Delete"
-            or pv_on_delete not in ("", "delete")
-            or (pv_subdir and not any(tok in pv_subdir for tok in (pv_name, pvc_uid, probe_ns)))
+            or handle_on_delete not in ("", "delete")
+            or pv_attr_on_delete not in ("", "delete")
+            or not handle_subdir
+            or "${" in handle_subdir
+            or not any(tok in handle_subdir for tok in (pv_name, probe_ns))
+            or (pv_attr_subdir and ("${" in pv_attr_subdir or not any(tok in pv_attr_subdir for tok in (pv_name, probe_ns))))
         ):
             raise FlexCiliumError("probe-pv-not-fresh-isolated-dynamic-nfs-volume")
 
         aks_ready = _wait_probe_pod_ready(target, runner, probe_ns, "aks-witness", aks_pod_uid, poll_interval=poll_interval)
         aks_plain_ready = _wait_probe_pod_ready(
             target, runner, probe_ns, "aks-plain-witness", aks_plain_pod_uid, poll_interval=poll_interval
-        )
-        aks_cidr_ready = _wait_probe_pod_ready(
-            target, runner, probe_ns, "aks-cidr-witness", aks_cidr_pod_uid, poll_interval=poll_interval
         )
         _wait_probe_pod_ready(target, runner, probe_ns, "non-coredns-dns", non_coredns_pod_uid, poll_interval=poll_interval)
         flex_ready = _wait_probe_pod_ready(target, runner, probe_ns, "flex-probe", flex_pod_uid, poll_interval=poll_interval)
@@ -3132,14 +3345,41 @@ def _run_live_stage2_probe_namespace(
         aks_plain_ip = aks_plain_ready.get("status", {}).get("podIP", "")
         if parse_ipv4_address(aks_plain_ip) is None:
             raise FlexCiliumError("aks-plain-witness-pod-ip-missing")
-        aks_cidr_ip = aks_cidr_ready.get("status", {}).get("podIP", "")
-        if parse_ipv4_address(aks_cidr_ip) is None or aks_cidr_ip == aks_plain_ip:
-            raise FlexCiliumError("aks-cidr-witness-pod-ip-invalid")
 
-        # Install egress-governed-probe-policy now that aks_plain_ip and aks_cidr_ip are known:
-        # allows aks-plain-witness + toCIDR [aks_plain_ip/32, aks_cidr_ip/32] + kube-dns, and
-        # explicitly denies aks_cidr_ip/32 + host/remote-node/metadata/management via egressDeny.
-        deny_cidrs = [f"{aks_cidr_ip}/32", "169.254.169.254/32", "168.63.129.16/32"]
+        # Install egress-governed-probe-policy:
+        # - allows aks-plain-witness (via toEndpoints) and kube-dns (via toEndpoints)
+        # - when non-endpoint CIDR witnesses are supplied, allows both outside and restricted
+        #   via toCIDR and explicitly denies restricted via egressDeny.toCIDR (never using Pod IPs,
+        #   which Cilium 1.20.5 excludes from CIDR selectors unless policyCIDRMatchMode=pods).
+        egress_rules = [
+            {
+                "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-plain-witness"}}],
+                "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
+            },
+            {
+                "toEndpoints": [{
+                    "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns",
+                    },
+                }],
+                "toPorts": [{"ports": [
+                    {"port": "53", "protocol": "UDP"},
+                    {"port": "53", "protocol": "TCP"},
+                ]}],
+            },
+        ]
+        deny_cidrs = ["169.254.169.254/32", "168.63.129.16/32"]
+        if cidr_outside_host and cidr_outside_port and cidr_restricted_host and cidr_restricted_port:
+            egress_rules.append({
+                "toCIDR": [f"{cidr_outside_host}/32"],
+                "toPorts": [{"ports": [{"port": str(cidr_outside_port), "protocol": "TCP"}]}],
+            })
+            egress_rules.append({
+                "toCIDR": [f"{cidr_restricted_host}/32"],
+                "toPorts": [{"ports": [{"port": str(cidr_restricted_port), "protocol": "TCP"}]}],
+            })
+            deny_cidrs.append(f"{cidr_restricted_host}/32")
         if meta_host:
             deny_cidrs.append(f"{meta_host}/32")
         if mgmt_host:
@@ -3150,28 +3390,7 @@ def _run_live_stage2_probe_namespace(
             "metadata": {"name": "egress-governed-probe-policy", "namespace": probe_ns},
             "spec": {
                 "endpointSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"}},
-                "egress": [
-                    {
-                        "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-plain-witness"}}],
-                        "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
-                    },
-                    {
-                        "toCIDR": [f"{aks_plain_ip}/32", f"{aks_cidr_ip}/32"],
-                        "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
-                    },
-                    {
-                        "toEndpoints": [{
-                            "matchLabels": {
-                                "k8s:io.kubernetes.pod.namespace": "kube-system",
-                                "k8s-app": "kube-dns",
-                            },
-                        }],
-                        "toPorts": [{"ports": [
-                            {"port": "53", "protocol": "UDP"},
-                            {"port": "53", "protocol": "TCP"},
-                        ]}],
-                    },
-                ],
+                "egress": egress_rules,
                 "egressDeny": [
                     {"toEntities": ["host", "remote-node"]},
                     {"toCIDR": deny_cidrs},
@@ -3180,7 +3399,6 @@ def _run_live_stage2_probe_namespace(
         })
 
         aks_plain_node = aks_plain_ready.get("spec", {}).get("nodeName", "") if isinstance(aks_plain_ready.get("spec"), dict) else ""
-        aks_cidr_node = aks_cidr_ready.get("spec", {}).get("nodeName", "") if isinstance(aks_cidr_ready.get("spec"), dict) else ""
         governed_node = governed_ready.get("spec", {}).get("nodeName", "") if isinstance(governed_ready.get("spec"), dict) else ""
         plaintext_node = plaintext_ready.get("spec", {}).get("nodeName", "") if isinstance(plaintext_ready.get("spec"), dict) else ""
         flex_node = flex_ready.get("spec", {}).get("nodeName", "") if isinstance(flex_ready.get("spec"), dict) else ""
@@ -3226,12 +3444,15 @@ def _run_live_stage2_probe_namespace(
             _stage2_plaintext_control_script(
                 strict_service_host,
                 aks_plain_ip,
-                aks_cidr_ip,
                 non_coredns_ip,
                 flex_host_ip,
                 aks_host_ip,
                 mgmt_host,
                 mgmt_port,
+                cidr_restricted_host=cidr_restricted_host,
+                cidr_restricted_port=cidr_restricted_port,
+                cidr_outside_host=cidr_outside_host,
+                cidr_outside_port=cidr_outside_port,
                 site_type=site_type,
                 meta_host=meta_host,
                 meta_port=meta_port,
@@ -3243,7 +3464,6 @@ def _run_live_stage2_probe_namespace(
             "egress-governed-probe",
             _stage2_governed_egress_probe_script(
                 aks_plain_ip,
-                aks_cidr_ip,
                 plain_service_host,
                 kube_dns_ip,
                 non_coredns_ip,
@@ -3251,44 +3471,51 @@ def _run_live_stage2_probe_namespace(
                 aks_host_ip,
                 mgmt_host,
                 mgmt_port,
+                cidr_restricted_host=cidr_restricted_host,
+                cidr_restricted_port=cidr_restricted_port,
+                cidr_outside_host=cidr_outside_host,
+                cidr_outside_port=cidr_outside_port,
                 site_type=site_type,
                 meta_host=meta_host,
                 meta_port=meta_port,
             ),
         )
 
-        # Phase 2 CIDR deny-over-overlapping-allow check on the selected Flex runtimeClassName.
-        runner.probe_create_json(target, {
-            "apiVersion": "networking.k8s.io/v1",
-            "kind": "NetworkPolicy",
-            "metadata": {"name": "egress-governed-overlapping-allow", "namespace": probe_ns},
-            "spec": {
-                "podSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"}},
-                "policyTypes": ["Egress"],
-                "egress": [{}],
-            },
-        })
-        cidr_overlap_out = runner.probe_exec_json(
-            target,
-            probe_ns,
-            "egress-governed-probe",
-            _stage2_cidr_overlap_probe_script(aks_plain_ip, aks_cidr_ip),
-        )
-
-        # Pool/runtime-scoped CIDR observation for default-deny-precedence-cidr-ports.
-        cidr_obs = {
-            "runtimeClassName": runtime_class,
-            "flexNode": governed_node,
-            "aksWitnessNode": aks_cidr_node,
-            "cidrWitnessReachable": plaintext_out.get("cidrWitnessReachable") is True,
-            "cidrOutsideAllowed": governed_out.get("cidrOutsideAllowed") is True,
-            "cidrRestrictedBlocked": governed_out.get("cidrRestrictedBlocked") is True,
-            "cidrDenyOverOverlappingAllow": (
-                cidr_overlap_out.get("outsideAllowed") is True
-                and cidr_overlap_out.get("restrictedBlocked") is True
-            ),
-        }
-        cases["_flexCidrObservation"] = cidr_obs
+        # Phase 2 non-endpoint CIDR deny-over-overlapping-allow check on the selected Flex runtimeClassName.
+        if cidr_restricted_host and cidr_restricted_port and cidr_outside_host and cidr_outside_port:
+            runner.probe_create_json(target, {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"name": "egress-governed-overlapping-allow", "namespace": probe_ns},
+                "spec": {
+                    "podSelector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "egress-governed-probe"}},
+                    "policyTypes": ["Egress"],
+                    "egress": [{}],
+                },
+            })
+            cidr_overlap_out = runner.probe_exec_json(
+                target,
+                probe_ns,
+                "egress-governed-probe",
+                _stage2_cidr_overlap_probe_script(
+                    cidr_outside_host, cidr_outside_port, cidr_restricted_host, cidr_restricted_port
+                ),
+            )
+            cases["_flexCidrObservation"] = {
+                "runtimeClassName": runtime_class,
+                "flexNode": governed_node,
+                "restrictedWitness": f"{cidr_restricted_host}:{cidr_restricted_port}",
+                "outsideWitness": f"{cidr_outside_host}:{cidr_outside_port}",
+                "nonEndpointVerified": True,
+                "cidrRestrictedWitnessReachable": plaintext_out.get("cidrRestrictedWitnessReachable") is True,
+                "cidrOutsideWitnessReachable": plaintext_out.get("cidrOutsideWitnessReachable") is True,
+                "cidrOutsideAllowed": governed_out.get("cidrOutsideAllowed") is True,
+                "cidrRestrictedBlocked": governed_out.get("cidrRestrictedBlocked") is True,
+                "cidrDenyOverOverlappingAllow": (
+                    cidr_overlap_out.get("outsideAllowed") is True
+                    and cidr_overlap_out.get("restrictedBlocked") is True
+                ),
+            }
 
         # pool-scoped-nfs-provisioning: separate provisioning/RW from cross-pool export isolation.
         nfs_prov_ok = sc_provisioner == "nfs.csi.k8s.io" and probe_out.get("nfsMountRW") is True
@@ -3687,7 +3914,7 @@ def _validate_supplemental_evidence_target(
     storage_class_uid="",
     require_storage=False,
 ):
-    """Verify supplemental observation files match the cluster, runtime, and storage tested in this run."""
+    """Verify supplemental observation files match the cluster, runtime, and storage (including live UIDs) tested in this run."""
     if not isinstance(doc, dict):
         raise FlexCiliumError(f"invalid-supplemental-evidence:{kind}")
     scope = doc.get("testedTarget") if isinstance(doc.get("testedTarget"), dict) else doc
@@ -3695,22 +3922,47 @@ def _validate_supplemental_evidence_target(
     ev_rc = scope.get("runtimeClassName")
     if ev_cluster != cluster_uid or ev_rc != runtime_class:
         raise FlexCiliumError(f"supplemental-evidence-target-mismatch:{kind}")
-    if runtime_class_uid and scope.get("runtimeClassUID") and scope["runtimeClassUID"] != runtime_class_uid:
-        raise FlexCiliumError(f"supplemental-evidence-runtimeclass-uid-mismatch:{kind}")
+    if runtime_class_uid:
+        ev_rc_uid = scope.get("runtimeClassUID")
+        if not valid_uid(ev_rc_uid):
+            raise FlexCiliumError(f"supplemental-evidence-missing-runtimeclass-uid:{kind}")
+        if ev_rc_uid != runtime_class_uid:
+            raise FlexCiliumError(f"supplemental-evidence-runtimeclass-uid-mismatch:{kind}")
     if require_storage:
         if scope.get("storageClassName") != storage_class:
             raise FlexCiliumError(f"supplemental-evidence-storageclass-mismatch:{kind}")
-        if storage_class_uid and scope.get("storageClassUID") and scope["storageClassUID"] != storage_class_uid:
+        if storage_class_uid:
+            ev_sc_uid = scope.get("storageClassUID")
+            if not valid_uid(ev_sc_uid):
+                raise FlexCiliumError(f"supplemental-evidence-missing-storageclass-uid:{kind}")
+            if ev_sc_uid != storage_class_uid:
+                raise FlexCiliumError(f"supplemental-evidence-storageclass-uid-mismatch:{kind}")
+    else:
+        if scope.get("storageClassName") is not None:
+            if storage_class and scope.get("storageClassName") != storage_class:
+                raise FlexCiliumError(f"supplemental-evidence-storageclass-mismatch:{kind}")
+            if storage_class_uid:
+                ev_sc_uid = scope.get("storageClassUID")
+                if not valid_uid(ev_sc_uid):
+                    raise FlexCiliumError(f"supplemental-evidence-missing-storageclass-uid:{kind}")
+                if ev_sc_uid != storage_class_uid:
+                    raise FlexCiliumError(f"supplemental-evidence-storageclass-uid-mismatch:{kind}")
+        elif scope.get("storageClassUID") is not None and storage_class_uid and scope.get("storageClassUID") != storage_class_uid:
             raise FlexCiliumError(f"supplemental-evidence-storageclass-uid-mismatch:{kind}")
-    elif scope.get("storageClassName") and storage_class and scope["storageClassName"] != storage_class:
-        raise FlexCiliumError(f"supplemental-evidence-storageclass-mismatch:{kind}")
 
 
 def _cidr_observation_passed(obs, expected_runtime_class):
+    if not isinstance(obs, dict):
+        return False
+    parsed_restricted = _parse_non_special_ipv4_host_port(obs.get("restrictedWitness", ""))
+    parsed_outside = _parse_non_special_ipv4_host_port(obs.get("outsideWitness", ""))
+    if parsed_restricted is None or parsed_outside is None or parsed_restricted[0] == parsed_outside[0]:
+        return False
     return (
-        isinstance(obs, dict)
-        and obs.get("runtimeClassName") == expected_runtime_class
-        and obs.get("cidrWitnessReachable") is True
+        obs.get("runtimeClassName") == expected_runtime_class
+        and obs.get("nonEndpointVerified") is True
+        and obs.get("cidrRestrictedWitnessReachable") is True
+        and obs.get("cidrOutsideWitnessReachable") is True
         and obs.get("cidrOutsideAllowed") is True
         and obs.get("cidrRestrictedBlocked") is True
         and obs.get("cidrDenyOverOverlappingAllow") is True
@@ -3772,6 +4024,8 @@ def evaluate_verify_governance(
     management_target="",
     site_type="azure",
     metadata_target="",
+    cidr_restricted_witness="",
+    cidr_outside_witness="",
     flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL,
     network_check_plan=None,
     network_check_results=None,
@@ -3799,6 +4053,26 @@ def evaluate_verify_governance(
         raise FlexCiliumError("invalid-management-target")
     if metadata_target and _parse_ipv4_host_port(metadata_target) is None:
         raise FlexCiliumError("invalid-metadata-target")
+    has_cidr_restricted = bool(cidr_restricted_witness)
+    has_cidr_outside = bool(cidr_outside_witness)
+    if has_cidr_restricted != has_cidr_outside:
+        raise FlexCiliumError("cidr-witness-pair-required")
+    parsed_cidr_restricted = None
+    parsed_cidr_outside = None
+    if has_cidr_restricted:
+        parsed_cidr_restricted = _parse_non_special_ipv4_host_port(cidr_restricted_witness)
+        parsed_cidr_outside = _parse_non_special_ipv4_host_port(cidr_outside_witness)
+        if parsed_cidr_restricted is None or parsed_cidr_outside is None:
+            raise FlexCiliumError("invalid-cidr-witness")
+        if parsed_cidr_restricted[0] == parsed_cidr_outside[0]:
+            raise FlexCiliumError("distinct-cidr-witness-ips-required")
+        reserved_hosts = {"169.254.169.254", "168.63.129.16"}
+        if management_target:
+            reserved_hosts.add(_parse_ipv4_host_port(management_target)[0])
+        if metadata_target:
+            reserved_hosts.add(_parse_ipv4_host_port(metadata_target)[0])
+        if parsed_cidr_restricted[0] in reserved_hosts or parsed_cidr_outside[0] in reserved_hosts:
+            raise FlexCiliumError("cidr-witness-conflicts-with-reserved-control-target")
     has_plan = network_check_plan is not None and bool(network_check_plan)
     has_results = bool(network_check_results)
     if has_plan != has_results:
@@ -3846,9 +4120,10 @@ def evaluate_verify_governance(
             runner = ExplicitTargetRunner()
 
         # Verify kube-system UID and confirm ARM clusterId and kubeconfig context match before any probes.
-        _verify_live_cluster_identity(target, runner)
+        _, aks = _verify_live_cluster_identity(target, runner)
 
-        # Inspect target RuntimeClass, StorageClass, and existing PVs before running smoke checks or allocating Pods/PVCs.
+        # Inspect target RuntimeClass, StorageClass, existing PVs, nodes, and csi-nfs-controller
+        # before running smoke checks or allocating Pods/PVCs.
         rc_obj = runner.kubectl_json(target, ["get", "runtimeclass", runtime_class, "-o", "json"])
         rc_uid = rc_obj.get("metadata", {}).get("uid", "")
         rc_handler_live = rc_obj.get("handler", "")
@@ -3857,6 +4132,33 @@ def evaluate_verify_governance(
         sc_provisioner = sc_obj.get("provisioner", "")
         sc_reclaim = sc_obj.get("reclaimPolicy", "")
         existing_pvs_doc = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"]) or {}
+        nfs_ctrl_pods_doc = (
+            runner.kubectl_get_absent_ok(
+                target, ["get", "pods", "-n", "kube-system", "-l", "app=csi-nfs-controller", "-o", "json"]
+            )
+            or {}
+        )
+        nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
+        if parsed_cidr_restricted is not None and parsed_cidr_outside is not None:
+            cilium_cm = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "configmap", "cilium-config", "-n", "kube-system", "-o", "json"]
+                )
+                or {}
+            )
+            kube_dns_svc = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "service", "kube-dns", "-n", "kube-system", "-o", "json"]
+                )
+                or {}
+            )
+            _ensure_non_endpoint_cidr_witnesses(
+                (parsed_cidr_restricted[0], parsed_cidr_outside[0]),
+                aks,
+                nodes_doc,
+                cilium_cm,
+                kube_dns_svc,
+            )
         pre_existing_pv_names = {
             pv.get("metadata", {}).get("name", "")
             for pv in (existing_pvs_doc.get("items", []) if isinstance(existing_pvs_doc.get("items"), list) else [])
@@ -3947,7 +4249,9 @@ def evaluate_verify_governance(
                 pre_out["returncode"] == 0
                 and _validate_delegated_receipt("preflight", pre_out["document"])[0]
             )
-            sc_gate_err = _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_class)
+            sc_gate_err = _validate_nfs_storage_class_for_probe(
+                sc_obj, existing_pvs_doc, storage_class, nfs_ctrl_pods_doc=nfs_ctrl_pods_doc
+            )
             if not preflight_ok:
                 preflight_gate_reason = "delegated-preflight-failed"
             elif rc_handler_live != runtime_handler or not valid_uid(rc_uid):
@@ -3957,7 +4261,7 @@ def evaluate_verify_governance(
 
             # Read-only cluster checks for copilot-proxy placement and ADX-Mon Flex mounts.
             cluster_cases, aks_nodes, flex_nodes = _check_live_cluster_baseline_cases(
-                target, runner, flex_label_key=flex_label_key
+                target, runner, flex_label_key=flex_label_key, nodes_doc=nodes_doc
             )
             mandatory_live.update(cluster_cases)
 
@@ -4018,6 +4322,8 @@ def evaluate_verify_governance(
                         management_target=management_target,
                         site_type=site_type,
                         metadata_target=metadata_target,
+                        cidr_restricted_witness=cidr_restricted_witness,
+                        cidr_outside_witness=cidr_outside_witness,
                         pre_existing_pv_names=pre_existing_pv_names,
                         recovery_evidence=recovery_evidence,
                         isolation_evidence=isolation_evidence,
@@ -4039,11 +4345,19 @@ def evaluate_verify_governance(
                         remaining_resources.append(f"stage2-probe:{probe_error}")
 
                     cidr_ok = _cidr_observation_passed(cidr_obs, runtime_class)
+                    both_cidr_witnesses_reachable = (
+                        isinstance(cidr_obs, dict)
+                        and cidr_obs.get("cidrRestrictedWitnessReachable") is True
+                        and cidr_obs.get("cidrOutsideWitnessReachable") is True
+                    )
                     if not smoke_ok:
                         case_status, case_reason = "failed", "delegated-network-smoke-failed"
                     elif cidr_obs is None:
-                        case_status, case_reason = "not-run", "pool-scoped-cidr-observation-unexecuted"
-                    elif not cidr_obs.get("cidrWitnessReachable"):
+                        case_status, case_reason = (
+                            "not-run",
+                            "cidr-witnesses-not-provided" if not has_cidr_restricted else "pool-scoped-cidr-observation-unexecuted",
+                        )
+                    elif not both_cidr_witnesses_reachable:
                         case_status, case_reason = "blocked", "pool-scoped-cidr-witness-unreachable"
                     elif not cidr_ok:
                         case_status, case_reason = "failed", "pool-scoped-cidr-deny-precedence-failed"
@@ -4051,12 +4365,16 @@ def evaluate_verify_governance(
                         case_status, case_reason = "passed", "delegated-tcp-udp-smoke-and-pool-scoped-cidr-passed"
                     mandatory_live["default-deny-precedence-cidr-ports"] = {
                         "status": case_status,
-                        "witnessReachable": bool(smoke_ok and (cidr_obs or {}).get("cidrWitnessReachable") is True),
+                        "witnessReachable": bool(smoke_ok and both_cidr_witnesses_reachable),
                         "reason": case_reason,
                         "delegatedTo": "scripts/sandbox-platform-qualify.py+flex-cilium-stage2-probe",
                         "subResults": {
                             "portSmoke": "passed" if smoke_ok else "failed",
-                            "cidrVerify": "passed" if cidr_ok else ("not-run" if cidr_obs is None else "failed"),
+                            "cidrVerify": (
+                                "passed"
+                                if cidr_ok
+                                else ("not-run" if cidr_obs is None else ("blocked" if not both_cidr_witnesses_reachable else "failed"))
+                            ),
                         },
                         **({"cidrObservation": cidr_obs} if cidr_obs is not None else {}),
                     }
@@ -4136,7 +4454,7 @@ def evaluate_verify_governance(
                     delegated_failures.append(f"{purpose}:cleanup-incomplete")
                 if rec.get("networkProtocol") != expected_proto:
                     delegated_failures.append(f"{purpose}:network-protocol-mismatch")
-                if rec.get("runtimeClass") is not None and rec.get("runtimeClass") != runtime_class:
+                if rec.get("runtimeClass") != runtime_class:
                     delegated_failures.append(f"{purpose}:runtime-class-mismatch")
                 ns = rec.get("testNamespace")
                 if not isinstance(ns, str) or not ns.startswith("cetirun-sandbox-probe-"):
@@ -4989,6 +5307,23 @@ def _validate_single_governance_report(report):
         raise FlexCiliumError("invalid-report-kataPoolPresent")
     if report.get("delegatedReceiptFailures"):
         raise FlexCiliumError("report-has-delegated-receipt-failures")
+    raw_report_receipts = report.get("delegatedReceipts")
+    if isinstance(raw_report_receipts, dict):
+        for purpose, proto in (("network-smoke-tcp", "TCP"), ("network-smoke-udp", "UDP")):
+            if purpose in raw_report_receipts:
+                rec = raw_report_receipts[purpose]
+                if not _smoke_network_checks_passed(
+                    rec, expected_protocol=proto, expected_runtime_class=tested["runtimeClassName"]
+                ):
+                    raise FlexCiliumError(f"report-smoke-receipt-invalid:{purpose}")
+        tcp_r = raw_report_receipts.get("network-smoke-tcp")
+        udp_r = raw_report_receipts.get("network-smoke-udp")
+        if (
+            isinstance(tcp_r, dict)
+            and isinstance(udp_r, dict)
+            and tcp_r.get("testNamespace") == udp_r.get("testNamespace")
+        ):
+            raise FlexCiliumError("report-smoke-receipt-duplicate-namespace")
     mandatory = report.get("mandatoryBaseline")
     if not isinstance(mandatory, dict):
         raise FlexCiliumError("missing-mandatory-baseline-results")
@@ -5589,6 +5924,16 @@ def build_parser():
         default="",
         help="Explicit IPv4:PORT on the site management network for positive-witness + governed-denial probing (omitting leaves node-host-metadata-management-denials as not-run)",
     )
+    verify_p.add_argument(
+        "--cidr-restricted-witness",
+        default="",
+        help="Reachable non-endpoint, non-node IPv4:PORT denied via egressDeny.toCIDR (must be paired with --cidr-outside-witness)",
+    )
+    verify_p.add_argument(
+        "--cidr-outside-witness",
+        default="",
+        help="Distinct reachable non-endpoint, non-node IPv4:PORT allowed via egress.toCIDR (must be paired with --cidr-restricted-witness)",
+    )
     verify_p.add_argument("--network-check-plan", help="Optional private plan file for Kata native-network-check verify")
     verify_p.add_argument("--network-check-result", action="append", default=[], help="Four phase result files for native-network-check verify (control-before, cidr, ports, control-after)")
     verify_p.add_argument("--recovery-evidence-file", help="Explicit WireGuard interruption/recovery observation JSON bound to tested cluster/runtime")
@@ -5682,6 +6027,8 @@ def main(argv=None, *, runner=None):
                 management_target=args.management_target,
                 site_type=args.site_type,
                 metadata_target=args.metadata_target,
+                cidr_restricted_witness=args.cidr_restricted_witness,
+                cidr_outside_witness=args.cidr_outside_witness,
                 flex_label_key=args.flex_label_key,
                 network_check_plan=args.network_check_plan,
                 network_check_results=args.network_check_result or None,
