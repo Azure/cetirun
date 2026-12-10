@@ -17,7 +17,9 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -464,4 +466,187 @@ func TestRegistryRetryValidatesPersistedSourcesRatherThanNewDefaults(t *testing.
 	if h.Kube.RegistryAuthConfigured(context.Background(), original) {
 		t.Fatal("retry wrote credentials for a now-forbidden persisted source")
 	}
+}
+
+func platformConfigObjects(includeKata bool) []client.Object {
+	registrations := `"{}"`
+	platforms := `"{}"`
+	if includeKata {
+		registrations = `{"kata":{"Capabilities":{"runtimeClassName":"kata-vm-isolation","revision":"kata-rev","hostResourceLimits":true,"readOnlyRootFilesystem":true,"homeAccessModes":["ReadWriteOncePod"],"ipFamilies":["IPv4"],"protocols":["TCP","UDP"],"guestExternalNetwork":true,"denyPrecedence":true,"nodeTraffic":true,"dnsIPRestrictions":true,"authenticatedIngress":true,"disabledIngress":true,"enforcementObservation":true,"restrictiveFailure":true},"Available":true}}`
+		platforms = `{"kata":{"adapter":{"name":"azure-cni-overlay-cilium","revision":"kata-net","qualified":true,"available":true},"topology":{"revision":"top-kata","managedPeersComplete":true,"podCIDRs":["10.244.0.0/16"],"serviceCIDRs":["10.96.0.0/16"],"nodeCIDRs":["10.240.0.0/16"],"managementCIDRs":["10.1.0.0/24"],"metadataCIDRs":["169.254.169.254/32"],"dnsResolverIPs":["10.96.0.10"],"dns":[{"name":"kube-dns","namespace":"kube-system","uid":"dns-uid","ips":["10.96.0.10"]}],"gateway":[{"peer":{"name":"gw","namespace":"cetirun-system","uid":"gw-uid","ips":["10.96.1.10"]},"ports":[{"port":4000,"protocol":"TCP"}]}],"ingress":[{"peer":{"name":"ing","namespace":"aks-istio-ingress","uid":"ing-uid","ips":["10.96.1.20"]},"ports":[{"port":8080,"protocol":"TCP"}]}]}}}`
+	} else {
+		registrations = `{}`
+		platforms = `{}`
+	}
+	platformJSON := `{
+		"version": "v2",
+		"registrations": ` + registrations + `,
+		"platforms": ` + platforms + `,
+		"pools": {
+			"flex-site-a": {
+				"type": "container",
+				"registration": {
+					"Capabilities": {
+						"profile": "native-single-start",
+						"runtimeClassName": "flex-site-a",
+						"revision": "rev-a",
+						"hostResourceLimits": true,
+						"perContainerResourceLimits": true,
+						"requirePerContainerResourceLimits": true,
+						"readOnlyRootFilesystem": true,
+						"homeAccessModes": ["ReadWriteOncePod"],
+						"ipFamilies": ["IPv4"],
+						"protocols": ["TCP", "UDP"],
+						"guestExternalNetwork": true,
+						"denyPrecedence": true,
+						"nodeTraffic": true,
+						"dnsIPRestrictions": true,
+						"authenticatedIngress": true,
+						"disabledIngress": true,
+						"skillsStorage": false
+					},
+					"Available": true
+				},
+				"platform": {
+					"adapter": {"name": "cilium", "revision": "1.20.5", "available": true},
+					"topology": {
+						"revision": "top-a", "managedPeersComplete": true,
+						"podCIDRs": ["10.83.0.0/16"], "serviceCIDRs": ["10.84.0.0/16"], "nodeCIDRs": ["10.81.0.0/16"],
+						"managementCIDRs": ["10.90.1.0/24"], "metadataCIDRs": ["169.254.169.254/32"],
+						"dnsResolverIPs": ["10.84.0.10"],
+						"dns": [{"name": "kube-dns", "namespace": "kube-system", "uid": "dns-uid", "ips": ["10.84.0.10"]}],
+						"gateway": [{"peer": {"name": "gw", "namespace": "cetirun-system", "uid": "gw-uid", "ips": ["10.84.1.10"]}, "ports": [{"port": 4000, "protocol":"TCP"}]}],
+						"ingress": [{"peer": {"name": "ing", "namespace": "aks-istio-ingress", "uid": "ing-uid", "ips": ["10.84.1.20"]}, "ports": [{"port": 8080, "protocol":"TCP"}]}]
+					}
+				},
+				"allowedHomeStorageClasses": ["nfs-site-a"]
+			}
+		},
+		"runtimeClasses": {
+			"kata-vm-isolation": {"UID": "rc-kata-uid", "Handler": "kata"},
+			"flex-site-a": {"UID": "rc-a-uid", "Handler": "runc"}
+		},
+		"storageClasses": {
+			"nfs-site-a": {"UID": "sc-a-uid", "Provisioner": "nfs.csi.k8s.io"}
+		}
+	}`
+	return []client.Object{
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-platform", Namespace: "cetirun-system", UID: "platform-v2-uid", ResourceVersion: "1"},
+			Data:       map[string]string{"platform.json": platformJSON},
+		},
+		&storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-a-uid", ResourceVersion: "1"},
+			Provisioner: "nfs.csi.k8s.io", AllowVolumeExpansion: ptr.To(false),
+		},
+	}
+}
+
+func TestCreateOptionsKataLessVsMixedCluster(t *testing.T) {
+	sandboxTeam, policy := creationPolicy()
+	legacyTeam := gatewayTeam("legacy-team")
+
+	t.Run("kata-less cluster requires Sandbox Team and blocks non-Sandbox creation", func(t *testing.T) {
+		h, _ := creationPolicyHandler(sandboxTeam, policy)
+		h.Config.SandboxStoragePlatformNamespace = "cetirun-system"
+		h.Config.SandboxStoragePlatformConfigMapName = "sandbox-platform"
+		objects := append([]client.Object{sandboxTeam.DeepCopy(), legacyTeam.DeepCopy(), policy.DeepCopy(), catalogConfigMap("gpt-6", "gpt-6-mini")}, platformConfigObjects(false)...)
+		fc := newFakeClient(objects...)
+		h.Kube = kube.NewClient(fc)
+
+		// Without a Team: blocked with sandbox_team_required and sandboxRequired=true.
+		noTeamOpts := readCreateOptions(t, h, "")
+		if !noTeamOpts.SandboxRequired || noTeamOpts.Blocked == nil || noTeamOpts.Blocked.Code != "sandbox_team_required" {
+			t.Fatalf("expected sandbox_team_required without Team, got %+v", noTeamOpts)
+		}
+
+		// Legacy Team without Sandbox: also blocked with sandbox_team_required.
+		legacyOpts := readCreateOptions(t, h, legacyTeam.Name)
+		if !legacyOpts.SandboxRequired || legacyOpts.Blocked == nil || legacyOpts.Blocked.Code != "sandbox_team_required" {
+			t.Fatalf("expected sandbox_team_required for legacy Team, got %+v", legacyOpts)
+		}
+
+		// Direct POST without Team or with legacy Team is rejected with 0 writes.
+		for _, payload := range []string{
+			`{"instanceName":"research","agent":{"type":"hermes"}}`,
+			`{"instanceName":"research","team":"legacy-team","agent":{"type":"hermes"}}`,
+		} {
+			w := httptest.NewRecorder()
+			h.CreateInstance(w, managementRequest(http.MethodPost, payload))
+			if w.Code != http.StatusConflict || errorCode(t, w) != "sandbox_team_required" {
+				t.Fatalf("expected 409 sandbox_team_required for %s, got %d %s", payload, w.Code, w.Body.String())
+			}
+		}
+		assertNoCreationWrites(t, fc)
+
+		// Sandbox Team: unblocked, keeps sandboxRequired=true, and creates Sandbox Agent cleanly.
+		sandboxOpts := readCreateOptions(t, h, sandboxTeam.Name)
+		if !sandboxOpts.SandboxRequired || sandboxOpts.Blocked != nil {
+			t.Fatalf("expected Sandbox Team options to be unblocked with sandboxRequired=true, got %+v", sandboxOpts)
+		}
+		w := httptest.NewRecorder()
+		h.CreateInstance(w, managementRequest(http.MethodPost, `{"instanceName":"research","team":"policy-team","agent":{"type":"hermes"}}`))
+		if w.Code != http.StatusCreated {
+			t.Fatalf("Sandbox Team create failed: %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("mixed cluster and standard managed AKS preserve non-Team Kata creation", func(t *testing.T) {
+		for _, configured := range []bool{false, true} {
+			h, _ := creationPolicyHandler(sandboxTeam, policy)
+			objects := []client.Object{sandboxTeam.DeepCopy(), legacyTeam.DeepCopy(), policy.DeepCopy(), catalogConfigMap("gpt-6", "gpt-6-mini")}
+			if configured {
+				h.Config.SandboxStoragePlatformNamespace = "cetirun-system"
+				h.Config.SandboxStoragePlatformConfigMapName = "sandbox-platform"
+				objects = append(objects, platformConfigObjects(true)...)
+			}
+			fc := newFakeClient(objects...)
+			h.Kube = kube.NewClient(fc)
+
+			noTeamOpts := readCreateOptions(t, h, "")
+			if noTeamOpts.SandboxRequired || noTeamOpts.Blocked != nil {
+				t.Fatalf("configured=%v: expected unblocked standard Kata options, got %+v", configured, noTeamOpts)
+			}
+
+			// ListTeams projects sandboxConfigured accurately.
+			w := httptest.NewRecorder()
+			h.ListTeams(w, httptest.NewRequest(http.MethodGet, "/api/v1/teams", nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("ListTeams: %d %s", w.Code, w.Body.String())
+			}
+			var summaries []TeamSummary
+			if err := json.Unmarshal(w.Body.Bytes(), &summaries); err != nil {
+				t.Fatal(err)
+			}
+			byName := map[string]bool{}
+			for _, s := range summaries {
+				byName[s.Name] = s.SandboxConfigured
+			}
+			if !byName[sandboxTeam.Name] || byName[legacyTeam.Name] {
+				t.Fatalf("unexpected sandboxConfigured summaries: %+v", summaries)
+			}
+		}
+	})
+
+	t.Run("platform read error fails closed with 503", func(t *testing.T) {
+		h, _ := creationPolicyHandler(sandboxTeam, policy)
+		h.Config.SandboxStoragePlatformNamespace = "cetirun-system"
+		h.Config.SandboxStoragePlatformConfigMapName = "missing-platform"
+		fc := newFakeClient(sandboxTeam.DeepCopy(), policy.DeepCopy(), catalogConfigMap("gpt-6", "gpt-6-mini"))
+		h.Kube = kube.NewClient(interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == "missing-platform" {
+					return errors.New("backend failure")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}))
+		r := managementRequest(http.MethodGet, "")
+		r.URL.Path = "/api/v1/instance/create-options"
+		w := httptest.NewRecorder()
+		h.GetCreateOptions(w, r)
+		if w.Code != http.StatusServiceUnavailable || errorCode(t, w) != "sandbox_platform_unavailable" {
+			t.Fatalf("expected 503 sandbox_platform_unavailable, got %d %s", w.Code, w.Body.String())
+		}
+	})
 }

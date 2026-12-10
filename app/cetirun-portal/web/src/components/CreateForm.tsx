@@ -51,6 +51,13 @@ export function CreateForm({ onCreated, onCancel }: {
   const optionsEnabled = !!features;
   const optionsQuery = useCreateOptions(team, optionsEnabled);
   const options = optionsEnabled && optionsQuery.data?.team === team && !optionsQuery.error ? optionsQuery.data : undefined;
+  const [stickySandboxRequired, setStickySandboxRequired] = useState(false);
+  useEffect(() => {
+    if (options) {
+      setStickySandboxRequired(!!options.sandboxRequired);
+    }
+  }, [options]);
+  const sandboxRequired = options ? !!options.sandboxRequired : stickySandboxRequired;
   const { refetch: refreshOptions } = optionsQuery;
   useEffect(() => {
     if (createMutation.error) void refreshOptions();
@@ -183,7 +190,7 @@ export function CreateForm({ onCreated, onCancel }: {
         />
       </Field>
 
-      <TeamPicker value={team} onChange={setTeam} />
+      <TeamPicker value={team} onChange={setTeam} required={sandboxRequired} sandboxOnly={sandboxRequired} />
       {options?.policyName && <p className="portal-note" style={{ margin: 0 }}>Agent Policy: {options.policyName}</p>}
       {options?.policyName && (
         <RateLimitsSummary limits={options.rateLimits} intro="The policy limits each Agent's own AI Gateway key:" />
@@ -195,7 +202,11 @@ export function CreateForm({ onCreated, onCancel }: {
           <Button appearance="subtle" onClick={() => { if (featuresError) void refreshFeatures(); else void refreshOptions(); }}>Retry options</Button>
         </MessageBar>
       )}
-      {options?.blocked && <MessageBar intent="error">{options.blocked.message}</MessageBar>}
+      {options?.blocked && (
+        <MessageBar intent={options.blocked.code === "sandbox_team_required" ? (team ? "warning" : "info") : "error"}>
+          {options.blocked.message}
+        </MessageBar>
+      )}
       <Field label="Agent Type">
         <Select
           value={allowedAgentTypes.includes(agentType) ? agentType : ""}

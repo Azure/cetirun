@@ -15,8 +15,12 @@ vi.mock("../../hooks/useInstance", () => ({ useCreateInstance: () => mutation })
 vi.mock("../../hooks/useFeatures", () => ({
   useFeatures: () => ({ data: { aiGatewayEnabled: true, agentIdentityEnabled: true, allowedAgentTypes: ["hermes", "openclaw", "custom"] }, isLoading: false }),
 }));
+const mockTeams = vi.hoisted(() => ({
+  data: [{ name: "restricted" }, { name: "research" }] as { name: string; role?: string; sandboxConfigured?: boolean }[],
+}));
+
 vi.mock("../../hooks/useTeams", () => ({
-  useTeams: () => ({ data: [{ name: "restricted" }, { name: "research" }], isLoading: false }),
+  useTeams: () => ({ data: mockTeams.data, isLoading: false }),
 }));
 
 function options(team = "restricted", overrides: Partial<CreateOptions> = {}): CreateOptions {
@@ -38,7 +42,11 @@ async function selectTeam(user: ReturnType<typeof userEvent.setup>, team = "rest
   await waitFor(() => expect(screen.queryByText("Loading allowed Agent options...")).not.toBeInTheDocument());
 }
 
-beforeEach(() => { mutation.mutate.mockClear(); mutation.error = null; });
+beforeEach(() => {
+  mutation.mutate.mockClear();
+  mutation.error = null;
+  mockTeams.data = [{ name: "restricted" }, { name: "research" }];
+});
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Policy-controlled Agent creation", () => {
@@ -205,5 +213,59 @@ describe("Policy-controlled Agent creation", () => {
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Agent Type" })).toHaveValue("openclaw"));
     expect(mutation.mutate).toHaveBeenCalledTimes(1);
     expect(screen.getByText("Policy changed")).toBeInTheDocument();
+  });
+
+  it("requires a Sandbox Team on Kata-less clusters while keeping mixed clusters optional", async () => {
+    mockTeams.data = [
+      { name: "restricted", sandboxConfigured: true },
+      { name: "legacy", sandboxConfigured: false },
+    ];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      const selected = new URL(url, "http://test").searchParams.get("team") ?? "";
+      if (!selected) {
+        return Promise.resolve(respond(options("", {
+          policyName: undefined,
+          sandboxRequired: true,
+          blocked: {
+            code: "sandbox_team_required",
+            message: "Standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox to create an Agent.",
+          },
+        })));
+      }
+      if (selected === "legacy") {
+        return Promise.resolve(respond(options("legacy", {
+          policyName: undefined,
+          sandboxRequired: true,
+          blocked: {
+            code: "sandbox_team_required",
+            message: "The selected Team has no Sandbox configured, and standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox, or ask an administrator to bind a Sandbox and Agent Policy to this Team.",
+          },
+        })));
+      }
+      return Promise.resolve(respond(options(selected, { sandboxRequired: true })));
+    }));
+
+    const user = userEvent.setup();
+    renderForm();
+    expect(await screen.findByText(/Standard Kata execution is not available on this cluster/)).toBeInTheDocument();
+    const teamSelect = screen.getByRole("combobox", { name: "Team" });
+    expect(within(teamSelect).queryByRole("option", { name: "(none)" })).not.toBeInTheDocument();
+    expect(within(teamSelect).getByRole("option", { name: "Choose a Team" })).toBeDisabled();
+    expect(within(teamSelect).getByRole("option", { name: "legacy (no Sandbox)" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create Agent" })).toBeDisabled();
+
+    await selectTeam(user, "legacy");
+    expect(screen.getByText(/selected Team has no Sandbox configured/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create Agent" })).toBeDisabled();
+
+    await selectTeam(user, "restricted");
+    expect(within(screen.getByRole("combobox", { name: "Team" })).queryByRole("option", { name: "(none)" })).not.toBeInTheDocument();
+    const createButton = screen.getByRole("button", { name: "Create Agent" });
+    expect(createButton).toBeEnabled();
+    await user.click(createButton);
+    expect(mutation.mutate).toHaveBeenCalledWith(expect.objectContaining({
+      team: "restricted",
+      agent: { type: "hermes" },
+    }));
   });
 });

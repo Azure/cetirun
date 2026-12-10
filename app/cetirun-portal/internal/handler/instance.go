@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -154,8 +155,9 @@ type ConditionStatus struct {
 
 // TeamSummary is the JSON response element for GET /api/v1/teams.
 type TeamSummary struct {
-	Name string `json:"name"`
-	Role string `json:"role"`
+	Name              string `json:"name"`
+	Role              string `json:"role"`
+	SandboxConfigured bool   `json:"sandboxConfigured"`
 }
 
 // ErrorResponse is the standard error envelope.
@@ -1036,9 +1038,11 @@ func (h *InstanceHandler) ListTeams(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]TeamSummary, len(teams))
 	for i, t := range teams {
+		sandboxRef := strings.TrimSpace(t.Spec.DefaultSandboxRef)
 		result[i] = TeamSummary{
-			Name: t.Name,
-			Role: t.Spec.MemberContext.Role,
+			Name:              t.Name,
+			Role:              t.Spec.MemberContext.Role,
+			SandboxConfigured: t.Spec.PolicyConfigured() && sandboxRef != "" && slices.Contains(t.Spec.SandboxRefs, sandboxRef),
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -4,11 +4,13 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/sandboxcatalog"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 )
@@ -17,6 +19,7 @@ import (
 // choices. It is a form projection, not evidence of runtime authorization.
 type CreateOptionsResponse struct {
 	Team              string                   `json:"team"`
+	SandboxRequired   bool                     `json:"sandboxRequired,omitempty"`
 	PolicyName        string                   `json:"policyName,omitempty"`
 	AllowedAgentTypes []api.AgentType          `json:"allowedAgentTypes"`
 	AIGatewayEnabled  bool                     `json:"aiGatewayEnabled"`
@@ -59,14 +62,42 @@ func (h *InstanceHandler) GetCreateOptions(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, options.CreateOptionsResponse)
 }
 
+func (h *InstanceHandler) sandboxTeamRequired(ctx context.Context) (bool, error) {
+	if h.Config.SandboxStoragePlatformNamespace == "" && h.Config.SandboxStoragePlatformConfigMapName == "" {
+		return false, nil
+	}
+	if h.Config.SandboxStoragePlatformNamespace == "" || h.Config.SandboxStoragePlatformConfigMapName == "" {
+		return false, &managementError{
+			http.StatusServiceUnavailable,
+			"sandbox_platform_unavailable",
+			"Sandbox platform configuration is incomplete; ask an administrator to check the Portal configuration",
+		}
+	}
+	options, err := h.Kube.GetSandboxStorageOptions(ctx, h.Config.SandboxStoragePlatformNamespace, h.Config.SandboxStoragePlatformConfigMapName)
+	if err != nil {
+		return false, &managementError{
+			http.StatusServiceUnavailable,
+			"sandbox_platform_unavailable",
+			"Unable to read cluster Sandbox runtime options; retry after the platform configuration is available",
+		}
+	}
+	kataAvailable := len(options.HomeAccessModes[api.SandboxKata]) > 0 ||
+		slices.ContainsFunc(options.Pools, func(pool sandboxcatalog.Pool) bool { return pool.Type == api.SandboxKata })
+	return !kataAvailable, nil
+}
+
 func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam string) (*creationOptions, error) {
 	team, sandboxRef, err := h.resolveSelectedTeam(r, requestedTeam)
 	if err != nil {
 		return nil, err
 	}
+	sandboxRequired, err := h.sandboxTeamRequired(r.Context())
+	if err != nil {
+		return nil, err
+	}
 	claims, _ := auth.ClaimsFromContext(r.Context())
 	options := &creationOptions{CreateOptionsResponse: CreateOptionsResponse{
-		Team: strings.TrimSpace(requestedTeam), AllowedAgentTypes: []api.AgentType{},
+		Team: strings.TrimSpace(requestedTeam), SandboxRequired: sandboxRequired, AllowedAgentTypes: []api.AgentType{},
 		AIGatewayEnabled: h.Config.AIGatewayEnabled,
 		Gateway:          AIGatewayCatalogResponse{SharedModels: []api.AIGatewayCatalogModel{}, AgentTypes: []api.AgentType{}},
 		AgentIdentity:    CreateIdentityOptions{Allowed: h.Config.AgentIdentityEnabled && claims.TenantID != "" && claims.ObjectID != ""},
@@ -89,6 +120,12 @@ func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam 
 	// is created with one.
 	options.Gateway.DecisionModels = nil
 	options.ModelRouters = teamModelRouterNames(team, nil)
+	if sandboxRequired && sandboxRef == "" {
+		if team == nil {
+			return block("sandbox_team_required", "Standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox to create an Agent.")
+		}
+		return block("sandbox_team_required", "The selected Team has no Sandbox configured, and standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox, or ask an administrator to bind a Sandbox and Agent Policy to this Team.")
+	}
 	if team != nil && team.Spec.PolicyConfigured() {
 		policy, err := h.Kube.GetAgentPolicy(r.Context(), team.Spec.AgentPolicyRef)
 		if err != nil {
@@ -177,6 +214,15 @@ func (h *InstanceHandler) resolveTeamBinding(w http.ResponseWriter, r *http.Requ
 	team, sandboxRef, err := h.resolveSelectedTeam(r, requestedTeam)
 	if err != nil {
 		writeManagementError(w, err)
+		return "", "", false
+	}
+	sandboxRequired, err := h.sandboxTeamRequired(r.Context())
+	if err != nil {
+		writeManagementError(w, err)
+		return "", "", false
+	}
+	if sandboxRequired && sandboxRef == "" {
+		writeError(w, http.StatusConflict, "sandbox_team_required", "Standard Kata execution is not available on this cluster; select a Team configured with a Sandbox")
 		return "", "", false
 	}
 	if team == nil {
