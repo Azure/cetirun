@@ -36,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type maintenanceTestHelm struct {
@@ -2303,6 +2304,113 @@ func TestHelmMaintenanceCompletesAResumeAfterAnOrdinaryChange(t *testing.T) {
 	if handled, err := f.runMaintenance(); err != nil || handled || f.agentCurrent().Status.HelmMaintenance != nil {
 		t.Fatalf("an ordinary change kept a resumed handoff open: handled %v, error %v, status %+v",
 			handled, err, f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
+// The resume removed its markers, and the Agent was paused before the
+// Operator cleared the status. No request came, so the resumed handoff
+// completes and keeps its record, the proof that its release completed.
+func TestHelmMaintenanceCompletesAResumeAfterAPause(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		blocked bool
+	}{
+		{"its Released status", false},
+		{"the status of a check of its resume that failed once", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReleased)
+			left := f.agentCurrent().Status.HelmMaintenance.DeepCopy()
+			f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+			if test.blocked {
+				left.Phase, left.Reason, left.Message, left.ObservedGeneration =
+					api.HelmMaintenancePhaseBlocked, "MaintenanceResumeBlocked", "MaintenanceResumeBlocked", f.agentCurrent().Generation
+			}
+			if handled, err := f.runMaintenance(); err != nil || handled || f.marked() {
+				t.Fatal("the handoff did not resume", handled, err)
+			}
+			// The status that the resume cleared is back, as if its write had failed.
+			agent := f.agentCurrent()
+			agent.Status.HelmMaintenance = left
+			if err := f.kube.Status().Update(f.ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = true })
+			handled, err := f.runMaintenance()
+			_, record, readErr := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+			if err != nil || handled || f.agentCurrent().Status.HelmMaintenance != nil || readErr != nil || record == nil || !record.Resumed {
+				t.Fatalf("a pause after the resume did not complete the resumed handoff with its record: handled %v, error %v, status %+v, record %+v %v",
+					handled, err, f.agentCurrent().Status.HelmMaintenance, record, readErr)
+			}
+		})
+	}
+}
+
+// A later request reuses the ID of a resumed handoff while the Released status
+// of that handoff is still there, so its Blocked status keeps the revision of
+// the handoff. The withdrawal of that request deletes the record of the
+// resumed handoff only once the status is clear: an Operator that stops
+// before the status is clear finds the record again, not a lost checkpoint.
+func TestHelmMaintenanceKeepsAResumedRecordUntilItsStatusIsClear(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	released := f.agentCurrent().Status.HelmMaintenance.DeepCopy()
+	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+	if handled, err := f.runMaintenance(); err != nil || handled || f.marked() {
+		t.Fatal("the handoff did not resume", handled, err)
+	}
+	agent := f.agentCurrent()
+	agent.Status.HelmMaintenance = released
+	if err := f.kube.Status().Update(f.ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	f.r.Runtime.CetiAdmin = nil
+	f.updateAgent(func(a *api.Agent) {
+		a.Spec.Suspended = true
+		a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: released.RequestID, ExpectedRevision: int64(f.h.current.Version)}
+	})
+	_, _ = f.runMaintenance()
+	if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Phase != api.HelmMaintenancePhaseBlocked || status.Revision == 0 {
+		t.Fatalf("the later request did not keep the revision of the handoff: %+v", status)
+	}
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	// The write that clears the status fails once.
+	failed := false
+	f.r.Runtime.Client = interceptor.NewClient(f.kube.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, object client.Object, patch client.Patch, options ...client.SubResourcePatchOption) error {
+			if agent, ok := object.(*api.Agent); ok && agent.Status.HelmMaintenance == nil && !failed {
+				failed = true
+				return errors.New("synthetic failure of the write that clears the status")
+			}
+			return c.SubResource(subResource).Patch(ctx, object, patch, options...)
+		},
+	})
+	for range 6 {
+		_, _ = f.runMaintenance()
+		f.observeStopped()
+		if failed {
+			break
+		}
+	}
+	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if status := f.agentCurrent().Status.HelmMaintenance; !failed || err != nil || record == nil || !record.Resumed || status == nil {
+		t.Fatalf("the record of the resumed handoff went before its status: status %+v, record %+v %v", status, record, err)
+	}
+	for range 4 {
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil && status.Reason == "MaintenanceCheckpointLost" {
+			t.Fatalf("the withdrawal lost the record of the resumed handoff: %+v", status)
+		}
+		_, _ = f.runMaintenance()
+		f.observeStopped()
+	}
+	_, record, err = f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if status := f.agentCurrent().Status.HelmMaintenance; status != nil || err != nil || record != nil {
+		t.Fatalf("the withdrawal did not end: status %+v, record %+v %v", status, record, err)
 	}
 }
 
