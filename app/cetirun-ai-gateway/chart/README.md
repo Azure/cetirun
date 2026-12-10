@@ -2708,9 +2708,12 @@ these actions:
   rest of the `reasoning` object stays. A turn can carry `reasoning_effort`
   beside the `reasoning` object, for example from the deployment's
   `extra_body`, which LiteLLM lays over each turn. LiteLLM sends both, so both
-  get a level that the deployment takes. A parameter that the deployment allows
+  get a level that the deployment takes. Reasoning that the deployment allows
   with `allowed_openai_params` stays, but not an effort that the deployment
-  does not take. As the turn does not go through the mapper, a deployment that
+  does not take. The guard judges the sampling parameters beside the reasoning
+  that the turn then sends, so an allowed sampling parameter also goes where
+  the model refuses it beside that reasoning, because the provider refuses it.
+  As the turn does not go through the mapper, a deployment that
   declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
   of a turn that these levels take. A deployment that declares no levels keeps
   it with `model_info.supports_reasoning: true`, also under a name such as
