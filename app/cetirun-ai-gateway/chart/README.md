@@ -478,9 +478,12 @@ keeps its other fields when its effort goes, because LiteLLM sends it as the
 `reasoning_effort` too, because LiteLLM would send it in place of the object.
 The model then reasons at its default effort. On Chat Completions, a deployment
 can set a default effort in `litellm_params.extra_body.reasoning_effort`.
-LiteLLM sends it as it is to a request without its own `reasoning_effort`, so
-the guard changes that default in the same way. A request's own
-`reasoning_effort` replaces the default. On the Responses API, a deployment can
+LiteLLM sends it as it is, also beside a default `reasoning_effort` of the
+deployment at the top level. The OpenAI SDK merges `extra_body` into the
+request last, so the model gets the effort in `extra_body`. The guard changes
+each of these defaults in the same way. A request's own `reasoning_effort`
+replaces the default in `extra_body`, because LiteLLM's router removes that
+default first. On the Responses API, a deployment can
 set a default `reasoning` object in `litellm_params.extra_body.reasoning`.
 LiteLLM lays `extra_body` over the request that it built, so that object
 replaces the request's own `reasoning`. The guard changes its effort in the
@@ -489,8 +492,8 @@ in a copy of `extra_body`, so the deployment's default stays as it is for
 other requests.
 
 The guard judges the sampling parameters of a request by the effort that the
-model gets, and by the effort that LiteLLM's own check reads first: the
-request's own, else the model's default. A parameter goes when either of them
+model gets, and by the effort that LiteLLM's own check reads first: the one at
+the top level, else the model's default. A parameter goes when either of them
 refuses it. For example, `gpt-5.1` that declares `low` and `high`, with a
 default effort of `none` in `extra_body`, gets `low`, and a `temperature` of
 `0` goes, because the model refuses it while it reasons. `gpt-5.5`, whose
@@ -500,7 +503,9 @@ the Responses API, LiteLLM's mapper checks the request's own reasoning before
 LiteLLM lays `extra_body` over the request. Sampling parameters in
 `extra_body` itself reach the model without LiteLLM's check, so they go from a
 copy of `extra_body` where the model refuses them beside the effort that it
-gets, and stay beside `none`.
+gets, and stay beside `none`. For example, `gpt-5.1` with a default of `high`
+at the top level, and `none` and `logprobs: true` in `extra_body`, keeps
+`logprobs`, because the model gets `none`.
 
 The guard sends a level that the deployment takes also with `drop_params`.
 With `drop_params` alone, LiteLLM drops a level that the model does not take,
@@ -547,9 +552,10 @@ let `max` through, because its Responses API takes it. Chat Completions refuses
 it, so the guard leaves out `max` on a Chat Completions request, unless LiteLLM
 sends the request through its Responses API. LiteLLM does so, for example, for
 a request with function tools and a reasoning effort, and for one with a
-reasoning effort and a reasoning summary, such as
-`extra_body.reasoningSummary`, unless `additional_drop_params` remove the
-summary. For `gpt-6-sol`, `max`
+reasoning effort and a reasoning summary, such as `reasoningSummary` in the
+request or in `extra_body`. LiteLLM packs the request's own summary into
+`extra_body`, so `additional_drop_params` that remove `extra_body` or the
+summary remove it in both places. For `gpt-6-sol`, `max`
 then becomes `xhigh`. On the Responses API, LiteLLM's mapper of that
 API refuses a level that the price table entry for the model's name marks as
 refused, also on Azure. When LiteLLM sends a Responses API request through Chat
@@ -2684,8 +2690,10 @@ these actions:
   `reasoning.effort`. The mapper refuses `temperature` other than 1 and `top_p`
   unless the effort resolves to `none`, also when `allowed_openai_params` lists
   them. With `drop_params`, LiteLLM drops them instead, and then sends those
-  that `allowed_openai_params` lists as the request gives them. The guard then
-  keeps these. This also applies to another LiteLLM proxy. LiteLLM sends a
+  that `allowed_openai_params` lists as the request gives them. The model still
+  refuses them while it reasons, so the guard removes these too:
+  `allowed_openai_params` lets them past LiteLLM's mapper only. This also
+  applies to another LiteLLM proxy. LiteLLM sends a
   Responses API request through Chat Completions when it has no such mapper for
   the provider, and when the deployment sets `use_chat_completions_api: true`
   or its model starts with `openai/chat_completions/`. The guard then judges
@@ -2707,8 +2715,17 @@ these actions:
   becomes a level that the deployment takes, as the next item tells, and the
   rest of the `reasoning` object stays. A turn can carry `reasoning_effort`
   beside the `reasoning` object, for example from the deployment's
-  `extra_body`, which LiteLLM lays over each turn. LiteLLM sends both, so both
-  get a level that the deployment takes. Reasoning that the deployment allows
+  `extra_body`, which LiteLLM lays over each turn. Both get a level that the
+  deployment takes. Then the guard moves `reasoning_effort` into the
+  `reasoning` object, because the Responses API refuses `reasoning_effort` as a
+  field of its own. The fields of the turn's own `reasoning` object stay. An
+  effort of `default` goes from a turn to a deployment that declares its levels
+  in `model_info.reasoning_effort_levels`, also `[]`, and the rest of the
+  object stays. Over HTTP, LiteLLM sends no effort for `default` to such a
+  deployment, and the model reasons at its own default. This also applies to a
+  default `reasoning_effort` of the deployment, which LiteLLM fills into the
+  `reasoning` object of a turn. A deployment that declares no levels keeps
+  `default`, as over HTTP. Reasoning that the deployment allows
   with `allowed_openai_params` stays, but not an effort that the deployment
   does not take. The guard judges the sampling parameters beside the reasoning
   that the turn then sends, so an allowed sampling parameter also goes where
