@@ -131,8 +131,9 @@ The run ends after the check when that state is the same as in the last
 complete run, that run is less than 24 hours old, the issue state that it saved
 is unchanged, and no Slack report waits for its delivery check. Otherwise the
 run is complete. At its end, it reads the state again, and it records that
-state with the issue state that it saved only when the state did not change
-while it ran. A check that fails makes the run complete, and after a complete
+state with the issue state that it saved only when nothing in that state
+changed while it ran, not even for a while. A check that fails makes the run
+complete, and after a complete
 run that could not record its state, the next run is complete too.
 
 So the monitor reports a change of that state at the next run, as before. A

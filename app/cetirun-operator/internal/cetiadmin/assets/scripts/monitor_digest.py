@@ -6,8 +6,9 @@
 
 check reads, with read-only kubectl requests in context cetiadmin, the state that the monitor task checks: each
 Agent's phase, suspension, maintenance, and conditions; in each Agent namespace and in each other namespace whose
-Pods CetiAdmin may list, the workloads, Pods, PVCs, Services with their ports and endpoints, routes, and network
-policies; the nodes; the cluster-wide Cilium policies; and the delivery destination of the monitor. CetiAdmin's own
+Pods CetiAdmin may list, the workloads, Pods, PVCs, Services with their ports and endpoints (counted for each port
+tuple), routes, and network policies; the nodes; the cluster-wide Cilium policies; and the delivery destination of
+the monitor. CetiAdmin's own
 Agent and namespace are left out, and so are times, messages, addresses, the names of healthy Pods, and other values
 that change while the state stays the same; an unhealthy Pod keeps its name and UID, and each container's restart
 count stays in. check prints {"result": "unchanged"} only when the digest of that state equals the one that the last
@@ -18,8 +19,10 @@ the pending digest of any earlier check, and a failure is a change without a pen
 check runs the whole task and cannot commit an earlier run's state.
 
 commit --check-id, at the end of a run that completed and saved monitor-state.json, reads the state again. Only when
-it is still the one that the run's check read does it commit that digest, with the hash of the saved issue state;
-it never takes the pending digest of another check.
+both the state and the change markers that Kubernetes keeps for the objects behind it (resource versions,
+generations, condition transitions) are still the ones that the run's check read does it commit that digest, with the
+hash of the saved issue state; a change during the run, also one that a later change reversed, leaves the next run
+complete. It never takes the pending digest of another check.
 
 Each command prints one JSON object. Nothing reads a Secret or prints command output.
 """
@@ -48,7 +51,7 @@ COMMITTED = "monitor-digest.json"
 PENDING = "monitor-digest-pending.json"
 ISSUE_STATE = "monitor-state.json"
 DIGEST_FIELDS = {"version", "instanceUID", "digest", "sections", "checkedAt"}
-PENDING_FIELDS = DIGEST_FIELDS | {"checkId"}
+PENDING_FIELDS = DIGEST_FIELDS | {"checkId", "marks"}
 COMMITTED_FIELDS = DIGEST_FIELDS | {"assessment"}
 MAX_FILE_BYTES = 1 << 20
 KUBECONFIG = "/var/run/cetirun/kubernetes/config"
@@ -68,6 +71,9 @@ ROUTES = "virtualservices.networking.istio.io"
 CILIUM = "ciliumnetworkpolicies.cilium.io"
 CILIUM_CLUSTER = "ciliumclusterwidenetworkpolicies.cilium.io"
 PRESSURE = ("DiskPressure", "MemoryPressure", "NetworkUnavailable", "PIDPressure")
+VERSIONED = {"Pod", "PersistentVolumeClaim", "Service", "EndpointSlice"}
+GENERATIONS = {"Deployment", "StatefulSet", "DaemonSet", "NetworkPolicy", "VirtualService", "CiliumNetworkPolicy",
+               "CiliumClusterwideNetworkPolicy"}
 MAX_SECTIONS_SHOWN = 20
 
 
@@ -189,7 +195,7 @@ def read_digest(directory, name, instance_uid, fields):
             or not HEX.fullmatch(value["digest"]) or not isinstance(value["sections"], dict)
             or not all(isinstance(key, str) and isinstance(item, str) for key, item in value["sections"].items())
             or not all(isinstance(value[key], str) and pattern.fullmatch(value[key])
-                       for key, pattern in (("checkId", CHECK_ID), ("assessment", HEX)) if key in fields)):
+                       for key, pattern in (("checkId", CHECK_ID), ("assessment", HEX), ("marks", HEX)) if key in fields)):
         raise DigestError("state_conflict")
     try:
         checked = datetime.strptime(value["checkedAt"], TIME_FORMAT).replace(tzinfo=timezone.utc)
@@ -405,19 +411,39 @@ def endpoint_lines(slices):
         service = ((item.get("metadata") or {}).get("labels") or {}).get("kubernetes.io/service-name")
         if not service:
             continue
-        ready, total, ports = counts.get(service, (0, 0, set()))
+        # A named targetPort can resolve to other ports in other Pods, whose endpoints are in other slices: count
+        # the endpoints of each port tuple, so that a ready backend moving to another port is a change.
+        ports = ",".join(sorted(f"{port.get('name') or '-'}:{port.get('port')}/{port.get('protocol') or 'TCP'}"
+                                for port in item.get("ports") or [] if isinstance(port, dict))) or "-"
+        ready, total = counts.get((service, ports), (0, 0))
         for endpoint in item.get("endpoints") or []:
             if isinstance(endpoint, dict):
                 total += 1
                 ready += (endpoint.get("conditions") or {}).get("ready") is True
-        ports |= {f"{port.get('name') or '-'}:{port.get('port')}/{port.get('protocol') or 'TCP'}"
-                  for port in item.get("ports") or [] if isinstance(port, dict)}
-        counts[service] = (ready, total, ports)
-    return [f"endpoints {service} ready={ready} total={total} ports={','.join(sorted(ports)) or '-'}"
-            for service, (ready, total, ports) in counts.items()]
+        counts[(service, ports)] = (ready, total)
+    return [f"endpoints {service} ports={ports} ready={ready} total={total}"
+            for (service, ports), (ready, total) in counts.items()]
+
+
+def object_mark(item):
+    """The change marker of an object, which Kubernetes moves on with each change of it, also one that a later change
+    reverses: the resourceVersion of an object that nothing writes while its state stays the same, and the generation
+    of one whose status other controllers may write."""
+    kind, meta = item.get("kind"), item.get("metadata") or {}
+    if kind in VERSIONED:
+        return f"{kind}/{meta.get('name')} {meta.get('uid')} resourceVersion={meta.get('resourceVersion')}"
+    if kind in GENERATIONS:
+        return f"{kind}/{meta.get('name')} {meta.get('uid')} generation={meta.get('generation')}"
+    return None
+
+
+def transitions(item):
+    return " ".join(sorted(f"{c.get('type')}={c.get('status')}@{c.get('lastTransitionTime')}"
+                           for c in (item.get("status") or {}).get("conditions") or [] if isinstance(c, dict)))
 
 
 def namespace_lines(kubectl, namespace, optional):
+    """The state lines of a namespace, and the change markers of the objects behind them."""
     resources = [*NAMESPACED, *optional]
     items, failure = kubectl.items(",".join(resources), namespace)
     errors = []
@@ -430,9 +456,15 @@ def namespace_lines(kubectl, namespace, optional):
                 errors.append(f"error {resource} {failure}")
             else:
                 items.extend(found)
-    lines = [line for line in map(object_line, items) if line]
+    lines, marks = [], []
+    for item in items:
+        line = object_line(item)
+        if line:
+            lines.append(line)
+        if line or item.get("kind") == "EndpointSlice":
+            marks.append(object_mark(item))
     lines += endpoint_lines([item for item in items if item.get("kind") == "EndpointSlice"])
-    return sorted(lines + errors)
+    return sorted(lines + errors), sorted(mark for mark in marks if mark)
 
 
 def node_line(node):
@@ -444,9 +476,11 @@ def node_line(node):
 
 
 def collect(kubectl, config):
-    """The checked state, by section: sorted lines without values that change while the state stays the same."""
+    """The checked state, by section: sorted lines without values that change while the state stays the same; and
+    the change markers of the objects behind them, by section."""
     # A new destination has no record of the issues that the old one got: its first run must be complete.
     sections = {"delivery": [f"deliver {config['destination']}"]}
+    marks = {}
     agents, failure = kubectl.items("agents.cetirun.microsoft.com")
     agent_namespaces = set()
     if failure is not None:
@@ -454,6 +488,11 @@ def collect(kubectl, config):
     else:
         managed = [agent for agent in agents if (agent.get("metadata") or {}).get("uid") != config["uid"]]
         sections["agents"] = sorted(agent_line(agent) for agent in managed)
+        # The operator writes the status of an Agent at each reconcile: its generation and the transitions of its
+        # conditions mark a change.
+        marks["agents"] = sorted(f"agent {(agent.get('metadata') or {}).get('uid')} "
+                                 f"generation={(agent.get('metadata') or {}).get('generation')} {transitions(agent)}"
+                                 for agent in managed)
         agent_namespaces = {(agent.get("status") or {}).get("namespace") for agent in managed} - {None, ""}
     agent_namespaces.discard(config["namespace"])
 
@@ -469,6 +508,9 @@ def collect(kubectl, config):
 
     nodes, failure = kubectl.items("nodes")
     sections["nodes"] = [f"error nodes {failure}"] if failure is not None else sorted(map(node_line, nodes))
+    # A node's heartbeats rewrite it: the transitions of its conditions mark a change.
+    marks["nodes"] = [] if failure is not None else sorted(
+        f"node {(node.get('metadata') or {}).get('name')} {transitions(node)}" for node in nodes)
     if CILIUM_CLUSTER in installed:
         policies, failure = kubectl.items(CILIUM_CLUSTER)
         if failure is not None:
@@ -476,6 +518,7 @@ def collect(kubectl, config):
         else:
             cluster += [f"ciliumclusterwidenetworkpolicy {(policy.get('metadata') or {}).get('name')} "
                         f"spec={short_hash([policy.get('spec'), policy.get('specs')])}" for policy in policies]
+            marks["cluster"] = sorted(filter(None, map(object_mark, policies)))
     sections["cluster"] = sorted(cluster)
 
     namespaces, failure = kubectl.items("namespaces")
@@ -492,15 +535,21 @@ def collect(kubectl, config):
                                             + [f"error {name} {answer}" for name, answer in answers.items()
                                                if answer not in (True, False)])
         targets = sorted(agent_namespaces | readable)
-        for name, lines in zip(targets, pool.map(lambda name: namespace_lines(kubectl, name, optional), targets)):
+        for name, (lines, namespace_marks) in zip(
+                targets, pool.map(lambda name: namespace_lines(kubectl, name, optional), targets)):
             sections[f"namespace/{name}"] = lines
-    return sections
+            marks[f"namespace/{name}"] = namespace_marks
+    return sections, marks
 
 
 def digest_of(sections):
     hashes = {name: hashlib.sha256(json.dumps(lines).encode()).hexdigest() for name, lines in sections.items()}
     digest = hashlib.sha256(json.dumps({"version": VERSION, "sections": hashes}, sort_keys=True).encode()).hexdigest()
     return digest, hashes
+
+
+def marks_digest(marks):
+    return hashlib.sha256(json.dumps(marks, sort_keys=True).encode()).hexdigest()
 
 
 def check(config, directory):
@@ -510,7 +559,7 @@ def check(config, directory):
         # check then fails, so that no later commit can take a state that the current run did not read.
         remove_private(directory, directory_fd, PENDING)
         committed = read_digest(directory, COMMITTED, config["uid"], COMMITTED_FIELDS)
-        sections = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
+        sections, marks = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
         digest, hashes = digest_of(sections)
         reasons, changed = [], []
         if committed is None:
@@ -534,7 +583,7 @@ def check(config, directory):
         check_id = secrets.token_hex(8)
         write_private_json(directory, directory_fd, PENDING, {
             "version": VERSION, "instanceUID": config["uid"], "checkId": check_id, "digest": digest,
-            "sections": hashes, "checkedAt": checked.strftime(TIME_FORMAT)})
+            "sections": hashes, "marks": marks_digest(marks), "checkedAt": checked.strftime(TIME_FORMAT)})
         result = {"result": "changed", "reasons": reasons, "checkId": check_id}
         if changed:
             result["sections"] = changed[:MAX_SECTIONS_SHOWN]
@@ -553,12 +602,14 @@ def commit(config, directory, check_id):
         assessment = assessment_hash(directory)
         if assessment is None:
             return {"result": "not_committed", "reasons": ["no_assessment"]}
-        # The run assessed the state while it ran. Its check read the state at its start, so that digest stands for
-        # the saved assessment only when the state at its end is the same; otherwise the next run is complete.
-        digest, _ = digest_of(collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config))
-        if digest != pending["digest"]:
+        # The run assessed the state between its check and this commit. The digest of its check stands for that
+        # assessment only when nothing that it covers changed in between: the same state, and the same change markers,
+        # so that a change that a later change reversed during the run also leaves the next run complete.
+        sections, marks = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
+        digest, _ = digest_of(sections)
+        if digest != pending["digest"] or marks_digest(marks) != pending["marks"]:
             return {"result": "not_committed", "reasons": ["state_changed_during_run"]}
-        record = {key: value for key, value in pending.items() if key != "checkId"}
+        record = {key: value for key, value in pending.items() if key not in ("checkId", "marks")}
         write_private_json(directory, directory_fd, COMMITTED, {
             **record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT), "assessment": assessment})
         return {"result": "committed"}

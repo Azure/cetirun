@@ -51,7 +51,7 @@ def agent(name, namespace, phase="Ready", suspended=False):
 
 
 def meta(namespace, name, **extra):
-    return {"name": name, "namespace": namespace, "uid": f"{namespace}-{name}", "resourceVersion": "1",
+    return {"name": name, "namespace": namespace, "uid": f"{namespace}-{name}", "resourceVersion": "1", "generation": 1,
             "managedFields": [{"manager": "operator", "time": WHEN}], **extra}
 
 
@@ -72,9 +72,9 @@ def pod(namespace, name, owner_kind, owner_name, *, labels=None, restarts=0, wai
     }
 
 
-def endpoint_slice(namespace, service, *ready, port=9120):
+def endpoint_slice(namespace, service, *ready, port=9120, name=None):
     return {"kind": "EndpointSlice",
-            "metadata": meta(namespace, f"{service}-x1", labels={"kubernetes.io/service-name": service}),
+            "metadata": meta(namespace, name or f"{service}-x1", labels={"kubernetes.io/service-name": service}),
             "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
             "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": item}, "targetRef": {"name": "p"}}
                           for item in ready]}
@@ -101,8 +101,9 @@ def agent_objects(namespace, name):
 
 def node(name, ready="True"):
     return {"kind": "Node", "metadata": {"name": name, "resourceVersion": "1"}, "spec": {},
-            "status": {"conditions": [{"type": "Ready", "status": ready, "lastHeartbeatTime": WHEN},
-                                      {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": WHEN}]}}
+            "status": {"conditions": [
+                {"type": "Ready", "status": ready, "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN},
+                {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN}]}}
 
 
 def cluster():
@@ -503,6 +504,71 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.commit(), {"reasons": ["no_assessment"], "result": "not_committed"})
         self.assertFalse((self.state_dir / "monitor-digest.json").exists())
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+
+    def test_endpoints_count_for_each_port_tuple(self):
+        def multi(first, second):
+            value = cluster()
+            value["objects"]["cetirun-system"] += [
+                endpoint_slice("cetirun-system", "multi", first, port=8080, name="multi-a"),
+                endpoint_slice("cetirun-system", "multi", second, port=9090, name="multi-b")]
+            return value
+
+        self.write_cluster(multi(True, False))
+        self.check()
+        self.save_assessment("working port")
+        self.assertEqual(self.commit(), {"result": "committed"})
+        # The only ready backend moves to the unused port: the same port set, and the same counts in total.
+        self.write_cluster(multi(False, True))
+        self.assertEqual(self.check()["sections"], ["namespace/cetirun-system"])
+
+    def test_a_change_that_a_later_change_reverses_during_the_run_is_not_committed(self):
+        committed = self.baseline()
+        later = "2030-01-03T00:00:00Z"
+        flips = {
+            "route": lambda value: value["objects"]["cetirun-alpha"][4]["metadata"].update(generation=3),
+            "Service": lambda value: value["objects"]["cetirun-alpha"][6]["metadata"].update(resourceVersion="7"),
+            "endpoints": lambda value: value["objects"]["cetirun-alpha"][3]["metadata"].update(resourceVersion="7"),
+            "Pod": lambda value: value["objects"]["cetirun-alpha"][1]["metadata"].update(resourceVersion="7"),
+            "workload": lambda value: value["objects"]["cetirun-system"][0]["metadata"].update(generation=3),
+            "Agent condition": lambda value: value["agents"][1]["status"]["conditions"][0].update(lastTransitionTime=later),
+            "node condition": lambda value: value["nodes"][0]["status"]["conditions"][0].update(lastTransitionTime=later),
+            "cluster policy": lambda value: value["ccnp"][0]["metadata"].update(generation=3),
+        }
+        for name, flip in flips.items():
+            with self.subTest(flip=name):
+                (self.state_dir / "monitor-digest.json").write_bytes(committed)
+                self.write_cluster(cluster())
+                self.save_assessment(f"before {name}")
+                self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+                # During the run, the object changes and then changes back: the same state, a new change marker.
+                value = cluster()
+                flip(value)
+                self.write_cluster(value)
+                self.save_assessment(f"after {name}")
+                self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
+                self.assertEqual((self.state_dir / "monitor-digest.json").read_bytes(), committed)
+
+    def test_writes_that_leave_the_state_as_it_was_do_not_block_the_commit(self):
+        self.baseline()
+        self.save_assessment("before")
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+        value = cluster()
+        for item in value["agents"]:
+            item["metadata"]["resourceVersion"] = "300"
+            item["status"]["lastReconcileTime"] = "2030-01-02T00:00:00Z"
+            item["status"]["aiGateway"]["lastVerifiedTime"] = "2030-01-02T00:00:00Z"
+            for entry in item["status"]["conditions"]:
+                entry["message"] = "reconciled again"
+        for item in value["nodes"]:
+            item["metadata"]["resourceVersion"] = "300"
+            for entry in item["status"]["conditions"]:
+                entry["lastHeartbeatTime"] = "2030-01-02T00:00:00Z"
+        for item in value["objects"]["cetirun-alpha"]:
+            if item["kind"] in ("StatefulSet", "VirtualService", "NetworkPolicy"):
+                item["metadata"]["resourceVersion"] = "300"  # a status write of another controller
+        self.write_cluster(value)
+        self.save_assessment("after")
+        self.assertEqual(self.commit(), {"result": "committed"})
 
     def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
         self.baseline()
