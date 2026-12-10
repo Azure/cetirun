@@ -186,7 +186,9 @@ The `cetiadmin` skill sorts the operations of the model into tiers:
 
 - **No confirmation:** health checks, bounded logs, restarts of eligible Pods
   of standard Agents, native authentication rotation, and recovery of failed
-  Helm releases.
+  Helm releases. A Pod is eligible when a restart can repair its failure, for
+  example a crash loop. A restart does not repair a DNS, network, or route
+  failure.
 - **Administrator confirmation:** batch creation, planned version upgrades,
   rollback without a fault, changes to resource limits, and PVC expansion.
 - **Out of scope:** changes to RBAC, policies, identity, platform
@@ -194,9 +196,12 @@ The `cetiadmin` skill sorts the operations of the model into tiers:
   skill leaves these changes to another authorized principal.
 
 The skill also sets rate limits, for example 30 Kubernetes API writes and 10
-`kubectl exec` calls each minute.
+`kubectl exec` calls each minute. It tells CetiAdmin to use `kubectl exec` only
+in the Agent that it diagnoses, and not to send model requests from an Agent:
+such a request adds a conversation to the history of the owner and spends the
+budget of the Agent.
 
-> **Warning:** These tiers and rate limits are instructions to the model. They
+> **Warning:** These tiers and rules are instructions to the model. They
 > are not an approval service, and the platform does not enforce them. Only
 > Kubernetes RBAC and admission limit what CetiAdmin can do. Give the owner role
 > only to a person who is permitted to have the [access](#access) of CetiAdmin.

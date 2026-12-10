@@ -184,6 +184,51 @@ upstream, authentication denial, and mTLS failure are different causes.
 Read the current endpoint and TLS binding rather than assuming a 302 response,
 an alias subdomain, or port 18789.
 
+A route that differs from the Agent's Service, for example a VirtualService
+destination port that the Service does not have, can come from a write outside
+the Operator. A route can also fail with the right destination: its `hosts` or
+`gateways` no longer bind it to the host and the ingress Gateway of the
+platform, its `exportTo` hides it from the ingress gateway, or a rule matches
+other requests or does something else with them. The standard route of an
+Agent is the VirtualService `cetirun-<Agent name>` in the namespace of the
+Agent. Read only its hosts, gateways, `exportTo`, the match and the action of
+each HTTP rule, and its managed-field entries. Do not print other routes or the
+rest of this one: headers and annotations can hold values that must not reach
+the model and, by default, the spend logs of the AI Gateway.
+
+```sh
+kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get virtualservice "cetirun-$CETIADMIN_TARGET_NAME" --show-managed-fields -o jsonpath='hosts={.spec.hosts} gateways={.spec.gateways} exportTo={.spec.exportTo}{"\n"}{range .spec.http[*]}match={.match[*].uri} upgrade={.match[*].headers.upgrade} rewrite={.rewrite.uri} redirect={.redirect.uri} {.redirect.redirectCode} route={.route[*].destination.host}:{.route[*].destination.port.number}{"\n"}{end}{range .metadata.managedFields[*]}{.manager} {.operation} {.time} {.fieldsV1}{"\n"}{end}'
+```
+
+Each rule prints its URI match with its type, `exact` or `prefix`, and its path;
+the `upgrade` header match, which only the WebSocket rule of an OpenClaw Agent
+has; and its action: a rewrite URI, a redirect URI and code, or a destination.
+Several rules can match the same path. For example, the WebSocket rule and the
+301 redirect of an OpenClaw Agent both match `/ui/<Agent name>` exactly: when the
+match of the WebSocket rule drifts, its requests reach the redirect, and only
+the match type, the path, or the action shows it. The command prints no other
+header matches and no header operations of a rule.
+
+Each managed-field entry names a manager and, in `fieldsV1`, the fields that
+this manager owns now. The HTTP routes are one field, `f:http` under `f:spec`,
+so their owner is the last manager that wrote any part of them, for example a
+path, and not necessarily the one that set the wrong match, action, or
+destination. Report that owner as the last writer of the HTTP routes; the same
+holds for `f:hosts`, `f:gateways`, and `f:exportTo`. A manager whose name starts
+with `kubectl`, for example `kubectl-patch`, used kubectl, which the Operator
+does not use. The `time` of an entry is the last write of its manager to any of
+its fields, so it does not date the wrong value either. Leave who introduced
+the wrong value, and when, unknown, unless a record of that change shows it.
+
+Report the outage when you observe it. When the Operator checks the standard
+route of a Ready Agent, about every 10 minutes, it writes the hosts, the
+gateways, and the HTTP routes again, but not every field: for example, it does
+not restore `exportTo` of an ordinary built-in Agent. The check can also fail,
+with `IngressReady` `False` and the reason `VirtualServiceFailed`. So read the
+route again after a later check with the same command, compare the affected
+field in both reads, and report whether it was restored and which entry owns it
+now. Do not infer an Operator defect from the time that passed.
+
 For a standard route that drifted, correct only permitted authoritative Agent
 intent and let the Operator regenerate the route. Observe a current
 reconciliation and the resulting Service/destination/port. A same-value patch
@@ -199,6 +244,24 @@ status only in authorized read namespaces. Do not assume every alias uses a
 separate subdomain. Report missing discovery permissions distinctly from a DNS
 failure. DNS infrastructure repair is always escalated; do not modify CoreDNS,
 Istio, node networking, or cluster policies.
+
+When names do not resolve inside one Agent, read every policy that can block its
+egress: the Kubernetes NetworkPolicies and the CiliumNetworkPolicies of its
+namespace, and the CiliumClusterwideNetworkPolicies of the cluster. A Cilium
+policy can deny egress with `egressDeny`, which no Kubernetes NetworkPolicy
+shows. Report a policy that you cannot read as missing access.
+
+Test resolution with an actual lookup in the target, for example
+`getent hosts <name>`. A TCP connection from the target to the DNS Service
+proves nothing: the Istio sidecar of the Pod accepts outbound TCP connections
+itself. Do not run commands in another Agent to compare; compare with the state
+of CoreDNS and its endpoints instead.
+
+Do not restart the Agent or delete its Pod for a DNS or network failure: the
+new Pod has the same failure. A retained restart also upgrades the Helm
+release, and the Pod of the chart's pre-upgrade hook needs DNS and istiod too:
+the hook times out while the cause lasts, and the Agent then also shows
+`Provisioning` with `HelmInstallFailed`.
 
 ## Disk usage above 85 percent
 
@@ -344,7 +407,7 @@ as degraded with that reason, and list the missing logs separately.
 | pending-install | Held, fixed-format status repair without history deletion | No compatible helper or uncertain preconditions |
 | failed release | Inspect and report | Recovery decision outside the stuck-release branch |
 | Standard route drift | Recover through Operator intent/reconciliation | Nonstandard routing or infrastructure fault |
-| DNS failure | Read authorized DNS and endpoint state | Infrastructure repair |
+| DNS failure | Read authorized DNS, endpoint, and network policy state; no restart | Infrastructure or policy repair |
 | Disk above 85% | Exact disposable-file cleanup | Still above 85%, above 95%, or no safe files; expansion needs confirmation |
 | PVC/workload Pending | Diagnose binding, CSI, capacity, and scheduling | Persistent provisioning or scheduling failure |
 | Native auth failure | Operator reconstruction or allowed helper rotation | Wrong auth domain, conflict, unsupported/protected target |
