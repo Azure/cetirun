@@ -78,16 +78,22 @@ stay available, but the Agent gets no answer from a model. A restart does not
 help. After the reset time, the AI Gateway sets the spend to zero in a job that
 runs about every ten minutes, so the condition can stay `False` for up to about
 20 minutes after the reset time. The condition reports only the budget of the
-key, not the budget of the AI Gateway team.
+key, not the budget of the AI Gateway team. While the AI Gateway refuses the key
+for another reason, the condition is `Unknown`, with that reason:
+`KeyRecordLost`, `KeyBlocked`, `NoModelEntitlement`, or `Suspended`. The budget
+does not decide the model access of the Agent then.
 
 To restore an Agent before the reset, do one of these steps:
 
 - **For a standard Agent**, raise the budget of its key in the
   AI Gateway console.
-- **For an Agent of a policy-bound Team**, raise the budget of the Agent Policy.
-  This change restarts the running Agents of the Agent Policy one time.
-- **For one Agent of a policy-bound Team**, suspend the Agent. Then set its
-  `spec.modelAccess.monthlyBudgetUSD`, up to the maximum of the Agent Policy.
+- **For an Agent of a policy-bound Team** without its own
+  `spec.modelAccess.monthlyBudgetUSD`, raise the default budget of the Agent
+  Policy. This change restarts the running Agents of the Agent Policy one time.
+  It does not change an Agent that has its own budget.
+- **For one Agent of a policy-bound Team**, or an Agent with its own budget,
+  suspend the Agent. Then set its `spec.modelAccess.monthlyBudgetUSD`, up to
+  the maximum of the Agent Policy.
   Only an admission administrator can make this change, and only while the
   Agent is suspended. Refer to
   [AgentPolicy model access](../../reference/crds/#agentpolicy-model-access).

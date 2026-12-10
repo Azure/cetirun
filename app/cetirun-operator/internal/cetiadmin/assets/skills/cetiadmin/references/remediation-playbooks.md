@@ -340,16 +340,32 @@ spend of the Agent's AI Gateway key in the current period reached its budget.
 The AI Gateway refuses each model request of the key until the budget resets.
 The key is not blocked, so the Agent can stay `Ready` and `AIGatewayReady` stays
 `True`. Read the spend, the budget, and the reset time in `status.aiGateway`
-and in the message of the condition.
+and in the message of the condition. The condition is `Unknown` while the key
+is refused for another reason that it names, for example `KeyRecordLost` or
+`KeyBlocked`: follow that reason, not the budget.
 
 Report the spent budget as a finding, with these numbers and the reset time.
 Do not restart, suspend, or resume the Agent, and do not retry its requests:
 none of them restores model access before the reset. Only a larger budget does,
-and a platform administrator sets it: the budget of the key in the AI Gateway
-console, or the budget of the Agent Policy of a policy-bound Team. The
-condition reports only the budget of the key. When model requests fail with
-the AI Gateway's budget error while the condition is `True`, the budget of the
-AI Gateway team of the Agent can be spent.
+and you cannot set it. Name the setting that decides the budget of this key:
+
+- For a standard Agent, whose Team names no Agent Policy
+  (`spec.agentPolicyRef`), and for CetiAdmin: the budget of the key, which a
+  platform administrator raises in the AI Gateway console.
+- For an Agent of a policy-bound Team without
+  `spec.modelAccess.monthlyBudgetUSD`: the default budget of the Agent Policy,
+  `spec.modelAccess.gatewayBudget.defaultMonthlyUSD`. A change restarts the
+  running Agents of the Agent Policy one time.
+- For an Agent with `spec.modelAccess.monthlyBudgetUSD`: that budget, up to
+  `maxMonthlyUSD` of the Agent Policy. A higher default of the Agent Policy
+  does not change it. An admission administrator changes it while the Agent is
+  suspended, as the CetiRun budget documentation describes.
+
+The operator writes the budget from the Agent Policy to the key of a policy-bound
+Agent again at its next check, so a change of such a key in the console does not
+last. The condition reports only the budget of the key. When model requests fail
+with the AI Gateway's budget error while the condition is `True`, the budget of
+the AI Gateway team of the Agent can be spent.
 
 ## Failure branch index
 

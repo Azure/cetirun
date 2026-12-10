@@ -87,6 +87,46 @@ func TestReconcileAIGatewayReportsASpentBudget(t *testing.T) {
 	}
 }
 
+func TestReconcileAIGatewayWithholdsTheBudgetWhileTheKeyIsRefusedForAnotherReason(t *testing.T) {
+	for name, test := range map[string]struct {
+		refuse func(*cetirunv1alpha1.Agent, *aigateway.Key, func())
+		reason string
+	}{
+		"record lost":         {func(_ *cetirunv1alpha1.Agent, _ *aigateway.Key, lose func()) { lose() }, aiGatewayReasonKeyRecordLost},
+		"administrator block": {func(_ *cetirunv1alpha1.Agent, key *aigateway.Key, _ func()) { key.Blocked = true }, aiGatewayReasonKeyBlocked},
+		"suspension":          {func(agent *cetirunv1alpha1.Agent, _ *aigateway.Key, _ func()) { agent.Spec.Suspended = true }, aiGatewayReasonSuspended},
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := aiGatewayTestAgent(testAIGatewayTeam)
+			r, _, gateway := aiGatewayTestReconciler(t, agent, aiGatewayNamespace())
+			ctx := context.Background()
+			if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+				t.Fatal(err)
+			}
+			token := aigateway.Token(gateway.generated[0].Key)
+			key := gateway.keys[token]
+			key.Spend = ptr.To(*key.MaxBudget + 1)
+			if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+				t.Fatal(err)
+			}
+			budgetEvents(r)
+			test.refuse(agent, key, func() { delete(gateway.keys, token) })
+			// A lost record and a block outside CetiRun stop the pass with an error.
+			_ = r.reconcileAIGateway(ctx, agent, true)
+			c := apimeta.FindStatusCondition(agent.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable)
+			if c == nil || c.Status != metav1.ConditionUnknown || c.Reason != test.reason || strings.Contains(c.Message, "has spent") {
+				t.Fatalf("the refused key keeps the budget verdict: %+v", c)
+			}
+			if events := budgetEvents(r); len(events) != 0 {
+				t.Fatalf("no Event says that the budget is available again: %q", events)
+			}
+			if agent.Status.AIGateway.SpendUSD != "11" || agent.Status.AIGateway.BudgetUSD != "10" {
+				t.Fatalf("the last spend stays for diagnosis: %+v", agent.Status.AIGateway)
+			}
+		})
+	}
+}
+
 func TestReportAIGatewayBudgetReadsTheGatewaysNumbers(t *testing.T) {
 	for name, test := range map[string]struct {
 		budget, spend, duration string
