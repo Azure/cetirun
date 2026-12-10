@@ -59,10 +59,11 @@ its policy-bound Team. Refer to
 - The built-in `cetiadmin` skill gives the model the operations procedures.
 - CetiAdmin manages all standard Agents of this operator. There is no Agent or
   Team allowlist.
-- The optional monitor (`cetiadmin.monitor.enabled`) runs scheduled health
-  checks. It keeps the results in CetiAdmin, or it sends them to one Slack
-  channel. `cetiadmin.monitor.model` can run it on another model than
-  `model.default`; see [Model use and budget](#model-use-and-budget).
+- The monitor (`cetiadmin.monitor.enabled`) runs scheduled health checks. It is
+  on by default and runs every 6 hours (`cetiadmin.monitor.schedule`). It keeps
+  the results in CetiAdmin, or it sends them to one Slack channel.
+  `cetiadmin.monitor.model` can run it on another model than `model.default`;
+  see [Model use and budget](#model-use-and-budget).
 - CetiAdmin needs the admission server. The operator stops CetiAdmin while no
   replica of the admission Deployment is available, or while Pods of its
   earlier version remain. It starts CetiAdmin again after that. One replaced
@@ -87,11 +88,16 @@ finds:
 - With the `auto` router as `model.default`, every request of a monitor run
   went to the `REASONING` tier, the most expensive tier of that installation.
   The classifier of the router took the long monitor prompt for a reasoning
-  task. Set `cetiadmin.monitor.model` to a fixed model, and the monitor runs on
-  that model. Interactive work keeps `model.default`.
-- The default schedule, `every 30m`, is 48 runs a day, or about 48 million
-  input tokens. Choose the schedule and the budget together. For example,
-  `every 6h` is 4 runs a day.
+  task. Set `cetiadmin.monitor.model` to a fixed model that the key of
+  CetiAdmin may use, for example a mid-tier model, and the monitor runs on that
+  model. Interactive work keeps `model.default`. The chart has no default for
+  `cetiadmin.monitor.model`, because the models differ in each installation.
+- The default schedule, `every 6h`, is 4 runs a day: about 4 million input
+  tokens a day, or about 120 million in a month of 30 days. For example, at 2
+  USD for each million input tokens, the input of the monitor alone costs about
+  240 USD a month, more than a monthly budget of 100 USD. Choose the schedule,
+  the model of the monitor, and the budget together. To turn the monitor off,
+  set `cetiadmin.monitor.enabled: false`.
 - `cetiadmin.model.initialMonthlyBudgetUSD` is the monthly budget of the AI
   Gateway key of CetiAdmin when the operator creates the key. A platform
   administrator can change it later in the AI Gateway console; refer to

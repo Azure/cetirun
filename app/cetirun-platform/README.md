@@ -421,15 +421,15 @@ platform:
           caConfigMapName: kube-root-ca.crt
         model:
           default: auto
-          initialMonthlyBudgetUSD: "100"
+          initialMonthlyBudgetUSD: "300"
           githubCopilot: false
         azureWorkloadIdentity:
           enabled: false
         sharedSkills:
           enabled: false
         monitor:
-          enabled: false
-          schedule: every 30m
+          enabled: true
+          schedule: every 6h
           timezone: UTC
           deliver: local
 ```
@@ -609,10 +609,11 @@ are disabled. For optional Workload Identity, set
 identity must have a federation for the new recorded ServiceAccount. CetiAdmin
 does not reuse the Operator identity automatically.
 
-`monitor.deliver` accepts only `local` or `slack`. For Slack, set an exact
-channel in `monitor.slackChannel`. Also set `monitor.slackSecretName` to a
-Secret in `cetirun-<instanceName>` with the `SLACK_BOT_TOKEN` and
-`SLACK_APP_TOKEN` keys. The helper examines key names, not values.
+The monitor is on by default and runs `every 6h`. `monitor.deliver` accepts
+only `local` or `slack`. For Slack, set an exact channel in
+`monitor.slackChannel`. Also set `monitor.slackSecretName` to a Secret in
+`cetirun-<instanceName>` with the `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` keys.
+The helper examines key names, not values.
 
 `monitor.model` optionally names the model of the scheduled runs, for example a
 fixed model that the CetiAdmin key may use. Without it, the runs use
@@ -622,10 +623,10 @@ when nothing changed, so choose the schedule and `initialMonthlyBudgetUSD`
 together. Refer to
 [Model use and budget](../../site/content/en/docs/operations/cetiadmin.md#model-use-and-budget).
 
-For a new namespace, install with `monitor.enabled: false`. After the Operator
-creates the namespace, provision the Secret through the approved workflow. Then
-set `monitor.enabled: true`. No Teams settings or credentials are accepted or
-created.
+For Slack in a new namespace, install with `monitor.enabled: false`. After the
+Operator creates the namespace, provision the Secret through the approved
+workflow. Then set `monitor.enabled: true`. No Teams settings or credentials are
+accepted or created.
 
 If an OpenClaw administrator already exists, keep its original Agent and HOME.
 Before the migration, complete the approved backup and restoration checks. Then
