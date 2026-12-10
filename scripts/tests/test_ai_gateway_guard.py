@@ -4622,6 +4622,14 @@ class GuardTest(unittest.TestCase):
         _, defaults = self.opened_websocket(allowed, opened)
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+        # Where the rule for a model that does not reason removes a turn's reasoning, as for openai/team/gpt-4o above,
+        # an allowance brings the rest of the object back, without the effort that the deployment does not take.
+        allowed_unlisted = copy.deepcopy(unlisted)
+        allowed_unlisted["litellm_params"]["allowed_openai_params"] = ["reasoning"]
+        _, defaults = self.opened_websocket(allowed_unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+        self.assertFalse(any("which does not reason" in line for line in logs.output))
         # Without a declaration, or with levels that take it, the turn keeps its effort.
         for info in ({}, {"reasoning_effort_levels": ["low", "high"]}):
             listed = self.model_deployment("gpt-5", "openai/gpt-5")
@@ -4836,6 +4844,13 @@ class GuardTest(unittest.TestCase):
                                                   "reasoning": {"effort": "high"}})
         self.assertNotIn("temperature", turn)
         self.assertIn("removed temperature from a turn", logs.output[0])
+        # Nor do a frame's own additional_drop_params leave its sampling to LiteLLM, which sends the turn as it is.
+        with self.assertLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"},
+                                                  "additional_drop_params": ["temperature"]})
+        self.assertNotIn("temperature", turn)
+        self.assertEqual(turn["additional_drop_params"], ["temperature"])
         # Beside an effort of none, the model takes it.
         with self.assertNoLogs(LOGGER, "WARNING"):
             turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
@@ -4955,6 +4970,22 @@ class GuardTest(unittest.TestCase):
         # The deployment's own default stays as it is.
         self.assertEqual(empty["litellm_params"]["extra_body"],
                          {"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+        # The object goes into the reasoning object before the rule for a model that does not reason, so what a
+        # deployment that allows reasoning brings back is that object: here openai/team/gpt-4o, which declares no level
+        # and says that its model reasons, whose reasoning the rule removes.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        unlisted["litellm_params"].update(allowed_openai_params=["reasoning"],
+                                          extra_body={"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first), {**first, "reasoning": {"summary": "detailed"}})
+        # An empty object adds no reasoning object.
+        bare = self.model_deployment("gpt-5", "openai/gpt-5")
+        bare["litellm_params"]["extra_body"] = {"reasoning_effort": {}}
+        _, defaults = self.opened_websocket(bare, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first), first)
 
     def test_a_responses_websocket_turn_keeps_out_an_effort_that_the_deployment_does_not_take(self):
         # Fourth review of #752: with reasoning_effort_levels [] and allowed_openai_params [reasoning], a turn with only
@@ -5273,6 +5304,79 @@ class GuardTest(unittest.TestCase):
                 self.assertIs(self.module.exercise_websocket_turns(), False)
         finally:
             self.module.send_taken_effort = taken
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that, with drop_params for the process, puts back the reasoning that the deployment allows as the turn
+        # asks for it, as LiteLLM's Responses API puts back what a call allows over HTTP, or leaves the effort of a
+        # deployment that declares no level to LiteLLM, which drops it over HTTP only: gpt-5.1 that declares no level
+        # would get high. Nor one that judges a nested turn's sampling beside the effort that the turn asks for, not the
+        # one that it sends: that gpt-5.1 would lose temperature 0. Nor one that leaves a scalar reasoning_effort where
+        # the deployment takes no level, removes an effort of default only for one kind of declaration, or folds an
+        # object of reasoning_effort only into a turn's own reasoning object.
+        judged_turn = self.module.judged_turn
+
+        def dropping():
+            return getattr(self.module.litellm, "drop_params", None) is True
+
+        def put_back_with_drops(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            if dropping():
+                kept.update({name: turn[name] for name in allowed
+                             if name in self.module.REASONING_PARAMETERS and name in turn})
+            return kept
+
+        def left_with_drops(request_kwargs, deployment, responses=False, turn=False):
+            if turn and dropping() and self.module.deployment_declaration(deployment) == ():
+                return [], None
+            return taken(request_kwargs, deployment, responses, turn)
+
+        def nested_as_asked(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            if "type" not in turn:
+                for name in self.module.refused_sampling(
+                        dict(turn), self.module.taking_turn_effort(deployment, dict(turn)), True):
+                    kept.pop(name, None)
+            return kept
+
+        def scalar_left(request_kwargs, deployment, responses=False, turn=False):
+            scalar = request_kwargs.get("reasoning_effort") if turn else None
+            changes, efforts = taken(request_kwargs, deployment, responses, turn)
+            if isinstance(scalar, str) and efforts == ():
+                request_kwargs["reasoning_effort"] = scalar
+            return changes, efforts
+
+        def scalar_as_asked(request_kwargs, deployment, responses=False, turn=False):
+            scalar = request_kwargs.get("reasoning_effort") if turn else None
+            changes, efforts = taken(request_kwargs, deployment, responses, turn)
+            if isinstance(scalar, str) and "reasoning_effort" in request_kwargs:
+                request_kwargs["reasoning_effort"] = scalar
+            return changes, efforts
+
+        for name, attribute, mutated in (
+                ("the allowed reasoning put back as asked with drop_params", "judged_turn", put_back_with_drops),
+                ("an empty declaration's effort left to LiteLLM with drop_params", "send_taken_effort",
+                 left_with_drops),
+                ("a nested turn's sampling judged beside the effort that it asks for", "judged_turn", nested_as_asked),
+                ("a scalar reasoning_effort left where the deployment takes no level", "send_taken_effort",
+                 scalar_left),
+                ("a scalar reasoning_effort left as asked where the deployment takes another level",
+                 "send_taken_effort", scalar_as_asked),
+                ("default removed for an empty declaration only", "strip_default_effort",
+                 lambda request_kwargs, deployment: defaulted(request_kwargs, deployment)
+                 if self.module.deployment_declaration(deployment) == () else []),
+                ("default removed for declared levels only", "strip_default_effort",
+                 lambda request_kwargs, deployment: defaulted(request_kwargs, deployment)
+                 if self.module.deployment_declaration(deployment) else []),
+                ("an object of reasoning_effort folded only into a turn's own reasoning object", "fold_turn_effort",
+                 lambda request_kwargs: False if (isinstance(request_kwargs.get("reasoning_effort"), dict)
+                                                  and not isinstance(request_kwargs.get("reasoning"), dict))
+                 else folded(request_kwargs))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn, self.module.send_taken_effort = judged_turn, taken
+                self.module.strip_default_effort, self.module.fold_turn_effort = defaulted, folded
         self.assertIs(self.module.exercise_websocket_turns(), True)
         # Nor one that puts back a sampling parameter that the deployment allows beside reasoning that refuses it.
         judged = self.module.judged_turn
@@ -7260,6 +7364,33 @@ class GuardTest(unittest.TestCase):
             self.assertIs(self.module.exercise_reasoning_rules(), False)
         finally:
             self.module.chat_extra_body = packing
+        # Nor one that leaves out by its bare name only the summary of the call's own extra_body, or only the one that
+        # LiteLLM packs into it from the call's top: LiteLLM leaves out both.
+        drops_name = self.module.ADDITIONAL_DROPS
+
+        def by_name_for_packed_only(kwargs, packed=()):
+            drops, extra = kwargs.get(drops_name), kwargs.get("extra_body")
+            if not isinstance(drops, list) or not isinstance(extra, dict):
+                return packing(kwargs, packed)
+            own = [name for name in packed if kwargs.get(name) is not None]
+            return packing({**kwargs, drops_name: [name for name in drops if name not in extra or name in own]}, packed)
+
+        def by_name_for_own_only(kwargs, packed=()):
+            drops = kwargs.get(drops_name)
+            own = [name for name in packed if kwargs.get(name) is not None]
+            if not isinstance(drops, list) or not own:
+                return packing(kwargs, packed)
+            return packing({**kwargs, drops_name: [name for name in drops if name not in own]}, packed)
+
+        for name, mutated in (("the packed summary only", by_name_for_packed_only),
+                              ("the summary of the call's own extra_body only", by_name_for_own_only)):
+            self.module.chat_extra_body = mutated
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.chat_extra_body = packing
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
         self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params",
                                   lambda optional_params, passed_params, custom_llm_provider, openai_params,
                                   additional_drop_params=None: add_provider_specific_params_to_optional_params(
