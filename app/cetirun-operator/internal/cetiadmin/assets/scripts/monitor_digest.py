@@ -11,10 +11,12 @@ the cluster-wide Cilium policies. CetiAdmin's own Agent and namespace are left o
 addresses, and other values that change while the state stays the same; each container's restart count stays in.
 check prints {"result": "unchanged"} only when the digest of that state equals the one that the last completed run
 committed, that run checked less than FULL_RUN_INTERVAL ago, and no Slack report waits for its delivery check.
-Otherwise it prints {"result": "changed", ...} and keeps the new digest as pending. A failure is a change too, so
-a run that cannot check runs the whole task.
+Otherwise it prints {"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that
+checkId. A check first ends the pending digest of any earlier check, and a failure is a change without a pending
+digest, so a run that cannot check runs the whole task and cannot commit an earlier run's state.
 
-commit, at the end of a run that completed, makes the pending digest of that run's check the committed one.
+commit --check-id, at the end of a run that completed, makes the pending digest of that run's check the committed
+one; it does not take the pending digest of another check.
 
 Each command prints one JSON object. Nothing reads a Secret or prints command output.
 """
@@ -29,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -42,6 +45,7 @@ COMMITTED = "monitor-digest.json"
 PENDING = "monitor-digest-pending.json"
 ISSUE_STATE = "monitor-state.json"
 DIGEST_FIELDS = {"version", "instanceUID", "digest", "sections", "checkedAt"}
+PENDING_FIELDS = DIGEST_FIELDS | {"checkId"}
 MAX_FILE_BYTES = 1 << 20
 KUBECONFIG = "/var/run/cetirun/kubernetes/config"
 REQUEST_TIMEOUT = "15s"
@@ -52,6 +56,7 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 HEX = re.compile(r"[0-9a-f]{64}")
+CHECK_ID = re.compile(r"[0-9a-f]{16}")
 NAMESPACED = ("deployments.apps", "statefulsets.apps", "daemonsets.apps", "pods", "persistentvolumeclaims",
               "endpointslices.discovery.k8s.io", "networkpolicies.networking.k8s.io")
 # Optional APIs, read only where their CRD exists.
@@ -170,14 +175,15 @@ def remove_private(directory, directory_fd, name):
         os.fsync(directory_fd)
 
 
-def read_digest(directory, name, instance_uid):
+def read_digest(directory, name, instance_uid, fields=DIGEST_FIELDS):
     """A digest record of this instance, or None when there is none."""
     value = read_json_file(directory / name, "state_conflict")
     if value is None:
         return None
-    if (set(value) != DIGEST_FIELDS or value["version"] != VERSION or not isinstance(value["digest"], str)
+    if (set(value) != fields or value["version"] != VERSION or not isinstance(value["digest"], str)
             or not HEX.fullmatch(value["digest"]) or not isinstance(value["sections"], dict)
-            or not all(isinstance(key, str) and isinstance(item, str) for key, item in value["sections"].items())):
+            or not all(isinstance(key, str) and isinstance(item, str) for key, item in value["sections"].items())
+            or ("checkId" in fields and not (isinstance(value["checkId"], str) and CHECK_ID.fullmatch(value["checkId"])))):
         raise DigestError("state_conflict")
     try:
         checked = datetime.strptime(value["checkedAt"], TIME_FORMAT).replace(tzinfo=timezone.utc)
@@ -460,6 +466,9 @@ def digest_of(sections):
 def check(config, directory):
     checked = now_utc()
     with state_lock(directory) as directory_fd:
+        # A pending digest belongs to the run whose check wrote it. A new check ends it first, also when the new
+        # check then fails, so that no later commit can take a state that the current run did not read.
+        remove_private(directory, directory_fd, PENDING)
         committed = read_digest(directory, COMMITTED, config["uid"])
         sections = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
         digest, hashes = digest_of(sections)
@@ -477,24 +486,27 @@ def check(config, directory):
         if config["deliver"] == "slack" and pending_delivery(directory):
             reasons.append("pending_delivery")
         if not reasons:
-            remove_private(directory, directory_fd, PENDING)
             return {"result": "unchanged"}
+        check_id = secrets.token_hex(8)
         write_private_json(directory, directory_fd, PENDING, {
-            "version": VERSION, "instanceUID": config["uid"], "digest": digest, "sections": hashes,
-            "checkedAt": checked.strftime(TIME_FORMAT)})
-        result = {"result": "changed", "reasons": reasons}
+            "version": VERSION, "instanceUID": config["uid"], "checkId": check_id, "digest": digest,
+            "sections": hashes, "checkedAt": checked.strftime(TIME_FORMAT)})
+        result = {"result": "changed", "reasons": reasons, "checkId": check_id}
         if changed:
             result["sections"] = changed[:MAX_SECTIONS_SHOWN]
         return result
 
 
-def commit(config, directory):
+def commit(config, directory, check_id):
     with state_lock(directory) as directory_fd:
-        pending = read_digest(directory, PENDING, config["uid"])
-        if pending is None:
+        pending = read_digest(directory, PENDING, config["uid"], PENDING_FIELDS)
+        # Only the check of the committing run: a pending digest of another check is a state that this run did not
+        # read.
+        if pending is None or pending["checkId"] != check_id:
             return {"result": "nothing_to_commit"}
+        record = {key: value for key, value in pending.items() if key != "checkId"}
         write_private_json(directory, directory_fd, COMMITTED,
-                           {**pending, "checkedAt": pending["checkedAt"].strftime(TIME_FORMAT)})
+                           {**record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT)})
         remove_private(directory, directory_fd, PENDING)
         return {"result": "committed"}
 
@@ -504,16 +516,19 @@ def main():
     parser.add_argument("command", choices=("check", "commit"))
     parser.add_argument("--config", type=Path, help="CetiAdmin runtime config (default: $CETIRUN_CETIADMIN_CONFIG)")
     parser.add_argument("--state-dir", type=Path, help="the monitor's stateDirectory (default: $HERMES_HOME/cetiadmin)")
+    parser.add_argument("--check-id", help="commit: the checkId that the check of this run printed")
     command = "commit" if "commit" in sys.argv[1:] else "check"
     try:
         args = parser.parse_args()
         command = args.command
+        if command == "commit" and not (args.check_id and CHECK_ID.fullmatch(args.check_id)):
+            raise DigestError("invalid_arguments")
         config_path = args.config or (Path(os.environ["CETIRUN_CETIADMIN_CONFIG"])
                                       if os.environ.get("CETIRUN_CETIADMIN_CONFIG") else None)
         home = os.environ.get("HERMES_HOME", "")
         directory = state_directory(args.state_dir or (Path(home) / "cetiadmin" if home else None))
         config = read_config(config_path)
-        result = check(config, directory) if command == "check" else commit(config, directory)
+        result = check(config, directory) if command == "check" else commit(config, directory, args.check_id)
     except DigestError as error:
         result = {"result": "changed", "reasons": ["error:" + str(error)]} if command == "check" \
             else {"result": "error", "code": str(error)}

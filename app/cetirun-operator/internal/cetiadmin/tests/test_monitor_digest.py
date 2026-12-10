@@ -226,10 +226,16 @@ class MonitorDigestTests(unittest.TestCase):
     def check(self):
         code, output = self.run_cli("check", "--state-dir", str(self.state_dir))
         self.assertEqual(code, 0)
+        check_id = output.pop("checkId", None)
+        if output["result"] == "changed" and not output["reasons"][0].startswith("error:"):
+            self.assertRegex(check_id or "", r"^[0-9a-f]{16}$")
+            self.check_id = check_id
+        else:
+            self.assertIsNone(check_id)
         return output
 
-    def commit(self):
-        code, output = self.run_cli("commit", "--state-dir", str(self.state_dir))
+    def commit(self, check_id=None):
+        code, output = self.run_cli("commit", "--state-dir", str(self.state_dir), "--check-id", check_id or self.check_id)
         self.assertEqual(code, 0)
         return output
 
@@ -419,7 +425,7 @@ class MonitorDigestTests(unittest.TestCase):
         self.baseline()
         self.state_dir.chmod(0o750)
         self.assertEqual(self.check(), {"reasons": ["error:unsafe_state"], "result": "changed"})
-        self.assertEqual(self.run_cli("commit", "--state-dir", str(self.state_dir)),
+        self.assertEqual(self.run_cli("commit", "--state-dir", str(self.state_dir), "--check-id", "0" * 16),
                          (1, {"code": "unsafe_state", "result": "error"}))
         self.state_dir.chmod(0o700)
         link = self.root / "link"
@@ -456,6 +462,38 @@ class MonitorDigestTests(unittest.TestCase):
         self.write_cluster(cluster())
         self.assertEqual(self.check(), {"result": "unchanged"})
         self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
+
+    def test_a_failed_check_ends_the_pending_digest_of_an_interrupted_run(self):
+        committed = self.baseline()
+        value = cluster()
+        value["nodes"].pop()
+        self.write_cluster(value)
+        self.assertEqual(self.check()["sections"], ["nodes"])
+        interrupted = self.check_id
+        # That run stops before its commit. The next run's check fails, and its complete run must not commit the
+        # state that the interrupted run read.
+        self.env["PATH"] = str(self.root / "missing")
+        self.assertEqual(self.check(), {"reasons": ["error:kubectl_unavailable"], "result": "changed"})
+        self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        self.assertEqual(self.commit(interrupted), {"result": "nothing_to_commit"})
+        self.assertEqual((self.state_dir / "monitor-digest.json").read_bytes(), committed)
+        self.env["PATH"] = str(self.root / "bin")
+        self.assertEqual(self.check()["sections"], ["nodes"])
+
+    def test_a_commit_takes_only_the_check_of_its_own_run(self):
+        committed = self.baseline()
+        value = cluster()
+        value["nodes"].pop()
+        self.write_cluster(value)
+        self.check()
+        self.assertEqual(self.commit("0123456789abcdef"), {"result": "nothing_to_commit"})
+        self.assertEqual((self.state_dir / "monitor-digest.json").read_bytes(), committed)
+        for extra in ((), ("--check-id", "not-a-check-id")):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_cli("commit", "--state-dir", str(self.state_dir), *extra),
+                                 (1, {"code": "invalid_arguments", "result": "error"}))
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_a_busy_state_directory_is_a_change(self):
         import fcntl

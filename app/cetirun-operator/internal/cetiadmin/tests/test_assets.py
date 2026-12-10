@@ -86,7 +86,8 @@ class AssetContractTest(unittest.TestCase):
                                     '--state-dir "<stateDirectory>"'])
         self.assertLess(prompt.index(commands[0]), prompt.index("## 1. Check current Agents"))
         self.assertIn('exactly `{"result": "unchanged"}`, return exactly `[SILENT]`', " ".join(prompt.split()))
-        self.assertRegex(prompt[prompt.index("## 6. Save the outcome"):], r"with `commit` in\s+place of `check`")
+        self.assertRegex(prompt[prompt.index("## 6. Save the outcome"):],
+                         r"with\s+`commit --check-id <checkId>` in place of `check`, with the `checkId` of step\s+0")
 
     def test_command_examples_select_context_and_history_preserving_rollback(self):
         helm_rollbacks = 0

@@ -30,9 +30,9 @@ state that the last completed run checked.
 If it prints exactly `{"result": "unchanged"}`, return exactly `[SILENT]` and
 end the run without the other steps: a run that completed less than 24 hours
 ago checked the same state, and no Slack report waits for its delivery check.
-On any other output, an error, or no output, run all steps. Do not change or
-delete the files of the change check, `monitor-digest.json` and
-`monitor-digest-pending.json`.
+On any other output, an error, or no output, run all steps. A `changed` result
+has a `checkId`; keep it for step 6. Do not change or delete the files of the
+change check, `monitor-digest.json` and `monitor-digest-pending.json`.
 
 ## 1. Check current Agents
 
@@ -285,10 +285,11 @@ an atomic rename. Do not touch native jobs, output, notepad, user files, or
 owner-private Memory. If state persistence fails, return `[SILENT]` and report
 the local failure rather than sending an untracked report.
 
-After `monitor-state.json` is saved, run the command of step 0 with `commit` in
-place of `check`. It records the state from step 0 as checked by a completed
-run. Do not run it when this run stopped early or could not save its state: the
-next tick then runs all steps again.
+After `monitor-state.json` is saved, run the command of step 0 with
+`commit --check-id <checkId>` in place of `check`, with the `checkId` of step
+0. It records the state that step 0 read as checked by this completed run. Do
+not run it when step 0 gave no `checkId`, when this run stopped early, or when
+it could not save its state: the next tick then runs all steps again.
 
 If there are no new issues, repair attempts, or permission gaps, save the fresh
 check time and recovery changes. Unless a confirmed non-delivery or newly
