@@ -80,8 +80,9 @@ runs about every ten minutes, so the condition can stay `False` for up to about
 20 minutes after the reset time. The condition reports only the budget of the
 key, not the budget of the AI Gateway team. While the AI Gateway refuses the key
 for another reason, the condition is `Unknown`, with that reason:
-`KeyRecordLost`, `KeyBlocked`, `NoModelEntitlement`, or `Suspended`. The budget
-does not decide the model access of the Agent then.
+`KeyRecordLost`, `KeyBlocked`, `NoModelEntitlement`, `Suspended`, or
+`PolicyReprojection`, which is a hold for a change or a denial of the Agent
+Policy. The budget does not decide the model access of the Agent then.
 
 To restore an Agent before the reset, do one of these steps:
 

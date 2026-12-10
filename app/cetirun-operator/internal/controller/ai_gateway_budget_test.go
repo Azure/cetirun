@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
@@ -122,6 +125,175 @@ func TestReconcileAIGatewayWithholdsTheBudgetWhileTheKeyIsRefusedForAnotherReaso
 			}
 			if agent.Status.AIGateway.SpendUSD != "11" || agent.Status.AIGateway.BudgetUSD != "10" {
 				t.Fatalf("the last spend stays for diagnosis: %+v", agent.Status.AIGateway)
+			}
+		})
+	}
+}
+
+func TestSuspensionWithholdsTheBudgetVerdictOfARefusedKey(t *testing.T) {
+	// The controller suspends a built-in Agent in suspendRegistryBuiltin, which
+	// blocks the key and returns before reconcileAIGateway reads the budget.
+	for name, test := range map[string]struct {
+		refuse                func(*aigateway.Key, func())
+		reason, resumedReason string
+		resumedStatus         metav1.ConditionStatus
+	}{
+		"operator block": {func(*aigateway.Key, func()) {}, aiGatewayReasonSuspended,
+			aiGatewayReasonBudgetExceeded, metav1.ConditionFalse},
+		"administrator block": {func(key *aigateway.Key, _ func()) { key.Blocked = true }, aiGatewayReasonKeyBlocked,
+			aiGatewayReasonKeyBlocked, metav1.ConditionUnknown},
+		"record lost": {func(_ *aigateway.Key, lose func()) { lose() }, aiGatewayReasonKeyRecordLost,
+			aiGatewayReasonKeyRecordLost, metav1.ConditionUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			r, agent, gateway := legacyGatewayFixture(t)
+			agent.Spec.Agent.Type = cetirunv1alpha1.AgentTypeHermes
+			if err := r.Update(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			r.HelmClient = &chartHelm{}
+			if err := r.Create(ctx, &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: instanceServiceName(agent.Name), Namespace: instanceNamespace(agent.Name), Generation: 1},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+				Status:     appsv1.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, ObservedGeneration: 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
+			current := func() *cetirunv1alpha1.Agent {
+				t.Helper()
+				value := &cetirunv1alpha1.Agent{}
+				if err := r.Get(ctx, req.NamespacedName, value); err != nil {
+					t.Fatal(err)
+				}
+				return value
+			}
+			budget := func() *metav1.Condition {
+				return apimeta.FindStatusCondition(current().Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable)
+			}
+			for range 4 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if current().Status.Phase == cetirunv1alpha1.PhaseReady {
+					break
+				}
+			}
+			if current().Status.Phase != cetirunv1alpha1.PhaseReady || len(gateway.generated) != 1 {
+				t.Fatal("the fixture did not reach Ready with a key")
+			}
+			// The key spends its budget, and its next verification is due.
+			token := aigateway.Token(gateway.generated[0].Key)
+			key := gateway.keys[token]
+			key.Spend = ptr.To(*key.MaxBudget + 1)
+			stale := current()
+			stale.Status.AIGateway.LastVerifiedTime = &metav1.Time{Time: time.Now().Add(-11 * time.Minute)}
+			if err := r.Status().Update(ctx, stale); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if c := budget(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != aiGatewayReasonBudgetExceeded {
+				t.Fatalf("a spent budget before the suspension: %+v", c)
+			}
+			spend := current().Status.AIGateway.SpendUSD
+			budgetEvents(r)
+
+			test.refuse(key, func() { delete(gateway.keys, token) })
+			suspended := current()
+			suspended.Spec.Suspended = true
+			suspended.Generation++
+			if err := r.Update(ctx, suspended); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if current().Status.Phase != cetirunv1alpha1.PhaseSuspended {
+				t.Fatalf("the Agent was not suspended: %s", current().Status.Phase)
+			}
+			c := budget()
+			if c == nil || c.Status != metav1.ConditionUnknown || c.Reason != test.reason || strings.Contains(c.Message, "has spent") {
+				t.Fatalf("the suspension kept the budget verdict: %+v", c)
+			}
+			if got := current().Status.AIGateway.SpendUSD; got != spend {
+				t.Fatalf("the last spend %q became %q", spend, got)
+			}
+			if events := budgetEvents(r); len(events) != 0 {
+				t.Fatalf("the suspension recorded budget Events: %q", events)
+			}
+
+			resumed := current()
+			resumed.Spec.Suspended = false
+			resumed.Generation++
+			if err := r.Update(ctx, resumed); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				_, _ = r.Reconcile(ctx, req)
+			}
+			if c := budget(); c == nil || c.Status != test.resumedStatus || c.Reason != test.resumedReason {
+				t.Fatalf("after the resume: %+v", c)
+			}
+			for _, event := range budgetEvents(r) {
+				if strings.Contains(event, "AIGatewayBudgetAvailable") {
+					t.Fatalf("a recovery Event without a recovery: %q", event)
+				}
+			}
+		})
+	}
+}
+
+func TestPolicyHoldsWithholdTheBudgetVerdictOfARefusedKey(t *testing.T) {
+	// A policy denial, reprojection, dependency outage, or migration blocks the
+	// key in beginAIGatewayPolicyHold, without a reconciliation of the key.
+	for name, test := range map[string]struct {
+		refuse          func(*aigateway.Key, func())
+		denied, failure bool
+		reason          string
+	}{
+		"operator block":                  {func(*aigateway.Key, func()) {}, false, false, aiGatewayReasonPolicyReprojection},
+		"record lost":                     {func(_ *aigateway.Key, lose func()) { lose() }, false, true, aiGatewayReasonKeyRecordLost},
+		"administrator block":             {func(key *aigateway.Key, _ func()) { key.Blocked = true }, false, true, aiGatewayReasonKeyBlocked},
+		"administrator block in a denial": {func(key *aigateway.Key, _ func()) { key.Blocked = true }, true, false, aiGatewayReasonKeyBlocked},
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := aiGatewayTestAgent(testAIGatewayTeam)
+			r, kube, gateway := aiGatewayTestReconciler(t, agent, aiGatewayNamespace())
+			ctx := context.Background()
+			if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+				t.Fatal(err)
+			}
+			token := aigateway.Token(gateway.generated[0].Key)
+			key := gateway.keys[token]
+			key.Spend = ptr.To(*key.MaxBudget + 1)
+			if err := r.reconcileAIGateway(ctx, agent, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.updateStatus(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			budgetEvents(r)
+
+			test.refuse(key, func() { delete(gateway.keys, token) })
+			if err := r.beginAIGatewayPolicyHold(ctx, agent, test.denied); (err != nil) != test.failure {
+				t.Fatalf("hold error = %v", err)
+			}
+			persisted := &cetirunv1alpha1.Agent{}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(agent), persisted); err != nil {
+				t.Fatal(err)
+			}
+			c := apimeta.FindStatusCondition(persisted.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable)
+			if c == nil || c.Status != metav1.ConditionUnknown || c.Reason != test.reason || strings.Contains(c.Message, "has spent") {
+				t.Fatalf("the hold kept the budget verdict: %+v", c)
+			}
+			if persisted.Status.AIGateway.SpendUSD != "11" || persisted.Status.AIGateway.BudgetUSD != "10" {
+				t.Fatalf("the last spend stays for diagnosis: %+v", persisted.Status.AIGateway)
+			}
+			if events := budgetEvents(r); len(events) != 0 {
+				t.Fatalf("the hold recorded budget Events: %q", events)
 			}
 		})
 	}

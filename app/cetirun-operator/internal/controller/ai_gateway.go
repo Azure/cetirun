@@ -1074,9 +1074,11 @@ func (r *AgentReconciler) reportAIGatewayBudget(instance *cetirunv1alpha1.Agent)
 
 // withholdAIGatewayBudget reports AIGatewayBudgetAvailable as Unknown, with
 // the reason, while something other than the budget decides whether the
-// Gateway accepts the key: its record is lost, it is blocked, or the policy
-// grants no model. The last spend stays in status.aiGateway for diagnosis, and
-// no Event says that the budget is available again: that is not known.
+// Gateway accepts the key: its record is lost, it is blocked by an
+// administrator, for a suspension, or for a policy hold, or the policy grants
+// no model. Callers report only what a Gateway read confirmed. The last spend
+// stays in status.aiGateway for diagnosis, and no Event says that the budget
+// is available again: that is not known.
 func withholdAIGatewayBudget(instance *cetirunv1alpha1.Agent, reason string) {
 	message, refused := map[string]string{
 		aiGatewayReasonKeyRecordLost: "The AI Gateway has no record of the Agent's key, so the budget does not decide its model access. " +
@@ -1084,6 +1086,8 @@ func withholdAIGatewayBudget(instance *cetirunv1alpha1.Agent, reason string) {
 		aiGatewayReasonKeyBlocked: "The AI Gateway key is blocked outside CetiRun, so the budget does not decide the Agent's model access while the block lasts.",
 		aiGatewayReasonNoModels:   "The effective Agent Policy grants the Agent no model, so the budget of its key does not decide its model access.",
 		aiGatewayReasonSuspended:  "The AI Gateway key is blocked while the Agent is suspended, so the budget does not decide its model access now.",
+		aiGatewayReasonPolicyReprojection: "CetiRun blocked the AI Gateway key while it holds the Agent for a change or a denial of its Agent Policy, " +
+			"so the budget does not decide its model access now.",
 	}[reason]
 	if refused {
 		setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionAIGatewayBudgetAvailable,
@@ -1157,7 +1161,8 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	}
 	if key == nil {
 		if aiGatewayKeyWasIssued(instance) {
-			return fmt.Errorf("the previously issued AI Gateway key record is missing")
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyRecordLost)
+			return errors.Join(fmt.Errorf("the previously issued AI Gateway key record is missing"), r.updateStatus(ctx, instance))
 		}
 		return nil
 	}
@@ -1167,7 +1172,9 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	status := ensureAIGatewayStatus(instance)
 	if key.Blocked && !aiGatewayOperatorOwnedBlock(status.Reason) {
 		if !denied {
-			return fmt.Errorf("the AI Gateway key is already blocked outside an operator policy reprojection")
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyBlocked)
+			return errors.Join(fmt.Errorf("the AI Gateway key is already blocked outside an operator policy reprojection"),
+				r.updateStatus(ctx, instance))
 		}
 		status.Blocked = true
 		status.Routed = false
@@ -1212,6 +1219,7 @@ func (r *AgentReconciler) beginAIGatewayPolicyHold(ctx context.Context, instance
 	status.Routed = false
 	status.Reason = reason
 	status.Phase = cetirunv1alpha1.AIGatewayPhaseReady
+	withholdAIGatewayBudget(instance, reason)
 	if instance.Spec.Suspended {
 		// The suspension hold also reports workload shutdown on this condition.
 		// Preserve its current receipt rather than overwriting its message and
@@ -1254,14 +1262,21 @@ func (r *AgentReconciler) blockAIGatewayKeyIfPresent(ctx context.Context, client
 	}
 	token := aigateway.Token(value)
 	key, err := client.GetKey(ctx, token)
-	if err != nil || key == nil {
+	if err != nil {
 		return false, err
+	}
+	if key == nil {
+		if aiGatewayKeyWasIssued(instance) {
+			withholdAIGatewayBudget(instance, aiGatewayReasonKeyRecordLost)
+		}
+		return false, nil
 	}
 	if key.Alias != aiGatewayKeyAlias(instance) {
 		return false, fmt.Errorf("the AI Gateway key Secret identifies another key alias")
 	}
 	status := ensureAIGatewayStatus(instance)
 	if key.Blocked && !aiGatewayOperatorOwnedBlock(status.Reason) {
+		withholdAIGatewayBudget(instance, aiGatewayReasonKeyBlocked)
 		if reason == aiGatewayReasonSuspended {
 			// Suspension is already enforced. Do not take ownership of an
 			// administrator's block or make it eligible for automatic resume.
@@ -1290,6 +1305,9 @@ func (r *AgentReconciler) blockAIGatewayKeyIfPresent(ctx context.Context, client
 	if key == nil || !key.Blocked {
 		return false, fmt.Errorf("the AI Gateway key was not blocked")
 	}
+	// Callers write the status after the block, also the suspension paths that
+	// return before reconcileAIGateway reads the budget.
+	withholdAIGatewayBudget(instance, reason)
 	return true, nil
 }
 
