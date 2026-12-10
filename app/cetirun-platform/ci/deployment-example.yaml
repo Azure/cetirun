@@ -83,8 +83,9 @@ platform:
           caConfigMapName: kube-root-ca.crt
         model:
           default: auto
-          # The monitor runs every 6 hours by default and reads about 120
-          # million input tokens a month; choose the budget with it.
+          # The monitor runs every 6 hours by default: up to about 120
+          # million input tokens a month when each run is complete; choose the
+          # budget with it.
           initialMonthlyBudgetUSD: "300"
       # The Workload Identity client ID of the Operator ServiceAccount. Use the
       # Blueprint client ID unless another Operator integration needs another

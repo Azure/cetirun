@@ -11,6 +11,29 @@ or a guessed namespace. Do not print environment variables or credentials.
 If the input is absent, conflicts with this instance, or has `enabled=false`,
 stop without repairs or external delivery and record the reason locally.
 
+## 0. Skip a tick in which nothing changed
+
+First run the change check, with `--state-dir` set to the bound `stateDirectory`:
+
+```sh
+"$HERMES_PYTHON" /opt/cetirun/cetiadmin/scripts/monitor_digest.py check --state-dir "<stateDirectory>"
+```
+
+It reads, with read-only requests, the state that steps 1 to 4 check: each
+Agent's phase, suspension, maintenance, and conditions; the workloads, Pods,
+PVCs, endpoints, routes, and network policies in the Agent namespaces and in
+the other namespaces whose Pods you may list; the nodes; and the cluster-wide
+Cilium policies. It leaves out your own Agent and namespace, times, messages,
+and addresses, but not container restarts. It compares that state with the
+state that the last completed run checked.
+
+If it prints exactly `{"result": "unchanged"}`, return exactly `[SILENT]` and
+end the run without the other steps: a run that completed less than 24 hours
+ago checked the same state, and no Slack report waits for its delivery check.
+On any other output, an error, or no output, run all steps. Do not change or
+delete the files of the change check, `monitor-digest.json` and
+`monitor-digest-pending.json`.
+
 ## 1. Check current Agents
 
 1. List current Agent CRs through the Kubernetes API. For each candidate, verify the
@@ -261,6 +284,11 @@ unsent. Keep both byte size and serialized structure valid. Replace only
 an atomic rename. Do not touch native jobs, output, notepad, user files, or
 owner-private Memory. If state persistence fails, return `[SILENT]` and report
 the local failure rather than sending an untracked report.
+
+After `monitor-state.json` is saved, run the command of step 0 with `commit` in
+place of `check`. It records the state from step 0 as checked by a completed
+run. Do not run it when this run stopped early or could not save its state: the
+next tick then runs all steps again.
 
 If there are no new issues, repair attempts, or permission gaps, save the fresh
 check time and recovery changes. Unless a confirmed non-delivery or newly

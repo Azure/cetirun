@@ -77,6 +77,17 @@ class AssetContractTest(unittest.TestCase):
         self.assertEqual(issue_state["pendingDeliveries"], {})
         self.assertTrue(all(not issue["slackSent"] for issue in issue_state["knownIssues"].values()))
 
+    def test_monitor_change_check_comes_first_and_is_committed_after_the_state_is_saved(self):
+        prompt = (ASSETS / "cron/cetirun-monitor-cron.md").read_text()
+        self.assertTrue((ASSETS / "scripts/monitor_digest.py").is_file())
+        commands = [line for block in code_blocks(prompt, "sh") for line in block.splitlines()
+                    if "monitor_digest.py" in line]
+        self.assertEqual(commands, ['"$HERMES_PYTHON" /opt/cetirun/cetiadmin/scripts/monitor_digest.py check '
+                                    '--state-dir "<stateDirectory>"'])
+        self.assertLess(prompt.index(commands[0]), prompt.index("## 1. Check current Agents"))
+        self.assertIn('exactly `{"result": "unchanged"}`, return exactly `[SILENT]`', " ".join(prompt.split()))
+        self.assertRegex(prompt[prompt.index("## 6. Save the outcome"):], r"with `commit` in\s+place of `check`")
+
     def test_command_examples_select_context_and_history_preserving_rollback(self):
         helm_rollbacks = 0
         kubectl_commands = 0

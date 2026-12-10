@@ -61,7 +61,9 @@ its policy-bound Team. Refer to
   Team allowlist.
 - The monitor (`cetiadmin.monitor.enabled`) runs scheduled health checks. It is
   on by default and runs every 6 hours (`cetiadmin.monitor.schedule`). It keeps
-  the results in CetiAdmin, or it sends them to one Slack channel.
+  the results in CetiAdmin, or it sends them to one Slack channel. A run first
+  checks whether the state that it checks changed, and it ends there when the
+  state did not change; see [Runs without a change](#runs-without-a-change).
   `cetiadmin.monitor.model` can run it on another model than `model.default`;
   see [Model use and budget](#model-use-and-budget).
 - CetiAdmin needs the admission server. The operator stops CetiAdmin while no
@@ -82,8 +84,12 @@ finds:
 | Use | Requests | Input tokens |
 | --- | --- | --- |
 | One interactive request | 1 | About 47,000 |
-| One monitor run | 12 to 21 | About 0.8 to 1.6 million |
-| One monitor run that finds no change | 14 | About 0.9 million |
+| One complete monitor run | 12 to 21 | About 0.8 to 1.6 million |
+| One complete monitor run that finds no new problem | 14 | About 0.9 million |
+
+A monitor run that ends after its change check sends two requests. Each of them
+carries the monitor prompt and the `cetiadmin` skill, like an interactive
+request, but no output of earlier commands.
 
 - With the `auto` router as `model.default`, every request of a monitor run
   went to the `REASONING` tier, the most expensive tier of that installation.
@@ -92,10 +98,12 @@ finds:
   CetiAdmin may use, for example a mid-tier model, and the monitor runs on that
   model. Interactive work keeps `model.default`. The chart has no default for
   `cetiadmin.monitor.model`, because the models differ in each installation.
-- The default schedule, `every 6h`, is 4 runs a day: about 4 million input
-  tokens a day, or about 120 million in a month of 30 days. For example, at 2
-  USD for each million input tokens, the input of the monitor alone costs about
-  240 USD a month, more than a monthly budget of 100 USD. Choose the schedule,
+- The default schedule, `every 6h`, is 4 runs a day. If each of them is
+  complete, that is about 4 million input tokens a day, or about 120 million in
+  a month of 30 days. For example, at 2 USD for each million input tokens, the
+  input of the monitor alone then costs about 240 USD a month, more than a
+  monthly budget of 100 USD. Where little changes, most runs end after their
+  change check, but at least one run a day is complete. Choose the schedule,
   the model of the monitor, and the budget together. To turn the monitor off,
   set `cetiadmin.monitor.enabled: false`.
 - `cetiadmin.model.initialMonthlyBudgetUSD` is the monthly budget of the AI
@@ -105,6 +113,31 @@ finds:
   of CetiAdmin fails, also the requests of the monitor. The Portal shows the
   spend and the budget of the key, and **Budget reached**; refer to
   [Read the spend](../budgets/#read-the-spend).
+
+### Runs without a change
+
+Each monitor run starts with a change check, a script that sends no model
+request. It reads the state that the monitor checks: the phase, suspension,
+maintenance, and conditions of each Agent; the workloads, Pods, PVCs, Service
+endpoints, routes, and network policies in the Agent namespaces and in the
+other namespaces whose Pods CetiAdmin may list, such as those of
+`cetiadmin.platformReadNamespaces`; the nodes; and the cluster-wide Cilium
+policies. It leaves out CetiAdmin itself, times, messages, and addresses, but a
+container restart is a change.
+
+The run ends after the check when that state is the same as in the last
+complete run, that run is less than 24 hours old, and no Slack report waits for
+its delivery check. Otherwise the run is complete, and at its end it records
+the state that its check read. A check that fails makes the run complete.
+
+So the monitor reports a change of that state at the next run, as before. A
+problem that does not change that state waits for the next complete run, within
+about a day: for example a full disk, errors in the logs of a Ready Pod, or a
+failed request that only CetiAdmin's own requests show. A run that you start
+with **Trigger now** in the CetiAdmin Webapp also starts with the check; to
+check everything now, ask CetiAdmin for a health check in a chat. The check
+keeps `monitor-digest.json` and `monitor-digest-pending.json` in the state
+directory of the monitor, `HERMES_HOME/cetiadmin`.
 
 ## Access
 

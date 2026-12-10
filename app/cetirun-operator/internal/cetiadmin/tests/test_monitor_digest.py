@@ -1,0 +1,489 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+"""Offline checks of the monitor's change check; kubectl is an exact-command synthetic double."""
+
+import copy
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "assets/scripts/monitor_digest.py"
+SENSITIVE = "synthetic-secret-never-print-this"
+ROUTES = "virtualservices.networking.istio.io"
+CILIUM = "ciliumnetworkpolicies.cilium.io"
+CILIUM_CLUSTER = "ciliumclusterwidenetworkpolicies.cilium.io"
+KINDS = {
+    "deployments.apps": "Deployment", "statefulsets.apps": "StatefulSet", "daemonsets.apps": "DaemonSet",
+    "pods": "Pod", "persistentvolumeclaims": "PersistentVolumeClaim",
+    "endpointslices.discovery.k8s.io": "EndpointSlice", "networkpolicies.networking.k8s.io": "NetworkPolicy",
+    ROUTES: "VirtualService", CILIUM: "CiliumNetworkPolicy",
+}
+CONFIG = {
+    "instance": {"name": "cetiadmin", "namespace": "cetirun-cetiadmin", "uid": "cetiadmin-uid"},
+    "monitor": {"enabled": True, "schedule": "every 6h", "timezone": "UTC", "deliver": "local"},
+}
+WHEN = "2030-01-01T00:00:00Z"
+
+
+def condition(kind, status, reason, message="ok"):
+    return {"type": kind, "status": status, "reason": reason, "message": message, "lastTransitionTime": WHEN}
+
+
+def agent(name, namespace, phase="Ready", suspended=False):
+    return {
+        "apiVersion": "cetirun.microsoft.com/v1alpha1", "kind": "Agent",
+        "metadata": {"name": name, "uid": f"{name}-uid", "generation": 2, "resourceVersion": "100"},
+        "spec": {"suspended": suspended},
+        "status": {
+            "phase": phase, "namespace": namespace, "observedGeneration": 2, "lastReconcileTime": WHEN,
+            "aiGateway": {"spendUSD": "0.10", "lastVerifiedTime": WHEN},
+            "conditions": [condition("Ready", "True", "InstanceReady"),
+                           condition("AIGatewayBudgetAvailable", "True", "WithinBudget")],
+        },
+    }
+
+
+def meta(namespace, name, **extra):
+    return {"name": name, "namespace": namespace, "uid": f"{namespace}-{name}", "resourceVersion": "1",
+            "managedFields": [{"manager": "operator", "time": WHEN}], **extra}
+
+
+def pod(namespace, name, owner_kind, owner_name, *, labels=None, restarts=0, waiting=None, phase="Running"):
+    state = {"waiting": {"reason": waiting, "message": "synthetic"}} if waiting else {"running": {"startedAt": WHEN}}
+    ready = waiting is None
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": meta(namespace, name, labels=labels or {},
+                         ownerReferences=[{"kind": owner_kind, "name": owner_name, "controller": True}]),
+        "spec": {"nodeName": "node-a"},
+        "status": {
+            "phase": phase, "podIP": "10.0.0.10", "startTime": WHEN,
+            "conditions": [{"type": "Ready", "status": str(ready), "lastTransitionTime": WHEN}],
+            "containerStatuses": [{"name": "main", "ready": ready, "restartCount": restarts, "state": state,
+                                   "lastState": {}, "containerID": "containerd://synthetic", "imageID": "sha256:0"}],
+        },
+    }
+
+
+def endpoint_slice(namespace, service, *ready):
+    return {"kind": "EndpointSlice",
+            "metadata": meta(namespace, f"{service}-x1", labels={"kubernetes.io/service-name": service}),
+            "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": item}, "targetRef": {"name": "p"}}
+                          for item in ready]}
+
+
+def agent_objects(namespace, name):
+    return [
+        {"kind": "StatefulSet", "metadata": meta(namespace, name), "spec": {"replicas": 1},
+         "status": {"readyReplicas": 1, "updatedReplicas": 1, "currentRevision": f"{name}-a", "updateRevision": f"{name}-a"}},
+        pod(namespace, f"{name}-0", "StatefulSet", name),
+        {"kind": "PersistentVolumeClaim", "metadata": meta(namespace, f"home-{name}-0"),
+         "spec": {"resources": {"requests": {"storage": "10Gi"}}}, "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}},
+        endpoint_slice(namespace, name, True),
+        {"kind": "VirtualService", "metadata": meta(namespace, name),
+         "spec": {"hosts": ["portal.example.test"], "http": [
+             {"match": [{"uri": {"prefix": f"/ui/{name}/"}}],
+              "route": [{"destination": {"host": f"{name}.{namespace}.svc.cluster.local", "port": {"number": 9120}}}]}]}},
+        {"kind": "NetworkPolicy", "metadata": meta(namespace, name), "spec": {"podSelector": {}, "policyTypes": ["Egress"]}},
+    ]
+
+
+def node(name, ready="True"):
+    return {"kind": "Node", "metadata": {"name": name, "resourceVersion": "1"}, "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": ready, "lastHeartbeatTime": WHEN},
+                                      {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": WHEN}]}}
+
+
+def cluster():
+    return {
+        "agents": [agent("cetiadmin", "cetirun-cetiadmin"), agent("alpha", "cetirun-alpha"),
+                   agent("beta", "cetirun-beta", phase="Suspended", suspended=True)],
+        "namespaces": [{"kind": "Namespace", "metadata": {"name": name}} for name in
+                       ("cetirun-cetiadmin", "cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system", "default")],
+        "readable": ["cetirun-system", "kube-system", "cetirun-alpha", "cetirun-beta", "cetirun-cetiadmin"],
+        "nodes": [node("node-a"), node("node-b")],
+        "crds": [ROUTES, CILIUM, CILIUM_CLUSTER],
+        "ccnp": [{"kind": "CiliumClusterwideNetworkPolicy", "metadata": {"name": "platform"},
+                  "spec": {"endpointSelector": {}}}],
+        "objects": {
+            "cetirun-cetiadmin": agent_objects("cetirun-cetiadmin", "cetiadmin"),
+            "cetirun-alpha": agent_objects("cetirun-alpha", "alpha"),
+            "cetirun-beta": [],
+            "cetirun-system": [
+                {"kind": "Deployment", "metadata": meta("cetirun-system", "operator"), "spec": {"replicas": 2},
+                 "status": {"readyReplicas": 2, "updatedReplicas": 2, "availableReplicas": 2}},
+                *(pod("cetirun-system", f"operator-5d4f-{suffix}", "ReplicaSet", "operator-5d4f",
+                      labels={"pod-template-hash": "5d4f"}) for suffix in ("a1", "b2")),
+                pod("cetirun-system", "report-29000-x", "Job", "report-29000"),
+                endpoint_slice("cetirun-system", "operator", True, True),
+            ],
+            "kube-system": [
+                {"kind": "DaemonSet", "metadata": meta("kube-system", "csi-node"),
+                 "status": {"desiredNumberScheduled": 2, "numberReady": 2, "updatedNumberScheduled": 2}},
+                *(pod("kube-system", f"csi-node-{suffix}", "DaemonSet", "csi-node") for suffix in ("q1", "q2")),
+            ],
+        },
+        "fail": {},
+    }
+
+
+def kubectl_double():
+    state = json.loads(Path(os.environ["MONITOR_DIGEST_TEST_STATE"]).read_text())
+    argv = sys.argv[1:]
+    with open(os.environ["MONITOR_DIGEST_TEST_CALLS"], "a", encoding="utf-8") as calls:
+        calls.write(json.dumps(argv) + "\n")
+    failures = state["fail"]
+
+    def fail(kind):
+        prefix = {"forbidden": "Error from server (Forbidden): ", "unavailable": "Unable to connect to the server: ",
+                  "notfound": "error: the server doesn't have a resource type: "}.get(kind, "error: ")
+        print(prefix + SENSITIVE, file=sys.stderr)
+        print(SENSITIVE)
+        raise SystemExit(1)
+
+    def listing(items):
+        sys.stdout.write(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+
+    if argv[:2] != ["--context=cetiadmin", "--request-timeout=15s"]:
+        fail("unexpected")
+    args = argv[2:]
+    if len(args) == 6 and args[:4] == ["auth", "can-i", "list", "pods"] and args[4] == "--namespace":
+        if "can-i:" + args[5] in failures:
+            fail(failures["can-i:" + args[5]])
+        print("yes" if args[5] in state["readable"] else "no")
+        raise SystemExit(0 if args[5] in state["readable"] else 1)
+    cluster_reads = {
+        ("get", "agents.cetirun.microsoft.com", "--output=json"): ("agents", lambda: state["agents"]),
+        ("get", "nodes", "--output=json"): ("nodes", lambda: state["nodes"]),
+        ("get", "namespaces", "--output=json"): ("namespaces", lambda: state["namespaces"]),
+        ("get", CILIUM_CLUSTER, "--output=json"): ("ccnp", lambda: state["ccnp"]),
+        ("get", "customresourcedefinitions.apiextensions.k8s.io", ROUTES, CILIUM, CILIUM_CLUSTER, "--output=json",
+         "--ignore-not-found=true"): ("crds", lambda: [{"kind": "CustomResourceDefinition", "metadata": {"name": name}}
+                                                       for name in state["crds"]]),
+    }
+    if tuple(args) in cluster_reads:
+        name, items = cluster_reads[tuple(args)]
+        if name in failures:
+            fail(failures[name])
+        listing(items())
+        return
+    if len(args) == 5 and args[0] == "get" and args[2:4] == ["--output=json", "--namespace"]:
+        resources, namespace = args[1].split(","), args[4]
+        if any(resource not in KINDS for resource in resources):
+            fail("notfound")
+        for resource in resources:
+            if f"get:{namespace}:{resource}" in failures:
+                fail(failures[f"get:{namespace}:{resource}"])
+        kinds = {KINDS[resource] for resource in resources}
+        listing([item for item in state["objects"].get(namespace, []) if item["kind"] in kinds])
+        return
+    fail("unexpected")
+
+
+class MonitorDigestTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cetiadmin-monitor-digest-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        binary = self.root / "bin"
+        binary.mkdir()
+        kubectl = binary / "kubectl"
+        kubectl.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r}, "
+                           "run_name='kubectl_double')\n")
+        kubectl.chmod(0o755)
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
+        self.state_dir = self.home / "cetiadmin"
+        self.state_dir.mkdir(mode=0o700)
+        self.config_path = self.root / "runtime.json"
+        self.write_config(CONFIG)
+        self.fixture_path = self.root / "cluster.json"
+        self.calls_path = self.root / "calls.jsonl"
+        self.env = {"PATH": str(binary), "HERMES_HOME": str(self.home), "CETIRUN_CETIADMIN_CONFIG": str(self.config_path),
+                    "MONITOR_DIGEST_TEST_STATE": str(self.fixture_path), "MONITOR_DIGEST_TEST_CALLS": str(self.calls_path)}
+        self.write_cluster(cluster())
+
+    def write_config(self, value):
+        self.config_path.write_text(json.dumps(value))
+
+    def write_cluster(self, value):
+        self.fixture_path.write_text(json.dumps(value))
+
+    def run_cli(self, command, *extra):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), command, *extra], env=self.env,
+                                capture_output=True, text=True, timeout=120, check=False)
+        self.assertNotIn(SENSITIVE, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        return result.returncode, json.loads(result.stdout)
+
+    def check(self):
+        code, output = self.run_cli("check", "--state-dir", str(self.state_dir))
+        self.assertEqual(code, 0)
+        return output
+
+    def commit(self):
+        code, output = self.run_cli("commit", "--state-dir", str(self.state_dir))
+        self.assertEqual(code, 0)
+        return output
+
+    def baseline(self):
+        self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+        self.assertEqual(self.commit(), {"result": "committed"})
+        return (self.state_dir / "monitor-digest.json").read_bytes()
+
+    def assert_private(self, path):
+        info = path.lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+
+    def test_first_check_runs_the_task_and_a_commit_lets_the_next_tick_skip(self):
+        self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+        self.assert_private(self.state_dir / "monitor-digest-pending.json")
+        self.assertFalse((self.state_dir / "monitor-digest.json").exists())
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assert_private(self.state_dir / "monitor-digest.json")
+        self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
+        self.assertEqual(sorted(path.name for path in self.state_dir.iterdir()), ["monitor-digest.json"])
+
+    def test_values_that_change_without_a_change_of_state_keep_the_digest(self):
+        self.baseline()
+        value = cluster()
+        for item in value["agents"]:
+            item["metadata"]["resourceVersion"] = "200"
+            item["status"]["lastReconcileTime"] = "2030-01-02T00:00:00Z"
+            item["status"]["aiGateway"] = {"spendUSD": "7.50", "lastVerifiedTime": "2030-01-02T00:00:00Z"}
+            for entry in item["status"]["conditions"]:
+                entry.update(message="another message", lastTransitionTime="2030-01-02T00:00:00Z")
+        for name, items in value["objects"].items():
+            for item in items:
+                item["metadata"]["resourceVersion"] = "9"
+                item["metadata"]["managedFields"] = [{"manager": "kubectl-patch", "time": "2030-01-02T00:00:00Z"}]
+                if item["kind"] == "Pod":
+                    item["spec"]["nodeName"] = "node-b"
+                    item["status"].update(podIP="10.0.0.99", startTime="2030-01-02T00:00:00Z")
+                    item["status"]["containerStatuses"][0]["containerID"] = "containerd://other"
+                if item["kind"] == "EndpointSlice":
+                    for endpoint in item["endpoints"]:
+                        endpoint.update(addresses=["10.0.0.99"], targetRef={"name": "q"})
+        system = value["objects"]["cetirun-system"]
+        system[1:3] = [pod("cetirun-system", f"operator-77aa-{suffix}", "ReplicaSet", "operator-77aa",
+                           labels={"pod-template-hash": "77aa"}) for suffix in ("c3", "d4")]
+        system.append(pod("cetirun-system", "report-29001-y", "Job", "report-29001", waiting="ContainerCreating"))
+        system.append(pod("cetirun-system", "migrate", "StatefulSet", "migrate", phase="Succeeded"))
+        value["objects"]["kube-system"][1:3] = [pod("kube-system", f"csi-node-{s}", "DaemonSet", "csi-node")
+                                                for s in ("r7", "r8")]
+        value["nodes"][0]["status"]["conditions"][0]["lastHeartbeatTime"] = "2030-01-02T00:00:00Z"
+        # CetiAdmin's own Agent and namespace are not monitor targets.
+        value["agents"][0]["status"]["phase"] = "Provisioning"
+        value["objects"]["cetirun-cetiadmin"][1]["status"]["containerStatuses"][0]["restartCount"] = 4
+        self.write_cluster(value)
+        self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_each_change_of_the_checked_state_runs_the_task(self):
+        committed = self.baseline()
+
+        def objects(value, namespace):
+            return value["objects"][namespace]
+
+        def agent_phase(value):
+            value["agents"][1]["status"]["phase"] = "Provisioning"
+
+        def condition_reason(value):
+            value["agents"][1]["status"]["conditions"][1].update(status="False", reason="BudgetExceeded")
+
+        def new_agent(value):
+            value["agents"].append(agent("gamma", "cetirun-gamma"))
+
+        def resumed(value):
+            value["agents"][2]["spec"]["suspended"] = False
+
+        def restart(value):
+            objects(value, "cetirun-alpha")[1]["status"]["containerStatuses"][0]["restartCount"] = 1
+
+        def crash(value):
+            objects(value, "cetirun-alpha")[1] = pod("cetirun-alpha", "alpha-0", "StatefulSet", "alpha",
+                                                     waiting="CrashLoopBackOff")
+
+        def pvc_pending(value):
+            objects(value, "cetirun-alpha")[2]["status"]["phase"] = "Pending"
+
+        def endpoint_not_ready(value):
+            objects(value, "cetirun-alpha")[3]["endpoints"][0]["conditions"]["ready"] = False
+
+        def route_drift(value):
+            objects(value, "cetirun-alpha")[4]["spec"]["http"][0]["route"][0]["destination"]["port"]["number"] = 9999
+
+        def deny_dns(value):
+            objects(value, "cetirun-alpha").append({"kind": "CiliumNetworkPolicy", "metadata": meta("cetirun-alpha", "deny-dns"),
+                                                    "spec": {"endpointSelector": {}, "egressDeny": [{"toPorts": [{"ports": [{"port": "53"}]}]}]}})
+
+        def platform_rollout_stuck(value):
+            objects(value, "cetirun-system")[0]["status"]["readyReplicas"] = 1
+
+        def node_not_ready(value):
+            value["nodes"][1]["status"]["conditions"][0]["status"] = "False"
+
+        def new_grant(value):
+            value["readable"].append("default")
+
+        def cluster_policy(value):
+            value["ccnp"][0]["spec"] = {"endpointSelector": {"matchLabels": {"app": "x"}}}
+
+        cases = {
+            "agents": (agent_phase, condition_reason, new_agent, resumed),
+            "namespace/cetirun-alpha": (restart, crash, pvc_pending, endpoint_not_ready, route_drift, deny_dns),
+            "namespace/cetirun-system": (platform_rollout_stuck,),
+            "nodes": (node_not_ready,),
+            "namespaces": (new_grant,),
+            "cluster": (cluster_policy,),
+        }
+        for section, mutations in cases.items():
+            for mutation in mutations:
+                with self.subTest(mutation=mutation.__name__):
+                    (self.state_dir / "monitor-digest.json").write_bytes(committed)
+                    value = cluster()
+                    mutation(value)
+                    self.write_cluster(value)
+                    output = self.check()
+                    self.assertEqual(output["result"], "changed")
+                    self.assertEqual(output["reasons"], ["state_changed"])
+                    self.assertIn(section, output["sections"])
+
+    def rewrite_checked_at(self, when):
+        path = self.state_dir / "monitor-digest.json"
+        value = json.loads(path.read_text())
+        value["checkedAt"] = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        path.write_text(json.dumps(value))
+
+    def test_a_full_run_is_due_a_day_after_the_last_completed_one(self):
+        self.baseline()
+        now = datetime.now(timezone.utc)
+        self.rewrite_checked_at(now - timedelta(hours=23))
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        for when in (now - timedelta(hours=25), now + timedelta(hours=1)):
+            with self.subTest(when=when):
+                self.rewrite_checked_at(when)
+                self.assertEqual(self.check(), {"reasons": ["full_run_due"], "result": "changed"})
+
+    def test_a_slack_report_that_waits_for_its_delivery_check_runs_the_task(self):
+        state = self.state_dir / "monitor-state.json"
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
+        state.chmod(0o600)
+        self.baseline()
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        slack = copy.deepcopy(CONFIG)
+        slack["monitor"].update(deliver="slack", slackChannel="C0123456789", slackSecretName="slack")
+        self.write_config(slack)
+        self.assertEqual(self.check(), {"reasons": ["pending_delivery"], "result": "changed"})
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {}}))
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        state.chmod(0o644)
+        self.assertEqual(self.check(), {"reasons": ["pending_delivery"], "result": "changed"})
+
+    def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
+        self.baseline()
+        value = cluster()
+        value["fail"] = {"nodes": "forbidden", "get:cetirun-alpha:" + ROUTES: "forbidden", "can-i:default": "unavailable"}
+        self.write_cluster(value)
+        output = self.check()
+        self.assertEqual(output["reasons"], ["state_changed"])
+        self.assertEqual(output["sections"], ["namespace/cetirun-alpha", "namespaces", "nodes"])
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        # The other objects of the namespace were read one resource at a time.
+        calls = [json.loads(line) for line in self.calls_path.read_text().splitlines()]
+        self.assertIn(["--context=cetiadmin", "--request-timeout=15s", "get", "pods", "--output=json",
+                       "--namespace", "cetirun-alpha"], calls)
+        value["fail"] = {}
+        self.write_cluster(value)
+        self.assertEqual(self.check()["sections"], ["namespace/cetirun-alpha", "namespaces", "nodes"])
+
+    def test_a_check_that_cannot_run_is_a_change_without_a_pending_digest(self):
+        self.baseline()
+        self.env["PATH"] = str(self.root / "missing")
+        self.assertEqual(self.check(), {"reasons": ["error:kubectl_unavailable"], "result": "changed"})
+        self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
+
+    def test_unsafe_state_and_invalid_config_are_errors(self):
+        self.baseline()
+        self.state_dir.chmod(0o750)
+        self.assertEqual(self.check(), {"reasons": ["error:unsafe_state"], "result": "changed"})
+        self.assertEqual(self.run_cli("commit", "--state-dir", str(self.state_dir)),
+                         (1, {"code": "unsafe_state", "result": "error"}))
+        self.state_dir.chmod(0o700)
+        link = self.root / "link"
+        link.symlink_to(self.state_dir)
+        self.assertEqual(self.run_cli("check", "--state-dir", str(link)),
+                         (0, {"reasons": ["error:unsafe_state"], "result": "changed"}))
+        for config in ({"instance": {"name": "cetiadmin", "namespace": "cetirun-cetiadmin", "uid": "bad uid"},
+                        "monitor": CONFIG["monitor"]}, {"instance": CONFIG["instance"], "monitor": {"deliver": "teams"}}):
+            with self.subTest(config=config):
+                self.write_config(config)
+                self.assertEqual(self.check(), {"reasons": ["error:invalid_config"], "result": "changed"})
+        self.config_path.unlink()
+        self.assertEqual(self.check(), {"reasons": ["error:invalid_config"], "result": "changed"})
+        self.assertEqual(self.run_cli("check", "--unknown"), (0, {"reasons": ["error:invalid_arguments"], "result": "changed"}))
+
+    def test_a_digest_of_another_instance_or_an_unrecognized_one_is_not_reused(self):
+        committed = self.baseline()
+        other = json.loads(committed)
+        other["instanceUID"] = "other-uid"
+        (self.state_dir / "monitor-digest.json").write_text(json.dumps(other))
+        self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+        broken = json.loads(committed)
+        broken["digest"] = "not-a-digest"
+        (self.state_dir / "monitor-digest.json").write_text(json.dumps(broken))
+        self.assertEqual(self.check(), {"reasons": ["error:state_conflict"], "result": "changed"})
+
+    def test_an_unchanged_check_removes_the_pending_digest_of_an_earlier_change(self):
+        self.baseline()
+        value = cluster()
+        value["nodes"].pop()
+        self.write_cluster(value)
+        self.assertEqual(self.check()["sections"], ["nodes"])
+        self.assertTrue((self.state_dir / "monitor-digest-pending.json").exists())
+        self.write_cluster(cluster())
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
+
+    def test_a_busy_state_directory_is_a_change(self):
+        import fcntl
+
+        self.baseline()
+        descriptor = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        self.assertEqual(self.check(), {"reasons": ["error:busy"], "result": "changed"})
+
+    def test_only_read_requests_in_context_cetiadmin(self):
+        self.baseline()
+        calls = [json.loads(line) for line in self.calls_path.read_text().splitlines()]
+        self.assertTrue(calls)
+        for call in calls:
+            with self.subTest(call=call):
+                self.assertEqual(call[:2], ["--context=cetiadmin", "--request-timeout=15s"])
+                self.assertIn(call[2], {"get", "auth"})
+                if call[2] == "auth":
+                    self.assertEqual(call[3:6], ["can-i", "list", "pods"])
+                self.assertNotIn("secrets", ",".join(call))
+        namespaces = {call[-1] for call in calls if call[2] == "get" and "--namespace" in call}
+        self.assertEqual(namespaces, {"cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system"})
+        asked = {call[-1] for call in calls if call[2] == "auth"}
+        self.assertEqual(asked, {"cetirun-system", "kube-system", "default"})
+
+
+if __name__ == "kubectl_double":
+    kubectl_double()
+elif __name__ == "__main__":
+    unittest.main()
