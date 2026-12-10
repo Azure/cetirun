@@ -322,6 +322,15 @@ class SandboxUDPProbeTests(unittest.TestCase):
 
         kube = FakeKubernetes()
         kube.handler = "runc"
+        orig_get = kube.get
+
+        def get_with_rc_uid(resource, name, namespace=None, absent_ok=False):
+            val = orig_get(resource, name, namespace, absent_ok)
+            if resource == "runtimeclass":
+                return {**val, "metadata": {"uid": "live-rc-flex-a-uid"}}
+            return val
+
+        kube.get = get_with_rc_uid
         args = ["network-smoke", "--kubeconfig", "/example/test-config", "--context", "explicit",
                 "--cluster-uid", "expected", "--runtime-class", "flex-site-a", "--runtime-handler", "runc",
                 "--storage-class", "flex-nfs-site-a", "--probe-image", IMAGE,
@@ -330,7 +339,9 @@ class SandboxUDPProbeTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(qualify.main(args), 0)
         result = json.loads(output.getvalue())
+        self.assertEqual(result["clusterUID"], "expected")
         self.assertEqual(result["runtimeClass"], "flex-site-a")
+        self.assertEqual(result["runtimeClassUID"], "live-rc-flex-a-uid")
         server_pod = next(doc for doc in kube.created if doc.get("kind") == "Pod" and doc["metadata"]["name"] == "server")
         probe_pod = next(doc for doc in kube.created if doc.get("kind") == "Pod" and doc["metadata"]["name"] == "probe")
         self.assertEqual(server_pod["spec"]["nodeSelector"], {

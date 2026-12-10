@@ -840,12 +840,16 @@ def preflight(kube, runtime_class, runtime_handler, storage_class):
         if not any(c.get("type") == "Established" and c.get("status") == "True"
                    for c in crd.get("status", {}).get("conditions", [])):
             raise QualificationError("Required Cilium API is not established")
-    return {
+    runtime_uid = runtime.get("metadata", {}).get("uid") if isinstance(runtime.get("metadata"), dict) else None
+    preflight_result = {
         "kubernetesVersion": version,
         "runtimeClassHandlerMatched": True,
         "storageClassPresent": True,
         "ciliumAPIsEstablished": True,
     }
+    if isinstance(runtime_uid, str) and runtime_uid.strip():
+        preflight_result["runtimeClassUID"] = runtime_uid.strip()
+    return preflight_result
 
 
 def network_scripts(protocol):
@@ -969,12 +973,22 @@ def cleanup(kube, namespace, uid, run, timeout=120):
     raise QualificationError("Cleanup timed out; no finalizers were removed")
 
 
-def network_smoke(kube, image, runtime_class, result, protocol="TCP", *, server_system_pool=False):
+def network_smoke(kube, image, runtime_class, result, protocol="TCP", *, server_system_pool=False, runtime_class_uid=None):
     network_scripts(protocol)
     if not re.fullmatch(PINNED_IMAGE, image):
         raise QualificationError("Network probes require an explicit digest-pinned image with Python 3")
     result["networkProtocol"] = protocol
     result["runtimeClass"] = runtime_class
+    cluster_uid = getattr(kube, "cluster_uid", None)
+    if isinstance(cluster_uid, str) and cluster_uid.strip():
+        result["clusterUID"] = cluster_uid.strip()
+    rc_uid = runtime_class_uid
+    if not (isinstance(rc_uid, str) and rc_uid.strip()):
+        pf = result.get("preflight")
+        if isinstance(pf, dict):
+            rc_uid = pf.get("runtimeClassUID")
+    if isinstance(rc_uid, str) and rc_uid.strip():
+        result["runtimeClassUID"] = rc_uid.strip()
     run = uuid.uuid4().hex
     namespace = "cetirun-sandbox-probe-" + run[:12]
     result["testNamespace"] = namespace
@@ -1996,10 +2010,12 @@ def main(argv=None):
         if args.mode == "network-smoke" and (not args.allow_test_resources or not args.probe_image):
             raise QualificationError("Network smoke requires explicit test-resource permission and a pinned probe image")
         kube = Kubernetes(args.kubeconfig, args.context, args.cluster_uid)
+        result["clusterUID"] = args.cluster_uid
         result["preflight"] = preflight(kube, args.runtime_class, args.runtime_handler, args.storage_class)
         if args.mode == "network-smoke":
             network_smoke(kube, args.probe_image, args.runtime_class, result, args.network_protocol or "TCP",
-                          server_system_pool=args.server_system_pool)
+                          server_system_pool=args.server_system_pool,
+                          runtime_class_uid=result["preflight"].get("runtimeClassUID"))
         result["status"] = "completed"
     except (QualificationError, ValueError) as error:
         result["error"] = str(error)

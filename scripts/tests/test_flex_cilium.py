@@ -201,6 +201,7 @@ def passing_governance_evidence(
     storage_class="flex-nfs-site-a",
     storage_class_uid="live-sc-flex-nfs-site-a-1001",
     storage_provisioner="nfs.csi.k8s.io",
+    site_type="azure",
 ):
     optional_statuses = optional_statuses or {
         "blockedFQDNs": "not-run",
@@ -227,9 +228,17 @@ def passing_governance_evidence(
                 "nonEndpointVerified": True,
                 "cidrRestrictedWitnessReachable": True,
                 "cidrOutsideWitnessReachable": True,
+                "cidrOutsideBlockedBeforeOverlap": True,
+                "cidrOverlapPolicyObserved": True,
                 "cidrOutsideAllowed": True,
                 "cidrRestrictedBlocked": True,
                 "cidrDenyOverOverlappingAllow": True,
+            }
+        elif case_id == "node-host-metadata-management-denials":
+            entry["siteControls"] = {
+                "siteType": site_type,
+                "azureFabric": "verified" if site_type == "azure" else "not-applicable",
+                "metadataTarget": "not-configured",
             }
         elif case_id == "large-payload-mtu-wireguard-recovery":
             entry["subResults"] = {"largePayloadTransfer": "passed", "wireguardRecovery": "passed"}
@@ -263,8 +272,10 @@ def passing_governance_evidence(
     smoke_checks = {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS}
     return {
         "clusterUID": EXAMPLE_CLUSTER_UID,
+        "siteType": site_type,
         "testedTarget": {
             "clusterUID": EXAMPLE_CLUSTER_UID,
+            "siteType": site_type,
             "runtimeClassName": runtime_class,
             "runtimeClassUID": runtime_class_uid,
             "runtimeHandler": runtime_handler,
@@ -277,8 +288,10 @@ def passing_governance_evidence(
             "network-smoke-tcp": {
                 "status": "completed",
                 "qualifiesExecution": False,
+                "clusterUID": EXAMPLE_CLUSTER_UID,
                 "networkProtocol": "TCP",
                 "runtimeClass": runtime_class,
+                "runtimeClassUID": runtime_class_uid,
                 "testNamespace": "cetirun-sandbox-probe-tcp1111",
                 "cleanupComplete": True,
                 "networkChecks": dict(smoke_checks),
@@ -286,8 +299,10 @@ def passing_governance_evidence(
             "network-smoke-udp": {
                 "status": "completed",
                 "qualifiesExecution": False,
+                "clusterUID": EXAMPLE_CLUSTER_UID,
                 "networkProtocol": "UDP",
                 "runtimeClass": runtime_class,
+                "runtimeClassUID": runtime_class_uid,
                 "testNamespace": "cetirun-sandbox-probe-udp2222",
                 "cleanupComplete": True,
                 "networkChecks": dict(smoke_checks),
@@ -1033,6 +1048,8 @@ def _make_healthy_live_runner(
     *,
     smoke_cleanup_complete=True,
     smoke_omit_runtime_class=False,
+    smoke_cluster_uid_override=None,
+    smoke_rc_uid_override=None,
     delete_succeeds=True,
     inject_sidecars=True,
     plaintext_rejected=True,
@@ -1067,6 +1084,8 @@ def _make_healthy_live_runner(
     rc_tolerations=None,
     azure_fabric_reachable=True,
     policy_cidr_match_mode="",
+    np_propagation_enabled=True,
+    interrupt_on_exec_pod=None,
     cidr_restricted_reachable=True,
     cidr_outside_reachable=True,
 ):
@@ -1292,10 +1311,11 @@ def _make_healthy_live_runner(
                     return True
 
         # 3. Allow rules in Kubernetes NetworkPolicy (e.g. egress: [{}] allows all destinations).
-        for np in selecting_nps:
-            for allow_rule in np.get("spec", {}).get("egress", []) or []:
-                if allow_rule == {}:
-                    return True
+        if np_propagation_enabled:
+            for np in selecting_nps:
+                for allow_rule in np.get("spec", {}).get("egress", []) or []:
+                    if allow_rule == {}:
+                        return True
 
         return False
 
@@ -1503,6 +1523,8 @@ def _make_healthy_live_runner(
                 pod_name = cmd[cmd.index("-n") + 2]
                 ns_name = cmd[cmd.index("-n") + 1]
                 script_src = cmd[-1]
+                if interrupt_on_exec_pod and pod_name == interrupt_on_exec_pod:
+                    raise KeyboardInterrupt("simulated local probe interrupt")
                 if pod_name == "plaintext-client":
                     strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
                     is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
@@ -1543,18 +1565,22 @@ def _make_healthy_live_runner(
                     cr_p = int(cr_p_m.group(1)) if cr_p_m else 0
                     co_h = co_h_m.group(1) if co_h_m else ""
                     co_p = int(co_p_m.group(1)) if co_p_m else 0
-                    if "outsideAllowed" in script_src:
+                    if "outsideAllowedBefore" in script_src:
+                        out_allowed = (
+                            bool(cidr_outside_reachable)
+                            and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
+                        ) if co_h and co_p else False
+                        rest_blocked = (
+                            not (
+                                bool(cidr_restricted_reachable)
+                                and _cilium_egress_allowed(ns_name, pod_name, cr_h, cr_p, "TCP")
+                            )
+                        ) if cr_h and cr_p else False
                         out = {
-                            "outsideAllowed": (
-                                bool(cidr_outside_reachable)
-                                and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
-                            ) if co_h and co_p else False,
-                            "restrictedBlocked": (
-                                not (
-                                    bool(cidr_restricted_reachable)
-                                    and _cilium_egress_allowed(ns_name, pod_name, cr_h, cr_p, "TCP")
-                                )
-                            ) if cr_h and cr_p else False,
+                            "outsideAllowedBefore": out_allowed,
+                            "restrictedBlocked": rest_blocked,
+                            "outsideAllowedAfter": out_allowed,
+                            "outsideAllowed": out_allowed,
                         }
                         if cidr_overlap_overrides:
                             out.update(cidr_overlap_overrides)
@@ -1585,7 +1611,7 @@ def _make_healthy_live_runner(
                         "wireserverBlocked": not _cilium_egress_allowed(ns_name, pod_name, "168.63.129.16", 80, "TCP"),
                     }
                     if co_h and co_p:
-                        out["cidrOutsideAllowed"] = (
+                        out["cidrOutsideBlockedBeforeOverlap"] = not (
                             bool(cidr_outside_reachable)
                             and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
                         )
@@ -1855,11 +1881,13 @@ def _make_healthy_live_runner(
                 recorded_smoke_cmds.append(list(cmd))
                 proto = cmd[cmd.index("--network-protocol") + 1]
                 rc_val = cmd[cmd.index("--runtime-class") + 1]
+                cl_uid = cmd[cmd.index("--cluster-uid") + 1]
                 smoke_doc = {
                     "version": "v1",
                     "mode": "network-smoke",
                     "status": "completed",
                     "qualifiesExecution": False,
+                    "clusterUID": cl_uid if smoke_cluster_uid_override is None else smoke_cluster_uid_override,
                     "networkProtocol": proto,
                     "testNamespace": f"cetirun-sandbox-probe-{proto.lower()}",
                     "cleanupComplete": smoke_cleanup_complete,
@@ -1867,6 +1895,7 @@ def _make_healthy_live_runner(
                 }
                 if not smoke_omit_runtime_class:
                     smoke_doc["runtimeClass"] = rc_val
+                    smoke_doc["runtimeClassUID"] = rc_uid if smoke_rc_uid_override is None else smoke_rc_uid_override
                 return completed(json.dumps(smoke_doc))
         if len(cmd) >= 4 and str(cmd[2]).endswith("native-network-check.py"):
             recorded_timeouts.append(("verify", timeout))
@@ -3555,6 +3584,212 @@ class Round5ReviewHardeningTests(unittest.TestCase):
         tampered = copy.deepcopy(good_report)
         tampered["delegatedReceipts"] = copy.deepcopy(ev_missing_rc["delegatedReceipts"])
         with self.assertRaisesRegex(flex.FlexCiliumError, "report-smoke-receipt-invalid:network-smoke-tcp"):
+            flex.generate_registration_draft(tampered, sample_topology_input(), sample_pins())
+
+
+class Round6ReviewHardeningTests(unittest.TestCase):
+    def test_overlapping_network_policy_requires_state_flip_from_blocked_to_allowed(self):
+        # When the overlapping allow-all NetworkPolicy has not yet propagated into the datapath,
+        # outside remains blocked (indistinguishable from Phase 1) and CIDR precedence MUST NOT pass.
+        runner_unpropagated, _, _ = _make_healthy_live_runner(np_propagation_enabled=False)
+        res_unprop = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            runner=runner_unpropagated,
+            poll_interval=0.0,
+        )
+        case_unprop = res_unprop["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]
+        self.assertEqual(case_unprop["status"], "blocked", case_unprop)
+        self.assertEqual(case_unprop["reason"], "overlapping-allow-policy-effect-not-observed")
+        self.assertTrue(case_unprop["cidrObservation"]["cidrOutsideBlockedBeforeOverlap"])
+        self.assertFalse(case_unprop["cidrObservation"]["cidrOverlapPolicyObserved"])
+
+        # Once the overlapping NetworkPolicy propagates, outside flips blocked -> allowed while
+        # restricted stays denied by egressDeny.toCIDR.
+        runner_ok, _, _ = _make_healthy_live_runner(np_propagation_enabled=True)
+        res_ok = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            runner=runner_ok,
+            poll_interval=0.0,
+        )
+        case_ok = res_ok["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]
+        self.assertEqual(case_ok["status"], "passed", case_ok)
+        self.assertTrue(case_ok["cidrObservation"]["cidrOutsideBlockedBeforeOverlap"])
+        self.assertTrue(case_ok["cidrObservation"]["cidrOverlapPolicyObserved"])
+        self.assertTrue(case_ok["cidrObservation"]["cidrDenyOverOverlappingAllow"])
+
+    def test_smoke_receipts_bind_cluster_uid_and_runtime_class_uid_on_import_and_live(self):
+        # 1. Imported smoke receipts from another cluster or replaced RuntimeClass UID must fail.
+        for label, field, bad_val, expected_fail in (
+            ("wrong-cluster-uid", "clusterUID", "other-cluster-uid", "network-smoke-tcp:cluster-uid-mismatch"),
+            ("missing-cluster-uid", "clusterUID", None, "network-smoke-tcp:cluster-uid-mismatch"),
+            ("wrong-rc-uid", "runtimeClassUID", "replaced-rc-uid", "network-smoke-tcp:runtime-class-uid-mismatch"),
+            ("missing-rc-uid", "runtimeClassUID", None, "network-smoke-tcp:runtime-class-uid-mismatch"),
+        ):
+            with self.subTest(case=label):
+                ev = passing_governance_evidence()
+                if bad_val is None:
+                    ev["delegatedReceipts"]["network-smoke-tcp"].pop(field, None)
+                else:
+                    ev["delegatedReceipts"]["network-smoke-tcp"][field] = bad_val
+                res = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    evidence=ev,
+                )
+                self.assertEqual(res["status"], "failed", res)
+                self.assertTrue(
+                    any(expected_fail in f for f in res["delegatedReceiptFailures"]),
+                    res["delegatedReceiptFailures"],
+                )
+                self.assertEqual(res["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]["status"], "failed")
+
+        # 2. Live smoke receipt with mismatched clusterUID or runtimeClassUID fails closed.
+        runner_other_cluster, _, _ = _make_healthy_live_runner(smoke_cluster_uid_override="other-cluster-uid")
+        res_live = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            runner=runner_other_cluster,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_live["status"], "failed", res_live)
+        self.assertTrue(any("cluster-uid-mismatch" in f for f in res_live["delegatedReceiptFailures"]))
+
+    def test_interrupted_local_probe_with_failed_cleanup_preserves_run_namespace_and_uids(self):
+        # 1. Python API preserves run, probeNamespace, probeNamespaceUID, boundPV, and remainingResources
+        #    on FlexCiliumInterruptedError (a KeyboardInterrupt subclass) before propagating cancellation.
+        runner, _, _ = _make_healthy_live_runner(
+            interrupt_on_exec_pod="egress-governed-probe",
+            delete_succeeds=False,
+        )
+        with self.assertRaises(flex.FlexCiliumInterruptedError) as raised:
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                runner=runner,
+                poll_interval=0.0,
+            )
+        self.assertIsInstance(raised.exception, KeyboardInterrupt)
+        cleanup = raised.exception.cleanup
+        self.assertFalse(cleanup["complete"])
+        self.assertTrue(cleanup["probeNamespace"].startswith(flex.STAGE2_PROBE_NAMESPACE_PREFIX))
+        self.assertEqual(len(cleanup["run"]), 32)
+        self.assertEqual(cleanup["probeNamespaceUID"], "probe-ns-uid-1")
+        self.assertEqual(cleanup["boundPV"], {"name": "pv-flex-home-probe", "uid": "pv-uid-flex-home-probe"})
+        self.assertTrue(
+            any(cleanup["probeNamespace"] in item and cleanup["run"] in item for item in cleanup["remainingResources"]),
+            cleanup["remainingResources"],
+        )
+
+        # 2. CLI returns exit code 130 with structured JSON containing the remaining resource record.
+        runner_cli, _, _ = _make_healthy_live_runner(
+            interrupt_on_exec_pod="egress-governed-probe",
+            delete_succeeds=False,
+        )
+        code, payload = invoke_cli(
+            [
+                "verify-governance",
+                *target_argv(),
+                "--runtime-class", "flex-site-a",
+                "--runtime-handler", "runc",
+                "--storage-class", "flex-nfs-site-a",
+                "--probe-image", EXAMPLE_PROBE_IMAGE,
+                "--no-kata-pool",
+            ],
+            runner=runner_cli,
+        )
+        self.assertEqual(code, 130)
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertFalse(payload["qualifiesExecution"])
+        self.assertTrue(payload["cleanup"]["probeNamespace"].startswith(flex.STAGE2_PROBE_NAMESPACE_PREFIX))
+        self.assertEqual(payload["cleanup"]["probeNamespaceUID"], "probe-ns-uid-1")
+        self.assertEqual(payload["cleanup"]["boundPV"]["uid"], "pv-uid-flex-home-probe")
+        self.assertTrue(len(payload["cleanup"]["remainingResources"]) >= 1)
+
+    def test_status_flags_non_disabled_pool_localdns_and_exits_nonzero(self):
+        for bad_profile in ({"mode": "Required"}, None):
+            with self.subTest(local_dns_profile=bad_profile):
+                runner, _, _ = _make_healthy_live_runner(local_dns_profile=bad_profile)
+                with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+                    code, out = invoke_cli(
+                        ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                        runner=runner,
+                    )
+                self.assertEqual(code, 1, out)
+                self.assertEqual(out["status"], "drifted", out)
+                self.assertFalse(out["aksPrerequisites"]["localDNSAllDisabled"])
+                reasons = [f["reason"] for f in out["findings"]]
+                self.assertIn("aks-localdns-not-disabled", reasons)
+
+    def test_importing_non_azure_report_into_azure_site_is_rejected(self):
+        # 1. Importing a non-azure report directly for an azure site raises site-type mismatch.
+        ev_non_azure = passing_governance_evidence(site_type="non-azure")
+        with self.assertRaisesRegex(flex.FlexCiliumError, "governance-evidence-site-type-mismatch"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                site_type="azure",
+                evidence=ev_non_azure,
+            )
+
+        # 2. Even if top-level/testedTarget siteType is stripped, siteControls.azureFabric == "not-applicable"
+        #    cannot pass when imported for site_type="azure".
+        ev_stripped = copy.deepcopy(ev_non_azure)
+        ev_stripped.pop("siteType", None)
+        ev_stripped["testedTarget"].pop("siteType", None)
+        res_stripped = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            site_type="azure",
+            evidence=ev_stripped,
+        )
+        self.assertNotEqual(res_stripped["status"], "passed", res_stripped)
+        self.assertEqual(res_stripped["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"], "blocked")
+
+        # 3. A tampered report claiming siteType="azure" with azureFabric="not-applicable" is rejected by registration-draft.
+        good_azure = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            site_type="azure",
+            evidence=passing_governance_evidence(site_type="azure"),
+        )
+        tampered = copy.deepcopy(good_azure)
+        tampered["mandatoryBaseline"]["node-host-metadata-management-denials"]["siteControls"]["azureFabric"] = "not-applicable"
+        with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-case-contradicts-results"):
             flex.generate_registration_draft(tampered, sample_topology_input(), sample_pins())
 
 

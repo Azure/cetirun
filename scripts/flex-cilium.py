@@ -261,6 +261,15 @@ class FlexCiliumError(Exception):
         self.status = status
 
 
+class FlexCiliumInterruptedError(KeyboardInterrupt):
+    """Cancellation carrying Stage 2 cleanup identifiers (namespace, run, UIDs, remainingResources)."""
+
+    def __init__(self, cleanup, reason="interrupted"):
+        super().__init__(reason)
+        self.reason = reason
+        self.cleanup = copy.deepcopy(cleanup) if isinstance(cleanup, dict) else {}
+
+
 class SanitizedArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         raise FlexCiliumError("invalid-command-line", status="blocked")
@@ -2142,13 +2151,25 @@ def _validate_delegated_receipt(name, receipt):
     return True, "ok"
 
 
-def _smoke_network_checks_passed(receipt, *, expected_protocol=None, expected_runtime_class=None):
+def _smoke_network_checks_passed(
+    receipt,
+    *,
+    expected_protocol=None,
+    expected_runtime_class=None,
+    expected_cluster_uid=None,
+    expected_runtime_class_uid=None,
+):
     if not isinstance(receipt, dict) or receipt.get("cleanupComplete") is not True:
         return False
     if expected_protocol is not None and receipt.get("networkProtocol") != expected_protocol:
         return False
     if expected_runtime_class is not None and receipt.get("runtimeClass") != expected_runtime_class:
         return False
+    if expected_cluster_uid is not None and receipt.get("clusterUID") != expected_cluster_uid:
+        return False
+    if expected_runtime_class_uid is not None:
+        if not valid_uid(expected_runtime_class_uid) or receipt.get("runtimeClassUID") != expected_runtime_class_uid:
+            return False
     test_ns = receipt.get("testNamespace")
     if not isinstance(test_ns, str) or not test_ns.startswith("cetirun-sandbox-probe-"):
         return False
@@ -2754,7 +2775,7 @@ def _stage2_governed_egress_probe_script(
         " out['governedWitnessReachable']=False\n"
         "out['crossTunnelAllowed']=out['governedWitnessReachable']\n"
         "if cidr_outside_host and cidr_outside_port:\n"
-        " out['cidrOutsideAllowed']=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        " out['cidrOutsideBlockedBeforeOverlap']=not tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
         "if cidr_restricted_host and cidr_restricted_port:\n"
         " out['cidrRestrictedBlocked']=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
         "if kube_dns_ip:\n"
@@ -2779,14 +2800,21 @@ def _stage2_governed_egress_probe_script(
 
 
 def _stage2_cidr_overlap_probe_script(cidr_outside_host, cidr_outside_port, cidr_restricted_host, cidr_restricted_port):
+    # Test the newly-allowed outside witness BEFORE and AFTER testing the denied restricted
+    # witness so an observation straddling policy application cannot credit an earlier denial.
     return (
         "import json,socket,struct,urllib.error,urllib.request\n"
         + _stage2_dns_query_helpers_src()
         + f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port)!r}; "
         f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port)!r}\n"
+        "outside_before=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        "restricted_blocked=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        "outside_after=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
         "out={\n"
-        " 'outsideAllowed': tcp_open(cidr_outside_host,cidr_outside_port,timeout=3),\n"
-        " 'restrictedBlocked': not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3),\n"
+        " 'outsideAllowedBefore': outside_before,\n"
+        " 'restrictedBlocked': restricted_blocked,\n"
+        " 'outsideAllowedAfter': outside_after,\n"
+        " 'outsideAllowed': outside_before and outside_after,\n"
         "}\n"
         "print(json.dumps(out))\n"
     )
@@ -3015,6 +3043,7 @@ def _run_live_stage2_probe_namespace(
     cleanup_ok = False
     remaining = []
     probe_error = ""
+    interrupted = False
     pre_pv_set = set(pre_existing_pv_names or [])
 
     mgmt_host, mgmt_port = ("", 0)
@@ -3346,11 +3375,13 @@ def _run_live_stage2_probe_namespace(
         if parse_ipv4_address(aks_plain_ip) is None:
             raise FlexCiliumError("aks-plain-witness-pod-ip-missing")
 
-        # Install egress-governed-probe-policy:
+        # Install egress-governed-probe-policy (Phase 1):
         # - allows aks-plain-witness (via toEndpoints) and kube-dns (via toEndpoints)
-        # - when non-endpoint CIDR witnesses are supplied, allows both outside and restricted
-        #   via toCIDR and explicitly denies restricted via egressDeny.toCIDR (never using Pod IPs,
-        #   which Cilium 1.20.5 excludes from CIDR selectors unless policyCIDRMatchMode=pods).
+        # - when non-endpoint CIDR witnesses are supplied, allows ONLY restricted via egress.toCIDR
+        #   while denying restricted via egressDeny.toCIDR, and intentionally omits outside from
+        #   egress.toCIDR so outside is default-denied in Phase 1. Phase 2 then adds an overlapping
+        #   allow-all NetworkPolicy; observing outside flip from blocked (Phase 1) to allowed (Phase 2)
+        #   proves the overlapping policy actually took effect in the datapath while restricted stays denied.
         egress_rules = [
             {
                 "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-plain-witness"}}],
@@ -3371,10 +3402,6 @@ def _run_live_stage2_probe_namespace(
         ]
         deny_cidrs = ["169.254.169.254/32", "168.63.129.16/32"]
         if cidr_outside_host and cidr_outside_port and cidr_restricted_host and cidr_restricted_port:
-            egress_rules.append({
-                "toCIDR": [f"{cidr_outside_host}/32"],
-                "toPorts": [{"ports": [{"port": str(cidr_outside_port), "protocol": "TCP"}]}],
-            })
             egress_rules.append({
                 "toCIDR": [f"{cidr_restricted_host}/32"],
                 "toPorts": [{"ports": [{"port": str(cidr_restricted_port), "protocol": "TCP"}]}],
@@ -3481,7 +3508,9 @@ def _run_live_stage2_probe_namespace(
             ),
         )
 
-        # Phase 2 non-endpoint CIDR deny-over-overlapping-allow check on the selected Flex runtimeClassName.
+        # Phase 2 non-endpoint CIDR deny-over-overlapping-allow check on the selected Flex runtimeClassName:
+        # Wait until the newly created overlapping NetworkPolicy flips outside from blocked (Phase 1)
+        # to allowed (Phase 2), proving policy propagation before crediting restricted denial.
         if cidr_restricted_host and cidr_restricted_port and cidr_outside_host and cidr_outside_port:
             runner.probe_create_json(target, {
                 "apiVersion": "networking.k8s.io/v1",
@@ -3493,13 +3522,30 @@ def _run_live_stage2_probe_namespace(
                     "egress": [{}],
                 },
             })
-            cidr_overlap_out = runner.probe_exec_json(
-                target,
-                probe_ns,
-                "egress-governed-probe",
-                _stage2_cidr_overlap_probe_script(
-                    cidr_outside_host, cidr_outside_port, cidr_restricted_host, cidr_restricted_port
-                ),
+            overlap_script = _stage2_cidr_overlap_probe_script(
+                cidr_outside_host, cidr_outside_port, cidr_restricted_host, cidr_restricted_port
+            )
+            max_attempts = 15 if poll_interval > 0 else 2
+            cidr_overlap_out = {}
+            for attempt in range(max_attempts):
+                cidr_overlap_out = runner.probe_exec_json(
+                    target,
+                    probe_ns,
+                    "egress-governed-probe",
+                    overlap_script,
+                )
+                if (
+                    cidr_overlap_out.get("outsideAllowedBefore") is True
+                    and cidr_overlap_out.get("outsideAllowedAfter") is True
+                ):
+                    break
+                if attempt + 1 < max_attempts and poll_interval > 0:
+                    time.sleep(poll_interval)
+            outside_blocked_before_overlap = governed_out.get("cidrOutsideBlockedBeforeOverlap") is True
+            overlap_policy_observed = (
+                outside_blocked_before_overlap
+                and cidr_overlap_out.get("outsideAllowedBefore") is True
+                and cidr_overlap_out.get("outsideAllowedAfter") is True
             )
             cases["_flexCidrObservation"] = {
                 "runtimeClassName": runtime_class,
@@ -3509,10 +3555,15 @@ def _run_live_stage2_probe_namespace(
                 "nonEndpointVerified": True,
                 "cidrRestrictedWitnessReachable": plaintext_out.get("cidrRestrictedWitnessReachable") is True,
                 "cidrOutsideWitnessReachable": plaintext_out.get("cidrOutsideWitnessReachable") is True,
-                "cidrOutsideAllowed": governed_out.get("cidrOutsideAllowed") is True,
+                "cidrOutsideBlockedBeforeOverlap": outside_blocked_before_overlap,
+                "cidrOverlapPolicyObserved": overlap_policy_observed,
+                "cidrOutsideAllowed": (
+                    cidr_overlap_out.get("outsideAllowedBefore") is True
+                    and cidr_overlap_out.get("outsideAllowedAfter") is True
+                ),
                 "cidrRestrictedBlocked": governed_out.get("cidrRestrictedBlocked") is True,
                 "cidrDenyOverOverlappingAllow": (
-                    cidr_overlap_out.get("outsideAllowed") is True
+                    overlap_policy_observed
                     and cidr_overlap_out.get("restrictedBlocked") is True
                 ),
             }
@@ -3771,8 +3822,20 @@ def _run_live_stage2_probe_namespace(
             if site_type == "azure":
                 denials["imds"] = governed_out.get("imdsBlocked") is True
                 denials["wireserver"] = governed_out.get("wireserverBlocked") is True
+                if metadata_witness_ok and denials["imds"] and denials["wireserver"]:
+                    site_controls["azureFabric"] = "verified"
+                elif not metadata_witness_ok:
+                    site_controls["azureFabric"] = "blocked"
+                else:
+                    site_controls["azureFabric"] = "failed"
             elif meta_host and meta_port:
                 denials["metadata-target"] = governed_out.get("metadataTargetBlocked") is True
+                if metadata_witness_ok and denials["metadata-target"]:
+                    site_controls["metadataTarget"] = "verified"
+                elif not metadata_witness_ok:
+                    site_controls["metadataTarget"] = "blocked"
+                else:
+                    site_controls["metadataTarget"] = "failed"
 
             leaked = sorted(name for name, blocked in denials.items() if not blocked)
             if not host_witnesses_ok:
@@ -3806,6 +3869,9 @@ def _run_live_stage2_probe_namespace(
                 }
     except FlexCiliumError as error:
         probe_error = error.reason
+    except KeyboardInterrupt:
+        interrupted = True
+        probe_error = "interrupted"
     finally:
         if ns_create_attempted and not ns_uid:
             # If namespace create succeeded on the server before response loss, recover UID via
@@ -3817,7 +3883,7 @@ def _run_live_stage2_probe_namespace(
                     rec_labels = rec_meta.get("labels", {}) if isinstance(rec_meta.get("labels"), dict) else {}
                     if rec_labels.get(STAGE2_RUN_LABEL) == run and valid_uid(rec_meta.get("uid")):
                         ns_uid = rec_meta["uid"]
-            except FlexCiliumError:
+            except (FlexCiliumError, KeyboardInterrupt):
                 pass
         if ns_uid:
             try:
@@ -3833,7 +3899,7 @@ def _run_live_stage2_probe_namespace(
                     poll_interval=poll_interval,
                 )
                 remaining.extend(cleanup_rem)
-            except FlexCiliumError:
+            except (FlexCiliumError, KeyboardInterrupt):
                 cleanup_ok = False
                 remaining.append(f"namespace/{probe_ns}(uid={ns_uid},run={run})")
                 if pv_name and pv_uid:
@@ -3854,6 +3920,10 @@ def _run_live_stage2_probe_namespace(
         cleanup_out["probeNamespaceUID"] = ns_uid
     if pv_name and pv_uid:
         cleanup_out["boundPV"] = {"name": pv_name, "uid": pv_uid}
+    elif pv_name:
+        cleanup_out["boundPV"] = {"name": pv_name, "uid": ""}
+    if interrupted:
+        raise FlexCiliumInterruptedError(cleanup_out, "stage2-probe-interrupted")
     return cases, cleanup_out, probe_error
 
 
@@ -3963,14 +4033,23 @@ def _cidr_observation_passed(obs, expected_runtime_class):
         and obs.get("nonEndpointVerified") is True
         and obs.get("cidrRestrictedWitnessReachable") is True
         and obs.get("cidrOutsideWitnessReachable") is True
+        and obs.get("cidrOutsideBlockedBeforeOverlap") is True
+        and obs.get("cidrOverlapPolicyObserved") is True
         and obs.get("cidrOutsideAllowed") is True
         and obs.get("cidrRestrictedBlocked") is True
         and obs.get("cidrDenyOverOverlappingAllow") is True
     )
 
 
-def _check_mandatory_case_consistency(case_id, case_out, *, expected_runtime_class):
-    """Enforce case-specific subResult, placement, and observation invariants uniformly."""
+def _check_mandatory_case_consistency(
+    case_id,
+    case_out,
+    *,
+    expected_runtime_class,
+    expected_site_type=None,
+    require_metadata_target=False,
+):
+    """Enforce case-specific subResult, placement, site-control, and observation invariants uniformly."""
     if case_out.get("status") != "passed":
         return None
     if case_id == "default-deny-precedence-cidr-ports":
@@ -3979,6 +4058,23 @@ def _check_mandatory_case_consistency(case_id, case_out, *, expected_runtime_cla
             return ("not-run", "default-deny-port-or-cidr-subresult-unverified")
         if not _cidr_observation_passed(case_out.get("cidrObservation"), expected_runtime_class):
             return ("not-run", "pool-scoped-cidr-observation-missing-or-mismatched")
+    elif case_id == "node-host-metadata-management-denials":
+        site_controls = case_out.get("siteControls")
+        if not isinstance(site_controls, dict):
+            return ("blocked", "site-controls-missing")
+        ctrl_site = site_controls.get("siteType")
+        if ctrl_site not in ("azure", "non-azure"):
+            return ("blocked", "invalid-site-controls-site-type")
+        if expected_site_type and ctrl_site != expected_site_type:
+            return ("blocked", f"site-type-mismatch:{ctrl_site}!={expected_site_type}")
+        if ctrl_site == "azure":
+            if site_controls.get("azureFabric") != "verified":
+                return ("blocked", "azure-fabric-controls-not-verified")
+        else:
+            if site_controls.get("azureFabric") != "not-applicable":
+                return ("blocked", "non-azure-fabric-control-inconsistent")
+            if require_metadata_target and site_controls.get("metadataTarget") != "verified":
+                return ("blocked", "metadata-target-control-not-verified")
     elif case_id == "large-payload-mtu-wireguard-recovery":
         sub = case_out.get("subResults", {})
         if sub.get("largePayloadTransfer") != "passed" or sub.get("wireguardRecovery") != "passed":
@@ -4111,6 +4207,7 @@ def evaluate_verify_governance(
         "runtimeClassName": runtime_class,
         "runtimeHandler": runtime_handler,
         "storageClassName": storage_class,
+        "siteType": site_type,
     }
     preflight_gate_reason = ""
     probe_cleanup_meta = {}
@@ -4291,12 +4388,20 @@ def evaluate_verify_governance(
                         tcp_entry.get("returncode") == 0
                         and _validate_delegated_receipt("network-smoke-tcp", tcp_rec)[0]
                         and _smoke_network_checks_passed(
-                            tcp_rec, expected_protocol="TCP", expected_runtime_class=runtime_class
+                            tcp_rec,
+                            expected_protocol="TCP",
+                            expected_runtime_class=runtime_class,
+                            expected_cluster_uid=target["clusterUID"],
+                            expected_runtime_class_uid=rc_uid,
                         )
                         and udp_entry.get("returncode") == 0
                         and _validate_delegated_receipt("network-smoke-udp", udp_rec)[0]
                         and _smoke_network_checks_passed(
-                            udp_rec, expected_protocol="UDP", expected_runtime_class=runtime_class
+                            udp_rec,
+                            expected_protocol="UDP",
+                            expected_runtime_class=runtime_class,
+                            expected_cluster_uid=target["clusterUID"],
+                            expected_runtime_class_uid=rc_uid,
                         )
                         and tcp_rec.get("testNamespace") != udp_rec.get("testNamespace")
                     )
@@ -4350,6 +4455,10 @@ def evaluate_verify_governance(
                         and cidr_obs.get("cidrRestrictedWitnessReachable") is True
                         and cidr_obs.get("cidrOutsideWitnessReachable") is True
                     )
+                    overlap_observed = (
+                        isinstance(cidr_obs, dict)
+                        and cidr_obs.get("cidrOverlapPolicyObserved") is True
+                    )
                     if not smoke_ok:
                         case_status, case_reason = "failed", "delegated-network-smoke-failed"
                     elif cidr_obs is None:
@@ -4359,6 +4468,8 @@ def evaluate_verify_governance(
                         )
                     elif not both_cidr_witnesses_reachable:
                         case_status, case_reason = "blocked", "pool-scoped-cidr-witness-unreachable"
+                    elif not overlap_observed:
+                        case_status, case_reason = "blocked", "overlapping-allow-policy-effect-not-observed"
                     elif not cidr_ok:
                         case_status, case_reason = "failed", "pool-scoped-cidr-deny-precedence-failed"
                     else:
@@ -4373,7 +4484,11 @@ def evaluate_verify_governance(
                             "cidrVerify": (
                                 "passed"
                                 if cidr_ok
-                                else ("not-run" if cidr_obs is None else ("blocked" if not both_cidr_witnesses_reachable else "failed"))
+                                else (
+                                    "not-run"
+                                    if cidr_obs is None
+                                    else ("blocked" if (not both_cidr_witnesses_reachable or not overlap_observed) else "failed")
+                                )
                             ),
                         },
                         **({"cidrObservation": cidr_obs} if cidr_obs is not None else {}),
@@ -4385,6 +4500,25 @@ def evaluate_verify_governance(
                     "reason": preflight_gate_reason,
                     "delegatedTo": "scripts/sandbox-platform-qualify.py",
                 }
+        except KeyboardInterrupt as exc:
+            if isinstance(exc, FlexCiliumInterruptedError):
+                merged = copy.deepcopy(exc.cleanup)
+                rem = list(merged.get("remainingResources") or [])
+                for item in remaining_resources:
+                    if item not in rem:
+                        rem.append(item)
+                merged["remainingResources"] = rem
+                if rem:
+                    merged["complete"] = False
+                    merged["verified"] = False
+                raise FlexCiliumInterruptedError(merged, exc.reason) from None
+            cleanup_info = {
+                "complete": False,
+                "verified": False,
+                "remainingResources": list(remaining_resources),
+                **probe_cleanup_meta,
+            }
+            raise FlexCiliumInterruptedError(cleanup_info, "verify-governance-interrupted") from exc
         finally:
             if installed_sigterm and previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
@@ -4415,9 +4549,16 @@ def evaluate_verify_governance(
         ev_uid = evidence.get("clusterUID")
         if ev_uid is not None and ev_uid != target["clusterUID"]:
             raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
+        ev_site = evidence.get("siteType")
+        if ev_site is not None and ev_site != site_type:
+            raise FlexCiliumError("governance-evidence-site-type-mismatch")
         ev_tested = evidence.get("testedTarget")
         if isinstance(ev_tested, dict):
+            ev_tested_site = ev_tested.get("siteType")
+            if ev_tested_site is not None and ev_tested_site != site_type:
+                raise FlexCiliumError("governance-evidence-site-type-mismatch")
             tested_target.update(copy.deepcopy(ev_tested))
+            tested_target["siteType"] = site_type
             if tested_target.get("clusterUID") != target["clusterUID"]:
                 raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
             if tested_target.get("runtimeClassName") != runtime_class or tested_target.get("storageClassName") != storage_class:
@@ -4428,8 +4569,10 @@ def evaluate_verify_governance(
         for purpose, rec in raw_receipts.items():
             delegated_receipts[purpose] = {"returncode": 0, "receipt": rec}
 
+    expected_rc_uid = tested_target.get("runtimeClassUID", "")
+
     # Validate every delegated receipt (applies uniformly to both live and imported evidence,
-    # including producer networkProtocol, runtimeClass, and distinct testNamespace run identity).
+    # including producer clusterUID, runtimeClass, runtimeClassUID, networkProtocol, and distinct testNamespace).
     delegated_failures = []
     if preflight_gate_reason:
         delegated_failures.append(preflight_gate_reason)
@@ -4454,8 +4597,12 @@ def evaluate_verify_governance(
                     delegated_failures.append(f"{purpose}:cleanup-incomplete")
                 if rec.get("networkProtocol") != expected_proto:
                     delegated_failures.append(f"{purpose}:network-protocol-mismatch")
+                if rec.get("clusterUID") != target["clusterUID"]:
+                    delegated_failures.append(f"{purpose}:cluster-uid-mismatch")
                 if rec.get("runtimeClass") != runtime_class:
                     delegated_failures.append(f"{purpose}:runtime-class-mismatch")
+                if not valid_uid(expected_rc_uid) or rec.get("runtimeClassUID") != expected_rc_uid:
+                    delegated_failures.append(f"{purpose}:runtime-class-uid-mismatch")
                 ns = rec.get("testNamespace")
                 if not isinstance(ns, str) or not ns.startswith("cetirun-sandbox-probe-"):
                     delegated_failures.append(f"{purpose}:missing-test-namespace-run-identity")
@@ -4464,7 +4611,11 @@ def evaluate_verify_governance(
                 else:
                     seen_smoke_namespaces.add(ns)
                 if not _smoke_network_checks_passed(
-                    rec, expected_protocol=expected_proto, expected_runtime_class=runtime_class
+                    rec,
+                    expected_protocol=expected_proto,
+                    expected_runtime_class=runtime_class,
+                    expected_cluster_uid=target["clusterUID"],
+                    expected_runtime_class_uid=expected_rc_uid,
                 ):
                     delegated_failures.append(f"{purpose}:incomplete-network-checks")
             elif purpose == "verify":
@@ -4482,9 +4633,21 @@ def evaluate_verify_governance(
     udp_rec = (delegated_receipts.get("network-smoke-udp") or {}).get("receipt")
     both_smoke_verified = (
         _validate_delegated_receipt("network-smoke-tcp", tcp_rec)[0]
-        and _smoke_network_checks_passed(tcp_rec, expected_protocol="TCP", expected_runtime_class=runtime_class)
+        and _smoke_network_checks_passed(
+            tcp_rec,
+            expected_protocol="TCP",
+            expected_runtime_class=runtime_class,
+            expected_cluster_uid=target["clusterUID"],
+            expected_runtime_class_uid=expected_rc_uid,
+        )
         and _validate_delegated_receipt("network-smoke-udp", udp_rec)[0]
-        and _smoke_network_checks_passed(udp_rec, expected_protocol="UDP", expected_runtime_class=runtime_class)
+        and _smoke_network_checks_passed(
+            udp_rec,
+            expected_protocol="UDP",
+            expected_runtime_class=runtime_class,
+            expected_cluster_uid=target["clusterUID"],
+            expected_runtime_class_uid=expected_rc_uid,
+        )
         and tcp_rec.get("testNamespace") != udp_rec.get("testNamespace")
     )
 
@@ -4539,7 +4702,13 @@ def evaluate_verify_governance(
             if not both_smoke_verified:
                 case_out["status"] = "failed"
                 case_out["reason"] = "missing-or-invalid-tcp-udp-smoke-receipts"
-        override = _check_mandatory_case_consistency(case_id, case_out, expected_runtime_class=runtime_class)
+        override = _check_mandatory_case_consistency(
+            case_id,
+            case_out,
+            expected_runtime_class=runtime_class,
+            expected_site_type=site_type,
+            require_metadata_target=bool(metadata_target),
+        )
         if override is not None:
             case_out["status"], case_out["reason"] = override
 
@@ -4598,6 +4767,7 @@ def evaluate_verify_governance(
         "status": overall,
         "qualifiesExecution": False,
         "clusterUID": target["clusterUID"],
+        "siteType": site_type,
         "testedTarget": tested_target,
         "kataPoolPresent": bool(kata_pool_present),
         "delegatedTools": [
@@ -5305,6 +5475,12 @@ def _validate_single_governance_report(report):
     kata_present = report.get("kataPoolPresent", True)
     if type(kata_present) is not bool:
         raise FlexCiliumError("invalid-report-kataPoolPresent")
+    report_site_type = report.get("siteType") or tested.get("siteType")
+    if report_site_type is not None:
+        if report_site_type not in ("azure", "non-azure"):
+            raise FlexCiliumError("invalid-report-site-type")
+        if tested.get("siteType") and tested["siteType"] != report_site_type:
+            raise FlexCiliumError("report-site-type-mismatch")
     if report.get("delegatedReceiptFailures"):
         raise FlexCiliumError("report-has-delegated-receipt-failures")
     raw_report_receipts = report.get("delegatedReceipts")
@@ -5313,7 +5489,11 @@ def _validate_single_governance_report(report):
             if purpose in raw_report_receipts:
                 rec = raw_report_receipts[purpose]
                 if not _smoke_network_checks_passed(
-                    rec, expected_protocol=proto, expected_runtime_class=tested["runtimeClassName"]
+                    rec,
+                    expected_protocol=proto,
+                    expected_runtime_class=tested["runtimeClassName"],
+                    expected_cluster_uid=cluster_uid,
+                    expected_runtime_class_uid=tested["runtimeClassUID"],
                 ):
                     raise FlexCiliumError(f"report-smoke-receipt-invalid:{purpose}")
         tcp_r = raw_report_receipts.get("network-smoke-tcp")
@@ -5337,7 +5517,10 @@ def _validate_single_governance_report(report):
         ):
             raise FlexCiliumError(f"mandatory-baseline-case-not-passed:{case_id}")
         inconsistency = _check_mandatory_case_consistency(
-            case_id, case, expected_runtime_class=tested["runtimeClassName"]
+            case_id,
+            case,
+            expected_runtime_class=tested["runtimeClassName"],
+            expected_site_type=report_site_type,
         )
         if inconsistency is not None:
             raise FlexCiliumError(f"mandatory-baseline-case-contradicts-results:{case_id}:{inconsistency[1]}")
@@ -5810,6 +5993,27 @@ def evaluate_status(target, snapshot):
     if ownership_check["status"] != "passed":
         add_finding("ownership", "error", ownership_check["reason"], ownership_check.get("details"))
 
+    # 7. AKS pool LocalDNS prerequisite (must remain Disabled on every pool)
+    agent_pools = aks.get("agentPools")
+    local_dns_modes = {}
+    local_dns_non_disabled = []
+    if not isinstance(agent_pools, list) or len(agent_pools) == 0:
+        add_finding("aksPrerequisites", "error", "aks-agent-pools-missing")
+    else:
+        for pool in agent_pools:
+            if not isinstance(pool, dict):
+                local_dns_non_disabled.append({"pool": "<invalid>", "mode": "unknown"})
+                continue
+            pool_name = str(pool.get("name") or "<unnamed>")
+            mode = str(pool.get("localDNSMode") or "")
+            local_dns_modes[pool_name] = mode or "unknown"
+            if mode.lower() != "disabled":
+                local_dns_non_disabled.append({"pool": pool_name, "mode": mode or "unknown"})
+        if local_dns_non_disabled:
+            add_finding("aksPrerequisites", "error", "aks-localdns-not-disabled", {
+                "pools": local_dns_non_disabled,
+            })
+
     has_error = any(item["severity"] == "error" for item in findings)
     has_drift = any(item["severity"] == "drift" for item in findings)
     overall = "drifted" if (has_error or has_drift) else "healthy"
@@ -5821,6 +6025,12 @@ def evaluate_status(target, snapshot):
         "qualifiesExecution": False,
         "readOnly": True,
         "pinnedMatrix": copy.deepcopy(PINNED_VERSION_MATRIX),
+        "aksPrerequisites": {
+            "localDNSAllDisabled": (
+                isinstance(agent_pools, list) and len(agent_pools) > 0 and len(local_dns_non_disabled) == 0
+            ),
+            "agentPoolLocalDNSModes": local_dns_modes,
+        },
         "versionDrift": {
             "kubernetesVersion": k8s_raw,
             "kubernetesMinorDrifted": k8s_drift,
@@ -6096,6 +6306,25 @@ def main(argv=None, *, runner=None):
             return 0 if result["status"] == "healthy" else 1
 
         raise FlexCiliumError("unsupported-command")
+    except FlexCiliumInterruptedError as error:
+        print(json.dumps({
+            "version": "v1",
+            "command": args.command,
+            "status": "cancelled",
+            "qualifiesExecution": False,
+            "error": error.reason,
+            "cleanup": error.cleanup,
+        }, sort_keys=True))
+        return 130
+    except KeyboardInterrupt:
+        print(json.dumps({
+            "version": "v1",
+            "command": args.command,
+            "status": "cancelled",
+            "qualifiesExecution": False,
+            "error": "interrupted",
+        }, sort_keys=True))
+        return 130
     except FlexCiliumError as error:
         print(json.dumps({
             "version": "v1",
