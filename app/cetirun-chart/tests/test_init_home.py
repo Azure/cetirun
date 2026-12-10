@@ -1150,6 +1150,18 @@ def test_hermes_nfs_converts_retained_wal_databases_and_refuses_locked_wal(agent
         assert check_res.returncode != 0
         assert "RetainedSQLiteWALDatabase" in check_res.stderr
 
+        # Orphan state.db-wal without state.db in a profile must be refused without deleting recovery files.
+        orphan_profile = agent["target"] / ".hermes/profiles/orphan-wal-only"
+        orphan_profile.mkdir(parents=True)
+        orphan_wal = orphan_profile / "state.db-wal"
+        orphan_wal.write_bytes(b"orphan-wal-recovery-data")
+        orphan_res = run(agent)
+        assert orphan_res.returncode != 0
+        assert "orphan WAL sidecar" in orphan_res.stderr
+        assert orphan_wal.read_bytes() == b"orphan-wal-recovery-data"
+        orphan_wal.unlink()
+        orphan_profile.rmdir()
+
         # Non-NFS Hermes (CETIRUN_HERMES_NFS_HOME unset) leaves WAL databases untouched even when
         # the user saved database.journal_mode=delete in ~/.hermes/config.yaml.
         agent["env"].pop("CETIRUN_HERMES_NFS_HOME", None)

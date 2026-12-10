@@ -64,10 +64,28 @@ KANBAN_CONNECT_REPLACEMENTS = (
     ),
 )
 
+STATE_WAL_SHA256 = "5fb152d748a373995093e253b10af3ab662f7331202ebd99d2897340d14b0e61"
+STATE_WAL_REPLACEMENTS = (
+    (
+        "    # Vulnerable SQLite: never enable WAL on non-WAL files (configured mode resolved first so an explicit DELETE\n"
+        "    # request is still verified).\n"
+        "    if is_sqlite_wal_reset_vulnerable():\n",
+        "    # In-memory fallback connections (e.g. ResponseStore / RunIdempotencyStore when disk open fails)\n"
+        "    # report journal_mode='memory'; keep strict DELETE verification for file-backed stores only.\n"
+        "    if configured == \"delete\" and not require_wal and not _connection_db_file(conn):\n"
+        "        if _on_disk_journal_mode(conn) == \"memory\":\n"
+        "            return \"memory\"\n"
+        "    # Vulnerable SQLite: never enable WAL on non-WAL files (configured mode resolved first so an explicit DELETE\n"
+        "    # request is still verified).\n"
+        "    if is_sqlite_wal_reset_vulnerable():\n",
+    ),
+)
+
 TARGETS = (
     ("hermes_cli/profiles.py", PROFILES_SHA256, PROFILES_REPLACEMENTS),
     ("plugins/plugin_storage.py", PLUGIN_STORAGE_SHA256, PLUGIN_STORAGE_REPLACEMENTS),
     ("hermes_cli/kanban_db_connect.py", KANBAN_CONNECT_SHA256, KANBAN_CONNECT_REPLACEMENTS),
+    ("hermes_state_wal.py", STATE_WAL_SHA256, STATE_WAL_REPLACEMENTS),
 )
 
 
