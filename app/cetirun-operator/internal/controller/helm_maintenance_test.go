@@ -3242,6 +3242,260 @@ func TestHelmMaintenanceKeepsAResumedRecordUntilItsStatusIsClear(t *testing.T) {
 	}
 }
 
+// resumeLeavingItsStatus resumes a released handoff and brings back the
+// status that the resume cleared, as if that write had failed.
+func (f *maintenanceFixture) resumeLeavingItsStatus() *api.HelmMaintenanceStatus {
+	f.t.Helper()
+	f.reach(api.HelmMaintenancePhaseHeld)
+	f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+	f.reach(api.HelmMaintenancePhaseReleased)
+	released := f.agentCurrent().Status.HelmMaintenance.DeepCopy()
+	f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+	if handled, err := f.runMaintenance(); err != nil || handled || f.marked() {
+		f.t.Fatal("the handoff did not resume", handled, err)
+	}
+	agent := f.agentCurrent()
+	agent.Status.HelmMaintenance = released
+	if err := f.kube.Status().Update(f.ctx, agent); err != nil {
+		f.t.Fatal(err)
+	}
+	return released
+}
+
+// changeSpec stands for an ordinary change of the spec of the Agent, for
+// example of its model: the fixture counts each update of the Agent as a new
+// generation.
+func (f *maintenanceFixture) changeSpec() {
+	f.t.Helper()
+	f.updateAgent(func(a *api.Agent) {
+		if a.Annotations == nil {
+			a.Annotations = map[string]string{}
+		}
+		a.Annotations["example.com/ordinary-change"] = fmt.Sprint(a.Generation)
+	})
+}
+
+// After the resume removed its markers and before the Operator cleared the
+// status, the spec of the Agent changed, and a read failed once. The status
+// keeps the request and the generation of the resumed handoff, so that the
+// next pass completes it.
+func TestHelmMaintenanceCompletesAResumeAfterAFailedRead(t *testing.T) {
+	for _, read := range []string{"record", "namespace"} {
+		t.Run(read, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			released := f.resumeLeavingItsStatus()
+			f.changeSpec()
+			var restore func()
+			switch read {
+			case "record":
+				object, _, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+				if err != nil || object == nil {
+					t.Fatal("no record", err)
+				}
+				saved := object.Data[maintenanceRecordKey]
+				object.Data[maintenanceRecordKey] = "{"
+				if err := f.kube.Update(f.ctx, object); err != nil {
+					t.Fatal(err)
+				}
+				restore = func() {
+					if err := f.kube.Get(f.ctx, client.ObjectKeyFromObject(object), object); err != nil {
+						t.Fatal(err)
+					}
+					object.Data[maintenanceRecordKey] = saved
+					if err := f.kube.Update(f.ctx, object); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "namespace":
+				f.getError = func(key client.ObjectKey, object client.Object) error {
+					if _, ok := object.(*corev1.Namespace); ok && key.Name == f.target.Namespace.Name {
+						return errors.New("synthetic failure of a read of the namespace")
+					}
+					return nil
+				}
+				restore = func() { f.getError = nil }
+			}
+			if _, err := f.runMaintenance(); err == nil {
+				t.Fatal("the pass went on without its read")
+			}
+			if status := f.agentCurrent().Status.HelmMaintenance; !reflect.DeepEqual(status, released) {
+				t.Fatalf("a failed read replaced the status of the resumed handoff: %+v", status)
+			}
+			restore()
+			if handled, err := f.runMaintenance(); err != nil || handled || f.agentCurrent().Status.HelmMaintenance != nil {
+				t.Fatalf("the resumed handoff did not complete once the read succeeded: handled %v, error %v, status %+v",
+					handled, err, f.agentCurrent().Status.HelmMaintenance)
+			}
+		})
+	}
+}
+
+// The resume recorded itself and stopped before it removed its markers, and
+// the spec of the Agent changed before the next pass. The markers of the
+// handoff go, and the resumed handoff completes.
+func TestHelmMaintenanceRemovesTheMarkersThatAResumeLeft(t *testing.T) {
+	f := newMaintenanceFixture(t, api.AgentTypeHermes)
+	f.resumeLeavingItsStatus()
+	_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+	if err != nil || record == nil || !record.Resumed {
+		t.Fatal("no resumed record", err)
+	}
+	// The markers of the handoff, as the resume left them.
+	namespace := &corev1.Namespace{}
+	if err := f.kube.Get(f.ctx, client.ObjectKey{Name: f.target.Namespace.Name}, namespace); err != nil {
+		t.Fatal(err)
+	}
+	if namespace.Labels == nil {
+		namespace.Labels = map[string]string{}
+	}
+	if namespace.Annotations == nil {
+		namespace.Annotations = map[string]string{}
+	}
+	namespace.Labels[maintenanceCoverageLabel] = maintenanceCoverageValue
+	namespace.Annotations[cetiadmin.MaintenanceAgentName] = record.Target.Agent.Name
+	namespace.Annotations[cetiadmin.MaintenanceAgentUID] = string(record.Target.Agent.UID)
+	namespace.Annotations[cetiadmin.MaintenanceRequestID] = record.Request.RequestID
+	if err := f.kube.Update(f.ctx, namespace); err != nil || !f.marked() {
+		t.Fatal("the markers of the handoff are not back", err)
+	}
+	f.changeSpec()
+	if handled, err := f.runMaintenance(); err != nil || handled || f.marked() || f.agentCurrent().Status.HelmMaintenance != nil {
+		t.Fatalf("the markers that the resume left kept the handoff open: handled %v, error %v, status %+v",
+			handled, err, f.agentCurrent().Status.HelmMaintenance)
+	}
+}
+
+// A completed resume keeps the record of its handoff, and so does a
+// withdrawal that stopped after it cleared the status. A later request with
+// the ID of that handoff, which admission allows once the status is clear,
+// starts a new handoff, which stops the running Agent.
+func TestHelmMaintenanceStartsAnotherHandoffWithTheIDOfAResumedOne(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		withdraw bool
+	}{
+		{"after a completed resume", false},
+		{"after a withdrawal that stopped before it deleted the record", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReleased)
+			id := f.agentCurrent().Status.HelmMaintenance.RequestID
+			f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+			if handled, err := f.runMaintenance(); err != nil || handled || f.agentCurrent().Status.HelmMaintenance != nil {
+				t.Fatal("the handoff did not resume", handled, err)
+			}
+			if _, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent()); err != nil || record == nil || !record.Resumed {
+				t.Fatal("the completed resume did not keep its record", err)
+			}
+			key := client.ObjectKey{Name: instanceServiceName(f.agentName), Namespace: f.target.Namespace.Name}
+			workload := &appsv1.StatefulSet{}
+			// The ordinary reconciliation runs the Agent again.
+			run := func() {
+				t.Helper()
+				if err := f.kube.Get(f.ctx, key, workload); err != nil {
+					t.Fatal(err)
+				}
+				workload.Spec.Replicas = ptr.To[int32](1)
+				if err := f.kube.Update(f.ctx, workload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run()
+			if test.withdraw {
+				// A request of another ID is blocked before it replaces the
+				// record, and its withdrawal stops after it cleared the status.
+				cetiAdmin := f.r.Runtime.CetiAdmin
+				f.r.Runtime.CetiAdmin = nil
+				f.updateAgent(func(a *api.Agent) {
+					a.Spec.Suspended = true
+					a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-request-two", ExpectedRevision: int64(f.h.current.Version)}
+				})
+				_, _ = f.runMaintenance()
+				f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+				f.before = func(verb string, object client.Object) error {
+					if _, record := object.(*corev1.ConfigMap); record && verb == "delete" {
+						return errors.New("synthetic stop before the record is deleted")
+					}
+					return nil
+				}
+				for range 6 {
+					_, _ = f.runMaintenance()
+					f.observeStopped()
+					if f.agentCurrent().Status.HelmMaintenance == nil {
+						break
+					}
+				}
+				f.before, f.r.Runtime.CetiAdmin = nil, cetiAdmin
+				_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+				if status := f.agentCurrent().Status.HelmMaintenance; status != nil || err != nil || record == nil || !record.Resumed {
+					t.Fatalf("the withdrawal did not stop between the status and the record: status %+v, record %+v %v", status, record, err)
+				}
+				// The Agent resumes as an ordinary Agent and runs again.
+				f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+				if handled, err := f.runMaintenance(); err != nil || handled {
+					t.Fatal("the record held up the ordinary reconciliation", handled, err)
+				}
+				run()
+			}
+			f.updateAgent(func(a *api.Agent) {
+				a.Spec.Suspended = true
+				a.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: id, ExpectedRevision: int64(f.h.current.Version)}
+			})
+			f.reach(api.HelmMaintenancePhaseHeld)
+			if err := f.kube.Get(f.ctx, key, workload); err != nil || workload.Spec.Replicas == nil || *workload.Spec.Replicas != 0 {
+				t.Fatal("the new handoff did not stop the workload", err)
+			}
+		})
+	}
+}
+
+// A policy holds the Agent, a target that takes no maintenance, while its
+// handoff resumes. The resume is recorded, and the resumed handoff ends, all
+// the same: the Blocked status of the protection would otherwise carry a
+// later generation, or replace the Released status that the resume needs.
+func TestHelmMaintenanceEndsTheResumeOfAProtectedTarget(t *testing.T) {
+	protect := func(f *maintenanceFixture, policy *api.PolicyStatus) {
+		f.t.Helper()
+		agent := f.agentCurrent()
+		agent.Status.Policy = policy
+		if err := f.kube.Status().Update(f.ctx, agent); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	t.Run("after the resume removed its markers", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.resumeLeavingItsStatus()
+		f.changeSpec()
+		protect(f, &api.PolicyStatus{})
+		if handled, err := f.runMaintenance(); err != nil || handled || f.agentCurrent().Status.HelmMaintenance != nil {
+			t.Fatalf("a protection kept a resumed handoff open: handled %v, error %v, status %+v",
+				handled, err, f.agentCurrent().Status.HelmMaintenance)
+		}
+	})
+	t.Run("when the resume starts", func(t *testing.T) {
+		f := newMaintenanceFixture(t, api.AgentTypeHermes)
+		f.reach(api.HelmMaintenancePhaseHeld)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		f.reach(api.HelmMaintenancePhaseReleased)
+		f.updateAgent(func(a *api.Agent) { a.Spec.Suspended = false })
+		protect(f, &api.PolicyStatus{})
+		if handled, _ := f.runMaintenance(); !handled || !f.marked() {
+			t.Fatal("the handoff of a protected target resumed")
+		}
+		if status := f.agentCurrent().Status.HelmMaintenance; status == nil || status.Reason != "MaintenanceTargetProtected" {
+			t.Fatalf("the protection did not block the handoff: %+v", status)
+		}
+		protect(f, nil)
+		if handled, err := f.runMaintenance(); err != nil || handled || f.marked() || f.agentCurrent().Status.HelmMaintenance != nil {
+			t.Fatalf("the resume did not go on once the protection ended: handled %v, error %v, status %+v",
+				handled, err, f.agentCurrent().Status.HelmMaintenance)
+		}
+	})
+}
+
 func TestHelmMaintenanceKeepsAHandoffAcrossAnOperatorUpdate(t *testing.T) {
 	for _, operator := range []string{"current", "earlier"} {
 		t.Run(operator, func(t *testing.T) {

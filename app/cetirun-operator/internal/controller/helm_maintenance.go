@@ -234,10 +234,12 @@ func (r *CetiAdminReconciler) MaintenanceTargetForAgent(ctx context.Context, exp
 		return target, nil
 	}
 	if request := current.Spec.Helm.Maintenance; request != nil {
-		if request.RequestID != record.Request.RequestID && record.Phase == api.HelmMaintenancePhaseReleased {
+		// A request after a Released handoff starts a new one; after a resumed
+		// handoff, also one with its ID.
+		if record.Phase == api.HelmMaintenancePhaseReleased && (request.RequestID != record.Request.RequestID || record.Resumed) {
 			return target, nil
 		}
-		if *request != record.Request || record.Resumed {
+		if *request != record.Request {
 			return none, cetiadmin.ErrConflict
 		}
 	} else if current.Status.HelmMaintenance == nil || current.Status.HelmMaintenance.RequestID != record.Request.RequestID {
@@ -568,16 +570,15 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		}
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceStatusLost", nil)
 	}
-	if current.DeletionTimestamp != nil || current.Spec.PlannedMigration != nil || current.Status.PlannedMigration != nil || sandboxRequested(current, nil) || current.Status.Sandbox != nil || current.Status.Policy != nil {
-		return r.maintenanceBlocked(ctx, current, request, "MaintenanceTargetProtected", nil)
-	}
 	backend, maintenanceAvailable := r.HelmClient.(helmMaintenanceClient)
 	object, record, err := r.readMaintenance(ctx, current)
 	if err != nil {
-		// A resume that the Operator has not acknowledged yet keeps the
-		// Released status that it needs, so that the retry still accepts it.
-		if status := current.Status.HelmMaintenance; !current.Spec.Suspended && current.Spec.Helm.Maintenance == nil && status != nil &&
-			status.Phase == api.HelmMaintenancePhaseReleased && status.ObservedGeneration+1 == current.Generation {
+		// Without a request, the status shows the handoff that the record
+		// continues, for example a resume that the Operator has not
+		// acknowledged, or a resumed handoff whose status it has not cleared,
+		// also after a later change of the spec. It stays as it is, so that the
+		// retry still finds the request and the generation of that handoff.
+		if current.Spec.Helm.Maintenance == nil {
 			return ctrl.Result{}, true, err
 		}
 		return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointUnavailable", err)
@@ -600,16 +601,35 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 	// its spec changed, after the resume removed the markers and before the
 	// Operator cleared the status. A later request, also one that reuses the
 	// ID, writes its own status first and is withdrawn below instead, with the
-	// checks of the writers.
+	// checks of the writers. The resume records itself before it removes its
+	// markers, so markers of this handoff that are left go first. A failed
+	// write or read keeps the status as it is, for the retry.
 	if record != nil && record.Resumed && current.Spec.Helm.Maintenance == nil && maintenanceResumedStatus(current.Status.HelmMaintenance, record) {
 		namespace := &corev1.Namespace{}
 		if err := r.customReader().Get(ctx, client.ObjectKey{Name: record.Target.Namespace.Name}, namespace); err != nil {
-			return r.maintenanceBlocked(ctx, current, record.Request, "MaintenanceNamespaceUnavailable", err)
+			return ctrl.Result{}, true, err
+		}
+		if maintenanceMarkersMatch(namespace, record) {
+			before := namespace.DeepCopy()
+			for _, key := range []string{cetiadmin.MaintenanceAgentName, cetiadmin.MaintenanceAgentUID, cetiadmin.MaintenanceRequestID} {
+				delete(namespace.Annotations, key)
+			}
+			if err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return ctrl.Result{}, true, err
+			}
 		}
 		if identityMatches(record.Target.Namespace, namespace) && namespace.Annotations[cetiadmin.MaintenanceAgentName] == "" &&
 			namespace.Annotations[cetiadmin.MaintenanceAgentUID] == "" && namespace.Annotations[cetiadmin.MaintenanceRequestID] == "" {
 			return r.completeHelmMaintenance(ctx, agent, current)
 		}
+	}
+	// A protected target, for example one that a policy holds or that requests
+	// a Sandbox, takes no maintenance. The steps above only record a resume and
+	// end a resumed handoff, which a protection that came meanwhile must not
+	// strand: its Blocked status would carry a later generation, or replace
+	// the Released status that the resume needs.
+	if current.DeletionTimestamp != nil || current.Spec.PlannedMigration != nil || current.Status.PlannedMigration != nil || sandboxRequested(current, nil) || current.Status.Sandbox != nil || current.Status.Policy != nil {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceTargetProtected", nil)
 	}
 	if current.Spec.Helm.Maintenance == nil && current.Spec.Suspended {
 		status := current.Status.HelmMaintenance
@@ -648,7 +668,12 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 			return ctrl.Result{}, true, err
 		}
 	}
-	fresh := record != nil && current.Spec.Helm.Maintenance != nil && record.Phase == api.HelmMaintenancePhaseReleased && request.RequestID != record.Request.RequestID
+	// A request after a Released handoff starts a new one. After a resumed
+	// handoff, that is also so for its ID: its record, which a completed
+	// resume keeps and a withdrawal that stopped before it deleted the record
+	// leaves, cannot hold up a later request of the same ID.
+	fresh := record != nil && current.Spec.Helm.Maintenance != nil && record.Phase == api.HelmMaintenancePhaseReleased &&
+		(request.RequestID != record.Request.RequestID || record.Resumed)
 	if record == nil || fresh {
 		if current.Spec.Helm.Maintenance == nil || !current.Spec.Suspended || !api.ValidRestartRequestID(request.RequestID) || request.ExpectedRevision < 1 {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceRequestInvalid", nil)
