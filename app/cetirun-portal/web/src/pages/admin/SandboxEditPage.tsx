@@ -91,9 +91,7 @@ export function SandboxEditPage() {
   const hasDefaultForType = defaultRegisteredTypes.includes(form.type);
   const targetOptions = storageOptions.data ? filterSandboxStorageOptions(storageOptions.data, form.type, namedPool) : undefined;
   const selectedPool = targetOptions?.selectedPool;
-  const classes = namedPool
-    ? (targetOptions?.storageClasses ?? [])
-    : (storageOptions.data?.storageClasses ?? []);
+  const classes = targetOptions?.storageClasses ?? [];
   const homeAccessModes = targetOptions?.homeAccessModes ?? [];
   const selectedStorageClassIsApproved = classes.some((item) => item.name === form.storage.home.storageClassName);
   const selectedAccessModeIsSupported = homeAccessModes.includes(form.storage.home.accessMode);
@@ -270,8 +268,8 @@ export function SandboxEditPage() {
       </Field>
       {storageOptions.isPending && <Spinner size="tiny" label="Loading approved StorageClasses..." />}
       {storageOptions.isError && <MessageBar intent="warning">Failed to load approved StorageClasses: {storageOptions.error.message}</MessageBar>}
-      {!storageOptions.isPending && !storageOptions.isError && (!!namedPool || hasDefaultForType || !pools.some((item) => item.type === form.type)) && classes.length === 0 && <MessageBar intent="warning">No approved StorageClasses are available{namedPool ? ` for pool ${namedPool}` : ""}. Configure one before creating a Sandbox.</MessageBar>}
-      {!storageOptions.isPending && !storageOptions.isError && form.storage.home.storageClassName && !selectedStorageClassIsApproved && <MessageBar intent="warning">The selected StorageClass is no longer available or approved{namedPool ? ` for pool ${namedPool}` : ""}. Choose another StorageClass before saving.</MessageBar>}
+      {!storageOptions.isPending && !storageOptions.isError && selectedTypeIsRegistered && classes.length === 0 && <MessageBar intent="warning">No approved StorageClasses are available{namedPool ? ` for pool ${namedPool}` : ""}. Configure one before creating a Sandbox.</MessageBar>}
+      {!storageOptions.isPending && !storageOptions.isError && selectedTypeIsRegistered && form.storage.home.storageClassName && !selectedStorageClassIsApproved && <MessageBar intent="warning">The selected StorageClass is no longer available or approved{namedPool ? ` for pool ${namedPool}` : ""}. Choose another StorageClass before saving.</MessageBar>}
       <Button type="button" appearance="subtle" style={{ alignSelf: "flex-start" }} disabled={storageOptions.isFetching} onClick={() => { void storageOptions.refetch(); }}>{storageOptions.isError ? "Retry StorageClasses" : "Refresh StorageClasses"}</Button>
       <Field label="HOME size" required><Input value={form.storage.home.size} required onChange={(_, data) => setForm(current => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, size: data.value } } }))} /></Field>
       <Field label="HOME access mode" required hint={namedPool ? `Pool ${namedPool} determines the supported access modes.` : "The selected runtime determines the supported access modes."}><Select value={form.storage.home.accessMode} disabled={storageOptions.isFetching || storageOptions.isError || homeAccessModes.length === 0} onChange={event => {

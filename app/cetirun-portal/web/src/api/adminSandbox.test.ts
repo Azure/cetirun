@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSandbox, getSandboxStorageOptions, updateSandbox, type SandboxUpsertRequest } from "./adminSandbox";
+import { filterSandboxStorageOptions } from "./sandboxStorageFilter";
 
 const request: SandboxUpsertRequest = {
   name: "example",
@@ -83,5 +84,27 @@ describe("admin Sandbox defaults", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/admin/sandbox-storage-options");
     expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/admin/sandbox-storage-options?type=container&pool=flex-site-a");
     expect(fetchMock.mock.calls[2][0]).toBe("/api/v1/admin/sandbox-storage-options?type=kata");
+  });
+
+  it("returns empty StorageClasses and default when unpooled runtime is unregistered", () => {
+    const options = {
+      storageClasses: [{ name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true }],
+      defaultStorageClassName: "aks-premium",
+      homeAccessModes: {},
+      pools: [{
+        name: "flex-site-a",
+        type: "container" as const,
+        homeAccessModes: ["ReadWriteOncePod" as const],
+        storageClasses: ["aks-premium"],
+        defaultStorageClassName: "aks-premium",
+      }],
+    };
+    expect(filterSandboxStorageOptions(options, "container", "")).toEqual({
+      registered: false,
+      poolTypeMismatch: false,
+      storageClasses: [],
+      homeAccessModes: [],
+      defaultStorageClassName: "",
+    });
   });
 });

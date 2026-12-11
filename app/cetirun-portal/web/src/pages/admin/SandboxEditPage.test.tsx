@@ -421,6 +421,7 @@ it("dynamically filters HOME StorageClasses and access modes when switching betw
   await waitFor(() => expect(poolSelect).toBeEnabled());
   expect(screen.getByRole("combobox", { name: "Runtime" })).toHaveValue("container");
   expect(poolSelect).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "HOME StorageClass" })).toHaveValue("");
   expect(screen.getByText(/to load its approved HOME StorageClasses and access modes/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
 

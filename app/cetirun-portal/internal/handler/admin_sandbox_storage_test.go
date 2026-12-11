@@ -472,4 +472,36 @@ func TestAdminSandboxRejectsCrossPoolStorageClassAndAccessMode(t *testing.T) {
 	if w.Code != http.StatusUnprocessableEntity || omitResp.Error.Code != "invalid_sandbox" || !strings.Contains(omitResp.Error.Message, `StorageClass "nfs-site-b" is not approved for pool "flex-site-a"`) {
 		t.Fatalf("omitted-pool cross-pool StorageClass accepted: %d %+v", w.Code, omitResp)
 	}
+
+	// If another administrator moved the Sandbox to pool B, a stale client omitting
+	// "pool" while sending pool A's StorageClass must receive 409 Conflict rather than 422.
+	moveToPoolB := SandboxUpsertRequest{
+		Name: created.Name, UID: created.UID, ResourceVersion: created.ResourceVersion,
+		SandboxSpec: *created.SandboxSpec.DeepCopy(),
+	}
+	moveToPoolB.Pool = "flex-site-b"
+	moveToPoolB.Storage.Home.StorageClassName = "nfs-site-b"
+	moveToPoolB.Storage.Home.AccessMode = corev1.ReadWriteOnce
+	w = httptest.NewRecorder()
+	h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, created.Name, moveToPoolB))
+	if w.Code != http.StatusOK {
+		t.Fatalf("move to pool B failed: %d %s", w.Code, w.Body.String())
+	}
+	staleOmitBody := map[string]any{}
+	for k, v := range omitBody {
+		staleOmitBody[k] = v
+	}
+	staleOmitBody["storage"] = map[string]any{
+		"home":    map[string]any{"storageClassName": "nfs-site-a", "size": "10Gi", "accessMode": "ReadWriteOncePod"},
+		"scratch": map[string]any{"sizeLimit": "1Gi"},
+	}
+	w = httptest.NewRecorder()
+	h.UpdateSandbox(w, sandboxRequest(t, http.MethodPut, created.Name, staleOmitBody))
+	var staleResp ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &staleResp); err != nil {
+		t.Fatalf("decode stale error response: %v (%s)", err, w.Body.String())
+	}
+	if w.Code != http.StatusConflict || staleResp.Error.Code != "configuration_changed" {
+		t.Fatalf("stale omitted-pool update returned %d %+v, want 409 configuration_changed", w.Code, staleResp)
+	}
 }

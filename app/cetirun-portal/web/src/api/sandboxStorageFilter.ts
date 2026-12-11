@@ -26,12 +26,13 @@ export function filterSandboxStorageOptions(
   const normalizedPool = pool.trim();
   if (!normalizedPool) {
     const modes = options.homeAccessModes[type] ?? [];
-    const storageClasses = options.storageClasses;
+    const registered = modes.length > 0;
+    const storageClasses = registered ? options.storageClasses : [];
     const defaultStorageClassName = storageClasses.some((item) => item.name === options.defaultStorageClassName)
       ? options.defaultStorageClassName
       : "";
     return {
-      registered: modes.length > 0,
+      registered,
       poolTypeMismatch: false,
       storageClasses,
       homeAccessModes: modes,

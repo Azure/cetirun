@@ -224,13 +224,19 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	effectiveSpec := req.SandboxSpec
-	if !poolProvided && h.sandboxStorageConfigured() {
+	if h.sandboxStorageConfigured() {
 		current, err := h.Kube.GetSandbox(r.Context(), name)
 		if err != nil {
 			writeConfigurationError(w, "update", "Sandbox", name, err)
 			return
 		}
-		effectiveSpec.Pool = current.Spec.Pool
+		if current.UID != version.UID || current.ResourceVersion != version.ResourceVersion {
+			writeConfigurationError(w, "update", "Sandbox", name, kube.ErrConfigurationChanged)
+			return
+		}
+		if !poolProvided {
+			effectiveSpec.Pool = current.Spec.Pool
+		}
 	}
 	if !h.validateTargetStorage(w, r, effectiveSpec) {
 		return
