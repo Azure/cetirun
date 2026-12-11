@@ -197,6 +197,9 @@ func (h *InstanceHandler) updateInstance(w http.ResponseWriter, r *http.Request,
 			if !claims.IsAdmin || !current.Spec.Suspended {
 				return &managementError{http.StatusForbidden, "team_change_not_allowed", "Changing Team requires an administrator and a suspended Agent"}
 			}
+			if h.sandboxTeamRequired() && (opts.SandboxRef == nil || *opts.SandboxRef == "") {
+				return &managementError{http.StatusConflict, "sandbox_team_required", "Standard Kata execution is not available on this cluster; select a Team configured with a Sandbox"}
+			}
 		}
 		if req.Agent != nil || teamChanged || current.Spec.Agent.Type == api.AgentTypeCustom && req.Model != nil {
 			agent := agentconfig.Defaults(current.Spec.Agent)

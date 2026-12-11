@@ -106,6 +106,9 @@ features:
     - hermes
     - openclaw
     - custom
+  # -- Allow creating non-Sandbox Agents with the default agent chart. Set to
+  # false when the cluster has no default Kata pool and runs only Sandbox Teams.
+  standardRuntimeEnabled: true
   # -- Enable the Microsoft Entra Agent Identity lifecycle for new Agents.
   agentIdentityEnabled: false
   # -- Enable owner-scoped account connections and Agent tool grants.
