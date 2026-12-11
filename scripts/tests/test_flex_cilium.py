@@ -208,6 +208,10 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
 def passing_governance_evidence(
     *,
     kata_pool_present=True,
+    kata_runtime_class="kata-vm-isolation",
+    kata_runtime_class_uid="live-rc-kata-1001",
+    kata_runtime_handler="kata",
+    kata_pool="kata-0",
     optional_statuses=None,
     runtime_class="flex-site-a",
     runtime_class_uid="live-rc-flex-site-a-1001",
@@ -264,7 +268,17 @@ def passing_governance_evidence(
             entry["placement"] = {"direction": "flex->aks", "aksNode": "aks-system-0", "flexNode": "flex-site-a-01"}
         elif case_id == "kata-pod-connectivity":
             entry["subResults"] = {"flexToKata": "passed", "kataDns": "passed", "kataService": "passed"}
-            entry["placement"] = {"kataNode": "aks-system-0", "flexNode": "flex-site-a-01"}
+            entry["comparisonRuntimeClass"] = {
+                "name": kata_runtime_class,
+                "uid": kata_runtime_class_uid,
+                "handler": kata_runtime_handler,
+            }
+            entry["placement"] = {
+                "kataNode": "aks-kata-0",
+                "kataPool": kata_pool,
+                "kataPoolVerified": True,
+                "flexNode": "flex-site-a-01",
+            }
         mandatory[case_id] = entry
 
     optional = {}
@@ -285,19 +299,26 @@ def passing_governance_evidence(
         optional[cap_id] = opt_entry
 
     smoke_checks = {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS}
+    tested_target = {
+        "clusterUID": EXAMPLE_CLUSTER_UID,
+        "siteType": site_type,
+        "runtimeClassName": runtime_class,
+        "runtimeClassUID": runtime_class_uid,
+        "runtimeHandler": runtime_handler,
+        "storageClassName": storage_class,
+        "storageClassUID": storage_class_uid,
+        "storageProvisioner": storage_provisioner,
+    }
+    if kata_pool_present:
+        tested_target.update({
+            "kataRuntimeClassName": kata_runtime_class,
+            "kataRuntimeClassUID": kata_runtime_class_uid,
+            "kataRuntimeHandler": kata_runtime_handler,
+        })
     return {
         "clusterUID": EXAMPLE_CLUSTER_UID,
         "siteType": site_type,
-        "testedTarget": {
-            "clusterUID": EXAMPLE_CLUSTER_UID,
-            "siteType": site_type,
-            "runtimeClassName": runtime_class,
-            "runtimeClassUID": runtime_class_uid,
-            "runtimeHandler": runtime_handler,
-            "storageClassName": storage_class,
-            "storageClassUID": storage_class_uid,
-            "storageProvisioner": storage_provisioner,
-        },
+        "testedTarget": tested_target,
         "delegatedReceipts": {
             "preflight": {"status": "completed", "qualifiesExecution": False},
             "network-smoke-tcp": {
@@ -1123,8 +1144,25 @@ def _make_healthy_live_runner(
     interrupt_on_exec_pod=None,
     cidr_restricted_reachable=True,
     cidr_outside_reachable=True,
+    include_kata_pool=False,
+    include_kata_arm_pool=None,
+    include_kata_node=None,
+    omit_agent_pool_profiles=False,
+    agent_pool_profiles_override=None,
+    extra_aks_nodes=None,
+    kata_rc_name="kata-vm-isolation",
+    kata_rc_uid="live-rc-kata-uid",
+    kata_rc_handler="kata",
+    kata_rc_missing=False,
+    kata_rc_node_selector=None,
+    kata_rc_tolerations=None,
+    kata_rc_after_handler=None,
+    kata_rc_after_uid=None,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
+    effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
+    effective_include_kata_node = include_kata_pool if include_kata_node is None else include_kata_node
+    kata_rc_reads = [0]
     created_ns = {}
     created_pods = {}
     created_pvcs = {}
@@ -1152,7 +1190,11 @@ def _make_healthy_live_runner(
     subnet_fail_set = set(subnet_fail_ids or [])
 
     def _cluster_nodes():
-        aks_labels = {"kubernetes.io/os": "linux", "kubernetes.azure.com/mode": "system"}
+        aks_labels = {
+            "kubernetes.io/os": "linux",
+            "kubernetes.azure.com/mode": "system",
+            "kubernetes.azure.com/agentpool": "pool-0",
+        }
         if aks_node_extra_labels:
             aks_labels.update(aks_node_extra_labels)
         nodes = [
@@ -1186,11 +1228,14 @@ def _make_healthy_live_runner(
                     "addresses": [{"type": "InternalIP", "address": "10.82.1.11"}],
                 },
             },
-            {
+        ]
+        if effective_include_kata_node:
+            nodes.append({
                 "metadata": {
                     "name": "aks-kata-0",
                     "labels": {
                         "kubernetes.io/os": "linux",
+                        "kubernetes.azure.com/agentpool": "kata-0",
                         "kubernetes.azure.com/kata-mshv-vm-isolation": "true",
                     },
                 },
@@ -1202,8 +1247,9 @@ def _make_healthy_live_runner(
                     "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
                     "addresses": [{"type": "InternalIP", "address": "10.81.1.5"}],
                 },
-            },
-        ]
+            })
+        if extra_aks_nodes:
+            nodes.extend(extra_aks_nodes)
         if extra_flex_nodes:
             nodes.extend(extra_flex_nodes)
         return nodes
@@ -1217,9 +1263,17 @@ def _make_healthy_live_runner(
                 else [{"key": "cetirun.microsoft.com/flex", "operator": "Equal", "value": "flex-site-a", "effect": "NoSchedule"}]
             ),
         },
-        "kata-vm-isolation": {
-            "nodeSelector": {"kubernetes.azure.com/kata-mshv-vm-isolation": "true"},
-            "tolerations": [{"key": "kata", "operator": "Equal", "value": "true", "effect": "NoSchedule"}],
+        kata_rc_name: {
+            "nodeSelector": (
+                dict(kata_rc_node_selector)
+                if kata_rc_node_selector is not None
+                else {"kubernetes.azure.com/kata-mshv-vm-isolation": "true"}
+            ),
+            "tolerations": (
+                list(kata_rc_tolerations)
+                if kata_rc_tolerations is not None
+                else [{"key": "kata", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+            ),
         },
     }
 
@@ -1366,7 +1420,18 @@ def _make_healthy_live_runner(
                     elif local_dns_profile is not None:
                         pool_entry["localDnsProfile"] = copy.deepcopy(local_dns_profile)
                     pool_profiles.append(pool_entry)
-                return completed(json.dumps({
+                if effective_include_kata_arm_pool:
+                    kata_pool_entry = {
+                        "name": "kata-0",
+                        "workloadRuntime": "KataVmIsolation",
+                        "vnetSubnetId": subnet_list[0],
+                    }
+                    if local_dns_profile == "default-disabled":
+                        kata_pool_entry["localDnsProfile"] = {"mode": "Disabled"}
+                    elif local_dns_profile is not None:
+                        kata_pool_entry["localDnsProfile"] = copy.deepcopy(local_dns_profile)
+                    pool_profiles.append(kata_pool_entry)
+                aks_doc = {
                     "id": EXAMPLE_CLUSTER_ID,
                     "fqdn": EXAMPLE_AKS_FQDN,
                     "autoUpgradeProfile": {"upgradeChannel": "patch"},
@@ -1384,8 +1449,12 @@ def _make_healthy_live_runner(
                             },
                         },
                     },
-                    "agentPoolProfiles": pool_profiles,
-                }))
+                }
+                if agent_pool_profiles_override is not None:
+                    aks_doc["agentPoolProfiles"] = copy.deepcopy(agent_pool_profiles_override)
+                elif not omit_agent_pool_profiles:
+                    aks_doc["agentPoolProfiles"] = pool_profiles
+                return completed(json.dumps(aks_doc))
             if "subnet" in cmd and "show" in cmd:
                 sid = cmd[cmd.index("--ids") + 1]
                 if sid in subnet_fail_set:
@@ -1779,6 +1848,31 @@ def _make_healthy_live_runner(
                     }))
                 if "runtimeclass" in cmd:
                     rc_name = cmd[cmd.index("runtimeclass") + 1]
+                    if rc_name == kata_rc_name:
+                        if kata_rc_missing:
+                            if "--ignore-not-found" in cmd:
+                                return completed("")
+                            return completed(
+                                "",
+                                returncode=1,
+                                stderr=f'Error from server (NotFound): runtimeclasses.node.k8s.io "{rc_name}" not found',
+                            )
+                        kata_rc_reads[0] += 1
+                        effective_uid = (
+                            kata_rc_after_uid
+                            if (kata_rc_reads[0] >= 2 and kata_rc_after_uid is not None)
+                            else kata_rc_uid
+                        )
+                        effective_handler = (
+                            kata_rc_after_handler
+                            if (kata_rc_reads[0] >= 2 and kata_rc_after_handler is not None)
+                            else kata_rc_handler
+                        )
+                        return completed(json.dumps({
+                            "metadata": {"name": rc_name, "uid": effective_uid},
+                            "handler": effective_handler,
+                            "scheduling": copy.deepcopy(rc_scheduling_map[kata_rc_name]),
+                        }))
                     return completed(json.dumps({
                         "metadata": {"name": rc_name, "uid": rc_uid},
                         "handler": "runc",
@@ -1866,14 +1960,6 @@ def _make_healthy_live_runner(
                             },
                         },
                         {
-                            "metadata": {"name": "cilium-aks-kata-0"},
-                            "spec": {"nodeName": "aks-kata-0"},
-                            "status": {
-                                "conditions": [{"type": "Ready", "status": "True"}],
-                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
-                            },
-                        },
-                        {
                             "metadata": {"name": "cilium-flex-0"},
                             "spec": {"nodeName": "flex-site-a-01"},
                             "status": {
@@ -1882,6 +1968,26 @@ def _make_healthy_live_runner(
                             },
                         },
                     ]
+                    if effective_include_kata_node:
+                        items.append({
+                            "metadata": {"name": "cilium-aks-kata-0"},
+                            "spec": {"nodeName": "aks-kata-0"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
+                        })
+                    for extra_aks in (extra_aks_nodes or []):
+                        an = extra_aks.get("metadata", {}).get("name", "")
+                        if an:
+                            items.append({
+                                "metadata": {"name": f"cilium-{an}"},
+                                "spec": {"nodeName": an},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                                },
+                            })
                     for extra in (extra_flex_nodes or []):
                         items.append({
                             "metadata": {"name": f"cilium-{extra['metadata']['name']}"},
@@ -2053,7 +2159,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(checks["cidr-overlap"]["status"], "blocked")
 
     def test_live_verify_governance_orchestrates_mandatory_cases_and_feeds_registration_draft(self):
-        runner, recorded_timeouts, deleted_namespaces = _make_healthy_live_runner()
+        runner, recorded_timeouts, deleted_namespaces = _make_healthy_live_runner(include_kata_pool=True)
         recovery_ev = {
             "clusterUID": EXAMPLE_CLUSTER_UID,
             "runtimeClassName": "flex-site-a",
@@ -2783,7 +2889,10 @@ class Round3ReviewHardeningTests(unittest.TestCase):
         )
 
         # Failed Kata-originated DNS fails kata-pod-connectivity even when Flex->Kata HTTP works.
-        runner_kata_dns, _, _ = _make_healthy_live_runner(kata_overrides={"kataDnsResolved": False})
+        runner_kata_dns, _, _ = _make_healthy_live_runner(
+            include_kata_pool=True,
+            kata_overrides={"kataDnsResolved": False},
+        )
         res_kata = flex.evaluate_verify_governance(
             valid_target(),
             runtime_class="flex-site-a",
@@ -4409,9 +4518,11 @@ class Round9ReviewHardeningTests(unittest.TestCase):
                 )
 
     def test_imported_governance_rejects_kata_mismatch_instead_of_discarding_failed_kata_case(self):
-        # 1. Imported evidence containing a FAILED kata-pod-connectivity case (even without kataPoolPresent)
-        #    must be REJECTED under --no-kata-pool rather than silently discarded to produce a passing draft.
+        # 1. Imported evidence containing a FAILED kata-pod-connectivity case (even without kataPoolPresent
+        #    or testedTarget kata fields) must be REJECTED under --no-kata-pool rather than silently discarded.
         ev_failed_kata = passing_governance_evidence(kata_pool_present=True)
+        for key in ("kataRuntimeClassName", "kataRuntimeClassUID", "kataRuntimeHandler"):
+            ev_failed_kata["testedTarget"].pop(key, None)
         ev_failed_kata["mandatoryBaseline"]["kata-pod-connectivity"] = {
             "status": "failed",
             "witnessReachable": False,
@@ -4468,6 +4579,556 @@ class Round9ReviewHardeningTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(flex.FlexCiliumError, "report-unexpected-kata-baseline-case"):
             flex.generate_registration_draft(tampered_report, sample_topology_input(), sample_pins())
+
+
+class Round10ReviewHardeningTests(unittest.TestCase):
+    def _live_supplements(self):
+        recovery_ev = {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "runtimeClassName": "flex-site-a",
+            "runtimeClassUID": "live-rc-flex-a-uid",
+            "interruptionObserved": True,
+            "recovered": True,
+            "encryptedVerified": True,
+        }
+        isolation_ev = {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "runtimeClassName": "flex-site-a",
+            "runtimeClassUID": "live-rc-flex-a-uid",
+            "storageClassName": "flex-nfs-site-a",
+            "storageClassUID": "live-sc-nfs-a-uid",
+            "crossPoolDenied": True,
+            "otherPoolWitnessReachable": True,
+        }
+        return recovery_ev, isolation_ev
+
+    def test_live_no_kata_pool_checks_live_pool_inventory_and_blocks_when_kata_present_or_unavailable(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+
+        # 1. After a Kata pool is added (ARM KataVmIsolation + Kata node), reusing --no-kata-pool
+        #    must NOT skip kata-pod-connectivity or report kataPoolPresent=False.
+        runner_with_kata, _, _ = _make_healthy_live_runner(include_kata_pool=True)
+        res_kata_added = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_with_kata,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_kata_added["status"], "blocked", res_kata_added)
+        self.assertTrue(res_kata_added["kataPoolPresent"])
+        self.assertEqual(res_kata_added["summary"]["mandatoryTotal"], 10)
+        self.assertEqual(res_kata_added["summary"]["mandatoryPassed"], 9)
+        kata_case = res_kata_added["mandatoryBaseline"]["kata-pod-connectivity"]
+        self.assertEqual(kata_case["status"], "not-run")
+        self.assertEqual(kata_case["reason"], "kata-pool-present-cannot-omit-with-no-kata-pool")
+        self.assertEqual(kata_case["detectedKataPools"], ["kata-0"])
+        self.assertEqual(kata_case["detectedKataNodes"], ["aks-kata-0"])
+        pins = {
+            "runtimeClasses": {"flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"}},
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-not-passed"):
+            flex.generate_registration_draft(res_kata_added, sample_topology_input(), pins)
+
+        # 2. Even an ARM Kata pool scaled to 0 nodes (or a Kata-labeled node alone) blocks --no-kata-pool.
+        for label, kwargs in (
+            ("arm-kata-pool-zero-nodes", {"include_kata_arm_pool": True, "include_kata_node": False}),
+            ("kata-labeled-node-only", {"include_kata_arm_pool": False, "include_kata_node": True}),
+        ):
+            with self.subTest(case=label):
+                runner_det, _, _ = _make_healthy_live_runner(**kwargs)
+                res_det = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_det,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_det["status"], "blocked", res_det)
+                self.assertTrue(res_det["kataPoolPresent"])
+                self.assertEqual(
+                    res_det["mandatoryBaseline"]["kata-pod-connectivity"]["reason"],
+                    "kata-pool-present-cannot-omit-with-no-kata-pool",
+                )
+
+        # 3. When ARM pool inventory is unavailable (missing, empty, or malformed), --no-kata-pool
+        #    must report kata-pod-connectivity as unverified rather than passing the reduced baseline.
+        for label, kwargs in (
+            ("missing-agent-pool-profiles", {"omit_agent_pool_profiles": True}),
+            ("empty-agent-pool-profiles", {"agent_pool_profiles_override": []}),
+            ("malformed-agent-pool-profiles", {"agent_pool_profiles_override": [{"notName": "x"}]}),
+        ):
+            with self.subTest(case=label):
+                runner_unavail, _, _ = _make_healthy_live_runner(**kwargs)
+                res_unavail = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_unavail,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_unavail["status"], "blocked", res_unavail)
+                self.assertTrue(res_unavail["kataPoolPresent"])
+                self.assertEqual(res_unavail["summary"]["mandatoryTotal"], 10)
+                self.assertEqual(res_unavail["summary"]["mandatoryPassed"], 9)
+                self.assertEqual(res_unavail["mandatoryBaseline"]["kata-pod-connectivity"]["status"], "not-run")
+                self.assertTrue(
+                    res_unavail["mandatoryBaseline"]["kata-pod-connectivity"]["reason"].startswith(
+                        "kata-pool-inventory-unavailable:"
+                    ),
+                    res_unavail["mandatoryBaseline"]["kata-pod-connectivity"],
+                )
+
+        # 4. A genuinely Kata-less live cluster (valid pool inventory, zero Kata pools/nodes) passes reduced baseline.
+        runner_clean, _, _ = _make_healthy_live_runner(include_kata_pool=False)
+        res_clean = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_clean,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_clean["status"], "passed", res_clean)
+        self.assertFalse(res_clean["kataPoolPresent"])
+        self.assertNotIn("kata-pod-connectivity", res_clean["mandatoryBaseline"])
+        self.assertEqual(res_clean["summary"]["mandatoryTotal"], 9)
+        self.assertEqual(res_clean["summary"]["mandatoryPassed"], 9)
+
+    def test_live_comparison_kata_runtimeclass_handler_drift_and_pool_placement_enforced(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+
+        # 1. Comparison RuntimeClass recreated with non-Kata handler ('runc') must FAIL kata-pod-connectivity
+        #    and never start a bogus non-Kata kata-witness pod.
+        runner_runc, _, _ = _make_healthy_live_runner(
+            include_kata_pool=True,
+            kata_rc_handler="runc",
+            kata_rc_node_selector={},
+            kata_rc_tolerations=[],
+        )
+        res_runc = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_runc,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_runc["status"], "failed", res_runc)
+        self.assertEqual(res_runc["mandatoryBaseline"]["kata-pod-connectivity"]["status"], "failed")
+        self.assertEqual(
+            res_runc["mandatoryBaseline"]["kata-pod-connectivity"]["reason"],
+            "kata-comparison-runtimeclass-non-kata-handler:runc",
+        )
+        self.assertFalse(
+            any(pod_name == "kata-witness" for _, pod_name in runner_runc._test_created_pods),
+            runner_runc._test_created_pods,
+        )
+
+        # 2. Comparison RuntimeClass with 'kata' handler whose scheduling lets kata-witness land on a
+        #    non-Kata AKS user node (passing all 3 network checks) must FAIL pool placement verification.
+        non_kata_user_node = {
+            "metadata": {
+                "name": "aks-user-0",
+                "labels": {
+                    "kubernetes.io/os": "linux",
+                    "kubernetes.azure.com/agentpool": "pool-0",
+                },
+            },
+            "spec": {
+                "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-user/virtualMachines/0",
+                "taints": [],
+            },
+            "status": {
+                "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
+                "addresses": [{"type": "InternalIP", "address": "10.81.1.9"}],
+            },
+        }
+        runner_wrong_pool, _, _ = _make_healthy_live_runner(
+            include_kata_pool=True,
+            extra_aks_nodes=[non_kata_user_node],
+            kata_rc_handler="kata",
+            kata_rc_node_selector={},
+            kata_rc_tolerations=[],
+        )
+        res_wrong_pool = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_wrong_pool,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_wrong_pool["status"], "failed", res_wrong_pool)
+        kata_wp = res_wrong_pool["mandatoryBaseline"]["kata-pod-connectivity"]
+        self.assertEqual(kata_wp["status"], "failed")
+        self.assertEqual(kata_wp["reason"], "kata-witness-not-scheduled-on-kata-pool-node")
+        self.assertEqual(kata_wp["placement"]["kataNode"], "aks-user-0")
+        self.assertFalse(kata_wp["placement"]["kataPoolVerified"])
+        # Confirm all 3 network sub-checks actually passed, proving pool placement caught it.
+        self.assertEqual(
+            kata_wp["subResults"],
+            {"flexToKata": "passed", "kataDns": "passed", "kataService": "passed"},
+        )
+
+        # 3. Comparison RuntimeClass recreated mid-probe (non-Kata handler or new UID) must FAIL.
+        for label, extra_kwargs, expected_reason in (
+            (
+                "recreated-non-kata-mid-probe",
+                {"kata_rc_after_handler": "runc", "kata_rc_after_uid": "live-rc-kata-recreated-uid"},
+                "kata-comparison-runtimeclass-non-kata-handler:runc",
+            ),
+            (
+                "recreated-new-uid-mid-probe",
+                {"kata_rc_after_uid": "live-rc-kata-recreated-uid"},
+                "kata-comparison-runtimeclass-drifted-during-probe",
+            ),
+            (
+                "missing-comparison-rc",
+                {"kata_rc_missing": True},
+                "kata-comparison-runtimeclass-missing",
+            ),
+        ):
+            with self.subTest(case=label):
+                runner_drift, _, _ = _make_healthy_live_runner(include_kata_pool=True, **extra_kwargs)
+                res_drift = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=True,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_drift,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_drift["status"], "failed", res_drift)
+                self.assertEqual(
+                    res_drift["mandatoryBaseline"]["kata-pod-connectivity"]["reason"],
+                    expected_reason,
+                )
+
+    def test_comparison_kata_class_identity_carried_through_import_and_blocks_cross_class_qualification(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+        runner_v2, _, _ = _make_healthy_live_runner(
+            include_kata_pool=True,
+            kata_rc_name="kata-vm-isolation-v2",
+            kata_rc_uid="live-rc-kata-v2-uid",
+            kata_rc_handler="kata-v2",
+        )
+        live_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            kata_runtime_class="kata-vm-isolation-v2",
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_v2,
+            poll_interval=0.0,
+        )
+        self.assertEqual(live_report["status"], "passed", live_report)
+        self.assertEqual(live_report["testedTarget"]["kataRuntimeClassName"], "kata-vm-isolation-v2")
+        self.assertEqual(live_report["testedTarget"]["kataRuntimeClassUID"], "live-rc-kata-v2-uid")
+        self.assertEqual(live_report["testedTarget"]["kataRuntimeHandler"], "kata-v2")
+        self.assertEqual(
+            live_report["mandatoryBaseline"]["kata-pod-connectivity"]["comparisonRuntimeClass"],
+            {"name": "kata-vm-isolation-v2", "uid": "live-rc-kata-v2-uid", "handler": "kata-v2"},
+        )
+        self.assertTrue(live_report["mandatoryBaseline"]["kata-pod-connectivity"]["placement"]["kataPoolVerified"])
+
+        # 1. Re-importing with matching --kata-runtime-class preserves comparison class identity.
+        imported_ev = copy.deepcopy(live_report)
+        imported_ev["delegatedReceipts"] = {
+            "preflight": {"status": "completed", "qualifiesExecution": False},
+            "network-smoke-tcp": {
+                "status": "completed",
+                "qualifiesExecution": False,
+                "clusterUID": EXAMPLE_CLUSTER_UID,
+                "networkProtocol": "TCP",
+                "runtimeClass": "flex-site-a",
+                "runtimeClassUID": "live-rc-flex-a-uid",
+                "testNamespace": "cetirun-sandbox-probe-tcp9001",
+                "cleanupComplete": True,
+                "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
+            },
+            "network-smoke-udp": {
+                "status": "completed",
+                "qualifiesExecution": False,
+                "clusterUID": EXAMPLE_CLUSTER_UID,
+                "networkProtocol": "UDP",
+                "runtimeClass": "flex-site-a",
+                "runtimeClassUID": "live-rc-flex-a-uid",
+                "testNamespace": "cetirun-sandbox-probe-udp9002",
+                "cleanupComplete": True,
+                "networkChecks": {k: True for k in flex.REQUIRED_SMOKE_NETWORK_CHECKS},
+            },
+        }
+        reimported = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            kata_runtime_class="kata-vm-isolation-v2",
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            evidence=imported_ev,
+        )
+        self.assertEqual(reimported["status"], "passed", reimported)
+        self.assertEqual(reimported["testedTarget"]["kataRuntimeClassName"], "kata-vm-isolation-v2")
+        self.assertEqual(reimported["testedTarget"]["kataRuntimeClassUID"], "live-rc-kata-v2-uid")
+        self.assertEqual(reimported["testedTarget"]["kataRuntimeHandler"], "kata-v2")
+        self.assertEqual(
+            reimported["mandatoryBaseline"]["kata-pod-connectivity"]["comparisonRuntimeClass"],
+            {"name": "kata-vm-isolation-v2", "uid": "live-rc-kata-v2-uid", "handler": "kata-v2"},
+        )
+
+        # 2. Importing a result for kata-vm-isolation-v2 to qualify kata-vm-isolation must be rejected.
+        with self.assertRaisesRegex(flex.FlexCiliumError, "governance-evidence-kata-runtimeclass-mismatch"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=True,
+                kata_runtime_class="kata-vm-isolation",
+                evidence=imported_ev,
+            )
+
+        # 3. Imported evidence claiming passed with non-Kata handler or unverified Kata pool cannot pass.
+        ev_bad_handler = copy.deepcopy(imported_ev)
+        ev_bad_handler["testedTarget"]["kataRuntimeHandler"] = "runc"
+        ev_bad_handler["mandatoryBaseline"]["kata-pod-connectivity"]["comparisonRuntimeClass"]["handler"] = "runc"
+        res_bad_handler = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            kata_runtime_class="kata-vm-isolation-v2",
+            evidence=ev_bad_handler,
+        )
+        self.assertEqual(res_bad_handler["status"], "failed")
+        self.assertEqual(
+            res_bad_handler["mandatoryBaseline"]["kata-pod-connectivity"]["reason"],
+            "kata-comparison-runtimeclass-non-kata-handler",
+        )
+
+        ev_bad_place = copy.deepcopy(imported_ev)
+        ev_bad_place["mandatoryBaseline"]["kata-pod-connectivity"]["placement"]["kataPoolVerified"] = False
+        res_bad_place = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            kata_runtime_class="kata-vm-isolation-v2",
+            evidence=ev_bad_place,
+        )
+        self.assertEqual(res_bad_place["status"], "blocked")
+        self.assertEqual(
+            res_bad_place["mandatoryBaseline"]["kata-pod-connectivity"]["reason"],
+            "kata-pool-placement-unverified",
+        )
+
+        # 4. registration-draft binds carried Kata class identity against Kata registration and pins.
+        def _topo_with_kata(kata_rc_name):
+            topo = sample_topology_input()
+            topo["registrations"] = {
+                "kata": {
+                    "Capabilities": {
+                        "profile": "native-single-start",
+                        "runtimeClassName": kata_rc_name,
+                        "revision": "rev-kata-1",
+                        "hostResourceLimits": True,
+                        "perContainerResourceLimits": True,
+                        "requirePerContainerResourceLimits": True,
+                        "readOnlyRootFilesystem": True,
+                        "homeAccessModes": ["ReadWriteOnce"],
+                        "ipFamilies": ["IPv4"],
+                        "protocols": ["TCP", "UDP"],
+                        "guestExternalNetwork": True,
+                        "denyPrecedence": True,
+                        "nodeTraffic": True,
+                        "dnsIPRestrictions": True,
+                        "blockedPorts": True,
+                        "blockedFQDNs": False,
+                        "authenticatedIngress": True,
+                        "disabledIngress": True,
+                        "mutualTLS": False,
+                        "kubernetesAccess": False,
+                        "entraID": False,
+                        "skillsStorage": False,
+                        "enforcementObservation": False,
+                        "restrictiveFailure": False,
+                    },
+                    "Available": False,
+                },
+            }
+            topo["platforms"] = {
+                "kata": {
+                    "adapter": {"name": "cilium", "revision": "rev-kata-1", "qualified": False, "available": True},
+                    "topology": copy.deepcopy(topo["pools"]["flex-site-a"]["topology"]),
+                },
+            }
+            return topo
+
+        # Different Kata RuntimeClass in topology -> rejected!
+        pins_other_class = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"},
+                "kata-vm-isolation": {"UID": "live-rc-kata-v1-uid", "Handler": "kata"},
+            },
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "untested-kata-runtimeclass-identity:kata-vm-isolation"):
+            flex.generate_registration_draft(reimported, _topo_with_kata("kata-vm-isolation"), pins_other_class)
+
+        # Same Kata RuntimeClass recreated with a new UID -> rejected!
+        pins_recreated_uid = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"},
+                "kata-vm-isolation-v2": {"UID": "live-rc-kata-v2-recreated-uid", "Handler": "kata-v2"},
+            },
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "untested-kata-runtimeclass-identity:kata-vm-isolation-v2"):
+            flex.generate_registration_draft(reimported, _topo_with_kata("kata-vm-isolation-v2"), pins_recreated_uid)
+
+        # Same Kata RuntimeClass recreated with non-Kata handler ('runc') -> rejected even on Flex-only topology!
+        pins_recreated_runc = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"},
+                "kata-vm-isolation-v2": {"UID": "live-rc-kata-v2-uid", "Handler": "runc"},
+            },
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "non-kata-runtimeclass-pin-handler:kata-vm-isolation-v2"):
+            flex.generate_registration_draft(reimported, sample_topology_input(), pins_recreated_runc)
+
+        # Matching Kata RuntimeClass, UID, and Kata handler -> succeeds!
+        pins_matching = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"},
+                "kata-vm-isolation-v2": {"UID": "live-rc-kata-v2-uid", "Handler": "kata-v2"},
+            },
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        draft_ok = flex.generate_registration_draft(reimported, _topo_with_kata("kata-vm-isolation-v2"), pins_matching)
+        self.assertEqual(draft_ok["runtimeClasses"]["kata-vm-isolation-v2"]["Handler"], "kata-v2")
+
+        # Kata-less report cannot qualify a topology with a Kata registration.
+        ev_kataless = passing_governance_evidence(
+            kata_pool_present=False,
+            runtime_class_uid="live-rc-flex-a-uid",
+            storage_class_uid="live-sc-nfs-a-uid",
+        )
+        rep_kataless = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=ev_kataless,
+        )
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            "kata-registration-requires-kata-governance-verification:kata-vm-isolation-v2",
+        ):
+            flex.generate_registration_draft(rep_kataless, _topo_with_kata("kata-vm-isolation-v2"), pins_matching)
+
+        # 5. Live CLI registration-draft (without --pins-file) fetches comparison Kata RC live and
+        #    rejects when the live comparison class was recreated with a non-Kata handler.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "report.json"
+            topo_path = Path(tmpdir) / "topo.json"
+            report_path.write_text(json.dumps(reimported), encoding="utf-8")
+            topo_path.write_text(json.dumps(sample_topology_input()), encoding="utf-8")
+            runner_live_runc, _, _ = _make_healthy_live_runner(
+                include_kata_pool=True,
+                kata_rc_name="kata-vm-isolation-v2",
+                kata_rc_uid="live-rc-kata-v2-recreated-uid",
+                kata_rc_handler="runc",
+            )
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                rc = flex.main(
+                    [
+                        "registration-draft",
+                        *target_argv(),
+                        "--report",
+                        str(report_path),
+                        "--topology-file",
+                        str(topo_path),
+                    ],
+                    runner=runner_live_runc,
+                )
+            self.assertEqual(rc, 1)
+            err_doc = json.loads(stdout_buf.getvalue())
+            self.assertEqual(err_doc["error"], "non-kata-runtimeclass-pin-handler:kata-vm-isolation-v2")
 
 
 if __name__ == "__main__":

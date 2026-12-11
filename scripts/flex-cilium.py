@@ -2227,10 +2227,117 @@ def build_native_network_verify_cmd(target, plan_path, result_paths):
     return cmd
 
 
+KATA_WORKLOAD_RUNTIMES = frozenset({"katavmisolation", "kataccisolation"})
+KATA_NODE_ISOLATION_LABEL = "kubernetes.azure.com/kata-mshv-vm-isolation"
+
+
 def mandatory_cases_for_cluster(kata_pool_present):
     if kata_pool_present:
         return list(MANDATORY_BASELINE_CASES)
     return [case for case in MANDATORY_BASELINE_CASES if case != "kata-pod-connectivity"]
+
+
+def _is_kata_runtime_handler(handler):
+    """Return True only for genuine Kata runtime handlers (e.g., kata, kata-v2, kata-qemu, kata-clh)."""
+    if not valid_dns_label(handler):
+        return False
+    return handler == "kata" or handler.startswith("kata-")
+
+
+def _validate_live_kata_runtime_class(kata_rc_obj, expected_name):
+    """Verify the comparison Kata RuntimeClass exists, is non-terminating, has a UID, and uses a Kata handler."""
+    info = {"name": expected_name, "uid": "", "handler": ""}
+    if not isinstance(kata_rc_obj, dict):
+        return False, info, "kata-comparison-runtimeclass-missing"
+    meta = kata_rc_obj.get("metadata") if isinstance(kata_rc_obj.get("metadata"), dict) else {}
+    uid = meta.get("uid", "") if isinstance(meta.get("uid"), str) else ""
+    handler = kata_rc_obj.get("handler", "") if isinstance(kata_rc_obj.get("handler"), str) else ""
+    info["uid"] = uid
+    info["handler"] = handler
+    if meta.get("deletionTimestamp"):
+        return False, info, "kata-comparison-runtimeclass-terminating"
+    if not valid_uid(uid):
+        return False, info, "kata-comparison-runtimeclass-uid-invalid"
+    if not _is_kata_runtime_handler(handler):
+        return False, info, f"kata-comparison-runtimeclass-non-kata-handler:{handler or 'empty'}"
+    return True, info, "ok"
+
+
+def _inspect_live_kata_pool_inventory(aks, nodes_doc, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
+    """Inspect ARM agentPoolProfiles and live nodes to determine Kata pool presence and verified Kata nodes."""
+    raw_pools = None
+    if isinstance(aks, dict):
+        if "agentPoolProfiles" in aks:
+            raw_pools = aks.get("agentPoolProfiles")
+        elif isinstance(aks.get("properties"), dict) and "agentPoolProfiles" in aks["properties"]:
+            raw_pools = aks["properties"].get("agentPoolProfiles")
+
+    arm_available = isinstance(raw_pools, list) and len(raw_pools) > 0
+    arm_reason = "" if arm_available else "aks-agent-pool-inventory-unavailable"
+    kata_pools = set()
+    if arm_available:
+        for pool in raw_pools:
+            if not isinstance(pool, dict) or not trimmed_nonempty(pool.get("name"), 253):
+                arm_available = False
+                arm_reason = "aks-agent-pool-inventory-malformed"
+                kata_pools = set()
+                break
+            wr = str(pool.get("workloadRuntime") or "").strip().lower()
+            nl = pool.get("nodeLabels") if isinstance(pool.get("nodeLabels"), dict) else {}
+            if (
+                wr in KATA_WORKLOAD_RUNTIMES
+                or wr.startswith("kata")
+                or str(nl.get(KATA_NODE_ISOLATION_LABEL, "")).strip().lower() == "true"
+            ):
+                kata_pools.add(pool["name"].strip())
+
+    raw_items = nodes_doc.get("items") if isinstance(nodes_doc, dict) else None
+    nodes_available = isinstance(raw_items, list) and len(raw_items) > 0
+    nodes_reason = "" if nodes_available else "node-inventory-unavailable"
+    kata_nodes = set()
+    kata_labeled_nodes = set()
+    kata_node_pools = {}
+    if nodes_available:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                nodes_available = False
+                nodes_reason = "node-inventory-malformed"
+                kata_nodes = set()
+                kata_labeled_nodes = set()
+                kata_node_pools = {}
+                break
+            if _is_flex_node_item(item, flex_label_key=flex_label_key):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            name = meta.get("name", "")
+            if not isinstance(name, str) or not name:
+                continue
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            node_pool = str(labels.get("kubernetes.azure.com/agentpool") or "").strip()
+            node_mode = str(labels.get("kubernetes.azure.com/mode") or "").strip().lower()
+            has_kata_label = str(labels.get(KATA_NODE_ISOLATION_LABEL, "")).strip().lower() == "true"
+            if has_kata_label:
+                kata_labeled_nodes.add(name)
+            if (
+                arm_available
+                and kata_pools
+                and node_mode != "system"
+                and has_kata_label
+                and node_pool in kata_pools
+            ):
+                kata_nodes.add(name)
+                kata_node_pools[name] = node_pool
+
+    inventory_available = arm_available and nodes_available
+    return {
+        "inventoryAvailable": inventory_available,
+        "kataPoolDetected": bool(kata_pools) or bool(kata_labeled_nodes),
+        "kataPools": sorted(kata_pools),
+        "kataNodes": kata_nodes,
+        "kataLabeledNodes": kata_labeled_nodes,
+        "kataNodePools": kata_node_pools,
+        "reason": "ok" if inventory_available else (arm_reason or nodes_reason),
+    }
 
 
 def _validate_delegated_receipt(name, receipt):
@@ -3109,6 +3216,11 @@ def _run_live_stage2_probe_namespace(
     kata_runtime_class,
     aks_nodes,
     flex_nodes,
+    kata_nodes=None,
+    kata_node_pools=None,
+    kata_inventory_available=True,
+    kata_rc_info=None,
+    kata_rc_error="",
     istio_revision="",
     management_target="",
     site_type="azure",
@@ -3383,8 +3495,22 @@ def _run_live_stage2_probe_namespace(
         )
         governed_pod_uid = governed_pod_obj.get("metadata", {}).get("uid", "")
 
+        verified_kata_nodes = set(kata_nodes or [])
+        kata_pool_map = dict(kata_node_pools or {})
+        effective_kata_rc_info = (
+            copy.deepcopy(kata_rc_info)
+            if isinstance(kata_rc_info, dict)
+            else {"name": kata_runtime_class, "uid": "", "handler": ""}
+        )
+        run_kata_probe = bool(
+            kata_pool_present
+            and not kata_rc_error
+            and kata_inventory_available
+            and len(verified_kata_nodes) > 0
+        )
+
         kata_pod_uid = ""
-        if kata_pool_present:
+        if run_kata_probe:
             kata_pod_obj = runner.probe_create_json(
                 target,
                 _stage2_probe_pod_manifest(
@@ -3538,16 +3664,22 @@ def _run_live_stage2_probe_namespace(
 
         kata_ip = ""
         kata_node = ""
+        kata_pod_rc = ""
+        kata_rc_after_ok = False
+        kata_rc_after_info = {"name": kata_runtime_class, "uid": "", "handler": ""}
+        kata_rc_after_reason = ""
         kata_out = {}
         plain_service_host = f"aks-plain-witness.{probe_ns}.svc.cluster.local"
         strict_service_host = f"aks-witness.{probe_ns}.svc.cluster.local"
 
-        if kata_pool_present:
+        if run_kata_probe:
             kata_ready = _wait_probe_pod_ready(
                 target, runner, probe_ns, "kata-witness", kata_pod_uid, poll_interval=poll_interval
             )
             kata_ip = kata_ready.get("status", {}).get("podIP", "")
-            kata_node = kata_ready.get("spec", {}).get("nodeName", "") if isinstance(kata_ready.get("spec"), dict) else ""
+            kata_spec = kata_ready.get("spec", {}) if isinstance(kata_ready.get("spec"), dict) else {}
+            kata_node = kata_spec.get("nodeName", "")
+            kata_pod_rc = kata_spec.get("runtimeClassName", "")
             if parse_ipv4_address(kata_ip) is None:
                 raise FlexCiliumError("kata-witness-pod-ip-missing")
             kata_out = runner.probe_exec_json(
@@ -3555,6 +3687,12 @@ def _run_live_stage2_probe_namespace(
                 probe_ns,
                 "kata-witness",
                 _stage2_kata_origin_probe_script(plain_service_host),
+            )
+            kata_rc_after = runner.kubectl_get_absent_ok(
+                target, ["get", "runtimeclass", kata_runtime_class, "-o", "json"]
+            )
+            kata_rc_after_ok, kata_rc_after_info, kata_rc_after_reason = _validate_live_kata_runtime_class(
+                kata_rc_after, kata_runtime_class
             )
 
         probe_out = runner.probe_exec_json(
@@ -3799,33 +3937,121 @@ def _run_live_stage2_probe_namespace(
         }
 
         if kata_pool_present:
-            kata_place_ok = kata_node in aks_nodes and flex_node in flex_nodes
-            flex_to_kata = probe_out.get("kataReachable") is True
-            kata_dns = kata_out.get("kataDnsResolved") is True
-            kata_svc = kata_out.get("kataServiceReachable") is True
-            kata_ok = kata_place_ok and flex_to_kata and kata_dns and kata_svc
-            if not kata_place_ok:
-                kata_reason = "kata-or-flex-placement-unverified"
-            elif not flex_to_kata:
-                kata_reason = "flex-to-kata-connectivity-failed"
-            elif not kata_dns:
-                kata_reason = "kata-originated-dns-failed"
-            elif not kata_svc:
-                kata_reason = "kata-originated-service-access-failed"
+            if kata_rc_error:
+                cases["kata-pod-connectivity"] = {
+                    "status": "failed",
+                    "witnessReachable": False,
+                    "reason": kata_rc_error,
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "comparisonRuntimeClass": copy.deepcopy(effective_kata_rc_info),
+                    "placement": {
+                        "kataNode": "",
+                        "kataPool": "",
+                        "kataPoolVerified": False,
+                        "flexNode": flex_node,
+                    },
+                    "subResults": {
+                        "flexToKata": "not-run",
+                        "kataDns": "not-run",
+                        "kataService": "not-run",
+                    },
+                }
+            elif not kata_inventory_available:
+                cases["kata-pod-connectivity"] = {
+                    "status": "not-run",
+                    "witnessReachable": False,
+                    "reason": "kata-pool-inventory-unavailable",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "comparisonRuntimeClass": copy.deepcopy(effective_kata_rc_info),
+                    "placement": {
+                        "kataNode": "",
+                        "kataPool": "",
+                        "kataPoolVerified": False,
+                        "flexNode": flex_node,
+                    },
+                    "subResults": {
+                        "flexToKata": "not-run",
+                        "kataDns": "not-run",
+                        "kataService": "not-run",
+                    },
+                }
+            elif len(verified_kata_nodes) == 0:
+                cases["kata-pod-connectivity"] = {
+                    "status": "failed",
+                    "witnessReachable": False,
+                    "reason": "kata-pool-has-no-verified-kata-nodes",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "comparisonRuntimeClass": copy.deepcopy(effective_kata_rc_info),
+                    "placement": {
+                        "kataNode": "",
+                        "kataPool": "",
+                        "kataPoolVerified": False,
+                        "flexNode": flex_node,
+                    },
+                    "subResults": {
+                        "flexToKata": "not-run",
+                        "kataDns": "not-run",
+                        "kataService": "not-run",
+                    },
+                }
             else:
-                kata_reason = "kata-pod-connectivity-and-origin-controls-verified"
-            cases["kata-pod-connectivity"] = {
-                "status": "passed" if kata_ok else "failed",
-                "witnessReachable": bool(flex_to_kata and kata_dns and kata_svc),
-                "reason": kata_reason,
-                "delegatedTo": "flex-cilium-stage2-probe",
-                "placement": {"kataNode": kata_node, "flexNode": flex_node},
-                "subResults": {
-                    "flexToKata": "passed" if flex_to_kata else "failed",
-                    "kataDns": "passed" if kata_dns else "failed",
-                    "kataService": "passed" if kata_svc else "failed",
-                },
-            }
+                kata_rc_consistent = (
+                    kata_pod_rc == kata_runtime_class
+                    and kata_rc_after_ok
+                    and kata_rc_after_info["uid"] == effective_kata_rc_info["uid"]
+                    and kata_rc_after_info["handler"] == effective_kata_rc_info["handler"]
+                )
+                kata_node_in_kata_pool = (
+                    kata_node in verified_kata_nodes
+                    and kata_node in aks_nodes
+                    and kata_node not in flex_nodes
+                )
+                kata_place_ok = kata_node_in_kata_pool and flex_node in flex_nodes
+                flex_to_kata = probe_out.get("kataReachable") is True
+                kata_dns = kata_out.get("kataDnsResolved") is True
+                kata_svc = kata_out.get("kataServiceReachable") is True
+                kata_ok = kata_rc_consistent and kata_place_ok and flex_to_kata and kata_dns and kata_svc
+                if kata_pod_rc != kata_runtime_class:
+                    kata_reason = "kata-witness-runtimeclass-mismatch"
+                elif not kata_rc_after_ok:
+                    kata_reason = kata_rc_after_reason
+                elif (
+                    kata_rc_after_info["uid"] != effective_kata_rc_info["uid"]
+                    or kata_rc_after_info["handler"] != effective_kata_rc_info["handler"]
+                ):
+                    kata_reason = "kata-comparison-runtimeclass-drifted-during-probe"
+                elif not kata_node_in_kata_pool:
+                    kata_reason = "kata-witness-not-scheduled-on-kata-pool-node"
+                elif flex_node not in flex_nodes:
+                    kata_reason = "kata-or-flex-placement-unverified"
+                elif not flex_to_kata:
+                    kata_reason = "flex-to-kata-connectivity-failed"
+                elif not kata_dns:
+                    kata_reason = "kata-originated-dns-failed"
+                elif not kata_svc:
+                    kata_reason = "kata-originated-service-access-failed"
+                else:
+                    kata_reason = "kata-pod-connectivity-and-origin-controls-verified"
+                cases["kata-pod-connectivity"] = {
+                    "status": "passed" if kata_ok else "failed",
+                    "witnessReachable": bool(
+                        kata_rc_consistent and kata_place_ok and flex_to_kata and kata_dns and kata_svc
+                    ),
+                    "reason": kata_reason,
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "comparisonRuntimeClass": copy.deepcopy(effective_kata_rc_info),
+                    "placement": {
+                        "kataNode": kata_node,
+                        "kataPool": kata_pool_map.get(kata_node, ""),
+                        "kataPoolVerified": bool(kata_node_in_kata_pool),
+                        "flexNode": flex_node,
+                    },
+                    "subResults": {
+                        "flexToKata": "passed" if flex_to_kata else "failed",
+                        "kataDns": "passed" if kata_dns else "failed",
+                        "kataService": "passed" if kata_svc else "failed",
+                    },
+                }
 
         # coredns-only-dns-convergence
         governed_witness = governed_out.get("governedWitnessReachable") is True
@@ -4234,6 +4460,9 @@ def _check_mandatory_case_consistency(
     expected_metadata_target="",
     expected_cidr_restricted_witness="",
     expected_cidr_outside_witness="",
+    expected_kata_runtime_class="",
+    expected_kata_runtime_class_uid="",
+    expected_kata_runtime_handler="",
 ):
     """Enforce case-specific subResult, placement, site-control, target identity, and observation invariants uniformly."""
     if case_out.get("status") != "passed":
@@ -4301,14 +4530,40 @@ def _check_mandatory_case_consistency(
     elif case_id == "kata-pod-connectivity":
         sub = case_out.get("subResults", {})
         place = case_out.get("placement", {})
+        comp = case_out.get("comparisonRuntimeClass")
         if (
             sub.get("flexToKata") != "passed"
             or sub.get("kataDns") != "passed"
             or sub.get("kataService") != "passed"
+            or not isinstance(place, dict)
+            or not isinstance(place.get("kataNode"), str)
             or not place.get("kataNode")
+            or not isinstance(place.get("flexNode"), str)
             or not place.get("flexNode")
+            or place.get("kataNode") == place.get("flexNode")
         ):
             return ("blocked", "kata-origin-dns-service-or-placement-unverified")
+        if (
+            place.get("kataPoolVerified") is not True
+            or not isinstance(place.get("kataPool"), str)
+            or not place.get("kataPool").strip()
+        ):
+            return ("blocked", "kata-pool-placement-unverified")
+        if not isinstance(comp, dict):
+            return ("blocked", "kata-comparison-runtimeclass-unrecorded")
+        comp_name = comp.get("name", "")
+        comp_uid = comp.get("uid", "")
+        comp_handler = comp.get("handler", "")
+        if not valid_dns_subdomain(comp_name) or not valid_uid(comp_uid):
+            return ("blocked", "kata-comparison-runtimeclass-identity-invalid")
+        if not _is_kata_runtime_handler(comp_handler):
+            return ("failed", "kata-comparison-runtimeclass-non-kata-handler")
+        if expected_kata_runtime_class and comp_name != expected_kata_runtime_class:
+            return ("not-run", "kata-comparison-runtimeclass-mismatch")
+        if expected_kata_runtime_class_uid and comp_uid != expected_kata_runtime_class_uid:
+            return ("not-run", "kata-comparison-runtimeclass-uid-mismatch")
+        if expected_kata_runtime_handler and comp_handler != expected_kata_runtime_handler:
+            return ("failed", "kata-comparison-runtimeclass-handler-mismatch")
     return None
 
 
@@ -4346,8 +4601,11 @@ def evaluate_verify_governance(
         raise FlexCiliumError("invalid-runtime-handler")
     if not valid_dns_subdomain(storage_class):
         raise FlexCiliumError("invalid-storage-class")
-    if kata_pool_present and not valid_dns_subdomain(kata_runtime_class):
-        raise FlexCiliumError("invalid-kata-runtime-class")
+    if kata_pool_present:
+        if not valid_dns_subdomain(kata_runtime_class):
+            raise FlexCiliumError("invalid-kata-runtime-class")
+        if kata_runtime_class == runtime_class:
+            raise FlexCiliumError("kata-runtime-class-must-differ-from-flex-runtime-class")
     if site_type not in ("azure", "non-azure"):
         raise FlexCiliumError("invalid-site-type")
     if management_target and _parse_ipv4_host_port(management_target) is None:
@@ -4429,6 +4687,7 @@ def evaluate_verify_governance(
     }
     preflight_gate_reason = ""
     probe_cleanup_meta = {}
+    effective_kata_pool_present = bool(kata_pool_present)
 
     if evidence is None:
         if runner is None:
@@ -4454,6 +4713,31 @@ def evaluate_verify_governance(
             or {}
         )
         nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
+        kata_inventory = _inspect_live_kata_pool_inventory(aks, nodes_doc, flex_label_key=flex_label_key)
+        kata_omission_blocked_reason = ""
+        if not kata_pool_present:
+            if kata_inventory["kataPoolDetected"]:
+                effective_kata_pool_present = True
+                kata_omission_blocked_reason = "kata-pool-present-cannot-omit-with-no-kata-pool"
+            elif not kata_inventory["inventoryAvailable"]:
+                effective_kata_pool_present = True
+                kata_omission_blocked_reason = f"kata-pool-inventory-unavailable:{kata_inventory['reason']}"
+
+        kata_rc_ok = False
+        kata_rc_info = {"name": kata_runtime_class, "uid": "", "handler": ""}
+        kata_rc_err = ""
+        if kata_pool_present:
+            kata_rc_obj = runner.kubectl_get_absent_ok(
+                target, ["get", "runtimeclass", kata_runtime_class, "-o", "json"]
+            )
+            kata_rc_ok, kata_rc_info, kata_rc_err = _validate_live_kata_runtime_class(
+                kata_rc_obj, kata_runtime_class
+            )
+            tested_target["kataRuntimeClassName"] = kata_runtime_class
+            if kata_rc_info.get("uid"):
+                tested_target["kataRuntimeClassUID"] = kata_rc_info["uid"]
+            if kata_rc_info.get("handler"):
+                tested_target["kataRuntimeHandler"] = kata_rc_info["handler"]
         if parsed_cidr_restricted is not None and parsed_cidr_outside is not None:
             cilium_cm = (
                 runner.kubectl_get_absent_ok(
@@ -4608,6 +4892,23 @@ def evaluate_verify_governance(
                 target, runner, flex_label_key=flex_label_key, nodes_doc=nodes_doc
             )
             mandatory_live.update(cluster_cases)
+            if kata_omission_blocked_reason:
+                mandatory_live["kata-pod-connectivity"] = {
+                    "status": "not-run",
+                    "witnessReachable": False,
+                    "reason": kata_omission_blocked_reason,
+                    "delegatedTo": "flex-cilium-live-cluster-check",
+                    **(
+                        {
+                            "detectedKataPools": list(kata_inventory["kataPools"]),
+                            "detectedKataNodes": sorted(
+                                kata_inventory["kataNodes"] | kata_inventory["kataLabeledNodes"]
+                            ),
+                        }
+                        if kata_inventory["kataPoolDetected"]
+                        else {}
+                    ),
+                }
 
             # Only run active smoke / Stage 2 Pod+PVC allocation if preflight, runtime handler,
             # NFS provisioner, Delete reclaim, onDelete=delete, dynamic subDir, and clean PV state passed.
@@ -4691,6 +4992,11 @@ def evaluate_verify_governance(
                         kata_runtime_class=kata_runtime_class,
                         aks_nodes=aks_nodes,
                         flex_nodes=flex_nodes,
+                        kata_nodes=kata_inventory["kataNodes"],
+                        kata_node_pools=kata_inventory["kataNodePools"],
+                        kata_inventory_available=kata_inventory["inventoryAvailable"],
+                        kata_rc_info=kata_rc_info,
+                        kata_rc_error="" if kata_rc_ok else kata_rc_err,
                         istio_revision=istio_revision,
                         management_target=management_target,
                         site_type=site_type,
@@ -4824,6 +5130,7 @@ def evaluate_verify_governance(
         evidence = {
             "clusterUID": target["clusterUID"],
             "testedTarget": tested_target,
+            "kataPoolPresent": bool(effective_kata_pool_present),
             "delegatedReceipts": {k: v["receipt"] for k, v in delegated_receipts.items()},
             "mandatoryBaseline": mandatory_live,
             "optionalCapabilities": optional_live,
@@ -4843,7 +5150,7 @@ def evaluate_verify_governance(
             raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
         if "kataPoolPresent" in evidence:
             ev_kata = evidence.get("kataPoolPresent")
-            if type(ev_kata) is not bool or ev_kata != bool(kata_pool_present):
+            if type(ev_kata) is not bool or ev_kata != bool(effective_kata_pool_present):
                 raise FlexCiliumError("governance-evidence-kata-pool-mismatch")
         ev_site = evidence.get("siteType")
         if ev_site is not None and ev_site != site_type:
@@ -4859,6 +5166,48 @@ def evaluate_verify_governance(
                 raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
             if tested_target.get("runtimeClassName") != runtime_class or tested_target.get("storageClassName") != storage_class:
                 raise FlexCiliumError("governance-evidence-target-mismatch")
+            if not effective_kata_pool_present:
+                if any(
+                    k in ev_tested for k in ("kataRuntimeClassName", "kataRuntimeClassUID", "kataRuntimeHandler")
+                ):
+                    raise FlexCiliumError("governance-evidence-kata-pool-mismatch")
+            elif "kataRuntimeClassName" in ev_tested and ev_tested.get("kataRuntimeClassName") != kata_runtime_class:
+                raise FlexCiliumError("governance-evidence-kata-runtimeclass-mismatch")
+        if effective_kata_pool_present:
+            raw_mb = evidence.get("mandatoryBaseline")
+            raw_kata_case = raw_mb.get("kata-pod-connectivity") if isinstance(raw_mb, dict) else None
+            comp = (
+                raw_kata_case.get("comparisonRuntimeClass")
+                if isinstance(raw_kata_case, dict) and isinstance(raw_kata_case.get("comparisonRuntimeClass"), dict)
+                else None
+            )
+            if comp is not None:
+                comp_name = comp.get("name")
+                comp_uid = comp.get("uid")
+                comp_handler = comp.get("handler")
+                if isinstance(comp_name, str) and comp_name and comp_name != kata_runtime_class:
+                    raise FlexCiliumError("governance-evidence-kata-runtimeclass-mismatch")
+                if (
+                    isinstance(tested_target.get("kataRuntimeClassUID"), str)
+                    and tested_target["kataRuntimeClassUID"]
+                    and isinstance(comp_uid, str)
+                    and comp_uid
+                    and comp_uid != tested_target["kataRuntimeClassUID"]
+                ):
+                    raise FlexCiliumError("governance-evidence-kata-runtimeclass-uid-mismatch")
+                if (
+                    isinstance(tested_target.get("kataRuntimeHandler"), str)
+                    and tested_target["kataRuntimeHandler"]
+                    and isinstance(comp_handler, str)
+                    and comp_handler
+                    and comp_handler != tested_target["kataRuntimeHandler"]
+                ):
+                    raise FlexCiliumError("governance-evidence-kata-runtimeclass-handler-mismatch")
+                if not tested_target.get("kataRuntimeClassUID") and isinstance(comp_uid, str) and comp_uid:
+                    tested_target["kataRuntimeClassUID"] = comp_uid
+                if not tested_target.get("kataRuntimeHandler") and isinstance(comp_handler, str) and comp_handler:
+                    tested_target["kataRuntimeHandler"] = comp_handler
+            tested_target["kataRuntimeClassName"] = kata_runtime_class
         raw_receipts = evidence.get("delegatedReceipts", {})
         if not isinstance(raw_receipts, dict):
             raise FlexCiliumError("invalid-delegated-receipts")
@@ -4919,12 +5268,12 @@ def evaluate_verify_governance(
                 if type(rec.get("checks")) is not int or rec["checks"] < 32:
                     delegated_failures.append("verify:insufficient-cidr-checks")
 
-    required_mandatory = mandatory_cases_for_cluster(kata_pool_present)
+    required_mandatory = mandatory_cases_for_cluster(effective_kata_pool_present)
     raw_mandatory = evidence.get("mandatoryBaseline", {})
     raw_optional = evidence.get("optionalCapabilities", {})
     if not isinstance(raw_mandatory, dict) or not isinstance(raw_optional, dict):
         raise FlexCiliumError("invalid-governance-case-maps")
-    if not kata_pool_present and "kata-pod-connectivity" in raw_mandatory:
+    if not effective_kata_pool_present and "kata-pod-connectivity" in raw_mandatory:
         raise FlexCiliumError("governance-evidence-unexpected-kata-case")
 
     tcp_rec = (delegated_receipts.get("network-smoke-tcp") or {}).get("receipt")
@@ -4991,9 +5340,19 @@ def evaluate_verify_governance(
             "witnessReachable": witness_reachable,
             "reason": str(raw_case.get("reason", status)),
         }
-        for opt_field in ("delegatedTo", "subResults", "placement", "cidrObservation", "siteControls"):
+        for opt_field in (
+            "delegatedTo",
+            "subResults",
+            "placement",
+            "cidrObservation",
+            "siteControls",
+            "comparisonRuntimeClass",
+        ):
             if isinstance(raw_case.get(opt_field), (str, dict)):
                 case_out[opt_field] = copy.deepcopy(raw_case[opt_field])
+        for opt_list_field in ("detectedKataPools", "detectedKataNodes"):
+            if isinstance(raw_case.get(opt_list_field), list):
+                case_out[opt_list_field] = copy.deepcopy(raw_case[opt_list_field])
 
         # Case-specific typed invariants applied identically to live and imported evidence:
         if case_id == "default-deny-precedence-cidr-ports" and case_out["status"] == "passed":
@@ -5010,6 +5369,13 @@ def evaluate_verify_governance(
             expected_metadata_target=metadata_target,
             expected_cidr_restricted_witness=cidr_restricted_witness,
             expected_cidr_outside_witness=cidr_outside_witness,
+            expected_kata_runtime_class=kata_runtime_class if effective_kata_pool_present else "",
+            expected_kata_runtime_class_uid=(
+                tested_target.get("kataRuntimeClassUID", "") if effective_kata_pool_present else ""
+            ),
+            expected_kata_runtime_handler=(
+                tested_target.get("kataRuntimeHandler", "") if effective_kata_pool_present else ""
+            ),
         )
         if override is not None:
             case_out["status"], case_out["reason"] = override
@@ -5071,7 +5437,7 @@ def evaluate_verify_governance(
         "clusterUID": target["clusterUID"],
         "siteType": site_type,
         "testedTarget": tested_target,
-        "kataPoolPresent": bool(kata_pool_present),
+        "kataPoolPresent": bool(effective_kata_pool_present),
         "delegatedTools": [
             "scripts/sandbox-platform-qualify.py",
             "scripts/native-network-check.py",
@@ -5837,6 +6203,15 @@ def _validate_single_governance_report(report):
     kata_present = report.get("kataPoolPresent", True)
     if type(kata_present) is not bool:
         raise FlexCiliumError("invalid-report-kataPoolPresent")
+    if kata_present:
+        if not valid_dns_subdomain(tested.get("kataRuntimeClassName")):
+            raise FlexCiliumError("report-tested-target-missing:kataRuntimeClassName")
+        if not valid_uid(tested.get("kataRuntimeClassUID")):
+            raise FlexCiliumError("report-tested-target-missing:kataRuntimeClassUID")
+        if not _is_kata_runtime_handler(tested.get("kataRuntimeHandler")):
+            raise FlexCiliumError("report-tested-target-invalid:kataRuntimeHandler")
+    elif any(k in tested for k in ("kataRuntimeClassName", "kataRuntimeClassUID", "kataRuntimeHandler")):
+        raise FlexCiliumError("report-unexpected-kata-runtimeclass")
     report_site_type = report.get("siteType") or tested.get("siteType")
     if report_site_type is not None:
         if report_site_type not in ("azure", "non-azure"):
@@ -5885,6 +6260,9 @@ def _validate_single_governance_report(report):
             case,
             expected_runtime_class=tested["runtimeClassName"],
             expected_site_type=report_site_type,
+            expected_kata_runtime_class=tested.get("kataRuntimeClassName", "") if kata_present else "",
+            expected_kata_runtime_class_uid=tested.get("kataRuntimeClassUID", "") if kata_present else "",
+            expected_kata_runtime_handler=tested.get("kataRuntimeHandler", "") if kata_present else "",
         )
         if inconsistency is not None:
             raise FlexCiliumError(f"mandatory-baseline-case-contradicts-results:{case_id}:{inconsistency[1]}")
@@ -5899,11 +6277,19 @@ def _validate_single_governance_report(report):
     return {
         "clusterUID": cluster_uid,
         "testedTarget": tested,
+        "kataPoolPresent": kata_present,
         "optional": validated_opt,
     }
 
 
-def generate_registration_draft(report, topology_input, pins, *, expected_cluster_uid=""):
+def generate_registration_draft(
+    report,
+    topology_input,
+    pins,
+    *,
+    expected_cluster_uid="",
+    comparison_rc_pins=None,
+):
     """Build a fail-closed platform.json v2 draft binding each pool to tested cluster/RC/SC identities."""
     reports_list = report if isinstance(report, list) else [report]
     if len(reports_list) == 0:
@@ -5956,11 +6342,46 @@ def generate_registration_draft(report, topology_input, pins, *, expected_cluste
 
     referenced_rcs = set()
     referenced_scs = set()
-    for reg in base_registrations.values():
+    base_kata_rc = ""
+    for reg_kind, reg in base_registrations.items():
         if isinstance(reg, dict) and isinstance(reg.get("Capabilities"), dict):
             rc = reg["Capabilities"].get("runtimeClassName")
             if isinstance(rc, str):
                 referenced_rcs.add(rc)
+                if reg_kind == "kata":
+                    base_kata_rc = rc
+
+    extra_comp_rc_pins = comparison_rc_pins if isinstance(comparison_rc_pins, dict) else {}
+
+    def _verify_kata_comparison_pin(matched_report):
+        t = matched_report["testedTarget"]
+        if base_kata_rc:
+            if not matched_report["kataPoolPresent"]:
+                raise FlexCiliumError(f"kata-registration-requires-kata-governance-verification:{base_kata_rc}")
+            if t.get("kataRuntimeClassName") != base_kata_rc:
+                raise FlexCiliumError(f"untested-kata-runtimeclass-identity:{base_kata_rc}")
+            base_kata_pin = raw_rc_pins.get(base_kata_rc)
+            if not isinstance(base_kata_pin, dict):
+                raise FlexCiliumError(f"missing-runtimeclass-pin:{base_kata_rc}")
+            if not _is_kata_runtime_handler(base_kata_pin.get("Handler")):
+                raise FlexCiliumError(f"non-kata-runtimeclass-pin-handler:{base_kata_rc}")
+            if (
+                base_kata_pin.get("UID") != t.get("kataRuntimeClassUID")
+                or base_kata_pin.get("Handler") != t.get("kataRuntimeHandler")
+            ):
+                raise FlexCiliumError(f"untested-kata-runtimeclass-identity:{base_kata_rc}")
+        if matched_report["kataPoolPresent"]:
+            tested_kata_rc = t.get("kataRuntimeClassName", "")
+            for pin_source in (raw_rc_pins, extra_comp_rc_pins):
+                if tested_kata_rc in pin_source:
+                    kata_pin = pin_source[tested_kata_rc]
+                    if not isinstance(kata_pin, dict) or not _is_kata_runtime_handler(kata_pin.get("Handler")):
+                        raise FlexCiliumError(f"non-kata-runtimeclass-pin-handler:{tested_kata_rc}")
+                    if (
+                        kata_pin.get("UID") != t.get("kataRuntimeClassUID")
+                        or kata_pin.get("Handler") != t.get("kataRuntimeHandler")
+                    ):
+                        raise FlexCiliumError(f"untested-kata-runtimeclass-identity:{tested_kata_rc}")
 
     pools_out = {}
     for pool_name in sorted(raw_pools):
@@ -6003,6 +6424,7 @@ def generate_registration_draft(report, topology_input, pins, *, expected_cluste
             matched = reports_by_identity.get(identity_key)
             if matched is None:
                 raise FlexCiliumError(f"untested-pool-or-storage-identity:{pool_name}:{rc_name}:{sc_name}")
+            _verify_kata_comparison_pin(matched)
             pool_reports.append(matched)
 
         revision = pool_spec.get("revision")
@@ -6828,6 +7250,7 @@ def main(argv=None, *, runner=None):
             report_input = reports[0] if len(reports) == 1 else reports
             topology_input = read_json_file(args.topology_file)
             expected_cluster_uid = args.cluster_uid or ""
+            comparison_rc_pins = None
             if args.pins_file:
                 pins = read_json_file(args.pins_file)
             else:
@@ -6841,13 +7264,36 @@ def main(argv=None, *, runner=None):
                 )
                 expected_cluster_uid = target["clusterUID"]
                 rc_names, sc_names = collect_pin_targets(topology_input)
-                pins = fetch_live_pins(target, rc_names, sc_names, active_runner)
+                extra_kata_rcs = sorted({
+                    r["testedTarget"]["kataRuntimeClassName"]
+                    for r in reports
+                    if isinstance(r, dict)
+                    and r.get("kataPoolPresent", True) is True
+                    and isinstance(r.get("testedTarget"), dict)
+                    and valid_dns_subdomain(r["testedTarget"].get("kataRuntimeClassName"))
+                    and r["testedTarget"]["kataRuntimeClassName"] not in rc_names
+                })
+                all_live_pins = fetch_live_pins(
+                    target,
+                    sorted(set(rc_names) | set(extra_kata_rcs)),
+                    sc_names,
+                    active_runner,
+                )
+                pins = {
+                    "runtimeClasses": {k: v for k, v in all_live_pins["runtimeClasses"].items() if k in rc_names},
+                    "storageClasses": all_live_pins["storageClasses"],
+                }
+                if extra_kata_rcs:
+                    comparison_rc_pins = {
+                        k: v for k, v in all_live_pins["runtimeClasses"].items() if k in extra_kata_rcs
+                    }
 
             draft = generate_registration_draft(
                 report_input,
                 topology_input,
                 pins,
                 expected_cluster_uid=expected_cluster_uid,
+                comparison_rc_pins=comparison_rc_pins,
             )
             rendered = json.dumps(draft, indent=2) + "\n"
             if args.output:
