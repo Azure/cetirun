@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/config"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
 	corev1 "k8s.io/api/core/v1"
@@ -623,7 +624,22 @@ func TestCreateOptionsKataLessVsMixedCluster(t *testing.T) {
 					t.Fatalf("standard Agent create failed: %d %s", w.Code, w.Body.String())
 				}
 
-				// ListTeams projects sandboxConfigured accurately.
+				// ListTeams projects sandboxConfigured accurately and excludes incomplete or deleting Teams.
+				incompleteTeam := gatewayTeam("incomplete-team")
+				incompleteTeam.Spec.SandboxRefs = []string{"test-sandbox"}
+				incompleteTeam.Spec.DefaultSandboxRef = "test-sandbox"
+				deletingTeam := gatewayTeam("deleting-team")
+				deletingTeam.Spec = *sandboxTeam.Spec.DeepCopy()
+				deletingTeam.Finalizers = []string{"cetirun.microsoft.com/test-hold"}
+				if err := fc.Create(context.Background(), incompleteTeam); err != nil {
+					t.Fatal(err)
+				}
+				if err := fc.Create(context.Background(), deletingTeam); err != nil {
+					t.Fatal(err)
+				}
+				if err := fc.Delete(context.Background(), deletingTeam); err != nil {
+					t.Fatal(err)
+				}
 				w = httptest.NewRecorder()
 				h.ListTeams(w, httptest.NewRequest(http.MethodGet, "/api/v1/teams", nil))
 				if w.Code != http.StatusOK {
@@ -637,10 +653,65 @@ func TestCreateOptionsKataLessVsMixedCluster(t *testing.T) {
 				for _, s := range summaries {
 					byName[s.Name] = s.SandboxConfigured
 				}
-				if !byName[sandboxTeam.Name] || byName[legacyTeam.Name] {
+				if !byName[sandboxTeam.Name] || byName[legacyTeam.Name] || byName[incompleteTeam.Name] || byName[deletingTeam.Name] {
 					t.Fatalf("unexpected sandboxConfigured summaries: %+v", summaries)
 				}
 			})
+		}
+	})
+
+	t.Run("UpdateInstance preserves auth precedence and allows unchanged non-Sandbox Team edits", func(t *testing.T) {
+		h, _ := creationPolicyHandler(sandboxTeam, policy)
+		h.Config.StandardRuntimeDisabled = true
+		existing := customManagementInstance()
+		existing.Name = "alice-legacy"
+		existing.Spec.Team = ""
+		existing.Spec.SandboxRef = ""
+		fc := newFakeClient(sandboxTeam.DeepCopy(), legacyTeam.DeepCopy(), policy.DeepCopy(), catalogConfigMap("gpt-6", "gpt-6-mini"), existing)
+		h.Kube = kube.NewClient(fc)
+
+		patchReq := func(body string, isAdmin bool) *http.Request {
+			r := managementRequest(http.MethodPatch, body)
+			r.URL.Path = "/api/v1/instances/" + existing.Name
+			r.SetPathValue("name", existing.Name)
+			if isAdmin {
+				claims, _ := auth.ClaimsFromContext(r.Context())
+				claims.IsAdmin = true
+				r = r.WithContext(auth.NewContext(r.Context(), claims))
+			}
+			return r
+		}
+
+		// 1. Echoing unchanged team="" while updating displayName succeeds.
+		current := &api.Agent{}
+		if err := fc.Get(context.Background(), client.ObjectKey{Name: existing.Name}, current); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.UpdateInstanceByName(w, patchReq(`{"uid":"`+string(current.UID)+`","resourceVersion":"`+current.ResourceVersion+`","team":"","displayName":"Renamed"}`, false))
+		if w.Code != http.StatusOK {
+			t.Fatalf("unchanged team edit failed: %d %s", w.Code, w.Body.String())
+		}
+
+		// 2. Non-admin or running Agent Team change returns 403 team_change_not_allowed, not 409.
+		if err := fc.Get(context.Background(), client.ObjectKey{Name: existing.Name}, current); err != nil {
+			t.Fatal(err)
+		}
+		w = httptest.NewRecorder()
+		h.UpdateInstanceByName(w, patchReq(`{"uid":"`+string(current.UID)+`","resourceVersion":"`+current.ResourceVersion+`","team":"legacy-team"}`, false))
+		if w.Code != http.StatusForbidden || errorCode(t, w) != "team_change_not_allowed" {
+			t.Fatalf("expected 403 team_change_not_allowed, got %d %s", w.Code, w.Body.String())
+		}
+
+		// 3. Admin on a suspended Agent changing Team to a non-Sandbox Team returns 409 sandbox_team_required.
+		current.Spec.Suspended = true
+		if err := fc.Update(context.Background(), current); err != nil {
+			t.Fatal(err)
+		}
+		w = httptest.NewRecorder()
+		h.UpdateInstanceByName(w, patchReq(`{"uid":"`+string(current.UID)+`","resourceVersion":"`+current.ResourceVersion+`","team":"legacy-team"}`, true))
+		if w.Code != http.StatusConflict || errorCode(t, w) != "sandbox_team_required" {
+			t.Fatalf("expected 409 sandbox_team_required for suspended admin Team change, got %d %s", w.Code, w.Body.String())
 		}
 	})
 }

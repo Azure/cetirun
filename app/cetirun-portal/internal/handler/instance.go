@@ -1040,9 +1040,12 @@ func (h *InstanceHandler) ListTeams(w http.ResponseWriter, r *http.Request) {
 	for i, t := range teams {
 		sandboxRef := strings.TrimSpace(t.Spec.DefaultSandboxRef)
 		result[i] = TeamSummary{
-			Name:              t.Name,
-			Role:              t.Spec.MemberContext.Role,
-			SandboxConfigured: t.Spec.PolicyConfigured() && sandboxRef != "" && slices.Contains(t.Spec.SandboxRefs, sandboxRef),
+			Name: t.Name,
+			Role: t.Spec.MemberContext.Role,
+			SandboxConfigured: t.DeletionTimestamp.IsZero() &&
+				strings.TrimSpace(t.Spec.AgentPolicyRef) != "" &&
+				sandboxRef != "" &&
+				slices.Contains(t.Spec.SandboxRefs, sandboxRef),
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")

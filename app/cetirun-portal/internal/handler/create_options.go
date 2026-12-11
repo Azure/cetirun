@@ -191,10 +191,6 @@ func (h *InstanceHandler) resolveTeamBinding(w http.ResponseWriter, r *http.Requ
 		writeManagementError(w, err)
 		return "", "", false
 	}
-	if h.sandboxTeamRequired() && sandboxRef == "" {
-		writeError(w, http.StatusConflict, "sandbox_team_required", "Standard Kata execution is not available on this cluster; select a Team configured with a Sandbox")
-		return "", "", false
-	}
 	if team == nil {
 		return "", "", true
 	}
