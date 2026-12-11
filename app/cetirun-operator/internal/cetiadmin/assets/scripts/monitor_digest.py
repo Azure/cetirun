@@ -8,11 +8,11 @@ check reads, with read-only kubectl requests in context cetiadmin, the state tha
 Agent's phase, suspension, maintenance, and conditions; in each Agent namespace and in each other namespace whose
 Pods CetiAdmin may list, the workloads, Pods, PVCs, Services with their ports and endpoints (counted for each port
 tuple), routes, and network policies; the nodes; the cluster-wide Cilium policies; and the delivery destination of
-the monitor. CetiAdmin's own
-Agent and namespace are left out, and so are times, messages, addresses, the names of healthy Pods, and other values
-that change while the state stays the same; an unhealthy Pod keeps its name and UID, and each container's restart
-count stays in. check prints {"result": "unchanged"} only when the digest of that state equals the one that the last
-completed run committed, that run checked less than FULL_RUN_INTERVAL ago, monitor-state.json is still the issue
+the monitor. CetiAdmin's own Agent and namespace are left out, and so are times, messages, addresses, the names of
+clean, healthy Pods, and other values that change while the state stays the same; a Pod that is unhealthy or has
+restarted keeps its name and UID, so does each PVC, and each container's restart count stays in. check prints
+{"result": "unchanged"} only when the digest of that state equals the one that the last completed run committed,
+that run checked less than FULL_RUN_INTERVAL ago and confirmed an earlier one, monitor-state.json is still the issue
 state that it saved, and no Slack report waits for its delivery check. Otherwise it prints
 {"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that checkId. A check first ends
 the pending digest of any earlier check, and a failure is a change without a pending digest, so a run that cannot
@@ -21,9 +21,11 @@ check runs the whole task and cannot commit an earlier run's state.
 commit --check-id, at the end of a run that completed and saved monitor-state.json, reads the state again. Only when
 both the state and the change markers that Kubernetes keeps for the objects behind it (resource versions,
 generations, condition transitions, and the writes to a node that its managedFields records) are still the ones that
-the run's check read does it commit that digest, with the hash of the saved issue state; a change during the run,
-also one that a later change reversed, leaves the next run complete. It never takes the pending digest of another
-check.
+the run's check read does it commit that digest, with the hashes of the saved issue state and of its knownIssues
+keys; a change during the run, also one that a later change reversed, leaves the next run complete. A change can also
+leave no trace at either read, so a commit confirms its state only when the commit before it had the same digest and
+the same knownIssues keys: after one run on a new state or with new issues, the next run is complete too. It never
+takes the pending digest of another check.
 
 Each command prints one JSON object. Nothing reads a Secret or prints command output.
 """
@@ -53,7 +55,7 @@ PENDING = "monitor-digest-pending.json"
 ISSUE_STATE = "monitor-state.json"
 DIGEST_FIELDS = {"version", "instanceUID", "digest", "sections", "checkedAt"}
 PENDING_FIELDS = DIGEST_FIELDS | {"checkId", "marks"}
-COMMITTED_FIELDS = DIGEST_FIELDS | {"assessment"}
+COMMITTED_FIELDS = DIGEST_FIELDS | {"assessment", "issues", "confirmed"}
 MAX_FILE_BYTES = 1 << 20
 KUBECONFIG = "/var/run/cetirun/kubernetes/config"
 REQUEST_TIMEOUT = "15s"
@@ -196,7 +198,9 @@ def read_digest(directory, name, instance_uid, fields):
             or not HEX.fullmatch(value["digest"]) or not isinstance(value["sections"], dict)
             or not all(isinstance(key, str) and isinstance(item, str) for key, item in value["sections"].items())
             or not all(isinstance(value[key], str) and pattern.fullmatch(value[key])
-                       for key, pattern in (("checkId", CHECK_ID), ("assessment", HEX), ("marks", HEX)) if key in fields)):
+                       for key, pattern in (("checkId", CHECK_ID), ("assessment", HEX), ("issues", HEX), ("marks", HEX))
+                       if key in fields)
+            or ("confirmed" in fields and not isinstance(value["confirmed"], bool))):
         raise DigestError("state_conflict")
     try:
         checked = datetime.strptime(value["checkedAt"], TIME_FORMAT).replace(tzinfo=timezone.utc)
@@ -207,9 +211,10 @@ def read_digest(directory, name, instance_uid, fields):
     return {**value, "checkedAt": checked}
 
 
-def assessment_hash(directory):
-    """The SHA-256 of the issue state that the monitor saved, monitor-state.json, or None when it is missing or not
-    a private file of at most MAX_FILE_BYTES."""
+def saved_assessment(directory):
+    """The issue state that the monitor saved, monitor-state.json, from one read: the SHA-256 of the file, and the
+    SHA-256 of the sorted keys of its knownIssues, or None for keys that it does not have. None when the file is
+    missing or not a private file of at most MAX_FILE_BYTES."""
     try:
         descriptor = os.open(directory / ISSUE_STATE, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
@@ -220,7 +225,14 @@ def assessment_hash(directory):
                 or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
             return None
         data = handle.read(MAX_FILE_BYTES + 1)
-    return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
+    if len(data) > MAX_FILE_BYTES:
+        return None
+    try:
+        issues = json.loads(data.decode("utf-8")).get("knownIssues")
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        issues = None
+    keys = hashlib.sha256(json.dumps(sorted(issues)).encode()).hexdigest() if isinstance(issues, dict) else None
+    return hashlib.sha256(data).hexdigest(), keys
 
 
 def pending_delivery(directory):
@@ -382,9 +394,13 @@ def object_line(item):
         healthy = (status.get("phase") == "Running" and ready == "True" and "deletionTimestamp" not in meta
                    and all(entry.get("ready") and "running" in (entry.get("state") or {})
                            for entry in status.get("containerStatuses") or [] if isinstance(entry, dict)))
-        # The monitor keys an issue by the Pod's name, and a same-name replacement is a new identity, so an
-        # unhealthy Pod keeps its name and UID. The replacement of a healthy Pod is churn, not a change.
-        identity = "" if healthy else f" pod={meta.get('name')}/{meta.get('uid')}"
+        clean = healthy and not any(entry.get("restartCount")
+                                    for key in ("initContainerStatuses", "containerStatuses")
+                                    for entry in status.get(key) or [] if isinstance(entry, dict))
+        # The monitor keys an issue by the Pod's name, and a same-name replacement is a new identity, so a Pod that
+        # is unhealthy or has restarted keeps its name and UID: its replacement needs a fresh diagnosis, also with
+        # the same restart count and reason. The replacement of a clean, healthy Pod is churn, not a change.
+        identity = "" if clean else f" pod={meta.get('name')}/{meta.get('uid')}"
         return (f"pod {owner}{identity} phase={status.get('phase') or '-'} ready={ready} "
                 f"reason={status.get('reason') or '-'} terminating={'deletionTimestamp' in meta} "
                 f"{' '.join(sorted(containers))}")
@@ -397,7 +413,9 @@ def object_line(item):
                 f"ports={','.join(ports) or '-'}")
     if kind == "PersistentVolumeClaim":
         requested = ((spec.get("resources") or {}).get("requests") or {}).get("storage", "-")
-        return (f"pvc {name} phase={status.get('phase') or '-'} "
+        # A same-name replacement is a new claim: one that cannot be provisioned looks like one that waits for
+        # its first consumer.
+        return (f"pvc {name} uid={meta.get('uid')} phase={status.get('phase') or '-'} "
                 f"capacity={(status.get('capacity') or {}).get('storage', '-')} requested={requested}")
     if kind == "NetworkPolicy":
         return f"networkpolicy {name} spec={short_hash(spec)}"
@@ -422,7 +440,8 @@ def endpoint_lines(slices):
         for endpoint in item.get("endpoints") or []:
             if isinstance(endpoint, dict):
                 total += 1
-                ready += (endpoint.get("conditions") or {}).get("ready") is True
+                # A readiness that is omitted or null counts as ready, as Kubernetes reads it; only false is not.
+                ready += (endpoint.get("conditions") or {}).get("ready") is not False
         counts[(service, ports)] = (ready, total)
     return [f"endpoints {service} ports={ports} ready={ready} total={total}"
             for (service, ports), (ready, total) in counts.items()]
@@ -589,8 +608,13 @@ def check(config, directory):
                 reasons.append("full_run_due")
             # A skip relies on the issue state that the committing run saved. A later run that saved its own
             # without a commit, for example after a failed check or before an interruption, makes this run complete.
-            if assessment_hash(directory) != committed["assessment"]:
+            saved = saved_assessment(directory)
+            if saved is None or saved[0] != committed["assessment"]:
                 reasons.append("assessment_changed")
+            # One run's diagnosis can miss a change that its two reads did not see: a skip also needs a second
+            # complete run that committed the same state and the same issues.
+            if not committed["confirmed"]:
+                reasons.append("unconfirmed")
         if config["deliver"] == "slack" and pending_delivery(directory):
             reasons.append("pending_delivery")
         if not reasons:
@@ -614,9 +638,10 @@ def commit(config, directory, check_id):
             return {"result": "nothing_to_commit"}
         # A pending digest serves one commit, also one that then declines or fails.
         remove_private(directory, directory_fd, PENDING)
-        assessment = assessment_hash(directory)
-        if assessment is None:
+        saved = saved_assessment(directory)
+        if saved is None or saved[1] is None:
             return {"result": "not_committed", "reasons": ["no_assessment"]}
+        assessment, issues = saved
         # The run assessed the state between its check and this commit. The digest of its check stands for that
         # assessment only when nothing that it covers changed in between: the same state, and the same change markers,
         # so that a change that a later change reversed during the run also leaves the next run complete.
@@ -624,9 +649,15 @@ def commit(config, directory, check_id):
         digest, _ = digest_of(sections)
         if digest != pending["digest"] or marks_digest(marks) != pending["marks"]:
             return {"result": "not_committed", "reasons": ["state_changed_during_run"]}
+        # A change can also leave no trace at either read, such as a cordon that began and ended during the run,
+        # which the run reported. Only a second complete run that commits the same state and the same issues
+        # confirms the first; until then, no tick is skipped.
+        previous = read_digest(directory, COMMITTED, config["uid"], COMMITTED_FIELDS)
+        confirmed = previous is not None and previous["digest"] == digest and previous["issues"] == issues
         record = {key: value for key, value in pending.items() if key not in ("checkId", "marks")}
         write_private_json(directory, directory_fd, COMMITTED, {
-            **record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT), "assessment": assessment})
+            **record, "checkedAt": record["checkedAt"].strftime(TIME_FORMAT), "assessment": assessment,
+            "issues": issues, "confirmed": confirmed})
         return {"result": "committed"}
 
 

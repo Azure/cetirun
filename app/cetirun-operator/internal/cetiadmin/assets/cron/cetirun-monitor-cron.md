@@ -25,14 +25,16 @@ PVCs, Services with their ports and endpoints, routes, and network policies in
 the Agent namespaces and in the other namespaces whose Pods you may list; the
 nodes; the cluster-wide Cilium policies; and the delivery destination of this
 monitor. It leaves out your own Agent and namespace, times, messages,
-addresses, and the names of healthy Pods, but not the name of an unhealthy Pod
-or container restarts. It compares that state with the state that the last
-completed run checked.
+addresses, and the names of clean, healthy Pods, but not the name of a Pod
+that is unhealthy or has restarted, the identity of a PVC, or container
+restarts. It compares that state with the state that the last completed run
+checked.
 
 If it prints exactly `{"result": "unchanged"}`, return exactly `[SILENT]` and
-end the run without the other steps: a run that completed less than 24 hours
-ago checked the same state, `monitor-state.json` is still the issue state that
-it saved, and no Slack report waits for its delivery check. On any other
+end the run without the other steps: two completed runs, the later one less
+than 24 hours ago, checked the same state and saved the same issue keys,
+`monitor-state.json` is still the issue state that the later one saved, and no
+Slack report waits for its delivery check. On any other
 output, an error, or no output, run all steps. A `changed` result has a
 `checkId`; keep it for step 6. Do not change or delete the files of the change
 check, `monitor-digest.json` and `monitor-digest-pending.json`.
@@ -293,9 +295,13 @@ After `monitor-state.json` is saved, run the command of step 0 with
 0. It reads the state again, and only when nothing that it covers changed
 since step 0 does it record that state, with the issue state that you saved,
 as checked by this completed run; otherwise it prints `not_committed`, and the
-next tick runs all steps. Neither result needs an action. Do not run it when step 0 gave no
-`checkId`, when this run stopped early, or when it could not save its state:
-the next tick then runs all steps again.
+next tick runs all steps. A tick is skipped only after two completed runs
+recorded the same state with the same issue keys, so the tick after the first
+run on a new state, or with new or recovered issues, also runs all steps.
+Neither result needs an action. Do not run it when step 0 gave no `checkId`,
+when this run stopped early, when it could not save its state, or when you
+could not judge an object that step 0 covers because a request for it failed,
+was denied, or timed out: the next tick then runs all steps again.
 
 If there are no new issues, repair attempts, or permission gaps, save the fresh
 check time and recovery changes. Unless a confirmed non-delivery or newly

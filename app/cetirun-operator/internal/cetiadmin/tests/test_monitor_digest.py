@@ -255,16 +255,24 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(code, 0)
         return output
 
-    def save_assessment(self, marker):
+    def save_assessment(self, marker, issues=()):
         """Step 6 of a complete run: the monitor saves its issue state, a private file."""
         path = self.state_dir / "monitor-state.json"
-        path.write_text(json.dumps({"version": 1, "lastCheck": marker, "pendingDeliveries": {}, "knownIssues": {}}))
+        path.write_text(json.dumps({"version": 1, "lastCheck": marker, "pendingDeliveries": {},
+                                    "knownIssues": {key: {"firstSeen": WHEN, "lastSeen": marker} for key in issues}}))
         path.chmod(0o600)
 
-    def baseline(self):
-        self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
-        self.save_assessment("baseline")
+    def confirm(self, marker="confirmed", issues=()):
+        """The complete run after a first commit, which finds the same state and the same issues."""
+        self.assertEqual(self.check(), {"reasons": ["unconfirmed"], "result": "changed"})
+        self.save_assessment(marker, issues)
         self.assertEqual(self.commit(), {"result": "committed"})
+
+    def baseline(self, issues=()):
+        self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
+        self.save_assessment("baseline", issues)
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.confirm("baseline confirmed", issues)
         return (self.state_dir / "monitor-digest.json").read_bytes()
 
     def assert_private(self, path):
@@ -272,7 +280,7 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertTrue(stat.S_ISREG(info.st_mode))
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
 
-    def test_first_check_runs_the_task_and_a_commit_lets_the_next_tick_skip(self):
+    def test_first_check_runs_the_task_and_a_confirmed_commit_lets_the_next_tick_skip(self):
         self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
         self.assert_private(self.state_dir / "monitor-digest-pending.json")
         self.assertFalse((self.state_dir / "monitor-digest.json").exists())
@@ -280,6 +288,8 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.commit(), {"result": "committed"})
         self.assert_private(self.state_dir / "monitor-digest.json")
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        # A second complete run that finds the same state and the same issues confirms the first.
+        self.confirm("second")
         self.assertEqual(self.check(), {"result": "unchanged"})
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
         self.assertEqual(self.commit(), {"result": "nothing_to_commit"})
@@ -424,20 +434,22 @@ class MonitorDigestTests(unittest.TestCase):
         slack["monitor"].update(deliver="slack", slackChannel="C0123456789", slackSecretName="slack")
         self.write_config(slack)
         state = self.state_dir / "monitor-state.json"
-        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}},
+                                     "knownIssues": {}}))
         state.chmod(0o600)
         self.assertEqual(self.check(), {"reasons": ["first_check", "pending_delivery"], "result": "changed"})
         self.assertEqual(self.commit(), {"result": "committed"})
-        self.assertEqual(self.check(), {"reasons": ["pending_delivery"], "result": "changed"})
+        self.assertEqual(self.check(), {"reasons": ["unconfirmed", "pending_delivery"], "result": "changed"})
         # The next complete run confirmed the delivery and saved its issue state.
         self.save_assessment("delivered")
-        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+        self.assertEqual(self.check(), {"reasons": ["assessment_changed", "unconfirmed"], "result": "changed"})
         self.assertEqual(self.commit(), {"result": "committed"})
         self.assertEqual(self.check(), {"result": "unchanged"})
         state.chmod(0o644)
         self.assertEqual(self.check(), {"reasons": ["assessment_changed", "pending_delivery"], "result": "changed"})
         # Local delivery has no delivery check to wait for.
-        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}}}))
+        state.write_text(json.dumps({"version": 1, "pendingDeliveries": {"execution-1": {"channel": "C0123456789"}},
+                                     "knownIssues": {}}))
         self.write_config(CONFIG)
         self.assertEqual(self.check(), {"reasons": ["state_changed", "assessment_changed"], "result": "changed",
                                         "sections": ["delivery"]})
@@ -454,6 +466,7 @@ class MonitorDigestTests(unittest.TestCase):
                 self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
                                                 "sections": ["delivery"]})
                 self.assertEqual(self.commit(), {"result": "committed"})
+                self.confirm(f"to {monitor['deliver']}")
                 self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_an_unhealthy_pod_keeps_its_identity(self):
@@ -515,6 +528,75 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.commit(), {"reasons": ["no_assessment"], "result": "not_committed"})
         self.assertFalse((self.state_dir / "monitor-digest.json").exists())
         self.assertFalse((self.state_dir / "monitor-digest-pending.json").exists())
+        # Without its knownIssues, the saved state cannot be compared with the next run's.
+        path = self.state_dir / "monitor-state.json"
+        path.write_text(json.dumps({"version": 1, "lastCheck": "no issues", "pendingDeliveries": {}}))
+        path.chmod(0o600)
+        self.check()
+        self.assertEqual(self.commit(), {"reasons": ["no_assessment"], "result": "not_committed"})
+        self.assertFalse((self.state_dir / "monitor-digest.json").exists())
+
+    def test_a_commit_that_a_second_complete_run_does_not_confirm_lets_no_tick_skip(self):
+        node = "platform/node-a-uid/Node/node-a/Unschedulable"
+        route = "alpha-uid/cetirun-alpha/VirtualService/alpha/RouteDrift"
+        runs = {
+            # Schedulable at both reads, and cordoned for a while during the run, which reported it. The uncordon
+            # removed the managedFields entries of the cordon and of the node controller: no marker moved.
+            "a fault that the run saw only between its reads": ((), (node,)),
+            # A route that stayed broken, which the run did not see as broken while it diagnosed it.
+            "a known fault that the run did not see": ((route,), ()),
+        }
+        for index, (name, (before, during)) in enumerate(runs.items()):
+            with self.subTest(run=name):
+                self.state_dir = self.home / f"cetiadmin-{index}"
+                self.state_dir.mkdir(mode=0o700)
+                self.baseline(before)
+                self.rewrite_checked_at(datetime.now(timezone.utc) - timedelta(hours=25))
+                self.assertEqual(self.check(), {"reasons": ["full_run_due"], "result": "changed"})
+                self.save_assessment("between the reads", during)
+                self.assertEqual(self.commit(), {"result": "committed"})
+                # The next run is complete, and a tick is skipped only after two runs agree again.
+                self.confirm("as it is", before)
+                self.confirm("as it still is", before)
+                self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_a_pod_that_restarted_and_a_pvc_keep_their_identity(self):
+        def alpha(pod_uid="pod-uid", claim_uid="claim-uid", restarts=2):
+            value = cluster()
+            objects = value["objects"]["cetirun-alpha"]
+            # A Ready Pod after OOM restarts, and a claim that waits without capacity.
+            objects[1]["metadata"]["uid"] = pod_uid
+            objects[1]["status"]["containerStatuses"][0].update(
+                restartCount=restarts, lastState={"terminated": {"reason": "OOMKilled", "exitCode": 137}})
+            objects[2]["metadata"]["uid"] = claim_uid
+            objects[2]["status"] = {"phase": "Pending"}
+            return value
+
+        self.write_cluster(alpha())
+        self.baseline()
+        # A replacement with the same restart count and reason restarted in its own life, and a claim that cannot
+        # be provisioned can replace one that waited for its first consumer. A further restart is a change too.
+        for name, value in (("Pod", alpha(pod_uid="replacement-pod-uid")),
+                            ("PVC", alpha(claim_uid="replacement-claim-uid")), ("restart", alpha(restarts=3))):
+            with self.subTest(replaced=name):
+                self.write_cluster(value)
+                self.assertEqual(self.check()["sections"], ["namespace/cetirun-alpha"])
+
+    def test_an_omitted_or_null_endpoint_readiness_counts_as_ready(self):
+        def alpha(**conditions):
+            value = cluster()
+            value["objects"]["cetirun-alpha"][3]["endpoints"][0]["conditions"] = conditions
+            return value
+
+        self.write_cluster(alpha())
+        self.baseline()
+        for conditions in ({"ready": None}, {"ready": True}, {"serving": True}):
+            with self.subTest(conditions=conditions):
+                self.write_cluster(alpha(**conditions))
+                self.assertEqual(self.check(), {"result": "unchanged"})
+        # The only backend, for example of a Service without a selector, stops being ready.
+        self.write_cluster(alpha(ready=False))
+        self.assertEqual(self.check()["sections"], ["namespace/cetirun-alpha"])
 
     def test_endpoints_count_for_each_port_tuple(self):
         def multi(first, second):
@@ -626,6 +708,7 @@ class MonitorDigestTests(unittest.TestCase):
                 self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
                 self.save_assessment("the node as it is")
                 self.assertEqual(self.commit(), {"result": "committed"})
+                self.confirm("the node as it still is")
                 self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_a_node_without_a_record_of_its_writes_has_its_resource_version_as_marker(self):
@@ -653,6 +736,7 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(output["reasons"], ["state_changed"])
         self.assertEqual(output["sections"], ["namespace/cetirun-alpha", "namespaces", "nodes"])
         self.assertEqual(self.commit(), {"result": "committed"})
+        self.confirm()
         self.assertEqual(self.check(), {"result": "unchanged"})
         # The other objects of the namespace were read one resource at a time.
         calls = [json.loads(line) for line in self.calls_path.read_text().splitlines()]
@@ -741,6 +825,7 @@ class MonitorDigestTests(unittest.TestCase):
                 self.assertEqual(self.run_cli("commit", "--state-dir", str(self.state_dir), *extra),
                                  (1, {"code": "invalid_arguments", "result": "error"}))
         self.assertEqual(self.commit(), {"result": "committed"})
+        self.confirm()
         self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_a_busy_state_directory_is_a_change(self):
