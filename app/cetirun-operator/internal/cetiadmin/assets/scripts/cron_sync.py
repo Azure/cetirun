@@ -41,6 +41,9 @@ BINDING_FIELDS = {"version", "instance", "hermesHome", "phase", "jobId", "timezo
 # both models; the next synchronization keeps the one that the job has (settled_models).
 MODELS_FILE = "cron-models.json"
 MODELS_FIELDS = {"version", "jobId", "models"}
+# The paused_reason of a new job until its binding is saved. Only this script sets it, on the job that it creates
+# paused, and so it marks that job when a synchronization stopped before it could save the job's ID.
+CREATE_MARKER = "CetiAdmin binding awaiting readback"
 
 
 class SyncError(Exception):
@@ -171,10 +174,38 @@ def read_binding(path, instance, home):
             or saved["phase"] not in {"creating", "bound"} or not isinstance(saved["timezone"], str)):
         raise SyncError("state_conflict")
     if saved["phase"] == "creating":
-        raise SyncError("create_uncertain")
+        if saved["jobId"] is not None:
+            raise SyncError("state_conflict")
+        return saved
     if not isinstance(saved["jobId"], str) or not JOB_ID.fullmatch(saved["jobId"]):
         raise SyncError("state_conflict")
     return saved
+
+
+def settle_creation(native, path, binding, directory_fd):
+    """Settle a binding that a synchronization saved before it created the job and did not complete: it stopped, or
+    the create failed or returned no usable ID. Startup runs the synchronization before the scheduler, so nothing
+    else wrote the job store since then, and the store tells what happened. Without a job of the name, the create did
+    not happen: the binding goes, and this synchronization starts over. A single job of the name that is still paused
+    with CREATE_MARKER and has no model is the created job: the binding gets its ID. Any other job of the name is a
+    conflict, as it is without a binding, and nothing is created or changed."""
+    jobs = native_call(native.list_jobs, include_disabled=True)
+    if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
+        raise SyncError("native_error")
+    same_name = [job for job in jobs if str(job.get("name", "")).casefold() == JOB_NAME]
+    if not same_name:
+        path.unlink()
+        os.fsync(directory_fd)
+        return None
+    job = same_name[0]
+    job_id = job.get("id")
+    if (len(same_name) != 1 or job.get("name") != JOB_NAME or not isinstance(job_id, str)
+            or not JOB_ID.fullmatch(job_id) or job.get("enabled") is not False or job.get("state") != "paused"
+            or job.get("paused_reason") != CREATE_MARKER or job.get("model")):
+        raise SyncError("job_conflict")
+    binding = {**binding, "phase": "bound", "jobId": job_id}
+    save_binding(path, binding, directory_fd)
+    return binding
 
 
 def read_models(path, job_id):
@@ -328,6 +359,10 @@ def sync(config, home, install, state_dir):
     with state_lock(state_dir) as directory_fd:
         binding = read_binding(path, config["instance"], home)
         native = load_native(install, monitor["timezone"])
+        settled = binding is not None and binding["phase"] == "creating"
+        if settled:
+            binding = settle_creation(native, path, binding, directory_fd)
+            settled = binding is not None
         job = known_job(native, binding["jobId"] if binding else None)
         models = []
         if job is not None:
@@ -361,8 +396,7 @@ def sync(config, home, install, state_dir):
             # resumes. So nothing but the binding stands between the create and the binding.
             initial = {key: value for key, value in desired.items() if key != "model"}
             new_job = native_call(native.create_job, schedule=monitor["schedule"], **initial,
-                                  paused=True, paused_reason="CetiAdmin binding awaiting readback",
-                                  error="create_uncertain")
+                                  paused=True, paused_reason=CREATE_MARKER, error="create_uncertain")
             job_id = new_job.get("id") if isinstance(new_job, dict) else None
             if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
                 raise SyncError("create_uncertain")
@@ -416,7 +450,7 @@ def sync(config, home, install, state_dir):
         managed = [monitor["model"]] if monitor["model"] else []
         if models != managed:
             save_models(models_path, binding["jobId"], managed, directory_fd)
-        result.update(status="created" if created else "updated" if changed else "unchanged",
+        result.update(status="created" if created or settled else "updated" if changed else "unchanged",
                       jobId=binding["jobId"], nextRunAt=next_run.isoformat())
         return result
 

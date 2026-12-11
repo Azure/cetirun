@@ -193,9 +193,32 @@ chart that has the value.
 The operator reads from the AI Gateway if a model reasons
 (`supports_reasoning`). OpenClaw offers reasoning levels, and sends a reasoning
 effort, only for the models that reason. The AI Gateway removes the reasoning
-effort from a request when LiteLLM knows that no deployment that can answer the
-request takes it. This also applies to the requests that a router sends to its
+effort from a request to a deployment when LiteLLM knows that the deployment
+does not reason. This also applies to the requests that a router sends to its
 tiers.
+
+A request or a deployment that allows the effort with `allowed_openai_params`
+keeps it, because LiteLLM then sends it. The Responses API is an exception: for
+an OpenAI model that does not reason, LiteLLM refuses the effort, also when it is
+allowed. The AI Gateway removes it there, unless `drop_params` is set: LiteLLM
+then sends what is allowed. On the Responses API, LiteLLM sends the effort in
+the `reasoning` parameter, so allow `reasoning` there. A deployment that lists
+the levels that it takes in `model_info.reasoning_effort_levels` also keeps an
+effort that these levels take.
+
+The AI Gateway also removes the sampling parameters that LiteLLM refuses while a
+model reasons, such as `temperature: 0`. It judges each request as LiteLLM does.
+It uses the provider that LiteLLM resolves for the request, and the rules of its
+endpoint, Chat Completions or the Responses API. It also uses the effort and the
+parameters that are left after `drop_params` and `additional_drop_params`.
+
+LiteLLM sends an Anthropic Messages API request to an OpenAI deployment through
+another endpoint. The AI Gateway judges the request on that endpoint. A
+deployment that serves the Messages API itself gets the request with its
+sampling parameters. On a native Responses WebSocket, the AI Gateway judges
+each turn, with the defaults that LiteLLM adds from the deployment. For the
+rules, refer to the chart README's
+[The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
 
 A model that reasons under a name that is not in the LiteLLM price table needs
 one more setting. Set `model_info.base_model` on an `azure/` deployment, or
@@ -208,14 +231,34 @@ When the Copilot route of an Agent has the same name, that route must also
 reason. A router reasons only when every model that it sends requests to
 reasons.
 
-A GitHub Copilot model reasons only when the LiteLLM price table says so and it
-is a Claude or GPT model. The Copilot proxy refuses a reasoning effort for the
-other models, such as Gemini and Grok.
+A GitHub Copilot model reasons when GitHub Copilot takes a reasoning effort for
+it. The CetiRun Portal reads the levels that GitHub Copilot takes for each
+model when the owner signs in. A sign-in from an earlier version did not read
+the levels. For such a sign-in, a GitHub Copilot model reasons only when it is
+a Claude or GPT model that reasons by the LiteLLM price table. The owner signs
+in again to get the levels.
+
+The operator also reads the levels that each deployment takes: from LiteLLM for
+a shared model, and from GitHub Copilot for an Agent's Copilot model. A shared
+deployment without its own list of levels takes the levels of its model in the
+LiteLLM price table. Another deployment of the model does not change them.
+OpenClaw then offers only the levels that every model behind a name takes.
+OpenClaw and Hermes use Chat Completions. For a model of the GPT-5 or GPT-6
+series on OpenAI, Azure, or Azure AI Foundry, Chat Completions does not take
+`max`. So `xhigh` is the strongest level that they get for such a model. The AI
+Gateway sends each model a level that the model takes, where it knows the
+levels of the model. It also does this when `drop_params` is set. Where it does
+not know the levels, it removes only a level that LiteLLM refuses for the
+model. This also applies to Hermes and to the tiers of a router.
+For the rules, refer to the chart README's
+[Reasoning effort levels]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#reasoning-effort-levels).
 
 The configuration of an Agent lists the models that reason
-(`aiGateway.reasoningModels` of the agent chart). Hermes does not read this
-value. An agent chart without this value configures OpenClaw as before. An
-Agent gets the value when you upgrade it to a chart that has the value.
+(`aiGateway.reasoningModels` of the agent chart) and their levels
+(`aiGateway.reasoningEfforts`). Hermes sends its default effort only to the
+models that reason. An agent chart without these values configures the Agent
+as before. An Agent gets the values when you upgrade it to a chart that has
+them.
 
 ### When model changes reach Agents
 
@@ -565,6 +608,7 @@ kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
 | Copilot reason `NotAllowedRouteRemovalFailed` or `PolicyCheckUnavailable` | The operator cannot remove a Copilot route that the Agent Policy no longer allows, or it cannot read the models or prices of the AI Gateway | Shared models continue to work. The operator tries again about every 15 seconds. Examine the AI Gateway |
 | `AIGatewayReady` is `False` with the reason `KeySecretLost` | The Secret of the key is lost | Refer to [Virtual keys](#virtual-keys) |
 | `AIGatewayReady` is `False` with the reason `KeyRecordLost` | The AI Gateway no longer has the record for a key that the Agent recorded | Refer to [Recover a missing key record](#recover-a-missing-key-record) |
+| `AIGatewayBudgetAvailable` is `False` with the reason `BudgetExceeded`, and the Portal shows **Budget reached** next to the phase | The key spent its budget for the current period. The Agent can stay `Ready` | Raise the budget, or wait for the reset. Refer to [When the budget runs out](../budgets/#when-the-budget-runs-out) |
 | `AIGatewayModelsLimited` event | The Agent can use more models than its configuration can list | Refer to [Model access](../models/#limits) |
 | The models that you added in the console disappeared after a restart | The salt key changed | Restore the salt key. Refer to the chart README's [Upgrade contract]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#upgrade-contract) |
 

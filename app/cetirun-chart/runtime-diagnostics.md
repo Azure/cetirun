@@ -29,13 +29,16 @@ or provider-side route. Do not broaden model grants before that comparison.
 ## Hermes reasoning parameters
 
 The AI Gateway guard has synthetic coverage for the LiteLLM rules that remove
-sampling parameters from reasoning models. It also has coverage for the removal
-of `reasoning_effort: none` when an Azure deployment refuses that value. It also
-removes the whole reasoning effort (`reasoning_effort`, or the Responses API
-`reasoning` object) when the LiteLLM-supported parameters of every candidate
-deployment lack `reasoning_effort`. A GitHub Copilot route, or a model that
-LiteLLM does not know, counts as a deployment that takes the effort. Otherwise
-the guard leaves effort values to LiteLLM/provider compatibility checks.
+sampling parameters from reasoning models. It also has coverage for the levels
+of reasoning effort: the guard sends each deployment a level that it takes, by
+LiteLLM's levels for the deployment, or, for a GitHub Copilot route, by the
+levels that GitHub takes for the model (`model_info.cetirun_reasoning_efforts`).
+It also removes the whole reasoning effort (`reasoning_effort`, or the
+Responses API `reasoning` object) when the LiteLLM-supported parameters of the
+deployment lack `reasoning_effort`. A GitHub Copilot route without the levels,
+or a model that LiteLLM does not know, counts as a deployment that takes every
+level. Hermes sends its default effort, `medium`, only to the models of
+`aiGateway.reasoningModels` (`model_overrides` with `supports_reasoning`).
 
 ```text
 python3 -B -m unittest scripts.tests.test_ai_gateway_guard -v

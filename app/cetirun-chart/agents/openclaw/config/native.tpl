@@ -138,10 +138,28 @@ Licensed under the MIT License.
 {{- /* A model the Gateway reports as reasoning gets OpenClaw's reasoning
    levels, and OpenClaw sends the level the owner picks as its reasoning
    effort, which by default it does not send to an address such as the
-   Gateway's. The other models offer only the level off. */}}
+   Gateway's. The other models offer only the level off. Where the operator
+   knows the levels the model takes, OpenClaw offers those only: compat lists
+   them, which adds xhigh and max where the model takes them, and each of
+   OpenClaw's base levels the model does not take is left out, off when it
+   takes no none, as it cannot stop reasoning. */}}
 {{- if has .id (dig "reasoningModels" (list) $.Values.aiGateway) }}
 {{- $_ := set $entry "reasoning" true }}
-{{- $_ := set $entry "compat" (dict "supportsReasoningEffort" true) }}
+{{- $compat := dict "supportsReasoningEffort" true }}
+{{- $efforts := dig "reasoningEfforts" (printf "%v" .id) (list) $.Values.aiGateway }}
+{{- if $efforts }}
+{{- $_ := set $compat "supportedReasoningEfforts" $efforts }}
+{{- $levels := dict }}
+{{- range $level, $effort := dict "off" "none" "minimal" "minimal" "low" "low" "medium" "medium" "high" "high" }}
+{{- if not (has $effort $efforts) }}
+{{- $_ := set $levels $level nil }}
+{{- end }}
+{{- end }}
+{{- if $levels }}
+{{- $_ := set $entry "thinkingLevelMap" $levels }}
+{{- end }}
+{{- end }}
+{{- $_ := set $entry "compat" $compat }}
 {{- else }}
 {{- $_ := set $entry "reasoning" false }}
 {{- end }}
