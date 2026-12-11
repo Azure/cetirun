@@ -32,6 +32,8 @@ previous = [json.loads(line) for line in log.read_text().splitlines()] if log.ex
 with log.open("a") as output:
     output.write(json.dumps(args) + "\n")
 if args[:2] == ["buildx", "inspect"]:
+    if os.environ.get("ARTIFACT_BUILDX_INSPECT_EXIT"):
+        sys.exit(int(os.environ["ARTIFACT_BUILDX_INSPECT_EXIT"]))
     print("Driver: " + os.environ.get("ARTIFACT_BUILDX_DRIVER", "docker"))
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     reference = args[3]
@@ -586,6 +588,17 @@ class ReleaseInventoryTests(unittest.TestCase):
             command = next(command for command in builds if self.image(image) in command)
             self.assertIn("--provenance=true", command)
             self.assertIn("--sbom=true", command)
+
+    def test_failed_buildx_driver_query_builds_every_image_without_attestations(self):
+        # The builders read the Buildx driver only to select attestations. When the query fails, each image is
+        # built and pushed without them, as with a driver that cannot attest, instead of stopping the release.
+        self.env.update(ARTIFACT_BUILDX_DRIVER="docker-container", ARTIFACT_BUILDX_INSPECT_EXIT="255")
+        self.run_release("publish-images")
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        self.assertEqual(len(builds), len(IMAGES))
+        self.assertTrue(all("--push" in command for command in builds))
+        self.assertFalse(any("--provenance=true" in command for command in builds))
+        self.assert_coding_builds(builds)
 
     def test_sbom_generator_override_rejects_a_non_attesting_driver(self):
         generator = "registry.example.com/tools/sbom-generator@sha256:" + "a" * 64

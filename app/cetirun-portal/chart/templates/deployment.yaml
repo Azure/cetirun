@@ -2,6 +2,10 @@
 {{- if not (has $cloud (list "AzureCloud" "AzureChinaCloud")) -}}
 {{- fail "cloud must be AzureCloud or AzureChinaCloud" -}}
 {{- end -}}
+{{- $features := .Values.features | default dict -}}
+{{- if and (hasKey $features "standardRuntimeEnabled") (not (kindIs "bool" $features.standardRuntimeEnabled)) -}}
+{{- fail "features.standardRuntimeEnabled must be a boolean" -}}
+{{- end -}}
 {{- if default false ((.Values.features).agentToolsEnabled) }}
 {{- if empty .Values.agentTools.runtimeTypes }}{{ fail "agentTools.runtimeTypes must not be empty when Agent Tools is enabled" }}{{ end }}
 {{- range .Values.agentTools.runtimeTypes }}
@@ -136,6 +140,8 @@ spec:
               value: {{ if hasKey ((.Values.features) | default dict) "maxInstancesPerUser" }}{{ .Values.features.maxInstancesPerUser | quote }}{{ else }}"1"{{ end }}
             - name: ALLOWED_AGENT_TYPES
               value: {{ join "," (default (list "hermes" "openclaw" "custom") ((.Values.features).allowedAgentTypes)) | quote }}
+            - name: FEATURE_STANDARD_RUNTIME_ENABLED
+              value: {{ if hasKey $features "standardRuntimeEnabled" }}{{ $features.standardRuntimeEnabled | quote }}{{ else }}"true"{{ end }}
             - name: SANDBOX_RUNTIME_PROFILES
               value: {{ .Values.sandboxRuntimeProfiles | toJson | quote }}
             {{- if .Values.sandboxRuntimeDefaultsFromController }}
