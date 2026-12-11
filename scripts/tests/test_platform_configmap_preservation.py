@@ -53,6 +53,21 @@ class PlatformConfigMapPreservationTests(_full.DeploymentFixture, unittest.TestC
             portal_drift.execute()
         self.assertEqual(portal_drift.writes, [])
 
+        # If Operator, admission Deployment, and webhooks are gone while bundled Portal survives
+        # with SANDBOX_STORAGE_PLATFORM_CONFIG_MAP_NAME, bootstrap recovery is refused before any write.
+        partial_loss = self.upgrade_fixture(config, config, "surviving-portal-bootstrap")
+        for key in list(partial_loss.objects):
+            kind, ns, obj_name = key
+            if kind in ("validatingwebhookconfiguration", "mutatingwebhookconfiguration"):
+                del partial_loss.objects[key]
+                partial_loss.live.pop(key, None)
+            elif kind == "deployment" and obj_name in ("cetirun-operator", "cetirun-sandbox-admission"):
+                del partial_loss.objects[key]
+                partial_loss.live.pop(key, None)
+        with self.assertRaisesRegex(ValueError, "bootstrap recovery when Operator or admission is missing"):
+            partial_loss.execute()
+        self.assertEqual(partial_loss.writes, [])
+
     def test_preflight_preserves_k8s_137_and_istio_initcontainers_checks(self):
         config = self.guarded_config(native=True)
 
@@ -70,16 +85,18 @@ class PlatformConfigMapPreservationTests(_full.DeploymentFixture, unittest.TestC
             old_k8s.preflight()
         self.assertEqual(old_k8s.writes, [])
 
-        # 2. Managed Istio CNIChaining DaemonSet is rejected.
+        # 2. Managed Istio CNIChaining DaemonSet (including AKS addon name) is rejected.
         for ns in (config["istio"]["controlPlaneNamespace"], "kube-system"):
-            with self.subTest(cni_daemonset_namespace=ns):
-                cni_ds = self.deployment(config, "istio-cni-ds-" + ns)
-                cni_ds.objects[("daemonset", ns, "istio-cni-node")] = {"name": "istio-cni-node", "uid": "cni-ds-uid"}
-                with self.assertRaisesRegex(ValueError, "proxyRedirectionMechanism: InitContainers"):
-                    cni_ds.preflight()
-                self.assertEqual(cni_ds.writes, [])
+            for ds_name in ("azure-service-mesh-istio-cni-addon-node", "istio-cni-node"):
+                with self.subTest(cni_daemonset_namespace=ns, ds_name=ds_name):
+                    cni_ds = self.deployment(config, f"istio-cni-ds-{ns}-{ds_name}")
+                    cni_ds.objects[("daemonset", ns, ds_name)] = {"name": ds_name, "uid": "cni-ds-uid"}
+                    with self.assertRaisesRegex(ValueError, "proxyRedirectionMechanism: InitContainers"):
+                        cni_ds.preflight()
+                    self.assertEqual(cni_ds.writes, [])
 
-        # 3. Managed Istio sidecar-injector ConfigMap with pilot.cni.enabled=true is rejected, while false passes.
+        # 3. Target revision injector ConfigMap: pilot.cni.enabled=true is rejected; missing or omitted mode fails closed;
+        # stale unrevisioned istio-sidecar-injector does not veto a valid InitContainers revision.
         control_ns = config["istio"]["controlPlaneNamespace"]
         cm_name = f"istio-sidecar-injector-{config['istio']['revision']}"
         cni_cm = self.deployment(config, "istio-cni-cm")
@@ -91,12 +108,27 @@ class PlatformConfigMapPreservationTests(_full.DeploymentFixture, unittest.TestC
             cni_cm.preflight()
         self.assertEqual(cni_cm.writes, [])
 
-        init_cm = self.deployment(config, "istio-initcontainers-cm")
-        init_cm.objects[("configmap", control_ns, cm_name)] = {
+        missing_cm = self.deployment(config, "istio-missing-injector-cm")
+        missing_cm.sidecar_injector = None
+        with self.assertRaisesRegex(ValueError, "sidecar injector ConfigMap .* is missing"):
+            missing_cm.preflight()
+        self.assertEqual(missing_cm.writes, [])
+
+        omitted_flag_cm = self.deployment(config, "istio-omitted-flag-cm")
+        omitted_flag_cm.objects[("configmap", control_ns, cm_name)] = {
             "metadata": {"name": cm_name},
-            "data": {"values": json.dumps({"pilot": {"cni": {"enabled": False}}})},
+            "data": {"values": json.dumps({"pilot": {}})},
         }
-        init_cm.preflight()
+        with self.assertRaisesRegex(ValueError, "does not declare CNI redirection disabled"):
+            omitted_flag_cm.preflight()
+        self.assertEqual(omitted_flag_cm.writes, [])
+
+        stale_unrevisioned = self.deployment(config, "istio-stale-unrevisioned-cm")
+        stale_unrevisioned.objects[("configmap", control_ns, "istio-sidecar-injector")] = {
+            "metadata": {"name": "istio-sidecar-injector"},
+            "data": {"values": json.dumps({"pilot": {"cni": {"enabled": True}}})},
+        }
+        stale_unrevisioned.preflight()
 
 
 @unittest.skipUnless(shutil.which("helm"), "Helm is required for complete published-chart rendering")

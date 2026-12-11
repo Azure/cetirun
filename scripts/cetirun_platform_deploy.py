@@ -2336,6 +2336,9 @@ class Deployment:
         new_portal = self.rendered_control("cetirun-portal", "portal")
         old_portal = self.current_control("cetirun-portal", "portal", (*coordination, *sandbox_storage)) if new_portal is not None else None
         if old_portal:
+            if not self.enforced and any(old_portal["env"][field] for field in (*coordination, *sandbox_storage)):
+                raise ValueError("Preserve existing Portal coordination and Sandbox storage protection; "
+                                 "bootstrap recovery when Operator or admission is missing needs a separate approved procedure")
             for field in coordination:
                 if old_portal["env"][field] and old_portal["env"][field] != new_portal["env"].get(field, ""):
                     raise ValueError(f"Preserve existing Portal coordination protection field {field}")
@@ -2965,28 +2968,46 @@ class Deployment:
                 raise ValueError("External Istio requires the existing OAuth2 mesh provider")
 
     def check_istio_redirection(self):
-        """Require managed Istio InitContainers traffic redirection; reject CNIChaining."""
+        """Require managed Istio InitContainers traffic redirection; reject CNIChaining or unknown mode."""
         c = self.config
         control_ns = c["istio"]["controlPlaneNamespace"]
         revision = c["istio"]["revision"]
+        cni_daemonsets = (
+            "azure-service-mesh-istio-cni-addon-node",
+            f"azure-service-mesh-istio-cni-addon-node-{revision}",
+            f"istio-cni-node-{revision}",
+            "istio-cni-node",
+        )
         for ns in dict.fromkeys((control_ns, "kube-system")):
-            for ds_name in ("istio-cni-node", f"istio-cni-node-{revision}"):
+            for ds_name in dict.fromkeys(cni_daemonsets):
                 if self.resource("daemonset", ds_name, ns):
                     raise ValueError("Managed Istio must use proxyRedirectionMechanism: InitContainers; "
                                      f"CNIChaining DaemonSet {ns}/{ds_name} is not supported")
-        for cm_name in (f"istio-sidecar-injector-{revision}", "istio-sidecar-injector"):
-            raw = self.kubectl("get", "configmap", cm_name, "--namespace", control_ns, "--ignore-not-found", "-o", "json")
-            if not raw.strip():
-                continue
+        cm_name = f"istio-sidecar-injector-{revision}" if revision else "istio-sidecar-injector"
+        raw = self.kubectl("get", "configmap", cm_name, "--namespace", control_ns, "--ignore-not-found", "-o", "json")
+        if not raw.strip():
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} is missing")
+        try:
             document = json.loads(raw)
             values_raw = (document.get("data") or {}).get("values", "")
-            if not values_raw:
-                continue
-            injector_values = json.loads(values_raw)
-            if (get_value(injector_values, "pilot.cni.enabled") is True
-                    or get_value(injector_values, "istio_cni.enabled") is True):
-                raise ValueError("Managed Istio must use proxyRedirectionMechanism: InitContainers; "
-                                 f"CNIChaining is enabled in {control_ns}/{cm_name}")
+            injector_values = json.loads(values_raw) if isinstance(values_raw, str) and values_raw.strip() else None
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} has invalid values JSON") from error
+        if not isinstance(injector_values, dict):
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} omits values")
+        pilot_cni = get_value(injector_values, "pilot.cni.enabled")
+        istio_cni = get_value(injector_values, "istio_cni.enabled")
+        if pilot_cni is True or istio_cni is True:
+            raise ValueError("Managed Istio must use proxyRedirectionMechanism: InitContainers; "
+                             f"CNIChaining is enabled in {control_ns}/{cm_name}")
+        if (not (pilot_cni is None or pilot_cni is False)
+                or not (istio_cni is None or istio_cni is False)
+                or (pilot_cni is None and istio_cni is None)):
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"{control_ns}/{cm_name} does not declare CNI redirection disabled")
 
     def retained_tls_values(self):
         """Carry only the chart-owned TLS material into a reset-values upgrade."""
