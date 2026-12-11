@@ -6,17 +6,21 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	sandboxadmission "github.com/Azure/CetiRun/app/cetirun-operator/internal/admission"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -301,5 +305,418 @@ func TestContainerSandboxIngressMTLSRequiresApproval(t *testing.T) {
 				t.Fatal("unapproved mTLS created container compute:", err)
 			}
 		})
+	}
+}
+
+func flexPoolRuntimeClassForTest(pool string) *nodev1.RuntimeClass {
+	return &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: pool},
+		Handler:    "runc",
+		Scheduling: &nodev1.Scheduling{
+			NodeSelector: map[string]string{"node-restriction.kubernetes.io/cetirun-pool": pool},
+			Tolerations: []corev1.Toleration{{
+				Key:      "cetirun.microsoft.com/flex",
+				Operator: corev1.TolerationOpEqual,
+				Value:    pool,
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+}
+
+func flexNodeForTest(name, pool string) *corev1.Node {
+	// Flex nodes have no VMSS labels and leave spec.providerID empty.
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"node-restriction.kubernetes.io/cetirun-pool": pool},
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    "cetirun.microsoft.com/flex",
+				Value:  pool,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
+		},
+	}
+}
+
+func withFlexMultiPoolRuntime(t *testing.T, pool string) func(*AgentReconciler, client.Client) {
+	t.Helper()
+	return func(r *AgentReconciler, kube client.Client) {
+		ctx := context.Background()
+		var boxes api.SandboxList
+		if err := kube.List(ctx, &boxes); err != nil || len(boxes.Items) != 1 {
+			t.Fatal("Flex multi-pool fixture requires one Sandbox:", err)
+		}
+		var teams api.TeamList
+		if err := kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+			t.Fatal("Flex multi-pool fixture requires one Team:", err)
+		}
+		teamName := teams.Items[0].Name
+		// Clear Team skills so empty-only Flex pool starts with SkillsModeEmpty.
+		teams.Items[0].Spec.Skills = nil
+		teams.Items[0].Spec.SkillStorage = nil
+		if err := kube.Update(ctx, &teams.Items[0]); err != nil {
+			t.Fatal(err)
+		}
+
+		rcA, rcB := flexPoolRuntimeClassForTest("flex-site-a"), flexPoolRuntimeClassForTest("flex-site-b")
+		scA := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a"}, Provisioner: "nfs.csi.k8s.io"}
+		scB := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b"}, Provisioner: "nfs.csi.k8s.io"}
+		for _, obj := range []client.Object{
+			rcA, rcB, scA, scB,
+			flexNodeForTest("vm-flex-a", "flex-site-a"),
+			flexNodeForTest("vm-flex-b", "flex-site-b"),
+		} {
+			if err := kube.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		box := &boxes.Items[0]
+		box.Spec.Type = api.SandboxContainer
+		box.Spec.Pool = pool
+		box.Spec.Storage.Home.StorageClassName = "nfs-site-a"
+		if pool == "flex-site-b" {
+			box.Spec.Storage.Home.StorageClassName = "nfs-site-b"
+		}
+		if err := kube.Update(ctx, box); err != nil {
+			t.Fatal(err)
+		}
+
+		skillsOff := false
+		updateContainerPlatformForTest(t, r, kube, func(document *SandboxPlatformConfiguration) {
+			baseReg := document.Registrations[api.SandboxKata]
+			basePlatform := document.Platforms[api.SandboxKata]
+			basePlatform.Adapter = sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "cilium-1.20.5", Available: true}
+
+			makeReg := func(rcName string) sandbox.Registration {
+				reg := baseReg
+				reg.Capabilities.RuntimeClassName = rcName
+				reg.Capabilities.PerContainerResourceLimits = true
+				reg.Capabilities.RequirePerContainerResourceLimits = true
+				reg.Capabilities.SkillsStorage = &skillsOff
+				return reg
+			}
+			platA := basePlatform
+			platA.Topology.Revision = "flex-site-a-topo"
+			platB := basePlatform
+			platB.Topology.Revision = "flex-site-b-topo"
+
+			document.Version = "v2"
+			// Flex-only cluster: empty top-level registrations and platforms; only named pools exist.
+			document.Registrations = map[api.SandboxType]sandbox.Registration{}
+			document.Platforms = map[api.SandboxType]sandboxpolicy.Platform{}
+			document.RuntimeClasses = map[string]SandboxRuntimePrerequisite{
+				rcA.Name: {UID: rcA.UID, Handler: rcA.Handler},
+				rcB.Name: {UID: rcB.UID, Handler: rcB.Handler},
+			}
+			document.StorageClasses = map[string]SandboxStoragePrerequisite{
+				scA.Name: {UID: scA.UID, Provisioner: scA.Provisioner},
+				scB.Name: {UID: scB.UID, Provisioner: scB.Provisioner},
+			}
+			document.Pools = map[string]SandboxPoolConfiguration{
+				"flex-site-a": {
+					Type:                      api.SandboxContainer,
+					Registration:              makeReg(rcA.Name),
+					Platform:                  platA,
+					AllowedHomeStorageClasses: []string{scA.Name},
+					AllowedTeams:              []string{teamName},
+				},
+				"flex-site-b": {
+					Type:                      api.SandboxContainer,
+					Registration:              makeReg(rcB.Name),
+					Platform:                  platB,
+					AllowedHomeStorageClasses: []string{scB.Name},
+					AllowedTeams:              []string{"other-team"},
+				},
+			}
+		})
+	}
+}
+
+func TestFlexMultiPoolContainerReconciliationAndIsolation(t *testing.T) {
+	for _, kind := range []string{"openclaw", "hermes"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, kind, true, true,
+				withFlexMultiPoolRuntime(t, "flex-site-a"), withReconciledCoordination(t))
+			ctx := context.Background()
+
+			// Verify Sandbox prerequisite assessment accepts valid pool-A Sandbox and rejects wrong-site StorageClass.
+			boxKey := types.NamespacedName{Name: f.current(t).Spec.SandboxRef}
+			box := &api.Sandbox{}
+			if err := f.kube.Get(ctx, boxKey, box); err != nil {
+				t.Fatal(err)
+			}
+			cond, _, err := assessSandboxPrerequisites(ctx, f.kube, box, f.r.SandboxPreparation.Configuration, 0, nil, true)
+			if err != nil || cond.Status != metav1.ConditionTrue {
+				t.Fatalf("valid Flex pool-A Sandbox not Ready: cond=%+v err=%v", cond, err)
+			}
+
+			wrongSCBox := box.DeepCopy()
+			wrongSCBox.Name, wrongSCBox.ResourceVersion, wrongSCBox.UID = "flex-wrong-sc", "", "wrong-sc-uid"
+			wrongSCBox.Spec.Storage.Home.StorageClassName = "nfs-site-b"
+			cond, _, err = assessSandboxPrerequisites(ctx, f.kube, wrongSCBox, f.r.SandboxPreparation.Configuration, 0, nil, true)
+			if err != nil || cond.Status != metav1.ConditionFalse || cond.Reason != "UnapprovedStorage" {
+				t.Fatalf("wrong-site StorageClass was not refused: cond=%+v err=%v", cond, err)
+			}
+
+			// Verify AgentPolicy assessment accepts policy on a Flex-only cluster with only named pools.
+			var teams api.TeamList
+			if err := f.kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+				t.Fatal(err)
+			}
+			policyReconciler := &AgentPolicyReconciler{
+				Client: f.kube, APIReader: f.kube, NativeExecution: true, Source: f.r.SandboxPreparation.Configuration,
+			}
+			policy := &api.AgentPolicy{}
+			if err := f.kube.Get(ctx, types.NamespacedName{Name: teams.Items[0].Spec.AgentPolicyRef}, policy); err != nil {
+				t.Fatal(err)
+			}
+			cond, _, err = policyReconciler.assess(ctx, f.kube, policy)
+			if err != nil || cond.Status != metav1.ConditionTrue {
+				t.Fatalf("AgentPolicy not accepted on pool-only cluster: cond=%+v err=%v", cond, err)
+			}
+
+			// Verify rendered StatefulSet carries exact pool-A RuntimeClass, NodeRestriction selector, Equal toleration, and empty skills.
+			expected := reconciledExpectationForTest(t, f)
+			pvcCount := 0
+			for _, src := range expected.Sources {
+				if src.Kind == "PersistentVolumeClaim" {
+					pvcCount++
+					if src.Name != expected.Home.Name {
+						t.Fatalf("empty-only Flex pool mounted unexpected non-HOME PVC %q", src.Name)
+					}
+				}
+			}
+			if pvcCount != 1 {
+				t.Fatalf("expected exactly 1 PVC (HOME only), got %d", pvcCount)
+			}
+			var foundStatefulSet bool
+			for _, workload := range expected.Workloads {
+				if workload.Kind != "StatefulSet" {
+					continue
+				}
+				foundStatefulSet = true
+				spec := workload.Template.Spec
+				if ptr.Deref(spec.RuntimeClassName, "") != "flex-site-a" {
+					t.Fatalf("RuntimeClassName = %q, want flex-site-a", ptr.Deref(spec.RuntimeClassName, ""))
+				}
+				if spec.NodeSelector["node-restriction.kubernetes.io/cetirun-pool"] != "flex-site-a" {
+					t.Fatalf("NodeSelector = %+v, want node-restriction pool-a label", spec.NodeSelector)
+				}
+				matchedTol := false
+				for _, tol := range spec.Tolerations {
+					if tol.Key == "cetirun.microsoft.com/flex" && tol.Operator == corev1.TolerationOpEqual &&
+						tol.Value == "flex-site-a" && tol.Effect == corev1.TaintEffectNoSchedule {
+						matchedTol = true
+					}
+				}
+				if !matchedTol {
+					t.Fatalf("Tolerations missing pool-a Equal toleration: %+v", spec.Tolerations)
+				}
+				// Verify final Pod admission accepts pool-A Pod and rejects cross-pool substitution.
+				podHandler, err := sandboxadmission.NewPodHandler(f.kube, sandboxadmission.PodConfig{
+					StateNamespace:            f.r.OperatorNamespace,
+					CoordinationConfigMapName: f.r.SandboxNativeCoordination.Identity.Name,
+					CoordinationConfigMapUID:  string(f.r.SandboxNativeCoordination.Identity.UID),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pod := reconciledPodForTest(t, f, workload)
+				if resp := podHandler.Validate(ctx, reconciledPodRequest(t, pod)); !resp.Allowed {
+					t.Fatalf("valid pool-A Pod denied: %+v", resp.Result)
+				}
+				crossPool := pod.DeepCopy()
+				crossPool.Spec.RuntimeClassName = ptr.To("flex-site-b")
+				if resp := podHandler.Validate(ctx, reconciledPodRequest(t, crossPool)); resp.Allowed {
+					t.Fatal("cross-pool RuntimeClass substitution was admitted")
+				}
+			}
+			if !foundStatefulSet {
+				t.Fatal("expected StatefulSet workload in Flex pool reconciliation")
+			}
+			_ = reconciledNetworkPolicyForTest(t, f)
+		})
+	}
+}
+
+func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testing.T) {
+	ctx := context.Background()
+	// Add a skills-capable pool sharing the same HOME StorageClass, configure a skills catalog,
+	// and approve distinct Entra ServiceAccounts on each pool so we also verify that rejecting
+	// the empty-only pool happens before bootstrap persists a dedicated ServiceAccount.
+	skillsOn := true
+	withSkillsPublicationOnPool := func(r *AgentReconciler, kube client.Client) {
+		var teams api.TeamList
+		if err := kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+			t.Fatal(err)
+		}
+		team := &teams.Items[0]
+		var agents api.AgentList
+		if err := kube.List(ctx, &agents); err != nil || len(agents.Items) != 1 {
+			t.Fatal(err)
+		}
+		agent := &agents.Items[0]
+		identityApproval := func(saName string) sandboxpolicy.ApprovedIdentity {
+			return sandboxpolicy.ApprovedIdentity{
+				AgentUID:           agent.UID,
+				Namespace:          instanceNamespace(agent.Name),
+				ServiceAccountName: saName,
+				Revision:           "id-rev",
+				Entra: &sandboxpolicy.EntraIdentity{
+					ClientID: "00000000-0000-0000-0000-000000000001",
+					TenantID: "00000000-0000-0000-0000-000000000002",
+				},
+			}
+		}
+		updateContainerPlatformForTest(t, r, kube, func(document *SandboxPlatformConfiguration) {
+			emptyPool := document.Pools["flex-site-a"]
+			emptyPool.Registration.Capabilities.EntraID = true
+			emptyPool.Platform.KubernetesAudience = "https://kubernetes.default.svc"
+			emptyPool.Platform.Identities = []sandboxpolicy.ApprovedIdentity{identityApproval("flex-empty-sa")}
+			document.Pools["flex-site-a"] = emptyPool
+
+			skillsPool := emptyPool
+			skillsPool.Registration.Capabilities.SkillsStorage = &skillsOn
+			skillsPool.Platform.Identities = []sandboxpolicy.ApprovedIdentity{identityApproval("flex-skills-sa")}
+			document.Pools["flex-skills-a"] = skillsPool
+		})
+		rawCatalog, err := json.Marshal(map[string]any{
+			"version": "v1",
+			"teams": map[string]any{team.Name: map[string]any{
+				"teamUID":  team.UID,
+				"revision": "published-v1",
+				"source": map[string]any{
+					"resourceGroup": "skills-example", "storageAccount": "publishedskills",
+					"containerName": "skills-v1", "storageClassName": "azureblob-nfs-premium", "storageSize": "1Gi",
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "skills-catalog", Namespace: r.OperatorNamespace},
+			Data:       map[string]string{SandboxSkillsCatalogKey: string(rawCatalog)},
+		}
+		if err := kube.Create(ctx, catalog); err != nil {
+			t.Fatal(err)
+		}
+		r.SandboxPreparation.bootstrap.SkillsCatalogConfigMapName = catalog.Name
+		r.SandboxPreparation.Prerequisites.(*KubernetesSandboxPrerequisites).SkillsCatalogConfigMapName = catalog.Name
+
+		var boxes api.SandboxList
+		if err := kube.List(ctx, &boxes); err != nil || len(boxes.Items) != 1 {
+			t.Fatal(err)
+		}
+		boxes.Items[0].Spec.Pool = "flex-skills-a"
+		if err := kube.Update(ctx, &boxes.Items[0]); err != nil {
+			t.Fatal(err)
+		}
+		team.Spec.SkillStorage = &api.SkillStorageSpec{
+			ResourceGroup: "skills-example", StorageAccount: "publishedskills", ContainerName: "skills-v1",
+		}
+		if err := kube.Update(ctx, team); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, "openclaw", true, true,
+		withFlexMultiPoolRuntime(t, "flex-site-a"), withSkillsPublicationOnPool, withReconciledCoordination(t))
+
+	_, receiptBefore, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || receiptBefore.Skills == nil {
+		t.Fatalf("expected retained skills publication receipt, got receipt=%+v err=%v", receiptBefore, err)
+	}
+	skillsClaimBefore := &corev1.PersistentVolumeClaim{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Namespace: receiptBefore.Namespace, Name: receiptBefore.Objects[5].Name}, skillsClaimBefore); err != nil {
+		t.Fatal(err)
+	}
+	skillsPVBefore := &corev1.PersistentVolume{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: receiptBefore.Objects[6].Name}, skillsPVBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear Team skillStorage, enable EntraID so resume requests a dedicated ServiceAccount for
+	// the first time, and move the Sandbox to the empty-only pool with the same HOME StorageClass.
+	var teams api.TeamList
+	if err := f.kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
+		t.Fatal(err)
+	}
+	team := &teams.Items[0]
+	policy := &api.AgentPolicy{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: team.Spec.AgentPolicyRef}, policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.Spec.EntraID.Enabled = true
+	if err := f.kube.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	team.Spec.SkillStorage = nil
+	if err := f.kube.Update(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	box := &api.Sandbox{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: f.current(t).Spec.SandboxRef}, box); err != nil {
+		t.Fatal(err)
+	}
+	box.Spec.Pool = "flex-site-a"
+	if err := f.kube.Update(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate resume from suspension (workload quiesced at 0 replicas) so ServiceAccount
+	// upgrade would succeed if empty-only placement were not rejected first.
+	workload := f.workload(t)
+	workload.Spec.Replicas = ptr.To(int32(0))
+	if err := f.kube.Update(ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Status.ObservedGeneration = workload.Generation
+	workload.Status.Replicas, workload.Status.ReadyReplicas, workload.Status.CurrentReplicas, workload.Status.UpdatedReplicas = 0, 0, 0, 0
+	if err := f.kube.Status().Update(ctx, workload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both bootstrap and preparation must reject incompatible empty-only placement without discarding
+	// retained storage or persisting the empty-only pool's ServiceAccount name into the receipt.
+	if err := f.r.bootstrapReconciledSandbox(ctx, f.current(t)); !errors.Is(err, w.ErrStorageTransitionRequired) {
+		t.Fatalf("bootstrapReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
+	}
+	if _, err := f.r.prepareReconciledSandbox(ctx, f.current(t), nil, map[string]any{}); !errors.Is(err, w.ErrStorageTransitionRequired) {
+		t.Fatalf("prepareReconciledSandbox err = %v, want ErrStorageTransitionRequired", err)
+	}
+
+	// Retained receipt (including nil ServiceAccount), skills PVC, and skills PV must remain untouched.
+	_, receiptAfter, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || receiptAfter.ServiceAccount != nil || !equality.Semantic.DeepEqual(receiptBefore, receiptAfter) {
+		t.Fatalf("retained skills receipt changed or lost: before=%+v after=%+v err=%v", receiptBefore, receiptAfter, err)
+	}
+	skillsClaimAfter := &corev1.PersistentVolumeClaim{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Namespace: receiptBefore.Namespace, Name: receiptBefore.Objects[5].Name}, skillsClaimAfter); err != nil || skillsClaimAfter.UID != skillsClaimBefore.UID {
+		t.Fatalf("retained skills PVC changed or lost: err=%v", err)
+	}
+	skillsPVAfter := &corev1.PersistentVolume{}
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: receiptBefore.Objects[6].Name}, skillsPVAfter); err != nil || skillsPVAfter.UID != skillsPVBefore.UID {
+		t.Fatalf("retained skills PV changed or lost: err=%v", err)
+	}
+
+	// Moving back to the skills-capable pool succeeds and records flex-skills-sa without immutable-name failure.
+	if err := f.kube.Get(ctx, client.ObjectKey{Name: box.Name}, box); err != nil {
+		t.Fatal(err)
+	}
+	box.Spec.Pool = "flex-skills-a"
+	if err := f.kube.Update(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.r.bootstrapReconciledSandbox(ctx, f.current(t)); err != nil {
+		t.Fatalf("moving back to skills-capable pool failed: %v", err)
+	}
+	_, receiptRecovered, err := f.r.readSandboxBootstrap(ctx, f.current(t))
+	if err != nil || receiptRecovered.ServiceAccount == nil || receiptRecovered.ServiceAccount.Name != "flex-skills-sa" {
+		t.Fatalf("expected flex-skills-sa after moving back, got receipt=%+v err=%v", receiptRecovered, err)
 	}
 }

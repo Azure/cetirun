@@ -281,8 +281,11 @@ router. OpenClaw Agents then offer no reasoning levels for the router. The
 AI Gateway removes reasoning settings from the requests that the router sends
 to a shared model that does not reason.
 
-This list is only a hint. The router is registered and granted as usual. Refer
-to [Reasoning](../models/#reasoning).
+This list is only a hint. The router is registered and granted as usual. For a
+`copilot/<ID>` tier, the list follows the LiteLLM price table. The Team does
+not know the levels that GitHub Copilot takes for the models of an Agent. The
+status of each Agent tells whether the Agent can set a reasoning effort for the
+router. Refer to [Reasoning](../models/#reasoning).
 
 A router is not registered while any of these conditions is true:
 

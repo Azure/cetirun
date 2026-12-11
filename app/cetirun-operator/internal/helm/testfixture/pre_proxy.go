@@ -176,6 +176,7 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
 		}
 		delete(gateway, "visionModels")
 		delete(gateway, "reasoningModels")
+		delete(gateway, "reasoningEfforts")
 	}
 	assets := map[string]*[]byte{"values.schema.json": &chrt.Schema}
 	for _, files := range [][]*chart.File{chrt.Files, chrt.Templates} {
@@ -194,10 +195,28 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
 		{`{{- /* A model the Gateway reports as reasoning gets OpenClaw's reasoning
    levels, and OpenClaw sends the level the owner picks as its reasoning
    effort, which by default it does not send to an address such as the
-   Gateway's. The other models offer only the level off. */}}
+   Gateway's. The other models offer only the level off. Where the operator
+   knows the levels the model takes, OpenClaw offers those only: compat lists
+   them, which adds xhigh and max where the model takes them, and each of
+   OpenClaw's base levels the model does not take is left out, off when it
+   takes no none, as it cannot stop reasoning. */}}
 {{- if has .id (dig "reasoningModels" (list) $.Values.aiGateway) }}
 {{- $_ := set $entry "reasoning" true }}
-{{- $_ := set $entry "compat" (dict "supportsReasoningEffort" true) }}
+{{- $compat := dict "supportsReasoningEffort" true }}
+{{- $efforts := dig "reasoningEfforts" (printf "%v" .id) (list) $.Values.aiGateway }}
+{{- if $efforts }}
+{{- $_ := set $compat "supportedReasoningEfforts" $efforts }}
+{{- $levels := dict }}
+{{- range $level, $effort := dict "off" "none" "minimal" "minimal" "low" "low" "medium" "medium" "high" "high" }}
+{{- if not (has $effort $efforts) }}
+{{- $_ := set $levels $level nil }}
+{{- end }}
+{{- end }}
+{{- if $levels }}
+{{- $_ := set $entry "thinkingLevelMap" $levels }}
+{{- end }}
+{{- end }}
+{{- $_ := set $entry "compat" $compat }}
 {{- else }}
 {{- $_ := set $entry "reasoning" false }}
 {{- end }}
@@ -701,6 +720,20 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
                     "default": [],
                     "maxItems": 256,
                     "items": {"type": "string", "minLength": 1, "maxLength": 256}
+                },
+`, ""},
+			{`                "reasoningEfforts": {
+                    "type": "object",
+                    "description": "Reasoning efforts that each model of reasoningModels takes, by its id, where they are known",
+                    "default": {},
+                    "maxProperties": 256,
+                    "propertyNames": {"minLength": 1, "maxLength": 256},
+                    "additionalProperties": {
+                        "type": "array",
+                        "maxItems": 7,
+                        "uniqueItems": true,
+                        "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}
+                    }
                 },
 `, ""},
 			{`"executionHeld": {"type": "boolean"},

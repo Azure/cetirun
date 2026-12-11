@@ -50,6 +50,53 @@ class NativeCronSyncTests(unittest.TestCase):
             self.assertTrue(jobs[0]["enabled"])
             self.assertEqual(jobs[0]["skills"], ["cetiadmin"])
 
+    def test_a_create_that_did_not_finish_is_settled_at_the_next_start(self):
+        # The two ways a create can stop after its binding was saved, made with the native API: Hermes saved the
+        # job paused with the creation marker, or no job. Each next start ends with one job, the one that exists.
+        with tempfile.TemporaryDirectory(prefix="cetiadmin-native-cron-") as directory:
+            root = Path(directory)
+            home = root / "home/.hermes"
+            home.mkdir(parents=True, mode=0o700)
+            path = root / "monitor.json"
+            path.write_text(json.dumps({
+                "instance": {"name": "example", "namespace": "cetirun-example", "uid": "synthetic-agent"},
+                "monitor": {"enabled": True, "schedule": "every 30m", "timezone": "UTC", "deliver": "local"},
+            }))
+            env = {
+                "PATH": os.defpath, "HOME": str(home.parent), "HERMES_HOME": str(home), "HERMES_TIMEZONE": "UTC",
+                "HERMES_INSTALL_DIR": INSTALL, "PYTHONPATH": INSTALL, "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            binding = home / "cetiadmin/cron-binding.json"
+
+            def sync():
+                result = subprocess.run([PYTHON, "-B", str(SCRIPT), "--config", str(path)],
+                                        env=env, cwd=root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                return json.loads(result.stdout)
+
+            def native(call):
+                subprocess.run([PYTHON, "-B", "-c", "from cron import jobs; jobs." + call],
+                               env=env, cwd=root, capture_output=True, text=True, timeout=30, check=True)
+
+            def unbind():
+                binding.write_text(json.dumps({**json.loads(binding.read_text()), "phase": "creating", "jobId": None}))
+
+            first = sync()["jobId"]
+            # Hermes saved the job paused with the marker, and the binding did not get its ID.
+            native(f"pause_job({first!r}, reason='CetiAdmin binding awaiting readback')")
+            unbind()
+            result = sync()
+            self.assertEqual((result["status"], result["jobId"]), ("created", first))
+            # The create stopped before Hermes saved a job.
+            native(f"remove_job({first!r})")
+            unbind()
+            result = sync()
+            self.assertEqual(result["status"], "created")
+            jobs = json.loads((home / "cron/jobs.json").read_text())["jobs"]
+            self.assertEqual([job["id"] for job in jobs], [result["jobId"]])
+            self.assertTrue(jobs[0]["enabled"])
+            self.assertEqual(json.loads(binding.read_text())["jobId"], result["jobId"])
+
 
 if __name__ == "__main__":
     unittest.main()

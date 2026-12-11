@@ -226,3 +226,73 @@ func TestStorageOptionsFromConfigurationUsesAvailableRuntimeModes(t *testing.T) 
 		t.Fatalf("unavailable runtime was included: %+v", options.HomeAccessModes)
 	}
 }
+
+func TestKubernetesSourceStorageOptionsNamedPools(t *testing.T) {
+	skillsOff := false
+	flexCaps := func(rc string) sandbox.Capabilities {
+		return sandbox.Capabilities{
+			Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: rc, Revision: "rev",
+			HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+			ReadOnlyRootFilesystem: true,
+			HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod, corev1.ReadWriteOnce},
+			IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+			Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+			GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+			AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
+		}
+	}
+	flexPlatform := sandboxpolicy.Platform{
+		Adapter: sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "cilium-1.20.5", Available: true},
+		Topology: sandboxpolicy.Topology{
+			Revision: "topo", ManagedPeersComplete: true,
+			PodCIDRs: []string{"10.83.0.0/16"}, ServiceCIDRs: []string{"10.84.0.0/16"},
+			NodeCIDRs: []string{"10.81.0.0/16"}, ManagementCIDRs: []string{"10.90.0.0/24"},
+			MetadataCIDRs: []string{"169.254.169.254/32"}, DNSResolverIPs: []string{"10.84.0.10"},
+			DNS:     []sandboxpolicy.Peer{{Name: "dns", Namespace: "kube-system", UID: "dns-uid", IPs: []string{"10.84.0.10"}}},
+			Gateway: []sandboxpolicy.Destination{{Peer: sandboxpolicy.Peer{Name: "gw", Namespace: "ns", UID: "gw-uid", IPs: []string{"10.84.1.10"}}, Ports: []api.AgentPolicyPort{{Port: 4000, Protocol: corev1.ProtocolTCP}}}},
+			Ingress: []sandboxpolicy.Destination{{Peer: sandboxpolicy.Peer{Name: "ing", Namespace: "ns", UID: "ing-uid", IPs: []string{"10.84.1.20"}}, Ports: []api.AgentPolicyPort{{Port: 8080, Protocol: corev1.ProtocolTCP}}}},
+		},
+	}
+	doc := Configuration{
+		Version: "v2", Registrations: map[api.SandboxType]sandbox.Registration{}, Platforms: map[api.SandboxType]sandboxpolicy.Platform{},
+		RuntimeClasses: map[string]RuntimePrerequisite{
+			"flex-a": {UID: "rc-a", Handler: "runc"},
+			"flex-b": {UID: "rc-b", Handler: "runc"},
+		},
+		StorageClasses: map[string]StoragePrerequisite{
+			"nfs-a":       {UID: "sc-a", Provisioner: "nfs.csi.k8s.io"},
+			"nfs-missing": {UID: "sc-missing", Provisioner: "nfs.csi.k8s.io"},
+		},
+		Pools: map[string]PoolConfiguration{
+			"flex-a": {
+				Type:                      api.SandboxContainer,
+				Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps("flex-a")},
+				Platform:                  flexPlatform,
+				AllowedHomeStorageClasses: []string{"nfs-a", "nfs-missing"},
+				AllowedTeams:              []string{"team-a"},
+			},
+			"flex-b": {
+				Type:                      api.SandboxContainer,
+				Registration:              sandbox.Registration{Available: false, Capabilities: flexCaps("flex-b")},
+				Platform:                  flexPlatform,
+				AllowedHomeStorageClasses: []string{"nfs-a"},
+			},
+		},
+	}
+	source, _ := storageOptionsSource(t, doc,
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-a", UID: "sc-a", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"},
+	)
+	options, err := source.StorageOptions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options.Pools) != 1 {
+		t.Fatalf("available pools = %+v, want only flex-a", options.Pools)
+	}
+	pool := options.Pools[0]
+	if pool.Name != "flex-a" || pool.Type != api.SandboxContainer || pool.SkillsStorage ||
+		!slices.Equal(pool.AllowedHomeStorageClasses, []string{"nfs-a"}) ||
+		!slices.Equal(pool.AllowedTeams, []string{"team-a"}) {
+		t.Fatalf("unexpected pool storage option: %+v", pool)
+	}
+}

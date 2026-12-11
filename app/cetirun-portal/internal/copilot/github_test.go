@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -176,6 +177,59 @@ func TestAPIBaseAcceptsOnlyCopilotHosts(t *testing.T) {
 	} {
 		if got := client.apiBase(advertised); got != want {
 			t.Errorf("apiBase(%q) = %q, want %q", advertised, got, want)
+		}
+	}
+}
+
+func TestParseModelsReadsReasoningEfforts(t *testing.T) {
+	// The capabilities that GitHub Copilot's model list gives: the levels a
+	// model takes, or no reasoning_effort for a model that takes none, such as
+	// claude-haiku-4.5 (measured on a test installation, 2026-12).
+	models, err := ParseModels([]byte(`{"data":[
+	  {"id":"claude-sonnet-5.5","capabilities":{"type":"chat","supports":{"reasoning_effort":["low","medium","high","xhigh","max"],"streaming":true}}},
+	  {"id":"grok-4.7","capabilities":{"type":"chat","supports":{"reasoning_effort":["xhigh","low","medium","high","ultra","low"]}}},
+	  {"id":"claude-haiku-4.5","capabilities":{"type":"chat","supports":{"max_thinking_budget":32000,"streaming":true}}},
+	  {"id":"no-supports","capabilities":{"type":"chat"}},
+	  {"id":"other-form","capabilities":{"type":"chat","supports":{"reasoning_effort":true}}},
+	  {"id":"null-form","capabilities":{"type":"chat","supports":{"reasoning_effort":null}}},
+	  {"id":"empty-list","capabilities":{"type":"chat","supports":{"reasoning_effort":[]}}},
+	  {"id":"supports-not-an-object","capabilities":{"type":"chat","supports":["reasoning_effort"]}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]*[]string{
+		"claude-sonnet-5.5": {"low", "medium", "high", "xhigh", "max"},
+		// CetiRun's order, without duplicates or levels it does not know.
+		"grok-4.7":         {"low", "medium", "high", "xhigh"},
+		"claude-haiku-4.5": {},
+		"empty-list":       {},
+		// Not known: the model stays, without the levels.
+		"no-supports": nil, "other-form": nil, "null-form": nil, "supports-not-an-object": nil,
+	}
+	if len(models) != len(want) {
+		t.Fatalf("models = %+v", models)
+	}
+	for _, model := range models {
+		expected, found := want[model.ID]
+		if !found {
+			t.Fatalf("unexpected model %q", model.ID)
+		}
+		if (expected == nil) != (model.ReasoningEfforts == nil) ||
+			(expected != nil && !slices.Equal(*expected, *model.ReasoningEfforts)) {
+			t.Errorf("%s: reasoning efforts = %v, want %v", model.ID, model.ReasoningEfforts, expected)
+		}
+	}
+	// The annotation keeps the difference: [] for a model that takes none, no
+	// field for a model whose levels are not known.
+	raw, err := json.Marshal(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{`"id":"claude-haiku-4.5","reasoningEfforts":[]`, `"id":"no-supports"}`,
+		`"id":"grok-4.7","reasoningEfforts":["low","medium","high","xhigh"]`} {
+		if !strings.Contains(string(raw), part) {
+			t.Errorf("annotation %s does not contain %s", raw, part)
 		}
 	}
 }

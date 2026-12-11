@@ -371,6 +371,19 @@
                     "maxItems": 256,
                     "items": {"type": "string", "minLength": 1, "maxLength": 256}
                 },
+                "reasoningEfforts": {
+                    "type": "object",
+                    "description": "Reasoning efforts that each model of reasoningModels takes, by its id, where they are known",
+                    "default": {},
+                    "maxProperties": 256,
+                    "propertyNames": {"minLength": 1, "maxLength": 256},
+                    "additionalProperties": {
+                        "type": "array",
+                        "maxItems": 7,
+                        "uniqueItems": true,
+                        "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}
+                    }
+                },
                 "hermes": {
                     "type": "object",
                     "description": "Hermes on the Gateway",

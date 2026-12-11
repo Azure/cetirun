@@ -120,8 +120,10 @@ cetiadmin:
   sharedSkills:
     enabled: false
   monitor:
-    enabled: false
-    schedule: every 30m
+    enabled: true
+    # Each run reads about one million input tokens, also when nothing changed: every 6h is 4 runs a day. Choose the
+    # schedule, the model, and model.initialMonthlyBudgetUSD together.
+    schedule: every 6h
     timezone: UTC
     deliver: local
     slackChannel: ""

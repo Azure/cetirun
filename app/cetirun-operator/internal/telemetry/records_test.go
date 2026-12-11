@@ -474,3 +474,31 @@ func TestRecorderWritesAChangeOfTheAccessOrTheBudget(t *testing.T) {
 		t.Fatalf("records = %v, want %v", got, want)
 	}
 }
+
+func TestSandboxRecordIncludesPoolWhenSet(t *testing.T) {
+	created := metav1.NewTime(time.Date(2026, 12, 8, 1, 2, 3, 0, time.UTC))
+	base := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "flex-box", UID: types.UID("box-uid"), Generation: 2, CreationTimestamp: created},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-site-a"},
+		Status: api.SandboxConfigurationStatus{Conditions: []metav1.Condition{
+			{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 2},
+		}},
+	}
+	encoded, err := json.Marshal(SandboxRecordOf(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"name":"flex-box","uid":"box-uid","type":"container","pool":"flex-site-a","generation":2,"ready":"True","created":"2026-12-08T01:02:03Z"}`
+	if string(encoded) != want {
+		t.Fatalf("record = %s\nwant     %s", encoded, want)
+	}
+	noPool := base.DeepCopy()
+	noPool.Spec.Pool = ""
+	encoded, err = json.Marshal(SandboxRecordOf(noPool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"pool"`) {
+		t.Fatalf("empty pool should be omitted from JSON: %s", encoded)
+	}
+}

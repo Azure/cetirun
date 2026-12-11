@@ -65,6 +65,9 @@ func validateSandboxSpec(spec api.SandboxSpec) string {
 	if spec.Type != api.SandboxKata && spec.Type != api.SandboxGVisor && spec.Type != api.SandboxContainer {
 		return "type must be kata, gvisor or container"
 	}
+	if spec.Pool != "" && len(validation.IsDNS1123Label(spec.Pool)) != 0 {
+		return "pool must be a DNS-1123 label"
+	}
 	for _, container := range []struct {
 		name      string
 		resources api.SandboxContainerResources
@@ -199,7 +202,8 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	req := SandboxUpsertRequest{SandboxSpec: api.SandboxSpec{Type: api.SandboxKata}}
-	if !decodeConfigurationRequest(w, r, &req) {
+	poolProvided, ok := decodeSandboxUpdateRequest(w, r, &req)
+	if !ok {
 		return
 	}
 	auditTarget(r, "", req.UID)
@@ -216,7 +220,16 @@ func (h *AdminSandboxHandler) UpdateSandbox(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusPreconditionRequired, "version_required", "uid and resourceVersion from the current Sandbox are required")
 		return
 	}
-	box, changes, err := h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
+	var (
+		box     *api.Sandbox
+		changes kube.SpecChanges
+		err     error
+	)
+	if poolProvided {
+		box, changes, err = h.Kube.UpdateSandboxSpecChanges(r.Context(), name, req.SandboxSpec, version)
+	} else {
+		box, changes, err = h.Kube.UpdateSandboxSpecPreservingPool(r.Context(), name, req.SandboxSpec, version)
+	}
 	auditSpecChanges(r, changes)
 	if err != nil {
 		// A confirmed coordinated update took effect, also when the release of
@@ -271,4 +284,42 @@ func decodeConfigurationRequest(w http.ResponseWriter, r *http.Request, value an
 		return false
 	}
 	return true
+}
+
+// decodeSandboxUpdateRequest decodes a Sandbox PUT payload while distinguishing
+// an omitted "pool" key from an explicit value, so clients unaware of spec.pool
+// do not silently clear a named Sandbox's pool during an unrelated edit.
+func decodeSandboxUpdateRequest(w http.ResponseWriter, r *http.Request, value *SandboxUpsertRequest) (bool, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Invalid configuration JSON: "+err.Error())
+		return false, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Invalid configuration JSON: "+err.Error())
+		return false, false
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Provide exactly one JSON object")
+		return false, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Invalid configuration JSON: "+err.Error())
+		return false, false
+	}
+	var present bool
+	for key, rawPool := range fields {
+		if !strings.EqualFold(key, "pool") {
+			continue
+		}
+		present = true
+		if strings.TrimSpace(string(rawPool)) == "null" {
+			writeError(w, http.StatusBadRequest, "invalid_sandbox", "pool must be a DNS-1123 label or empty string")
+			return false, false
+		}
+	}
+	return present, true
 }

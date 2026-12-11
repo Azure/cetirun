@@ -81,7 +81,12 @@ An error answer shows that the request failed, even when the Pods behind it are
 Ready: report the destination, the status, and the start of the body, for
 example a 503 that an AI Gateway route returns with the AI Gateway's own body.
 To check an endpoint of an ordinary target, use an authorized `kubectl exec` to
-its loopback address. Check exec permission with
+its loopback address. Exec only into the Agent that you diagnose or repair; do
+not run commands in another Agent to compare. Do not send a model request from
+an Agent, for example with `hermes chat` or to the AI Gateway: it adds a
+conversation to the owner's history and spends the Agent's budget. Judge the
+model path from the Agent's `AIGatewayReady` condition, `status.aiGateway`, and
+bounded logs instead. Check exec permission with
 `kubectl --context cetiadmin auth can-i create pods --subresource=exec -n <namespace>`.
 The form `create pods/exec` asks about a Pod named `exec`, so it always says no.
 
@@ -92,7 +97,14 @@ already approved scope and satisfy the linked playbook's preconditions:
 
 - Health checks, bounded current and previous logs, and security posture reads.
 - A normal restart of an eligible ordinary Pod on a healthy source after
-  diagnosis, with 60 seconds of Running and Ready verification.
+  diagnosis, with 60 seconds of Running and Ready verification. A Pod is
+  eligible only when the failure branch of the diagnosis allows a restart, as
+  for CrashLoopBackOff and OOMKilled. Do not restart for a network, DNS, or
+  route failure, or another cause outside the Pod: a new Pod has the same
+  cause. A retained restart through `spec.restartRequestID` also upgrades the
+  Helm release, and the Pod of the chart's pre-upgrade hook needs the same
+  network: the upgrade fails while the cause lasts, and the Agent shows a failed
+  install as well.
 - Allowed native-auth rotation through the supplied helper, followed by a
   coordinated restart. This never rotates model or provider keys.
 - Cleanup of explicitly identified disposable temporary files.
@@ -128,13 +140,17 @@ inside the granted targets; output filtering does not remove that trust.
    command exiting, or a Pod merely existing is not completion.
 5. Record the operation with `actor=cetiadmin`. Distinguish confirmed success,
    failure, skipped work, dry runs, and unknown results. On Forbidden, conflict,
-   or unknown write results, stop automatic retries and subsequent batches.
+   or unknown write results, stop automatic retries and subsequent batches. An
+   admission denial is Forbidden. Running the same write again, also with
+   `--debug` or other output flags, is a retry: read the denial and the current
+   state of the target instead.
 
 Do not delete Agent CRs, namespaces, PVCs, PVs, release history, or arbitrary
 Secrets. Do not force-delete Pods, strip finalizers, modify RBAC or admission,
 relax NetworkPolicy, or push to registries. Do not use `helm uninstall` as
-repair. Create instances through Agent CRs; execute Helm writes only after the
-documented maintenance handoff for that exact release.
+repair. Create instances through Agent CRs. The only Helm write of CetiAdmin is
+the repair of a pending revision inside the documented maintenance handoff for
+that exact release.
 
 Never expose tokens, complete Secrets, private endpoints, user conversations,
 or complete diagnostic logs in chat, Events, or Slack. Do not change Gateway

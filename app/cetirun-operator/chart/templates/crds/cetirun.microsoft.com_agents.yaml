@@ -585,12 +585,26 @@ spec:
                             reasoning:
                               description: |-
                                 Reasoning reports that the Agent can set a reasoning effort for the
-                                model: the Gateway's price table says that the entry the route is
-                                billed as reasons, and the Agent's GitHub Copilot proxy passes a
-                                reasoning effort on for the model, which it does for Claude and GPT
-                                models only. The Agent is configured to set a reasoning effort for Name
-                                only when every model behind Name reasons.
+                                model: GitHub Copilot takes one of ReasoningEfforts for it. For a
+                                model list read before CetiRun read the efforts, it reports that the
+                                Gateway's price table says that the entry the route is billed as
+                                reasons, and the Agent's GitHub Copilot proxy passes a reasoning effort
+                                on for the model, which it then does for Claude and GPT models only.
+                                The Agent is configured to set a reasoning effort for Name only when
+                                every model behind Name reasons.
                               type: boolean
+                            reasoningEfforts:
+                              description: |-
+                                ReasoningEfforts are the reasoning efforts the Agent can set for the
+                                model, in the order of ReasoningEffortLevels: those GitHub Copilot
+                                takes for it, by the model list the owner's sign-in read, that the
+                                Agent's GitHub Copilot proxy passes on. The Gateway sends the model one
+                                of these for any other. Absent when the model takes none, or when the
+                                sign-in did not read them.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
                             shared:
                               description: |-
                                 Shared reports that Name is a shared model's name: the Gateway serves

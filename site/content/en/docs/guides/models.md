@@ -132,12 +132,33 @@ default level is `medium`. The operator reads from the AI Gateway which models
 reason. For the rules, platform administrators refer to
 [Reasoning](../../operations/ai-gateway/#reasoning).
 
+Many models take only some levels. Where the operator knows the levels of a
+model, OpenClaw offers only those:
+
+- A model that cannot stop reasoning has no level `off`.
+- A model that takes `xhigh` or `max` also has these levels.
+
 For the other models, OpenClaw offers only the level `off`, and it sends no
 reasoning effort. A model that reasons then uses its default effort. For
 example, this occurs for a router when one of its tier models does not reason.
 
-Hermes sends its own reasoning effort to each model. The AI Gateway removes the
-effort from a request when no deployment that can answer the request reasons.
+Hermes sends its default effort, `medium`, only to the models that reason. An
+effort that the owner sets in Hermes is sent to every model.
+
+The AI Gateway sends each model a level that the model takes, where it knows
+the levels of the model:
+
+- A level that the model takes stays as it is.
+- Another level becomes the next stronger level of the model, or its strongest
+  level.
+- `off` becomes the weakest level of a model that always reasons. A model
+  without an effort reasons at its default effort, which usually costs more.
+- A model that does not reason gets no effort.
+
+For a GitHub Copilot model, CetiRun reads the levels that GitHub Copilot takes
+when the owner signs in to GitHub Copilot. For a sign-in from an earlier
+version of CetiRun, OpenClaw offers no reasoning levels for the Gemini and Grok
+models of GitHub Copilot. To get the levels, sign in to GitHub Copilot again.
 
 ### Spend and budget
 

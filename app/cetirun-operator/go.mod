@@ -1,6 +1,6 @@
 module github.com/Azure/CetiRun/app/cetirun-operator
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Azure/CetiRun/app/internal v0.0.0
@@ -19,8 +19,8 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	go.yaml.in/yaml/v2 v2.4.5
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	gomodules.xyz/jsonpatch/v2 v2.5.0

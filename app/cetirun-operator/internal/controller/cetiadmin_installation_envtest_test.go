@@ -854,6 +854,10 @@ func (h *cetiAdminInstallationHelm) CurrentRelease(_ context.Context, namespace,
 	return nil, driver.ErrReleaseNotFound
 }
 
+func (h *cetiAdminInstallationHelm) MaintenanceHistoryRoom(context.Context, string, string) error {
+	return nil
+}
+
 func newCetiAdminInstallationAPI(t *testing.T, enabled bool) *cetiAdminInstallationAPI {
 	t.Helper()
 	assets := os.Getenv("KUBEBUILDER_ASSETS")

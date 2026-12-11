@@ -295,6 +295,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if allowed, result, err := r.reconcileMigration(ctx, instance, false); !allowed {
 			return result, err
 		}
+		if err := r.retireHelmMaintenance(ctx, instance); err != nil {
+			return ctrl.Result{}, err
+		}
 		recorded, readErr := r.recordedReconciledSandbox(ctx, instance)
 		if readErr == nil && recorded {
 			return r.handleDelete(ctx, instance)
@@ -1064,6 +1067,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		r.applyCopilotChartValues(helmValues, instance, prepared)
 		r.applyAIGatewayVisionModels(helmValues, instance, prepared)
 		r.applyAIGatewayReasoningModels(helmValues, instance, prepared)
+		r.applyAIGatewayReasoningEfforts(helmValues, instance, prepared)
 		{
 			secret := &corev1.Secret{}
 			if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: instance.Spec.GatewayTokenSecretRef}, secret); err != nil {

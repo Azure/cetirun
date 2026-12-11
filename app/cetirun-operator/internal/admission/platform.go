@@ -19,6 +19,7 @@ import (
 type nativePolicyGrantCheck struct {
 	policy *api.AgentPolicy
 	kind   api.SandboxType
+	pool   string
 }
 
 // Snapshot state belongs to one request. Cleanup and unrelated legacy requests
@@ -41,24 +42,24 @@ func (h *Handler) withPlatformSnapshot(ctx context.Context, request admission.Re
 	return response
 }
 
-func (h *Handler) platformRegistrations(ctx context.Context) (map[api.SandboxType]sandbox.Registration, error) {
+func (h *Handler) platformRegistry(ctx context.Context) (sandbox.Registry, error) {
 	if h.platformSource == nil {
-		return h.registrations, ctx.Err()
+		return sandbox.Registry{Types: h.registrations, Pools: h.pools}, ctx.Err()
 	}
 	if h.platformSnapshot == nil {
 		snapshot, err := h.platformSource.Snapshot(ctx)
 		if err != nil {
-			return nil, err
+			return sandbox.Registry{}, err
 		}
 		if err := sandboxplatform.CheckFreshness(snapshot.ObservedAt, time.Now(), 0); err != nil {
-			return nil, err
+			return sandbox.Registry{}, err
 		}
 		h.platformSnapshot = &snapshot
 	}
-	return h.platformSnapshot.Registrations, ctx.Err()
+	return h.platformSnapshot.Registry(), ctx.Err()
 }
 
-func (h *Handler) checkTeamExecutionProfiles(ctx context.Context, spec api.TeamSpec, resources sandbox.Resources, registrations map[api.SandboxType]sandbox.Registration) error {
+func (h *Handler) checkTeamExecutionProfiles(ctx context.Context, spec api.TeamSpec, resources sandbox.Resources, registry sandbox.Registry) error {
 	for _, name := range spec.SandboxRefs {
 		box := resources.Sandboxes[name]
 		if box == nil {
@@ -68,18 +69,22 @@ func (h *Handler) checkTeamExecutionProfiles(ctx context.Context, spec api.TeamS
 		if len(errs) != 0 {
 			return errs.ToAggregate()
 		}
-		if err := sandbox.CheckExecutionProfile(registrations[selected.Type].Capabilities, h.config.NativeExecution); err != nil {
+		lookup := registry.Lookup(selected.Type, selected.Pool)
+		if !lookup.Found || lookup.TypeMismatch {
+			return fmt.Errorf("referenced Sandbox %q runtime or pool is not registered", name)
+		}
+		if err := sandbox.CheckExecutionProfile(lookup.Registration.Capabilities, h.config.NativeExecution); err != nil {
 			return err
 		}
-		if err := h.checkNativePolicyBinding(ctx, selected.Type, resources.AgentPolicies[spec.AgentPolicyRef],
-			registrations[selected.Type].Capabilities); err != nil {
+		if err := h.checkNativePolicyBinding(ctx, selected.Type, selected.Pool, resources.AgentPolicies[spec.AgentPolicyRef],
+			lookup.Registration.Capabilities); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (h *Handler) checkNativePolicyBinding(ctx context.Context, kind api.SandboxType, policy *api.AgentPolicy, capabilities sandbox.Capabilities) error {
+func (h *Handler) checkNativePolicyBinding(ctx context.Context, kind api.SandboxType, pool string, policy *api.AgentPolicy, capabilities sandbox.Capabilities) error {
 	if capabilities.Profile != sandbox.ProfileNativeSingleStart {
 		return nil
 	}
@@ -96,7 +101,7 @@ func (h *Handler) checkNativePolicyBinding(ctx context.Context, kind api.Sandbox
 	if h.platformSnapshot == nil {
 		return fmt.Errorf("%w: native policy controls require a current platform topology and approvals", sandboxpolicy.ErrUnavailable)
 	}
-	platform, ok := h.platformSnapshot.Platforms[kind]
+	platform, ok := h.platformSnapshot.PlatformFor(kind, pool)
 	if !ok {
 		return fmt.Errorf("%w: the selected native network platform is missing", sandboxpolicy.ErrUnavailable)
 	}
@@ -104,7 +109,7 @@ func (h *Handler) checkNativePolicyBinding(ctx context.Context, kind api.Sandbox
 		return err
 	}
 	if policy.Spec.KubernetesAccess != nil {
-		h.nativeGrantChecks = append(h.nativeGrantChecks, nativePolicyGrantCheck{policy: policy.DeepCopy(), kind: kind})
+		h.nativeGrantChecks = append(h.nativeGrantChecks, nativePolicyGrantCheck{policy: policy.DeepCopy(), kind: kind, pool: pool})
 	}
 	return ctx.Err()
 }
@@ -129,7 +134,11 @@ func (h *Handler) verifyPlatformSnapshot(ctx context.Context) error {
 		return fmt.Errorf("%w: Sandbox admission platform changed during validation", sandboxplatform.ErrSourceChanged)
 	}
 	for _, check := range h.nativeGrantChecks {
-		if err := sandboxpolicy.VerifyPolicyGrants(ctx, h.reader, check.policy, current.Platforms[check.kind].Grants); err != nil {
+		platform, ok := current.PlatformFor(check.kind, check.pool)
+		if !ok {
+			return fmt.Errorf("%w: the selected native network platform is missing", sandboxpolicy.ErrUnavailable)
+		}
+		if err := sandboxpolicy.VerifyPolicyGrants(ctx, h.reader, check.policy, platform.Grants); err != nil {
 			return err
 		}
 	}

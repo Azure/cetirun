@@ -270,12 +270,26 @@ func (c *Client) UpdateSandboxSpec(ctx context.Context, name string, spec api.Sa
 // UpdateSandboxSpecChanges is UpdateSandboxSpec, and also returns what the
 // update changes, as UpdateTeamSpecChanges does.
 func (c *Client) UpdateSandboxSpecChanges(ctx context.Context, name string, spec api.SandboxSpec, version ConfigurationVersion) (*api.Sandbox, SpecChanges, error) {
+	return c.updateSandboxSpecChanges(ctx, name, spec, version, false)
+}
+
+// UpdateSandboxSpecPreservingPool updates a Sandbox while keeping its existing
+// spec.pool when the caller omitted pool from the update payload.
+func (c *Client) UpdateSandboxSpecPreservingPool(ctx context.Context, name string, spec api.SandboxSpec, version ConfigurationVersion) (*api.Sandbox, SpecChanges, error) {
+	return c.updateSandboxSpecChanges(ctx, name, spec, version, true)
+}
+
+func (c *Client) updateSandboxSpecChanges(ctx context.Context, name string, spec api.SandboxSpec, version ConfigurationVersion, preservePool bool) (*api.Sandbox, SpecChanges, error) {
 	box, err := c.GetSandbox(ctx, name)
 	if err != nil {
 		return nil, SpecChanges{}, err
 	}
 	before := box.DeepCopy()
-	box.Spec = *spec.DeepCopy()
+	desired := *spec.DeepCopy()
+	if preservePool {
+		desired.Pool = before.Spec.Pool
+	}
+	box.Spec = desired
 	changes, err := c.updateConfiguration(ctx, before, box, before.Spec, box.Spec, func() error {
 		return checkConfigurationVersion(box, version)
 	})

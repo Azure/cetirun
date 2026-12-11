@@ -331,13 +331,15 @@ func TestModelRouterReasoningNeedsEveryTier(t *testing.T) {
 }
 
 // The Team's hint names the tiers that do not reason: a shared tier by the
-// catalog, and a copilot/<ID> tier by the price table and the Copilot proxy,
-// only when the price table has an entry for the model. A tier that joins a
-// shared model counts by both.
+// catalog, and a copilot/<ID> tier by the price table, only when the price
+// table has an entry for the model. The Team does not know the levels GitHub
+// takes for an Agent's model, so a Gemini model that the table says reasons
+// counts as reasoning. A tier that joins a shared model counts by both.
 func TestTeamRouterStatusNamesTheTiersThatDoNotReason(t *testing.T) {
 	shared := []aiGatewayCatalogModel{{Name: "thinks", Reasoning: true}, {Name: "plain"}, {Name: "joined", Reasoning: true}}
 	table := &aigateway.PriceTable{
-		Priced:    map[string]bool{"claude-sonnet-4-5": true, "claude-opus-5": true, "gemini-3.8-flash": true, "gpt-4.1": true, "gpt-5.5": true},
+		Priced: map[string]bool{"claude-sonnet-4-5": true, "claude-opus-5": true, "gemini-3.8-flash": true, "gpt-4.1": true,
+			"gpt-5.5": true, "plain-copilot-1": true},
 		Reasoning: map[string]bool{"claude-sonnet-4-5": true, "claude-opus-5": true, "gemini-3.8-flash": true, "gpt-5.5": true},
 	}
 	plan := func(simple, medium, complex, reasoning string) modelRouterPlan {
@@ -346,7 +348,7 @@ func TestTeamRouterStatusNamesTheTiersThatDoNotReason(t *testing.T) {
 		return modelRouterPlan{router: router, tierNames: map[string]string{
 			"copilot/claude-sonnet-4.5": "claude-sonnet-4.5", "copilot/gemini-3.8-flash": "gemini-3.8-flash",
 			"copilot/unpriced-1": "unpriced-1", "copilot/gpt-5.5": "joined", "copilot/gpt-4.1": "joined",
-			"copilot/claude-opus-5": "plain",
+			"copilot/claude-opus-5": "plain", "copilot/plain-copilot-1": "plain-copilot-1",
 		}}
 	}
 	for name, test := range map[string]struct {
@@ -356,9 +358,11 @@ func TestTeamRouterStatusNamesTheTiersThatDoNotReason(t *testing.T) {
 	}{
 		"every tier reasons":       {plan("thinks", "thinks", "copilot/claude-sonnet-4.5", "copilot/gpt-5.5"), table, nil},
 		"shared tiers that do not": {plan("plain", "thinks", "plain", ""), table, []string{"plain"}},
-		"a Copilot tier that does not": {plan("thinks", "copilot/gemini-3.8-flash", "thinks", "plain"), table,
-			[]string{"copilot/gemini-3.8-flash", "plain"}},
-		"no price table":       {plan("thinks", "copilot/gemini-3.8-flash", "thinks", ""), nil, nil},
+		"a Copilot tier that the table says reasons": {plan("thinks", "copilot/gemini-3.8-flash", "thinks", "plain"), table,
+			[]string{"plain"}},
+		"a Copilot tier that does not": {plan("thinks", "copilot/plain-copilot-1", "thinks", ""), table,
+			[]string{"copilot/plain-copilot-1"}},
+		"no price table":       {plan("thinks", "copilot/plain-copilot-1", "thinks", ""), nil, nil},
 		"no price-table entry": {plan("thinks", "copilot/unpriced-1", "thinks", ""), table, nil},
 		"a joined tier whose Copilot model does not reason": {plan("copilot/gpt-4.1", "thinks", "thinks", ""), table,
 			[]string{"copilot/gpt-4.1"}},
@@ -491,7 +495,7 @@ func TestReasoningModelsReachOnlyAChartThatTakesThem(t *testing.T) {
 
 // A full reconcile configures the Agent with the models that reason, through
 // the chart's own renderer: OpenClaw offers reasoning levels for them and
-// sends the effort; Hermes' configuration does not change.
+// sends the effort; Hermes sends its default effort to them only.
 func TestReconcileConfiguresTheModelsThatReason(t *testing.T) {
 	for _, kind := range []api.AgentType{api.AgentTypeOpenClaw, api.AgentTypeHermes} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -525,7 +529,8 @@ func TestReconcileConfiguresTheModelsThatReason(t *testing.T) {
 					t.Fatalf("OpenClaw configuration:\n%s", config)
 				}
 			case api.AgentTypeHermes:
-				if config := files["hermes-config.yaml"].(string); strings.Contains(config, "reasoning") {
+				config := files["hermes-config.yaml"].(string)
+				if !strings.Contains(config, "model_overrides:") || !strings.Contains(config, "supports_reasoning: true") {
 					t.Fatalf("Hermes configuration:\n%s", config)
 				}
 			}
