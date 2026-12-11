@@ -4,6 +4,7 @@
 
 import copy
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 from pathlib import Path
@@ -146,7 +147,8 @@ def cluster():
 
 
 def kubectl_double():
-    state = json.loads(Path(os.environ["MONITOR_DIGEST_TEST_STATE"]).read_text())
+    with open(os.environ["MONITOR_DIGEST_TEST_STATE"], encoding="utf-8") as handle:
+        state = json.load(handle)
     argv = sys.argv[1:]
     with open(os.environ["MONITOR_DIGEST_TEST_CALLS"], "a", encoding="utf-8") as calls:
         calls.write(json.dumps(argv) + "\n")
@@ -211,8 +213,13 @@ class MonitorDigestTests(unittest.TestCase):
         binary = self.root / "bin"
         binary.mkdir()
         kubectl = binary / "kubectl"
-        kubectl.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r}, "
-                           "run_name='kubectl_double')\n")
+        # The double is a script of its own, so that each kubectl call starts a bare interpreter, not this module
+        # with its test imports.
+        constants = {"SENSITIVE": SENSITIVE, "ROUTES": ROUTES, "CILIUM": CILIUM, "CILIUM_CLUSTER": CILIUM_CLUSTER,
+                     "KINDS": KINDS}
+        kubectl.write_text("\n".join([f"#!{sys.executable}", "import json", "import os", "import sys",
+                                      *(f"{name} = {value!r}" for name, value in constants.items()),
+                                      inspect.getsource(kubectl_double), "kubectl_double()", ""]))
         kubectl.chmod(0o755)
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
@@ -269,11 +276,16 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.commit(), {"result": "committed"})
 
     def baseline(self, issues=()):
+        """A first complete run, with its record as a second run that found the same state and issues confirms it."""
         self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
         self.save_assessment("baseline", issues)
         self.assertEqual(self.commit(), {"result": "committed"})
-        self.confirm("baseline confirmed", issues)
-        return (self.state_dir / "monitor-digest.json").read_bytes()
+        # The tests of the confirmation run the second run themselves, with confirm().
+        path = self.state_dir / "monitor-digest.json"
+        record = json.loads(path.read_text())
+        self.assertIs(record["confirmed"], False)
+        path.write_text(json.dumps({**record, "confirmed": True}, sort_keys=True))
+        return path.read_bytes()
 
     def assert_private(self, path):
         info = path.lstat()
@@ -856,7 +868,5 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual({tuple(call[2:4]) for call in calls if "--show-managed-fields=true" in call}, {("get", "nodes")})
 
 
-if __name__ == "kubectl_double":
-    kubectl_double()
-elif __name__ == "__main__":
+if __name__ == "__main__":
     unittest.main()
