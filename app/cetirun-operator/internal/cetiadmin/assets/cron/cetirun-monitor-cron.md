@@ -292,10 +292,10 @@ the local failure rather than sending an untracked report.
 
 After `monitor-state.json` is saved, run the command of step 0 with
 `commit --check-id <checkId>` in place of `check`, with the `checkId` of step
-0. It reads the state again, and only when nothing that it covers changed
-since step 0 does it record that state, with the issue state that you saved,
-as checked by this completed run; otherwise it prints `not_committed`, and the
-next tick runs all steps. A tick is skipped only after two completed runs
+0. It reads the state again, and only when that is still the state that step 0
+read does it record it, with the issue state that you saved, as checked by
+this completed run; otherwise it prints `not_committed`, and the next tick
+runs all steps. A tick is skipped only after two completed runs
 recorded the same state with the same issue keys, so the tick after the first
 run on a new state, or with new or recovered issues, also runs all steps.
 Neither result needs an action. Do not run it when step 0 gave no `checkId`,

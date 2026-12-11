@@ -101,13 +101,7 @@ def agent_objects(namespace, name):
 
 
 def node(name, ready="True"):
-    # managedFields records the writers of the node itself, such as its registration, and of its status.
-    writes = [{"manager": "kubelet", "operation": "Update", "time": WHEN, "fieldsV1": {"f:metadata": {"f:labels": {}}}},
-              {"manager": "kubelet", "operation": "Update", "subresource": "status", "time": WHEN,
-               "fieldsV1": {"f:status": {"f:conditions": {}}}}]
-    return {"kind": "Node", "metadata": {"name": name, "uid": f"{name}-uid", "resourceVersion": "1",
-                                         "managedFields": writes},
-            "spec": {},
+    return {"kind": "Node", "metadata": {"name": name, "uid": f"{name}-uid", "resourceVersion": "1"}, "spec": {},
             "status": {"conditions": [
                 {"type": "Ready", "status": ready, "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN},
                 {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": WHEN, "lastTransitionTime": WHEN}]}}
@@ -162,16 +156,11 @@ def kubectl_double():
         raise SystemExit(1)
 
     def listing(items):
-        if not managed:
-            # Like kubectl without --show-managed-fields=true: the objects without their managedFields.
-            items = [{**item, "metadata": {key: value for key, value in (item.get("metadata") or {}).items()
-                                           if key != "managedFields"}} for item in items]
         sys.stdout.write(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
 
     if argv[:2] != ["--context=cetiadmin", "--request-timeout=15s"]:
         fail("unexpected")
-    managed = "--show-managed-fields=true" in argv
-    args = [arg for arg in argv[2:] if arg != "--show-managed-fields=true"]
+    args = argv[2:]
     if len(args) == 6 and args[:4] == ["auth", "can-i", "list", "pods"] and args[4] == "--namespace":
         if "can-i:" + args[5] in failures:
             fail(failures["can-i:" + args[5]])
@@ -552,8 +541,8 @@ class MonitorDigestTests(unittest.TestCase):
         node = "platform/node-a-uid/Node/node-a/Unschedulable"
         route = "alpha-uid/cetirun-alpha/VirtualService/alpha/RouteDrift"
         runs = {
-            # Schedulable at both reads, and cordoned for a while during the run, which reported it. The uncordon
-            # removed the managedFields entries of the cordon and of the node controller: no marker moved.
+            # Schedulable at both reads, and cordoned for a while during the run, which reported it: neither read saw
+            # the cordon.
             "a fault that the run saw only between its reads": ((), (node,)),
             # A route that stayed broken, which the run did not see as broken while it diagnosed it.
             "a known fault that the run did not see": ((route,), ()),
@@ -626,35 +615,6 @@ class MonitorDigestTests(unittest.TestCase):
         self.write_cluster(multi(False, True))
         self.assertEqual(self.check()["sections"], ["namespace/cetirun-system"])
 
-    def test_a_change_that_a_later_change_reverses_during_the_run_is_not_committed(self):
-        committed = self.baseline()
-        later = "2030-01-03T00:00:00Z"
-        flips = {
-            "route": lambda value: value["objects"]["cetirun-alpha"][4]["metadata"].update(generation=3),
-            "Service": lambda value: value["objects"]["cetirun-alpha"][6]["metadata"].update(resourceVersion="7"),
-            "endpoints": lambda value: value["objects"]["cetirun-alpha"][3]["metadata"].update(resourceVersion="7"),
-            "Pod": lambda value: value["objects"]["cetirun-alpha"][1]["metadata"].update(resourceVersion="7"),
-            "workload": lambda value: value["objects"]["cetirun-system"][0]["metadata"].update(generation=3),
-            "Agent condition": lambda value: value["agents"][1]["status"]["conditions"][0].update(lastTransitionTime=later),
-            "node condition": lambda value: value["nodes"][0]["status"]["conditions"][0].update(lastTransitionTime=later),
-            "node spec": lambda value: value["nodes"][0]["metadata"]["managedFields"][0].update(time=later),
-            "node replaced": lambda value: value["nodes"][0]["metadata"].update(uid="node-a-replacement"),
-            "cluster policy": lambda value: value["ccnp"][0]["metadata"].update(generation=3),
-        }
-        for name, flip in flips.items():
-            with self.subTest(flip=name):
-                (self.state_dir / "monitor-digest.json").write_bytes(committed)
-                self.write_cluster(cluster())
-                self.save_assessment(f"before {name}")
-                self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
-                # During the run, the object changes and then changes back: the same state, a new change marker.
-                value = cluster()
-                flip(value)
-                self.write_cluster(value)
-                self.save_assessment(f"after {name}")
-                self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
-                self.assertEqual((self.state_dir / "monitor-digest.json").read_bytes(), committed)
-
     def test_writes_that_leave_the_state_as_it_was_do_not_block_the_commit(self):
         self.baseline()
         self.save_assessment("before")
@@ -662,82 +622,40 @@ class MonitorDigestTests(unittest.TestCase):
         value = cluster()
         for item in value["agents"]:
             item["metadata"]["resourceVersion"] = "300"
+            item["metadata"]["generation"] = item["status"]["observedGeneration"] = 3
             item["status"]["lastReconcileTime"] = "2030-01-02T00:00:00Z"
             item["status"]["aiGateway"]["lastVerifiedTime"] = "2030-01-02T00:00:00Z"
             for entry in item["status"]["conditions"]:
-                entry["message"] = "reconciled again"
+                entry.update(message="reconciled again", lastTransitionTime="2030-01-02T00:00:00Z")
         for item in value["nodes"]:
             item["metadata"]["resourceVersion"] = "300"
-            item["metadata"]["managedFields"][1]["time"] = "2030-01-02T00:00:00Z"  # the heartbeat's status write
             for entry in item["status"]["conditions"]:
                 entry["lastHeartbeatTime"] = "2030-01-02T00:00:00Z"
-        for item in value["objects"]["cetirun-alpha"]:
-            if item["kind"] in ("StatefulSet", "VirtualService", "NetworkPolicy"):
-                item["metadata"]["resourceVersion"] = "300"  # a status write of another controller
+        for items in value["objects"].values():
+            for item in items:
+                # Controllers rewrite objects without a change of their state, for example AKS's Istio add-on its
+                # Deployments every few minutes.
+                item["metadata"].update(resourceVersion="300", generation=17600)
         self.write_cluster(value)
         self.save_assessment("after")
         self.assertEqual(self.commit(), {"result": "committed"})
 
-    def test_a_cordon_that_the_run_did_not_see_is_not_committed(self):
-        def cordon(value, at):
-            # kubectl cordon sets spec.unschedulable, and the node controller adds its taint. managedFields records
-            # each writer with its fields and the time of its last change; an uncordon removes the cordon's record.
-            item = value["nodes"][0]
-            item["spec"] = {"unschedulable": True,
-                            "taints": [{"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"}]}
-            item["metadata"]["managedFields"] += [
-                {"manager": "kubectl-cordon", "operation": "Update", "time": at,
-                 "fieldsV1": {"f:spec": {"f:unschedulable": {}}}},
-                {"manager": "kube-controller-manager", "operation": "Update", "time": at,
-                 "fieldsV1": {"f:metadata": {"f:annotations": {}}, "f:spec": {"f:taints": {}}}}]
-            return value
-
-        def controller(value, at):
-            # The node controller's record, which a taint that it added and then removed leaves at the later time.
-            value["nodes"][0]["metadata"]["managedFields"].append(
-                {"manager": "kube-controller-manager", "operation": "Update", "time": at,
-                 "fieldsV1": {"f:metadata": {"f:annotations": {}}}})
-            return value
-
-        later = "2030-01-02T00:05:00Z"
-        runs = {
-            # Cordoned at step 0, uncordoned while the run diagnosed the node, and cordoned again before the commit.
-            "cordoned at both reads": (cordon(cluster(), "2030-01-02T00:00:00Z"), cordon(cluster(), later)),
-            # Schedulable at both reads, and cordoned for a while during the run.
-            "schedulable at both reads": (controller(cluster(), WHEN), controller(cluster(), later)),
-        }
-        for index, (name, (start, end)) in enumerate(runs.items()):
-            with self.subTest(run=name):
-                self.state_dir = self.home / f"cetiadmin-{index}"
-                self.state_dir.mkdir(mode=0o700)
-                self.write_cluster(start)
-                self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
-                self.save_assessment("what the run saw")
-                self.write_cluster(end)
-                self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
-                self.assertFalse((self.state_dir / "monitor-digest.json").exists())
-                # The next run is complete, and a run that both reads see the same way commits.
-                self.assertEqual(self.check(), {"reasons": ["first_check"], "result": "changed"})
-                self.save_assessment("the node as it is")
-                self.assertEqual(self.commit(), {"result": "committed"})
-                self.confirm("the node as it still is")
-                self.assertEqual(self.check(), {"result": "unchanged"})
-
-    def test_a_node_without_a_record_of_its_writes_has_its_resource_version_as_marker(self):
-        def bare(version):
-            value = cluster()
-            for item in value["nodes"]:
-                del item["metadata"]["managedFields"]
-                item["metadata"]["resourceVersion"] = version
-            return value
-
-        self.write_cluster(bare("1"))
+    def test_a_new_state_that_the_run_diagnosed_wrongly_is_checked_again(self):
         self.baseline()
-        self.save_assessment("again")
-        self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
-        self.write_cluster(bare("2"))
-        self.save_assessment("after any write")
-        self.assertEqual(self.commit(), {"reasons": ["state_changed_during_run"], "result": "not_committed"})
+        # The route points at a wrong port at both reads, and works for a while as the run diagnoses it.
+        value = cluster()
+        value["objects"]["cetirun-alpha"][4]["spec"]["http"][0]["route"][0]["destination"]["port"]["number"] = 9999
+        self.write_cluster(value)
+        self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                        "sections": ["namespace/cetirun-alpha"]})
+        self.save_assessment("the route worked")
+        self.assertEqual(self.commit(), {"result": "committed"})
+        # A new state needs a second complete run, which sees the broken route, and a third that agrees with it.
+        route = "alpha-uid/cetirun-alpha/VirtualService/alpha/RouteDrift"
+        self.confirm("the route is broken", (route,))
+        self.confirm("the route is still broken", (route,))
+        self.assertEqual(self.check(), {"result": "unchanged"})
+
 
     def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
         self.baseline()
@@ -864,8 +782,6 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(namespaces, {"cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system"})
         asked = {call[-1] for call in calls if call[2] == "auth"}
         self.assertEqual(asked, {"cetirun-system", "kube-system", "default"})
-        # Only the nodes read keeps the managedFields that kubectl otherwise leaves out.
-        self.assertEqual({tuple(call[2:4]) for call in calls if "--show-managed-fields=true" in call}, {("get", "nodes")})
 
 
 if __name__ == "__main__":
