@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -232,51 +233,80 @@ def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
         found = _NFS_SQLITE.resolve_database(hermes_dir, hermes_dir, relative)
         if found is not None:
             candidates.append(found)
-    boards_dir = hermes_dir
+    boards_dir: Path | None = hermes_dir
     for part in HERMES_ROOT_KANBAN_BOARDS_DIR.parts:
         boards_dir = boards_dir / part
-        if boards_dir.is_symlink():
+        entry = _NFS_SQLITE.lstat_path(hermes_dir, boards_dir, context="cannot inspect kanban directory")
+        if entry is None:
+            boards_dir = None
+            break
+        if stat.S_ISLNK(entry.st_mode):
             raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
-        if not boards_dir.exists() or not boards_dir.is_dir():
+        if not stat.S_ISDIR(entry.st_mode):
             boards_dir = None
             break
     if boards_dir is not None:
-        for board_dir in sorted(boards_dir.iterdir()):
-            if board_dir.is_symlink():
+        try:
+            board_entries = sorted(boards_dir.iterdir())
+        except OSError as exc:
+            raise RetainedWALError(
+                _NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, f"cannot list kanban boards: {type(exc).__name__}")
+            ) from exc
+        for board_dir in board_entries:
+            entry = _NFS_SQLITE.lstat_path(hermes_dir, board_dir, context="cannot inspect kanban board directory")
+            if entry is None:
+                continue
+            if stat.S_ISLNK(entry.st_mode):
                 raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
-            if not board_dir.is_dir():
+            if not stat.S_ISDIR(entry.st_mode):
                 continue
             found = _NFS_SQLITE.resolve_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
             if found is not None:
                 candidates.append(found)
     profiles_dir = hermes_dir / "profiles"
-    if profiles_dir.is_symlink():
-        raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
-    if profiles_dir.exists() and profiles_dir.is_dir():
-        for profile_dir in sorted(profiles_dir.iterdir()):
-            if profile_dir.is_symlink():
-                raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
-            if not profile_dir.is_dir():
-                continue
-            candidates.extend(_NFS_SQLITE.iter_profile_databases(profile_dir, display_root=hermes_dir))
+    profiles_entry = _NFS_SQLITE.lstat_path(hermes_dir, profiles_dir, context="cannot inspect profiles directory")
+    if profiles_entry is not None:
+        if stat.S_ISLNK(profiles_entry.st_mode):
+            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
+        if stat.S_ISDIR(profiles_entry.st_mode):
+            try:
+                profile_entries = sorted(profiles_dir.iterdir())
+            except OSError as exc:
+                raise RetainedWALError(
+                    _NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, f"cannot list profiles: {type(exc).__name__}")
+                ) from exc
+            for profile_dir in profile_entries:
+                entry = _NFS_SQLITE.lstat_path(hermes_dir, profile_dir, context="cannot inspect profile directory")
+                if entry is None:
+                    continue
+                if stat.S_ISLNK(entry.st_mode):
+                    raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
+                if not stat.S_ISDIR(entry.st_mode):
+                    continue
+                candidates.extend(_NFS_SQLITE.iter_profile_databases(profile_dir, display_root=hermes_dir))
     return candidates
+
+
+def _ensure_hermes_dir_for_wal_scan(hermes_dir: Path) -> bool:
+    entry = _NFS_SQLITE.lstat_path(hermes_dir, hermes_dir, context="cannot inspect .hermes directory")
+    if entry is None:
+        return False
+    if stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
+        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
+    return True
 
 
 def find_retained_wal_databases(hermes_dir: Path) -> list[Path]:
     """Locate Hermes-owned SQLite databases that still use WAL mode or retain -wal/-shm sidecars."""
-    if not hermes_dir.exists():
+    if not _ensure_hermes_dir_for_wal_scan(hermes_dir):
         return []
-    if hermes_dir.is_symlink() or not hermes_dir.is_dir():
-        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
     return _NFS_SQLITE.find_wal_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir))
 
 
 def reconcile_retained_wal_databases(hermes_dir: Path, *, check_only: bool = False) -> list[Path]:
     """Convert or verify all retained WAL SQLite databases under hermes_dir before Hermes starts."""
-    if not hermes_dir.exists():
+    if not _ensure_hermes_dir_for_wal_scan(hermes_dir):
         return []
-    if hermes_dir.is_symlink() or not hermes_dir.is_dir():
-        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
     return _NFS_SQLITE.reconcile_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir), check_only=check_only)
 
 

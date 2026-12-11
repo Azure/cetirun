@@ -67,15 +67,55 @@ def _assert_delete_on_disk(test_case: unittest.TestCase, db_path: Path) -> None:
     test_case.assertEqual(_journal_mode(db_path), "delete")
 
 
+def _seed_wal_db(db_path: Path, label: str = "seed") -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).strip().lower()
+        if mode != "wal":
+            raise AssertionError(f"failed to seed WAL database at {db_path}: got {mode}")
+        conn.execute("CREATE TABLE items (label TEXT)")
+        conn.execute("INSERT INTO items VALUES (?)", (label,))
+    finally:
+        conn.close()
+
+
+def _other_process_can_exclusive_lock(db_path: Path) -> bool:
+    probe = (
+        "import sqlite3, sys\n"
+        f"c = sqlite3.connect({str(db_path)!r}, timeout=0.0, isolation_level=None)\n"
+        "try:\n"
+        " c.execute('BEGIN EXCLUSIVE'); c.execute('ROLLBACK'); sys.exit(0)\n"
+        "except sqlite3.OperationalError:\n"
+        " sys.exit(1)\n"
+        "finally:\n"
+        " c.close()\n"
+    )
+    return subprocess.run([sys.executable, "-c", probe], check=False).returncode == 0
+
+
 class NFSSQLiteCompatTests(unittest.TestCase):
+    def setUp(self):
+        self.helper = _load_module("test_nfs_sqlite", SQLITE_HELPER)
+
+    def _make_home_fixture(self, root: Path) -> tuple[Path, Path, dict[str, str]]:
+        home_dir = root / "agent-home"
+        hermes_home = home_dir / ".hermes"
+        hermes_home.mkdir(parents=True, exist_ok=True)
+        env = {
+            "HOME": str(home_dir),
+            "HERMES_HOME": str(hermes_home),
+            "CETIRUN_HERMES_NFS_HOME": "true",
+        }
+        return home_dir, hermes_home, env
+
     def test_patcher_rejects_unknown_upstream_source_for_all_targets(self):
         patcher = _load_module("test_apply_nfs_sqlite", SQLITE_PATCHER)
         for rel, _, _ in patcher.TARGETS:
             with self.subTest(target=rel), self.assertRaisesRegex(ValueError, "Unsupported Hermes .* source"):
                 patcher.prepare_patch(rel, "unexpected upstream content\n")
 
-    def test_prepare_imported_profile_converts_or_rejects_and_ignores_plugin_backups(self):
-        helper = _load_module("test_nfs_sqlite", SQLITE_HELPER)
+    def test_prepare_imported_profile_converts_hermes_stores_and_ignores_plugin_backups(self):
         with tempfile.TemporaryDirectory() as directory:
             profile_root = Path(directory) / "staged"
             (profile_root / "cron").mkdir(parents=True)
@@ -96,25 +136,19 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                 (user_backup, "backup"),
                 (plugin_ro_backup, "plugin-ro-backup"),
             ):
-                conn = sqlite3.connect(str(db), isolation_level=None)
-                try:
-                    self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
-                    conn.execute("CREATE TABLE items (label TEXT)")
-                    conn.execute("INSERT INTO items VALUES (?)", (label,))
-                finally:
-                    conn.close()
+                _seed_wal_db(db, label)
             plugin_ro_backup.chmod(0o444)
 
             try:
                 # Non-NFS: leaves all databases untouched.
                 with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "", "HERMES_MANAGED_DIR": ""}):
-                    self.assertEqual(helper.prepare_imported_profile_for_nfs(profile_root), [])
+                    self.assertEqual(self.helper.prepare_imported_profile_for_nfs(profile_root), [])
                 self.assertEqual(state_db.read_bytes()[18], 2)
 
-                # NFS enabled: converts Hermes stores + cron stores, ignores memories/backup.sqlite
+                # NFS enabled: converts Hermes + cron stores, ignores memories/backup.sqlite
                 # and ignores read-only plugin-data/demo/backup.sqlite (plugin_db guards exact selected files).
                 with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
-                    converted = helper.prepare_imported_profile_for_nfs(profile_root)
+                    converted = self.helper.prepare_imported_profile_for_nfs(profile_root)
                 self.assertEqual(
                     {p.relative_to(profile_root).as_posix() for p in converted},
                     {"state.db", "cron/executions.db", "cron/deliveries.db", "cron/notepad.db"},
@@ -136,78 +170,68 @@ class NFSSQLiteCompatTests(unittest.TestCase):
             finally:
                 plugin_ro_backup.chmod(0o644)
 
-            # Unconvertible WAL (read-only file) is refused fail-closed.
-            bad_root = Path(directory) / "bad-staged"
-            bad_root.mkdir()
+    def test_prepare_imported_profile_rejects_readonly_wal_and_orphan_sidecars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 1. Unconvertible WAL (read-only file) fails closed.
+            bad_root = root / "bad-staged"
             bad_db = bad_root / "state.db"
-            conn = sqlite3.connect(str(bad_db), isolation_level=None)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("CREATE TABLE items (label TEXT)")
-            finally:
-                conn.close()
+            _seed_wal_db(bad_db, "ro")
             bad_db.chmod(0o444)
             try:
                 with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                     with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
-                        helper.prepare_imported_profile_for_nfs(bad_root)
+                        self.helper.prepare_imported_profile_for_nfs(bad_root)
             finally:
                 bad_db.chmod(0o644)
 
-            # Orphan WAL sidecar without state.db, and orphan WAL sidecar beside an invalid/empty state.db,
-            # must both fail closed without deleting recovery files.
-            orphan_missing = Path(directory) / "orphan-missing"
+            # 2. Orphan WAL sidecar without state.db fails closed without deleting recovery files.
+            orphan_missing = root / "orphan-missing"
             orphan_missing.mkdir()
             orphan_wal = orphan_missing / "state.db-wal"
             orphan_wal.write_bytes(b"recovery-wal-bytes")
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                 with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
-                    helper.prepare_imported_profile_for_nfs(orphan_missing)
+                    self.helper.prepare_imported_profile_for_nfs(orphan_missing)
             self.assertEqual(orphan_wal.read_bytes(), b"recovery-wal-bytes")
 
-            orphan_invalid = Path(directory) / "orphan-invalid"
+            # 3. Orphan WAL sidecar beside truncated/invalid state.db fails closed without deleting recovery files.
+            orphan_invalid = root / "orphan-invalid"
             orphan_invalid.mkdir()
             (orphan_invalid / "state.db").write_bytes(b"truncated")
             orphan_invalid_wal = orphan_invalid / "state.db-wal"
             orphan_invalid_wal.write_bytes(b"recovery-wal-bytes-2")
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                 with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
-                    helper.prepare_imported_profile_for_nfs(orphan_invalid)
+                    self.helper.prepare_imported_profile_for_nfs(orphan_invalid)
             self.assertEqual(orphan_invalid_wal.read_bytes(), b"recovery-wal-bytes-2")
 
-            # Governed HOME boundary: files outside HOME or on a different mount (st_dev) are left alone.
-            home_dir = Path(directory) / "agent-home"
-            hermes_home = home_dir / ".hermes"
-            scratch_dir = Path(directory) / "local-scratch"
+    def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            scratch_dir = root / "local-scratch"
             submount_dir = home_dir / "scratch-mount"
-            for folder in (hermes_home, scratch_dir, submount_dir):
-                folder.mkdir(parents=True)
             home_wal = home_dir / "workspace/board.db"
             scratch_wal = scratch_dir / "board.db"
             submount_wal = submount_dir / "board.db"
-            for db in (home_wal, scratch_wal, submount_wal):
-                db.parent.mkdir(parents=True, exist_ok=True)
-                c = sqlite3.connect(str(db), isolation_level=None)
-                try:
-                    c.execute("PRAGMA journal_mode=WAL")
-                    c.execute("CREATE TABLE t (x INT)")
-                finally:
-                    c.close()
-            with mock.patch.dict(os.environ, {
-                "HOME": str(home_dir),
-                "HERMES_HOME": str(hermes_home),
-                "CETIRUN_HERMES_NFS_HOME": "true",
-            }):
-                self.assertTrue(helper.is_path_on_governed_home(home_wal))
-                self.assertFalse(helper.is_path_on_governed_home(scratch_wal))
-                # Scratch WAL board is untouched by ensure_store_delete_for_nfs.
-                self.assertFalse(helper.ensure_store_delete_for_nfs(scratch_wal))
-                self.assertEqual(scratch_wal.read_bytes()[18], 2)
-                # Different st_dev under HOME (e.g. an emptyDir submount) is also excluded.
-                real_stat = os.stat
-                submount_resolved = Path(os.path.realpath(submount_dir))
+            persistent_wal = home_dir / "workspace/unverifiable.db"
+            for db in (home_wal, scratch_wal, submount_wal, persistent_wal):
+                _seed_wal_db(db)
 
-                def fake_stat(p, *args, **kwargs):
+            real_stat = os.stat
+            submount_resolved = Path(os.path.realpath(submount_dir))
+            home_wal_resolved = Path(os.path.realpath(home_wal))
+            persistent_resolved = Path(os.path.realpath(persistent_wal))
+
+            with mock.patch.dict(os.environ, env):
+                self.assertTrue(self.helper.is_path_on_governed_home(home_wal))
+                self.assertFalse(self.helper.is_path_on_governed_home(scratch_wal))
+                self.assertFalse(self.helper.ensure_store_delete_for_nfs(scratch_wal))
+                self.assertEqual(scratch_wal.read_bytes()[18], 2)
+
+                # Different st_dev under HOME (e.g. an emptyDir submount) is excluded.
+                def fake_submount_stat(p, *args, **kwargs):
                     st = real_stat(p, *args, **kwargs)
                     candidate = Path(os.path.abspath(os.fspath(p)))
                     if candidate == submount_resolved or candidate.is_relative_to(submount_resolved):
@@ -217,13 +241,12 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         ))
                     return st
 
-                with mock.patch.object(helper.os, "stat", side_effect=fake_stat):
-                    self.assertFalse(helper.is_path_on_governed_home(submount_wal))
-                    self.assertFalse(helper.ensure_store_delete_for_nfs(submount_wal))
+                with mock.patch.object(self.helper.os, "stat", side_effect=fake_submount_stat):
+                    self.assertFalse(self.helper.is_path_on_governed_home(submount_wal))
+                    self.assertFalse(self.helper.ensure_store_delete_for_nfs(submount_wal))
                 self.assertEqual(submount_wal.read_bytes()[18], 2)
 
-                # Transient single stat failure on an in-HOME WAL store retries and converts instead of skipping.
-                home_wal_resolved = Path(os.path.realpath(home_wal))
+                # Single transient stat failure on an in-HOME WAL store retries and converts.
                 failed_once = {"done": False}
 
                 def flaky_once_stat(p, *args, **kwargs):
@@ -232,94 +255,178 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         raise OSError("transient ESTALE")
                     return real_stat(p, *args, **kwargs)
 
-                with mock.patch.object(helper.os, "stat", side_effect=flaky_once_stat):
-                    self.assertTrue(helper.is_path_on_governed_home(home_wal))
-                    self.assertTrue(helper.ensure_store_delete_for_nfs(home_wal))
+                with mock.patch.object(self.helper.os, "stat", side_effect=flaky_once_stat):
+                    self.assertTrue(self.helper.is_path_on_governed_home(home_wal))
+                    self.assertTrue(self.helper.ensure_store_delete_for_nfs(home_wal))
                 _assert_delete_on_disk(self, home_wal)
 
-                # Persistent stat failure on an in-HOME store refuses fail-closed instead of returning False.
-                persistent_wal = home_dir / "workspace/unverifiable.db"
-                c = sqlite3.connect(str(persistent_wal), isolation_level=None)
-                try:
-                    c.execute("PRAGMA journal_mode=WAL")
-                    c.execute("CREATE TABLE t (x INT)")
-                finally:
-                    c.close()
-                persistent_resolved = Path(os.path.realpath(persistent_wal))
-
+                # Persistent stat failure on an in-HOME store fails closed instead of returning False.
                 def persistent_fail_stat(p, *args, **kwargs):
                     if Path(os.path.abspath(os.fspath(p))) == persistent_resolved:
                         raise OSError("persistent EIO")
                     return real_stat(p, *args, **kwargs)
 
-                with mock.patch.object(helper.os, "stat", side_effect=persistent_fail_stat):
+                with mock.patch.object(self.helper.os, "stat", side_effect=persistent_fail_stat):
                     with self.assertRaisesRegex(ValueError, "cannot verify governed HOME mount device"):
-                        helper.is_path_on_governed_home(persistent_wal)
+                        self.helper.is_path_on_governed_home(persistent_wal)
                     with self.assertRaisesRegex(ValueError, "cannot verify governed HOME mount device"):
-                        helper.ensure_store_delete_for_nfs(persistent_wal)
+                        self.helper.ensure_store_delete_for_nfs(persistent_wal)
                 self.assertEqual(persistent_wal.read_bytes()[18], 2)
 
-                # Live path must never swallow DatabaseError after observing WAL with no sidecars.
-                live_err_db = home_dir / "workspace/live-err.db"
-                c = sqlite3.connect(str(live_err_db), isolation_level=None)
-                try:
-                    c.execute("PRAGMA journal_mode=WAL")
-                    c.execute("CREATE TABLE t (x INT)")
-                finally:
-                    c.close()
-                self.assertFalse(live_err_db.with_name(live_err_db.name + "-wal").exists())
+    def test_intermittent_nfs_lookup_and_symlink_resolution_errors_retry_or_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            real_lstat = os.lstat
+            real_readlink = os.readlink
 
-                class _FailingCheckpointConn:
-                    def execute(self, sql, *args, **kwargs):
-                        cur = mock.MagicMock()
-                        if sql == "PRAGMA journal_mode":
-                            cur.fetchone.return_value = ("wal",)
-                            return cur
-                        if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
-                            raise sqlite3.DatabaseError("database disk image is malformed")
+            # 1. Intermittent lstat ESTALE on a live WAL store retries once and converts instead of treating it as absent.
+            retry_db = home_dir / "workspace/retry-live.db"
+            _seed_wal_db(retry_db)
+            retry_db_abs = Path(os.path.abspath(os.fspath(retry_db)))
+            seen_live_fail = {"done": False}
+
+            def flaky_live_lstat(p, *args, **kwargs):
+                if Path(os.path.abspath(os.fspath(p))) == retry_db_abs and not seen_live_fail["done"]:
+                    seen_live_fail["done"] = True
+                    raise OSError(116, "Stale file handle")
+                return real_lstat(p, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(self.helper.os, "lstat", side_effect=flaky_live_lstat):
+                self.assertTrue(self.helper.ensure_store_delete_for_nfs(retry_db))
+            _assert_delete_on_disk(self, retry_db)
+
+            # 2. Persistent lstat error on database OR its -wal sidecar fails closed on both live open and staged import
+            #    (never masked as missing like Path.exists()).
+            stuck_db = home_dir / "workspace/stuck-live.db"
+            _seed_wal_db(stuck_db)
+            stuck_db_wal = stuck_db.with_name(stuck_db.name + "-wal")
+            stuck_wal_abs = Path(os.path.abspath(os.fspath(stuck_db_wal)))
+
+            def fail_sidecar_lstat(p, *args, **kwargs):
+                if Path(os.path.abspath(os.fspath(p))) == stuck_wal_abs:
+                    raise PermissionError(13, "Permission denied")
+                return real_lstat(p, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(self.helper.os, "lstat", side_effect=fail_sidecar_lstat):
+                with self.assertRaisesRegex(ValueError, "cannot inspect stuck-live.db-wal"):
+                    self.helper.ensure_store_delete_for_nfs(stuck_db)
+            self.assertEqual(stuck_db.read_bytes()[18], 2)
+
+            staged_root = root / "staged-estale"
+            staged_state = staged_root / "state.db"
+            _seed_wal_db(staged_state)
+            staged_state_abs = Path(os.path.abspath(os.fspath(staged_state)))
+
+            def fail_staged_lstat(p, *args, **kwargs):
+                if Path(os.path.abspath(os.fspath(p))) == staged_state_abs:
+                    raise OSError(116, "Stale file handle")
+                return real_lstat(p, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}), \
+                    mock.patch.object(self.helper.os, "lstat", side_effect=fail_staged_lstat):
+                with self.assertRaisesRegex(ValueError, "cannot inspect database path"):
+                    self.helper.prepare_imported_profile_for_nfs(staged_root)
+            self.assertEqual(staged_state.read_bytes()[18], 2)
+
+            # 3. Ancestor symlink pointing into HOME: transient readlink error retries and resolves into HOME;
+            #    persistent readlink/lstat error refuses fail-closed rather than treating the board as external.
+            home_boards = home_dir / "boards"
+            home_boards.mkdir(parents=True)
+            linked_board = home_boards / "linked.db"
+            _seed_wal_db(linked_board)
+            external_alias = root / "alias-into-home"
+            external_alias.symlink_to(home_boards)
+            alias_board = external_alias / "linked.db"
+            alias_abs = Path(os.path.abspath(os.fspath(external_alias)))
+
+            # Persistent readlink failure must fail closed (not return False as if outside HOME).
+            def persistent_fail_readlink(p, *args, **kwargs):
+                if Path(os.path.abspath(os.fspath(p))) == alias_abs:
+                    raise OSError(116, "Stale file handle")
+                return real_readlink(p, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.helper.os, "readlink", side_effect=persistent_fail_readlink):
+                with self.assertRaisesRegex(ValueError, "cannot resolve database path"):
+                    self.helper.is_path_on_governed_home(alias_board)
+                with self.assertRaisesRegex(ValueError, "cannot resolve database path"):
+                    self.helper.ensure_store_delete_for_nfs(alias_board)
+            self.assertEqual(linked_board.read_bytes()[18], 2)
+
+            # Single transient readlink failure retries, resolves symlink into HOME, and converts WAL -> DELETE.
+            rl_failed = {"done": False}
+
+            def flaky_once_readlink(p, *args, **kwargs):
+                if Path(os.path.abspath(os.fspath(p))) == alias_abs and not rl_failed["done"]:
+                    rl_failed["done"] = True
+                    raise OSError(116, "Stale file handle")
+                return real_readlink(p, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.helper.os, "readlink", side_effect=flaky_once_readlink):
+                self.assertTrue(self.helper.is_path_on_governed_home(alias_board))
+                self.assertTrue(self.helper.ensure_store_delete_for_nfs(alias_board))
+            _assert_delete_on_disk(self, linked_board)
+
+    def test_live_store_checkpoint_database_error_fails_closed_without_sidecars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home_dir, _, env = self._make_home_fixture(Path(directory))
+            live_err_db = home_dir / "workspace/live-err.db"
+            _seed_wal_db(live_err_db)
+            self.assertFalse(live_err_db.with_name(live_err_db.name + "-wal").exists())
+
+            class _FailingCheckpointConn:
+                def execute(self, sql, *args, **kwargs):
+                    cur = mock.MagicMock()
+                    if sql == "PRAGMA journal_mode":
+                        cur.fetchone.return_value = ("wal",)
                         return cur
+                    if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                        raise sqlite3.DatabaseError("database disk image is malformed")
+                    return cur
 
-                    def close(self):
-                        pass
+                def close(self):
+                    pass
 
-                with mock.patch.object(helper.sqlite3, "connect", return_value=_FailingCheckpointConn()):
-                    with self.assertRaisesRegex(ValueError, "exclusive conversion failed: database disk image is malformed"):
-                        helper.ensure_store_delete_for_nfs(live_err_db)
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.helper.sqlite3, "connect", return_value=_FailingCheckpointConn()):
+                with self.assertRaisesRegex(ValueError, "exclusive conversion failed: database disk image is malformed"):
+                    self.helper.ensure_store_delete_for_nfs(live_err_db)
 
-            # Optional memory-fallback stores (response_store.db / runs_idempotency.db):
-            # non-symlink directories without recovery sidecars are skipped so native constructors can
-            # fall back to :memory:, while orphan sidecars, symlinks, unreadable files, and required
-            # stores as directories are all refused fail-closed.
-            opt_root = Path(directory) / "optional-fallback"
+    def test_optional_memory_fallback_directories_skip_without_sidecars_and_reject_anomalies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            opt_root = root / "optional-fallback"
             opt_root.mkdir()
             (opt_root / "response_store.db").mkdir()
             (opt_root / "runs_idempotency.db").mkdir()
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
-                self.assertEqual(helper.prepare_imported_profile_for_nfs(opt_root), [])
+                self.assertEqual(self.helper.prepare_imported_profile_for_nfs(opt_root), [])
 
             opt_wal = opt_root / "response_store.db-wal"
             opt_wal.write_bytes(b"orphan-response-wal")
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                 with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
-                    helper.prepare_imported_profile_for_nfs(opt_root)
+                    self.helper.prepare_imported_profile_for_nfs(opt_root)
             self.assertEqual(opt_wal.read_bytes(), b"orphan-response-wal")
             opt_wal.unlink()
 
-            sym_root = Path(directory) / "optional-symlink"
+            sym_root = root / "optional-symlink"
             sym_root.mkdir()
-            target_dir = Path(directory) / "external-dir"
+            target_dir = root / "external-dir"
             target_dir.mkdir()
             (sym_root / "response_store.db").symlink_to(target_dir)
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                 with self.assertRaisesRegex(ValueError, "database path is a symlink"):
-                    helper.prepare_imported_profile_for_nfs(sym_root)
+                    self.helper.prepare_imported_profile_for_nfs(sym_root)
 
-            req_dir_root = Path(directory) / "required-dir"
+            req_dir_root = root / "required-dir"
             req_dir_root.mkdir()
             (req_dir_root / "state.db").mkdir()
             with mock.patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
                 with self.assertRaisesRegex(ValueError, "database path is not a regular file"):
-                    helper.prepare_imported_profile_for_nfs(req_dir_root)
+                    self.helper.prepare_imported_profile_for_nfs(req_dir_root)
 
 
 def _find_helm() -> str | None:
@@ -445,6 +552,51 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
         self.managed_scope.invalidate_managed_cache()
         if hasattr(self.hermes_config, "_LOAD_CONFIG_CACHE"):
             self.hermes_config._LOAD_CONFIG_CACHE.clear()
+
+    def _prepare_patched_native_env(self, root: Path):
+        """Render NFS managed config and load all four patched Hermes modules into root without mutating source."""
+        managed_yaml, _ = _render_nfs_hermes_chart()
+        patcher = _load_module("native_apply_nfs_sqlite", SQLITE_PATCHER)
+        compat_mod = _load_module("cetirun_compat.nfs_sqlite", SQLITE_HELPER)
+        compat_pkg = types.ModuleType("cetirun_compat")
+        compat_pkg.nfs_sqlite = compat_mod
+
+        patched_sources = {}
+        for rel, _, _ in patcher.TARGETS:
+            original = (self.source / rel).read_text(encoding="utf-8")
+            patched = patcher.prepare_patch(rel, original)
+            self.assertEqual(patcher.prepare_patch(rel, patched), patched)
+            patched_sources[rel] = patched
+
+        def load_patched(mod_name: str, rel: str, filename: str):
+            file_path = root / filename
+            file_path.write_text(patched_sources[rel], encoding="utf-8")
+            return _load_module(mod_name, file_path)
+
+        modules = {
+            "compat_pkg": compat_pkg,
+            "compat_mod": compat_mod,
+            "profiles": load_patched("cetirun_patched_hermes_profiles", "hermes_cli/profiles.py", "patched_profiles.py"),
+            "plugin_storage": load_patched("cetirun_patched_plugin_storage", "plugins/plugin_storage.py", "patched_plugin_storage.py"),
+            "kanban_connect": load_patched("cetirun_patched_kanban_connect", "hermes_cli/kanban_db_connect.py", "patched_kanban_db_connect.py"),
+            "state_wal": load_patched("cetirun_patched_hermes_state_wal", "hermes_state_wal.py", "patched_hermes_state_wal.py"),
+        }
+        home = root / "home"
+        hermes_dir = home / ".hermes"
+        managed_dir = root / "managed"
+        for folder in (hermes_dir, managed_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+        managed_cfg = managed_dir / "config.yaml"
+        managed_cfg.write_text(managed_yaml, encoding="utf-8")
+        managed_cfg.chmod(0o444)
+        return modules, home, hermes_dir, managed_dir
+
+    def _patched_sys_modules(self, modules: dict) -> dict:
+        return {
+            "cetirun_compat": modules["compat_pkg"],
+            "cetirun_compat.nfs_sqlite": modules["compat_mod"],
+            "hermes_state_wal": modules["state_wal"],
+        }
 
     def test_rendered_managed_overlay_enforces_delete_for_converted_and_runtime_profiles(self):
         managed_yaml, generated_yaml = _render_nfs_hermes_chart()
@@ -615,60 +767,20 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     work_cfg.chmod(0o644)
 
     def test_runtime_profile_import_plugin_db_and_workspace_kanban_board_on_nfs(self):
-        managed_yaml, _ = _render_nfs_hermes_chart()
-        patcher = _load_module("native_apply_nfs_sqlite", SQLITE_PATCHER)
-        compat_mod = _load_module("cetirun_compat.nfs_sqlite", SQLITE_HELPER)
-        compat_pkg = types.ModuleType("cetirun_compat")
-        compat_pkg.nfs_sqlite = compat_mod
-
-        patched_sources = {}
-        for rel, _, _ in patcher.TARGETS:
-            original = (self.source / rel).read_text(encoding="utf-8")
-            patched = patcher.prepare_patch(rel, original)
-            # Re-running the patcher must be idempotent for every target.
-            self.assertEqual(patcher.prepare_patch(rel, patched), patched)
-            patched_sources[rel] = patched
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # Load patched modules from temporary files without mutating MEMORY_HERMES_SOURCE.
-            patched_profiles_file = root / "patched_profiles.py"
-            patched_profiles_file.write_text(patched_sources["hermes_cli/profiles.py"], encoding="utf-8")
-            profiles_mod = _load_module("cetirun_patched_hermes_profiles", patched_profiles_file)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            profiles_mod = modules["profiles"]
+            plugin_storage_mod = modules["plugin_storage"]
+            kanban_connect_mod = modules["kanban_connect"]
+            state_wal_mod = modules["state_wal"]
 
-            patched_plugin_file = root / "patched_plugin_storage.py"
-            patched_plugin_file.write_text(patched_sources["plugins/plugin_storage.py"], encoding="utf-8")
-            plugin_storage_mod = _load_module("cetirun_patched_plugin_storage", patched_plugin_file)
-
-            patched_kanban_file = root / "patched_kanban_db_connect.py"
-            patched_kanban_file.write_text(patched_sources["hermes_cli/kanban_db_connect.py"], encoding="utf-8")
-            kanban_connect_mod = _load_module("cetirun_patched_kanban_connect", patched_kanban_file)
-
-            patched_state_wal_file = root / "patched_hermes_state_wal.py"
-            patched_state_wal_file.write_text(patched_sources["hermes_state_wal.py"], encoding="utf-8")
-            state_wal_mod = _load_module("cetirun_patched_hermes_state_wal", patched_state_wal_file)
-
-            home = root / "home"
-            hermes_dir = home / ".hermes"
-            managed_dir = root / "managed"
             archive_stage = root / "disk-export/exported-disk"
-            for folder in (hermes_dir, managed_dir, archive_stage):
-                folder.mkdir(parents=True)
-            (managed_dir / "config.yaml").write_text(managed_yaml, encoding="utf-8")
-            (managed_dir / "config.yaml").chmod(0o444)
-
+            archive_stage.mkdir(parents=True)
             absent_managed = str(root / "no-managed-dir")
             with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
                     mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
-                    mock.patch.dict(sys.modules, {
-                        "cetirun_compat": compat_pkg,
-                        "cetirun_compat.nfs_sqlite": compat_mod,
-                        "hermes_state_wal": state_wal_mod,
-                    }):
-                # Build a realistic disk-backed Hermes profile export containing:
-                # 1. WAL state.db + built-in cron DBs
-                # 2. A plugin data.db + an unrelated read-only backup.sqlite beside it
-                # 3. A workspace Kanban board (selected via HERMES_KANBAN_DB) + an unrelated workspace WAL file
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
                 workspace_kanban = archive_stage / "workspace/project/kanban.db"
                 workspace_other = archive_stage / "workspace/project/scratch.sqlite"
                 plugin_active = archive_stage / "plugin-data/my-plugin/data.db"
@@ -690,7 +802,6 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     self.cron_delivery_queue.enqueue(disk_exec["id"], {"id": "disk-job", "name": "sync"}, "payload")
                     self.cron_notepad.set_note("disk-job", "last", "from-disk")
 
-                    # Seed workspace Kanban board via real pinned Hermes Kanban connect in WAL mode.
                     kb_conn = kanban_connect_mod.connect()
                     try:
                         kb_conn.execute(
@@ -700,7 +811,6 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     finally:
                         kb_conn.close()
 
-                    # Seed plugin active store via plugin_db() in WAL mode, plus an unrelated backup.sqlite.
                     p_conn = plugin_storage_mod.plugin_db("my-plugin")
                     try:
                         p_conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
@@ -709,16 +819,8 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     finally:
                         p_conn.close()
 
-                for extra_wal, tag in ((plugin_backup, "plugin-backup"), (workspace_other, "workspace-scratch")):
-                    extra_wal.parent.mkdir(parents=True, exist_ok=True)
-                    c = sqlite3.connect(str(extra_wal), isolation_level=None)
-                    try:
-                        c.execute("PRAGMA journal_mode=WAL")
-                        c.execute("CREATE TABLE notes (tag TEXT)")
-                        c.execute("INSERT INTO notes VALUES (?)", (tag,))
-                    finally:
-                        c.close()
-
+                _seed_wal_db(plugin_backup, "plugin-backup")
+                _seed_wal_db(workspace_other, "workspace-scratch")
                 for wal_db in (workspace_kanban, plugin_active, plugin_backup, workspace_other):
                     self.assertEqual(wal_db.read_bytes()[18], 2, f"expected WAL on {wal_db}")
 
@@ -729,8 +831,6 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 with tarfile.open(good_archive, "w:gz") as tar:
                     tar.add(archive_stage, arcname="exported-disk")
 
-                # Runtime import into an already-running NFS Agent converts per-profile stores before activation
-                # without touching unrelated plugin backups or arbitrary workspace files.
                 with mock.patch.dict(os.environ, {
                     "HOME": str(home),
                     "HERMES_HOME": str(hermes_dir),
@@ -753,14 +853,11 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 imported_plugin_backup = imported_dir / "plugin-data/my-plugin/backup.sqlite"
                 imported_ws_kanban = imported_dir / "workspace/project/kanban.db"
                 imported_ws_other = imported_dir / "workspace/project/scratch.sqlite"
-                # Make backup.sqlite read-only to prove unused suffix-matching files never block import or plugin_db.
                 imported_plugin_backup.chmod(0o444)
                 try:
-                    # Before plugin_db / kanban connect, backup and scratch remain untouched in WAL mode.
                     self.assertEqual(imported_plugin_backup.read_bytes()[18], 2)
                     self.assertEqual(imported_ws_other.read_bytes()[18], 2)
 
-                    # Reopen sessions, cron stores, plugin_db("my-plugin"), and workspace HERMES_KANBAN_DB on NFS.
                     with mock.patch.dict(os.environ, {
                         "HOME": str(home),
                         "HERMES_HOME": str(imported_dir),
@@ -779,8 +876,6 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         self.assertIsNotNone(self.cron_delivery_queue.get_status(disk_exec["id"]))
                         self.assertEqual(self.cron_notepad.get_note("disk-job", "last"), "from-disk")
 
-                        # Opening plugin_db("my-plugin") converts ONLY data.db to DELETE while preserving rows;
-                        # read-only backup.sqlite beside it stays untouched in WAL mode.
                         p_reopened = plugin_storage_mod.plugin_db("my-plugin")
                         try:
                             self.assertEqual(p_reopened.execute("SELECT k, v FROM kv").fetchall(), [("from", "disk")])
@@ -789,8 +884,6 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         finally:
                             p_reopened.close()
 
-                        # Opening the workspace Kanban board via HERMES_KANBAN_DB converts ONLY that board
-                        # to DELETE before writable use while preserving rows; scratch.sqlite stays untouched.
                         kb_reopened = kanban_connect_mod.connect()
                         try:
                             rows = kb_reopened.execute("SELECT id, title FROM tasks").fetchall()
@@ -804,204 +897,232 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
 
                     for db in (*expected_dbs, imported_plugin_active, imported_ws_kanban):
                         _assert_delete_on_disk(self, db)
-                    # Unrelated files beside plugin data.db and inside workspace remain untouched!
                     self.assertEqual(imported_plugin_backup.read_bytes()[18], 2)
                     self.assertEqual(imported_ws_other.read_bytes()[18], 2)
+                finally:
+                    imported_plugin_backup.chmod(0o644)
 
-                    # Fail-closed check: a locked WAL Kanban board on governed NFS HOME refuses writable open.
-                    locked_board = home / "locked-workspace/kanban.db"
-                    locked_board.parent.mkdir(parents=True)
-                    blocker = sqlite3.connect(str(locked_board), isolation_level=None)
-                    try:
-                        blocker.execute("PRAGMA journal_mode=WAL")
-                        blocker.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
-                        blocker.execute("INSERT INTO tasks VALUES ('held')")
-                        blocker.execute("BEGIN")
-                        blocker.execute("SELECT COUNT(*) FROM tasks").fetchone()
-                        with mock.patch.dict(os.environ, {
+    def test_locked_wal_kanban_board_on_nfs_home_refuses_writable_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            kanban_connect_mod = modules["kanban_connect"]
+            state_wal_mod = modules["state_wal"]
+
+            locked_board = home / "locked-workspace/kanban.db"
+            locked_board.parent.mkdir(parents=True)
+            blocker = sqlite3.connect(str(locked_board), isolation_level=None)
+            try:
+                blocker.execute("PRAGMA journal_mode=WAL")
+                blocker.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
+                blocker.execute("INSERT INTO tasks VALUES ('held')")
+                blocker.execute("BEGIN")
+                blocker.execute("SELECT COUNT(*) FROM tasks").fetchone()
+                with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                        mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                        mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                        mock.patch.dict(os.environ, {
                             "HOME": str(home),
-                            "HERMES_HOME": str(imported_dir),
+                            "HERMES_HOME": str(hermes_dir),
                             "HERMES_MANAGED_DIR": str(managed_dir),
                             "CETIRUN_HERMES_NFS_HOME": "true",
                             "HERMES_KANBAN_DB": str(locked_board),
                         }):
-                            self._reset_caches()
-                            with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
-                                kanban_connect_mod.connect()
-                        blocker.execute("COMMIT")
-                    finally:
-                        blocker.close()
+                    self._reset_caches()
+                    with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                        kanban_connect_mod.connect()
+                blocker.execute("COMMIT")
+            finally:
+                blocker.close()
 
-                    # Linux POSIX lock preservation: opening a second connection to an already-open
-                    # plugin_db() or Kanban board must NOT release POSIX fcntl locks held by the first connection.
-                    def _other_process_can_exclusive_lock(db_path: Path) -> bool:
-                        probe = (
-                            "import sqlite3, sys\n"
-                            f"c = sqlite3.connect({str(db_path)!r}, timeout=0.0, isolation_level=None)\n"
-                            "try:\n"
-                            " c.execute('BEGIN EXCLUSIVE'); c.execute('ROLLBACK'); sys.exit(0)\n"
-                            "except sqlite3.OperationalError:\n"
-                            " sys.exit(1)\n"
-                            "finally:\n"
-                            " c.close()\n"
-                        )
-                        return subprocess.run([sys.executable, "-c", probe], check=False).returncode == 0
+    def test_live_reopen_preserves_linux_posix_fcntl_locks_on_plugin_and_kanban_stores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            plugin_storage_mod = modules["plugin_storage"]
+            kanban_connect_mod = modules["kanban_connect"]
+            state_wal_mod = modules["state_wal"]
+            ws_kanban = home / "workspace/kanban.db"
+            ws_kanban.parent.mkdir(parents=True)
 
-                    with mock.patch.dict(os.environ, {
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.dict(os.environ, {
                         "HOME": str(home),
-                        "HERMES_HOME": str(imported_dir),
+                        "HERMES_HOME": str(hermes_dir),
                         "HERMES_MANAGED_DIR": str(managed_dir),
                         "CETIRUN_HERMES_NFS_HOME": "true",
-                        "HERMES_KANBAN_DB": str(imported_ws_kanban),
+                        "HERMES_KANBAN_DB": str(ws_kanban),
                     }):
-                        self._reset_caches()
-                        p1 = plugin_storage_mod.plugin_db("my-plugin")
-                        try:
-                            p1.execute("BEGIN IMMEDIATE")
-                            p1.execute("INSERT OR REPLACE INTO kv VALUES ('lock', 'held')")
-                            self.assertFalse(_other_process_can_exclusive_lock(imported_plugin_active))
-                            # Second open of the same plugin store must not cancel p1's POSIX lock.
-                            p2 = plugin_storage_mod.plugin_db("my-plugin")
-                            p2.close()
-                            self.assertFalse(
-                                _other_process_can_exclusive_lock(imported_plugin_active),
-                                "second plugin_db() open released first connection's POSIX lock",
-                            )
-                            p1.rollback()
-                        finally:
-                            p1.close()
-
-                        k1 = kanban_connect_mod.connect()
-                        try:
-                            k1.execute("BEGIN IMMEDIATE")
-                            k1.execute(
-                                "INSERT OR REPLACE INTO tasks (id, title, status, created_at) "
-                                "VALUES ('t-lock', 'held', 'todo', 1700000002)"
-                            )
-                            self.assertFalse(_other_process_can_exclusive_lock(imported_ws_kanban))
-                            # Second connect() on the same Kanban board must not cancel k1's POSIX lock.
-                            k2 = kanban_connect_mod.connect()
-                            k2.close()
-                            self.assertFalse(
-                                _other_process_can_exclusive_lock(imported_ws_kanban),
-                                "second kanban connect() released first connection's POSIX lock",
-                            )
-                            k1.execute("ROLLBACK")
-                        finally:
-                            k1.close()
-
-                    # Local scratch Kanban board (outside governed NFS HOME): closed WAL is NOT rewritten,
-                    # and an already-open healthy WAL board is NOT refused under native handling.
-                    scratch_kanban = root / "local-scratch/kanban.db"
-                    scratch_kanban.parent.mkdir(parents=True)
-                    with mock.patch.dict(os.environ, {
-                        "HOME": str(home),
-                        "HERMES_HOME": str(archive_stage),
-                        "HERMES_MANAGED_DIR": absent_managed,
-                        "HERMES_KANBAN_DB": str(scratch_kanban),
-                    }):
-                        self._reset_caches()
-                        sk_seed = kanban_connect_mod.connect()
-                        try:
-                            sk_seed.execute(
-                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('s-1', 'scratch', 'todo', 1700000003)"
-                            )
-                            sk_seed.commit()
-                        finally:
-                            sk_seed.close()
-                    self.assertEqual(scratch_kanban.read_bytes()[18], 2)
-                    kanban_connect_mod._INITIALIZED_PATHS.discard(str(scratch_kanban.resolve()))
-
-                    with mock.patch.dict(os.environ, {
-                        "HOME": str(home),
-                        "HERMES_HOME": str(imported_dir),
-                        "HERMES_MANAGED_DIR": str(managed_dir),
-                        "CETIRUN_HERMES_NFS_HOME": "true",
-                        "HERMES_KANBAN_DB": str(scratch_kanban),
-                    }):
-                        self._reset_caches()
-                        # 1. Closed WAL board on local scratch stays WAL (not rewritten to DELETE).
-                        sk_closed = kanban_connect_mod.connect()
-                        try:
-                            self.assertEqual(sk_closed.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-                        finally:
-                            sk_closed.close()
-                        self.assertEqual(scratch_kanban.read_bytes()[18], 2)
-
-                        # 2. Already-open healthy WAL board on local scratch is accepted (not refused).
-                        sk_holder = sqlite3.connect(str(scratch_kanban), isolation_level=None)
-                        try:
-                            sk_holder.execute("BEGIN")
-                            sk_holder.execute("SELECT COUNT(*) FROM tasks").fetchone()
-                            kanban_connect_mod._INITIALIZED_PATHS.discard(str(scratch_kanban.resolve()))
-                            sk_second = kanban_connect_mod.connect()
-                            try:
-                                rows = sk_second.execute("SELECT id, title FROM tasks").fetchall()
-                                self.assertEqual([(r[0], r[1]) for r in rows], [("s-1", "scratch")])
-                            finally:
-                                sk_second.close()
-                            sk_holder.execute("COMMIT")
-                        finally:
-                            sk_holder.close()
-
-                    # In-memory fallback for ResponseStore and RunIdempotencyStore when disk open fails:
-                    # managed database.journal_mode=delete must NOT reject :memory: connections, while
-                    # still enforcing DELETE on file-backed stores (both vulnerable and fixed SQLite paths).
-                    from gateway.platforms.api_server_response_store import ResponseStore
-                    from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
-
-                    unopenable_dir = root / "unopenable-dir-as-db"
-                    unopenable_dir.mkdir()
-                    for vuln in (False, True):
-                        with self.subTest(wal_reset_vulnerable=vuln), \
-                                mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=vuln), \
-                                mock.patch.dict(os.environ, {
-                                    "HOME": str(home),
-                                    "HERMES_HOME": str(imported_dir),
-                                    "HERMES_MANAGED_DIR": str(managed_dir),
-                                    "CETIRUN_HERMES_NFS_HOME": "true",
-                                }):
-                            self._reset_caches()
-                            rs = ResponseStore(db_path=str(unopenable_dir))
-                            try:
-                                self.assertIsNone(rs._db_path)
-                                rs.put("resp-1", {"ok": True})
-                                self.assertEqual(rs.get("resp-1"), {"ok": True})
-                            finally:
-                                rs._conn.close()
-                            idem = RunIdempotencyStore(db_path=str(unopenable_dir))
-                            try:
-                                self.assertFalse(idem.durable)
-                                outcome, _ = idem.reserve("scope-a", "key-1", "fp-1", "run-1", {"status": "running"})
-                                self.assertEqual(outcome, "created")
-                            finally:
-                                idem.close()
+                self._reset_caches()
+                p1 = plugin_storage_mod.plugin_db("lock-plugin")
+                plugin_db_path = hermes_dir / "plugin-data/lock-plugin/data.db"
+                try:
+                    p1.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                    p1.commit()
+                    p1.execute("BEGIN IMMEDIATE")
+                    p1.execute("INSERT OR REPLACE INTO kv VALUES ('lock', 'held')")
+                    self.assertFalse(_other_process_can_exclusive_lock(plugin_db_path))
+                    p2 = plugin_storage_mod.plugin_db("lock-plugin")
+                    p2.close()
+                    self.assertFalse(
+                        _other_process_can_exclusive_lock(plugin_db_path),
+                        "second plugin_db() open released first connection's POSIX lock",
+                    )
+                    p1.rollback()
                 finally:
-                    imported_plugin_backup.chmod(0o644)
+                    p1.close()
 
-                # Orphan WAL sidecar without state.db in an imported archive must abort before activation
-                # and preserve the recovery file without deleting it.
+                k1 = kanban_connect_mod.connect()
+                try:
+                    k1.execute("BEGIN IMMEDIATE")
+                    k1.execute(
+                        "INSERT OR REPLACE INTO tasks (id, title, status, created_at) "
+                        "VALUES ('t-lock', 'held', 'todo', 1700000002)"
+                    )
+                    self.assertFalse(_other_process_can_exclusive_lock(ws_kanban))
+                    k2 = kanban_connect_mod.connect()
+                    k2.close()
+                    self.assertFalse(
+                        _other_process_can_exclusive_lock(ws_kanban),
+                        "second kanban connect() released first connection's POSIX lock",
+                    )
+                    k1.execute("ROLLBACK")
+                finally:
+                    k1.close()
+
+    def test_local_scratch_kanban_board_outside_governed_home_uses_native_handling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            kanban_connect_mod = modules["kanban_connect"]
+            state_wal_mod = modules["state_wal"]
+            scratch_kanban = root / "local-scratch/kanban.db"
+            scratch_kanban.parent.mkdir(parents=True)
+            absent_managed = str(root / "no-managed-dir")
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
+                with mock.patch.dict(os.environ, {
+                    "HOME": str(home),
+                    "HERMES_HOME": str(root / "seed-home"),
+                    "HERMES_MANAGED_DIR": absent_managed,
+                    "HERMES_KANBAN_DB": str(scratch_kanban),
+                }):
+                    self._reset_caches()
+                    sk_seed = kanban_connect_mod.connect()
+                    try:
+                        sk_seed.execute(
+                            "INSERT INTO tasks (id, title, status, created_at) VALUES ('s-1', 'scratch', 'todo', 1700000003)"
+                        )
+                        sk_seed.commit()
+                    finally:
+                        sk_seed.close()
+                self.assertEqual(scratch_kanban.read_bytes()[18], 2)
+                kanban_connect_mod._INITIALIZED_PATHS.discard(str(scratch_kanban.resolve()))
+
+                with mock.patch.dict(os.environ, {
+                    "HOME": str(home),
+                    "HERMES_HOME": str(hermes_dir),
+                    "HERMES_MANAGED_DIR": str(managed_dir),
+                    "CETIRUN_HERMES_NFS_HOME": "true",
+                    "HERMES_KANBAN_DB": str(scratch_kanban),
+                }):
+                    self._reset_caches()
+                    # 1. Closed WAL board on local scratch stays WAL (not rewritten to DELETE).
+                    sk_closed = kanban_connect_mod.connect()
+                    try:
+                        self.assertEqual(sk_closed.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                    finally:
+                        sk_closed.close()
+                    self.assertEqual(scratch_kanban.read_bytes()[18], 2)
+
+                    # 2. Already-open healthy WAL board on local scratch is accepted (not refused).
+                    sk_holder = sqlite3.connect(str(scratch_kanban), isolation_level=None)
+                    try:
+                        sk_holder.execute("BEGIN")
+                        sk_holder.execute("SELECT COUNT(*) FROM tasks").fetchone()
+                        kanban_connect_mod._INITIALIZED_PATHS.discard(str(scratch_kanban.resolve()))
+                        sk_second = kanban_connect_mod.connect()
+                        try:
+                            rows = sk_second.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("s-1", "scratch")])
+                        finally:
+                            sk_second.close()
+                        sk_holder.execute("COMMIT")
+                    finally:
+                        sk_holder.close()
+
+    def test_optional_response_and_idempotency_stores_reach_memory_fallback_on_nfs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            state_wal_mod = modules["state_wal"]
+            unopenable_dir = root / "unopenable-dir-as-db"
+            unopenable_dir.mkdir()
+
+            with mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
+                from gateway.platforms.api_server_response_store import ResponseStore
+                from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+
+                for vuln in (False, True):
+                    with self.subTest(wal_reset_vulnerable=vuln), \
+                            mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=vuln), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(home),
+                                "HERMES_HOME": str(hermes_dir),
+                                "HERMES_MANAGED_DIR": str(managed_dir),
+                                "CETIRUN_HERMES_NFS_HOME": "true",
+                            }):
+                        self._reset_caches()
+                        rs = ResponseStore(db_path=str(unopenable_dir))
+                        try:
+                            self.assertIsNone(rs._db_path)
+                            rs.put("resp-1", {"ok": True})
+                            self.assertEqual(rs.get("resp-1"), {"ok": True})
+                        finally:
+                            rs._conn.close()
+                        idem = RunIdempotencyStore(db_path=str(unopenable_dir))
+                        try:
+                            self.assertFalse(idem.durable)
+                            outcome, _ = idem.reserve("scope-a", "key-1", "fp-1", "run-1", {"status": "running"})
+                            self.assertEqual(outcome, "created")
+                        finally:
+                            idem.close()
+
+    def test_runtime_profile_import_rejects_orphan_sidecar_and_corrupt_wal_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+            profiles_mod = modules["profiles"]
+            state_wal_mod = modules["state_wal"]
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.dict(os.environ, {
+                        "HOME": str(home),
+                        "HERMES_HOME": str(hermes_dir),
+                        "HERMES_MANAGED_DIR": str(managed_dir),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }):
+                # 1. Orphan WAL sidecar without state.db aborts before activation and preserves recovery file.
                 orphan_stage = root / "orphan-export/orphan-disk"
                 orphan_stage.mkdir(parents=True)
                 (orphan_stage / "state.db-wal").write_bytes(b"orphan-wal-frame-data")
                 orphan_archive = root / "orphan-profile.tar.gz"
                 with tarfile.open(orphan_archive, "w:gz") as tar:
                     tar.add(orphan_stage, arcname="orphan-disk")
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(hermes_dir),
-                    "HERMES_MANAGED_DIR": str(managed_dir),
-                    "CETIRUN_HERMES_NFS_HOME": "true",
-                }):
-                    self._reset_caches()
-                    with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
-                        profiles_mod.import_profile(str(orphan_archive), name="rejected-orphan")
+                self._reset_caches()
+                with self.assertRaisesRegex(ValueError, "orphan WAL sidecar"):
+                    profiles_mod.import_profile(str(orphan_archive), name="rejected-orphan")
                 self.assertFalse((hermes_dir / "profiles/rejected-orphan").exists())
-                # Original archive recovery payload remains intact.
                 with tarfile.open(orphan_archive, "r:gz") as tar:
                     self.assertIn("orphan-disk/state.db-wal", tar.getnames())
 
-                # Unconvertible WAL archive (corrupted bytes with SQLite WAL header) must abort before activation.
+                # 2. Corrupted WAL header archive aborts before activation.
                 bad_stage = root / "bad-export/bad-disk"
                 bad_stage.mkdir(parents=True)
                 bad_header = bytearray(b"SQLite format 3\x00" + b"\x00" * 84)
@@ -1011,16 +1132,9 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 bad_archive = root / "bad-profile.tar.gz"
                 with tarfile.open(bad_archive, "w:gz") as tar:
                     tar.add(bad_stage, arcname="bad-disk")
-
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(hermes_dir),
-                    "HERMES_MANAGED_DIR": str(managed_dir),
-                    "CETIRUN_HERMES_NFS_HOME": "true",
-                }):
-                    self._reset_caches()
-                    with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
-                        profiles_mod.import_profile(str(bad_archive), name="rejected-disk")
+                self._reset_caches()
+                with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                    profiles_mod.import_profile(str(bad_archive), name="rejected-disk")
                 self.assertFalse((hermes_dir / "profiles/rejected-disk").exists())
 
 

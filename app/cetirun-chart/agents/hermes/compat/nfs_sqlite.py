@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 from urllib.parse import quote
 
@@ -54,15 +56,86 @@ def nfs_delete_enforced() -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "delete"
 
 
-def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
-    """Resolve canonical path, retrying transient OSError before failing closed."""
+_MAX_SYMLINK_HOPS = 40
+
+
+def _lstat_entry(path: Path, *, retries: int = 1) -> os.stat_result | None:
+    """Call os.lstat with retry on transient non-ENOENT/ENOTDIR OSErrors.
+
+    Returns None only when the path is genuinely absent (FileNotFoundError or
+    NotADirectoryError). Raises OSError on indeterminate lookup failures such as
+    NFS ESTALE, EIO, or EACCES instead of masking them as missing like Path.exists().
+    """
     for attempt in range(retries + 1):
         try:
-            return Path(os.path.realpath(path))
+            return os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         except OSError:
             if attempt == retries:
                 raise
     raise AssertionError("unreachable")
+
+
+def _readlink_with_retry(path: Path, *, retries: int = 1) -> str:
+    for attempt in range(retries + 1):
+        try:
+            return os.readlink(path)
+        except OSError:
+            if attempt == retries:
+                raise
+    raise AssertionError("unreachable")
+
+
+def lstat_path(display_root: Path | None, path: Path, *, context: str = "filesystem lookup failed") -> os.stat_result | None:
+    """Strict lstat wrapper that converts indeterminate lookup OSErrors into RetainedWALError."""
+    try:
+        return _lstat_entry(path)
+    except OSError as exc:
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"{context}: {type(exc).__name__}")) from exc
+
+
+def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
+    """Resolve symlinks strictly for every existing prefix component.
+
+    Unlike os.path.realpath(..., strict=False), never silently leaves an ancestor symlink
+    unresolved after an intermittent NFS OSError (such as ESTALE, EIO, or EACCES). Missing
+    trailing components (ENOENT/ENOTDIR) are appended lexically after the resolved prefix.
+    """
+    raw = os.path.abspath(os.fspath(path))
+    parts = [part for part in raw.split(os.sep) if part and part != "."]
+    resolved = Path(os.sep)
+    symlink_hops = 0
+    idx = 0
+    while idx < len(parts):
+        part = parts[idx]
+        idx += 1
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        entry = _lstat_entry(candidate, retries=retries)
+        if entry is None:
+            current = resolved
+            for tail_part in (part, *parts[idx:]):
+                if tail_part == "..":
+                    current = current.parent
+                elif tail_part and tail_part != ".":
+                    current = current / tail_part
+            return current
+        if stat.S_ISLNK(entry.st_mode):
+            symlink_hops += 1
+            if symlink_hops > _MAX_SYMLINK_HOPS:
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(candidate))
+            target = _readlink_with_retry(candidate, retries=retries)
+            target_parts = [item for item in target.split(os.sep) if item and item != "."]
+            if os.path.isabs(target):
+                resolved = Path(os.sep)
+            parts = target_parts + parts[idx:]
+            idx = 0
+            continue
+        resolved = candidate
+    return resolved
 
 
 def _path_device(path: Path, *, retries: int = 1) -> int | None:
@@ -193,13 +266,19 @@ def wal_recovery_message(display_root: Path | None, path: Path, detail: str) -> 
 
 
 def _check_sidecar_paths(display_root: Path | None, path: Path) -> bool:
-    """Check -wal/-shm sidecars via lstat/stat only (never opening file descriptors)."""
+    """Check -wal/-shm sidecars via strict lstat only (never opening file descriptors or
+    masking intermittent NFS lookup errors as absence)."""
     wal_path = path.with_name(path.name + "-wal")
     shm_path = path.with_name(path.name + "-shm")
+    found = False
     for sidecar in (wal_path, shm_path):
-        if sidecar.is_symlink():
+        entry = lstat_path(display_root, sidecar, context=f"cannot inspect {sidecar.name}")
+        if entry is None:
+            continue
+        if stat.S_ISLNK(entry.st_mode):
             raise RetainedWALError(wal_recovery_message(display_root, path, f"{sidecar.name} is a symlink"))
-    return wal_path.exists() or shm_path.exists()
+        found = True
+    return found
 
 
 def resolve_database(
@@ -212,20 +291,24 @@ def resolve_database(
     current = base
     for part in relative.parts[:-1]:
         current = current / part
-        if current.is_symlink():
+        entry = lstat_path(display_root, current, context="cannot inspect database parent directory")
+        if entry is None:
+            return None
+        if stat.S_ISLNK(entry.st_mode):
             raise RetainedWALError(wal_recovery_message(display_root, current, "database parent directory is a symlink"))
-        if not current.exists() or not current.is_dir():
+        if not stat.S_ISDIR(entry.st_mode):
             return None
     target = current / relative.parts[-1]
     has_sidecars = _check_sidecar_paths(display_root, target)
-    if target.is_symlink():
-        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
-    if not target.exists():
+    entry = lstat_path(display_root, target, context="cannot inspect database path")
+    if entry is None:
         if has_sidecars:
             raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
         return None
-    if not target.is_file():
-        if allow_directory_fallback and target.is_dir():
+    if stat.S_ISLNK(entry.st_mode):
+        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
+    if not stat.S_ISREG(entry.st_mode):
+        if allow_directory_fallback and stat.S_ISDIR(entry.st_mode):
             if has_sidecars:
                 raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
             return None
@@ -256,13 +339,14 @@ def sqlite_wal_status(display_root: Path | None, path: Path) -> tuple[bool, bool
     where no live SQLite connection holds POSIX locks on path in this process.
     """
     has_sidecars = _check_sidecar_paths(display_root, path)
-    if path.is_symlink():
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
-    if not path.exists():
+    entry = lstat_path(display_root, path, context="cannot inspect database path")
+    if entry is None:
         if has_sidecars:
             raise RetainedWALError(wal_recovery_message(display_root, path, "orphan WAL sidecar files exist"))
         return False, False, False
-    if not path.is_file():
+    if stat.S_ISLNK(entry.st_mode):
+        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
+    if not stat.S_ISREG(entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, path, "database path is not a regular file"))
     try:
         with path.open("rb") as handle:
@@ -341,19 +425,16 @@ def _inspect_or_convert_live_store(
     remove sidecars it creates on close).
     """
     has_sidecars = _check_sidecar_paths(display_root, path)
-    if path.is_symlink():
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
-    if not path.exists():
+    entry = lstat_path(display_root, path, context="cannot inspect database path")
+    if entry is None:
         if has_sidecars:
             raise RetainedWALError(wal_recovery_message(display_root, path, "orphan WAL sidecar files exist"))
         return False
-    if not path.is_file():
+    if stat.S_ISLNK(entry.st_mode):
+        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
+    if not stat.S_ISREG(entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, path, "database path is not a regular file"))
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"unreadable file: {type(exc).__name__}")) from exc
-    if size == 0:
+    if entry.st_size == 0:
         if has_sidecars:
             raise RetainedWALError(
                 wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside empty database file")
@@ -475,6 +556,7 @@ def prepare_imported_profile_for_nfs(profile_root: Path) -> list[Path]:
     """Convert staged per-profile WAL databases to DELETE or abort before profile activation."""
     if not nfs_delete_enforced():
         return []
-    if profile_root.is_symlink() or not profile_root.is_dir():
+    entry = lstat_path(profile_root, profile_root, context="cannot inspect imported profile directory")
+    if entry is None or stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
         raise RetainedWALError("RetainedSQLiteWALDatabase: imported profile directory is invalid")
     return reconcile_databases(profile_root, iter_profile_databases(profile_root))
