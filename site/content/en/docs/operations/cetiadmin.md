@@ -125,11 +125,14 @@ those of `cetiadmin.platformReadNamespaces`; the nodes; the cluster-wide Cilium
 policies; and the delivery destination of the monitor. It leaves out CetiAdmin
 itself, times, messages, addresses, and the replacement of a clean, healthy
 Pod. A Pod that is unhealthy or has restarted counts with its name and UID, as
-does each PVC, and a container restart is a change.
+does each PVC, and a container restart is a change. The labels of a Pod count
+only as the network policy selectors that select it: a DNS Pod that loses the
+labels of the DNS peers of a policy is a change, another label is not.
 
-The run ends after the check when that state is the same as in the last
-complete run, that run is less than 24 hours old, the issue state that it saved
-is unchanged, the complete run before it found the same state and the same
+The run ends after the check when each read of the check succeeded, the state
+is the same as in the last complete run, that run is less than 24 hours old,
+the issue state that it saved is unchanged and has no issue with the fault
+`Unassessed`, the complete run before it found the same state and the same
 issues, and no Slack report waits for its delivery check. Otherwise the run is
 complete. At its end, it reads the state again, and it records that state with
 the issue state that it saved only when the state is still the one that the
@@ -138,6 +141,12 @@ neither read, so a complete run alone never lets a later run skip. A check that
 fails makes the run complete, and after a complete run that could not record
 its state, or that was the first to find its state or its issues, the next run
 is complete too.
+
+A read of the check that fails or is denied makes each run complete until it
+succeeds, because a complete run can read the same state in another way, for
+example a route by its name. A complete run that cannot judge an object of that
+state, because a request about it failed or timed out, saves it as an issue
+with the fault `Unassessed`, and each run is complete until a run judges it.
 
 So the monitor reports a change of that state at the next run, as before. A
 problem that does not change that state waits for the next complete run, within

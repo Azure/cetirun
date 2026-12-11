@@ -91,8 +91,18 @@ class AssetContractTest(unittest.TestCase):
         # A run that saved its state commits, also after failed or denied requests: the commit and the confirmation
         # decide whether its state is recorded.
         self.assertIn("Run it after every run that saved its state, also when some of its requests failed or were "
-                      "denied: it decides from the state whether to record it.",
+                      "denied: it decides from the state whether to record it, and an `Unassessed` issue (step 2) "
+                      "keeps the next tick complete.",
                       " ".join(prompt[prompt.index("## 6. Save the outcome"):].split()))
+        # An object that a run could not judge is saved with the fault that the check looks for; a permission gap
+        # is not one.
+        fault = re.search(r'^UNASSESSED = "(\w+)"$', (ASSETS / "scripts/monitor_digest.py").read_text(), re.M).group(1)
+        issue_state = " ".join(prompt[prompt.index("## 2. Load the private issue state"):
+                                      prompt.index("## 3. Separate new")].split())
+        self.assertIn(f"keep its known records and save one more with the fault `{fault}`", issue_state)
+        self.assertIn("A Forbidden answer, a denied exec, or a namespace whose Pods you may not list is a permission gap "
+                      f"that you report, not a reason for `{fault}`.", issue_state)
+        self.assertIn(f"has no `{fault}` issue (step 2)", " ".join(prompt.split()))
 
     def test_command_examples_select_context_and_history_preserving_rollback(self):
         helm_rollbacks = 0

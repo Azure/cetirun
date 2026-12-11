@@ -10,10 +10,14 @@ Pods CetiAdmin may list, the workloads, Pods, PVCs, Services with their ports an
 tuple), routes, and network policies; the nodes; the cluster-wide Cilium policies; and the delivery destination of
 the monitor. CetiAdmin's own Agent and namespace are left out, and so are times, messages, addresses, the names of
 clean, healthy Pods, and other values that change while the state stays the same; a Pod that is unhealthy or has
-restarted keeps its name and UID, so does each PVC, and each container's restart count stays in. check prints
-{"result": "unchanged"} only when the digest of that state equals the one that the last completed run committed,
-that run checked less than FULL_RUN_INTERVAL ago and confirmed an earlier one, monitor-state.json is still the issue
-state that it saved, and no Slack report waits for its delivery check. Otherwise it prints
+restarted keeps its name and UID, so does each PVC, and each container's restart count stays in. A Pod's labels count
+only as the network policy selectors that select it: a Pod that leaves a policy's DNS peers is a change, another
+label is not. check prints {"result": "unchanged"} only when each of its reads succeeded, the digest of that state
+equals the one that the last completed run committed, that run checked less than FULL_RUN_INTERVAL ago and
+confirmed an earlier one, monitor-state.json is still the issue state that it saved and has no issue with the fault
+Unassessed, and no Slack report waits for its delivery check. A read that failed or was denied leaves out state that
+a complete run can read in another way, such as a route by its name, and an Unassessed issue is an object that a
+complete run could not judge: each keeps every tick complete. Otherwise check prints
 {"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that checkId. A check first ends
 the pending digest of any earlier check, and a failure is a change without a pending digest, so a run that cannot
 check runs the whole task and cannot commit an earlier run's state.
@@ -73,6 +77,12 @@ CILIUM = "ciliumnetworkpolicies.cilium.io"
 CILIUM_CLUSTER = "ciliumclusterwidenetworkpolicies.cilium.io"
 PRESSURE = ("DiskPressure", "MemoryPressure", "NetworkUnavailable", "PIDPressure")
 MAX_SECTIONS_SHOWN = 20
+# The fault of an issue key for an object that a complete run could not judge.
+UNASSESSED = "Unassessed"
+# The labels that Cilium gives each endpoint besides its Pod's labels.
+POD_NAMESPACE = "io.kubernetes.pod.namespace"
+NAMESPACE_LABELS = "io.cilium.k8s.namespace.labels."
+SERVICE_ACCOUNT = "io.cilium.k8s.policy.serviceaccount"
 
 
 class DigestError(Exception):
@@ -206,9 +216,9 @@ def read_digest(directory, name, instance_uid, fields):
 
 
 def saved_assessment(directory):
-    """The issue state that the monitor saved, monitor-state.json, from one read: the SHA-256 of the file, and the
-    SHA-256 of the sorted keys of its knownIssues, or None for keys that it does not have. None when the file is
-    missing or not a private file of at most MAX_FILE_BYTES."""
+    """The issue state that the monitor saved, monitor-state.json, from one read: the SHA-256 of the file, the SHA-256
+    of the sorted keys of its knownIssues or None for keys that it does not have, and whether the fault of one of
+    those keys is UNASSESSED. None when the file is missing or not a private file of at most MAX_FILE_BYTES."""
     try:
         descriptor = os.open(directory / ISSUE_STATE, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
@@ -226,7 +236,9 @@ def saved_assessment(directory):
     except (UnicodeDecodeError, ValueError, AttributeError):
         issues = None
     keys = hashlib.sha256(json.dumps(sorted(issues)).encode()).hexdigest() if isinstance(issues, dict) else None
-    return hashlib.sha256(data).hexdigest(), keys
+    # Issue keys end with their fault: <Agent UID>/<namespace>/<resource kind>/<resource name>/<fault>.
+    unassessed = isinstance(issues, dict) and any(key.rsplit("/", 1)[-1] == UNASSESSED for key in issues)
+    return hashlib.sha256(data).hexdigest(), keys, unassessed
 
 
 def pending_delivery(directory):
@@ -302,7 +314,8 @@ class Kubectl:
         answer = out.strip()
         if answer == "yes" and not code:
             return True
-        if answer == "no":
+        # A denial can carry the authorizer's reason, such as AKS's "no - Azure does not have opinion for this user."
+        if answer == "no" or answer.startswith("no - "):
             return False
         return failure or "invalid_response"
 
@@ -358,8 +371,9 @@ def pod_owner(meta):
     return f"{kind}/{name}"
 
 
-def object_line(item):
-    """One line of an object's state in a namespace, or None for an object that the digest leaves out."""
+def object_line(item, selected="-"):
+    """One line of an object's state in a namespace, or None for an object that the digest leaves out. selected is,
+    for a Pod, the network policy selectors that select it."""
     kind = item.get("kind")
     meta, spec, status = parts(item)
     name = meta.get("name")
@@ -394,7 +408,7 @@ def object_line(item):
         # the same restart count and reason. The replacement of a clean, healthy Pod is churn, not a change.
         identity = "" if clean else f" pod={meta.get('name')}/{meta.get('uid')}"
         return (f"pod {owner}{identity} phase={status.get('phase') or '-'} ready={ready} "
-                f"reason={status.get('reason') or '-'} terminating={'deletionTimestamp' in meta} "
+                f"reason={status.get('reason') or '-'} terminating={'deletionTimestamp' in meta} selectedBy={selected} "
                 f"{' '.join(sorted(containers))}")
     if kind == "Service":
         # A Service port that leads to no port of its Pods breaks the route while every Pod stays Ready.
@@ -439,7 +453,8 @@ def endpoint_lines(slices):
             for (service, ports), (ready, total) in counts.items()]
 
 
-def namespace_lines(kubectl, namespace, optional):
+def namespace_items(kubectl, namespace, optional):
+    """The objects of a namespace, and an error line for each resource that could not be read."""
     resources = [*NAMESPACED, *optional]
     items, failure = kubectl.items(",".join(resources), namespace)
     errors = []
@@ -452,7 +467,113 @@ def namespace_lines(kubectl, namespace, optional):
                 errors.append(f"error {resource} {failure}")
             else:
                 items.extend(found)
-    lines = [line for line in map(object_line, items) if line]
+    return items, errors
+
+
+def selects(selector, labels):
+    """Whether a label selector selects these labels, as Kubernetes matches them: an empty selector selects all."""
+    if not isinstance(selector, dict):
+        return False
+    match, expressions = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
+    if not isinstance(match, dict) or not isinstance(expressions, list):
+        return False
+    if any(labels.get(key) != value for key, value in match.items()):
+        return False
+    for requirement in expressions:
+        if not isinstance(requirement, dict):
+            return False
+        key, operator, values = requirement.get("key"), requirement.get("operator"), requirement.get("values") or []
+        if not isinstance(key, str) or not isinstance(values, list):
+            return False
+        found = key in labels and labels[key] in values
+        if not ((operator == "In" and found) or (operator == "NotIn" and not found)
+                or (operator == "Exists" and key in labels) or (operator == "DoesNotExist" and key not in labels)):
+            return False
+    return True
+
+
+def plain_label(key):
+    """A Cilium selector key without the source of a Kubernetes label, k8s: or any:."""
+    if isinstance(key, str):
+        source, separator, name = key.partition(":")
+        if separator and source in ("k8s", "any"):
+            return name
+    return key
+
+
+def cilium_selector(selector):
+    """A Cilium endpoint selector with plain label keys, or None for one that is not an object."""
+    if not isinstance(selector, dict):
+        return None
+    match, expressions = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
+    if not isinstance(match, dict) or not isinstance(expressions, list):
+        return None
+    return {"matchLabels": {plain_label(key): value for key, value in match.items()},
+            "matchExpressions": [{**entry, "key": plain_label(entry.get("key"))} if isinstance(entry, dict) else entry
+                                 for entry in expressions]}
+
+
+def names_namespace(selector):
+    """Whether a Cilium selector with plain label keys selects by namespace."""
+    if selector is None:
+        return False
+    keys = [*selector["matchLabels"], *(entry.get("key") for entry in selector["matchExpressions"]
+                                        if isinstance(entry, dict))]
+    return any(isinstance(key, str) and (key == POD_NAMESPACE or key.startswith(NAMESPACE_LABELS)) for key in keys)
+
+
+def policy_selectors(policies, namespace):
+    """The Pod selectors of the network policies of a namespace, or of the cluster for None: each as the namespace
+    that it selects in or None for any, a namespace selector or None, a Pod selector, and whether it is Cilium's."""
+    selectors = []
+    for policy in policies:
+        kind, spec = policy.get("kind"), policy.get("spec") or {}
+        if kind == "NetworkPolicy" and isinstance(spec, dict):
+            selectors.append((namespace, None, spec.get("podSelector") or {}, False))
+            for direction, side in (("ingress", "from"), ("egress", "to")):
+                for rule in spec.get(direction) or []:
+                    for peer in (rule.get(side) or []) if isinstance(rule, dict) else []:
+                        if isinstance(peer, dict) and peer.get("namespaceSelector") is not None:
+                            selectors.append((None, peer["namespaceSelector"], peer.get("podSelector") or {}, False))
+                        elif isinstance(peer, dict) and peer.get("podSelector") is not None:
+                            selectors.append((namespace, None, peer["podSelector"], False))
+        elif kind in ("CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"):
+            specs = policy.get("specs")
+            for rules in (policy.get("spec"), *(specs if isinstance(specs, list) else [])):
+                if not isinstance(rules, dict):
+                    continue
+                # A namespaced policy applies to the endpoints of its namespace, and a peer that names no namespace
+                # is in that namespace too.
+                if rules.get("endpointSelector") is not None:
+                    selectors.append((namespace, None, cilium_selector(rules["endpointSelector"]), True))
+                for direction, side in (("ingress", "fromEndpoints"), ("ingressDeny", "fromEndpoints"),
+                                        ("egress", "toEndpoints"), ("egressDeny", "toEndpoints")):
+                    for rule in rules.get(direction) or []:
+                        for peer in (rule.get(side) or []) if isinstance(rule, dict) else []:
+                            plain = cilium_selector(peer)
+                            selectors.append((None if names_namespace(plain) else namespace, None, plain, True))
+    return selectors
+
+
+def selected_by(pod, namespace, selectors, namespace_labels):
+    """A hash of the network policy selectors that select a Pod, or "-" for none. Only this membership counts, so a
+    label that no selector reads, or a change that leaves the Pod in the same selectors, is no change."""
+    meta, spec, _ = parts(pod)
+    labels = meta.get("labels") or {}
+    of_namespace = namespace_labels.get(namespace) or {"kubernetes.io/metadata.name": namespace}
+    # The labels of the Pod's Cilium endpoint: its own, its namespace, its namespace's labels, and its ServiceAccount.
+    cilium = {**labels, POD_NAMESPACE: namespace, SERVICE_ACCOUNT: spec.get("serviceAccountName") or "default",
+              **{NAMESPACE_LABELS + key: value for key, value in of_namespace.items()}}
+    matched = sorted(identity for identity, (scope, namespaces, pods, is_cilium) in selectors
+                     if scope in (None, namespace) and (namespaces is None or selects(namespaces, of_namespace))
+                     and selects(pods, cilium if is_cilium else labels))
+    return short_hash(matched) if matched else "-"
+
+
+def namespace_lines(namespace, items, errors, selectors, namespace_labels):
+    lines = [object_line(item, selected_by(item, namespace, selectors, namespace_labels)
+                         if item.get("kind") == "Pod" else "-") for item in items]
+    lines = [line for line in lines if line]
     lines += endpoint_lines([item for item in items if item.get("kind") == "EndpointSlice"])
     return sorted(lines + errors)
 
@@ -479,7 +600,7 @@ def collect(kubectl, config):
         agent_namespaces = {(agent.get("status") or {}).get("namespace") for agent in managed} - {None, ""}
     agent_namespaces.discard(config["namespace"])
 
-    cluster = []
+    cluster, cluster_policies = [], []
     crds, failure = kubectl.items("customresourcedefinitions.apiextensions.k8s.io",
                                   names=(ROUTES, CILIUM, CILIUM_CLUSTER))
     if failure is not None:
@@ -496,26 +617,34 @@ def collect(kubectl, config):
         if failure is not None:
             cluster.append(f"error {CILIUM_CLUSTER} {failure}")
         else:
+            cluster_policies = policies
             cluster += [f"ciliumclusterwidenetworkpolicy {(policy.get('metadata') or {}).get('name')} "
                         f"spec={short_hash([policy.get('spec'), policy.get('specs')])}" for policy in policies]
     sections["cluster"] = sorted(cluster)
 
     namespaces, failure = kubectl.items("namespaces")
-    readable = set()
+    readable, namespace_labels = set(), {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
         if failure is not None:
             sections["namespaces"] = [f"error namespaces {failure}"]
         else:
-            others = sorted({(item.get("metadata") or {}).get("name") for item in namespaces}
-                            - agent_namespaces - {config["namespace"], None, ""})
+            namespace_labels = {(item.get("metadata") or {}).get("name"): (item.get("metadata") or {}).get("labels")
+                                or {} for item in namespaces}
+            others = sorted(set(namespace_labels) - agent_namespaces - {config["namespace"], None, ""})
             answers = dict(zip(others, pool.map(kubectl.may_list_pods, others)))
             readable = {name for name, answer in answers.items() if answer is True}
             sections["namespaces"] = sorted([f"readable {name}" for name in readable]
                                             + [f"error {name} {answer}" for name, answer in answers.items()
                                                if answer not in (True, False)])
         targets = sorted(agent_namespaces | readable)
-        for name, lines in zip(targets, pool.map(lambda name: namespace_lines(kubectl, name, optional), targets)):
-            sections[f"namespace/{name}"] = lines
+        contents = dict(zip(targets, pool.map(lambda name: namespace_items(kubectl, name, optional), targets)))
+    # A Pod that leaves or joins the selector of a network policy loses or gains traffic while it stays Ready and in
+    # the endpoints of its Services, for example a DNS Pod without the labels of a policy's DNS peers.
+    selectors = [*policy_selectors(cluster_policies, None),
+                 *(selector for name, (items, _) in contents.items() for selector in policy_selectors(items, name))]
+    selectors = list({short_hash(list(selector)): selector for selector in selectors}.items())
+    for name, (items, errors) in contents.items():
+        sections[f"namespace/{name}"] = namespace_lines(name, items, errors, selectors, namespace_labels)
     return sections
 
 
@@ -532,7 +661,9 @@ def check(config, directory):
         # check then fails, so that no later commit can take a state that the current run did not read.
         remove_private(directory, directory_fd, PENDING)
         committed = read_digest(directory, COMMITTED, config["uid"], COMMITTED_FIELDS)
-        digest, hashes = digest_of(collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config))
+        sections = collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config)
+        digest, hashes = digest_of(sections)
+        saved = saved_assessment(directory)
         reasons, changed = [], []
         if committed is None:
             reasons.append("first_check")
@@ -546,13 +677,21 @@ def check(config, directory):
                 reasons.append("full_run_due")
             # A skip relies on the issue state that the committing run saved. A later run that saved its own
             # without a commit, for example after a failed check or before an interruption, makes this run complete.
-            saved = saved_assessment(directory)
             if saved is None or saved[0] != committed["assessment"]:
                 reasons.append("assessment_changed")
             # One run's diagnosis can miss a change that its two reads did not see, such as one that a later change
             # reversed: a skip also needs a second complete run that committed the same state and the same issues.
             if not committed["confirmed"]:
                 reasons.append("unconfirmed")
+        # A read that failed or was denied leaves out state that a complete run can still read in another way, such
+        # as a route by its name, also when two complete runs confirmed the same error: each tick is complete until
+        # the read succeeds.
+        if any(line.startswith("error ") for lines in sections.values() for line in lines):
+            reasons.append("read_failed")
+        # An object that a complete run could not judge, as a request about it failed or timed out, is judged again
+        # at each tick until a run can, also when two runs saved the same issue keys for it.
+        if saved is not None and saved[2]:
+            reasons.append("unassessed")
         if config["deliver"] == "slack" and pending_delivery(directory):
             reasons.append("pending_delivery")
         if not reasons:
@@ -579,7 +718,7 @@ def commit(config, directory, check_id):
         saved = saved_assessment(directory)
         if saved is None or saved[1] is None:
             return {"result": "not_committed", "reasons": ["no_assessment"]}
-        assessment, issues = saved
+        assessment, issues, _ = saved
         # The run assessed the state between its check and this commit. The digest of its check stands for that
         # assessment only when the state at its end is still that state.
         digest, _ = digest_of(collect(Kubectl(time.monotonic() + DEADLINE_SECONDS), config))

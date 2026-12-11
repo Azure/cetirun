@@ -93,7 +93,11 @@ def agent_objects(namespace, name):
          "spec": {"hosts": ["portal.example.test"], "http": [
              {"match": [{"uri": {"prefix": f"/ui/{name}/"}}],
               "route": [{"destination": {"host": f"{name}.{namespace}.svc.cluster.local", "port": {"number": 9120}}}]}]}},
-        {"kind": "NetworkPolicy", "metadata": meta(namespace, name), "spec": {"podSelector": {}, "policyTypes": ["Egress"]}},
+        {"kind": "NetworkPolicy", "metadata": meta(namespace, name),
+         "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [
+             {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                      "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+              "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]}},
         {"kind": "Service", "metadata": meta(namespace, name),
          "spec": {"type": "ClusterIP", "clusterIP": "10.0.1.10", "selector": {"app": name},
                   "ports": [{"name": "http", "port": 9120, "protocol": "TCP", "targetPort": 9120}]}},
@@ -111,8 +115,9 @@ def cluster():
     return {
         "agents": [agent("cetiadmin", "cetirun-cetiadmin"), agent("alpha", "cetirun-alpha"),
                    agent("beta", "cetirun-beta", phase="Suspended", suspended=True)],
-        "namespaces": [{"kind": "Namespace", "metadata": {"name": name}} for name in
-                       ("cetirun-cetiadmin", "cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system", "default")],
+        "namespaces": [{"kind": "Namespace", "metadata": {"name": name, "labels": {"kubernetes.io/metadata.name": name}}}
+                       for name in ("cetirun-cetiadmin", "cetirun-alpha", "cetirun-beta", "cetirun-system", "kube-system",
+                                    "default")],
         "readable": ["cetirun-system", "kube-system", "cetirun-alpha", "cetirun-beta", "cetirun-cetiadmin"],
         "nodes": [node("node-a"), node("node-b")],
         "crds": [ROUTES, CILIUM, CILIUM_CLUSTER],
@@ -134,6 +139,9 @@ def cluster():
                 {"kind": "DaemonSet", "metadata": meta("kube-system", "csi-node"),
                  "status": {"desiredNumberScheduled": 2, "numberReady": 2, "updatedNumberScheduled": 2}},
                 *(pod("kube-system", f"csi-node-{suffix}", "DaemonSet", "csi-node") for suffix in ("q1", "q2")),
+                *(pod("kube-system", f"coredns-6d9f-{suffix}", "ReplicaSet", "coredns-6d9f",
+                      labels={"k8s-app": "kube-dns", "pod-template-hash": "6d9f"}) for suffix in ("d1", "d2")),
+                endpoint_slice("kube-system", "kube-dns", True, True, port=53),
             ],
         },
         "fail": {},
@@ -164,7 +172,7 @@ def kubectl_double():
     if len(args) == 6 and args[:4] == ["auth", "can-i", "list", "pods"] and args[4] == "--namespace":
         if "can-i:" + args[5] in failures:
             fail(failures["can-i:" + args[5]])
-        print("yes" if args[5] in state["readable"] else "no")
+        print("yes" if args[5] in state["readable"] else "no" + state.get("denial", ""))
         raise SystemExit(0 if args[5] in state["readable"] else 1)
     cluster_reads = {
         ("get", "agents.cetirun.microsoft.com", "--output=json"): ("agents", lambda: state["agents"]),
@@ -657,24 +665,116 @@ class MonitorDigestTests(unittest.TestCase):
         self.assertEqual(self.check(), {"result": "unchanged"})
 
 
-    def test_a_read_failure_is_a_stable_change_and_prints_no_command_output(self):
+    def test_a_failed_or_denied_read_keeps_each_tick_complete_and_prints_no_command_output(self):
         self.baseline()
         value = cluster()
-        value["fail"] = {"nodes": "forbidden", "get:cetirun-alpha:" + ROUTES: "forbidden", "can-i:default": "unavailable"}
+        value["fail"] = {"nodes": "forbidden", "get:cetirun-alpha:" + ROUTES: "unavailable", "can-i:default": "unavailable"}
         self.write_cluster(value)
         output = self.check()
-        self.assertEqual(output["reasons"], ["state_changed"])
+        self.assertEqual(output["reasons"], ["state_changed", "read_failed"])
         self.assertEqual(output["sections"], ["namespace/cetirun-alpha", "namespaces", "nodes"])
         self.assertEqual(self.commit(), {"result": "committed"})
-        self.confirm()
-        self.assertEqual(self.check(), {"result": "unchanged"})
+        # A second complete run that meets the same errors confirms the state, but a complete run can still read
+        # what the check could not, such as a route by its name: each tick stays complete while a read fails.
+        self.assertEqual(self.check(), {"reasons": ["unconfirmed", "read_failed"], "result": "changed"})
+        self.save_assessment("the same errors")
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assertEqual(self.check(), {"reasons": ["read_failed"], "result": "changed"})
         # The other objects of the namespace were read one resource at a time.
         calls = [json.loads(line) for line in self.calls_path.read_text().splitlines()]
         self.assertIn(["--context=cetiadmin", "--request-timeout=15s", "get", "pods", "--output=json",
                        "--namespace", "cetirun-alpha"], calls)
         value["fail"] = {}
         self.write_cluster(value)
-        self.assertEqual(self.check()["sections"], ["namespace/cetirun-alpha", "namespaces", "nodes"])
+        self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                        "sections": ["namespace/cetirun-alpha", "namespaces", "nodes"]})
+
+    def test_a_denial_with_its_reason_is_not_a_failed_read(self):
+        # AKS answers a denied access review with its reason.
+        value = cluster()
+        value["denial"] = " - default: Azure does not have opinion for this user."
+        self.write_cluster(value)
+        self.baseline()
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        self.write_cluster(cluster())
+        self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_an_object_that_a_run_could_not_judge_keeps_each_tick_complete(self):
+        unassessed = "alpha-uid/cetirun-alpha/VirtualService/alpha/Unassessed"
+        broken = "alpha-uid/cetirun-alpha/VirtualService/alpha/RouteDrift"
+        self.baseline((unassessed,))
+        # Both runs timed out as they diagnosed the route and saved the same issue keys.
+        self.assertEqual(self.check(), {"reasons": ["unassessed"], "result": "changed"})
+        self.save_assessment("timed out again", (unassessed,))
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.assertEqual(self.check(), {"reasons": ["unassessed"], "result": "changed"})
+        # A run that judges the route saves its fault, and a tick is skipped after a second run agrees.
+        self.save_assessment("judged", (broken,))
+        self.assertEqual(self.commit(), {"result": "committed"})
+        self.confirm("judged again", (broken,))
+        self.assertEqual(self.check(), {"result": "unchanged"})
+        # Only the fault of a key counts, and a permission gap is no Unassessed object.
+        for key in ("platform/binding-uid/cluster/RoleBinding/cluster-wide/Forbidden",
+                    "alpha-uid/cetirun-alpha/Unassessed/alpha/RouteDrift"):
+            with self.subTest(key=key):
+                self.save_assessment("other faults", (key,))
+                self.assertEqual(self.check(), {"reasons": ["assessment_changed"], "result": "changed"})
+
+    def test_a_pod_that_leaves_or_joins_a_network_policy_selector_is_a_change(self):
+        dns_pods = {"matchLabels": {"k8s-app": "kube-dns"}}
+        kube_system = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                       "podSelector": dns_pods}
+
+        def network_policy(*peers):
+            return "NetworkPolicy", {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": list(peers)}]}
+
+        def cilium_policy(*peers):
+            return "CiliumNetworkPolicy", {"endpointSelector": {}, "egress": [{"toEndpoints": list(peers)}]}
+
+        def variant(policy, dns=None, operator=None, namespace=None):
+            value = cluster()
+            alpha = value["objects"]["cetirun-alpha"]
+            alpha[5]["spec"] = {"podSelector": {}, "policyTypes": ["Egress"]}
+            kind, spec = policy
+            alpha.append({"kind": kind, "metadata": meta("cetirun-alpha", "peers"), "spec": spec})
+            for item in value["objects"]["kube-system"]:
+                if item["metadata"]["name"].startswith("coredns-"):
+                    item["metadata"]["labels"] = {"pod-template-hash": "6d9f", **(dns or {"k8s-app": "kube-dns"})}
+            value["objects"]["cetirun-system"][1]["metadata"]["labels"].update(operator or {})
+            value["namespaces"][4]["metadata"]["labels"].update(namespace or {})
+            return value
+
+        moved = {"dns": {"k8s-app": "coredns"}}
+        cases = [
+            # The DNS Service can select its Pods by another label: they stay Ready and in its endpoints.
+            ("a DNS Pod leaves the DNS peers", network_policy(kube_system), moved, True),
+            ("a label that no selector reads", network_policy(kube_system),
+             {"dns": {"k8s-app": "kube-dns", "version": "v2"}}, False),
+            ("a Pod of another namespace gets the peer labels", network_policy(kube_system),
+             {"operator": {"k8s-app": "kube-dns"}}, False),
+            ("a namespace gets the labels of a namespace selector",
+             network_policy({"namespaceSelector": {"matchLabels": {"dns": "true"}}, "podSelector": dns_pods}),
+             {"namespace": {"dns": "true"}}, True),
+            ("an expression", network_policy({"namespaceSelector": {}, "podSelector": {"matchExpressions": [
+                {"key": "k8s-app", "operator": "In", "values": ["kube-dns"]}]}}), moved, True),
+            ("a Cilium peer in another namespace", cilium_policy(
+                {"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s:k8s-app": "kube-dns"}}),
+             moved, True),
+            ("a Cilium peer that names no namespace is in its policy's namespace",
+             cilium_policy({"matchLabels": {"k8s:k8s-app": "kube-dns"}}), moved, False),
+        ]
+        for index, (name, policy, change, changed) in enumerate(cases):
+            with self.subTest(case=name):
+                self.state_dir = self.home / f"cetiadmin-{index}"
+                self.state_dir.mkdir(mode=0o700)
+                self.write_cluster(variant(policy))
+                self.baseline()
+                self.write_cluster(variant(policy, **change))
+                if changed:
+                    self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                                    "sections": ["namespace/kube-system"]})
+                else:
+                    self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_a_check_that_cannot_run_is_a_change_without_a_pending_digest(self):
         self.baseline()
