@@ -312,3 +312,27 @@
         PerModelLimits = Policy['rate_limits']['per_model'],
         Created = todatetime(Policy['created'])
 }
+
+.create-or-alter function with (folder = "CetiRun", docstring = "Every inventory record of the Sandboxes: which type and named pool a Sandbox had, its generation and readiness, and when.", skipvalidation = "true") SandboxInventoryHistory() {
+    Telemetry
+    | where Container == "telemetry" and tostring(Body['log_type']) == "cetirun.inventory.sandbox"
+    | extend Sandbox = Body['sandbox']
+    | project
+        RecordTime = todatetime(Body['time']),
+        Cluster,
+        Action = tostring(Body['action']),
+        SnapshotId = tostring(Body['snapshot_id']),
+        SandboxName = tostring(Sandbox['name']),
+        SandboxUid = tostring(Sandbox['uid']),
+        SandboxType = tostring(Sandbox['type']),
+        // The named pool of the Sandbox, empty for the default registration of
+        // its type. Earlier telemetry programs left it out, and the column is
+        // then empty.
+        Pool = tostring(Sandbox['pool']),
+        Generation = tolong(Sandbox['generation']),
+        // The status of the Ready condition: whether the prerequisites of the
+        // Sandbox, such as its runtime and its HOME StorageClass, are ready, as
+        // the operator last assessed them. Empty until it has.
+        Ready = tostring(Sandbox['ready']),
+        Created = todatetime(Sandbox['created'])
+}

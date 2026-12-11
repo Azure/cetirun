@@ -415,6 +415,28 @@ SkillReleases()
 | order by Cluster asc, TeamName asc, Timestamp desc
 ```
 
+The telemetry program also writes a record of each Sandbox. The record has the
+type, the named pool and the generation of the Sandbox, and the status of its
+`Ready` condition. This condition says if the prerequisites of the Sandbox,
+such as its runtime and its HOME StorageClass, are ready.
+`SandboxInventoryHistory()` reads these records.
+
+`Pool` is empty for a Sandbox that uses the default registration of its type.
+Records from a telemetry program of CetiRun v0.2.3 or earlier have no pool. The
+`Sandbox` column of `AgentInventory()` names the Sandbox of each Agent. For
+example, the current Agents of each Sandbox type and pool:
+
+```kusto
+let sandboxes = SandboxInventoryHistory()
+    | summarize arg_max(RecordTime, Action, SandboxType, Pool) by Cluster, SandboxName
+    | where Action != "delete";
+AgentInventory()
+| where isnotempty(Sandbox)
+| join kind=leftouter sandboxes on $left.Cluster == $right.Cluster, $left.Sandbox == $right.SandboxName
+| summarize Agents = count() by Cluster, SandboxType, Pool
+| order by Cluster asc, SandboxType asc, Pool asc
+```
+
 ## Query functions
 
 The cluster template creates these functions:
@@ -429,6 +451,7 @@ The cluster template creates these functions:
 | `CetiRunLogs` | `KubeEvents()` | One Kubernetes event version |
 | `CetiRunLogs` | `AgentInventoryHistory()`, `AgentInventory()` | Each record of an Agent's namespace, owner, Team, Agent Policy, chart version, image and key budget; the current Agents |
 | `CetiRunLogs` | `AgentPolicyInventoryHistory()` | Each record of an Agent Policy, with the budget, the model access and the request limits that it gives its Agents |
+| `CetiRunLogs` | `SandboxInventoryHistory()` | Each record of a Sandbox's type, named pool, generation and `Ready` status |
 | `CetiRunLogs` | `InventorySnapshots()` | One complete inventory snapshot of a kind, per cluster |
 | `CetiRunLogs` | `TeamInventoryHistory()` | Each record of a Team's Agent Policy, role and skill entries, with the digest of its Skill Marketplace selection |
 | `CetiRunLogs` | `SkillReleases()` | One release of the skills of a Team that became current: its selection digest, the repository commit, each skill as `name@version`, and the selected skills that the worker could not publish. A release that becomes current again, for example after a revert, gets another row |

@@ -614,6 +614,25 @@ class AdxScriptTests(unittest.TestCase):
                 self.assertIn(f"Policy['{name}']", history)
         self.assertIn("MaxMonthlyBudgetUSD = todecimal(Policy['max_monthly_budget_usd']),", history)
 
+    def test_sandbox_inventory_reads_each_field_of_the_sandbox_record(self):
+        # Like the Agents: each field of a Sandbox's record has a column, so a query can group Agents by the type and
+        # the named pool of their Sandbox.
+        records = (ROOT / "app/cetirun-operator/internal/telemetry/records.go").read_text()
+        sandbox_type = re.search(r'^\s+LogTypeSandbox\s+= "([^"]+)"$', records, re.M)[1]
+        commands = kusto_commands("cetirun-logs.kql")
+        history = next(command for command in commands if ") SandboxInventoryHistory() {" in command)
+        self.assertIn(f"Container == \"telemetry\" and tostring(Body['log_type']) == \"{sandbox_type}\"", history)
+        self.assertIn("| extend Sandbox = Body['sandbox']", history)
+        names = record_fields("SandboxRecord")
+        self.assertLessEqual({"name", "uid", "type", "pool", "generation", "ready", "created"}, set(names))
+        for name in names:
+            self.assertIn(f"Sandbox['{name}']", history)
+        self.assertIn("SandboxName = tostring(Sandbox['name']),", history)
+        self.assertIn("Pool = tostring(Sandbox['pool']),", history)
+        # The documented query joins the Agents to their Sandbox by its name.
+        agents = next(command for command in commands if ") AgentInventoryHistory() {" in command)
+        self.assertIn("Sandbox = tostring(Agent['sandbox']),", agents)
+
     def test_gateway_daily_usage_reads_only_its_table_and_follows_it(self):
         create, retention, caching = kusto_commands("cetirun-gateway-usage.kql")
         self.assertTrue(create.startswith(".create ifnotexists materialized-view with (folder = "))
