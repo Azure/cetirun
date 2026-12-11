@@ -126,8 +126,10 @@ policies; and the delivery destination of the monitor. It leaves out CetiAdmin
 itself, times, messages, addresses, and the replacement of a clean, healthy
 Pod. A Pod that is unhealthy or has restarted counts with its name and UID, as
 does each PVC, and a container restart is a change. The labels of a Pod count
-only as the network policy selectors that select it: a DNS Pod that loses the
-labels of the DNS peers of a policy is a change, another label is not.
+only as the network policy selectors that select it, for the Pod and for each
+ready endpoint of a Service that it backs: a DNS Pod that loses the labels of
+the DNS peers of a policy is a change, also when a standby Pod outside the
+Service gets them, and another label is not.
 
 The run ends after the check when each read of the check succeeded, the state
 is the same as in the last complete run, that run is less than 24 hours old,

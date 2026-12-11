@@ -11,13 +11,14 @@ tuple), routes, and network policies; the nodes; the cluster-wide Cilium policie
 the monitor. CetiAdmin's own Agent and namespace are left out, and so are times, messages, addresses, the names of
 clean, healthy Pods, and other values that change while the state stays the same; a Pod that is unhealthy or has
 restarted keeps its name and UID, so does each PVC, and each container's restart count stays in. A Pod's labels count
-only as the network policy selectors that select it: a Pod that leaves a policy's DNS peers is a change, another
-label is not. check prints {"result": "unchanged"} only when each of its reads succeeded, the digest of that state
-equals the one that the last completed run committed, that run checked less than FULL_RUN_INTERVAL ago and
-confirmed an earlier one, monitor-state.json is still the issue state that it saved and has no issue with the fault
-Unassessed, and no Slack report waits for its delivery check. A read that failed or was denied leaves out state that
-a complete run can read in another way, such as a route by its name, and an Unassessed issue is an object that a
-complete run could not judge: each keeps every tick complete. Otherwise check prints
+only as the network policy selectors that select it, for the Pod and for each ready Service endpoint that it backs:
+a Pod that leaves a policy's DNS peers is a change, also when a standby Pod outside the Service gets their labels,
+and another label is not. check prints {"result": "unchanged"} only when each of its reads succeeded, the digest of
+that state equals the one that the last completed run committed, that run checked less than FULL_RUN_INTERVAL ago
+and confirmed an earlier one, monitor-state.json is still the issue state that it saved and has no issue with the
+fault Unassessed, and no Slack report waits for its delivery check. A read that failed or was denied leaves out
+state that a complete run can read in another way, such as a route by its name, and an Unassessed issue is an object
+that a complete run could not judge: each keeps every tick complete. Otherwise check prints
 {"result": "changed", "checkId": ..., ...} and keeps the new digest as pending under that checkId. A check first ends
 the pending digest of any earlier check, and a failure is a change without a pending digest, so a run that cannot
 check runs the whole task and cannot commit an earlier run's state.
@@ -432,7 +433,9 @@ def object_line(item, selected="-"):
     return None
 
 
-def endpoint_lines(slices):
+def endpoint_lines(slices, namespace, selected):
+    """The endpoints of each Service and port tuple: the ready and total counts, and the ready backends counted by
+    the network policy selectors that select them, from selected, those of each Pod of the namespace by name."""
     counts = {}
     for item in slices:
         service = ((item.get("metadata") or {}).get("labels") or {}).get("kubernetes.io/service-name")
@@ -442,15 +445,27 @@ def endpoint_lines(slices):
         # the endpoints of each port tuple, so that a ready backend moving to another port is a change.
         ports = ",".join(sorted(f"{port.get('name') or '-'}:{port.get('port')}/{port.get('protocol') or 'TCP'}"
                                 for port in item.get("ports") or [] if isinstance(port, dict))) or "-"
-        ready, total = counts.get((service, ports), (0, 0))
+        ready, total, backends = counts.get((service, ports), (0, 0, {}))
         for endpoint in item.get("endpoints") or []:
-            if isinstance(endpoint, dict):
-                total += 1
-                # A readiness that is omitted or null counts as ready, as Kubernetes reads it; only false is not.
-                ready += (endpoint.get("conditions") or {}).get("ready") is not False
-        counts[(service, ports)] = (ready, total)
-    return [f"endpoints {service} ports={ports} ready={ready} total={total}"
-            for (service, ports), (ready, total) in counts.items()]
+            if not isinstance(endpoint, dict):
+                continue
+            total += 1
+            # A readiness that is omitted or null counts as ready, as Kubernetes reads it; only false is not.
+            if (endpoint.get("conditions") or {}).get("ready") is False:
+                continue
+            ready += 1
+            # A ready backend can lose the labels of a policy's peers to a Pod outside the Service, which leaves the
+            # same Pods and the same counts: count the ready backends by the selectors that select them.
+            target = endpoint.get("targetRef") if isinstance(endpoint.get("targetRef"), dict) else {}
+            pod = target.get("kind") == "Pod" and target.get("namespace", namespace) == namespace
+            backend = selected.get(target.get("name"), "-") if pod else "-"
+            backends[backend] = backends.get(backend, 0) + 1
+        counts[(service, ports)] = (ready, total, backends)
+    lines = []
+    for (service, ports), (ready, total, backends) in counts.items():
+        policies = ",".join(f"{backend}*{count}" for backend, count in sorted(backends.items())) or "-"
+        lines.append(f"endpoints {service} ports={ports} ready={ready} total={total} readySelectedBy={policies}")
+    return lines
 
 
 def namespace_items(kubectl, namespace, optional):
@@ -571,10 +586,13 @@ def selected_by(pod, namespace, selectors, namespace_labels):
 
 
 def namespace_lines(namespace, items, errors, selectors, namespace_labels):
-    lines = [object_line(item, selected_by(item, namespace, selectors, namespace_labels)
+    # The policy selectors of each Pod, for its line and for the Service endpoints that it backs.
+    selected = {(item.get("metadata") or {}).get("name"): selected_by(item, namespace, selectors, namespace_labels)
+                for item in items if item.get("kind") == "Pod"}
+    lines = [object_line(item, selected.get((item.get("metadata") or {}).get("name"), "-")
                          if item.get("kind") == "Pod" else "-") for item in items]
     lines = [line for line in lines if line]
-    lines += endpoint_lines([item for item in items if item.get("kind") == "EndpointSlice"])
+    lines += endpoint_lines([item for item in items if item.get("kind") == "EndpointSlice"], namespace, selected)
     return sorted(lines + errors)
 
 

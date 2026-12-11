@@ -73,12 +73,14 @@ def pod(namespace, name, owner_kind, owner_name, *, labels=None, restarts=0, wai
     }
 
 
-def endpoint_slice(namespace, service, *ready, port=9120, name=None):
+def endpoint_slice(namespace, service, *ready, port=9120, name=None, pods=()):
     return {"kind": "EndpointSlice",
             "metadata": meta(namespace, name or f"{service}-x1", labels={"kubernetes.io/service-name": service}),
             "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
-            "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": item}, "targetRef": {"name": "p"}}
-                          for item in ready]}
+            "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": item},
+                           "targetRef": {"kind": "Pod", "namespace": namespace, "name": pods[index]} if pods
+                           else {"name": "p"}}
+                          for index, item in enumerate(ready)]}
 
 
 def agent_objects(namespace, name):
@@ -775,6 +777,29 @@ class MonitorDigestTests(unittest.TestCase):
                                                     "sections": ["namespace/kube-system"]})
                 else:
                     self.assertEqual(self.check(), {"result": "unchanged"})
+
+    def test_the_policy_selectors_of_the_ready_backends_of_a_service_count(self):
+        def resolvers(allowed, serving="coredns-6d9f-d1"):
+            """Two Ready resolver Pods; the DNS Service has one of them, and the policy allows the Pod allowed."""
+            value = cluster()
+            value["objects"]["cetirun-alpha"][5]["spec"]["egress"][0]["to"][0]["podSelector"] = {
+                "matchLabels": {"dns": "allowed"}}
+            value["objects"]["kube-system"][3:] = [
+                *(pod("kube-system", name, "ReplicaSet", "coredns-6d9f", labels={
+                    "k8s-app": "kube-dns", "pod-template-hash": "6d9f", **({"dns": "allowed"} if name == allowed else {})})
+                  for name in (serving, "coredns-6d9f-d2")),
+                endpoint_slice("kube-system", "kube-dns", True, port=53, pods=[serving])]
+            return value
+
+        self.write_cluster(resolvers(allowed="coredns-6d9f-d1"))
+        self.baseline()
+        # The allowed label moves from the Pod of the Service to the standby: the same Pod lines and the same counts.
+        self.write_cluster(resolvers(allowed="coredns-6d9f-d2"))
+        self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                        "sections": ["namespace/kube-system"]})
+        # A healthy replacement of the Pod of the Service, with its labels, is no change.
+        self.write_cluster(resolvers(allowed="coredns-6d9f-d3", serving="coredns-6d9f-d3"))
+        self.assertEqual(self.check(), {"result": "unchanged"})
 
     def test_a_check_that_cannot_run_is_a_change_without_a_pending_digest(self):
         self.baseline()
