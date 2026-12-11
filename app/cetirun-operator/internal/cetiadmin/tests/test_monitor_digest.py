@@ -801,6 +801,28 @@ class MonitorDigestTests(unittest.TestCase):
         self.write_cluster(resolvers(allowed="coredns-6d9f-d3", serving="coredns-6d9f-d3"))
         self.assertEqual(self.check(), {"result": "unchanged"})
 
+    def test_the_workload_of_a_ready_backend_counts(self):
+        def system(serving, template="5d4f"):
+            """The only ready endpoint of a Service web: a Pod of operator, or of helper, which no policy tells apart."""
+            value = cluster()
+            objects = value["objects"]["cetirun-system"]
+            objects[1:3] = [pod("cetirun-system", f"operator-{template}-{suffix}", "ReplicaSet", f"operator-{template}",
+                                labels={"pod-template-hash": template}) for suffix in ("a1", "b2")]
+            objects += [pod("cetirun-system", "helper-7c7c-h1", "ReplicaSet", "helper-7c7c",
+                            labels={"pod-template-hash": "7c7c"}),
+                        endpoint_slice("cetirun-system", "web", True, pods=[serving])]
+            return value
+
+        self.write_cluster(system("operator-5d4f-a1"))
+        self.baseline()
+        # The endpoint moves to a Pod of another workload: the same Pods, port, count, and policy selectors.
+        self.write_cluster(system("helper-7c7c-h1"))
+        self.assertEqual(self.check(), {"reasons": ["state_changed"], "result": "changed",
+                                        "sections": ["namespace/cetirun-system"]})
+        # A healthy replacement in the same workload, from its next ReplicaSet, is no change.
+        self.write_cluster(system("operator-77aa-a1", template="77aa"))
+        self.assertEqual(self.check(), {"result": "unchanged"})
+
     def test_a_check_that_cannot_run_is_a_change_without_a_pending_digest(self):
         self.baseline()
         self.env["PATH"] = str(self.root / "missing")
