@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -193,7 +194,8 @@ type maintenanceTransport struct {
 }
 
 // maintenanceNotSent is the error of a write that the transport stopped before
-// it sent the write, so that the API server stored nothing.
+// it sent the write, or could not send without a connection, so that the API
+// server stored nothing.
 type maintenanceNotSent struct{ err error }
 
 func (e maintenanceNotSent) Error() string { return e.err.Error() }
@@ -217,10 +219,22 @@ func (t maintenanceTransport) RoundTrip(request *http.Request) (*http.Response, 
 		}
 	}
 	response, err := t.base.RoundTrip(request.WithContext(t.ctx))
+	if write && maintenanceDialFailed(err) {
+		// The transport made no connection for the write, so the API server
+		// never received it.
+		return nil, maintenanceNotSent{err}
+	}
 	if write && t.sent != nil {
 		t.sent(response, err)
 	}
 	return response, err
+}
+
+// maintenanceDialFailed reports the error of a transport that could not
+// connect to the API server.
+func maintenanceDialFailed(err error) bool {
+	var dial *net.OpError
+	return errors.As(err, &dial) && dial.Op == "dial"
 }
 
 type boundedReleaseSecrets struct {
@@ -276,20 +290,25 @@ func exactStoredRelease(store driver.Driver, key string) (rel *release.Release, 
 
 // InstallOrUpgradeMaintenance reapplies an existing ordinary release while the
 // caller holds its current Agent/namespace startup fence. It never installs a
-// missing release, runs hooks, prunes history, or resumes the Agent.
-func (c *Client) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int, guard func(context.Context) error) error {
-	return c.installOrUpgradeMaintenance(ctx, namespace, name, prepared, expectedRevision, guard, maintenanceActionConfig)
+// missing release, runs hooks, prunes history, or resumes the Agent. bindable
+// is the check with which the readback of the restoration binds an object that
+// the restoration creates; the dry run of each such create applies it to the
+// object that Kubernetes admits, before the attempt writes anything.
+func (c *Client) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int,
+	guard func(context.Context) error, bindable func(*unstructured.Unstructured) bool,
+) error {
+	return c.installOrUpgradeMaintenance(ctx, namespace, name, prepared, expectedRevision, guard, bindable, maintenanceActionConfig)
 }
 
 func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int,
-	guard func(context.Context) error,
+	guard func(context.Context) error, bindable func(*unstructured.Unstructured) bool,
 	configure func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error),
 ) (err error) {
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
 		return errors.Join(ErrMaintenanceNotSubmitted, err)
 	}
-	if guard == nil || !maintenancePreparationBound(namespace, name, prepared, expectedRevision) {
-		return errors.Join(ErrMaintenanceNotSubmitted, configurationError(fmt.Errorf("maintenance requires a bound ordinary zero-replica preparation, a positive revision and a guard")))
+	if guard == nil || bindable == nil || !maintenancePreparationBound(namespace, name, prepared, expectedRevision) {
+		return errors.Join(ErrMaintenanceNotSubmitted, configurationError(fmt.Errorf("maintenance requires a bound ordinary zero-replica preparation, a positive revision, a guard and the check of restored objects")))
 	}
 	// The write holds the writer lock of the release, and the revision that it
 	// creates becomes the completed revision of this process, so that the next
@@ -303,7 +322,7 @@ func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, nam
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
 	copy := *prepared
-	mode := &maintenanceMode{ctx: ctx, guard: guard, source: prepared, input: prepared.inputDigest(), namespace: namespace, name: name, revision: expectedRevision}
+	mode := &maintenanceMode{ctx: ctx, guard: guard, bindable: bindable, source: prepared, input: prepared.inputDigest(), namespace: namespace, name: name, revision: expectedRevision}
 	copy.maintenance = mode
 	err = c.installOrUpgrade(namespace, name, &copy, func(namespace string) (*action.Configuration, error) {
 		cfg, err := configure(ctx, namespace, func(context.Context) error { return mode.check() }, mode.observe)
@@ -455,6 +474,9 @@ type maintenanceMode struct {
 	source                 *PreparedRelease
 	input, namespace, name string
 	revision               int
+	// bindable is the check with which the readback of the restoration binds
+	// an object that the restoration creates.
+	bindable func(*unstructured.Unstructured) bool
 	// preflight plans the restoration before Held, which writes nothing.
 	preflight      bool
 	latest, base   *release.Release
@@ -527,15 +549,23 @@ func (m *maintenanceMode) ambiguousWrites() int {
 	return m.ambiguous
 }
 
-// maintenanceRefused reports a write that stored nothing: the transport
-// stopped it before it sent it, or the API server refused it, for example for
-// a quota without room, in admission, or in validation, or throttled it. A
-// failure without such an answer, for example a timeout, may have stored the
-// write.
+// maintenanceRefused reports a write that stored nothing: the transport did
+// not send it, or the API server refused it with an answer in the 4xx range,
+// for example for its authentication or authorization, for a quota without
+// room, in admission or validation, for a name that another object has, which
+// the Secrets driver of Helm reports as ErrReleaseExists, or to throttle it. A
+// failure without such an answer, for example a timeout or a server error, may
+// have stored the write.
 func maintenanceRefused(err error) bool {
 	var notSent maintenanceNotSent
-	return err != nil && (errors.As(err, &notSent) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) ||
-		apierrors.IsRequestEntityTooLargeError(err) || apierrors.IsTooManyRequests(err))
+	var status apierrors.APIStatus
+	if err == nil {
+		return false
+	}
+	if errors.As(err, &notSent) || errors.Is(err, driver.ErrReleaseExists) {
+		return true
+	}
+	return errors.As(err, &status) && status.Status().Code >= http.StatusBadRequest && status.Status().Code < http.StatusInternalServerError
 }
 
 func (m *maintenanceMode) failure() error {
@@ -923,11 +953,12 @@ func (d *maintenanceDriver) Create(key string, rel *release.Release) error {
 	err = d.Driver.Create(key, rel)
 	if first && maintenanceRefused(err) && d.mode.ambiguousWrites() == ambiguous {
 		// The upgrade writes no object before its revision. The revision was
-		// not sent, or the API server refused or throttled each send of it,
-		// so it stored nothing: the attempt submitted nothing, and the handoff
-		// can try it again, for example once a quota has room. A send of it
-		// without a definite answer, which a retry of the client can follow,
-		// may have stored it.
+		// not sent, or the API server refused each send of it with an answer
+		// in the 4xx range, for example for an expired token, a quota without
+		// room, or throttling, so it stored nothing: the attempt submitted
+		// nothing, and the handoff can try it again. A send of it without a
+		// definite answer, which a retry of the client can follow, may have
+		// stored it.
 		d.mode.unsubmit()
 	}
 	return d.mode.stop(err)

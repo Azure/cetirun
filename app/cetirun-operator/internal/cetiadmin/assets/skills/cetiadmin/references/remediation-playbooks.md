@@ -126,11 +126,16 @@ aborting a handoff that reached `Held`. The Operator retries a failed preflight
 only when no write was submitted. Before its first write, the restoration also
 checks that the quotas of the namespace have room for all the objects that it
 creates, and sends each create as a dry run, which admission must accept and
-keep as the release has it. A first write that Kubernetes refused or throttled,
-or that the Operator stopped before it sent it, submitted nothing either. In
-these cases the request shows `Blocked` with `MaintenanceApplyUnconfirmed`
-until a retry succeeds, for example once a quota has room, or once a webhook
-that cannot run a dry run declares `sideEffects: None` or `NoneOnDryRun`.
+keep as the release has it. Admission may not give such an object another
+owner or make a ConfigMap immutable either, since the Operator could then not
+confirm the object. A first write that Kubernetes refused, for example for an
+expired token, a quota, or a revision that another writer created first, or
+throttled, or that the Operator stopped before it sent it or could not send
+without a connection, submitted nothing either, unless an earlier send of it
+got no definite answer. In these cases the request shows `Blocked` with
+`MaintenanceApplyUnconfirmed` until a retry succeeds, for example once a quota
+has room, or once a webhook that cannot run a dry run declares
+`sideEffects: None` or `NoneOnDryRun`.
 Do not clear the request or resume merely
 because a timeout elapsed. Another administrator can continue the same request
 after it reaches `Held`. A request that stays `Blocked` before `Held`, for

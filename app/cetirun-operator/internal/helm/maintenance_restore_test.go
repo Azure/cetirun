@@ -158,11 +158,13 @@ func restorationFixture(t *testing.T, template string) (*PreparedRelease, *actio
 }
 
 func applyRestoration(p *PreparedRelease, cfg *action.Configuration, k *restorationSDKKube, guard func(context.Context) error) error {
-	return applyRestorationWith(clientWithQuotas(&quotaList{}), p, cfg, k, guard)
+	return applyRestorationWith(clientWithQuotas(&quotaList{}), p, cfg, k, guard, bindAnyRestored)
 }
 
-func applyRestorationWith(c *Client, p *PreparedRelease, cfg *action.Configuration, k *restorationSDKKube, guard func(context.Context) error) error {
-	return c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, guard,
+func applyRestorationWith(c *Client, p *PreparedRelease, cfg *action.Configuration, k *restorationSDKKube, guard func(context.Context) error,
+	bindable func(*unstructured.Unstructured) bool,
+) error {
+	return c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, guard, bindable,
 		func(_ context.Context, _ string, beforeWrite func(context.Context) error, _ func(*http.Response, error)) (*action.Configuration, error) {
 			k.beforeWrite = beforeWrite
 			return cfg, nil
@@ -226,13 +228,13 @@ func TestMaintenanceRestorationCountsItsCreatesAgainstTheQuotas(t *testing.T) {
 			}
 			c := clientWithQuotas(test.quotas)
 			if test.key != "" {
-				err := applyRestorationWith(c, p, cfg, k, allowMaintenance)
+				err := applyRestorationWith(c, p, cfg, k, allowMaintenance, bindAnyRestored)
 				if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(k.created) != 0 || !strings.Contains(fmt.Sprint(err), "the restoration creates 2") {
 					t.Fatalf("creates beyond the room of a quota counted as submitted: %v, %d revision writes, created %v", err, store.writes, k.created)
 				}
 				test.quotas.items[0] = quota(test.key, 5, 3)
 			}
-			if err := applyRestorationWith(c, p, cfg, k, allowMaintenance); err != nil {
+			if err := applyRestorationWith(c, p, cfg, k, allowMaintenance, bindAnyRestored); err != nil {
 				t.Fatal(err)
 			}
 			slices.Sort(k.created)
@@ -286,6 +288,48 @@ func TestMaintenanceRestorationChecksTheAdmittedCreate(t *testing.T) {
 	}
 	if !slices.Equal(k.created, []string{"Deployment/" + removed.GetName()}) || k.objects[sandboxTestPath(removed)] == nil {
 		t.Fatalf("the restoration did not create the Deployment that admission keeps: %v", k.created)
+	}
+}
+
+// Admission can give the Copilot proxy ConfigMap, which an interrupted install
+// did not create, another owner without changing its data or the labels of
+// Helm. The readback of the Operator cannot bind such an object, so the dry run
+// of the create applies the check of the readback to the object that admission
+// admits: the restoration stops before it writes anything, and creates the
+// ConfigMap once admission leaves it bindable.
+func TestMaintenanceRestorationChecksTheAdmittedCreateAsTheReadbackBindsIt(t *testing.T) {
+	template := maintenanceTemplate + "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: proxy-config\n  namespace: {{ .Release.Namespace }}\ndata:\n  message: proxy\n"
+	p, cfg, k, store := restorationFixture(t, template)
+	removed := false
+	for key, obj := range k.objects {
+		if obj.GetKind() == "ConfigMap" && obj.GetName() == "proxy-config" {
+			delete(k.objects, key)
+			removed = true
+		}
+	}
+	if !removed {
+		t.Fatal("the fixture has no proxy ConfigMap")
+	}
+	// The readback of an Agent that owns none of these objects binds only an
+	// object without owners.
+	var checked []string
+	unowned := func(object *unstructured.Unstructured) bool {
+		checked = append(checked, object.GetKind()+"/"+object.GetName())
+		return len(object.GetOwnerReferences()) == 0
+	}
+	k.dryRunAdmit = func(admitted *unstructured.Unstructured) {
+		admitted.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "example.com/v1", Kind: "Policy", Name: "proxy-policy", UID: "foreign-uid"}})
+	}
+	err := applyRestorationWith(clientWithQuotas(&quotaList{}), p, cfg, k, allowMaintenance, unowned)
+	if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(k.created) != 0 || !slices.Equal(checked, []string{"ConfigMap/proxy-config"}) {
+		t.Fatalf("a create that the readback cannot bind counted as submitted: %v, %d revision writes, created %v, checked %v", err, store.writes, k.created, checked)
+	}
+	k.dryRunAdmit = nil
+	if err := applyRestorationWith(clientWithQuotas(&quotaList{}), p, cfg, k, allowMaintenance, unowned); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(k.created, []string{"ConfigMap/proxy-config"}) {
+		t.Fatalf("the restoration did not create the proxy ConfigMap that admission leaves bindable: %v", k.created)
 	}
 }
 

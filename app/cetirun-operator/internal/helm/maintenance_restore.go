@@ -157,11 +157,13 @@ func (c *Client) resourceQuotas(cfg *action.Configuration, namespace string) (ty
 // Helm makes only after it recorded the next revision, as a dry run first,
 // with the ownership that Helm gives the object, and compares the object that
 // Kubernetes admits with the planned one, as the readback of the restoration
-// will. A refusal, for example of a quota without room, a change of admission,
-// for example of the pull policy of an image, and admission that cannot run a
-// dry run then come before the attempt writes anything, so the handoff can try
-// it again. The preflight before Held skips it: the startup block admits the
-// creates of a restoration only once the handoff records it.
+// will, and checks it as the readback does before it binds the object, for
+// example that admission gave it no other owner. A refusal, for example of a
+// quota without room, a change of admission, for example of the pull policy of
+// an image or of the owners, and admission that cannot run a dry run then come
+// before the attempt writes anything, so the handoff can try it again. The
+// preflight before Held skips it: the startup block admits the creates of a
+// restoration only once the handoff records it.
 func (m *maintenanceMode) createAdmitted(info *resource.Info, expected *unstructured.Unstructured) error {
 	if m.preflight {
 		return nil
@@ -199,6 +201,9 @@ func (m *maintenanceMode) createAdmitted(info *resource.Info, expected *unstruct
 	}
 	if !ReleaseObjectMatches(planned, admitted) {
 		return fmt.Errorf("the cluster changes the create of the missing %s %s, so the readback of the restoration could not finish", object.GetKind(), object.GetName())
+	}
+	if m.bindable == nil || !m.bindable(admitted) {
+		return fmt.Errorf("the cluster admits the missing %s %s as an object that the readback of the restoration cannot bind, for example with another owner", object.GetKind(), object.GetName())
 	}
 	return nil
 }

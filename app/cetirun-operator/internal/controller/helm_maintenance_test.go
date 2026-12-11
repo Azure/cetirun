@@ -64,6 +64,9 @@ type maintenanceTestHelm struct {
 	preflightErr  error
 	appliedValues map[string]any
 	created       []cetiadmin.ManagedResource
+	// admit changes an object that the restoration creates, as admission
+	// can.
+	admit func(*unstructured.Unstructured)
 	// settlementReleases counts the claims of a settlement that the Operator
 	// gave up.
 	settlementReleases int
@@ -213,12 +216,14 @@ func (h *maintenanceTestHelm) render(prepared *helm.PreparedRelease, revision in
 		Info: &release.Info{Status: release.StatusDeployed}, Manifest: strings.Join(contents, "\n---\n"), Hooks: hooks}
 }
 
-func (h *maintenanceTestHelm) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {
+func (h *maintenanceTestHelm) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int,
+	guard func(context.Context) error, bindable func(*unstructured.Unstructured) bool,
+) error {
 	h.applies++
 	if h.beforeApply != nil {
 		h.beforeApply()
 	}
-	if guard == nil || h.current.Name != name || h.current.Namespace != namespace || h.current.Version != revision {
+	if guard == nil || bindable == nil || h.current.Name != name || h.current.Namespace != namespace || h.current.Version != revision {
 		return errors.New("unguarded or stale maintenance apply")
 	}
 	if err := guard(ctx); err != nil {
@@ -232,6 +237,19 @@ func (h *maintenanceTestHelm) InstallOrUpgradeMaintenance(ctx context.Context, n
 	if err != nil {
 		return err
 	}
+	// Like the real client, check each create as admission admits it, with
+	// the check of the readback, before anything is written.
+	for i := range objects {
+		actual := &unstructured.Unstructured{}
+		actual.SetGroupVersionKind(objects[i].GroupVersionKind())
+		if err := h.f.kube.Get(ctx, client.ObjectKeyFromObject(&objects[i]), actual); apierrors.IsNotFound(err) {
+			if admitted := h.admitted(&objects[i], namespace, name); !bindable(admitted) {
+				return errors.Join(helm.ErrMaintenanceNotSubmitted, fmt.Errorf("the readback cannot bind the admitted %s %s", admitted.GetKind(), admitted.GetName()))
+			}
+		} else if err != nil {
+			return err
+		}
+	}
 	// Apply the real renderer's stable objects, with API-like UID/RV guards.
 	// Hooks remain history only and are never created by this adapter.
 	for i := range objects {
@@ -242,18 +260,7 @@ func (h *maintenanceTestHelm) InstallOrUpgradeMaintenance(ctx context.Context, n
 			if err := guard(ctx); err != nil {
 				return err
 			}
-			if want.GetAnnotations() == nil {
-				want.SetAnnotations(map[string]string{})
-			}
-			annotations := want.GetAnnotations()
-			annotations["meta.helm.sh/release-name"], annotations["meta.helm.sh/release-namespace"] = name, namespace
-			want.SetAnnotations(annotations)
-			labels := want.GetLabels()
-			if labels == nil {
-				labels = map[string]string{}
-			}
-			labels["app.kubernetes.io/managed-by"] = "Helm"
-			want.SetLabels(labels)
+			want = h.admitted(want, namespace, name)
 			if err := h.f.kube.Create(ctx, want); err != nil {
 				return err
 			}
@@ -291,6 +298,28 @@ func (h *maintenanceTestHelm) InstallOrUpgradeMaintenance(ctx context.Context, n
 	return nil
 }
 
+// admitted returns an object that the restoration creates as admission admits
+// it, with the ownership that Helm gives it.
+func (h *maintenanceTestHelm) admitted(want *unstructured.Unstructured, namespace, name string) *unstructured.Unstructured {
+	object := want.DeepCopy()
+	annotations := object.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations["meta.helm.sh/release-name"], annotations["meta.helm.sh/release-namespace"] = name, namespace
+	object.SetAnnotations(annotations)
+	labels := object.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels["app.kubernetes.io/managed-by"] = "Helm"
+	object.SetLabels(labels)
+	if h.admit != nil {
+		h.admit(object)
+	}
+	return object
+}
+
 func TestHelmMaintenanceRestoresPartialPendingInstall(t *testing.T) {
 	for _, missing := range []string{"ConfigMap", "StatefulSet"} {
 		t.Run(missing, func(t *testing.T) {
@@ -312,6 +341,64 @@ func TestHelmMaintenanceRestoresPartialPendingInstall(t *testing.T) {
 			f.reach(api.HelmMaintenancePhaseReleased)
 			if f.h.applies != 1 || f.h.current.Version != 2 || !f.marked() || !f.agentCurrent().Spec.Suspended {
 				t.Fatal("restoration replayed Helm, dropped the namespace hold, or resumed the user")
+			}
+		})
+	}
+}
+
+// Admission can give the restored ConfigMap another owner, or make it
+// immutable, without changing its data or the labels of Helm. The readback
+// could not bind such an object, and the Agent would stay suspended, so the
+// dry run of the create applies the check of the readback: the attempt submits
+// nothing and is retried, and restores the ConfigMap once admission leaves it
+// bindable. The Agent as its owner is bindable.
+func TestHelmMaintenanceRestorationChecksTheAdmittedObjectAsItsReadbackBindsIt(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		admit    func(*unstructured.Unstructured, *api.Agent)
+		bindable bool
+	}{
+		{"another owner", func(object *unstructured.Unstructured, _ *api.Agent) {
+			object.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "example.com/v1", Kind: "Policy", Name: "proxy-policy", UID: "foreign-uid"}})
+		}, false},
+		{"an immutable ConfigMap", func(object *unstructured.Unstructured, _ *api.Agent) { object.Object["immutable"] = true }, false},
+		{"the Agent as owner", func(object *unstructured.Unstructured, agent *api.Agent) {
+			object.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(agent, api.GroupVersion.WithKind("Agent"))})
+		}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMaintenanceFixture(t, api.AgentTypeHermes)
+			f.r.Runtime.CetiAdmin = maintenanceRestorationTestAuthority{f.r}
+			removed := f.removeRestorationTestObject("ConfigMap")
+			f.h.current.Info.Status = release.StatusPendingInstall
+			f.reach(api.HelmMaintenancePhaseHeld)
+			f.h.current.Info.Status = release.StatusFailed // The status-only repair has finished.
+			f.updateAgent(func(agent *api.Agent) { agent.Spec.Helm.Maintenance = nil })
+			f.reach(api.HelmMaintenancePhaseReapplying)
+			agent := f.agentCurrent()
+			f.h.admit = func(object *unstructured.Unstructured) { test.admit(object, agent) }
+			if !test.bindable {
+				if handled, err := f.runMaintenance(); !handled || err == nil || f.h.applies != 1 || f.h.current.Version != 1 || len(f.h.created) != 0 {
+					t.Fatalf("a restoration that the readback cannot bind was submitted: handled=%v err=%v created=%v", handled, err, f.h.created)
+				}
+				_, record, err := f.r.Runtime.readMaintenance(f.ctx, f.agentCurrent())
+				if status := f.agentCurrent().Status.HelmMaintenance; err != nil || record == nil || record.ApplyRevision != 0 ||
+					status == nil || status.Phase != api.HelmMaintenancePhaseBlocked || status.Reason != "MaintenanceApplyUnconfirmed" {
+					t.Fatalf("the unsubmitted attempt kept its checkpoint or has the status %+v: %v", status, err)
+				}
+				f.h.admit = nil
+				f.reach(api.HelmMaintenancePhaseReapplying)
+			}
+			if handled, err := f.runMaintenance(); err != nil || !handled {
+				t.Fatalf("the restoration that admission leaves bindable did not reapply: handled=%v err=%v status=%+v", handled, err, f.agentCurrent().Status.HelmMaintenance)
+			}
+			if len(f.h.created) != 1 || f.h.created[0].Name != removed.Name || f.h.created[0].UID == "" || f.h.created[0].UID == removed.UID {
+				t.Fatal("the missing ConfigMap was not restored with a new UID")
+			}
+			f.observeStopped()
+			f.reach(api.HelmMaintenancePhaseReleased)
+			if f.h.current.Version != 2 || !f.marked() || !f.agentCurrent().Spec.Suspended {
+				t.Fatal("the restoration did not release the handoff of the suspended Agent")
 			}
 		})
 	}
@@ -2206,8 +2293,10 @@ func (h maintenanceStorageOnly) MaintenanceHistoryRoom(ctx context.Context, name
 	return h.backend.MaintenanceHistoryRoom(ctx, namespace, name)
 }
 
-func (h maintenanceStorageOnly) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {
-	return h.backend.InstallOrUpgradeMaintenance(ctx, namespace, name, prepared, revision, guard)
+func (h maintenanceStorageOnly) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int,
+	guard func(context.Context) error, bindable func(*unstructured.Unstructured) bool,
+) error {
+	return h.backend.InstallOrUpgradeMaintenance(ctx, namespace, name, prepared, revision, guard, bindable)
 }
 
 func TestHelmMaintenanceRequiresPositiveQuiescence(t *testing.T) {

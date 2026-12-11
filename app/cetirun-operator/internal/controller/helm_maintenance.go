@@ -51,7 +51,7 @@ import (
 type helmMaintenanceClient interface {
 	CurrentRelease(context.Context, string, string) (*release.Release, error)
 	MaintenanceHistoryRoom(context.Context, string, string) error
-	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error) error
+	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error, func(*unstructured.Unstructured) bool) error
 }
 
 type helmMaintenanceQuiescence interface {
@@ -1269,9 +1269,19 @@ func (r *AgentReconciler) maintenanceRestorationIdentities(ctx context.Context, 
 }
 
 func maintenanceCreatedRestorationMatches(actual *unstructured.Unstructured, ref helmMaintenanceRestoreObject, agent *api.Agent, record *helmMaintenanceRecord) bool {
-	return agent != nil && record.Restoration != nil && record.Phase == api.HelmMaintenancePhaseReapplying && record.ApplyRevision == record.Restoration.Revision &&
+	return record.Restoration != nil && record.Phase == api.HelmMaintenancePhaseReapplying && record.ApplyRevision == record.Restoration.Revision &&
 		actual.GetName() == ref.Name && actual.GetNamespace() == ref.Namespace && actual.GetAPIVersion() == ref.APIVersion && actual.GetKind() == ref.Kind &&
-		actual.GetUID() != "" && actual.GetUID() != ref.PreviousUID && actual.GetDeletionTimestamp() == nil && maintenanceRestorableObject(actual, true) &&
+		actual.GetUID() != "" && actual.GetUID() != ref.PreviousUID && maintenanceRestoredObjectBindable(actual, agent, record)
+}
+
+// maintenanceRestoredObjectBindable checks an object that the restoration
+// created before the readback binds its UID: a stopped object of a restorable
+// kind, which Helm owns for the release and which has no owner or the Agent
+// among its owners. The dry run of each create of the restoration applies the
+// same check to the object that Kubernetes admits, so that admission cannot
+// give the object, for example, another owner after the revision was recorded.
+func maintenanceRestoredObjectBindable(actual *unstructured.Unstructured, agent *api.Agent, record *helmMaintenanceRecord) bool {
+	return agent != nil && actual.GetDeletionTimestamp() == nil && maintenanceRestorableObject(actual, true) &&
 		actual.GetLabels()["app.kubernetes.io/managed-by"] == "Helm" && actual.GetAnnotations()["meta.helm.sh/release-name"] == record.Target.Release &&
 		actual.GetAnnotations()["meta.helm.sh/release-namespace"] == record.Target.Namespace.Name &&
 		(len(actual.GetOwnerReferences()) == 0 || hasAgentOwner(actual, agent))
@@ -1571,7 +1581,10 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 			}
 			return nil
 		}
-		if err := backend.InstallOrUpgradeMaintenance(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, record.ApplyRevision, guard); err != nil {
+		bindable := func(object *unstructured.Unstructured) bool {
+			return maintenanceRestoredObjectBindable(object, agent, record)
+		}
+		if err := backend.InstallOrUpgradeMaintenance(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, record.ApplyRevision, guard, bindable); err != nil {
 			if errors.Is(err, helm.ErrMaintenanceNotSubmitted) {
 				record.ApplyRevision, record.PreparedHash, record.ValuesHash = 0, "", ""
 				err = errors.Join(err, r.saveMaintenance(ctx, agent, object, record))
