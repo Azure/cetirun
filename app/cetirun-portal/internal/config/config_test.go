@@ -237,3 +237,23 @@ func TestSkillMarketplaceConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestStandardRuntimeConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		wantEnabled bool
+	}{
+		{name: "unset defaults to enabled", wantEnabled: true},
+		{name: "explicit true", value: "true", wantEnabled: true},
+		{name: "explicit false", value: "false", wantEnabled: false},
+		{name: "invalid value fails closed", value: "1", wantEnabled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FEATURE_STANDARD_RUNTIME_ENABLED", tc.value)
+			cfg := Load()
+			if cfg.StandardRuntimeEnabled() != tc.wantEnabled {
+				t.Fatalf("StandardRuntimeEnabled() = %v, want %v (env=%q)", cfg.StandardRuntimeEnabled(), tc.wantEnabled, tc.value)
+			}
+		})
+	}
+}

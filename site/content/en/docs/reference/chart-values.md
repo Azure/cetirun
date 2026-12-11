@@ -633,6 +633,7 @@ Source: [app/cetirun-portal/chart/values.yaml]({{< repo "app/cetirun-portal/char
 | `features.tailscaleEnabled` | `false` | Enable the Tailscale integration feature. |
 | `features.maxInstancesPerUser` | `1` | Maximum number of Agents a user may create. 0 = unlimited. |
 | `features.allowedAgentTypes` | `["hermes", "openclaw", "custom"]` | Agent types users can create. Remove custom to disable Custom self-service. |
+| `features.standardRuntimeEnabled` | `true` | Allow creating non-Sandbox Agents with the default agent chart. Set to false when the cluster has no default Kata pool and runs only Sandbox Teams. |
 | `features.agentIdentityEnabled` | `false` | Enable the Microsoft Entra Agent Identity lifecycle for new Agents. |
 | `features.agentToolsEnabled` | `false` | Enable owner-scoped account connections and Agent tool grants. |
 | `features.aiGatewayEnabled` | `true` | Expose the platform AI Gateway: model sources for new OpenClaw and Hermes Agents, the GitHub Copilot sign-in and each Agent's model list. Keep it in step with the operator's aiGateway.enabled; the platform chart requires both. |

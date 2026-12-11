@@ -65,4 +65,12 @@ func TestGetFeatures(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"skillMarketplaceEnabled":false`) {
 		t.Errorf("a default deployment does not report the Skill Marketplace as disabled: %s", w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"standardRuntimeEnabled":true`) {
+		t.Errorf("a default deployment does not report the standard runtime as enabled: %s", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	(&FeaturesHandler{Config: config.Config{StandardRuntimeDisabled: true}}).GetFeatures(w, req)
+	if !strings.Contains(w.Body.String(), `"standardRuntimeEnabled":false`) {
+		t.Errorf("a Kata-less deployment does not report the standard runtime as disabled: %s", w.Body.String())
+	}
 }

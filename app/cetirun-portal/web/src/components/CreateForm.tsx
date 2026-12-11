@@ -57,7 +57,7 @@ export function CreateForm({ onCreated, onCancel }: {
       setStickySandboxRequired(!!options.sandboxRequired);
     }
   }, [options]);
-  const sandboxRequired = options ? !!options.sandboxRequired : stickySandboxRequired;
+  const sandboxRequired = features?.standardRuntimeEnabled === false || (options ? !!options.sandboxRequired : stickySandboxRequired);
   const { refetch: refreshOptions } = optionsQuery;
   useEffect(() => {
     if (createMutation.error) void refreshOptions();
