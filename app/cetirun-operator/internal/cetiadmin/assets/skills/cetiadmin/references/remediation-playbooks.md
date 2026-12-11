@@ -115,16 +115,34 @@ For direct Helm writes, complete this sequence for one ordinary target:
    and zero runtime replicas. Startup remains blocked. Only then submit a
    separate authorized resume and verify this generation's Ready state. Do not
    resume a previously user-suspended target or clear an external key block.
+   If the resume shows `Blocked`, for example with `MaintenanceResumeBlocked`
+   while the AI Gateway is unavailable, do not suspend the target again: the
+   Operator retries the checks of the same resume.
 
 If the handoff is absent or fails, do not issue native writes. A timeout,
 disconnect, unknown command result, incomplete old writer, revision conflict,
 or incompatible immutable field leaves the target stopped for inspection.
 `Blocked` records missing or conflicting completion evidence. It does not permit
-aborting the handoff. The Operator retries a failed preflight only when no write
-was submitted. Do not clear the request or resume merely because a timeout
-elapsed. Another administrator can continue the same request after it reaches
-`Held`. No running model is required. While a released target stays suspended,
-submit configuration changes with a fresh maintenance request, or resume first.
+aborting a handoff that reached `Held`. The Operator retries a failed preflight
+only when no write was submitted. Do not clear the request or resume merely
+because a timeout elapsed. Another administrator can continue the same request
+after it reaches `Held`. A request that stays `Blocked` before `Held`, for
+example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
+be withdrawn after the requester confirms and `status.helmMaintenance` names
+the request: clear only this request conditionally while preserving
+`suspended=true`. If the status never showed the request `Held`, the Operator
+confirms that its earlier Helm write finished, stops the Agent's workloads, and
+blocks its AI Gateway key, then removes its markers and record and clears
+`status.helmMaintenance`; until then the request stays `Blocked`, for example
+with `MaintenanceWriterUnconfirmed`. If an earlier released handoff of the
+Agent has not resumed, the Operator first checks that its release and live
+objects still match; otherwise the request stays `Blocked` with
+`MaintenancePreviousReleaseUnconfirmed` for an administrator. If the status
+showed it `Held`, the Operator releases it as usual, also when a failed check
+shows it as `Blocked` now. The target stays suspended until a separate
+authorized resume. No running model is required.
+While a released target stays suspended, submit configuration changes with a
+fresh maintenance request, or resume first.
 
 The handoff does not add a human approval to an already-authorized autonomous
 fault rollback. Planned upgrades, proactive rollback, and new choices still

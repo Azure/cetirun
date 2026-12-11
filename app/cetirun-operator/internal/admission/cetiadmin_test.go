@@ -793,6 +793,41 @@ func TestCetiAdminMaintenanceAllCreators(t *testing.T) {
 	}
 }
 
+func TestCetiAdminMaintenanceEndsARequestBeforeHeld(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	end := func(a *api.Agent) { a.Spec.Helm.Maintenance = nil }
+	for _, test := range []struct {
+		name   string
+		status *api.HelmMaintenanceStatus
+		change func(*api.Agent)
+		want   bool
+	}{
+		{"not observed yet", nil, end, false},
+		{"requested", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseRequested}, end, true},
+		{"blocked", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseBlocked, Reason: "MaintenanceWriterUnconfirmed"}, end, true},
+		{"blocked, cleared and resumed", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseBlocked},
+			func(a *api.Agent) { end(a); a.Spec.Suspended = false }, false},
+		{"blocked, cleared and changed", &api.HelmMaintenanceStatus{RequestID: "maintenance-123456", Phase: api.HelmMaintenancePhaseBlocked},
+			func(a *api.Agent) { end(a); a.Spec.Model = "other" }, false},
+		{"status of an earlier request", &api.HelmMaintenanceStatus{RequestID: "maintenance-earlier-one", Phase: api.HelmMaintenancePhaseReleased}, end, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := f.target.DeepCopy()
+			old.Spec.Suspended = true
+			old.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-123456", ExpectedRevision: 10}
+			if old.Status.HelmMaintenance = test.status; test.status != nil {
+				old.Status.HelmMaintenance.ObservedGeneration = old.Generation
+			}
+			next := old.DeepCopy()
+			test.change(next)
+			response := cetiAdminMaintenanceIntent(adminRequest(t, admissionv1.Update, api.GroupVersion.Group, "Agent", "agents", next, old, f.actor))
+			if response.Allowed != test.want {
+				t.Fatalf("allowed=%v: %v", response.Allowed, response.Result)
+			}
+		})
+	}
+}
+
 func TestCetiAdminMaintenanceTransitions(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	old := f.target.DeepCopy()

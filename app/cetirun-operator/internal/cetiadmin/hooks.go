@@ -167,7 +167,7 @@ func RunHook(ctx context.Context, kube client.Client, options HookOptions) error
 				if !agent.Spec.Suspended {
 					return false, nil
 				}
-				ready, err = hookInstallationStopped(ctx, kube, state)
+				ready, err = hookInstallationStopped(ctx, kube, state, false)
 			} else {
 				var refusal string
 				ready, refusal, err = hookAgentReady(ctx, kube, source, config, state.Record)
@@ -181,7 +181,7 @@ func RunHook(ctx context.Context, kube client.Client, options HookOptions) error
 			if state.Phase != PhaseDisabled {
 				return false, nil
 			}
-			ready, err = hookInstallationStopped(ctx, kube, state)
+			ready, err = hookInstallationStopped(ctx, kube, state, true)
 		}
 		if err != nil || !ready {
 			return false, err
@@ -440,9 +440,14 @@ func CheckMaintenanceResolved(ctx context.Context, reader client.Reader) error {
 	return nil
 }
 
-func hookInstallationStopped(ctx context.Context, kube client.Client, state Installation) (bool, error) {
-	if err := CheckMaintenanceResolved(ctx, kube); err != nil {
-		return false, err
+// hookInstallationStopped waits for the handoffs of other Agents only when
+// CetiAdmin is disabled. An owner pause keeps the installation, so an
+// unresolved handoff does not block it.
+func hookInstallationStopped(ctx context.Context, kube client.Client, state Installation, disabled bool) (bool, error) {
+	if disabled {
+		if err := CheckMaintenanceResolved(ctx, kube); err != nil {
+			return false, err
+		}
 	}
 	if state.Agent.UID == "" {
 		return !state.Bootstrapped && len(state.Resources) == 0 && state.ServiceAccount.UID == "" && state.Namespace.UID == "", nil
