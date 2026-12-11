@@ -22,11 +22,24 @@ type StorageClass struct {
 	AllowVolumeExpansion bool   `json:"allowVolumeExpansion"`
 }
 
-// Options contains approved HOME storage choices and runtime-declared HOME
-// access modes. Empty collections are always represented as empty collections.
+// Pool describes one available named Sandbox pool's allowed HOME storage,
+// access modes, skills support, and optional Team placement allowlist.
+type Pool struct {
+	Name                      string                              `json:"name"`
+	Type                      api.SandboxType                     `json:"type"`
+	AllowedHomeStorageClasses []string                            `json:"allowedHomeStorageClasses"`
+	HomeAccessModes           []corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
+	SkillsStorage             bool                                `json:"skillsStorage"`
+	AllowedTeams              []string                            `json:"allowedTeams,omitempty"`
+}
+
+// Options contains approved HOME storage choices, runtime-declared HOME access
+// modes, and optional named pool options. Empty core collections are always
+// represented as empty collections.
 type Options struct {
 	StorageClasses  []StorageClass                                          `json:"storageClasses"`
 	HomeAccessModes map[api.SandboxType][]corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
+	Pools           []Pool                                                  `json:"pools,omitempty"`
 }
 
 // Reader reads one explicit platform configuration ConfigMap.
@@ -52,6 +65,28 @@ func (r Reader) StorageOptions(ctx context.Context) (Options, error) {
 	for kind, modes := range options.HomeAccessModes {
 		result.HomeAccessModes[kind] = make([]corev1.PersistentVolumeAccessMode, len(modes))
 		copy(result.HomeAccessModes[kind], modes)
+	}
+	if len(options.Pools) != 0 {
+		result.Pools = make([]Pool, 0, len(options.Pools))
+		for _, pool := range options.Pools {
+			allowed := make([]string, len(pool.AllowedHomeStorageClasses))
+			copy(allowed, pool.AllowedHomeStorageClasses)
+			modes := make([]corev1.PersistentVolumeAccessMode, len(pool.HomeAccessModes))
+			copy(modes, pool.HomeAccessModes)
+			var teams []string
+			if len(pool.AllowedTeams) != 0 {
+				teams = make([]string, len(pool.AllowedTeams))
+				copy(teams, pool.AllowedTeams)
+			}
+			result.Pools = append(result.Pools, Pool{
+				Name:                      pool.Name,
+				Type:                      pool.Type,
+				AllowedHomeStorageClasses: allowed,
+				HomeAccessModes:           modes,
+				SkillsStorage:             pool.SkillsStorage,
+				AllowedTeams:              teams,
+			})
+		}
 	}
 	return result, nil
 }

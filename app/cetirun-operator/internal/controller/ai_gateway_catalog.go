@@ -168,6 +168,9 @@ func (c *aiGatewayCatalog) update(deployments []aigateway.Deployment, blockUnpri
 	// reasoning is false for a name once one of its shared deployments does
 	// not reason.
 	reasoning := map[string]bool{}
+	// efforts are the reasoning efforts every shared deployment of a name
+	// takes (aigateway.IntersectEfforts).
+	efforts := map[string][]string{}
 	for _, deployment := range deployments {
 		ids[deployment.ID] = true
 		for _, group := range deployment.AccessGroups {
@@ -222,6 +225,13 @@ func (c *aiGatewayCatalog) update(deployments []aigateway.Deployment, blockUnpri
 		if reasons, seen := reasoning[deployment.ModelName]; !seen || reasons {
 			reasoning[deployment.ModelName] = deployment.Reasoning
 		}
+		// And the levels: those that every deployment behind the name takes,
+		// not known once one of them does not tell.
+		if levels, seen := efforts[deployment.ModelName]; seen {
+			efforts[deployment.ModelName] = aigateway.IntersectEfforts(levels, deployment.ReasoningEfforts)
+		} else {
+			efforts[deployment.ModelName] = deployment.ReasoningEfforts
+		}
 		if policyBoundShared {
 			modelGroups[deployment.ModelName] = append(modelGroups[deployment.ModelName], managedGroups...)
 		}
@@ -234,7 +244,7 @@ func (c *aiGatewayCatalog) update(deployments []aigateway.Deployment, blockUnpri
 	})
 	for name, model := range byName {
 		model.Vision = vision[name]
-		model.Reasoning = reasoning[name]
+		model.Reasoning, model.ReasoningEfforts = offeredEfforts(reasoning[name], efforts[name])
 		byName[name] = model
 	}
 	fillRouterLimits(byName, routers)
@@ -404,7 +414,7 @@ func (c *aiGatewayCatalog) seed(shared []aiGatewayCatalogModel, decision []strin
 	for i, model := range shared {
 		// Router models are published for the Portal; the listing supplies them here.
 		c.sharedSet[i] = aiGatewayCatalogModel{Name: model.Name, ContextWindow: model.ContextWindow, MaxOutputTokens: model.MaxOutputTokens,
-			Vision: model.Vision, Reasoning: model.Reasoning}
+			Vision: model.Vision, Reasoning: model.Reasoning, ReasoningEfforts: model.ReasoningEfforts}
 	}
 	// A decision model is a shared model no Agent is configured with. Seeded
 	// as one, it stays out of the Agents' models, a catalog published again
@@ -531,9 +541,11 @@ func fillRouterVision(models map[string]aiGatewayCatalogModel, routers map[strin
 func fillRouterReasoning(models map[string]aiGatewayCatalogModel, routers map[string]aigateway.Router) []string {
 	// The models' own values, before any router's is decided.
 	reasons := make(map[string]bool, len(models))
+	levels := make(map[string][]string, len(models))
 	for name, model := range models {
 		_, isRouter := routers[name]
 		reasons[name] = model.Reasoning && !isRouter
+		levels[name] = model.ReasoningEfforts
 	}
 	var mixed []string
 	for name, router := range routers {
@@ -543,22 +555,43 @@ func fillRouterReasoning(models map[string]aiGatewayCatalogModel, routers map[st
 		}
 		all, some := router.Unverifiable == "", false
 		answers := false
+		// The levels every model the router sends requests to answer takes:
+		// the router does not pick a model by the level.
+		var efforts []string
 		for _, used := range router.Models {
 			if used.Use == aigateway.RouterClassifier {
 				continue
+			}
+			if !answers {
+				efforts = levels[used.Name]
+			} else {
+				efforts = aigateway.IntersectEfforts(efforts, levels[used.Name])
 			}
 			answers = true
 			all = all && reasons[used.Name]
 			some = some || reasons[used.Name]
 		}
 		model.Reasoning = all && answers
-		models[name] = model
 		if router.Unverifiable == "" && some && !model.Reasoning {
 			mixed = append(mixed, name)
 		}
+		model.Reasoning, model.ReasoningEfforts = offeredEfforts(model.Reasoning, efforts)
+		models[name] = model
 	}
 	slices.Sort(mixed)
 	return mixed
+}
+
+// offeredEfforts are whether an Agent can set a reasoning effort for a model
+// name and the levels it can set, given whether every model behind the name
+// reasons and the levels that all of them take (nil when not known): a name
+// whose models take no level in common offers none, as one whose models do
+// not all reason; such a name lists no level.
+func offeredEfforts(reasoning bool, levels []string) (bool, []string) {
+	if !reasoning || (levels != nil && len(levels) == 0) {
+		return false, nil
+	}
+	return true, levels
 }
 
 func smallerPositive(current, next int64) int64 {
@@ -1103,5 +1136,6 @@ func (r *AgentReconciler) notifyAIGatewayAgents(ctx context.Context, after strin
 func sameCatalogModel(a, b aiGatewayCatalogModel) bool {
 	return a.Name == b.Name && a.ContextWindow == b.ContextWindow && a.MaxOutputTokens == b.MaxOutputTokens &&
 		slices.Equal(a.RouterModels, b.RouterModels) && a.RouterUnverifiable == b.RouterUnverifiable && a.Vision == b.Vision &&
-		a.Reasoning == b.Reasoning
+		a.Reasoning == b.Reasoning && slices.Equal(a.ReasoningEfforts, b.ReasoningEfforts) &&
+		(a.ReasoningEfforts == nil) == (b.ReasoningEfforts == nil)
 }

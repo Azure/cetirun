@@ -4,7 +4,7 @@
 import { act, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { UsageBlock } from "./UsageBlock";
+import { BudgetReachedLabel, UsageBlock } from "./UsageBlock";
 import type { AIGatewayBudget } from "../types/instance";
 
 const budget: AIGatewayBudget = {
@@ -77,6 +77,19 @@ describe("UsageBlock", () => {
   it("renders nothing before the operator has read the key", () => {
     const { container } = render(<UsageBlock />);
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("marks only a key that reached its budget next to the phase", () => {
+    const view = render(<BudgetReachedLabel budget={{ ...budget, spendUSD: "50.01", state: "budgetReached" }} size="small" />);
+    expect(screen.getByText("Budget reached")).toHaveClass("status-label", "status-label--danger", "status-label--small");
+    expect(screen.getByTitle("The AI Gateway refuses the Agent's model calls until the budget resets.")).toBeInTheDocument();
+    // The other refusals have their own reason on the page, for example the suspended phase.
+    for (const state of ["active", "suspended", "noModelAccess", "blockPending", "blocked", "recoveryRequired"] as const) {
+      view.rerender(<BudgetReachedLabel budget={{ ...budget, state }} />);
+      expect(view.container).toBeEmptyDOMElement();
+    }
+    view.rerender(<BudgetReachedLabel />);
+    expect(view.container).toBeEmptyDOMElement();
   });
 
   it("shows the usage history also before the operator has read the key", () => {

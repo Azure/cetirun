@@ -18,8 +18,8 @@ import (
 // and grant checks that are intentionally outside sandbox.CheckCompatibility.
 // It mirrors admission's read-only checks and has no reservation or write side
 // effects, so it can report every selected Sandbox before admission rejects.
-func (h *Handler) executionCompatibilityReport(ctx context.Context, team *api.Team, resources sandbox.Resources, registrations map[api.SandboxType]sandbox.Registration) api.TeamCompatibilityStatus {
-	report := sandbox.TeamCompatibilityReport(team, resources, registrations, h.config.NativeExecution)
+func (h *Handler) executionCompatibilityReport(ctx context.Context, team *api.Team, resources sandbox.Resources, registry sandbox.Registry) api.TeamCompatibilityStatus {
+	report := sandbox.TeamCompatibilityReportRegistry(team, resources, registry, h.config.NativeExecution)
 	policy := resources.AgentPolicies[team.Spec.AgentPolicyRef]
 	if policy == nil || h.platformSnapshot == nil {
 		return report
@@ -34,12 +34,11 @@ func (h *Handler) executionCompatibilityReport(ctx context.Context, team *api.Te
 		if len(errs) != 0 {
 			continue
 		}
-		registration, registered := registrations[normalized.Type]
-		platform, supported := h.platformSnapshot.Platforms[normalized.Type]
-		if !registered || !supported {
+		lookup, platform, supported := h.platformSnapshot.Lookup(normalized.Type, normalized.Pool)
+		if !lookup.Found || lookup.TypeMismatch || !supported {
 			continue
 		}
-		if err := sandboxpolicy.ValidateNativeTeamPolicyBinding(ctx, policy, registration.Capabilities, platform, h.reader, h.config.NativeExecution); err != nil {
+		if err := sandboxpolicy.ValidateNativeTeamPolicyBinding(ctx, policy, lookup.Registration.Capabilities, platform, h.reader, h.config.NativeExecution); err != nil {
 			code := "sandbox_incompatible"
 			if policy.Spec.KubernetesAccess != nil {
 				code = "kubernetes_access_unsupported"

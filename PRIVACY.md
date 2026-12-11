@@ -196,14 +196,20 @@ The cluster template turns Container Insights and managed Prometheus off.
 Kubernetes events and metrics to Azure Data Explorer with ADX-Mon. Its
 collector reads the container output of the platform namespaces into the
 `CetiRunLogs` database. An administrator can add namespaces to them, such as
-`kube-system`. This database also receives the access log of the
+`kube-system`, or only the Pods of a namespace that have given labels. This
+database also receives the access log of the
 ingress gateway and the request log of the AI Gateway. The collector reads the
 output of every container of the Agent Pods, Custom terminals, and GitHub
 Copilot proxies into the `CetiRunAgents` database. That output includes the
 session logger's output that is described above and what Agents print
-themselves. This output can include conversation text. The collector reads
-container output from the node logs and does not copy container environment
-variables. It also reads the node journal of the kubelet and containerd into
+themselves. This output can include conversation text. The collector
+recognizes an Agent Pod by the label `app.kubernetes.io/name: cetirun`. A
+standalone Agent release that `nameOverride` renames does not have this label,
+so a platform namespace or the ingress namespace that contains it copies its
+output into `CetiRunLogs`.
+The collector reads container output from the node logs and does not copy
+container environment variables. It also reads the node journal of the
+kubelet and containerd into
 the `Kubelet` and `Containerd` tables of `CetiRunLogs`. These entries name
 Pods, containers, and images, and the errors of their starts.
 

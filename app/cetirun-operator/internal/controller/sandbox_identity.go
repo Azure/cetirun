@@ -73,7 +73,7 @@ func (r *AgentReconciler) bootstrapIdentityAccountName(attempt *sandboxPreparati
 		return "", fmt.Errorf("%w: Entra identity requires common execution and configuration coordination", sandboxpolicy.ErrUnavailable)
 	}
 	approval, err := sandboxpolicy.IdentityApproval(attempt.agent.UID, instanceNamespace(attempt.agent.Name),
-		attempt.configuration.Platforms[attempt.resolution.Sandbox.Type].Identities)
+		attempt.platform().Identities)
 	if err != nil {
 		return "", err
 	}

@@ -108,6 +108,11 @@ type ModelBinding struct {
 	// (aiGateway.reasoningModels). Empty for charts that do not declare the
 	// value.
 	GatewayReasoningModels []string
+	// GatewayReasoningEfforts are, by the ID of a GatewayReasoningModels model
+	// whose levels are known, the reasoning efforts the Agent can set for it
+	// (aiGateway.reasoningEfforts). Empty for charts that do not declare the
+	// value.
+	GatewayReasoningEfforts map[string][]string
 }
 
 type ConnectionsMCPBinding struct {

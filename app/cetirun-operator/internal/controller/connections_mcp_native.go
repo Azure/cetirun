@@ -106,7 +106,7 @@ func (r *AgentReconciler) nativeConnectionsDestination(ctx context.Context, agen
 
 func (r *AgentReconciler) nativeConnectionsInputs(ctx context.Context, attempt *sandboxPreparationAttempt) (*sandboxpolicy.Destination, error) {
 	destination, service, err := r.nativeConnectionsDestination(ctx, attempt.agent,
-		attempt.configuration.Platforms[attempt.resolution.Sandbox.Type])
+		attempt.platform())
 	if err != nil || destination == nil {
 		return destination, err
 	}

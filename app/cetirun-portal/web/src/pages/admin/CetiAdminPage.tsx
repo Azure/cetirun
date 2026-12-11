@@ -10,6 +10,7 @@ import { useInstanceByNameQuery } from "../../hooks/useInstance";
 import { HermesWebappButton } from "../../components/HermesWebappButton";
 import { AgentPhase } from "../../components/Lifecycle";
 import { OverviewSection } from "../../components/OverviewSection";
+import { BudgetReachedLabel } from "../../components/UsageBlock";
 import type { Instance } from "../../types/instance";
 import { agentUIUrl, desktopUrl, terminalUrl } from "../../utils/instance";
 import { InstanceDetailPage } from "./InstanceDetailPage";
@@ -25,6 +26,7 @@ function OwnerView({ instance }: { instance: Instance }) {
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <h1 className="portal-page-title portal-page-title--section">CetiAdmin</h1>
           <AgentPhase phase={instance.phase} />
+          <BudgetReachedLabel budget={instance.aiGateway?.budget} />
         </div>
         <div role="navigation" aria-label="Open CetiAdmin" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           {instance.agent.type === "hermes"

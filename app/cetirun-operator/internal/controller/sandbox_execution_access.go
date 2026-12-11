@@ -466,7 +466,7 @@ func (a SandboxExecutionAccess) ingressNamespaces(ctx context.Context, intent sa
 	if err != nil {
 		return nil, err
 	}
-	platform := attempt.configuration.Platforms[attempt.resolution.Sandbox.Type]
+	platform := attempt.platform()
 	names := make([]string, 0, len(platform.Topology.Ingress))
 	for _, destination := range platform.Topology.Ingress {
 		if len(validation.IsDNS1123Label(destination.Peer.Namespace)) != 0 {

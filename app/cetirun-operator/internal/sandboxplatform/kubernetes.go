@@ -44,13 +44,12 @@ const (
 	maxSandboxPlatformJSONDepth  = 12
 )
 
-// Configuration is the v1 document in ConfigMap data[platform.json].
-// All four maps are required and non-null; empty maps declare no support. The only
-// registration/platform keys are kata, gvisor and container, with matching entries and pinned
-// RuntimeClasses. Top-level fields use lower-camel JSON names. Inner values retain
-// their existing case-sensitive field names: registrations use Capabilities and
-// Available, runtime pins UID and Handler, and storage pins UID and Provisioner.
-// Capabilities and Platform retain their existing JSON tags.
+// Configuration is the v1 or v2 document in ConfigMap data[platform.json].
+// The four core maps are required and non-null; empty maps declare no support.
+// Version v1 accepts only kata, gvisor and container entries under registrations
+// and platforms. Version v2 additionally accepts optional named pools under
+// pools, each binding a SandboxType, registration, platform, allowed HOME
+// StorageClasses, and optional allowedTeams placement list.
 // Unknown/duplicate fields, null values, excessive nesting and oversized input
 // are rejected. At most 128 distinct API objects, including the ConfigMap, may
 // participate in a snapshot.
@@ -58,6 +57,7 @@ type Configuration struct {
 	Version        string                                     `json:"version"`
 	Registrations  map[api.SandboxType]sandbox.Registration   `json:"registrations"`
 	Platforms      map[api.SandboxType]sandboxpolicy.Platform `json:"platforms"`
+	Pools          map[string]PoolConfiguration               `json:"pools,omitempty"`
 	RuntimeClasses map[string]RuntimePrerequisite             `json:"runtimeClasses"`
 	StorageClasses map[string]StoragePrerequisite             `json:"storageClasses"`
 }
@@ -167,9 +167,13 @@ func (s *KubernetesSource) Snapshot(ctx context.Context) (Snapshot, error) {
 		registration.Capabilities.Revision = revision
 		document.Registrations[kind] = registration
 	}
+	for name, pool := range document.Pools {
+		pool.Registration.Capabilities.Revision = revision
+		document.Pools[name] = pool
+	}
 	return Snapshot{
 		ObservedAt: observedAt, Registrations: document.Registrations, Platforms: document.Platforms,
-		RuntimeClasses: document.RuntimeClasses, StorageClasses: document.StorageClasses,
+		Pools: document.Pools, RuntimeClasses: document.RuntimeClasses, StorageClasses: document.StorageClasses,
 	}, nil
 }
 
@@ -256,66 +260,12 @@ func decodeSandboxPlatformConfiguration(raw string) (Configuration, error) {
 }
 
 func validateSandboxPlatformConfiguration(document Configuration) error {
-	if document.Version != "v1" || document.Registrations == nil || document.Platforms == nil ||
+	if (document.Version != "v1" && document.Version != "v2") || document.Registrations == nil || document.Platforms == nil ||
 		document.RuntimeClasses == nil || document.StorageClasses == nil {
-		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform version v1 and all four inventory maps are required")
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform version v1 or v2 and all four inventory maps are required")
 	}
-	roleNames := map[string]struct{}{}
-	// A fixed order reports the same failure on every attempt.
-	for _, kind := range slices.Sorted(maps.Keys(document.Registrations)) {
-		registration := document.Registrations[kind]
-		if kind != api.SandboxKata && kind != api.SandboxGVisor && kind != api.SandboxContainer {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported Sandbox registration key")
-		}
-		capabilities := registration.Capabilities
-		if len(sandbox.CheckRuntimeCapabilities(kind, capabilities)) != 0 {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported Sandbox capability profile")
-		}
-		_, runtimeExists := document.RuntimeClasses[capabilities.RuntimeClassName]
-		if !runtimeExists || !sandboxPlatformValue(capabilities.Revision) ||
-			(capabilities.RequirePerContainerResourceLimits && !capabilities.PerContainerResourceLimits) {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration requires a revision, pinned RuntimeClass and consistent resource controls")
-		}
-		for _, mode := range capabilities.HomeAccessModes {
-			if mode != corev1.ReadWriteOnce && mode != corev1.ReadWriteOncePod {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported registered HOME access mode")
-			}
-		}
-		platform, exists := document.Platforms[kind]
-		if !exists {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration requires a matching platform declaration")
-		}
-		if err := sandboxpolicy.ValidatePlatform(platform, capabilities); err != nil {
-			// Validators can quote topology values. Preserve the error category
-			// and only the fixed explanation that the policy compiler wrote in
-			// code, not payload-bearing diagnostics that callers might log.
-			cause := sandboxpolicy.ErrUnavailable
-			for _, candidate := range []error{sandboxpolicy.ErrUnsupportedControl, sandboxpolicy.ErrConflict, sandboxpolicy.ErrUnapprovedGrant} {
-				if errors.Is(err, candidate) {
-					cause = candidate
-					break
-				}
-			}
-			detail := "invalid Sandbox platform declaration"
-			if reason := sandboxpolicy.PublicDetail(err, cause); reason != "" {
-				detail += ": " + reason
-			}
-			return sandboxpolicy.ControlFailure(cause, detail)
-		}
-		if err := validateSandboxPlatformIdentities(platform, capabilities); err != nil {
-			return err
-		}
-		if err := validateSandboxPlatformGrants(platform.Grants, roleNames); err != nil {
-			return err
-		}
-	}
-	if len(document.RuntimeClasses)+len(document.StorageClasses)+len(roleNames)+1 > maxSandboxPlatformObjects {
-		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform object inventory exceeds 128 objects")
-	}
-	for kind := range document.Platforms {
-		if _, exists := document.Registrations[kind]; !exists {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform has no matching Sandbox registration")
-		}
+	if document.Version == "v1" && document.Pools != nil {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require platform version v2")
 	}
 	for name, pin := range document.RuntimeClasses {
 		if len(validation.IsDNS1123Subdomain(name)) != 0 || !sandboxPlatformUID(pin.UID) ||
@@ -328,7 +278,113 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "StorageClass pins require a valid name, UID and provisioner")
 		}
 	}
+	roleNames := map[string]struct{}{}
+	// A fixed order reports the same failure on every attempt.
+	for _, kind := range slices.Sorted(maps.Keys(document.Registrations)) {
+		registration := document.Registrations[kind]
+		if err := validateSandboxPlatformRegistration(kind, registration, document.RuntimeClasses); err != nil {
+			return err
+		}
+		platform, exists := document.Platforms[kind]
+		if !exists {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration requires a matching platform declaration")
+		}
+		if err := validateSandboxPlatformRuntime(platform, registration.Capabilities, roleNames); err != nil {
+			return err
+		}
+	}
+	for kind := range document.Platforms {
+		if _, exists := document.Registrations[kind]; !exists {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform has no matching Sandbox registration")
+		}
+	}
+	for _, poolName := range slices.Sorted(maps.Keys(document.Pools)) {
+		if len(validation.IsDNS1123Label(poolName)) != 0 {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool names must be valid DNS labels")
+		}
+		pool := document.Pools[poolName]
+		if err := validateSandboxPlatformRegistration(pool.Type, pool.Registration, document.RuntimeClasses); err != nil {
+			return err
+		}
+		if err := validateSandboxPlatformRuntime(pool.Platform, pool.Registration.Capabilities, roleNames); err != nil {
+			return err
+		}
+		if len(pool.AllowedHomeStorageClasses) == 0 {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require at least one approved HOME StorageClass")
+		}
+		seenStorage := make(map[string]struct{}, len(pool.AllowedHomeStorageClasses))
+		for _, storageClass := range pool.AllowedHomeStorageClasses {
+			if len(validation.IsDNS1123Subdomain(storageClass)) != 0 {
+				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must be valid DNS subdomains")
+			}
+			if _, duplicate := seenStorage[storageClass]; duplicate {
+				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must not repeat")
+			}
+			if _, approved := document.StorageClasses[storageClass]; !approved {
+				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClasses must be pinned in storageClasses")
+			}
+			seenStorage[storageClass] = struct{}{}
+		}
+		seenTeams := make(map[string]struct{}, len(pool.AllowedTeams))
+		for _, teamName := range pool.AllowedTeams {
+			if len(validation.IsDNS1123Subdomain(teamName)) != 0 {
+				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool allowedTeams entries must be valid Team names")
+			}
+			if _, duplicate := seenTeams[teamName]; duplicate {
+				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool allowedTeams entries must not repeat")
+			}
+			seenTeams[teamName] = struct{}{}
+		}
+	}
+	if len(document.RuntimeClasses)+len(document.StorageClasses)+len(roleNames)+1 > maxSandboxPlatformObjects {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform object inventory exceeds 128 objects")
+	}
 	return nil
+}
+
+func validateSandboxPlatformRegistration(kind api.SandboxType, registration sandbox.Registration, runtimeClasses map[string]RuntimePrerequisite) error {
+	if kind != api.SandboxKata && kind != api.SandboxGVisor && kind != api.SandboxContainer {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported Sandbox registration key")
+	}
+	capabilities := registration.Capabilities
+	if len(sandbox.CheckRuntimeCapabilities(kind, capabilities)) != 0 {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported Sandbox capability profile")
+	}
+	_, runtimeExists := runtimeClasses[capabilities.RuntimeClassName]
+	if !runtimeExists || !sandboxPlatformValue(capabilities.Revision) ||
+		(capabilities.RequirePerContainerResourceLimits && !capabilities.PerContainerResourceLimits) {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration requires a revision, pinned RuntimeClass and consistent resource controls")
+	}
+	for _, mode := range capabilities.HomeAccessModes {
+		if mode != corev1.ReadWriteOnce && mode != corev1.ReadWriteOncePod {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnsupportedControl, "unsupported registered HOME access mode")
+		}
+	}
+	return nil
+}
+
+func validateSandboxPlatformRuntime(platform sandboxpolicy.Platform, capabilities sandbox.Capabilities, roleNames map[string]struct{}) error {
+	if err := sandboxpolicy.ValidatePlatform(platform, capabilities); err != nil {
+		// Validators can quote topology values. Preserve the error category
+		// and only the fixed explanation that the policy compiler wrote in
+		// code, not payload-bearing diagnostics that callers might log.
+		cause := sandboxpolicy.ErrUnavailable
+		for _, candidate := range []error{sandboxpolicy.ErrUnsupportedControl, sandboxpolicy.ErrConflict, sandboxpolicy.ErrUnapprovedGrant} {
+			if errors.Is(err, candidate) {
+				cause = candidate
+				break
+			}
+		}
+		detail := "invalid Sandbox platform declaration"
+		if reason := sandboxpolicy.PublicDetail(err, cause); reason != "" {
+			detail += ": " + reason
+		}
+		return sandboxpolicy.ControlFailure(cause, detail)
+	}
+	if err := validateSandboxPlatformIdentities(platform, capabilities); err != nil {
+		return err
+	}
+	return validateSandboxPlatformGrants(platform.Grants, roleNames)
 }
 
 func validateSandboxPlatformIdentities(platform sandboxpolicy.Platform, capabilities sandbox.Capabilities) error {

@@ -99,6 +99,17 @@ func parseCopilotModels(annotation string) ([]cetirunv1alpha1.CopilotModel, erro
 		if model.MaxOutputTokens < 0 {
 			model.MaxOutputTokens = 0
 		}
+		// The levels GitHub takes, as known levels in their order: they reach
+		// the route's model info and the Agent's configuration.
+		if model.ReasoningEfforts != nil {
+			levels := []string{}
+			for _, level := range aigateway.EffortLevels {
+				if slices.Contains(*model.ReasoningEfforts, level) {
+					levels = append(levels, level)
+				}
+			}
+			model.ReasoningEfforts = &levels
+		}
 		out = append(out, model)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -138,7 +149,8 @@ func copilotBaseModel(id string, priced map[string]bool) (string, bool) {
 var copilotModelVendors = []string{"openai", "anthropic", "gemini", "xai", "mistral", "deepseek"}
 
 // copilotRouteReasons reports whether an Agent can set a reasoning effort for
-// its Copilot route of the model id, billed as the price-table entry base:
+// its Copilot route of the model id, billed as the price-table entry base,
+// when the levels GitHub takes for the model are not known (copilotRouteEfforts):
 // the entry says that the model reasons, and the Agent's Copilot proxy passes
 // the effort on. The proxy is LiteLLM's github_copilot provider, which takes
 // reasoning_effort only for Claude and GPT models. For the others, such as
@@ -147,6 +159,41 @@ var copilotModelVendors = []string{"openai", "anthropic", "gemini", "xai", "mist
 func copilotRouteReasons(id, base string, table aigateway.PriceTable) bool {
 	lower := strings.ToLower(id)
 	return table.Reasoning[base] && (strings.HasPrefix(lower, "claude") || strings.HasPrefix(lower, "gpt-"))
+}
+
+// copilotRouteEfforts are the reasoning efforts an Agent can set for its
+// Copilot route of the model: those GitHub takes for the model, by the model
+// list the owner's sign-in read, without those that LiteLLM in the Agent's
+// Copilot proxy refuses for it (CopilotProxyRefuses). The Gateway's guard
+// sends the route one of these for any other, and has the proxy pass it on
+// (cetirun_reasoning_efforts). Nil when the sign-in did not read the levels.
+func copilotRouteEfforts(model cetirunv1alpha1.CopilotModel, table aigateway.PriceTable) []string {
+	if model.ReasoningEfforts == nil {
+		return nil
+	}
+	levels := []string{}
+	for _, level := range aigateway.EffortLevels {
+		if slices.Contains(*model.ReasoningEfforts, level) && !table.CopilotProxyRefuses(model.ID, level) {
+			levels = append(levels, level)
+		}
+	}
+	return levels
+}
+
+// copilotRouteReasoning reports whether an Agent can set a reasoning effort
+// for its Copilot route of the model, billed as the price-table entry base,
+// and the levels it can set where they are known: one of copilotRouteEfforts,
+// or, when the sign-in did not read them, by copilotRouteReasons, with no
+// levels.
+func copilotRouteReasoning(model cetirunv1alpha1.CopilotModel, base string, table aigateway.PriceTable) (bool, []string) {
+	levels := copilotRouteEfforts(model, table)
+	if levels == nil {
+		return copilotRouteReasons(model.ID, base, table), nil
+	}
+	if len(levels) == 0 {
+		return false, nil
+	}
+	return true, levels
 }
 
 // aiGatewayPriceCache holds what the operator reads of the Gateway's price
@@ -174,6 +221,30 @@ func (r *AgentReconciler) priceTable(ctx context.Context, client aiGatewayKeyCli
 	return table, nil
 }
 
+// aiGatewayCopilotRouteEfforts are the reasoning efforts the Agent can set
+// for its registered Copilot routes that reason, as their status records them,
+// by the Gateway name each is registered under: those every route of the name
+// takes when several share it. Nil for a name whose levels are not known, as
+// for a route registered before a sign-in that read them, and for a route
+// that does not reason.
+func aiGatewayCopilotRouteEfforts(routes []cetirunv1alpha1.AIGatewayCopilotRoute) map[string][]string {
+	if len(routes) == 0 {
+		return nil
+	}
+	efforts := map[string][]string{}
+	for _, route := range routes {
+		var levels []string
+		if route.Reasoning && len(route.ReasoningEfforts) > 0 {
+			levels = route.ReasoningEfforts
+		}
+		if current, seen := efforts[route.Name]; seen {
+			levels = aigateway.IntersectEfforts(current, levels)
+		}
+		efforts[route.Name] = levels
+	}
+	return efforts
+}
+
 // copilotRegistration is one Copilot model route the Agent should have.
 type copilotRegistration struct {
 	request   aigateway.ModelRequest
@@ -183,8 +254,10 @@ type copilotRegistration struct {
 	// the model accepts images, as the Gateway then reports for the route.
 	vision bool
 	// reasoning reports that the Agent can set a reasoning effort for the
-	// route (copilotRouteReasons).
+	// route, and efforts the levels it can set where they are known
+	// (copilotRouteReasoning).
 	reasoning bool
+	efforts   []string
 }
 
 // copilotRegistrationID names a route by the Agent UID, the model and a
@@ -427,14 +500,22 @@ func (r *AgentReconciler) reconcileAIGatewayCopilot(ctx context.Context, client 
 				unpriced = append(unpriced, model.ID)
 				continue
 			}
-			id := copilotRegistrationID(instance, model.ID, copilotRevision(append([]string{format, proxyURL, proxyKey, base}, copilotPlacementRevision(placement)...)...))
+			revision := append([]string{format, proxyURL, proxyKey, base}, copilotPlacementRevision(placement)...)
+			// The levels GitHub takes ride on the route, so new ones replace
+			// it; a route without them keeps the ID it had before CetiRun read
+			// them.
+			if model.ReasoningEfforts != nil {
+				revision = append(revision, "reasoning-efforts:"+strings.Join(*model.ReasoningEfforts, ","))
+			}
+			id := copilotRegistrationID(instance, model.ID, copilotRevision(revision...))
+			reasoning, efforts := copilotRouteReasoning(model, base, table)
 			desired[id] = copilotRegistration{
-				model: model, placement: placement, vision: table.Vision[base], reasoning: copilotRouteReasons(model.ID, base, table),
+				model: model, placement: placement, vision: table.Vision[base], reasoning: reasoning, efforts: efforts,
 				request: aigateway.ModelRequest{
 					ID: id, ModelName: placement.name, Model: "litellm_proxy/" + model.ID,
 					APIBase: proxyURL, APIKey: proxyKey, AccessGroups: []string{copilot.AccessGroup}, BaseModel: base,
 					Routing: placement.routing, NoCooldown: !placement.shared, ProbeWithoutRetries: true,
-					NoBackgroundHealthCheck: !r.AIGateway.CopilotHealthChecks,
+					NoBackgroundHealthCheck: !r.AIGateway.CopilotHealthChecks, ReasoningEfforts: model.ReasoningEfforts,
 				},
 			}
 		}
@@ -488,7 +569,7 @@ func (r *AgentReconciler) reconcileAIGatewayCopilot(ctx context.Context, client 
 		names = append(names, registration.request.ModelName)
 		routes = append(routes, cetirunv1alpha1.AIGatewayCopilotRoute{
 			Model: registration.model.ID, Name: registration.request.ModelName, Shared: registration.placement.shared,
-			Vision: registration.vision, Reasoning: registration.reasoning,
+			Vision: registration.vision, Reasoning: registration.reasoning, ReasoningEfforts: registration.efforts,
 		})
 	}
 	for _, id := range ids {
@@ -722,6 +803,10 @@ type aiGatewayModelEntry struct {
 	// Reasoning reports that every model the Agent's requests for the entry
 	// may reach reasons, so the Agent can set a reasoning effort.
 	Reasoning bool
+	// ReasoningEfforts are, for an entry that reasons, the reasoning efforts
+	// that every model the Agent's requests for the entry may reach takes,
+	// in LiteLLM's order; nil when they are not known.
+	ReasoningEfforts []string
 }
 
 // aiGatewayCopilotRouteVision reports, by the Gateway name each of the
@@ -801,6 +886,40 @@ func (r *AgentReconciler) aiGatewayRouterReasoningFolds(shared []aiGatewayCatalo
 				folds[model.Name] = false
 				break
 			}
+		}
+	}
+	return folds
+}
+
+// aiGatewayRouterEffortFolds are the reasoning efforts that the routers
+// configured in the Gateway, among the given shared models, take for this
+// Agent where its own Copilot routes take part: a request the Agent sends
+// through such a router may reach its Copilot route registered under the name
+// of a model the router sends requests to answer, so the router takes only the
+// levels that such a route takes too, nil where they are not known. Only the
+// routers that send requests to such a name are listed; the configuration hash
+// covers the result (aiGatewayRevision), so a router whose models change
+// changes it too.
+func (r *AgentReconciler) aiGatewayRouterEffortFolds(shared []aiGatewayCatalogModel, routes []cetirunv1alpha1.AIGatewayCopilotRoute) map[string][]string {
+	routeEfforts := aiGatewayCopilotRouteEfforts(routes)
+	if len(routeEfforts) == 0 {
+		return nil
+	}
+	gatewayRouters := r.aiGatewayCatalog.sharedRouters().routers
+	folds := map[string][]string{}
+	for _, model := range shared {
+		router, isRouter := gatewayRouters[model.Name]
+		if !isRouter {
+			continue
+		}
+		levels, folded := model.ReasoningEfforts, false
+		for _, used := range router.Models {
+			if routeLevels, ok := routeEfforts[used.Name]; ok && used.Use != aigateway.RouterClassifier {
+				levels, folded = aigateway.IntersectEfforts(levels, routeLevels), true
+			}
+		}
+		if folded {
+			folds[model.Name] = levels
 		}
 	}
 	return folds
@@ -903,16 +1022,18 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 	var sharedEntries, copilotEntries []aiGatewayModelEntry
 	status := instance.Status.AIGateway
 	routes := r.aiGatewayConfiguredCopilotRoutes(instance)
+	routeEfforts := aiGatewayCopilotRouteEfforts(routes)
 	if instance.Spec.SharedModelsEnabled() {
 		models, known := r.aiGatewayEntitledShared(instance)
 		if known {
 			folds := r.aiGatewayRouterLimitFolds(instance, models, routes)
 			visionFolds := r.aiGatewayRouterVisionFolds(models, routes)
 			reasoningFolds := r.aiGatewayRouterReasoningFolds(models, routes)
+			effortFolds := r.aiGatewayRouterEffortFolds(models, routes)
 			for _, model := range models {
 				entry := aiGatewayModelEntry{
 					ID: model.Name, Name: model.Name, ContextWindow: model.ContextWindow, MaxTokens: model.MaxOutputTokens,
-					Vision: model.Vision, Reasoning: model.Reasoning,
+					Vision: model.Vision, Reasoning: model.Reasoning, ReasoningEfforts: model.ReasoningEfforts,
 				}
 				if fold, ok := folds[model.Name]; ok {
 					entry.ContextWindow, entry.MaxTokens = fold[0], fold[1]
@@ -922,6 +1043,11 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 				}
 				if reasons, ok := reasoningFolds[model.Name]; ok {
 					entry.Reasoning = reasons
+				}
+				// A router's request may reach the Agent's own Copilot route
+				// under the name of a model it sends requests to answer.
+				if levels, ok := effortFolds[model.Name]; ok {
+					entry.ReasoningEfforts = levels
 				}
 				sharedEntries = append(sharedEntries, entry)
 			}
@@ -958,6 +1084,7 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 				// The Agent's requests for the name may reach this route too.
 				entry.Vision = entry.Vision && route.Vision
 				entry.Reasoning = entry.Reasoning && route.Reasoning
+				entry.ReasoningEfforts = aigateway.IntersectEfforts(entry.ReasoningEfforts, routeEfforts[route.Name])
 				merged = append(merged, route.Name)
 				continue
 			}
@@ -973,7 +1100,7 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 			// name: the Agent cannot tell which backend serves it.
 			copilotEntries = append(copilotEntries, aiGatewayModelEntry{
 				ID: route.Name, Name: route.Name, ContextWindow: model.ContextWindow, MaxTokens: model.MaxOutputTokens,
-				Vision: route.Vision, Reasoning: route.Reasoning,
+				Vision: route.Vision, Reasoning: route.Reasoning, ReasoningEfforts: routeEfforts[route.Name],
 			})
 		}
 	}
@@ -991,6 +1118,11 @@ func (r *AgentReconciler) aiGatewayModelEntries(instance *cetirunv1alpha1.Agent)
 	}
 	entries := append(sharedEntries, copilotEntries...)
 	entries = append(entries, routerEntries...)
+	for i := range entries {
+		// An entry whose models take no level in common offers no effort;
+		// one that does not reason lists no level.
+		entries[i].Reasoning, entries[i].ReasoningEfforts = offeredEfforts(entries[i].Reasoning, entries[i].ReasoningEfforts)
+	}
 	available := func(name string) bool {
 		return name != "" && (slices.Contains(shared, name) || slices.Contains(copilot, name))
 	}

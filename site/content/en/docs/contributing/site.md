@@ -16,7 +16,7 @@ The site pins its tools and dependencies in these files:
 
 Use these tools:
 
-- Go 1.27.4 to install the pinned Hugo binary. This version matches the
+- Go 1.27.5 to install the pinned Hugo binary. This version matches the
   repository's [`.go-version`]({{< repo ".go-version" >}}).
 - A C/C++ compiler for the extended Hugo build
 - Node.js 24 with npm

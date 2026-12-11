@@ -383,6 +383,14 @@ func prepareRuntimeChart(chrt *chart.Chart, input map[string]any, validateRender
 	for _, item := range array(gateway["reasoningModels"]) {
 		reasoningModels = append(reasoningModels, text(item))
 	}
+	reasoningEfforts := map[string][]string{}
+	for id, item := range object(gateway["reasoningEfforts"]) {
+		levels := []string{}
+		for _, level := range array(item) {
+			levels = append(levels, text(level))
+		}
+		reasoningEfforts[id] = levels
+	}
 	bindings := agents.Bindings{
 		MemoryEnabled:     (values[sandboxworkload.ValuesKey] == nil || object(values[sandboxworkload.ValuesKey])["reconciled"] == true) && object(values["memoryContext"])["enabled"] == true,
 		DesktopEnabled:    object(values["desktop"])["enabled"] == true,
@@ -396,15 +404,16 @@ func prepareRuntimeChart(chrt *chart.Chart, input map[string]any, validateRender
 		IngressMTLS:       object(values[sandboxworkload.ValuesKey])["ingressMTLS"] == true,
 		ConnectionsMCP:    agents.ConnectionsMCPBinding{Enabled: object(values["connectionsMCP"])["enabled"] == true, URL: text(object(values["connectionsMCP"])["url"])},
 		Model: agents.ModelBinding{
-			Provider:               provider,
-			Name:                   text(secrets["model"]),
-			BaseURL:                text(secrets["apiBase"]),
-			AuthMode:               text(secrets["authMode"]),
-			Gateway:                gateway["enabled"] == true,
-			GatewayModels:          gatewayModels,
-			GatewayKeyEnv:          text(object(gateway["hermes"])["keyEnv"]),
-			GatewayVisionModels:    visionModels,
-			GatewayReasoningModels: reasoningModels,
+			Provider:                provider,
+			Name:                    text(secrets["model"]),
+			BaseURL:                 text(secrets["apiBase"]),
+			AuthMode:                text(secrets["authMode"]),
+			Gateway:                 gateway["enabled"] == true,
+			GatewayModels:           gatewayModels,
+			GatewayKeyEnv:           text(object(gateway["hermes"])["keyEnv"]),
+			GatewayVisionModels:     visionModels,
+			GatewayReasoningModels:  reasoningModels,
+			GatewayReasoningEfforts: reasoningEfforts,
 		},
 		Skills: agents.SkillsBinding{
 			Shared:    skills["shared"] == true,

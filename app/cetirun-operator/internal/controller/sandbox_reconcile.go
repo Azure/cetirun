@@ -295,7 +295,7 @@ func (r *AgentReconciler) prepareReconciledSandbox(ctx context.Context, agent *a
 	if err != nil {
 		return nil, err
 	}
-	platform := attempt.configuration.Platforms[attempt.resolution.Sandbox.Type]
+	platform := attempt.platform()
 	if err := sandboxpolicy.VerifyPolicyGrants(ctx, r.APIReader, attempt.selectedPolicy(), platform.Grants); err != nil {
 		return nil, err
 	}

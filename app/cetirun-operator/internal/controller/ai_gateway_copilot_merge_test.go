@@ -8,6 +8,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -156,7 +157,7 @@ func TestReconcileAIGatewayCopilotJoinsTheSharedModelOfTheSameRealModel(t *testi
 	wantRoutes := []cetirunv1alpha1.AIGatewayCopilotRoute{
 		{Model: "gpt-4o-2024-11-20", Name: "gpt-4o-2024-11-20"}, {Model: "gpt-5.5", Name: "team-gpt", Shared: true},
 	}
-	if !slices.Equal(copilot.Routes, wantRoutes) || !slices.Equal(copilot.Models, []string{"gpt-4o-2024-11-20", "team-gpt"}) ||
+	if !reflect.DeepEqual(copilot.Routes, wantRoutes) || !slices.Equal(copilot.Models, []string{"gpt-4o-2024-11-20", "team-gpt"}) ||
 		!slices.Equal(copilot.Skipped, []string{"claude-sonnet-4.5"}) || !slices.Equal(copilot.Unpriced, []string{"grok-code-fast-1"}) ||
 		!slices.Equal(copilot.NotAllowed, []string{"gpt-4.1"}) {
 		t.Fatalf("copilot status %+v", copilot)
@@ -230,7 +231,7 @@ func TestReconcileAIGatewayCopilotJoinsTheSharedModelOfTheSameRealModel(t *testi
 	unchanged := func(step string) {
 		t.Helper()
 		current := agent.Status.AIGateway.Copilot
-		if current.Phase != cetirunv1alpha1.AIGatewayCopilotPhaseReady || !slices.Equal(current.Routes, routesBefore) ||
+		if current.Phase != cetirunv1alpha1.AIGatewayCopilotPhaseReady || !reflect.DeepEqual(current.Routes, routesBefore) ||
 			!slices.Equal(current.Models, modelsBefore) {
 			t.Fatalf("%s: the Copilot routes keep their models and names: %+v", step, current)
 		}

@@ -49,6 +49,13 @@ class AssetContractTest(unittest.TestCase):
                         }
                         self.assertIn(fragment, anchors)
 
+    def test_command_examples_send_no_model_request(self):
+        # A model request from an Agent adds to its owner's history and spends its budget.
+        for path in ASSETS.rglob("*.md"):
+            for block in code_blocks(path.read_text(), "sh"):
+                with self.subTest(path=path.relative_to(ASSETS)):
+                    self.assertNotRegex(block, r"\bhermes\s+chat\b|/chat/completions|/v1/responses|/v1/messages")
+
     def test_json_examples_parse_and_audit_has_all_required_fields(self):
         examples = []
         for path in ASSETS.rglob("*.md"):

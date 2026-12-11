@@ -49,7 +49,7 @@ func nativeTemplateFunctions() template.FuncMap {
 	funcs := template.FuncMap{}
 	for _, name := range []string{
 		"deepCopy", "default", "dict", "list", "dig", "set", "int", "replace",
-		"append", "concat", "uniq", "has", "hasKey", "unset",
+		"append", "concat", "uniq", "has", "hasKey", "unset", "kindIs", "lower",
 	} {
 		funcs[name] = available[name]
 	}
@@ -95,11 +95,20 @@ func nativeTemplateContext(agent ResolvedAgent, bindings Bindings) map[string]an
 	for _, id := range bindings.Model.GatewayReasoningModels {
 		reasoningModels = append(reasoningModels, id)
 	}
+	reasoningEfforts := make(map[string]any, len(bindings.Model.GatewayReasoningEfforts))
+	for id, levels := range bindings.Model.GatewayReasoningEfforts {
+		list := make([]any, 0, len(levels))
+		for _, level := range levels {
+			list = append(list, level)
+		}
+		reasoningEfforts[id] = list
+	}
 	gateway := map[string]any{
-		"enabled":         bindings.Model.Gateway,
-		"models":          gatewayModels,
-		"visionModels":    visionModels,
-		"reasoningModels": reasoningModels,
+		"enabled":          bindings.Model.Gateway,
+		"models":           gatewayModels,
+		"visionModels":     visionModels,
+		"reasoningModels":  reasoningModels,
+		"reasoningEfforts": reasoningEfforts,
 	}
 	// Hermes' provider names the variable the chart puts the key in.
 	if bindings.Model.GatewayKeyEnv != "" {

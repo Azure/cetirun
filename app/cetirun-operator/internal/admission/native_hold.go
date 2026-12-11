@@ -53,7 +53,7 @@ func (h *Handler) validateNativeHoldRelease(ctx context.Context, request admissi
 	if current.UID != old.UID || current.Generation != old.Generation || current.ResourceVersion != old.ResourceVersion {
 		return admission.Denied("native Agent intent changed before hold release")
 	}
-	if _, err := h.platformRegistrations(ctx); err != nil {
+	if _, err := h.platformRegistry(ctx); err != nil {
 		return dependencyError(ctx, err)
 	}
 	pods, err := NewPodHandler(h.reader, PodConfig{

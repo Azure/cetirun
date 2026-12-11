@@ -496,4 +496,18 @@ describe("OverviewSection", () => {
     expect(screen.queryByRole("heading", { name: "Usage" })).toBeNull();
   });
 
+  it("marks a spent budget next to the phase of a Ready Agent", () => {
+    const aiGateway: Instance["aiGateway"] = {
+      routed: false, sharedModels: true, githubCopilot: false, models: [],
+      budget: { budgetUSD: "10", spendUSD: "10.02", duration: "1mo", state: "budgetReached" },
+    };
+    const view = renderInRouter(<OverviewSection instance={{ ...baseInstance, phase: "Ready", aiGateway }} />);
+    const header = screen.getByRole("heading", { level: 1 }).parentElement!;
+    expect(within(header).getByText("Budget reached")).toHaveClass("status-label--danger");
+    expect(within(header).getByTitle(/refuses the Agent's model calls until the budget resets/)).toBeInTheDocument();
+
+    view.rerender(<OverviewSection instance={{ ...baseInstance, phase: "Ready", aiGateway: { ...aiGateway, budget: { ...aiGateway.budget!, spendUSD: "3", state: "active" } } }} />);
+    expect(within(header).queryByText("Budget reached")).toBeNull();
+  });
+
 });

@@ -135,6 +135,11 @@ Core conditions include `Ready`, `HelmDeployed`, `IngressReady`, `PodReady`,
 need not be True. Judge readiness against the current requested configuration
 and generation, not "every stored condition is True."
 
+`AIGatewayBudgetAvailable` is `False` when the spend of the Agent's AI Gateway
+key reached its budget. The Agent can stay `Ready` while the AI Gateway refuses
+its model requests; refer to
+[AI Gateway budget spent](remediation-playbooks.md#ai-gateway-budget-spent).
+
 Normal creation progresses from Pending through Provisioning to Ready or
 Failed. Retained suspension reports Suspended. Deleting is a separate,
 potentially destructive lifecycle; it is not suspension or guaranteed retention.

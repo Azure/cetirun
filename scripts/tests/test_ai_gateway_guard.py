@@ -28,14 +28,17 @@ import re
 import secrets
 import socket
 import sys
+import tempfile
 import time
 import types
 import unittest
+import urllib.parse
 
 PACKAGE = pathlib.Path(__file__).resolve().parents[2] / "app/cetirun-ai-gateway/cetirun_ai_gateway"
-# Stands in for LiteLLM's proxy logger, and for LiteLLM's own logger.
+# Stands in for LiteLLM's proxy logger, for LiteLLM's own logger, and for its router's.
 LOGGER = "cetirun-ai-gateway-guard-test"
 LITELLM_LOGGER = "cetirun-ai-gateway-guard-test-litellm"
+ROUTER_LOGGER = "cetirun-ai-gateway-guard-test-router"
 PROXY_SERVER = "litellm.proxy.proxy_server"
 
 
@@ -229,6 +232,21 @@ def upstream_registry_module():
 
 
 CATALOG = "litellm.utils"
+# LiteLLM's module of its Responses API, and its module that resolves the provider of a call.
+RESPONSES_API = "litellm.responses.main"
+RESPONSES_STREAMING = "litellm.responses.streaming_iterator"
+CALL_TYPES = "litellm.types.utils"
+PROVIDER_LOGIC = "litellm.litellm_core_utils.get_llm_provider_logic"
+# LiteLLM's module that finds a stored credential by its name.
+CREDENTIAL_ACCESSOR = "litellm.litellm_core_utils.credential_accessor"
+# LiteLLM's module that removes a path into a parameter, and its module that picks the API of a Messages API call.
+NESTED_PATHS = "litellm.litellm_core_utils.dot_notation_indexing"
+MESSAGES_DISPATCH = "litellm.messages.dispatch"
+# LiteLLM's module that tells if it sends a Chat Completions call through its Responses API, its reader of a call's
+# reasoning summary, and its module with its catalog as loaded.
+BRIDGE_CHECK = "litellm.responses.bridge_check"
+PARAM_HELPER = "litellm.litellm_core_utils.model_param_helper"
+COST_MAP = "litellm.litellm_core_utils.get_model_cost_map"
 # A synthetic catalog of LiteLLM: rows of its model table by their keys.
 CATALOG_ROWS = {
     "gpt-5.4": {"max_tokens": 128000, "max_input_tokens": 1050000, "max_output_tokens": 128000,
@@ -273,15 +291,193 @@ def catalog_module(rows=None, takes_catalog_only=True, honors_catalog_only=True)
     module.get_model_info_helper, module.get_model_info = get_model_info_helper, get_model_info
     module._get_max_position_embeddings = lambda model_name: 8192
     module.aresolve_api_key_secret_reference = credential_resolver()
+    module.add_provider_specific_params_to_optional_params = add_provider_specific_params_to_optional_params
     return module
 
 
-def model_info_enrichment(backend=("model", "stripped")):
-    """The proxy's /model/info of LiteLLM 1.110.1 (_enrich_model_info_with_litellm_data) where the limits of a
-    deployment are concerned. The deployment's own model_info comes first; for the kinds that it does not name,
-    LiteLLM's lookup of the base model, or else of the deployment's model, and for an Azure deployment of the base
-    model only. When that lookup fails, the lookups of backend, in that order: of the deployment's model as it is
-    ("model"), and without its provider's prefix ("stripped")."""
+def add_provider_specific_params_to_optional_params(optional_params, passed_params, custom_llm_provider, openai_params,
+                                                    additional_drop_params=None):
+    """LiteLLM 1.110.1's builder of a Chat Completions call's extra_body for a provider that it calls through the OpenAI
+    SDK: the call's extra_body, with the call's parameters that are not OpenAI's packed into it, such as a reasoning
+    summary, without each name that the call's additional_drop_params list, and none when they list extra_body."""
+    drops = [name for name in additional_drop_params or () if isinstance(name, str)]
+    if "extra_body" in drops:
+        return optional_params
+    extra = dict(passed_params.pop("extra_body", None) or {})
+    extra.update({name: value for name, value in passed_params.items()
+                  if name not in openai_params and value is not None})
+    return {**optional_params, "extra_body": {name: value for name, value in extra.items() if name not in drops}}
+
+
+EFFORT_CAPABILITY = "litellm.litellm_core_utils.reasoning_effort_capability"
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def bare_twin(model_info):
+    """LiteLLM 1.110.1's unprefixed twin of a provider's row (_bare_model_entry), from its catalog as its router changed
+    it (litellm.model_cost), or {}."""
+    key, provider = model_info.get("key"), model_info.get("litellm_provider")
+    if not isinstance(key, str) or not isinstance(provider, str) or not key.startswith(f"{provider}/"):
+        return {}
+    entry = (getattr(sys.modules.get("litellm"), "model_cost", None) or {}).get(key.removeprefix(f"{provider}/"))
+    return entry if isinstance(entry, dict) else {}
+
+
+def resolve_supported_reasoning_efforts(model_info, *, deployment_is_mapped):
+    """LiteLLM 1.110.1's answer to which reasoning efforts a deployment takes, for the deployment's model info over
+    the catalog's row (reasoning_effort_capability), with the marks and the declared levels that a provider's row leaves
+    out from its unprefixed twin (bare_twin): None when not known, () for a model that takes none. minimal and low
+    unless marked false, medium and high always, xhigh and max only marked true, none unless marked false, and on Azure
+    for the GPT-5 and GPT-6 series only marked true."""
+    if model_info.get("supports_reasoning") is False:
+        return ()
+    twin = bare_twin(model_info)
+    flags = {effort: model_info.get(f"supports_{effort}_reasoning_effort")
+             if model_info.get(f"supports_{effort}_reasoning_effort") is not None
+             else twin.get(f"supports_{effort}_reasoning_effort")
+             for effort in ("none", "minimal", "low", "xhigh", "max")}
+    if model_info.get("supports_reasoning") is not True and all(flag is None for flag in flags.values()):
+        return () if deployment_is_mapped else None
+    declared = model_info.get("reasoning_effort_levels")
+    if declared is None:
+        declared = twin.get("reasoning_effort_levels")
+    if isinstance(declared, (list, tuple)):
+        return tuple(effort for effort in EFFORT_ORDER if effort in declared)
+    if all(flag is None for flag in flags.values()):
+        return None
+    allowed = {effort for effort in ("minimal", "low") if flags[effort] is not False} | {"medium", "high"}
+    allowed |= {effort for effort in ("xhigh", "max") if flags[effort] is True}
+    key = str(model_info.get("key") or "")
+    azure_series = model_info.get("litellm_provider") == "azure" and ("gpt-5" in key or "gpt-6" in key)
+    if (flags["none"] is True) if azure_series else (flags["none"] is not False):
+        allowed.add("none")
+    return tuple(effort for effort in EFFORT_ORDER if effort in allowed)
+
+
+def deployment_reasoning_effort_levels(model_info):
+    """LiteLLM 1.110.1's reader of the reasoning efforts that a deployment declares (reasoning_effort_levels): the
+    known levels of the deployment's own model_info, in LiteLLM's order, or None."""
+    levels = model_info.get("reasoning_effort_levels") if isinstance(model_info, dict) else None
+    return tuple(level for level in EFFORT_ORDER if level in levels) if isinstance(levels, (list, tuple)) else None
+
+
+class ResolvedEffort:
+    """Shaped like LiteLLM 1.110.1's DeploymentReasoningEffort: the effort to send, and whether the levels that the
+    deployment declares take it."""
+
+    def __init__(self, value, deployment_accepts_effort):
+        self.value, self.deployment_accepts_effort = value, deployment_accepts_effort
+
+
+def deployment_rounding(model_info):
+    """LiteLLM 1.110.1's rounding of a level for a deployment (_deployment_rounding): its own reasoning_effort_rounding,
+    else LiteLLM's (litellm.reasoning_effort_rounding, which the tests set as ROUNDING), else up."""
+    for value in ((model_info or {}).get("reasoning_effort_rounding") if isinstance(model_info, dict) else None,
+                  ROUNDING[0]):
+        if isinstance(value, str) and value.strip().lower() in ("up", "down"):
+            return value.strip().lower()
+    return "up"
+
+
+# litellm.reasoning_effort_rounding, as LiteLLM's stand-in reads it.
+ROUNDING = [None]
+
+
+def resolve_deployment_reasoning_effort(requested, *, model, custom_llm_provider, deployment_model_info, model_group,
+                                        drop_params):
+    """LiteLLM 1.110.1's resolution of a requested effort, a level or an object with one, for the levels that the
+    deployment declares: rounded by the deployment's rounding (deployment_rounding), up to the weakest declared level
+    at least as strong, else the strongest, or down to the strongest at most as strong, else the weakest; none, and a
+    level outside the order, as they are; default to no effort; with drop_params, a level that the declaration lacks to
+    no effort. Without a declaration, the request as it is."""
+    level = requested.get("effort") if isinstance(requested, dict) else requested
+    declared = deployment_reasoning_effort_levels(deployment_model_info)
+    if not isinstance(level, str) or declared is None:
+        return ResolvedEffort(requested, False)
+    strengths = EFFORT_ORDER[1:]
+    ranked = [effort for effort in strengths if effort in declared]
+    if level == "default":
+        sent = None
+    elif level in ranked or level not in strengths or not ranked:
+        sent = level
+    elif deployment_rounding(deployment_model_info) == "down":
+        sent = next((effort for effort in reversed(ranked) if strengths.index(effort) <= strengths.index(level)),
+                    ranked[0])
+    else:
+        sent = next((effort for effort in ranked if strengths.index(effort) >= strengths.index(level)), ranked[-1])
+    if drop_params and sent not in declared:
+        sent = None
+    if isinstance(requested, dict):
+        rest = {key: value for key, value in requested.items() if key != "effort"}
+        value = {**rest, "effort": sent} if sent is not None else (rest or None)
+    else:
+        value = sent
+    return ResolvedEffort(value, sent is not None and len(declared) > 0)
+
+
+def resolve_chat_reasoning(reasoning_effort, thinking, output_config, **resolution):
+    """LiteLLM 1.110.1's resolution of the reasoning of a Chat Completions call, for its reasoning_effort."""
+    return types.SimpleNamespace(effort=resolve_deployment_reasoning_effort(reasoning_effort, **resolution),
+                                 thinking=thinking, output_config=output_config)
+
+
+def effort_row(provider, none=None, minimal=None, xhigh=None, maximum=None, reasoning=True, **extra):
+    """A row of LiteLLM's catalog with the marks of the reasoning efforts that the model takes."""
+    row = {"litellm_provider": provider, "mode": "chat", "supports_reasoning": reasoning, **extra}
+    for effort, flag in (("none", none), ("minimal", minimal), ("xhigh", xhigh), ("max", maximum)):
+        if flag is not None:
+            row[f"supports_{effort}_reasoning_effort"] = flag
+    return row
+
+
+# Rows of LiteLLM 1.110.1's catalog for the models whose reasoning efforts the tests read, as its price table marks
+# them (measured on e2e through /model/info, where noted).
+EFFORT_ROWS = {
+    # Azure's takes no effort of none or minimal (e2e: gpt-6-astra refused none and minimal).
+    "azure/gpt-6-astra": effort_row("azure", none=False, minimal=False, xhigh=True, maximum=False),
+    "gpt-6-astra": effort_row("openai", none=False, minimal=False, xhigh=True, maximum=True),
+    "azure/gpt-6-sol": effort_row("azure", none=True, minimal=False, xhigh=True, maximum=True),
+    "gpt-5.6-terra": effort_row("openai", none=True, minimal=False, xhigh=True),
+    "azure/gpt-5.6-terra": effort_row("azure", none=False, minimal=False, xhigh=True),
+    "azure/gpt-5.4-nano": effort_row("azure", none=True, xhigh=True),
+    "azure/gpt-5": effort_row("azure", none=False, minimal=True, xhigh=False),
+    "gpt-5": effort_row("openai", none=False, minimal=True, xhigh=False),
+    "gpt-5.1": effort_row("openai", none=True, minimal=False, xhigh=False),
+    # Azure's entry marks none of the levels; LiteLLM reads them from the unprefixed twin.
+    "azure/gpt-5-mini": effort_row("azure"),
+    "gpt-5-mini": effort_row("openai", none=False, minimal=True, xhigh=False),
+    # Models that do not reason: the catalog has the row, without any mark.
+    "azure/gpt-4.1": effort_row("azure", reasoning=None),
+    "azure/gpt-4.1-mini": effort_row("azure", reasoning=None),
+    "gpt-4o": effort_row("openai", reasoning=None),
+}
+# LiteLLM 1.110.1's catalog as loaded (GetModelCostMap): those rows, and one of a model that declares its levels.
+LOADED_ROWS = {**EFFORT_ROWS, "kimi-k3": effort_row("moonshot", reasoning_effort_levels=["low", "high", "max"])}
+
+
+def nearest_declared_reasoning_effort(requested, declared, rounding="up"):
+    """LiteLLM 1.110.1's rounding of a level onto the levels that a deployment declares (reasoning_effort_strength): up
+    to the weakest at least as strong, else the strongest, or down to the strongest at most as strong, else the
+    weakest; none, and a level outside the order, as they are."""
+    strengths = EFFORT_ORDER[1:]
+    ranked = [effort for effort in strengths if effort in declared]
+    if requested in ranked or requested not in strengths or not ranked:
+        return requested
+    if rounding == "down":
+        return next((effort for effort in reversed(ranked) if strengths.index(effort) <= strengths.index(requested)),
+                    ranked[0])
+    return next((effort for effort in ranked if strengths.index(effort) >= strengths.index(requested)), ranked[-1])
+
+
+EFFORT_STRENGTH = "litellm.litellm_core_utils.reasoning_effort_strength"
+
+
+def model_info_lookups(backend=("model", "stripped")):
+    """The lookups of LiteLLM 1.110.1's catalog for the proxy's /model/info, where the limits and the reasoning levels of
+    a deployment are concerned: get_litellm_model_info, of the base model, or else of the deployment's model, and for an
+    Azure deployment of the base model only; and model_info_cost_map_entry, which the proxy falls back to when that
+    finds nothing, of the model in backend's order: as it is ("model"), and without its provider's prefix
+    ("stripped")."""
 
     def row(model, provider=None):
         try:
@@ -289,12 +485,64 @@ def model_info_enrichment(backend=("model", "stripped")):
         except Exception:  # noqa: BLE001
             return {}
 
-    def enrich(model, debug=False, llm_router=None):
-        info, name = model.get("model_info", {}), model["litellm_params"]["model"]
+    def get_litellm_model_info(model=None):
+        info, name = (model or {}).get("model_info", {}), (model or {}).get("litellm_params", {}).get("model")
+        if not isinstance(name, str):
+            return {}
         lookup = info.get("base_model") if "azure" in name or info.get("base_model") else name
-        found = row(lookup) if lookup else {}
-        for kind in backend if not found else ():
-            found = found or (row(name) if kind == "model" else row(name.rsplit("/", 1)[-1], name.partition("/")[0]))
+        return row(lookup) if lookup else {}
+
+    def model_info_cost_map_entry(model):
+        found = {}
+        for kind in backend:
+            found = found or (row(model) if kind == "model" else row(model.rsplit("/", 1)[-1], model.partition("/")[0]))
+        return found
+
+    return {"get_litellm_model_info": get_litellm_model_info, "model_info_cost_map_entry": model_info_cost_map_entry}
+
+
+def without_nested_effort(params, carrier):
+    """The parameters without the effort of the object that carrier names, whose other fields stay; without the object
+    when nothing else is in it."""
+    nested = params.get(carrier)
+    if not isinstance(nested, dict):
+        return params
+    rest = {key: value for key, value in nested.items() if key != "effort"}
+    return {**params, carrier: rest} if rest else {key: value for key, value in params.items() if key != carrier}
+
+
+def reasoning_override(params, request):
+    """LiteLLM 1.110.1's router (deployment_params_with_request_reasoning_override): a request's own reasoning_effort
+    drops the deployment's thinking and the effort of its output_config and reasoning objects, and the same in its
+    extra_body, where reasoning_effort goes too, in a copy of the deployment's litellm_params."""
+    params = dict(params)
+    if request.get("reasoning_effort") is None:
+        return params
+    params.pop("thinking", None)
+    for carrier in ("output_config", "reasoning"):
+        params = without_nested_effort(params, carrier)
+    extra = params.get("extra_body")
+    if isinstance(extra, dict):
+        extra = {key: value for key, value in extra.items() if key not in ("reasoning_effort", "thinking")}
+        for carrier in ("output_config", "reasoning"):
+            extra = without_nested_effort(extra, carrier)
+        if extra:
+            params["extra_body"] = extra
+        else:
+            params.pop("extra_body")
+    return params
+
+
+def model_info_enrichment():
+    """The proxy's /model/info of LiteLLM 1.110.1 (_enrich_model_info_with_litellm_data) where the limits and the
+    reasoning levels of a deployment are concerned. The deployment's own model_info comes first; for the fields that
+    it does not name, what the proxy module's lookup of the catalog finds (get_litellm_model_info), else what its
+    fallback finds for the deployment's model (model_info_cost_map_entry), both looked up in the module by name."""
+
+    def enrich(model, debug=False, llm_router=None):
+        proxy = sys.modules[PROXY_SERVER]
+        info, name = model.get("model_info", {}), model["litellm_params"]["model"]
+        found = proxy.get_litellm_model_info(model=model) or proxy.model_info_cost_map_entry(name)
         model["model_info"] = {**info, **{key: value for key, value in found.items() if key not in info}}
         return model
 
@@ -513,6 +761,7 @@ def load_guard(litellm_attributes=None):
     stubs["fastapi"].HTTPException = HTTPException
     stubs["litellm._logging"].verbose_proxy_logger = logging.getLogger(LOGGER)
     stubs["litellm._logging"].verbose_logger = logging.getLogger(LITELLM_LOGGER)
+    stubs["litellm._logging"].verbose_router_logger = logging.getLogger(ROUTER_LOGGER)
     stubs["litellm.integrations.custom_logger"].CustomLogger = CustomLogger
     stubs["litellm.proxy._types"].UserAPIKeyAuth = Key
     stubs["litellm.proxy._types"].ProxyException = ProxyException
@@ -692,6 +941,117 @@ class ChangeSet:
         self.refresh_model_info, self.refresh_client = refresh_model_info, refresh_client
 
 
+class CallingRouter(CooldownRouter):
+    """A router shaped like LiteLLM 1.110.1's where a call to a deployment is concerned, and its registration of each
+    deployment in LiteLLM's model table. It calls the deployment hook of each of LiteLLM's callbacks (litellm, set by
+    the test) with a copy of the call's arguments: the deployment's litellm_params, the request's over them, its
+    model_info and the metadata with the model name; and with the call's type. It continues with what a hook returns,
+    unless uses_the_answer is off, and then fills in the values of the stored credential that the call names
+    (litellm.credential_list) where the call sets none, unless fills_credentials is off. Then, for Chat Completions,
+    it refuses what LiteLLM's own check refuses before a mock response: a reasoning effort for gpt-4o, sampling
+    parameters for gpt-5 unless its effort is none, and an effort of none, also as the level of an object, for a model
+    of the GPT-5 series on Azure, where the call's base_model names the model when it has one. It renames the call's
+    model by LiteLLM's model_alias_map first. It calls an azure_ai deployment of gpt-4o or gpt-5 through Azure, as
+    LiteLLM does, when the call sets an endpoint, the first of endpoints (its base_url over its api_base), and that
+    endpoint is not Foundry's model inference endpoint; a call with the azure flag through Azure; and a call with a
+    deployment_id through Azure, to the model that the deployment_id names. And it answers with the deployment's mock
+    response. A Responses API call answers with the mock response before any check, as LiteLLM's does, and so does a
+    Messages API call."""
+
+    litellm = None
+    uses_the_answer = True
+    fills_credentials = True
+    endpoints = ("base_url", "api_base")
+
+    def __init__(self, model_list):
+        super().__init__(model_list)
+        # As LiteLLM's router registers each deployment (register_deployment_in_model_cost): its model info, without
+        # its ID, goes onto the model table's entry of its backend model, the model as it is when the table has it,
+        # else without its provider's prefix.
+        table = getattr(sys.modules.get("litellm"), "model_cost", None)
+        for entry in model_list if isinstance(table, dict) else ():
+            model = entry["litellm_params"]["model"]
+            key = model if model in table else model.split("/", 1)[-1]
+            table[key] = {**table.get(key, {}), **{name: value for name, value in entry["model_info"].items()
+                                                    if name != "id"}}
+
+    async def hooked(self, model, call_type, called=None, **params):
+        """The arguments of a call to the deployment of the model after each callback's deployment hook; called is the
+        model that the call names, the deployment's unless given."""
+        deployment = next(entry for entry in self.deployments.values() if entry["model_name"] == model)
+        kwargs = {**deployment["litellm_params"], **params, "model": called or deployment["litellm_params"]["model"],
+                  "model_info": deployment["model_info"],
+                  "metadata": {"model_group": model, "deployment": deployment["litellm_params"]["model"]}}
+        for callback in self.litellm.callbacks:
+            hook = getattr(callback, "async_pre_call_deployment_hook", None)
+            answer = await hook(dict(kwargs), call_type) if hook is not None else None
+            if answer is not None and self.uses_the_answer:
+                kwargs = answer
+        stored = next((credential for credential in getattr(self.litellm, "credential_list", None) or ()
+                       if credential.credential_name == kwargs.get("litellm_credential_name")), None)
+        if stored is not None and self.fills_credentials:
+            kwargs = {**kwargs, **{name: value for name, value in stored.credential_values.items()
+                                   if name not in kwargs}}
+        return kwargs
+
+    async def aresponses(self, model, input, **params):
+        params.pop("num_retries", None)
+        kwargs = await self.hooked(model, "aresponses", input=input, **params)
+        if "mock_response" in kwargs:
+            return types.SimpleNamespace(output_text=kwargs["mock_response"])
+        # LiteLLM makes the call through Chat Completions (use_chat_completions_api), kept off its Responses API, with
+        # the effort of the reasoning object, which drop_params drop when the deployment declares levels without it,
+        # and fails to reach the endpoint. That call names the model without its provider, which it gives apart.
+        effort = (kwargs.get("reasoning") or {}).get("effort")
+        declared = (kwargs.get("model_info") or {}).get("reasoning_effort_levels")
+        if kwargs.get("drop_params") is True and isinstance(declared, list) and effort not in declared:
+            effort = None
+        chat = {"_skip_responses_api_bridge": True, **({"tools": kwargs["tools"]} if "tools" in kwargs else {}),
+                **({"reasoning_effort": effort} if effort is not None else {})}
+        provider, _, bare = kwargs["model"].partition("/")
+        await self.hooked(model, "acompletion", called=bare or provider, messages=[{"role": "user", "content": input}],
+                          **({"custom_llm_provider": provider} if bare else {}), **chat)
+        raise ConnectionError("synthetic APIConnectionError")
+
+    async def aanthropic_messages(self, model, messages, **params):
+        # LiteLLM 1.110.1 gives the deployment hook the call type of the Messages API without the async prefix.
+        kwargs = await self.hooked(model, "anthropic_messages", messages=messages, **params)
+        return {"type": "message", "content": [{"type": "text", "text": kwargs["mock_response"]}]}
+
+    async def acompletion(self, model, messages, **params):
+        kwargs = await self.hooked(model, "acompletion", messages=messages, **params)
+        called = kwargs["model"]
+        aliases = getattr(self.litellm, "model_alias_map", None)
+        if isinstance(aliases, dict) and called in aliases:
+            called = aliases[called]
+        provider, name = called.split("/", 1) if "/" in called else ("openai", called)
+        host = urllib.parse.urlparse(next(filter(None, map(kwargs.get, self.endpoints)), "")).hostname or ""
+        if (provider == "azure_ai" and name in ("gpt-4o", "gpt-5") and host
+                and not host.endswith(".services.ai.azure.com")):
+            provider = "azure"
+        if kwargs.get("azure") is True:
+            provider = "azure"
+        if kwargs.get("deployment_id") is not None:
+            provider, name = "azure", kwargs["deployment_id"]
+        if provider == "azure" and kwargs.get("base_model"):
+            name = kwargs["base_model"].split("/")[-1]
+        effort = kwargs.get("reasoning_effort")
+        # LiteLLM judges an effort given as an object by its level.
+        level = effort.get("effort") if isinstance(effort, dict) else effort
+        declared = (kwargs.get("model_info") or {}).get("reasoning_effort_levels")
+        # LiteLLM sends a level that the deployment declares, and drops another with drop_params.
+        taken = isinstance(declared, list) and (level in declared or kwargs.get("drop_params") is True)
+        if name == "gpt-4o" and effort is not None and not taken:
+            raise ValueError("synthetic UnsupportedParamsError: reasoning_effort")
+        if name.startswith("gpt-5") and provider == "azure" and level == "none":
+            raise ValueError("synthetic UnsupportedParamsError: reasoning_effort=none")
+        if name == "gpt-5" and level != "none" and (kwargs.get("temperature") not in (None, 1)
+                                                    or kwargs.get("top_p") is not None):
+            raise ValueError("synthetic UnsupportedParamsError: temperature, top_p")
+        message = types.SimpleNamespace(content=kwargs["mock_response"])
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+
 def provider_deployment(identifier, model):
     return {"model_name": "gpt-6-sol", "litellm_params": {"model": model}, "model_info": {"id": identifier}}
 
@@ -814,6 +1174,34 @@ class GuardTest(unittest.TestCase):
         return asyncio.run(self.guard.async_filter_deployments(
             model=model, healthy_deployments=list(deployments), messages=None,
             request_kwargs=request_kwargs))
+
+    def called(self, request, deployment, call_type=None):
+        """The arguments of the call to the deployment after the guard's deployment hook.
+
+        As LiteLLM 1.110.1's router calls a deployment: with the request's arguments, the deployment's
+        litellm_params and its model_info, and the request's metadata with the model name and the deployment's
+        model recorded; for a tier that an auto router chose, the router's name, with the tier's model in the
+        routing decision. The request itself is left as it is: LiteLLM calls the hook with a copy of it.
+        """
+        kwargs = dict(request)
+        params = reasoning_override(deployment.get("litellm_params") or {}, kwargs)
+        # LiteLLM 1.110.1's router: the deployment's litellm_params, without its own effort where the request sets one
+        # (reasoning_override), the request's arguments over them, and the deployment's model (router_attempt).
+        kwargs = {**params, **kwargs, "model": params.get("model")}
+        kwargs["model_info"] = dict(deployment.get("model_info") or {})
+        for name in ("metadata", "litellm_metadata"):
+            if not isinstance(kwargs.get(name), dict):
+                continue
+            bucket = kwargs[name] = dict(kwargs[name])
+            decision = bucket.get("routing_decision")
+            if isinstance(decision, dict) and decision.get("router_model_name"):
+                bucket["routing_decision"] = {"routed_model": deployment.get("model_name"), **decision}
+                bucket.setdefault("model_group", decision["router_model_name"])
+            bucket.setdefault("model_group", deployment.get("model_name"))
+            bucket.setdefault("deployment", kwargs["model"])
+        result = asyncio.run(self.guard.async_pre_call_deployment_hook(kwargs, call_type))
+        self.assertIs(result, kwargs)
+        return result
 
     def refused(self, request_kwargs, deployments=(LARGE,), model="large"):
         """The error the filter raised, which must be the refusal."""
@@ -962,9 +1350,12 @@ class GuardTest(unittest.TestCase):
 
     def test_without_litellms_listing_nothing_is_replaced(self):
         self.assertFalse(self.module.install_router_alias_listing())
+        # The proxy's lookups for /model/info are replaced when the proxy loads, which LiteLLM's command does after the
+        # guard: until then the guard waits for it.
         self.assertEqual(self.module.PATCHED, {"mark_form": False, "failover_past_affinity": False,
                                                "router_alias_listing": False, "savings_provider_lookup": False,
-                                               "kept_upstream_limits": False})
+                                               "kept_upstream_limits": False, "websocket_turns": False,
+                                               "unshared_effort_levels": True})
         # The build's exercise of each replacement fails as well.
         self.assertFalse(any(result is True for result in self.module.exercise_patches().values()))
 
@@ -1520,11 +1911,9 @@ class GuardTest(unittest.TestCase):
                            separators=(",", ":"))
         return (self.CONTEXT if context is None else context) - len(asked.encode("utf-8")) - self.RESERVE
 
-    def bounded(self, request, deployments=None):
-        """The request's state after the filter, which keeps every deployment of the decision model."""
-        deployments = [self.decision_deployment()] if deployments is None else deployments
-        self.assertEqual(self.filtered(request, deployments, "decision"), deployments)
-        return request["state"]
+    def bounded(self, request, deployment=None):
+        """The request's state in the call to the decision model, after the guard's deployment hook."""
+        return self.called(request, self.decision_deployment() if deployment is None else deployment)["state"]
 
     def test_a_classifier_request_that_fits_is_left_alone(self):
         state = self.classifier_state(self.ASK, "You are a careful assistant.", ["What changed in the build?"])
@@ -1615,26 +2004,47 @@ class GuardTest(unittest.TestCase):
 
     def test_the_decision_models_stated_context_sets_the_budget(self):
         state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
-        # The smallest stated context of its deployments; values that state none are ignored. However
-        # small the context, a request keeps 1,024 bytes.
-        for stated, context, size in (([8000], 8000, self.budget(context=8000)),
-                                      ([64000, 16000], 16000, self.budget(context=16000)),
-                                      ([12000, None], 12000, self.budget(context=12000)),
-                                      ([None, 0, -5, True, "4096"], 32768, self.budget()),
-                                      ([1000], 1000, 1024)):
+        # The context that the called deployment states; a value that states none is ignored. However small the
+        # context, a request keeps 1,024 bytes.
+        for stated, context, size in ((8000, 8000, self.budget(context=8000)),
+                                      (16000, 16000, self.budget(context=16000)),
+                                      (None, 32768, self.budget()), (0, 32768, self.budget()),
+                                      (-5, 32768, self.budget()), (True, 32768, self.budget()),
+                                      ("4096", 32768, self.budget()), (1000, 1000, 1024)):
             with self.subTest(stated=stated):
-                deployments = []
-                for index, value in enumerate(stated):
-                    deployment = self.decision_deployment()
-                    deployment["model_info"]["id"] = f"decision-{index}"
-                    if value is not None:
-                        deployment["model_info"]["max_input_tokens"] = value
-                    deployments.append(deployment)
+                deployment = self.decision_deployment()
+                if stated is not None:
+                    deployment["model_info"]["max_input_tokens"] = stated
                 with self.assertLogs(LOGGER, "WARNING") as logs:
-                    shortened = self.bounded(self.classifier_request(state), deployments)
+                    shortened = self.bounded(self.classifier_request(state), deployment)
                 self.assertEqual(len(shortened.encode("utf-8")), size)
                 self.assertIn(f"its {context}-token context", logs.output[0])
                 self.assertTrue(shortened.endswith(self.MARKER + self.ASK))
+
+    def test_each_deployment_of_the_decision_model_gets_a_request_for_its_context(self):
+        # Each call is held to the deployment it goes to, also a retry on another deployment.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        sizes = []
+        for index, stated in enumerate((64000, 16000)):
+            deployment = self.decision_deployment()
+            deployment["model_info"].update({"id": f"decision-{index}", "max_input_tokens": stated})
+            with self.assertLogs(LOGGER, "WARNING"):
+                sizes.append(len(self.bounded(request, deployment).encode("utf-8")))
+        self.assertEqual(sizes, [self.budget(context=64000), self.budget(context=16000)])
+        self.assertIs(request["state"], state)
+
+    def test_the_shortened_request_is_logged_under_the_decision_models_name(self):
+        # LiteLLM 1.110.1 sends the router's classifier call with the metadata of the router's request, which
+        # names the router, and records the decision model's name and deployment in the other bucket.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        request["metadata"].update({"model_group": "auto-decision", "deployment": None})
+        request["litellm_metadata"] = {"model_group": "decision", "deployment": "openai/decision"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.bounded(request)
+        self.assertIn("to the decision model decision from", logs.output[0])
+        self.assertNotIn("auto-decision", logs.output[0])
 
     def test_the_questions_count_against_the_budget(self):
         questions = copy.deepcopy(self.JEV_QUESTIONS)
@@ -1665,15 +2075,14 @@ class GuardTest(unittest.TestCase):
         messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": long}]
         request = {"model": "small", "messages": copy.deepcopy(messages), "metadata": dict(classifier)}
         with self.assertNoLogs(LOGGER, "WARNING"):
-            self.assertEqual(self.filtered(request, [SMALL], "small"), [SMALL])
-        self.assertEqual(request, {"model": "small", "messages": messages, "metadata": classifier})
+            self.assertEqual(self.called(request, SMALL)["messages"], messages)
         # Not the Decisions API's state and questions.
         for fields in ({"state": long}, {"state": long, "questions": "tier"}, {"state": [long], "questions": {}}):
             with self.subTest(fields=sorted(fields)):
                 request = {"model": "decision", **copy.deepcopy(fields), "metadata": dict(classifier)}
                 with self.assertNoLogs(LOGGER, "WARNING"):
-                    self.filtered(request, [self.decision_deployment()], "decision")
-                self.assertEqual(request, {"model": "decision", **fields, "metadata": classifier})
+                    call = self.called(request, self.decision_deployment())
+                self.assertEqual({name: call[name] for name in fields}, fields)
 
     def test_shortening_twice_changes_nothing(self):
         state = self.classifier_state("Explain the retry path. " * 2000, "Rules of the deployment. " * 20000,
@@ -1681,11 +2090,22 @@ class GuardTest(unittest.TestCase):
         request = self.classifier_request(state)
         with self.assertLogs(LOGGER, "WARNING"):
             once = self.bounded(request)
+        # A retry or a nested call gets the shortened request again.
         with self.assertNoLogs(LOGGER, "WARNING"):
-            self.assertIs(self.bounded(request), once)
+            self.assertIs(self.bounded({**request, "state": once}), once)
         # The same request shortened afresh comes out the same.
         with self.assertLogs(LOGGER, "WARNING"):
             self.assertEqual(self.bounded(self.classifier_request(state)), once)
+
+    def test_the_filter_leaves_a_classifier_request_to_the_call(self):
+        # LiteLLM 1.110.1 gives the filter a copy of the request: a request it shortened reached the decision
+        # model whole.
+        state = self.classifier_state(self.ASK, "Rules of the deployment. " * 20000)
+        request = self.classifier_request(state)
+        deployment = self.decision_deployment()
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.filtered(request, [deployment], "decision"), [deployment])
+        self.assertIs(request["state"], state)
 
     def test_a_shortened_request_never_exceeds_its_budget(self):
         texts = (self.classifier_state(self.ASK_ZH * 50, self.SYSTEM_ZH * 300, ["\U0001f600" * 200]),
@@ -1703,10 +2123,77 @@ class GuardTest(unittest.TestCase):
 
     # ----- sampling parameters a router's chosen model refuses -----
 
-    def with_gpt5_rule(self, none_effort=()):
-        """LiteLLM's GPT-5 rule, as 1.105.6 states it, for model names; none_effort supports and defaults to none."""
+    @staticmethod
+    def install_rule_module(provider, module, name, rules):
+        """A stand-in for LiteLLM's module of the GPT-5 rules for the provider, under the module's name; the
+        function that restores sys.modules."""
+        names = ("litellm.llms", f"litellm.llms.{provider}", f"litellm.llms.{provider}.chat",
+                 f"litellm.llms.{provider}.chat.{module}")
+        stubs = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
+        stubs[names[-1]] = types.ModuleType(names[-1])
+        setattr(stubs[names[-1]], name, rules)
+        saved = {name: sys.modules.get(name) for name in stubs}
+        sys.modules.update(stubs)
+
+        def restore():
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+        return restore
+
+    def with_gpt5_rule(self, none_effort=(), module="gpt_reasoning_transformation", refused=None, takes_none=(),
+                       route_specific=("max",)):
+        """LiteLLM's GPT-5 rule, as 1.105.6 states it, for model names; none_effort supports and defaults to none.
+        refused maps a model to the levels its Chat Completions check refuses (refuses_reasoning_effort_level, which
+        LiteLLM 1.110.1 has). LiteLLM 1.110.1 keeps the rule in gpt_reasoning_transformation, earlier releases in
+        gpt_5_transformation. takes_none supports none without defaulting to it, as gpt-5.5's row has no default.
+        route_specific are the levels that the rule leaves to the route (ROUTE_SPECIFIC_REASONING_EFFORTS): the
+        Responses API takes max, Chat Completions refuses it."""
 
         class OpenAIGPT5Config:
+            ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset(route_specific)
+
+            @classmethod
+            def is_model_gpt_5_model(cls, model):
+                return ("gpt-5" in model or "gpt-6" in model) and "gpt-5-chat" not in model
+
+            @classmethod
+            def _supports_reasoning_effort_level(cls, model, level):
+                return level == "none" and (model in none_effort or model in takes_none)
+
+            @classmethod
+            def effort_resolves_to_none(cls, model, effort):
+                return effort == "none" if effort is not None else model in none_effort
+
+            @classmethod
+            def refuses_reasoning_effort_level(cls, model, level):
+                return level in (refused or {}).get(model, ())
+
+        self.addCleanup(self.install_rule_module("openai", module, "OpenAIGPT5Config", OpenAIGPT5Config))
+
+    @staticmethod
+    def model_deployment(name, model, base_model=None):
+        info = {"id": f"d-{name}", "access_groups": ["cetirun-shared"]}
+        if base_model:
+            info["base_model"] = base_model
+        return {"model_name": name, "litellm_params": {"model": model}, "model_info": info}
+
+    def with_gpt5_rules(self, none_effort=()):
+        """LiteLLM's GPT-5 rules for OpenAI and for Azure; the names that Azure's rule judged."""
+        self.with_gpt5_rule(none_effort=none_effort)
+        return self.with_azure_gpt5_rule(none_effort=none_effort)
+
+    def with_foundry_rule(self, none_effort=(), refused=None):
+        """LiteLLM's rules for the GPT-5 series on Azure AI Foundry (AzureAIGPT5Config): OpenAI's, for model names;
+        none_effort supports and defaults to none; refused maps a model to the levels its Chat Completions check
+        refuses."""
+
+        class AzureAIGPT5Config:
+            ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset(("max",))
+
             @classmethod
             def is_model_gpt_5_model(cls, model):
                 return ("gpt-5" in model or "gpt-6" in model) and "gpt-5-chat" not in model
@@ -1719,28 +2206,358 @@ class GuardTest(unittest.TestCase):
             def effort_resolves_to_none(cls, model, effort):
                 return effort == "none" if effort is not None else model in none_effort
 
-        names = ("litellm.llms", "litellm.llms.openai", "litellm.llms.openai.chat",
-                 "litellm.llms.openai.chat.gpt_5_transformation")
-        stubs = {name: types.ModuleType(name) for name in names}
-        stubs[names[-1]].OpenAIGPT5Config = OpenAIGPT5Config
-        saved = {name: sys.modules.get(name) for name in stubs}
-        sys.modules.update(stubs)
+            @classmethod
+            def refuses_reasoning_effort_level(cls, model, level):
+                return level in (refused or {}).get(model, ())
 
-        def restore():
-            for name, previous in saved.items():
-                if previous is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = previous
+        self.addCleanup(self.install_rule_module("azure_ai", "transformation", "AzureAIGPT5Config", AzureAIGPT5Config))
 
-        self.addCleanup(restore)
+    def with_effort_resolution(self):
+        """LiteLLM's module that resolves the reasoning effort of a call to a deployment: its reader of the levels that
+        the deployment declares, its rounding for a deployment, and its resolutions for the Responses API and for Chat
+        Completions."""
+        self.install_modules({EFFORT_CAPABILITY: {
+            "deployment_reasoning_effort_levels": deployment_reasoning_effort_levels,
+            "_deployment_rounding": deployment_rounding,
+            "resolve_deployment_reasoning_effort": resolve_deployment_reasoning_effort,
+            "resolve_chat_reasoning": resolve_chat_reasoning}})
 
-    @staticmethod
-    def model_deployment(name, model, base_model=None):
-        info = {"id": f"d-{name}", "access_groups": ["cetirun-shared"]}
-        if base_model:
-            info["base_model"] = base_model
-        return {"model_name": name, "litellm_params": {"model": model}, "model_info": info}
+    def with_responses_api(self, native=("openai", "azure", "azure_ai", "litellm_proxy"), refused_reasoning=("gpt-4o",),
+                           disabled=None, restores=True, refusing=("openai",), last_part=True):
+        """LiteLLM 1.110.1's Responses API, where a call's temperature, top_p and reasoning are concerned: its
+        configurations of that API for the providers in native, picked for the model name that LiteLLM dispatches
+        (_resolve_responses_api_provider_config, _dispatched_model_name: the model without the prefix of its provider,
+        and with the prefix of another provider kept), its choice of Chat Completions for a provider without one, or
+        when the deployment asks for it (_will_bridge_to_chat_completions: use_chat_completions_api, or a model under
+        openai/chat_completions/), its mapping of a call's parameters with a configuration (_provider_mapped_params),
+        and the call's final parameters (get_optional_params_responses_api): with drop_params, what the call allows
+        and the mapper dropped is put back, for the names in restores, or every name when it is True. For a model of
+        the series, by the name that it gets, the rules of the provider (Azure's for azure, Foundry's for azure_ai,
+        OpenAI's otherwise) keep a temperature other than 1 and top_p only while the effort resolves to none; the
+        mappers of the providers in refusing (OpenAI's) refuse reasoning for the models in refused_reasoning, by the
+        last part of the name that they judge, whose entry LiteLLM's model information reads for a name with a path (by
+        the whole name without last_part). A model of the series refuses the effort levels that disabled maps its name
+        to, as the price table's rows mark them unless given, unless the deployment declares the level
+        (_effort_level_is_disabled). The configurations asked for, as (provider, model, api_base)."""
+        module, asked = self.module, []
+        disabled = ({"gpt-5": ("none", "xhigh"), "gpt-5.1": ("minimal", "xhigh"), "gpt-5-chat": ("none", "xhigh")}
+                    if disabled is None else disabled)
+
+        class ResponsesConfig:
+            def __init__(self, provider):
+                self.provider = provider
+
+            def rules(self):
+                if self.provider == "azure":
+                    return module.reasoning_rules("azure", "AzureOpenAIGPT5Config")
+                if self.provider == "azure_ai":
+                    return module.foundry_rules()
+                return module.reasoning_rules("openai", "OpenAIGPT5Config")
+
+            @staticmethod
+            def _model_map_lookup_name(model):
+                return model
+
+            def _is_gpt_5_model(self, model):
+                rules = self.rules()
+                return rules is not None and rules.is_model_gpt_5_model(model)
+
+            @staticmethod
+            def _effort_level_is_disabled(model, level):
+                return level in disabled.get(model, ())
+
+            def map_openai_params_for_deployment(self, params, model, drop_params, *, declared_reasoning_efforts):
+                params = dict(params)
+                reasoning = params.get("reasoning")
+                effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+                judged = model.rsplit("/", 1)[-1] if last_part else model
+                if self.provider in refusing and effort is not None and judged in refused_reasoning:
+                    if not drop_params:
+                        raise ValueError("synthetic UnsupportedParamsError: reasoning")
+                    params.pop("reasoning")
+                    effort = None
+                rules = self.rules()
+                if rules is None or not rules.is_model_gpt_5_model(model):
+                    return params
+                if (effort is not None and effort not in (declared_reasoning_efforts or ())
+                        and self._effort_level_is_disabled(model, effort)):
+                    if not drop_params:
+                        raise ValueError("synthetic UnsupportedParamsError: reasoning.effort")
+                    rest = {key: value for key, value in reasoning.items() if key != "effort"}
+                    if rest:
+                        params["reasoning"] = rest
+                    else:
+                        params.pop("reasoning")
+                    effort = None
+                effort_none = rules._supports_reasoning_effort_level(model, "none") and rules.effort_resolves_to_none(
+                    model, effort)
+                for name in ("temperature", "top_p"):
+                    if name in params and not effort_none and not (name == "temperature" and params[name] == 1):
+                        if not drop_params:
+                            raise ValueError(f"synthetic UnsupportedParamsError: {name}")
+                        params.pop(name)
+                return params
+
+        def dispatched_model_name(model, provider):
+            prefix, _, rest = model.partition("/")
+            return rest if prefix == provider and rest else model
+
+        def resolve_config(model, provider, model_info, api_base):
+            asked.append((provider, model, api_base))
+            return ResponsesConfig(provider) if provider in native else None
+
+        def will_bridge(model, provider, use_chat_completions_api, model_info, api_base):
+            prefixed = model.startswith("openai/chat_completions/")
+            model = "openai/" + model.removeprefix("openai/chat_completions/") if prefixed else model
+            if provider is None:
+                return True
+            config = resolve_config(dispatched_model_name(model, provider), provider, model_info, api_base)
+            return config is None or bool(use_chat_completions_api) or prefixed
+
+        def provider_mapped_params(config, params, model, drop_params, declared_reasoning_efforts):
+            return config.map_openai_params_for_deployment(params, model, drop_params,
+                                                           declared_reasoning_efforts=declared_reasoning_efforts)
+
+        def final_params(model, responses_api_provider_config, response_api_optional_params, allowed_openai_params=None,
+                         drop_params=None, declared_reasoning_efforts=None):
+            mapped = provider_mapped_params(responses_api_provider_config, response_api_optional_params, model,
+                                            drop_params is True, declared_reasoning_efforts)
+            for name in allowed_openai_params or ():
+                if (restores is True or name in (restores or ())) and name not in mapped \
+                        and name in response_api_optional_params:
+                    mapped[name] = response_api_optional_params[name]
+            return mapped
+
+        self.set_module_attribute(RESPONSES_API, "_will_bridge_to_chat_completions", will_bridge)
+        self.set_module_attribute(RESPONSES_API, "_dispatched_model_name", dispatched_model_name)
+        self.set_module_attribute(RESPONSES_API, "_resolve_responses_api_provider_config", resolve_config)
+        self.set_module_attribute("litellm.responses.utils", "_provider_mapped_params", provider_mapped_params)
+        # LiteLLM's final parameters of a Responses API call, on its class of the request's helpers, which the tests of
+        # the mark install too.
+        utils = getattr(sys.modules.get("litellm.responses.utils"), "ResponsesAPIRequestUtils", None)
+        if utils is None:
+            utils = type("ResponsesAPIRequestUtils", (), {})
+            self.set_module_attribute("litellm.responses.utils", "ResponsesAPIRequestUtils", utils)
+        missing = object()
+        previous = utils.__dict__.get("get_optional_params_responses_api", missing)
+        utils.get_optional_params_responses_api = staticmethod(final_params)
+        self.addCleanup(lambda: delattr(utils, "get_optional_params_responses_api") if previous is missing
+                        else setattr(utils, "get_optional_params_responses_api", previous))
+        return asked
+
+    def with_provider_resolution(self, catalogued=("gpt-4o", "gpt-5", "gpt-4.1", "gpt-5.4"), foundry_endpoint=True,
+                                 keeps_prefix=True, process_wide_first=False):
+        """LiteLLM's resolution of the model, the provider and the api_base of a call (get_llm_provider), where it
+        changes the provider: it calls an azure_ai deployment of a model that OpenAI's catalogue lists through the
+        azure provider, unless its api_base is Foundry's model inference endpoint (a host under services.ai.azure.com,
+        outside /openai/deployments; without foundry_endpoint, also then), and such a model without a provider through
+        openai. A call without an api_base of its own takes the process-wide one (litellm.api_base); with
+        process_wide_first, a call with one does too. With custom_llm_provider, the model keeps the prefix of another
+        provider (unless keeps_prefix is off). And LiteLLM's helper that names a provider that signs in on that lookup
+        (declared_authenticating_provider). The lookups, as (model, custom_llm_provider, api_base)."""
+        asked = []
+        module = self.module
+
+        def get_llm_provider(model, custom_llm_provider=None, api_base=None, api_key=None, litellm_params=None):
+            asked.append((model, custom_llm_provider, api_base))
+            process_wide = getattr(module.litellm, "api_base", None)
+            api_base = (process_wide or api_base) if process_wide_first else (api_base or process_wide)
+            if custom_llm_provider and model.split("/", 1)[0] != custom_llm_provider:
+                model = f"{custom_llm_provider}/{model}" if keeps_prefix else f"{custom_llm_provider}/{model.split('/')[-1]}"
+            if "/" not in model and model in catalogued:
+                model = f"openai/{model}"
+            if "/" not in model:
+                raise ValueError(f"synthetic BadRequestError: LLM Provider NOT provided for {model}")
+            provider, name = model.split("/", 1)
+            host = urllib.parse.urlparse(api_base).hostname or "" if api_base else ""
+            foundry = foundry_endpoint and host.endswith(".services.ai.azure.com") and "/openai/deployments" not in api_base
+            if provider == "azure_ai" and name in catalogued and api_base and not foundry:
+                provider = "azure"
+            return name, provider, None, api_base
+
+        def declared_authenticating_provider(model, custom_llm_provider=None):
+            declared = custom_llm_provider or (model.split("/", 1)[0] if "/" in model else None)
+            return declared if declared in ("github_copilot", "chatgpt") else None
+
+        missing = object()
+        previous = getattr(self.module.litellm, "get_llm_provider", missing)
+        self.module.litellm.get_llm_provider = get_llm_provider
+        self.addCleanup(lambda: delattr(self.module.litellm, "get_llm_provider") if previous is missing
+                        else setattr(self.module.litellm, "get_llm_provider", previous))
+        self.set_module_attribute(PROVIDER_LOGIC, "declared_authenticating_provider", declared_authenticating_provider)
+        return asked
+
+    def with_nested_drops(self):
+        """LiteLLM's removal of a path into a parameter that a call's additional_drop_params name, such as
+        reasoning.effort (delete_nested_value): a copy without the field at the path; the paths removed."""
+        removed = []
+
+        def delete_nested_value(data, path):
+            removed.append(path)
+            copied = copy.deepcopy(dict(data))
+            *parents, last = path.split(".")
+            node = copied
+            for name in parents:
+                node = node.get(name) if isinstance(node, dict) else None
+            if isinstance(node, dict):
+                node.pop(last, None)
+            return copied
+
+        self.set_module_attribute(NESTED_PATHS, "delete_nested_value", delete_nested_value)
+        return removed
+
+    def with_messages_api(self, native=("anthropic",), responses=("openai",), endpoints=True):
+        """LiteLLM 1.110.1's choice of API for a Messages API call (messages_target): the Messages API itself for the
+        providers in native, and for a deployment that serves it itself (model_info.supported_endpoints with
+        /v1/messages; not without endpoints), the Responses API for those in responses, and Chat Completions for the
+        others, by the prefix of the model or the call's custom_llm_provider. The calls asked about, as (model,
+        provider, api_base)."""
+        asked = []
+
+        def messages_target(model, custom_llm_provider, model_info, api_base):
+            asked.append((model, custom_llm_provider, api_base))
+            provider = custom_llm_provider or model.partition("/")[0]
+            own = endpoints and isinstance(model_info, dict) and "/v1/messages" in (
+                model_info.get("supported_endpoints") or ())
+            return ("messages" if provider in native or own else "responses" if provider in responses
+                    else "chat_completions")
+
+        self.set_module_attribute(MESSAGES_DISPATCH, "messages_target", messages_target)
+        return asked
+
+    def with_chat_bridge(self):
+        """LiteLLM 1.110.1's bridge check of a Chat Completions call to the model and the provider that it resolved
+        (responses_api_bridge_check), where the guard asks it: on OpenAI or Azure, for a model of the GPT-5 or GPT-6
+        series with a function tool that reasons, by an effort other than none, or without an effort on an endpoint
+        that refuses function tools on Chat Completions while the model reasons (Azure, or OpenAI's own, the default
+        without an api_base), and for such a model with an effort and a reasoning summary; on Azure AI Foundry's own
+        endpoints, whose Chat Completions take function tools while the model reasons before GPT-5.6, from GPT-5.6 with
+        an effort and from GPT-6 without one, and with an effort and a summary; and for a deployment pinned to that API
+        (mode: responses). Its effort of a call, also from extra_body (bridge_reasoning_effort); and its reader of a
+        call's reasoning summary (peek_reasoning_summary_aliases). The calls asked about, as (model, provider, tools,
+        effort, summary, api_base).
+        """
+        asked = []
+
+        def responses_api_bridge_check(model, custom_llm_provider, web_search_options=None, tools=None,
+                                       reasoning_effort=None, reasoning_summary=None, api_base=None,
+                                       deployment_model_info=None):
+            asked.append((model, custom_llm_provider, tools, reasoning_effort, reasoning_summary, api_base))
+            if isinstance(deployment_model_info, dict) and deployment_model_info.get("mode") == "responses":
+                return {"mode": "responses"}, model
+            effort = reasoning_effort.get("effort") if isinstance(reasoning_effort, dict) else reasoning_effort
+            function = any(isinstance(tool, dict) and tool.get("type") == "function" for tool in tools or ())
+            host = urllib.parse.urlparse(api_base or "https://api.openai.com/v1").hostname or ""
+            version = re.match(r"gpt-(\d+)(?:\.(\d+))?", model.rsplit("/", 1)[-1])
+            release = (int(version.group(1)), int(version.group(2) or 0)) if version else None
+            series = release is not None and release[0] in (5, 6)
+            if custom_llm_provider in ("openai", "azure"):
+                reasons = effort != "none" if effort is not None else custom_llm_provider == "azure" or \
+                    host == "api.openai.com"
+                rejects = function and reasons
+            elif custom_llm_provider == "azure_ai" and host.endswith((".services.ai.azure.com", ".openai.azure.com")):
+                rejects = function and series and (release >= (5, 6) if effort not in (None, "none")
+                                                    else effort is None and release >= (6, 0))
+            else:
+                return {}, model
+            summarized = effort is not None and reasoning_summary is not None
+            return ({"mode": "responses"} if series and (rejects or summarized) else {}), model
+
+        def bridge_reasoning_effort(reasoning_effort, extra_body):
+            if reasoning_effort is not None or not isinstance(extra_body, dict):
+                return reasoning_effort
+            return extra_body.get("reasoning_effort")
+
+        def peek_reasoning_summary_aliases(params):
+            for source in (params, params.get("extra_body") if isinstance(params.get("extra_body"), dict) else {}):
+                for name in ("reasoningSummary", "reasoning_summary"):
+                    if name in source:
+                        return source[name]
+            return None
+
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", responses_api_bridge_check)
+        self.set_module_attribute(BRIDGE_CHECK, "bridge_reasoning_effort", bridge_reasoning_effort)
+        self.set_module_attribute(PARAM_HELPER, "peek_reasoning_summary_aliases", peek_reasoning_summary_aliases)
+        return asked
+
+    def with_loaded_catalog(self, rows):
+        """LiteLLM 1.110.1's catalog as loaded (GetModelCostMap.loaded_model_cost_map), without what its router
+        registers: the rows."""
+
+        class GetModelCostMap:
+            @classmethod
+            def loaded_model_cost_map(cls):
+                return types.MappingProxyType({key: types.MappingProxyType(row) for key, row in rows.items()})
+
+        self.set_module_attribute(COST_MAP, "GetModelCostMap", GetModelCostMap)
+
+    def with_extra_body_builder(self):
+        """LiteLLM 1.110.1's builder of a Chat Completions call's extra_body
+        (add_provider_specific_params_to_optional_params, which the stand-in of litellm.utils has), and its parameters
+        of Chat Completions (DEFAULT_CHAT_COMPLETION_PARAM_VALUES), without which the guard cannot ask it."""
+        builder = "add_provider_specific_params_to_optional_params"
+        if not hasattr(sys.modules.get(CATALOG), builder):
+            self.set_module_attribute(CATALOG, builder, add_provider_specific_params_to_optional_params)
+        self.set_module_attribute("litellm.constants", "DEFAULT_CHAT_COMPLETION_PARAM_VALUES",
+                                  {name: None for name in ("temperature", "top_p", "reasoning_effort", "tools")})
+
+    def with_stored_credentials(self, **credentials):
+        """LiteLLM 1.110.1's stored credentials (litellm.credential_list), these by name with their values: its item of
+        such a credential (CredentialItem), its lookup of one (CredentialAccessor.find_credential), and its filling of a
+        call's arguments with the values of the one that the call names, where the call sets none
+        (with_named_credential), which warns of a name that it does not have. The arguments that with_named_credential
+        was asked to fill."""
+        asked, litellm = [], self.module.litellm
+
+        class CredentialItem:
+            def __init__(self, credential_name, credential_values, credential_info=None):
+                self.credential_name, self.credential_values = credential_name, credential_values
+                self.credential_info = credential_info or {}
+
+        class CredentialAccessor:
+            @staticmethod
+            def find_credential(credential_name):
+                return next((credential for credential in litellm.credential_list
+                             if credential.credential_name == credential_name), None)
+
+        def with_named_credential(kwargs):
+            asked.append(dict(kwargs))
+            named = kwargs.get("litellm_credential_name")
+            if not isinstance(named, str) or not named:
+                return {**kwargs}
+            found = CredentialAccessor.find_credential(named)
+            if found is None:
+                logging.getLogger(LITELLM_LOGGER).warning(
+                    "litellm_credential_name=%s matched none of the %d loaded credentials; the request runs without it",
+                    named, len(litellm.credential_list))
+                return {**kwargs}
+            return {**kwargs, **{name: value for name, value in found.credential_values.items() if name not in kwargs}}
+
+        missing = object()
+        previous = getattr(litellm, "credential_list", missing)
+        litellm.credential_list = [CredentialItem(name, dict(values)) for name, values in credentials.items()]
+        self.addCleanup(lambda: delattr(litellm, "credential_list") if previous is missing
+                        else setattr(litellm, "credential_list", previous))
+        self.set_module_attribute(CALL_TYPES, "CredentialItem", CredentialItem)
+        self.set_module_attribute(CREDENTIAL_ACCESSOR, "CredentialAccessor", CredentialAccessor)
+        self.set_module_attribute(CATALOG, "with_named_credential", with_named_credential)
+        return asked
+
+    def set_module_attribute(self, name, attribute, value):
+        """Set an attribute of the module of that name, of the stand-in that a test installed or else of a new one,
+        until the test ends."""
+        module = sys.modules.get(name)
+        if module is None:
+            module = sys.modules[name] = types.ModuleType(name)
+            self.addCleanup(sys.modules.pop, name, None)
+        missing = object()
+        previous = getattr(module, attribute, missing)
+        setattr(module, attribute, value)
+        self.addCleanup(lambda: delattr(module, attribute) if previous is missing else setattr(module, attribute, previous))
+
+    def responses(self, request, deployment):
+        """The arguments of a Responses API call to the deployment after the guard's deployment hook (called)."""
+        return self.called(request, deployment, "aresponses")
 
     @staticmethod
     def routed(router="auto", bucket="metadata", **params):
@@ -1748,124 +2565,3533 @@ class GuardTest(unittest.TestCase):
                          "routing_decision": {"router_model_name": router, "tier": "MEDIUM"}}, **params}
 
     def test_a_router_tier_that_reasons_gets_no_sampling_parameters(self):
-        self.with_gpt5_rule()
+        self.with_gpt5_rules()
         azure = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
         # A Copilot route behind the Gateway: the proxy applies the same rule.
-        copilot = self.model_deployment("gpt-6-sol", "litellm_proxy/gpt-6-sol")
+        copilot = self.copilot_route("gpt-6-sol")
         for bucket in ("metadata", "litellm_metadata"):
-            for tier, deployments in (("gpt-5.6-terra", [azure]), ("gpt-6-sol", [copilot])):
-                with self.subTest(bucket=bucket, tier=tier):
+            for deployment in (azure, copilot):
+                with self.subTest(bucket=bucket, tier=deployment["litellm_params"]["model"]):
                     request = self.routed(bucket=bucket, temperature=0, top_p=0.5, logprobs=True, top_logprobs=2,
                                           max_tokens=16)
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        kept = self.filtered(request, deployments, tier)
-                    self.assertEqual(kept, deployments)
+                        call = self.called(request, deployment)
                     for name in ("temperature", "top_p", "logprobs", "top_logprobs"):
-                        self.assertNotIn(name, request)
-                    self.assertEqual(request["max_tokens"], 16)
-                    self.assertIn("auto", logs.output[0])
+                        self.assertNotIn(name, call)
+                    self.assertEqual(call["max_tokens"], 16)
+                    self.assertIn(f"the router auto sent to {deployment['model_name']}", logs.output[0])
 
     def test_temperature_one_and_models_that_take_sampling_stay(self):
-        self.with_gpt5_rule(none_effort=("gpt-5.4-nano",))
+        self.with_gpt5_rules(none_effort=("gpt-5.4-nano",))
         plain = self.model_deployment("nano-plain", "openai/gpt-4.1-nano")
         # A deployment named after no model, priced through base_model.
         named = self.model_deployment("small", "azure/my-small", base_model="azure/gpt-4.1-mini")
         # Defaults to effort none: LiteLLM accepts any temperature.
         none_default = self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano")
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        for deployments, params in (([plain], {"temperature": 0, "top_p": 0.5}), ([named], {"temperature": 0}),
-                                    ([none_default], {"temperature": 0}), ([terra], {"temperature": 1}),
-                                    ([terra], {"temperature": None})):
-            with self.subTest(deployments=deployments[0]["model_name"], params=params):
-                request = self.routed(**params)
-                self.filtered(request, deployments, deployments[0]["model_name"])
+        for deployment, params in ((plain, {"temperature": 0, "top_p": 0.5}), (named, {"temperature": 0}),
+                                   (none_default, {"temperature": 0}), (terra, {"temperature": 1}),
+                                   (terra, {"temperature": None})):
+            with self.subTest(deployment=deployment["model_name"], params=params):
+                call = self.called(self.routed(**params), deployment)
                 for name, value in params.items():
-                    self.assertEqual(request[name], value)
+                    self.assertEqual(call[name], value)
 
     def test_an_effort_of_none_keeps_sampling(self):
-        self.with_gpt5_rule(none_effort=("gpt-5.6-terra",))
+        self.with_gpt5_rules(none_effort=("gpt-5.6-terra",))
+        self.with_responses_api()
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        for effort in ({"reasoning_effort": "none"}, {"reasoning_effort": {"effort": "none"}}, {"reasoning": {"effort": "none"}}):
+        for effort in ({"reasoning_effort": "none"}, {"reasoning_effort": {"effort": "none"}}):
             with self.subTest(effort=effort):
-                request = self.routed(temperature=0, **effort)
-                self.filtered(request, [terra], "gpt-5.6-terra")
-                self.assertEqual(request["temperature"], 0)
-        request = self.routed(temperature=0, reasoning={"effort": "high"})
-        self.filtered(request, [terra], "gpt-5.6-terra")
-        self.assertNotIn("temperature", request)
+                self.assertEqual(self.called(self.routed(temperature=0, **effort), terra)["temperature"], 0)
+        self.assertNotIn("temperature", self.called(self.routed(temperature=0, reasoning_effort="high"), terra))
+        # On the Responses API, by its reasoning object.
+        for effort, kept in (("none", True), ("high", False)):
+            with self.subTest(reasoning=effort):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                                  reasoning={"effort": effort}), terra)
+                self.assertEqual("temperature" in call, kept)
 
-    def test_one_deployment_that_refuses_is_enough(self):
-        # Which deployment serves the request is chosen after this.
-        self.with_gpt5_rule()
-        deployments = [self.model_deployment("mixed", "openai/gpt-4.1"), self.model_deployment("mixed", "azure/gpt-6-sol")]
+    def test_each_deployment_of_a_name_keeps_the_sampling_parameters_it_takes(self):
+        # Each call is judged by the deployment it goes to. Before LiteLLM 1.110.1, the filter removed them from
+        # the request when any deployment of the name refused them.
+        self.with_gpt5_rules()
         request = self.routed(temperature=0.2)
-        self.filtered(request, deployments, "mixed")
-        self.assertNotIn("temperature", request)
+        plain = self.called(request, self.model_deployment("mixed", "openai/gpt-4.1"))
+        self.assertEqual(plain["temperature"], 0.2)
+        self.assertNotIn("temperature", self.called(request, self.model_deployment("mixed", "azure/gpt-6-sol")))
+        self.assertEqual(request["temperature"], 0.2)
 
     def test_a_model_asked_for_by_name_gets_no_sampling_parameters_it_refuses(self):
         # Measured on the e2e cluster: Hermes sends side tasks such as titles
         # with temperature 0 to the model the user chose; with a reasoning model
         # every one of them failed with LiteLLM's 400, out of the user's sight.
-        self.with_gpt5_rule()
+        self.with_gpt5_rules()
         terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        copilot = self.model_deployment("gpt-6-sol", "litellm_proxy/gpt-6-sol")
-        for deployments, model in (([terra], "gpt-5.6-terra"), ([copilot], "gpt-6-sol")):
+        copilot = self.copilot_route("gpt-6-sol")
+        for deployment in (terra, copilot):
+            model = deployment["model_name"]
             for request in ({"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "temperature": 0, "top_p": 0.5},
-                            # The router's own selection, before it picks a tier.
+                            # A routing decision that names the model as its own router.
                             self.routed(router=model, temperature=0, top_p=0.5),
                             {"metadata": {"routing_decision": None}, "temperature": 0, "top_p": 0.5},
+                            # Without metadata, the call is named by the deployment's model.
                             {"temperature": 0, "top_p": 0.5}):
                 with self.subTest(model=model, request=request):
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        self.filtered(request, deployments, model)
-                    self.assertNotIn("temperature", request)
-                    self.assertNotIn("top_p", request)
-                    self.assertIn(f"for {model}", logs.output[0])
+                        call = self.called(request, deployment)
+                    self.assertNotIn("temperature", call)
+                    self.assertNotIn("top_p", call)
+                    named = model if "metadata" in request else deployment["litellm_params"]["model"]
+                    self.assertIn(f"for {named},", logs.output[0])
 
     def test_a_model_asked_for_by_name_that_takes_sampling_keeps_it(self):
-        self.with_gpt5_rule(none_effort=("gpt-5.4-nano",))
+        self.with_gpt5_rules(none_effort=("gpt-5.4-nano",))
         for deployment in (self.model_deployment("gpt-4.1", "azure/gpt-4.1"),
                            self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano")):
-            request = {"temperature": 0, "top_p": 0.5}
-            self.filtered(request, [deployment], deployment["model_name"])
-            self.assertEqual(request, {"temperature": 0, "top_p": 0.5})
-    # ----- a reasoning effort of none that an Azure deployment refuses -----
+            call = self.called({"temperature": 0, "top_p": 0.5}, deployment)
+            self.assertEqual((call["temperature"], call["top_p"]), (0, 0.5))
 
-    def with_azure_gpt5_rule(self, none_effort=()):
-        """LiteLLM's Azure GPT-5 rule, as 1.105.6 states it; none_effort lists the models marked as taking none."""
+    def test_litellms_earlier_module_name_still_applies(self):
+        # LiteLLM 1.110.1 moved the rules of the series from gpt_5_transformation to
+        # gpt_reasoning_transformation, and the guard, which imported the earlier name only, applied none of them.
+        terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
+        self.with_gpt5_rule(module="gpt_5_transformation")
+        self.with_azure_gpt5_rule(module="gpt_5_transformation")
+        call = self.called(self.routed(temperature=0, reasoning_effort="none"), terra)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertNotIn("temperature", call)
+        # With both names, the later one decides: here it takes none, and sampling with it.
+        self.with_gpt5_rule(none_effort=("gpt-5.6-terra",))
+        self.with_azure_gpt5_rule(none_effort=("gpt-5.6-terra",))
+        call = self.called(self.routed(temperature=0, reasoning_effort="none"), terra)
+        self.assertEqual((call["reasoning_effort"], call["temperature"]), ("none", 0))
+
+    def test_azure_sampling_goes_by_the_calls_base_model(self):
+        # Review of #729: LiteLLM judges a call to Azure by its base_model, from litellm_params, else from
+        # model_info, and only without one by the name of the deployment, under Azure's rules.
+        judged = self.with_gpt5_rules()
+
+        def azure(model, params_base=None, info_base=None):
+            deployment = self.model_deployment("named", model, base_model=info_base)
+            if params_base:
+                deployment["litellm_params"]["base_model"] = params_base
+            return deployment
+
+        for deployment, name, kept in (
+                # A name of its own, backed by gpt-5: LiteLLM refuses temperature 0.
+                (azure("azure/prod-chat", params_base="azure/gpt-5"), "azure/gpt-5", False),
+                (azure("azure/prod-chat", info_base="azure/gpt-5"), "azure/gpt-5", False),
+                # Named like the series, backed by gpt-4o: LiteLLM sends the parameters.
+                (azure("azure/gpt-5-prod", params_base="azure/gpt-4o"), "azure/gpt-4o", True),
+                (azure("azure/gpt-5-prod", info_base="gpt-4o"), "gpt-4o", True),
+                # litellm_params comes first.
+                (azure("azure/prod-chat", params_base="azure/gpt-4o", info_base="azure/gpt-5"), "azure/gpt-4o", True),
+                (azure("azure/gpt-5-prod"), "gpt-5-prod", False)):
+            with self.subTest(params=deployment["litellm_params"], info=deployment["model_info"].get("base_model")):
+                del judged[:]
+                call = self.called(self.routed(temperature=0, top_p=0.5), deployment)
+                self.assertEqual(("temperature" in call, "top_p" in call), (kept, kept))
+                self.assertEqual(judged[0], name)
+
+    def test_openai_sampling_goes_by_the_model(self):
+        # LiteLLM's openai provider judges the model, whatever its base_model says.
+        self.with_gpt5_rules()
+        alias = self.model_deployment("alias", "openai/my-alias", base_model="gpt-5")
+        self.assertEqual(self.called(self.routed(temperature=0), alias)["temperature"], 0)
+        terra = self.model_deployment("terra", "openai/gpt-5.4", base_model="gpt-4o")
+        self.assertNotIn("temperature", self.called(self.routed(temperature=0), terra))
+
+    def test_only_an_agents_copilot_route_is_judged_among_proxies(self):
+        # Another LiteLLM proxy knows its own models, and the Gateway's LiteLLM passes a Chat Completions call to it as
+        # it is; an Agent's Copilot proxy applies OpenAI's rules to the model by its own name. Other providers have
+        # rules of their own.
+        self.with_gpt5_rules()
+        request = self.routed(temperature=0)
+        self.assertNotIn("temperature", self.called(request, self.copilot_route("gpt-6-sol")))
+        for model in ("litellm_proxy/gpt-6-sol", "anthropic/claude-sonnet-5"):
+            with self.subTest(model=model):
+                self.assertEqual(self.called(request, self.model_deployment("other", model))["temperature"], 0)
+
+    def test_sampling_parameters_that_the_call_allows_stay_where_litellm_takes_them(self):
+        # LiteLLM's parameters for a model of the series that takes no effort of none lack top_p, logprobs and
+        # top_logprobs. A call that allows one (allowed_openai_params) passes LiteLLM's check, and LiteLLM sends it.
+        # A temperature other than 1 stays refused, and so does a parameter that LiteLLM checks against the effort.
+        self.with_gpt5_rules(none_effort=("gpt-5.4-nano",))
+        calls = self.with_supported_params(reasoning=("gpt-5", "gpt-5.4-nano"), no_sampling=("gpt-5",))
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        for where in ("request", "deployment"):
+            with self.subTest(allowed_in=where):
+                deployment = copy.deepcopy(gpt5)
+                request = self.routed(temperature=0, top_p=0.5, logprobs=True)
+                if where == "request":
+                    request["allowed_openai_params"] = ["top_p", "temperature"]
+                else:
+                    deployment["litellm_params"]["allowed_openai_params"] = ["top_p", "temperature"]
+                with self.assertLogs(LOGGER, level="WARNING") as logs:
+                    call = self.called(request, deployment)
+                self.assertEqual(call["top_p"], 0.5)
+                self.assertNotIn("logprobs", call)
+                self.assertNotIn("temperature", call)
+                self.assertIn("removed temperature, logprobs from", logs.output[0])
+        self.assertIn(("gpt-5", "openai", None), calls)
+        # A model that takes none, at another effort.
+        nano = self.model_deployment("gpt-5.4-nano", "openai/gpt-5.4-nano")
+        call = self.called(self.routed(top_p=0.5, reasoning_effort="high", allowed_openai_params=["top_p"]), nano)
+        self.assertNotIn("top_p", call)
+        # A parameter on LiteLLM's own list for the model stays without an allowance.
+        self.with_supported_params(reasoning=("gpt-6-x",))
+        call = self.called(self.routed(temperature=0, logprobs=True), self.model_deployment("x", "openai/gpt-6-x"))
+        self.assertEqual(call["logprobs"], True)
+        self.assertNotIn("temperature", call)
+
+    def test_the_responses_api_refuses_top_p_while_the_model_reasons_also_when_allowed(self):
+        # Second review of #729: allowed_openai_params gets top_p past LiteLLM's check of the parameters on the
+        # Responses API too, but LiteLLM's mapper of that API refuses top_p while gpt-5 reasons, with 400. On Chat
+        # Completions, LiteLLM sends it.
+        self.with_gpt5_rules()
+        self.with_supported_params(reasoning=("gpt-5",), no_sampling=("gpt-5",))
+        self.with_responses_api()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        request = self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}, temperature=0,
+                              top_p=0.5, allowed_openai_params=["top_p"])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(request, gpt5)
+        self.assertNotIn("temperature", call)
+        self.assertNotIn("top_p", call)
+        self.assertEqual(call["reasoning"], {"effort": "high"})
+        self.assertIn("removed temperature, top_p from", logs.output[0])
+        chat = self.called(self.routed(reasoning_effort="high", temperature=0, top_p=0.5,
+                                       allowed_openai_params=["top_p"]), gpt5)
+        self.assertEqual(chat["top_p"], 0.5)
+        self.assertNotIn("temperature", chat)
+        # The mapper does not judge top_logprobs, and neither does the guard there.
+        call = self.responses(self.routed(bucket="litellm_metadata", input="hi", top_logprobs=2), gpt5)
+        self.assertEqual(call["top_logprobs"], 2)
+
+    def test_the_responses_api_judges_an_azure_deployment_by_its_name(self):
+        # Second review of #729: on Azure, LiteLLM judges a Chat Completions call by its base_model, and its mapper of
+        # the Responses API by the name of the deployment.
+        judged = self.with_gpt5_rules()
+        asked = self.with_responses_api()
+        looks = self.model_deployment("looks-gpt5", "azure/gpt-5-prod", base_model="azure/gpt-4o")
+        named = self.model_deployment("named-gpt5", "azure/prod-chat", base_model="azure/gpt-5")
+        for deployment, chat_kept, responses_kept in ((looks, True, False), (named, False, True)):
+            with self.subTest(deployment=deployment["litellm_params"]["model"]):
+                self.assertEqual("temperature" in self.called(self.routed(temperature=0), deployment), chat_kept)
+                del judged[:]
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), deployment)
+                self.assertEqual("temperature" in call, responses_kept)
+                self.assertEqual(judged, [deployment["litellm_params"]["model"].split("/", 1)[1]])
+        self.assertIn(("azure", "gpt-5-prod", None), asked)
+
+    def test_the_responses_api_judges_the_reasoning_that_litellm_sends(self):
+        # Second review of #729: a deployment's own reasoning_effort reaches the deployment hook beside the request's
+        # reasoning object, and LiteLLM's Responses API sends the object.
+        self.with_gpt5_rules(none_effort=("gpt-5.1",))
+        self.with_responses_api()
+        for default, asked, kept in (("high", "none", True), ("none", "high", False)):
+            deployment = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+            deployment["litellm_params"]["reasoning_effort"] = default
+            with self.subTest(default=default, asked=asked):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": asked},
+                                                  temperature=0), deployment)
+                self.assertEqual("temperature" in call, kept)
+        # Without the object, LiteLLM sends reasoning_effort in its place.
+        plain = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        for effort, kept in (("none", True), ("high", False)):
+            with self.subTest(reasoning_effort=effort):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort=effort,
+                                                  temperature=0), plain)
+                self.assertEqual("temperature" in call, kept)
+
+    def test_chat_judges_the_effort_that_litellm_resolves_for_the_deployment(self):
+        # Second review of #729: LiteLLM rounds a Chat Completions effort to the levels that the deployment declares,
+        # and sends no effort for default; the model then reasons at its default effort.
+        self.with_gpt5_rules(none_effort=("gpt-5.1",))
+        self.with_effort_resolution()
+        declared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        declared["model_info"]["reasoning_effort_levels"] = ["none", "high"]
+        plain = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        for deployment, effort, kept in ((declared, "default", True), (declared, "low", False),
+                                         (declared, "none", True), (plain, "default", False), (plain, "none", True)):
+            with self.subTest(declared="reasoning_effort_levels" in deployment["model_info"], effort=effort):
+                call = self.called(self.routed(reasoning_effort=effort, temperature=0), deployment)
+                self.assertEqual("temperature" in call, kept)
+                # LiteLLM resolves the effort itself; the guard sends a declared level in place of another
+                # (first review of #752: as LiteLLM rounds it).
+                self.assertEqual(call["reasoning_effort"], "high" if (deployment, effort) == (declared, "low") else effort)
+        # On Chat Completions, LiteLLM's effort is reasoning_effort, not a reasoning object.
+        self.assertEqual(self.called(self.routed(reasoning={"effort": "high"}, temperature=0), plain)["temperature"], 0)
+
+    def test_foundry_models_of_the_series_get_no_sampling_parameters_they_refuse(self):
+        # Second review of #729: on Azure AI Foundry, LiteLLM applies OpenAI's rules for the series as Foundry's class
+        # states them (AzureAIGPT5Config), and leaves Foundry's other models alone.
+        self.with_gpt5_rules()
+        self.with_foundry_rule(none_effort=("gpt-5.4-nano",))
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(temperature=0, top_p=0.5), self.model_deployment("foundry", "azure_ai/gpt-5"))
+        self.assertNotIn("temperature", call)
+        self.assertNotIn("top_p", call)
+        self.assertIn("removed temperature, top_p from", logs.output[0])
+        for deployment, params in (
+                (self.model_deployment("mistral", "azure_ai/mistral-large-2411"), {"temperature": 0, "top_p": 0.5}),
+                (self.model_deployment("nano", "azure_ai/gpt-5.4-nano"),
+                 {"temperature": 0, "top_p": 0.5, "reasoning_effort": "none"})):
+            with self.subTest(model=deployment["litellm_params"]["model"]):
+                call = self.called(self.routed(**params), deployment)
+                self.assertEqual({name: call[name] for name in params}, params)
+
+    def test_another_litellm_proxy_on_the_responses_api_goes_by_litellms_mapper(self):
+        # The Gateway's LiteLLM passes a Chat Completions call to another LiteLLM proxy on as it is, but its mapper of
+        # the Responses API applies OpenAI's rules for the series to it, by the model's name.
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        proxy = self.model_deployment("proxy-sol", "litellm_proxy/gpt-6-sol")
+        self.assertEqual(self.called(self.routed(temperature=0), proxy)["temperature"], 0)
+        self.assertNotIn("temperature", self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                                                   temperature=0), proxy))
+
+    def test_a_responses_api_call_without_litellms_mapper_is_left_to_its_chat_call(self):
+        # LiteLLM makes such a call through Chat Completions, and calls the deployment hook again for that call.
+        self.with_gpt5_rules()
+        self.with_foundry_rule()
+        asked = self.with_responses_api(native=("openai",))
+        foundry = self.model_deployment("foundry", "azure_ai/gpt-5")
+        foundry["litellm_params"]["api_base"] = "https://example.cognitiveservices.azure.com"
+        call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), foundry)
+        self.assertEqual(call["temperature"], 0)
+        self.assertEqual(asked, [("azure_ai", "gpt-5", "https://example.cognitiveservices.azure.com")])
+
+    def test_a_responses_api_call_that_litellm_makes_through_chat_completions_is_judged_as_that_call(self):
+        # Third review of #729: with use_chat_completions_api, LiteLLM makes a Responses API call through Chat
+        # Completions, which sends top_p that the call allows for gpt-5; the mapper of the Responses API refuses it. The
+        # guard leaves the call to the Chat Completions call, for which LiteLLM calls the deployment hook again. So does a
+        # model under openai/chat_completions/.
+        self.with_gpt5_rules()
+        self.with_supported_params(reasoning=("gpt-5",), no_sampling=("gpt-5",))
+        self.with_responses_api()
+        native = self.model_deployment("gpt-5", "openai/gpt-5")
+        bridged = copy.deepcopy(native)
+        bridged["litellm_params"]["use_chat_completions_api"] = True
+        prefixed = self.model_deployment("gpt-5", "openai/chat_completions/gpt-5")
+
+        def request(**params):
+            return self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}, temperature=0,
+                               top_p=0.5, allowed_openai_params=["top_p"], **params)
+
+        for deployment, params in ((bridged, {}), (prefixed, {}), (native, {"use_chat_completions_api": True})):
+            with self.subTest(model=deployment["litellm_params"], params=params):
+                with self.assertNoLogs(LOGGER, "WARNING"):
+                    call = self.responses(request(**params), deployment)
+                self.assertEqual((call["temperature"], call["top_p"], call["reasoning"]), (0, 0.5, {"effort": "high"}))
+        # The Chat Completions call that LiteLLM then makes: it sends top_p, which the call allows, and refuses
+        # temperature 0 while gpt-5 reasons.
+        chat = {"custom_llm_provider": "openai", "allowed_openai_params": ["top_p"], "reasoning_effort": "high",
+                "temperature": 0, "top_p": 0.5, "use_chat_completions_api": True}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(**chat), self.model_deployment("gpt-5", "gpt-5"))
+        self.assertEqual((call["top_p"], call["reasoning_effort"]), (0.5, "high"))
+        self.assertNotIn("temperature", call)
+        self.assertIn("removed temperature from", logs.output[0])
+        # Without that, LiteLLM's mapper of the Responses API refuses both.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(request(), native)
+        self.assertNotIn("temperature", call)
+        self.assertNotIn("top_p", call)
+        self.assertIn("removed temperature, top_p from", logs.output[0])
+
+    def test_the_responses_api_refuses_reasoning_that_the_call_allows_for_a_model_that_does_not_reason(self):
+        # Third review of #729: OpenAI's mapper of the Responses API refuses reasoning for gpt-4o with 400, also when the
+        # call allows it, before LiteLLM calls the provider. On Chat Completions, LiteLLM sends an effort that the call
+        # allows, and so does a Responses API call that LiteLLM makes through Chat Completions, or that its mapper takes.
+        self.with_supported_params(reasoning=("gpt-5",))
+        self.with_responses_api()
+        nano = self.model_deployment("gpt-5.4-nano", "openai/gpt-4o")
+        for params in ({"reasoning": {"effort": "low"}, "allowed_openai_params": ["reasoning"]},
+                       {"reasoning_effort": "low", "allowed_openai_params": ["reasoning_effort"]},
+                       {"reasoning": {"effort": "low"}, "reasoning_effort": "low",
+                        "allowed_openai_params": ["reasoning", "reasoning_effort"]}):
+            with self.subTest(params=params):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", **params), nano)
+                self.assertFalse({"reasoning", "reasoning_effort"} & set(call))
+                self.assertIn("gpt-5.4-nano, which does not reason", logs.output[0])
+        # Chat Completions takes the effort that the call allows.
+        call = self.called(self.routed(reasoning_effort="low", allowed_openai_params=["reasoning_effort"]), nano)
+        self.assertEqual(call["reasoning_effort"], "low")
+        allowed = {"reasoning": {"effort": "low"}, "allowed_openai_params": ["reasoning"]}
+        bridged = copy.deepcopy(nano)
+        bridged["litellm_params"]["use_chat_completions_api"] = True
+        self.assertEqual(self.responses(self.routed(bucket="litellm_metadata", input="hi", **allowed), bridged)[
+            "reasoning"], {"effort": "low"})
+        # Azure's mapper sends the reasoning on, and the allowance keeps it; without one it goes, as before.
+        azure = self.model_deployment("gpt-4.1", "azure/gpt-4.1")
+        self.assertEqual(self.responses(self.routed(bucket="litellm_metadata", input="hi", **allowed), azure)[
+            "reasoning"], {"effort": "low"})
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                                                     reasoning={"effort": "low"}), azure))
+
+    def test_with_drop_params_the_responses_api_sends_what_the_call_allows(self):
+        # Fourth review of #729: with drop_params, LiteLLM's Responses API drops what its mapper refuses and then puts
+        # back, as the call gives it, a parameter that the call allows (get_optional_params_responses_api). Without
+        # drop_params, the mapper refuses it with 400, also when the call allows it. Review 6266566001 of #752: the
+        # provider still refuses a sampling parameter beside reasoning that the model refuses it with, so the allowance
+        # keeps it from LiteLLM's mapper only, and it goes; an allowance of reasoning keeps the reasoning.
+        self.with_gpt5_rules()
+        self.with_supported_params(reasoning=("gpt-5",), no_sampling=("gpt-5",))
+        self.with_responses_api()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        nano = self.model_deployment("gpt-5.4-nano", "openai/gpt-4o")
+        sampling = {"reasoning": {"effort": "high"}, "temperature": 0, "top_p": 0.5}
+        for drop in (True, "true", " True "):
+            with self.subTest(drop_params=drop):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=drop,
+                                                      allowed_openai_params=["temperature", "top_p"], **sampling), gpt5)
+                self.assertFalse({"temperature", "top_p"} & set(call))
+                self.assertIn("removed temperature, top_p from a request", logs.output[0])
+                with self.assertNoLogs(LOGGER, "WARNING"):
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=drop,
+                                                      reasoning={"effort": "low"}, allowed_openai_params=["reasoning"]),
+                                          nano)
+                self.assertEqual(call["reasoning"], {"effort": "low"})
+        # What the call does not allow goes too: LiteLLM drops it.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=True,
+                                              allowed_openai_params=["top_p"], **sampling), gpt5)
+        self.assertFalse({"temperature", "top_p"} & set(call))
+        self.assertIn("removed temperature, top_p from a request", logs.output[0])
+        # Without drop_params, or with drop_params false, the mapper refuses them.
+        for drop in ({}, {"drop_params": False}, {"drop_params": "false"}):
+            with self.subTest(drop=drop), self.assertLogs(LOGGER, "WARNING"):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                                  allowed_openai_params=["temperature", "top_p"], **drop, **sampling),
+                                      gpt5)
+                self.assertFalse({"temperature", "top_p"} & set(call))
+        # A LiteLLM that keeps out what the call allows: the guard removes it.
+        self.with_responses_api(restores=False)
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=True,
+                                              allowed_openai_params=["temperature", "top_p"], **sampling), gpt5)
+        self.assertFalse({"temperature", "top_p"} & set(call))
+
+    def test_the_effort_is_the_one_left_after_litellms_drops(self):
+        # Fourth review of #729: with drop_params, LiteLLM drops a level that its check refuses, and the model reasons at
+        # its default effort: gpt-5.1 defaults to none, so temperature 0 and logprobs go on. A call's
+        # additional_drop_params remove the effort before LiteLLM checks the call: gpt-5.5 then reasons at its default
+        # effort, which is not none, and LiteLLM refuses temperature 0.
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("xhigh",)})
+        self.with_supported_params(reasoning=("gpt-5.1", "gpt-5.5"))
+        self.with_effort_resolution()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        sampling = {"reasoning_effort": "xhigh", "temperature": 0, "logprobs": True}
+        # The rule of the sampling parameters judges the effort that LiteLLM sends: none with drop_params. Without
+        # drop_params, LiteLLM refuses xhigh; a declared xhigh is sent, and the model reasons.
+        declared = copy.deepcopy(gpt51)
+        declared["model_info"]["reasoning_effort_levels"] = ["none", "xhigh"]
+        for target, drop, refused in ((gpt51, {"drop_params": True}, []), (gpt51, {}, ["temperature", "logprobs"]),
+                                      (declared, {"drop_params": True}, ["temperature", "logprobs"])):
+            with self.subTest(declared="reasoning_effort_levels" in target["model_info"], drop=drop):
+                self.assertEqual(self.module.refused_sampling({**sampling, **drop}, target), refused)
+        # Where the guard does not know gpt-5.1's levels, it removes xhigh, which LiteLLM refuses, as drop_params
+        # does, also without them; the model reasons at its default effort, and temperature 0 and logprobs go on.
+        for drop in ({}, {"drop_params": True}):
+            with self.subTest(drop=drop):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.called(self.routed(**drop, **sampling), gpt51)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual((call["temperature"], call["logprobs"]), (0, True))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("removed reasoning_effort xhigh from a request the router auto sent to gpt-5.1, which does "
+                              "not take it", logs.output[0])
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(drop_params=True, **sampling), declared)
+        self.assertEqual(call["reasoning_effort"], "xhigh")
+        self.assertFalse({"temperature", "logprobs"} & set(call))
+        self.assertIn("removed temperature, logprobs from", logs.output[0])
+        # An Agent's Copilot proxy is another LiteLLM, without the Gateway's drop_params.
+        copilot = self.copilot_route("gpt-5.1")
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(drop_params=True, **sampling), copilot)
+        self.assertNotIn("temperature", call)
+        # additional_drop_params remove gpt-5.5's effort of none; temperature then goes. A parameter that they name
+        # is LiteLLM's to remove.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="none", temperature=0,
+                                           additional_drop_params=["reasoning_effort"]), gpt55)
+        self.assertEqual(call["reasoning_effort"], "none")
+        self.assertNotIn("temperature", call)
+        self.assertIn("removed temperature from", logs.output[0])
+        for drops in (None, ("reasoning_effort",), "reasoning_effort", ["temperature"]):
+            with self.subTest(additional_drop_params=drops), self.assertNoLogs(LOGGER, "WARNING"):
+                request = self.routed(reasoning_effort="none", temperature=0)
+                if drops is not None:
+                    request["additional_drop_params"] = drops
+                self.assertEqual(self.called(request, gpt55)["temperature"], 0)
+        # Also for a model that refuses it: gpt-5 takes no effort of none.
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(temperature=0, additional_drop_params=["temperature"]), gpt5)
+        self.assertEqual(call["temperature"], 0)
+
+    def test_a_level_that_a_deployment_does_not_take_becomes_one_it_takes_also_with_drop_params(self):
+        # #412 on #729's fourth review: with drop_params, LiteLLM would drop xhigh for gpt-5.1, and the model would
+        # reason at its default effort, none. The guard sends gpt-5.1's strongest level instead, as without
+        # drop_params; the model then reasons, and temperature 0 and logprobs go.
+        self.with_efforts()
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), refused={"gpt-5.1": ("xhigh",)})
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        for drop in ({}, {"drop_params": True}):
+            with self.subTest(drop=drop):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.called(self.routed(reasoning_effort="xhigh", temperature=0, logprobs=True, **drop),
+                                       gpt51)
+                self.assertEqual(call["reasoning_effort"], "high")
+                self.assertFalse({"temperature", "logprobs"} & set(call))
+                self.assertIn("sent reasoning_effort xhigh as high in a request the router auto sent to gpt-5.1, which "
+                              "takes none, low, medium, high.", logs.output[0])
+                self.assertIn("removed temperature, logprobs from", logs.output[1])
+
+    def test_the_route_of_a_chat_completions_call_is_judged_at_the_deployments_own_endpoint(self):
+        # Seventh review of #752: LiteLLM's predicate of the bridge to its Responses API resolves the provider of a call
+        # without the call's api_base, so a process-wide endpoint decided there. azure_ai/gpt-5.4 on an endpoint of
+        # Azure AI Foundry of its own, with an Azure OpenAI endpoint as litellm.api_base, was taken for an Azure OpenAI
+        # deployment, which sends a call with a function tool through the Responses API, so it kept max; LiteLLM called
+        # Foundry, whose Chat Completions take the tool while gpt-5.4 reasons, and refuse max. The other way round, the
+        # guard took an Azure OpenAI endpoint of its own for Foundry's, and lowered max, which the Responses API takes.
+        # The guard now resolves the call with its own endpoint, as litellm.completion does, and asks LiteLLM's bridge
+        # check about the model, the provider and the endpoint resolved.
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        call = {"tools": tools, "reasoning_effort": "max"}
+        foundry_endpoint = "https://example.services.ai.azure.com/models"
+        foundry = {"litellm_params": {"model": "azure_ai/gpt-5.4", "api_base": foundry_endpoint},
+                   "model_info": {"supports_max_reasoning_effort": True}}
+        openai = copy.deepcopy(foundry)
+        openai["litellm_params"]["api_base"] = "https://example.openai.azure.com"
+        missing = object()
+        previous = getattr(self.module.litellm, "api_base", missing)
+        self.addCleanup(lambda: delattr(self.module.litellm, "api_base") if previous is missing
+                        else setattr(self.module.litellm, "api_base", previous))
+        for default, target, ends in ((openai["litellm_params"]["api_base"], foundry, False),
+                                      (foundry_endpoint, openai, True), (None, foundry, False), (None, openai, True)):
+            self.module.litellm.api_base = default
+            with self.subTest(default=default, endpoint=target["litellm_params"]["api_base"]):
+                self.assertIs(self.module.chat_ends_in_responses(call, target), ends)
+                self.assertEqual(asked[-1][:2], ("gpt-5.4", "azure" if ends else "azure_ai"))
+                self.assertEqual(asked[-1][5], target["litellm_params"]["api_base"])
+        # Without an endpoint of its own, the call goes to the process-wide one, as LiteLLM resolves it.
+        own = copy.deepcopy(foundry)
+        own["litellm_params"].pop("api_base")
+        for default, ends in ((openai["litellm_params"]["api_base"], True), (foundry_endpoint, False)):
+            self.module.litellm.api_base = default
+            with self.subTest(default=default):
+                self.assertIs(self.module.chat_ends_in_responses(call, own), ends)
+                self.assertEqual(asked[-1][5], default)
+        # Without LiteLLM's resolution, the guard cannot tell, and the call counts as one on Chat Completions, also
+        # where LiteLLM's bridge would send it through the Responses API by the deployment's own names.
+        self.addCleanup(setattr, self.module, "resolved_call", self.module.resolved_call)
+        self.module.resolved_call = lambda model, provider, api_base: None
+        named = {"litellm_params": {"model": "gpt-5.4", "custom_llm_provider": "azure",
+                                    "api_base": openai["litellm_params"]["api_base"]}}
+        for target in (openai, named):
+            with self.subTest(target=target["litellm_params"]):
+                self.assertIs(self.module.chat_ends_in_responses(call, target), False)
+
+    def test_a_reasoning_summary_counts_where_litellm_packs_it_into_extra_body(self):
+        # Review 6266566001 of #752: a call's reasoningSummary at its top, without tools, had the guard keep max for
+        # Azure's gpt-6-sol also where additional_drop_params remove extra_body or extra_body.reasoningSummary: LiteLLM
+        # packs the summary into extra_body before those drops, and its bridge to the Responses API reads it there, so
+        # plain Chat Completions got max and refused it. The summary now counts as LiteLLM packs and drops it.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        self.with_nested_drops()
+        asked = self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", reasoningSummary="auto"), sol)
+        self.assertEqual(call["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][4], "auto")
+        for drops in (["extra_body"], ["extra_body.reasoningSummary"], ["reasoningSummary"]):
+            with self.subTest(drops=drops):
+                with self.assertLogs(LOGGER, level="WARNING"):
+                    call = self.called(self.routed(reasoning_effort="max", reasoningSummary="auto",
+                                                   additional_drop_params=drops), sol)
+                self.assertEqual(call["reasoning_effort"], "xhigh")
+                self.assertEqual(asked[-1][4], None)
+        # The summary of extra_body and one at the top read alike.
+        self.assertIs(self.module.chat_ends_in_responses({"reasoning_effort": "low", "reasoning_summary": "auto"}, sol),
+                      True)
+        self.assertIsNone(self.module.chat_extra_body({"reasoningSummary": "auto"}))
+        self.assertEqual(self.module.chat_extra_body({"reasoningSummary": "auto"}, self.module.SUMMARY_ALIASES),
+                         {"reasoningSummary": "auto"})
+
+    def test_on_chat_completions_max_becomes_the_strongest_other_level(self):
+        # First review of #752: LiteLLM's rules for the series leave max to the route (ROUTE_SPECIFIC_REASONING_EFFORTS):
+        # its Responses API takes it, Chat Completions refuses it with 400, and LiteLLM's check passes it on. A plain
+        # Chat Completions call to gpt-6-sol got max, and the provider refused it. Such a call now gets xhigh; a call
+        # that LiteLLM sends through its Responses API, and the Responses API itself, keep max.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="max"), sol)
+        self.assertEqual(call["reasoning_effort"], "xhigh")
+        self.assertIn("sent reasoning_effort max as xhigh in a request the router auto sent to gpt-6-sol", logs.output[0])
+        self.assertNotIn("max", logs.output[0].rpartition("which takes ")[2])
+        # LiteLLM sends a call with a function tool through its Responses API: the guard asks it with the call's tools
+        # and effort.
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", tools=tools), sol)
+        self.assertEqual(call["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][:4], ("gpt-6-sol", "azure", tools, "max"))
+        pinned = copy.deepcopy(sol)
+        pinned["model_info"]["mode"] = "responses"
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="max"), pinned)["reasoning_effort"], "max")
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "max"}), sol)
+        self.assertEqual(call["reasoning"], {"effort": "max"})
+        # A deployment that declares max keeps it. One whose levels are not known loses it on a plain Chat Completions
+        # call, as LiteLLM's check refuses xhigh for its model, and keeps it on a call through the Responses API.
+        declared = copy.deepcopy(sol)
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "max"]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="max"), declared)["reasoning_effort"], "max")
+        unknown = self.model_deployment("gpt-6-custom", "azure/gpt-6-custom")
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="max"), unknown))
+        self.assertIn("removed reasoning_effort max from a request", logs.output[0])
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", tools=tools), unknown)
+        self.assertEqual(call["reasoning_effort"], "max")
+        # Without LiteLLM's answer, a call counts as one that does not end in the Responses API.
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", None)
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="max", tools=tools), sol)["reasoning_effort"],
+                             "xhigh")
+        # An Agent's Copilot route takes what GitHub lists, max included.
+        claude = self.copilot_route("claude-sonnet-5.5", ("low", "medium", "high", "xhigh", "max"))
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="max"), claude)["reasoning_effort"], "max")
+
+    def test_the_effort_of_the_deployments_extra_body_gets_a_level_that_the_model_takes(self):
+        # Third review of #752: a deployment of gpt-6-sol on Chat Completions can set extra_body.reasoning_effort: max
+        # as its default. LiteLLM sends it as it is, and the provider refused max there. It now gets xhigh, in a new
+        # extra_body. Where a call sets its own reasoning_effort, LiteLLM's router takes the default out of extra_body
+        # first (deployment_params_with_request_reasoning_override), and sends the call's own.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        extra_body = {"reasoning_effort": "max", "metadata_tag": "x"}
+        sol["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(), sol)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "xhigh", "metadata_tag": "x"})
+        self.assertEqual(extra_body, {"reasoning_effort": "max", "metadata_tag": "x"})
+        self.assertIn("sent extra_body.reasoning_effort max as xhigh in a request the router auto sent to gpt-6-sol",
+                      logs.output[0])
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="high"), sol)
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", {"metadata_tag": "x"}))
+        self.assertEqual(extra_body, {"reasoning_effort": "max", "metadata_tag": "x"})
+        # A call with a function tool goes through the Responses API, which takes max; the Responses API itself does
+        # not read extra_body's effort.
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(tools=tools), sol)["extra_body"], extra_body)
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), sol)
+        self.assertEqual(call["extra_body"], extra_body)
+        # Nor a level that the deployment does not take there.
+        sol["litellm_params"]["extra_body"] = {"reasoning_effort": "minimal"}
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), sol)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "minimal"})
+        sol["litellm_params"]["extra_body"] = extra_body
+        # A call whose additional_drop_params remove extra_body or reasoning_effort is LiteLLM's.
+        for drop in ("extra_body", "reasoning_effort"):
+            with self.subTest(drop=drop), self.assertNoLogs(LOGGER, level="WARNING"):
+                self.assertEqual(self.called(self.routed(additional_drop_params=[drop]), sol)["extra_body"],
+                                 extra_body)
+        # Fourth review of #752: a deployment whose levels the catalog does not give loses that max on a plain Chat
+        # Completions call too, as it loses a call's own, from a new extra_body: the deployment's default serves other
+        # attempts. A call with a function tool, which LiteLLM sends through its Responses API, keeps it.
+        unknown = self.model_deployment("gpt-6-custom", "azure/gpt-6-custom")
+        unknown["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(), unknown)
+        self.assertEqual(call["extra_body"], {"metadata_tag": "x"})
+        self.assertEqual(extra_body, {"reasoning_effort": "max", "metadata_tag": "x"})
+        self.assertIn("removed extra_body.reasoning_effort max from a request the router auto sent to gpt-6-custom",
+                      logs.output[0])
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(tools=tools), unknown)["extra_body"], extra_body)
+            call = self.called(self.routed(reasoning_effort="high"), unknown)
+        # LiteLLM's router takes the default out of extra_body where a call sets its own effort.
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", {"metadata_tag": "x"}))
+
+    def test_the_sampling_is_judged_by_the_effort_that_the_model_gets_from_extra_body(self):
+        # Fifth review of #752: gpt-5.1 that declares low and high, with a default effort of none in extra_body, got
+        # low there, while the check of the sampling read the call's own effort, none, which gpt-5.1 takes: a call with
+        # temperature 0 reached the provider with low and temperature 0, which it refuses. The sampling is now judged
+        # by the effort that the model gets: the call's own, else the one of extra_body, as the guard left it. The
+        # deployment's default serves other attempts as it is.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        extra_body = {"reasoning_effort": "none"}
+        gpt51["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(temperature=0), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "low"})
+        self.assertNotIn("temperature", call)
+        self.assertEqual(extra_body, {"reasoning_effort": "none"})
+        self.assertIn("sent extra_body.reasoning_effort none as low", logs.output[0])
+        self.assertIn("removed temperature from a request", logs.output[1])
+        # Without the declaration, gpt-5.1 gets none, which it takes: the temperature stays.
+        undeclared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        undeclared["litellm_params"]["extra_body"] = {"reasoning_effort": "none"}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(temperature=0), undeclared)
+        self.assertEqual((call["extra_body"], call["temperature"]), ({"reasoning_effort": "none"}, 0))
+        # A default with which the model reasons takes the temperature away, also one that the guard left as it is.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning_effort": "high"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(temperature=0), undeclared)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "high"})
+        self.assertNotIn("temperature", call)
+        self.assertEqual(len(logs.output), 1)
+        # A call's own effort goes over the default, as LiteLLM sends it: none keeps the temperature.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(temperature=0, reasoning_effort="none"), undeclared)
+        self.assertEqual((call["reasoning_effort"], call["temperature"]), ("none", 0))
+        # A default that additional_drop_params remove, by its name or by a path, is not sent: gpt-5.1 reasons at its
+        # default effort, none, and the temperature stays.
+        for drop in ("reasoning_effort", "extra_body", "extra_body.reasoning_effort"):
+            with self.subTest(drop=drop), self.assertNoLogs(LOGGER, "WARNING"):
+                call = self.called(self.routed(temperature=0, additional_drop_params=[drop]), undeclared)
+            self.assertEqual(call["temperature"], 0)
+
+    def test_the_sampling_of_a_responses_api_call_is_judged_by_the_reasoning_of_its_extra_body(self):
+        # Sixth review of #752: gpt-5.1 that declares low and high, with a default reasoning object of {effort: none}
+        # in extra_body, got low there, while the check of the sampling gave LiteLLM's mapper the call's own reasoning,
+        # none of it, so gpt-5.1's default effort, none, which keeps temperature 0. LiteLLM lays the extra_body over the
+        # request that its mapper built, and the provider got low with temperature 0, which it refuses. The sampling of
+        # a Responses API call is now judged by the reasoning that the provider gets, as the guard left it, and by the
+        # call's own, which LiteLLM's mapper judges first. The deployment's default serves other attempts as it is.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        extra_body = {"reasoning": {"effort": "none"}}
+        gpt51["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}})
+        self.assertNotIn("temperature", call)
+        self.assertEqual(extra_body, {"reasoning": {"effort": "none"}})
+        self.assertIn("sent extra_body.reasoning.effort none as low", logs.output[0])
+        self.assertIn("removed temperature from a request", logs.output[1])
+        # Without the declaration, gpt-5.1 gets none, which it takes: the temperature stays.
+        undeclared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "none"}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), undeclared)
+        self.assertEqual((call["extra_body"], call["temperature"]), ({"reasoning": {"effort": "none"}}, 0))
+        # A default with which the model reasons takes the temperature away, also one that the guard left as it is,
+        # and over a call's own none, which that object replaces on the wire.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "high"}}
+        for own in ({}, {"reasoning": {"effort": "none"}}):
+            with self.subTest(own=own), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0, **own),
+                                      undeclared)
+            self.assertEqual(call["extra_body"], {"reasoning": {"effort": "high"}})
+            self.assertNotIn("temperature", call)
+            self.assertEqual(len(logs.output), 1)
+        # An object without an effort leaves gpt-5.1 at its default, none: the temperature stays, unless the call's own
+        # reasoning has LiteLLM's mapper refuse it first.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"summary": "auto"}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), undeclared)
+        self.assertEqual(call["temperature"], 0)
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "high"}), undeclared)
+        self.assertNotIn("temperature", call)
+        # The call's additional_drop_params do not reach that object: LiteLLM lays it over the request as it is.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "high"}}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              additional_drop_params=["reasoning.effort"]), undeclared)
+        self.assertNotIn("temperature", call)
+        # An empty object replaces the call's own too: gpt-5.5, which takes none but defaults to another level, then
+        # reasons at that level, beside which it refuses temperature 0.
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["extra_body"] = {"reasoning": {}}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "none"}), gpt55)
+        self.assertNotIn("temperature", call)
+        gpt55["litellm_params"].pop("extra_body")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              reasoning={"effort": "none"}), gpt55)
+        self.assertEqual(call["temperature"], 0)
+
+    def test_the_sampling_of_a_chat_completions_call_passes_litellms_check_and_the_provider(self):
+        # Seventh review of #752: gpt-5.5, which takes none but defaults to another level, with a default of none in
+        # extra_body.reasoning_effort, and temperature 0 at the top of a call. The guard kept the temperature by the
+        # effort that the model gets, none, but LiteLLM's own check reads the call's own effort, none of it, so the
+        # model's default, and refused the call with 400 before the provider saw it. The call's own sampling parameters
+        # now pass both: LiteLLM's check and the provider. The deployment's default serves other attempts as it is.
+        self.with_litellms_rules()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        extra_body = {"reasoning_effort": "none"}
+        gpt55["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(temperature=0, logprobs=True, top_logprobs=2), gpt55)
+        for name in ("temperature", "logprobs", "top_logprobs"):
+            self.assertNotIn(name, call)
+        self.assertEqual((call["extra_body"], extra_body), ({"reasoning_effort": "none"}, {"reasoning_effort": "none"}))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("removed temperature, logprobs, top_logprobs from a request", logs.output[0])
+        # The call's own none passes both.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(temperature=0, logprobs=True, reasoning_effort="none"), gpt55)
+        self.assertEqual((call["temperature"], call["logprobs"]), (0, True))
+        # So does gpt-5.1, whose default is none, with a default of none in extra_body.
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["litellm_params"]["extra_body"] = {"reasoning_effort": "none"}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(temperature=0, logprobs=True), gpt51)
+        self.assertEqual((call["temperature"], call["logprobs"]), (0, True))
+
+    def test_the_sampling_parameters_of_extra_body_go_where_the_model_refuses_them(self):
+        # Seventh review of #752: a deployment's default in extra_body can hold sampling parameters too, and LiteLLM
+        # lays a Responses API call's extra_body over the request that it built, as the OpenAI SDK merges a Chat
+        # Completions call's into the request, without LiteLLM's check. gpt-5.1 that declares low and high, with a
+        # default of none and temperature 0 there, got low and kept temperature 0, which it refuses beside low, also on
+        # a call with input only. Such a parameter now goes from a new extra_body where the model refuses it beside the
+        # reasoning that it gets; the deployment's default serves other attempts as it is, and a parameter that the
+        # model takes, as beside none, stays.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        extra_body = {"reasoning": {"effort": "none"}, "temperature": 0, "top_p": 0.5, "store": False}
+        gpt51["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}, "store": False})
+        self.assertEqual(extra_body, {"reasoning": {"effort": "none"}, "temperature": 0, "top_p": 0.5, "store": False})
+        self.assertIn("sent extra_body.reasoning.effort none as low", logs.output[0])
+        self.assertIn("removed extra_body.temperature, extra_body.top_p from a request", logs.output[1])
+        self.assertIn("which the model refuses beside the reasoning that it gets", logs.output[1])
+        # Without the declaration, gpt-5.1 gets none, beside which it takes them.
+        undeclared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        undeclared["litellm_params"]["extra_body"] = {"reasoning": {"effort": "none"}, "temperature": 0}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), undeclared)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "none"}, "temperature": 0})
+        # On Chat Completions, beside the effort of extra_body, whatever the call's own effort: the provider gets them.
+        chat = copy.deepcopy(gpt51)
+        chat["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 0, "logprobs": True}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(), chat)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "low"})
+        self.assertIn("removed extra_body.temperature, extra_body.logprobs from a request", logs.output[-1])
+        chat["litellm_params"]["extra_body"] = {"temperature": 0}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(reasoning_effort="high"), chat)
+        self.assertEqual((call["extra_body"], chat["litellm_params"]["extra_body"]), ({}, {"temperature": 0}))
+        # Beside none, they stay.
+        undeclared["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 0, "logprobs": True}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(), undeclared)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "none", "temperature": 0, "logprobs": True})
+        # A temperature of 1, which the model takes while it reasons, stays.
+        chat["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 1}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(), chat)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "low", "temperature": 1})
+        self.assertEqual(len(logs.output), 1)
+        # The call's allowance (allowed_openai_params) is LiteLLM's: it does not reach extra_body, so gpt-5, which takes
+        # no top_p, loses it there, and keeps the call's own.
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        gpt5["litellm_params"]["extra_body"] = {"top_p": 0.5}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(top_p=0.5, allowed_openai_params=["top_p"]), gpt5)
+        self.assertEqual((call["extra_body"], call["top_p"]), ({}, 0.5))
+        self.assertEqual(gpt5["litellm_params"]["extra_body"], {"top_p": 0.5})
+        self.assertIn("removed extra_body.top_p from a request", logs.output[0])
+        # On the Responses API, the call's drop_params and allowance do not put it back either: LiteLLM's mapper does
+        # not see extra_body.
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", drop_params=True,
+                                              allowed_openai_params=["temperature"]), gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}, "store": False})
+        # A parameter that LiteLLM leaves out of extra_body for the call's additional_drop_params does not reach the
+        # provider: the guard leaves it to LiteLLM.
+        chat["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "temperature": 0}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(additional_drop_params=["temperature"]), chat)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "low", "temperature": 0})
+        self.assertFalse(any("extra_body.temperature" in line for line in logs.output), logs.output)
+
+    def test_the_effort_of_extra_body_reaches_the_model_over_a_default_at_the_top(self):
+        # Review 6266566001 of #752: a deployment can set a default effort at the top and another in extra_body, which
+        # the OpenAI SDK merges over it, so the model gets that one. gpt-5.1 with high at the top and extra_body
+        # {reasoning_effort: none, logprobs: true} lost the logprobs on a call with messages only, as the guard judged
+        # them beside high; and a default of default at the top, which LiteLLM resolves to no effort for a deployment
+        # that declares its levels, hid the none of extra_body. The sampling of extra_body is now judged beside the
+        # effort of extra_body, and LiteLLM's check of the call's own sampling beside the one at the top. Where a call
+        # sets its own effort, LiteLLM's router takes the default out of extra_body first.
+        self.with_litellms_rules()
+        both = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        both["litellm_params"].update(reasoning_effort="high",
+                                      extra_body={"reasoning_effort": "none", "logprobs": True})
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(), both)
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]),
+                         ("high", {"reasoning_effort": "none", "logprobs": True}))
+        # The call's own sampling passes LiteLLM's check beside high: temperature 0 goes.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(temperature=0), both)
+        self.assertNotIn("temperature", call)
+        self.assertIn("removed temperature from a request", logs.output[0])
+        # A default of default at the top, for gpt-5.5 that declares its levels.
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["model_info"]["reasoning_effort_levels"] = ["none", "low", "medium", "high"]
+        gpt55["litellm_params"].update(reasoning_effort="default", extra_body={"reasoning_effort": "none",
+                                                                              "logprobs": True, "top_logprobs": 2})
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(), gpt55)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "none", "logprobs": True, "top_logprobs": 2})
+        # A call's own effort: LiteLLM's router takes the one of extra_body out, and the model gets high, beside which
+        # gpt-5.1 refuses logprobs.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="high"), both)
+        self.assertEqual(call["extra_body"], {})
+        self.assertIn("removed extra_body.logprobs from a request", logs.output[0])
+        # Each default is judged: gpt-5.1 that declares low and high gets low for the none of extra_body beside its high
+        # at the top, and a model of the GPT-6 series whose levels are not known loses the max of extra_body beside high,
+        # as plain Chat Completions refuse it.
+        declared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        declared["litellm_params"].update(reasoning_effort="high", extra_body={"reasoning_effort": "none"})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(), declared)
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", {"reasoning_effort": "low"}))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("sent extra_body.reasoning_effort none as low in a request", logs.output[0])
+        # Here, the stand-in's model of the GPT-6 series that reasons and whose levels the catalog does not give.
+        name = f"gpt-6-{self.module.EXERCISE_MODEL}"
+        unknown = self.model_deployment(name, f"azure/{name}")
+        unknown["litellm_params"].update(reasoning_effort="high",
+                                         extra_body={"reasoning_effort": "max", "metadata_tag": "x"})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(), unknown)
+        self.assertEqual((call["reasoning_effort"], call["extra_body"]), ("high", {"metadata_tag": "x"}))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("removed extra_body.reasoning_effort max from a request", logs.output[0])
+        # The deployments' own defaults stay as they are.
+        self.assertEqual(unknown["litellm_params"]["extra_body"], {"reasoning_effort": "max", "metadata_tag": "x"})
+
+    def test_an_allowance_keeps_a_sampling_parameter_from_litellms_mapper_only(self):
+        # Review 6266566001 of #752: gpt-5.1 that declares low and high, with a default reasoning object of none in
+        # extra_body, drop_params and allowed_openai_params [temperature, top_p]: a call's temperature 0 came back
+        # beside the low that the guard sends there, as LiteLLM's drop_params put back what the call allows, and the
+        # provider refused the pair. An allowance now keeps a sampling parameter from LiteLLM's mapper only: the
+        # provider judges it beside the reasoning that it gets.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        gpt51["litellm_params"].update(drop_params=True, allowed_openai_params=["temperature", "top_p"],
+                                       extra_body={"reasoning": {"effort": "none"}})
+        for name, value in (("temperature", 0), ("top_p", 0.5)):
+            with self.subTest(name), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", **{name: value}), gpt51)
+            self.assertNotIn(name, call)
+            self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}})
+            self.assertIn(f"removed {name} from a request", logs.output[-1])
+        # Beside none, which gpt-5.1 takes without the declaration, the allowed temperature stays.
+        undeclared = copy.deepcopy(gpt51)
+        undeclared["model_info"].pop("reasoning_effort_levels")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), undeclared)
+        self.assertEqual(call["temperature"], 0)
+
+    def test_an_object_of_reasoning_effort_on_the_responses_api_keeps_its_other_fields(self):
+        # Seventh review of #752: on the Responses API, LiteLLM sends an object of reasoning_effort, such as a
+        # deployment's default {effort: high, summary: auto}, as the reasoning object where the call has none. Where the
+        # deployment declares no level, the guard removed the whole object, and the answer lost the summary that it
+        # asked for. The effort goes, and the other fields stay, also where the guard does not know the levels and
+        # LiteLLM's mapper refuses the effort; an object that the call's own reasoning object overrides does not come
+        # back.
+        self.with_litellms_rules()
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        default = {"effort": "high", "summary": "auto"}
+        empty["litellm_params"]["reasoning_effort"] = default
+        for drop in (True, False):
+            empty["litellm_params"]["drop_params"] = drop
+            with self.subTest(drop_params=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), empty)
+            self.assertEqual(call["reasoning_effort"], {"summary": "auto"})
+            self.assertNotIn("reasoning", call)
+            self.assertIn("removed reasoning_effort high from a request", logs.output[0])
+        self.assertEqual(default, {"effort": "high", "summary": "auto"})
+        # The call's own reasoning object overrides it: when its effort goes, the default does not come back.
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  empty)
+        self.assertNotIn("reasoning", call)
+        self.assertNotIn("reasoning_effort", call)
+        # Where the levels are not known, a level that LiteLLM's mapper refuses goes, and the summary stays.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["reasoning_effort"] = {"effort": "low", "summary": "auto"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), unknown)
+        self.assertEqual(call["reasoning_effort"], {"summary": "auto"})
+        self.assertIn("removed reasoning_effort low from a request", logs.output[0])
+        # On Chat Completions, reasoning_effort goes as a whole.
+        chat = copy.deepcopy(empty)
+        chat["litellm_params"].pop("drop_params")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning_effort", self.called(self.routed(), chat))
+
+    def test_a_responses_websocket_turn_gets_a_taken_level_in_its_folded_reasoning_object(self):
+        # Seventh review of #752: LiteLLM lays a deployment's extra_body over each turn's frame of a native Responses
+        # WebSocket, and sends the frame as it is, without its mapper. With reasoning_effort_levels: [] and
+        # extra_body.reasoning_effort: high, a turn with reasoning {summary: auto} went out with both fields, as the
+        # guard judged the reasoning object alone, as on a call over HTTP, where LiteLLM sends reasoning_effort only
+        # without that object. Review 6274290271 of #752: reasoning_effort now goes into the reasoning object first,
+        # under the turn's own fields, and that object then gets a level that the deployment takes and keeps its other
+        # fields, on the first turn and on later ones, and the turn keeps its model.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        empty["litellm_params"]["extra_body"] = {"reasoning_effort": "high"}
+        _, defaults = self.opened_websocket(empty, opened)
+        first = {"type": "response.create", "model": "gpt-5", "input": "hi", "reasoning": {"summary": "auto"}}
+        later = {"type": "response.create", "input": "again", "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, first), first)
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning": {"summary": "auto"}})
+        self.assertEqual(len(logs.output), 4)
+        self.assertIn("moved reasoning_effort into the reasoning object of a turn of a Responses WebSocket for gpt-5",
+                      logs.output[0])
+        self.assertIn("removed reasoning.effort high from a turn of a Responses WebSocket for gpt-5", logs.output[1])
+        self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for gpt-5", logs.output[3])
+        # Declared levels: the turn's own low wins over xhigh of reasoning_effort, and stays; a turn without its own
+        # effort gets high for that xhigh, in the reasoning object. Review 6266566001: the Responses API refuses a
+        # reasoning_effort of its own.
+        listed = copy.deepcopy(empty)
+        listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        listed["litellm_params"]["extra_body"] = {"reasoning_effort": "xhigh"}
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, later), later)
+            self.assertEqual(self.websocket_turn(defaults, {"type": "response.create", "input": "again"}),
+                             {"type": "response.create", "input": "again", "reasoning": {"effort": "high"}})
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn("moved reasoning_effort into the reasoning object of a turn of a Responses WebSocket for gpt-5",
+                      logs.output[1])
+        self.assertIn("sent reasoning.effort xhigh as high in a turn of a Responses WebSocket for gpt-5",
+                      logs.output[2])
+        # An object in reasoning_effort keeps its other fields, in the reasoning object, where the turn's own fields do
+        # not set them.
+        listed["model_info"]["reasoning_effort_levels"] = []
+        listed["litellm_params"]["extra_body"] = {"reasoning_effort": {"effort": "high", "summary": "detailed"}}
+        _, defaults = self.opened_websocket(listed, opened)
+        bare = {"type": "response.create", "model": "gpt-5", "input": "hi"}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, bare), {**bare, "reasoning": {"summary": "detailed"}})
+            self.assertEqual(self.websocket_turn(defaults, first), first)
+        # Beside a reasoning object that loses its effort and goes, they go into the reasoning object.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**first, "reasoning": {"effort": "high"}}),
+                             {**first, "reasoning": {"summary": "detailed"}})
+        # Where the levels are not known, a level that LiteLLM's mapper refuses goes from the folded object.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["extra_body"] = {"reasoning_effort": "low"}
+        _, defaults = self.opened_websocket(unknown, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning": {"summary": "auto"}})
+        self.assertEqual(len(logs.output), 2)
+        # Without such a default, the turn is as before.
+        plain = self.model_deployment("gpt-5", "openai/gpt-5")
+        _, defaults = self.opened_websocket(plain, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, later), later)
+
+    def test_the_reasoning_object_in_the_extra_body_of_a_responses_api_call_gets_a_level_that_the_model_takes(self):
+        # Fifth review of #752: LiteLLM's Responses API lays the call's extra_body over the request that it built, so a
+        # deployment's extra_body.reasoning {effort: none, summary: auto} reached gpt-6-astra, which takes no none, on
+        # every call that did not set its own effort. That object now gets a level that the model takes, and keeps its
+        # other fields, in a new extra_body.
+        self.with_litellms_rules()
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-6-astra"), no_sampling=("gpt-5",))
+        astra = self.model_deployment("gpt-6-astra", "openai/gpt-6-astra")
+        extra_body = {"reasoning": {"effort": "none", "summary": "auto"}, "store": False}
+        astra["litellm_params"]["extra_body"] = extra_body
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), astra)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low", "summary": "auto"}, "store": False})
+        self.assertEqual(extra_body, {"reasoning": {"effort": "none", "summary": "auto"}, "store": False})
+        self.assertIn("sent extra_body.reasoning.effort none as low in a request", logs.output[0])
+        # Also beside a call's own reasoning object, which the extra_body replaces on the wire.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  astra)
+        self.assertEqual((call["reasoning"], call["extra_body"]["reasoning"]),
+                         ({"effort": "high"}, {"effort": "low", "summary": "auto"}))
+        # A deployment that declares no level loses the effort, and keeps the summary.
+        empty = copy.deepcopy(astra)
+        empty["model_info"]["reasoning_effort_levels"] = []
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), empty)
+        self.assertEqual(call["extra_body"], {"reasoning": {"summary": "auto"}, "store": False})
+        self.assertIn("removed extra_body.reasoning.effort none from a request", logs.output[0])
+        # Where the levels are not known, a level that LiteLLM's mapper refuses goes too, and the summary stays.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["extra_body"] = {"reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), unknown)
+        self.assertEqual(call["extra_body"], {"reasoning": {"summary": "auto"}})
+        self.assertIn("removed extra_body.reasoning.effort low from a request", logs.output[0])
+        # Chat Completions do not read a reasoning object of extra_body.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(), astra)
+        self.assertEqual(call["extra_body"], extra_body)
+
+    def test_a_summary_that_additional_drop_params_remove_sends_no_call_through_the_responses_api(self):
+        # Fourth review of #752: LiteLLM asks whether a Chat Completions call goes through its Responses API with the
+        # reasoning summary and the extra_body that the call's additional_drop_params leave. With
+        # extra_body.reasoningSummary the only reason, and extra_body or the summary dropped, the guard kept max for
+        # Azure's gpt-6-sol, and LiteLLM sent it to plain Chat Completions, which refuse it.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        self.with_nested_drops()
+        asked = self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        summarized = {"reasoning_effort": "max", "extra_body": {"reasoningSummary": "auto"}}
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(**summarized), sol)["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][4], "auto")
+        # Fifth review of #752: also by its bare name, which LiteLLM leaves out of the call's extra_body.
+        for drops in (["extra_body"], ["extra_body.reasoningSummary"], ["reasoningSummary"]):
+            with self.subTest(drops=drops), self.assertLogs(LOGGER, level="WARNING"):
+                call = self.called(self.routed(**summarized, additional_drop_params=drops), sol)
+            self.assertEqual(call["reasoning_effort"], "xhigh")
+            self.assertEqual(asked[-1][4], None)
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", reasoning_summary="auto",
+                                           additional_drop_params=["reasoning_summary"]), sol)
+        self.assertEqual(call["reasoning_effort"], "xhigh")
+        # The tools are the call's own: LiteLLM's answer reads them as the call gives them, also where
+        # additional_drop_params remove them from what it sends.
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="max", tools=tools, additional_drop_params=["tools"]), sol)
+        self.assertEqual(call["reasoning_effort"], "max")
+        self.assertEqual(asked[-1][2:4], (tools, "max"))
+
+    def test_none_goes_where_a_level_would_send_a_call_with_tools_through_the_responses_api(self):
+        # Second review of #752: a Chat Completions call with a function tool to gpt-5.4 on an OpenAI-compatible
+        # endpoint of its own, which declares low and high, with drop_params: low in place of none made LiteLLM send
+        # the call through its Responses API, which such an endpoint may not serve, and the call failed there. It
+        # worked on Chat Completions before, where LiteLLM dropped none. The call now loses none and stays on Chat
+        # Completions; LiteLLM still sends it through the Responses API where it would without an effort too.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        compatible = self.model_deployment("gpt-5.4", "openai/gpt-5.4")
+        compatible["litellm_params"].update(api_base="https://compatible.example.com/v1", drop_params=True)
+        compatible["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="none", tools=tools), compatible)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertIn("removed reasoning_effort none from a request the router auto sent to gpt-5.4, which takes low, "
+                      "high: with one of these, LiteLLM would send the call through its Responses API, which the "
+                      "deployment does not list in model_info.supported_endpoints", logs.output[0])
+        self.assertIn(("gpt-5.4", "openai", tools, "low", None, "https://compatible.example.com/v1"), asked)
+        # A call without a function tool stays on Chat Completions with low.
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="none"), compatible)["reasoning_effort"], "low")
+        # So does a level other than none, which LiteLLM sends through the Responses API as it is.
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="xhigh", tools=tools), compatible)
+                             ["reasoning_effort"], "high")
+        # A deployment that lists /v1/responses gets low, and so does OpenAI's own endpoint, through which LiteLLM sends
+        # such a call through the Responses API also without an effort, and Azure; with drop_params, LiteLLM drops none
+        # for the declaration before it asks its bridge, and without them, its bridge sees none, which keeps the call on
+        # Chat Completions, so that only a call without an effort would go through the Responses API there.
+        listed = copy.deepcopy(compatible)
+        listed["model_info"]["supported_endpoints"] = ["/v1/chat/completions", "/v1/responses"]
+        own = copy.deepcopy(compatible)
+        own["litellm_params"].pop("api_base")
+        azure = copy.deepcopy(compatible)
+        azure["litellm_params"].update(model="azure/gpt-5.4", api_base="https://example.openai.azure.com")
+        undropped = [copy.deepcopy(target) for target in (own, azure)]
+        for target in undropped:
+            target["litellm_params"].pop("drop_params")
+        for target in (listed, own, azure, *undropped):
+            with self.subTest(target=target["litellm_params"]):
+                with self.assertLogs(LOGGER, level="WARNING") as logs:
+                    call = self.called(self.routed(reasoning_effort="none", tools=tools), target)
+                self.assertEqual(call["reasoning_effort"], "low")
+                self.assertIn("sent reasoning_effort none as low", logs.output[0])
+        # Without LiteLLM's answer, the call gets low.
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", None)
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="none", tools=tools), compatible)
+                             ["reasoning_effort"], "low")
+        # A LiteLLM that sends the call through its Responses API with none, but not without an effort, takes it there
+        # either way: the level does not change the API of the call, and the call gets low. Here without drop_params,
+        # with which LiteLLM drops none for the declaration before it asks its bridge, as for a call without an effort.
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, reasoning_effort=None, **kwargs: (
+                                      {"mode": "responses"} if reasoning_effort is not None else {}, model))
+        kept = copy.deepcopy(compatible)
+        kept["litellm_params"].pop("drop_params")
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertEqual(self.called(self.routed(reasoning_effort="none", tools=tools), kept)["reasoning_effort"],
+                             "low")
+        self.assertIn("sent reasoning_effort none as low", logs.output[0])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="none", tools=tools),
+                                                             compatible))
+        self.assertIn("removed reasoning_effort none from a request", logs.output[0])
+
+    def test_the_bridge_is_asked_with_the_effort_that_litellm_resolves(self):
+        # Review 6274290271 of #752: gpt-5.4 on a Chat-only endpoint of its own, declaring low and high, with a default
+        # of default at the top and none in extra_body. LiteLLM resolves default to no effort before it asks its bridge
+        # to the Responses API (resolve_chat_reasoning), so the none of extra_body keeps a call with a function tool on
+        # Chat Completions. The guard asked the bridge with default, as if the model reasoned either way, and sent low,
+        # which took the call to a Responses API that the deployment does not serve. It now asks with the effort that
+        # LiteLLM resolves, so none goes.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        endpoint = "https://compatible.example.com/v1"
+        chat_only = self.model_deployment("gpt-5.4", "openai/gpt-5.4")
+        chat_only["litellm_params"].update(api_base=endpoint, reasoning_effort="default",
+                                           extra_body={"reasoning_effort": "none"})
+        chat_only["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(tools=tools), chat_only)
+        self.assertEqual(call["extra_body"], {})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("removed extra_body.reasoning_effort none from a request the router auto sent to gpt-5.4, which "
+                      "takes low, high: with one of these, LiteLLM would send the call through its Responses API",
+                      logs.output[0])
+        self.assertIn(("gpt-5.4", "openai", tools, "low", None, endpoint), asked)
+        self.assertNotIn("default", [entry[3] for entry in asked])
+        # The deployment's own default stays as it is.
+        self.assertEqual(chat_only["litellm_params"]["extra_body"], {"reasoning_effort": "none"})
+        # One that lists /v1/responses gets low there.
+        listed = copy.deepcopy(chat_only)
+        listed["model_info"]["supported_endpoints"] = ["/v1/chat/completions", "/v1/responses"]
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(tools=tools), listed)["extra_body"], {"reasoning_effort": "low"})
+
+    def test_top_logprobs_goes_with_the_logprobs_that_the_guard_removes(self):
+        # Review 6274290271 of #752: gpt-5.1 with drop_params, reasoning_effort xhigh and extra_body {reasoning_effort:
+        # none, top_logprobs: 2}. The guard sent high for xhigh and removed the call's logprobs: true, which LiteLLM's
+        # check refuses beside high, and kept top_logprobs beside the none of extra_body that the model gets; the
+        # provider refuses top_logprobs without logprobs: true. It now goes with them, from a new extra_body, wherever
+        # each comes from.
+        self.with_litellms_rules()
+        split = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        split["litellm_params"].update(drop_params=True, reasoning_effort="xhigh",
+                                       extra_body={"reasoning_effort": "none", "top_logprobs": 2})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(logprobs=True), split)
+        self.assertNotIn("logprobs", call)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "none"})
+        self.assertIn("removed logprobs from a request", logs.output[-2])
+        self.assertIn("removed extra_body.top_logprobs from a request the router auto sent to gpt-5.1, as the provider "
+                      "refuses top_logprobs without the logprobs that the guard removed.", logs.output[-1])
+        self.assertEqual(split["litellm_params"]["extra_body"], {"reasoning_effort": "none", "top_logprobs": 2})
+        # The call's own top_logprobs too.
+        own = copy.deepcopy(split)
+        own["litellm_params"]["extra_body"] = {"reasoning_effort": "none"}
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(logprobs=True, top_logprobs=2), own)
+        self.assertFalse({"logprobs", "top_logprobs"} & set(call))
+        # Where logprobs reach the model from extra_body, top_logprobs stays.
+        kept = copy.deepcopy(split)
+        kept["litellm_params"]["extra_body"] = {"reasoning_effort": "none", "logprobs": True, "top_logprobs": 2}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(logprobs=True), kept)
+        self.assertNotIn("logprobs", call)
+        self.assertEqual(call["extra_body"], {"reasoning_effort": "none", "logprobs": True, "top_logprobs": 2})
+        self.assertFalse(any("top_logprobs" in line for line in logs.output))
+        # A call that asks for top_logprobs without logprobs is the caller's to fix: the guard leaves it.
+        plain = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        plain["litellm_params"]["extra_body"] = {"top_logprobs": 2}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(self.routed(), plain)["extra_body"], {"top_logprobs": 2})
+        # A top_logprobs that the call's additional_drop_params name, at the top or by a path into extra_body, is
+        # LiteLLM's to remove.
+        for drop, params, where in ((["top_logprobs"], {"top_logprobs": 2}, "own"),
+                                    (["extra_body.top_logprobs"], {}, "extra_body")):
+            with self.subTest(drop=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.called(self.routed(logprobs=True, additional_drop_params=drop, **params), split)
+            self.assertNotIn("logprobs", call)
+            self.assertEqual(call.get("top_logprobs") if where == "own" else call["extra_body"].get("top_logprobs"), 2)
+            self.assertFalse(any("top_logprobs" in line for line in logs.output), logs.output)
+
+    def test_a_reasoning_field_that_additional_drop_params_name_goes_before_litellms_chat_check(self):
+        # Second review of #752: LiteLLM removes a field that additional_drop_params name by a path only after its check
+        # of a Chat Completions call. A deployment of gpt-5 on Azure with reasoning_effort {effort: none} and
+        # reasoning_effort.effort to drop got LiteLLM's 400, as Azure's rules refuse none. The guard removes the field
+        # from the call before, in a new object: the deployment's own, which other attempts use, stays.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        removed = self.with_nested_drops()
+        effort = {"effort": "none"}
+        azure = self.model_deployment("gpt-5", "azure/gpt-5")
+        azure["litellm_params"].update(reasoning_effort=effort, additional_drop_params=["reasoning_effort.effort"])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(), azure)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertEqual(azure["litellm_params"]["reasoning_effort"], {"effort": "none"})
+        self.assertIs(azure["litellm_params"]["reasoning_effort"], effort)
+        self.assertIn("removed reasoning_effort.effort from a request the router auto sent to gpt-5 before LiteLLM's "
+                      "check of the call, as its additional_drop_params ask", logs.output[0])
+        self.assertIn("reasoning_effort.effort", removed)
+        # The object keeps its other fields, in a new object too.
+        kept = {"effort": "none", "summary": "auto"}
+        azure["litellm_params"]["reasoning_effort"] = kept
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(), azure)
+        self.assertEqual(call["reasoning_effort"], {"summary": "auto"})
+        self.assertEqual(kept, {"effort": "none", "summary": "auto"})
+        # The Responses API removes such a path before its mapper, and a whole parameter is LiteLLM's to remove.
+        self.with_responses_api()
+        self.with_provider_resolution()
+        azure["litellm_params"].update(reasoning_effort=None, additional_drop_params=["reasoning.effort"])
+        call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "low"}), azure)
+        self.assertEqual(call["reasoning"], {"effort": "low"})
+        azure["litellm_params"].update(reasoning_effort="none", additional_drop_params=["reasoning_effort"])
+        self.assertEqual(self.called(self.routed(), azure)["reasoning_effort"], "none")
+
+    def test_a_deployment_that_declares_no_level_gets_no_effort(self):
+        # First review of #752: reasoning_effort_levels: [] declares that the deployment takes no level; it is not a
+        # deployment whose levels are not known, whose effort the guard leaves as sent. The effort goes, and the rest
+        # of a reasoning object stays.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        none_taken = self.model_deployment("gpt-5", "openai/gpt-5")
+        none_taken["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="high"), none_taken)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertIn("removed reasoning_effort high from a request the router auto sent to gpt-5, which takes no "
+                      "reasoning effort.", logs.output[0])
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                              reasoning={"effort": "high", "summary": "auto"}), none_taken)
+        self.assertEqual(call["reasoning"], {"summary": "auto"})
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="high"), self.model_deployment("gpt-5", "openai/gpt-5"))
+        self.assertEqual(call["reasoning_effort"], "high")
+
+    def test_an_undeclared_deployment_gets_the_levels_of_the_catalog_as_loaded(self):
+        # Third review of #752: LiteLLM's answer of a deployment's levels takes the levels and the marks that a
+        # provider's row leaves out from its unprefixed twin, from the catalog as LiteLLM's router changed it. A
+        # deployment of the bare gpt-5.1 that declared high had an undeclared azure/gpt-5.1 send high for low, which
+        # LiteLLM sends it: LiteLLM rounds by the deployment's own declaration only. The guard reads the row and its twin
+        # as LiteLLM loaded the catalog.
+        loaded = {**LOADED_ROWS, "azure/gpt-5.1": effort_row("azure")}
+        changed = {**loaded, "gpt-5.1": {**loaded["gpt-5.1"], "reasoning_effort_levels": ["high"]}}
+        self.with_efforts(rows=changed)
+        self.with_loaded_catalog(loaded)
+        self.set_module_attribute("litellm", "model_cost", changed)
+        self.with_gpt5_rules()
+        azure = self.model_deployment("gpt-5.1", "azure/gpt-5.1")
+        self.assertEqual(self.module.catalog_efforts(azure), ("none", "low", "medium", "high"))
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="low"), azure)["reasoning_effort"], "low")
+        # A mark that another deployment sets still reaches LiteLLM's own check of a call, which reads the catalog as
+        # the router changed it: when the check refuses low, the deployment gets the nearest level that it takes.
+        self.with_azure_gpt5_rule(refused={"gpt-5.1": ("low",)})
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="low"), azure)["reasoning_effort"], "medium")
+        # The marks that the row sets itself stay its own, and the deployment's own model_info goes over both.
+        self.with_loaded_catalog({**loaded, "azure/gpt-5.1": effort_row("azure", minimal=True)})
+        self.assertEqual(self.module.catalog_efforts(azure), ("none", "minimal", "low", "medium", "high"))
+        azure["model_info"]["supports_low_reasoning_effort"] = False
+        self.assertEqual(self.module.catalog_efforts(azure), ("none", "minimal", "medium", "high"))
+        # The row keeps a key, by which LiteLLM's answer applies Azure's rule for the series: none only where marked.
+        self.with_loaded_catalog({**loaded, "gpt-5-mini": effort_row("openai", minimal=True)})
+        self.assertEqual(self.module.catalog_efforts(self.model_deployment("gpt-5-mini", "azure/gpt-5-mini")),
+                         ("minimal", "low", "medium", "high"))
+        # A model that only the router added to the catalog has no levels but the deployment's own.
+        self.with_loaded_catalog({key: row for key, row in loaded.items() if key != "azure/gpt-5.1"})
+        self.assertEqual(self.module.catalog_efforts(azure), ("none", "minimal", "medium", "high"))
+        del azure["model_info"]["supports_low_reasoning_effort"]
+        self.assertIsNone(self.module.catalog_efforts(azure))
+        # Without the catalog as loaded, the guard does not know the levels of a deployment that marks none itself.
+        self.with_loaded_catalog(loaded)
+        self.set_module_attribute(COST_MAP, "GetModelCostMap", None)
+        self.assertIsNone(self.module.catalog_efforts(azure))
+
+    def test_model_info_shows_a_deployment_the_levels_of_the_catalog_as_loaded(self):
+        # Third review of #752: the proxy's /model/info filled the levels that an undeclared deployment does not set
+        # from the catalog's entry of its model, which LiteLLM's router had changed with another deployment's, and the
+        # operator's Agents offered no low. The guard's replacements of the proxy's lookups of the entry give these
+        # fields the values of the catalog as loaded, through either lookup: of the model (gpt-5-mini here), and the
+        # fallback for an Azure deployment without a base model, as for a model that the first lookup does not find.
+        self.install_catalog(rows={**CATALOG_ROWS, **LOADED_ROWS})
+        self.with_loaded_catalog(LOADED_ROWS)
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        proxy, table = sys.modules[PROXY_SERVER], sys.modules["litellm"].model_cost
+        models = ("azure/gpt-5-mini", "gpt-5-mini", "openai/gpt-5-mini")
+
+        def shown(model, **info):
+            deployment = {"model_name": "m", "litellm_params": {"model": model}, "model_info": {"id": "m", **info}}
+            found = proxy._enrich_model_info_with_litellm_data(deployment)["model_info"]
+            return {name: found.get(name) for name in ("key", "supports_reasoning", *self.module.LEVEL_FIELDS)}
+
+        before = {model: shown(model) for model in models}
+        self.assertEqual([before[model]["key"] for model in models], ["azure/gpt-5-mini", "gpt-5-mini", "gpt-5-mini"])
+        self.assertEqual(before["gpt-5-mini"]["supports_minimal_reasoning_effort"], True)
+        for key in ("azure/gpt-5-mini", "gpt-5-mini"):
+            table[key] = {**table[key], "reasoning_effort_levels": ["high"], "supports_low_reasoning_effort": False}
+        self.assertEqual({model: shown(model) for model in models}, before)
+        # The deployment's own fields still go first.
+        self.assertEqual(shown("azure/gpt-5-mini", reasoning_effort_levels=["low"])["reasoning_effort_levels"], ["low"])
+        # A model that only the router added to the catalog shows no levels but the deployment's own; whether it
+        # reasons stays as the router registered it.
+        table["synthetic-reasoner"] = {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True,
+                                       "reasoning_effort_levels": ["high"]}
+        self.assertEqual(shown("openai/synthetic-reasoner"),
+                         {"key": "synthetic-reasoner", "supports_reasoning": True,
+                          **dict.fromkeys(self.module.LEVEL_FIELDS)})
+        # Without the replacements, or without the catalog as loaded, /model/info shows the router's copy.
+        self.set_module_attribute(COST_MAP, "GetModelCostMap", None)
+        self.assertEqual(shown("azure/gpt-5-mini")["reasoning_effort_levels"], ["high"])
+        self.with_loaded_catalog(LOADED_ROWS)
+        for name in self.module.MODEL_INFO_LOOKUPS:
+            setattr(proxy, name, getattr(proxy, name).cetirun_original)
+        self.assertEqual([shown(model)["reasoning_effort_levels"] for model in models], [["high"]] * 3)
+        # Each lookup is replaced once, also when the guard is installed again.
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        self.assertFalse(hasattr(proxy.get_litellm_model_info.cetirun_original, "cetirun_original"))
+        self.assertEqual({model: shown(model) for model in models}, before)
+        # A proxy module without one of the lookups is not changed as LiteLLM 1.110.1's is.
+        del proxy.model_info_cost_map_entry
+        self.assertFalse(self.module.install_unshared_effort_levels())
+
+    def after_loading_finders(self):
+        return [finder for finder in sys.meta_path
+                if getattr(finder, "cetirun_after_loading", None) == self.module.PROXY_SERVER_MODULE]
+
+    def test_the_guard_replaces_the_proxys_lookups_once_the_proxy_loads(self):
+        # LiteLLM's command loads the proxy module after the guard, and the module defines one of the lookups: loading
+        # it earlier would run its code before the command sets its environment. The guard waits for Python to load
+        # it, with one finder however often the guard loads.
+        self.addCleanup(lambda: [sys.meta_path.remove(finder) for finder in self.after_loading_finders()])
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        self.assertTrue(load_guard().install_unshared_effort_levels())
+        self.assertEqual(len(self.after_loading_finders()), 1)
+        # With the proxy loaded, it replaces them at once.
+        self.install_catalog()
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        self.assertTrue(sys.modules[PROXY_SERVER].get_litellm_model_info.cetirun_unshared_levels)
+
+    def test_a_module_that_loads_later_is_changed_once_it_has_loaded(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = pathlib.Path(temporary.name)
+        sys.path.insert(0, str(directory))
+        self.addCleanup(sys.path.remove, str(directory))
+        seen = []
+
+        def then(module):
+            seen.append(module.VALUE)
+            module.VALUE = 2
+
+        def fails(module):
+            seen.append(module.VALUE)
+            raise RuntimeError("synthetic")
+
+        for name, function, value in (("cetirun_after_loading_synthetic", then, 2),
+                                      ("cetirun_after_loading_failing", fails, 1)):
+            with self.subTest(name=name):
+                (directory / f"{name}.py").write_text("VALUE = 1\n", encoding="utf-8")
+                importlib.invalidate_caches()
+                self.addCleanup(sys.modules.pop, name, None)
+                finder = self.module.AfterLoading(name, function)
+                sys.meta_path.insert(0, finder)
+                self.addCleanup(lambda finder=finder: finder in sys.meta_path and sys.meta_path.remove(finder))
+                # The finder runs the function after the module's code, once, and leaves Python's finders.
+                self.assertEqual(importlib.import_module(name).VALUE, value)
+                self.assertNotIn(finder, sys.meta_path)
+                self.assertIsNone(finder.find_spec("another_module"))
+        self.assertEqual(seen, [1, 1])
+
+    def exercise_levels(self, router=None, replaced=True):
+        """The build's exercise of the levels that other deployments of a model leave, with LiteLLM's pieces that it
+        reads, after the guard replaced the proxy's lookups unless replaced is off."""
+        self.install_router_modules(router or self.calling_router())
+        self.install_catalog(rows={**CATALOG_ROWS, **LOADED_ROWS})
+        self.with_efforts(catalog=False)
+        self.with_loaded_catalog(LOADED_ROWS)
+        if replaced:
+            self.assertTrue(self.module.install_unshared_effort_levels())
+        return self.module.exercise_unshared_effort_levels()
+
+    def test_the_build_checks_that_other_deployments_leave_the_levels_as_loaded(self):
+        self.assertIs(self.exercise_levels(), True)
+        # Without the replacements, /model/info shows the levels that the router copied from the other deployments.
+        self.assertIs(self.exercise_levels(replaced=False), False)
+
+    def test_a_proxy_that_reads_the_catalog_otherwise_fails_the_build(self):
+        # A /model/info that looks the entry up without the proxy module's lookups shows the router's copy.
+        lookups = model_info_lookups()
+
+        def enrich(model, debug=False, llm_router=None):
+            info, name = model["model_info"], model["litellm_params"]["model"]
+            found = lookups["get_litellm_model_info"](model=model) or lookups["model_info_cost_map_entry"](name)
+            model["model_info"] = {**info, **{key: value for key, value in found.items() if key not in info}}
+            return model
+
+        self.install_router_modules(self.calling_router())
+        self.install_catalog(rows={**CATALOG_ROWS, **LOADED_ROWS})
+        self.with_efforts(catalog=False)
+        self.with_loaded_catalog(LOADED_ROWS)
+        self.assertTrue(self.module.install_unshared_effort_levels())
+        sys.modules[PROXY_SERVER]._enrich_model_info_with_litellm_data = enrich
+        self.assertIs(self.module.exercise_unshared_effort_levels(), False)
+
+    def test_a_router_that_shares_no_levels_fails_the_build(self):
+        # Then the build has checked nothing: LiteLLM no longer copies the levels, and the replacements need a review.
+        self.assertIs(self.exercise_levels(router=CooldownRouter), False)
+
+    def test_a_model_info_that_hides_a_deployments_own_levels_fails_the_build(self):
+        # /model/info shows a deployment's own fields over the catalog's: one that did not would show each deployment
+        # the levels of the catalog, and the operator would not offer the levels that a deployment declares.
+        self.assertIs(self.exercise_levels(), True)
+        proxy = sys.modules[PROXY_SERVER]
+
+        def enrich(model, debug=False, llm_router=None):
+            info, name = model["model_info"], model["litellm_params"]["model"]
+            model["model_info"] = {**info, **(proxy.get_litellm_model_info(model=model)
+                                             or proxy.model_info_cost_map_entry(name))}
+            return model
+
+        proxy._enrich_model_info_with_litellm_data = enrich
+        self.assertIs(self.module.exercise_unshared_effort_levels(), False)
+
+    def test_a_deployment_that_says_its_model_does_not_reason_gets_no_effort(self):
+        # Third review of #752: an OpenAI-compatible deployment of gpt-5.1 with supports_reasoning: false and no levels.
+        # LiteLLM answers that it takes no level, which the guard took for levels that it does not know, and the rules
+        # for the name let high through. The effort now goes, and the rest of a reasoning object stays.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        compatible = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        compatible["litellm_params"]["api_base"] = "https://compatible.example.com/v1"
+        compatible["model_info"]["supports_reasoning"] = False
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="high"), compatible)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertIn("removed reasoning_effort high from a request the router auto sent to gpt-5.1, which takes no "
+                      "reasoning effort.", logs.output[0])
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                              reasoning={"effort": "high", "summary": "auto"}), compatible)
+        self.assertEqual(call["reasoning"], {"summary": "auto"})
+        # A model that the catalog says does not reason stays the other rule's, which keeps an effort that the call
+        # allows.
+        gpt4o = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.called(self.routed(reasoning_effort="low", allowed_openai_params=["reasoning_effort"]), gpt4o)
+        self.assertEqual(call["reasoning_effort"], "low")
+
+    def test_a_declared_level_is_sent_before_litellm_drops_an_undeclared_one(self):
+        # First review of #752: with drop_params, LiteLLM drops a level that a deployment does not declare. gpt-4o behind
+        # a compatible backend that declares low and high lost none before the guard sent its weakest level, and the
+        # backend reasoned at its default effort. The guard now sends low first, also without drop_params.
+        self.with_supported_params(reasoning=("gpt-5",))
+        self.with_effort_resolution()
+        declared = self.model_deployment("compatible", "openai/gpt-4o")
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        for drop in ({}, {"drop_params": True}):
+            with self.subTest(drop=drop):
+                with self.assertLogs(LOGGER, level="WARNING") as logs:
+                    call = self.called(self.routed(reasoning_effort="none", **drop), declared)
+                self.assertEqual(call["reasoning_effort"], "low")
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("sent reasoning_effort none as low", logs.output[0])
+
+    def test_a_declared_level_is_rounded_as_litellm_rounds_it(self):
+        # First review of #752: LiteLLM rounds a level onto the levels that a deployment declares by the deployment's
+        # reasoning_effort_rounding, else LiteLLM's, else up. The guard rounded up, and LiteLLM then found a declared
+        # level: medium became high for a deployment that rounds down.
+        self.with_effort_resolution()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        declared = self.model_deployment("gpt-5", "openai/gpt-5")
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        down = copy.deepcopy(declared)
+        down["model_info"]["reasoning_effort_rounding"] = "down"
+        for deployment, sent in ((declared, "high"), (down, "low")):
+            with self.subTest(rounding=deployment["model_info"].get("reasoning_effort_rounding")):
+                self.assertEqual(self.called(self.routed(reasoning_effort="medium"), deployment)["reasoning_effort"],
+                                 sent)
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "medium"}),
+                                      deployment)
+                self.assertEqual(call["reasoning"], {"effort": sent})
+        # LiteLLM's own setting, for a deployment without its own; none stays the weakest level either way.
+        ROUNDING[0] = "down"
+        self.addCleanup(ROUNDING.__setitem__, 0, None)
+        self.assertEqual(self.called(self.routed(reasoning_effort="medium"), declared)["reasoning_effort"], "low")
+        self.assertEqual(self.called(self.routed(reasoning_effort="xhigh"), declared)["reasoning_effort"], "high")
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), down)["reasoning_effort"], "low")
+        # LiteLLM rounds by a declaration only: the levels that GitHub lists for a Copilot route are rounded up.
+        route = self.copilot_route("gpt-6-sol", ("low", "high"))
+        self.assertEqual(self.called(self.routed(reasoning_effort="medium"), route)["reasoning_effort"], "high")
+
+    def test_only_the_deployments_own_declaration_counts(self):
+        # First review of #752: LiteLLM's router copies each deployment's model info onto the catalog's entry of its
+        # backend model, its declaration included. Another deployment of the same backend that declares high only had
+        # the guard send high for low to one that declares nothing. LiteLLM rounds a call's effort by the deployment's
+        # own declaration only; the guard takes that, else what the catalog as loaded declares, else the marks.
+        rows = {**EFFORT_ROWS, "openai/gpt-5.1": {**EFFORT_ROWS["gpt-5.1"], "reasoning_effort_levels": ["high"]}}
+        self.with_efforts(rows=rows)
+        self.with_gpt5_rules()
+        self.with_loaded_catalog(EFFORT_ROWS)
+        first = self.model_deployment("endpoint-a", "openai/gpt-5.1")
+        second = self.model_deployment("endpoint-b", "openai/gpt-5.1")
+        second["model_info"]["reasoning_effort_levels"] = ["high"]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="low"), first)["reasoning_effort"], "low")
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="low"), second)["reasoning_effort"], "high")
+        # Without the catalog as loaded, the guard reads no declaration from the catalog either.
+        self.set_module_attribute(COST_MAP, "GetModelCostMap", None)
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="low"), first)["reasoning_effort"], "low")
+        # A declaration of the catalog as loaded counts for each deployment of the model.
+        self.with_loaded_catalog({**EFFORT_ROWS, "openai/gpt-5.1": {**EFFORT_ROWS["gpt-5.1"],
+                                                                    "reasoning_effort_levels": ["low", "high"]}})
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertEqual(self.called(self.routed(reasoning_effort="medium"), first)["reasoning_effort"], "high")
+        self.assertIn("which takes low, high.", logs.output[0])
+
+    def test_an_effort_that_litellm_does_not_send_is_left_as_it_is(self):
+        # #412 on #729's fourth review: the guard changes only the effort that LiteLLM sends. additional_drop_params
+        # remove it before LiteLLM sends the call; on the Responses API, LiteLLM sends the call's reasoning object, and
+        # reasoning_effort only without one, so additional_drop_params that name reasoning_effort do not remove it
+        # there.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_nested_drops()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(reasoning_effort="none", additional_drop_params=["reasoning_effort"]), gpt5)
+        self.assertEqual(call["reasoning_effort"], "none")
+        for drops in (["reasoning"], ["reasoning.effort"]):
+            with self.subTest(additional_drop_params=drops), self.assertNoLogs(LOGGER, "WARNING"):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", additional_drop_params=drops,
+                                                  reasoning={"effort": "none", "summary": "auto"}), gpt5)
+            self.assertEqual(call["reasoning"], {"effort": "none", "summary": "auto"})
+        # The reasoning object's effort is the one that LiteLLM sends, not reasoning_effort beside it; without an
+        # effort in the object, the model reasons at its default effort.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="none",
+                                              reasoning={"effort": "high"}, additional_drop_params=["reasoning_effort"]),
+                                  gpt5)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"effort": "high"}, "none"))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="none",
+                                              reasoning={"summary": "auto"}), gpt5)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"summary": "auto"}, "none"))
+        # Without the object, LiteLLM sends reasoning_effort in its place: gpt-5 gets its weakest level, also when
+        # additional_drop_params name reasoning_effort.
+        for drops in (None, ["reasoning_effort"]):
+            with self.subTest(additional_drop_params=drops), self.assertLogs(LOGGER, "WARNING") as logs:
+                request = self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="none")
+                if drops is not None:
+                    request["additional_drop_params"] = drops
+                self.assertEqual(self.responses(request, gpt5)["reasoning_effort"], "minimal")
+            self.assertIn("sent reasoning_effort none as minimal", logs.output[0])
+
+    def test_on_the_responses_api_the_effort_is_the_one_left_after_additional_drop_params(self):
+        # Fourth review of #729: LiteLLM's Responses API removes what a call's additional_drop_params name before its
+        # mapper judges the call: the whole reasoning object, or its effort by the path reasoning.effort.
+        self.with_gpt5_rule(takes_none=("gpt-5.5",))
+        self.with_responses_api()
+        removed = self.with_nested_drops()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        reasoning = {"effort": "none", "summary": "auto"}
+        for drops in (["reasoning"], ["reasoning.effort"]):
+            with self.subTest(additional_drop_params=drops):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning,
+                                                      temperature=0, additional_drop_params=drops), gpt55)
+                self.assertNotIn("temperature", call)
+                self.assertEqual(call["reasoning"], reasoning)
+                self.assertIn("removed temperature from", logs.output[0])
+        self.assertIn("reasoning.effort", removed)
+        for drops in (None, ["reasoning.summary"], ["temperature"]):
+            with self.subTest(additional_drop_params=drops), self.assertNoLogs(LOGGER, "WARNING"):
+                request = self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning, temperature=0)
+                if drops is not None:
+                    request["additional_drop_params"] = drops
+                self.assertEqual(self.responses(request, gpt55)["temperature"], 0)
+        # Also for a model that refuses it: gpt-5 takes no effort of none.
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0,
+                                              additional_drop_params=["temperature"]), gpt5)
+        self.assertEqual(call["temperature"], 0)
+
+    def test_the_responses_api_keeps_or_removes_the_reasoning_that_litellm_sends_as_one(self):
+        # Fourth review of #729: LiteLLM's Responses API sends the call's reasoning object, else its reasoning_effort,
+        # which a deployment can set as a default. Removing a summary-only object of a call to gpt-4o and keeping an
+        # allowed default reasoning_effort had LiteLLM send that effort, and its mapper refused it with 400. The guard
+        # keeps or removes both, by the allowance of reasoning, the parameter that LiteLLM sends.
+        self.with_supported_params(reasoning=("gpt-5",))
+        self.with_responses_api()
+        nano = self.model_deployment("gpt-5.4-nano", "openai/gpt-4o")
+        azure = self.model_deployment("gpt-4.1", "azure/gpt-4.1")
+        summary = {"reasoning": {"summary": "auto"}, "reasoning_effort": "low"}
+        for allowed in (["reasoning_effort"], []):
+            with self.subTest(allowed=allowed), self.assertLogs(LOGGER, "WARNING") as logs:
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", allowed_openai_params=allowed,
+                                                  **summary), nano)
+                self.assertFalse({"reasoning", "reasoning_effort"} & set(call))
+                self.assertIn("removed reasoning_effort, reasoning from", logs.output[0])
+        # The call allows reasoning, which LiteLLM sends as the object, and its mapper takes the object: both stay.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                              allowed_openai_params=["reasoning"], **summary), nano)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"summary": "auto"}, "low"))
+        # A default reasoning_effort that Azure's mapper takes, which LiteLLM sends as reasoning, stays when the call
+        # allows reasoning, and goes when it allows only reasoning_effort.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="low",
+                                              allowed_openai_params=["reasoning"]), azure)
+        self.assertEqual(call["reasoning_effort"], "low")
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="low",
+                                              allowed_openai_params=["reasoning_effort"]), azure)
+        self.assertNotIn("reasoning_effort", call)
+        # On Chat Completions, each parameter keeps its own allowance.
+        call = self.called(self.routed(reasoning_effort="low", allowed_openai_params=["reasoning_effort"]), azure)
+        self.assertEqual(call["reasoning_effort"], "low")
+
+    def test_a_messages_api_call_that_litellm_sends_through_another_api_is_left_to_that_call(self):
+        # Fourth review of #729: LiteLLM sends a Messages API call to an OpenAI or Azure OpenAI deployment through the
+        # Responses API or Chat Completions, and calls the deployment hook again for that call. Judged by the rules of
+        # Chat Completions, a call to gpt-5.5 lost temperature 0, which the Responses API took with the deployment's
+        # reasoning object of effort none.
+        self.with_gpt5_rules()
+        self.with_supported_params(reasoning=("gpt-5",), no_sampling=("gpt-5",))
+        self.with_provider_resolution()
+        asked = self.with_messages_api()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        gpt5["litellm_params"]["reasoning"] = {"effort": "none"}
+        azure = self.model_deployment("gpt-5", "azure/gpt-5")
+        request = {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "temperature": 0, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "hi"}]}
+        for target in (gpt5, azure):
+            for call_type in ("anthropic_messages", "aanthropic_messages", CallType("anthropic_messages")):
+                with self.subTest(model=target["litellm_params"]["model"], call_type=call_type):
+                    with self.assertNoLogs(LOGGER, "WARNING"):
+                        call = self.called(request, target, call_type)
+                    self.assertEqual(call["temperature"], 0)
+        self.assertIn(("openai/gpt-5", None, None), asked)
+        # A call that LiteLLM sends through the Messages API itself keeps its sampling parameters too (fifth review of
+        # #729): LiteLLM's formatter of that API sends them as they are, and there is no other call to judge them. So
+        # does one when the guard cannot tell, which LiteLLM sends through another API with its own call.
+        self.with_messages_api(native=("anthropic", "openai"))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, gpt5, "anthropic_messages")["temperature"], 0)
+        self.set_module_attribute(MESSAGES_DISPATCH, "messages_target", None)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, gpt5, "anthropic_messages")["temperature"], 0)
+        # As such a call, it loses the reasoning of a model that does not reason; a call through another API would be
+        # judged again.
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning_effort",
+                             self.called({**request, "reasoning_effort": "low"}, nano, "anthropic_messages"))
+        # A provider that signs in on the lookup of its provider is not asked about.
+        asked = self.with_messages_api()
+        copilot = self.model_deployment("gpt-5", "github_copilot/gpt-5")
+        self.called(request, copilot, "anthropic_messages")
+        self.assertEqual(asked, [])
+        # The call types of other APIs are not Messages API calls.
+        self.with_messages_api()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called(request, gpt5, "acompletion"))
+        # The call that LiteLLM sends through another API judges a model that does not reason too: an effort for gpt-4o
+        # is left to it.
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({**request, "reasoning_effort": "low"}, nano,
+                                         "anthropic_messages")["reasoning_effort"], "low")
+
+    def test_a_messages_api_call_to_a_deployment_that_serves_that_api_keeps_its_sampling(self):
+        # Fifth review of #729: a compatible backend that serves /v1/messages under openai/gpt-5 gets a Messages API
+        # call as it is (model_info.supported_endpoints): LiteLLM's formatter of that API takes temperature 0, which
+        # the guard removed by the rules of Chat Completions. A model that does not reason still loses its effort.
+        self.with_litellms_rules()
+        native = self.model_deployment("gpt-5", "openai/gpt-5")
+        native["model_info"]["supported_endpoints"] = ["/v1/messages", "/v1/chat/completions"]
+        request = {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "temperature": 0, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "hi"}]}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called(request, native, "anthropic_messages")["temperature"], 0)
+        # Chat Completions to the same deployment still follow their rules.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called(request, native, "acompletion"))
+        nano = self.model_deployment("gpt-4o", "openai/gpt-4o")
+        nano["model_info"]["supported_endpoints"] = ["/v1/messages"]
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called({**request, "reasoning_effort": "low"}, nano, "anthropic_messages")
+        self.assertEqual((call["temperature"], "reasoning_effort" in call), (0, False))
+        self.assertIn("removed reasoning_effort from a request for gpt-4o, which does not reason.", logs.output[0])
+
+    def test_a_chat_completions_call_goes_to_its_base_url_over_its_api_base(self):
+        # Fifth review of #729: LiteLLM's Chat Completions take a call's base_url over its api_base as the endpoint,
+        # by which LiteLLM resolves an azure_ai deployment. With an Azure OpenAI endpoint as base_url only,
+        # azure_ai/gpt-4o backed by azure/gpt-5 kept temperature 0, which LiteLLM then refused with 400; the other way
+        # round, a temperature that LiteLLM takes went.
+        self.with_litellms_rules()
+        asked = self.with_provider_resolution()
+        endpoint = "https://synthetic.openai.azure.com"
+        gpt5 = self.model_deployment("foundry", "azure_ai/gpt-4o", base_model="azure/gpt-5")
+        gpt4o = self.model_deployment("foundry", "azure_ai/gpt-5", base_model="azure/gpt-4o")
+        for target in (gpt5, gpt4o):
+            target["litellm_params"].update(base_url=endpoint, api_base="https://synthetic.services.ai.azure.com/models")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt5))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+        self.assertIn(("azure_ai/gpt-4o", None, endpoint), asked)
+        # LiteLLM's Responses API reads api_base only: there, Foundry's endpoint keeps Foundry's rules.
+        del asked[:]
+        self.responses({"temperature": 0}, gpt4o)
+        self.assertNotIn(endpoint, [api_base for _, _, api_base in asked])
+
+    def test_the_responses_api_judges_the_reasoning_of_a_model_by_the_name_that_its_mapper_reads(self):
+        # Fifth review of #729: Chat Completions do not know openai/team/gpt-4o and take reasoning_effort for it, while
+        # LiteLLM's mapper of the Responses API judges gpt-4o, which does not reason, and refused reasoning low with
+        # 400. A model of the series that does not take a level keeps its reasoning: the guard asks the mapper at a
+        # level that each model that reasons takes, and sends the model a level that it takes (#412).
+        self.with_litellms_rules()
+        team = self.model_deployment("team", "openai/team/gpt-4o")
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses({"reasoning": {"effort": "low"}}, team)
+        self.assertNotIn("reasoning", call)
+        self.assertIn("removed reasoning from a request for openai/team/gpt-4o, which does not reason.", logs.output[0])
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"reasoning_effort": "low"}, team)["reasoning_effort"], "low")
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        self.assertEqual(self.module.strip_refused_reasoning({"reasoning": {"effort": "none"}}, gpt5, True), [])
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses({"reasoning": {"effort": "none"}}, gpt5)
+        self.assertEqual(call["reasoning"], {"effort": "minimal"})
+        self.assertEqual(len(logs.output), 1)
+        # A reasoning that the call's additional_drop_params remove is LiteLLM's to remove.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses({"reasoning": {"effort": "low"}, "additional_drop_params": ["reasoning"]}, team)
+        self.assertEqual(call["reasoning"], {"effort": "low"})
+
+    def with_responses_websocket(self, merge="fill"):
+        """LiteLLM 1.110.1's native Responses WebSocket, where the deployment's defaults of a connection are concerned:
+        the call type of the connection (CallTypes.aresponses_websocket); its opening (_aresponses_websocket), which
+        builds the defaults from the call's arguments without the model and api_base, which it takes as its own
+        (_build_responses_websocket_request_defaults: the deployment's Responses API parameters, with its
+        reasoning_effort as a reasoning object when it has none, without what its additional_drop_params name, and its
+        extra_body to override a frame), and hands them to its handler; and its filling of them into a turn's
+        response.create frame (ResponsesWebSocketStreaming._with_request_defaults), where the frame sets none (merge
+        "fill"; "none" fills none in, "override" fills them in over the frame's own). Installs the guard's wrapper of
+        the defaults. The arguments of each connection that the handler got."""
+        opened = []
+        sent = ("reasoning", "temperature", "top_p", "max_output_tokens", "text", "tools", "tool_choice", "include")
+
+        class RequestDefaults:
+            def __init__(self, fill_missing, overrides):
+                self.fill_missing, self.overrides = fill_missing, overrides
+
+            def merged_into(self, request):
+                if merge == "none":
+                    return {**request, **self.overrides}
+                if merge == "override":
+                    return {**request, **self.fill_missing, **self.overrides}
+                return {**self.fill_missing, **request, **self.overrides}
+
+        def build_defaults(kwargs):
+            effort = kwargs.get("reasoning_effort") if kwargs.get("reasoning") is None else None
+            reasoning = (dict(effort) if isinstance(effort, dict) else {"effort": effort}) if effort is not None else None
+            candidate = {**kwargs, **({"reasoning": reasoning} if reasoning is not None else {})}
+            drops = candidate.get("additional_drop_params") or ()
+            return RequestDefaults({name: candidate[name] for name in sent
+                                    if candidate.get(name) is not None and name not in drops},
+                                   dict(kwargs.get("extra_body") or {}))
+
+        async def async_responses_websocket(**kwargs):
+            opened.append(kwargs)
+
+        async def open_connection(model, websocket, api_base=None, api_key=None, timeout=None, **kwargs):
+            main = sys.modules[RESPONSES_API]
+            deployment_kwargs = {name: value for name, value in kwargs.items()
+                                 if name not in ("input", "previous_response_id")}
+            return await main.base_llm_http_handler.async_responses_websocket(
+                model=model, websocket=websocket, api_base=api_base,
+                request_defaults=main._build_responses_websocket_request_defaults(deployment_kwargs))
+
+        async def decorated(*args, **kwargs):
+            return await open_connection(*args, **kwargs)
+
+        decorated.__wrapped__ = open_connection
+
+        class ResponsesWebSocketStreaming:
+            def __init__(self, request_defaults=None):
+                self.request_defaults = request_defaults
+
+            def _with_request_defaults(self, msg_obj):
+                if self.request_defaults is None:
+                    return msg_obj
+                nested = msg_obj.get("response")
+                if isinstance(nested, dict):
+                    return {**msg_obj, "response": self.request_defaults.merged_into(nested)}
+                return {**self.request_defaults.merged_into(msg_obj), "type": msg_obj["type"]}
+
+        self.set_module_attribute(RESPONSES_API, "_build_responses_websocket_request_defaults", build_defaults)
+        self.set_module_attribute(RESPONSES_API, "base_llm_http_handler",
+                                  types.SimpleNamespace(async_responses_websocket=async_responses_websocket))
+        self.set_module_attribute(RESPONSES_API, "_aresponses_websocket", decorated)
+        self.set_module_attribute(RESPONSES_STREAMING, "ResponsesWebSocketStreaming", ResponsesWebSocketStreaming)
+        self.set_module_attribute(CALL_TYPES, "CallTypes",
+                                  types.SimpleNamespace(aresponses_websocket=CallType("_aresponses_websocket")))
+        self.assertTrue(self.module.install_websocket_turns())
+        return opened
+
+    def opened_websocket(self, deployment, opened, **request):
+        """A connection to the deployment's native Responses WebSocket, opened as LiteLLM 1.110.1's router opens one:
+        with the deployment's litellm_params and model_info as the call's arguments, the request's over them, and the
+        metadata with the model name, the deployment hook and then the call, in one task. The arguments that the hook
+        left, and the defaults that LiteLLM handed its handler."""
+        params = reasoning_override(deployment["litellm_params"], request)
+        kwargs = {**params, **request, "model": params["model"], "model_info": dict(deployment.get("model_info") or {}),
+                  "litellm_metadata": {"model_group": deployment["model_name"], "deployment": params["model"]}}
+
+        async def opening():
+            kept = await self.guard.async_pre_call_deployment_hook(kwargs, CallType("_aresponses_websocket"))
+            await sys.modules[RESPONSES_API]._aresponses_websocket.__wrapped__(websocket=None, **kept)
+            return kept
+
+        before = len(opened)
+        kept = asyncio.run(opening())
+        return kept, opened[before]["request_defaults"]
+
+    @staticmethod
+    def websocket_turn(defaults, frame):
+        """A turn's frame with the connection's defaults, as LiteLLM 1.110.1 fills them in."""
+        streaming = sys.modules[RESPONSES_STREAMING].ResponsesWebSocketStreaming
+        return streaming._with_request_defaults(types.SimpleNamespace(request_defaults=defaults), copy.deepcopy(frame))
+
+    def test_a_responses_websocket_keeps_the_deployments_defaults_and_each_turn_is_judged(self):
+        # Fifth review of #729: LiteLLM calls the deployment hook once, when a connection to a provider's native
+        # Responses WebSocket opens, with the deployment's defaults, fills those into each turn's response.create frame
+        # where the frame sets none, and sends the frame without its mapper. Judged as a Chat Completions call,
+        # gpt-5.5 with a reasoning object of effort none lost its temperature 0 there, and each turn without its own
+        # got the backend's default.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"].update(reasoning={"effort": "none"}, temperature=0)
+        create = {"type": "response.create", "input": "hi"}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            kept, defaults = self.opened_websocket(gpt55, opened)
+            first = self.websocket_turn(defaults, create)
+            explicit = self.websocket_turn(defaults, {**create, "temperature": 0.5})
+        self.assertEqual((kept["temperature"], kept["reasoning"]), (0, {"effort": "none"}))
+        self.assertEqual(first, {**create, "reasoning": {"effort": "none"}, "temperature": 0})
+        self.assertEqual(explicit["temperature"], 0.5)
+        # A turn that reasons loses the deployment's temperature, which the model refuses while it reasons, also in
+        # the nested form, whose other fields stay.
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            high = self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high"}})
+            nested = self.websocket_turn(defaults, {"type": "response.create", "response": {
+                "input": "hi", "reasoning": {"effort": "high", "summary": "auto"}}})
+        self.assertEqual(high, {**create, "reasoning": {"effort": "high"}})
+        self.assertEqual(nested, {"type": "response.create", "response": {
+            "input": "hi", "reasoning": {"effort": "high", "summary": "auto"}}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed temperature from a turn of a Responses WebSocket for gpt-5.5, which LiteLLM's mapper of "
+                      "the Responses API refuses while the model reasons.", logs.output[0])
+        # The deployment's reasoning_effort is the turn's reasoning object, as LiteLLM fills it in.
+        default = copy.deepcopy(gpt55)
+        default["litellm_params"].pop("reasoning")
+        default["litellm_params"]["reasoning_effort"] = "high"
+        _, defaults = self.opened_websocket(default, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, create), {**create, "reasoning": {"effort": "high"}})
+        # A model that does not reason loses the reasoning of a turn, and keeps its sampling.
+        _, nano = self.opened_websocket(self.model_deployment("gpt-4o", "openai/gpt-4o"), opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            turn = self.websocket_turn(nano, {**create, "reasoning": {"effort": "low"}, "temperature": 0})
+        self.assertEqual(turn, {**create, "temperature": 0})
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for gpt-4o, which does not reason.",
+                      logs.output[0])
+
+    def test_a_responses_websocket_turn_keeps_the_reasoning_that_the_deployment_declares(self):
+        # Sixth review of #729: an OpenAI-compatible backend under openai/team/gpt-4o that declares and takes low and
+        # high lost the reasoning of every turn of its native Responses WebSocket: LiteLLM's mapper of the Responses
+        # API judges gpt-4o, which does not reason, but LiteLLM sends a turn without that mapper. A turn now keeps
+        # the reasoning that the declared levels take; the mapper still judges a Responses API call over HTTP.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        team = self.model_deployment("team", "openai/team/gpt-4o")
+        team["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        create = {"type": "response.create", "input": "hi"}
+        _, defaults = self.opened_websocket(team, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}})
+        self.assertEqual(turn, {**create, "reasoning": {"effort": "low"}})
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, team))
+        # Without the declaration, a turn loses it, as the mapper judges a model that does not reason.
+        _, defaults = self.opened_websocket(self.model_deployment("team", "openai/team/gpt-4o"), opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+        # Seventh review of #729: so does a deployment whose model_info says that its model reasons without listing
+        # levels, on each turn of its connection, also a nested one; a call over HTTP loses it, as LiteLLM's mapper
+        # refuses it with 400 there also then.
+        reasons = self.model_deployment("team", "openai/team/gpt-4o")
+        reasons["model_info"]["supports_reasoning"] = True
+        _, defaults = self.opened_websocket(reasons, opened)
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}),
+                             {**create, "reasoning": {"effort": "low"}})
+            self.assertEqual(self.websocket_turn(defaults, nested), nested)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, reasons))
+        # Not where it says that the model does not reason, or says it otherwise than with true.
+        for value in (False, "true"):
+            refused = self.model_deployment("team", "openai/team/gpt-4o")
+            refused["model_info"]["supports_reasoning"] = value
+            _, defaults = self.opened_websocket(refused, opened)
+            with self.subTest(value=value), self.assertLogs(LOGGER, "WARNING"):
+                self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+
+    def test_a_responses_websocket_turn_is_judged_by_the_declared_levels_over_supports_reasoning(self):
+        # Eighth review of #729: a model can reason and take no effort that a call selects: supports_reasoning: true
+        # with reasoning_effort_levels: []. A turn of its native Responses WebSocket with reasoning.effort low kept its
+        # reasoning, as the guard took the model_info's word before it read the empty list, and the backend refused the
+        # effort. The word now counts only where the deployment declares no levels, on a turn and on a nested one.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        # Without LiteLLM's reader of the declaration, the guard reads none.
+        self.assertIs(self.module.declares_levels(unlisted), False)
+        self.with_litellms_rules()
+        self.assertIs(self.module.declares_levels(unlisted), True)
+        opened = self.with_responses_websocket()
+        create = {"type": "response.create", "input": "hi"}
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, nested), {**nested, "response": {"input": "hi"}})
+        self.assertEqual(len(logs.output), 2)
+        # Here the guard first sends a level that the deployment takes, and with none declared the effort goes
+        # (send_taken_effort). The rule of the declared levels judges the reasoning that is left, and the reasoning of a
+        # turn without that step.
+        self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for team, which takes no "
+                      "reasoning effort.", logs.output[0])
+        # A summary goes too there: the word does not count beside a declaration, and the mapper judges gpt-4o.
+        summarized = {**create, "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), create)
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for team, which does not reason.",
+                      logs.output[1])
+        # Levels that take the effort keep it, as without the word.
+        listed = copy.deepcopy(unlisted)
+        listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}),
+                             {**create, "reasoning": {"effort": "low"}})
+            self.assertEqual(self.websocket_turn(defaults, nested), nested)
+        # A declaration that LiteLLM does not read as one, such as a single level, is none: the word counts.
+        unread = copy.deepcopy(unlisted)
+        unread["model_info"]["reasoning_effort_levels"] = "low"
+        self.assertIs(self.module.declares_levels(unread), False)
+        _, defaults = self.opened_websocket(unread, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, nested), nested)
+        # The rule itself, for a turn.
+        self.assertEqual([self.module.strip_refused_reasoning({"reasoning": {"effort": "low"}}, target, True, False)
+                          for target in (unlisted, listed, unread)], [["reasoning"], [], []])
+        # Over HTTP, as before: LiteLLM's mapper refuses the reasoning with 400.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, unlisted))
+
+    def test_a_responses_websocket_turn_loses_its_effort_where_the_deployment_declares_no_level(self):
+        # Follow-up of #729's eighth review: the rule for a model that does not reason keeps the reasoning of a model
+        # that reasons by the price table, such as gpt-5, also where the deployment declares reasoning_effort_levels:
+        # []; and with LiteLLM's drop_params, LiteLLM drops the effort of the rule's own probe for that declaration,
+        # so the rule kept a turn's reasoning for openai/team/gpt-4o too. Here a turn first gets a level that the
+        # deployment takes (send_taken_effort), so such a deployment loses the effort, flat or nested, and keeps the
+        # rest of the reasoning object where the model reasons; the probe goes to the mapper without the empty
+        # declaration.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        create = {"type": "response.create", "input": "hi"}
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        _, defaults = self.opened_websocket(empty, opened)
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        summarized = {**create, "reasoning": {"effort": "low", "summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+            self.assertEqual(self.websocket_turn(defaults, nested), {**nested, "response": {"input": "hi"}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed reasoning.effort low from a turn of a Responses WebSocket for gpt-5, which takes no "
+                      "reasoning effort.", logs.output[0])
+        # With LiteLLM's drop_params, also for a model that the mapper judges as one that does not reason, whose summary
+        # goes too, as without drop_params.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        missing = object()
+        previous = getattr(self.module.litellm, "drop_params", missing)
+        self.module.litellm.drop_params = True
+        self.addCleanup(lambda: delattr(self.module.litellm, "drop_params") if previous is missing
+                        else setattr(self.module.litellm, "drop_params", previous))
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, summarized), create)
+        self.assertIn("removed reasoning from a turn of a Responses WebSocket for team, which does not reason.",
+                      logs.output[-1])
+        # LiteLLM drops the effort of the rule's probe for that declaration, and the rule kept the reasoning: the probe
+        # now goes to the mapper without the empty declaration, which stays the deployment's. gpt-5's probe still finds
+        # a model that reasons.
+        self.assertIs(self.module.mapper_refuses_any_reasoning({}, unlisted), True)
+        self.assertEqual(self.module.strip_refused_reasoning({"reasoning": {"summary": "auto"}}, unlisted, True, False),
+                         ["reasoning"])
+        self.assertEqual(unlisted["model_info"]["reasoning_effort_levels"], [])
+        self.assertIs(self.module.mapper_refuses_any_reasoning({}, empty), False)
+        # Over HTTP, the guard removes that reasoning too, as without drop_params: LiteLLM's mapper drops only reasoning
+        # that asks for an effort, and sent the summary.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"summary": "auto"}}, unlisted))
+        self.module.litellm.drop_params = False
+        # A deployment that allows reasoning keeps the rest of a turn's, but not an effort that it does not take, as
+        # over HTTP.
+        allowed = copy.deepcopy(empty)
+        allowed["litellm_params"]["allowed_openai_params"] = ["reasoning"]
+        _, defaults = self.opened_websocket(allowed, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+        # Where the rule for a model that does not reason removes a turn's reasoning, as for openai/team/gpt-4o above,
+        # an allowance brings the rest of the object back, without the effort that the deployment does not take.
+        allowed_unlisted = copy.deepcopy(unlisted)
+        allowed_unlisted["litellm_params"]["allowed_openai_params"] = ["reasoning"]
+        _, defaults = self.opened_websocket(allowed_unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, summarized), {**create, "reasoning": {"summary": "auto"}})
+        self.assertFalse(any("which does not reason" in line for line in logs.output))
+        # Without a declaration, or with levels that take it, the turn keeps its effort.
+        for info in ({}, {"reasoning_effort_levels": ["low", "high"]}):
+            listed = self.model_deployment("gpt-5", "openai/gpt-5")
+            listed["model_info"].update(info)
+            _, defaults = self.opened_websocket(listed, opened)
+            with self.subTest(info=info), self.assertNoLogs(LOGGER, "WARNING"):
+                self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "low"}}),
+                                 {**create, "reasoning": {"effort": "low"}})
+        # Over HTTP too, as the guard sends each deployment a level that it takes, here none.
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.responses({"reasoning": {"effort": "low", "summary": "auto"}}, empty)["reasoning"],
+                             {"summary": "auto"})
+
+    def test_a_chat_completions_call_is_judged_by_the_model_that_the_alias_map_names(self):
+        # Seventh review of #729: LiteLLM's Chat Completions rename the model by litellm.model_alias_map
+        # (litellm_settings), before a deployment_id takes its place (litellm.completion). With azure/gpt-4o renamed to
+        # azure/gpt-5.5, the guard judged gpt-4o: it removed reasoning_effort none, and the target then refused
+        # temperature 0, which it takes with reasoning off. The call still goes to the deployment that the router
+        # picked, and the Responses API does not rename the model.
+        self.with_litellms_rules()
+        # Azure's rule, as LiteLLM's price table marks gpt-5.5 there, takes none for it.
+        self.with_azure_gpt5_rule(none_effort=("gpt-5.5",))
+        missing = object()
+        previous = getattr(self.module.litellm, "model_alias_map", missing)
+        self.module.litellm.model_alias_map = {"azure/gpt-4o": "azure/gpt-5.5"}
+        self.addCleanup(lambda: delattr(self.module.litellm, "model_alias_map") if previous is missing
+                        else setattr(self.module.litellm, "model_alias_map", previous))
+        renamed = self.model_deployment("azure", "azure/gpt-4o")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called({"reasoning_effort": "none", "temperature": 0}, renamed)
+        self.assertEqual((call["model"], call["reasoning_effort"], call["temperature"]), ("azure/gpt-4o", "none", 0))
+        self.assertEqual(self.module.called_deployment({"model": "azure/gpt-4o"}, chat=True)["litellm_params"]["model"],
+                         "azure/gpt-5.5")
+        # A deployment_id goes over the renamed model, as LiteLLM takes it after the rename.
+        named = copy.deepcopy(renamed)
+        named["litellm_params"]["deployment_id"] = "gpt-4o"
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning_effort", self.called({"reasoning_effort": "none"}, named))
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "low"}}, renamed))
+        # A name that the map does not have, or an entry that is not a name, stays.
+        self.module.litellm.model_alias_map = {"azure/gpt-4o": None}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning_effort", self.called({"reasoning_effort": "none"}, renamed))
+
+    def test_an_azure_chat_completions_call_is_judged_by_its_deployment_id(self):
+        # Sixth review of #729: LiteLLM's Chat Completions take a call's deployment_id over its model, with the azure
+        # provider (litellm.completion). With model azure/gpt-4o and deployment_id gpt-5, the guard judged gpt-4o:
+        # it kept temperature 0, which LiteLLM then refused for gpt-5 with 400; the other way round, a temperature that
+        # LiteLLM takes went. The Responses API reads the model.
+        self.with_litellms_rules()
+        gpt5 = self.model_deployment("azure", "azure/gpt-4o")
+        gpt5["litellm_params"]["deployment_id"] = "gpt-5"
+        gpt4o = self.model_deployment("azure", "azure/gpt-5")
+        gpt4o["litellm_params"]["deployment_id"] = "gpt-4o"
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt5))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+            self.assertEqual(self.called({"reasoning_effort": "low"}, gpt5)["reasoning_effort"], "low")
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.responses({"temperature": 0}, gpt4o))
+        # A deployment_id names the model on Azure, also for a deployment of another provider.
+        deployment = self.module.called_deployment(
+            {"model": "openai/gpt-4o", "deployment_id": "gpt-5", "base_model": "azure/gpt-5.1"}, chat=True)
+        self.assertEqual(deployment["litellm_params"],
+                         {"model": "gpt-5", "custom_llm_provider": "azure", "base_model": "azure/gpt-5.1"})
+        self.assertEqual(self.module.called_deployment({"model": "azure/gpt-4o", "deployment_id": "gpt-5"})
+                         ["litellm_params"], {"model": "azure/gpt-4o"})
+        # An empty one too, as LiteLLM takes any that is set: it calls a model that it does not know, and sends
+        # temperature to it.
+        unnamed = self.model_deployment("azure", "azure/gpt-5")
+        unnamed["litellm_params"]["deployment_id"] = ""
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, unnamed)["temperature"], 0)
+
+    def test_a_chat_completions_call_with_the_azure_flag_is_judged_on_azure(self):
+        # Sixth review of #729: LiteLLM's Chat Completions call a deployment with the azure flag through Azure
+        # (litellm.completion), whose rules judge the call's base_model: gpt-4o backed by azure/gpt-5 refuses
+        # temperature 0 there. Without the flag, LiteLLM calls OpenAI's gpt-4o, which takes it; and the Responses API
+        # does not read the flag.
+        self.with_litellms_rules()
+        flagged = self.model_deployment("azure", "gpt-4o", base_model="azure/gpt-5")
+        flagged["litellm_params"]["azure"] = True
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, flagged))
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, self.model_deployment(
+                "azure", "gpt-4o", base_model="azure/gpt-5"))["temperature"], 0)
+            self.assertEqual(self.responses({"temperature": 0}, flagged)["temperature"], 0)
+        self.assertEqual(self.module.called_deployment({"model": "openai/gpt-4o", "azure": True}, chat=True)
+                         ["litellm_params"], {"model": "openai/gpt-4o", "custom_llm_provider": "azure"})
+        self.assertEqual(self.module.called_deployment({"model": "gpt-4o", "azure": "true"}, chat=True)
+                         ["litellm_params"], {"model": "gpt-4o"})
+        # The Responses API judges the call by the provider of its model: OpenAI's mapper refuses the reasoning of
+        # gpt-4o, also when the call allows it, which Azure's takes.
+        flagged4o = self.model_deployment("azure", "openai/gpt-4o")
+        flagged4o["litellm_params"]["azure"] = True
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("reasoning", self.responses(
+                {"reasoning": {"effort": "low"}, "allowed_openai_params": ["reasoning"]}, flagged4o))
+
+    def test_a_call_is_judged_by_the_endpoint_of_the_stored_credential_that_it_names(self):
+        # Eighth review of #729: after the deployment hook, LiteLLM fills in the values of the stored credential that a
+        # call names (litellm_credential_name) where the call sets none (with_named_credential). With an Azure OpenAI
+        # endpoint from such a credential, LiteLLM calls azure_ai/gpt-4o through Azure, whose rules judge the
+        # base_model azure/gpt-5: the guard judged Foundry's gpt-4o, kept temperature 0, and LiteLLM refused it. With the
+        # names the other way round, the guard removed a temperature that LiteLLM sends.
+        azure_openai, foundry = "https://example.openai.azure.com", "https://example.services.ai.azure.com/models"
+        self.with_litellms_rules()
+        asked = self.with_stored_credentials(azure={"api_base": azure_openai, "api_key": "synthetic-key"})
+        gpt5 = self.model_deployment("foundry", "azure_ai/gpt-4o", base_model="azure/gpt-5")
+        gpt4o = self.model_deployment("foundry", "azure_ai/gpt-5", base_model="azure/gpt-4o")
+        for target in (gpt5, gpt4o):
+            target["litellm_params"]["litellm_credential_name"] = "azure"
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.called({"temperature": 0}, gpt5)
+        self.assertNotIn("temperature", call)
+        # The call goes on without the credential's values: LiteLLM fills them in itself.
+        self.assertNotIn("api_base", call)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, gpt4o)["temperature"], 0)
+        # The request's and the deployment's own settings come first: here Foundry's model inference endpoint, where
+        # OpenAI's rules judge gpt-5, as the deployment's api_base or the request's, or as a base_url on Chat
+        # Completions.
+        own = copy.deepcopy(gpt4o)
+        own["litellm_params"]["api_base"] = foundry
+        for target, request in ((own, {}), (gpt4o, {"api_base": foundry}), (gpt4o, {"base_url": foundry})):
+            with self.subTest(request=request), self.assertLogs(LOGGER, "WARNING"):
+                self.assertNotIn("temperature", self.called({"temperature": 0, **request}, target))
+        # On every API, the Responses API and the native Responses WebSocket too.
+        self.assertEqual(self.module.called_deployment({"model": "azure_ai/gpt-5", "litellm_credential_name": "azure",
+                                                        "api_key": "own"})["litellm_params"],
+                         {"model": "azure_ai/gpt-5", "api_base": azure_openai})
+        # A credential that LiteLLM does not have gives none, and the guard does not ask LiteLLM to fill it in, which
+        # would log LiteLLM's warning again for the call.
+        unknown = copy.deepcopy(gpt5)
+        unknown["litellm_params"]["litellm_credential_name"] = "elsewhere"
+        asked.clear()
+        with self.assertNoLogs(LOGGER, "WARNING"), self.assertNoLogs(LITELLM_LOGGER, "WARNING"):
+            self.assertEqual(self.called({"temperature": 0}, unknown)["temperature"], 0)
+        self.assertEqual(asked, [])
+        # Without LiteLLM's function that fills them in, the guard judges the call as it is.
+        self.set_module_attribute(CATALOG, "with_named_credential", None)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertNotIn("temperature", self.called({"temperature": 0}, gpt4o))
+
+    def test_a_responses_websocket_turn_has_its_sampling_judged_beside_the_reasoning_that_it_sends(self):
+        # Review 6263346919 of #729: gpt-5.1 that declares reasoning_effort_levels: [] and allows reasoning, with a
+        # default temperature of 0. #729 judged a turn's sampling before the allowance put high back, and the provider
+        # got high beside temperature 0. Here such a deployment gets no effort, also where it allows reasoning, as on a
+        # call over HTTP (send_taken_effort), so temperature 0 stays beside gpt-5.1's default effort of none, flat or
+        # nested, also with drop_params for the process. A level that the deployment declares and the price table does
+        # not mark, as xhigh for gpt-5.1, is judged as the turn sends it: LiteLLM's mapper takes it by the declaration.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        allowed = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        allowed["model_info"]["reasoning_effort_levels"] = []
+        allowed["litellm_params"].update(allowed_openai_params=["reasoning"], temperature=0)
+        _, defaults = self.opened_websocket(allowed, opened)
+        flat = {"type": "response.create", "input": "hi", "reasoning": {"effort": "high"}}
+        nested = {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "high"}}}
+        missing = object()
+        previous = getattr(self.module.litellm, "drop_params", missing)
+        self.addCleanup(lambda: delattr(self.module.litellm, "drop_params") if previous is missing
+                        else setattr(self.module.litellm, "drop_params", previous))
+        for drop in (False, True):
+            self.module.litellm.drop_params = drop
+            with self.subTest(drop_params=drop), self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertEqual(self.websocket_turn(defaults, flat),
+                                 {"type": "response.create", "input": "hi", "temperature": 0})
+                self.assertEqual(self.websocket_turn(defaults, nested),
+                                 {"type": "response.create", "response": {"input": "hi", "temperature": 0}})
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn("removed reasoning.effort high from a turn of a Responses WebSocket for gpt-5.1",
+                          logs.output[0])
+        self.module.litellm.drop_params = False
+        beyond = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        beyond["model_info"]["reasoning_effort_levels"] = ["low", "xhigh"]
+        beyond["litellm_params"]["temperature"] = 0
+        _, defaults = self.opened_websocket(beyond, opened)
+        xhigh = {"effort": "xhigh"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**flat, "reasoning": xhigh}), {**flat, "reasoning": xhigh})
+            self.assertEqual(self.websocket_turn(defaults, {**nested, "response": {"input": "hi", "reasoning": xhigh}}),
+                             {**nested, "response": {"input": "hi", "reasoning": xhigh}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed temperature from a turn", logs.output[0])
+        # The deployments' own declarations stay as they are.
+        self.assertEqual(allowed["model_info"]["reasoning_effort_levels"], [])
+        self.assertEqual(beyond["model_info"]["reasoning_effort_levels"], ["low", "xhigh"])
+
+    def test_a_responses_websocket_turn_is_judged_as_litellm_sends_it(self):
+        # LiteLLM sends a turn without its mapper: drop settings in a frame do not drop anything, and go on as they
+        # are. Review 6263346919 of #729: an allowance of the deployment does not keep a sampling parameter that the
+        # model refuses beside the turn's reasoning, as the provider refuses it.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["temperature"] = 0
+        _, defaults = self.opened_websocket(gpt55, opened)
+        frame = {"type": "response.create", "input": "hi", "reasoning": {"effort": "high"}, "drop_params": True,
+                 "additional_drop_params": ["reasoning"], "allowed_openai_params": ["temperature"]}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, frame),
+                             {key: value for key, value in frame.items()})
+        allowed = copy.deepcopy(gpt55)
+        allowed["litellm_params"]["allowed_openai_params"] = ["temperature"]
+        _, defaults = self.opened_websocket(allowed, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"}})
+        self.assertNotIn("temperature", turn)
+        self.assertIn("removed temperature from a turn", logs.output[0])
+        # Nor do a frame's own additional_drop_params leave its sampling to LiteLLM, which sends the turn as it is.
+        with self.assertLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"},
+                                                  "additional_drop_params": ["temperature"]})
+        self.assertNotIn("temperature", turn)
+        self.assertEqual(turn["additional_drop_params"], ["temperature"])
+        # Beside an effort of none, the model takes it.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "none"}})
+        self.assertEqual(turn["temperature"], 0)
+
+    def test_a_responses_websocket_turn_gets_a_level_that_the_deployment_takes(self):
+        # Second review of #752: a turn of a native Responses WebSocket went with the effort that it asked for: none to a
+        # deployment that does not take none, which the provider refused. Each turn, with the deployment's defaults
+        # filled in, now gets a level that the deployment takes, and keeps the rest of its reasoning object and its
+        # model.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        _, defaults = self.opened_websocket(gpt5, opened)
+        create = {"type": "response.create", "model": "gpt-5", "input": "hi"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            turn = self.websocket_turn(defaults, {**create, "reasoning": {"effort": "none", "summary": "auto"}})
+        self.assertEqual(turn, {**create, "reasoning": {"effort": "minimal", "summary": "auto"}})
+        self.assertIn("sent reasoning.effort none as minimal in a turn of a Responses WebSocket for gpt-5, which takes "
+                      "minimal, low, medium, high.", logs.output[0])
+        # Also the deployment's default, which LiteLLM fills into a turn that sets none, in either form.
+        default = copy.deepcopy(gpt5)
+        default["litellm_params"]["reasoning"] = {"effort": "none"}
+        _, defaults = self.opened_websocket(default, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, create), {**create, "reasoning": {"effort": "minimal"}})
+            nested = self.websocket_turn(defaults, {"type": "response.create", "response": {"input": "hi"}})
+        self.assertEqual(nested, {"type": "response.create", "response": {"input": "hi", "reasoning": {"effort": "minimal"}}})
+        # A level that the deployment takes stays. One that the deployment allows goes as the guard sends it.
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high"}})["reasoning"],
+                             {"effort": "high"})
+        allowed = copy.deepcopy(default)
+        allowed["litellm_params"]["allowed_openai_params"] = ["reasoning"]
+        _, defaults = self.opened_websocket(allowed, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, create)["reasoning"], {"effort": "minimal"})
+
+    def test_a_responses_websocket_turn_loses_an_effort_of_default_where_the_deployment_declares_its_levels(self):
+        # Review 6266566001 of #752: a native Responses WebSocket forwarded the literal default as an effort where the
+        # deployment declares reasoning_effort_levels: [], from a turn's own reasoning object or from a scalar default of
+        # the deployment that LiteLLM fills into that object, and the provider refuses it. Over HTTP, LiteLLM sends no
+        # effort for default to a deployment that declares its levels, also an empty list, and the model reasons at its
+        # own default: a turn now loses it there, flat or nested, also in reasoning_effort, and keeps the rest of the
+        # object. Without a declaration, LiteLLM sends default over HTTP too, and a turn keeps it.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        create = {"type": "response.create", "input": "hi"}
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        _, defaults = self.opened_websocket(empty, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "default", "summary": "auto"}}),
+                             {**create, "reasoning": {"summary": "auto"}})
+            self.assertEqual(self.websocket_turn(defaults, {"type": "response.create",
+                                                            "response": {"input": "hi", "reasoning": {"effort": "default"}}}),
+                             {"type": "response.create", "response": {"input": "hi"}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("removed reasoning.effort default from a turn of a Responses WebSocket for gpt-5, which declares its "
+                      "reasoning levels", logs.output[0])
+        # A scalar default of the deployment, which LiteLLM fills into the reasoning object of a turn without one.
+        scalar = copy.deepcopy(empty)
+        scalar["litellm_params"]["reasoning_effort"] = "default"
+        _, defaults = self.opened_websocket(scalar, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, create), create)
+        # Declared levels, and reasoning_effort beside the object.
+        declared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        _, defaults = self.opened_websocket(declared, opened)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning_effort": "default",
+                                                            "reasoning": {"effort": "default", "summary": "auto"}}),
+                             {**create, "reasoning": {"summary": "auto"}})
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("moved reasoning_effort into the reasoning object of a turn", logs.output[0])
+        self.assertIn("removed reasoning.effort default from a turn", logs.output[1])
+        # Review 6274290271 of #752: a default effort in the deployment's extra_body, which LiteLLM lays over each turn
+        # as reasoning_effort, filled the default that a turn selects, after the guard had removed it, and the model
+        # reasoned at high. The turn's own effort now wins first, also default, which then goes, flat or nested; a turn
+        # without its own effort still gets the deployment's default.
+        aliased = copy.deepcopy(declared)
+        aliased["litellm_params"]["extra_body"] = {"reasoning_effort": "high"}
+        _, defaults = self.opened_websocket(aliased, opened)
+        selected = {"effort": "default", "summary": "auto"}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": selected}),
+                             {**create, "reasoning": {"summary": "auto"}})
+            self.assertEqual(self.websocket_turn(defaults, {"type": "response.create",
+                                                            "response": {"input": "hi", "reasoning": selected}}),
+                             {"type": "response.create", "response": {"input": "hi", "reasoning": {"summary": "auto"}}})
+        self.assertFalse(any("high" in line for line in logs.output))
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"summary": "auto"}}),
+                             {**create, "reasoning": {"effort": "high", "summary": "auto"}})
+        # Without a declaration, the turn keeps it.
+        plain = self.model_deployment("gpt-5", "openai/gpt-5")
+        _, defaults = self.opened_websocket(plain, opened)
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "default"}}),
+                             {**create, "reasoning": {"effort": "default"}})
+
+    def test_a_responses_websocket_turn_sends_its_reasoning_effort_in_the_reasoning_object(self):
+        # Review 6266566001 of #752: with reasoning_effort_levels: [] and extra_body.reasoning_effort: {effort: high,
+        # summary: detailed}, the first turn and later ones sent reasoning_effort: {summary: detailed}, which the
+        # Responses API refuses as a field of its own, also without an effort: LiteLLM lays the deployment's extra_body
+        # over each turn at its top. That reasoning_effort now goes into the reasoning object, without overriding the
+        # turn's own fields, flat or nested, before the levels: a level becomes the level that the deployment takes.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        empty = self.model_deployment("gpt-5", "openai/gpt-5")
+        empty["model_info"]["reasoning_effort_levels"] = []
+        empty["litellm_params"]["extra_body"] = {"reasoning_effort": {"effort": "high", "summary": "detailed"}}
+        _, defaults = self.opened_websocket(empty, opened)
+        first = {"type": "response.create", "model": "gpt-5", "input": "hi"}
+        later = {"type": "response.create", "input": "again", "reasoning": {"effort": "low", "summary": "auto"}}
+        nested = {"type": "response.create", "response": {"input": "more"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertEqual(self.websocket_turn(defaults, first), {**first, "reasoning": {"summary": "detailed"}})
+            self.assertEqual(self.websocket_turn(defaults, later), {**later, "reasoning": {"summary": "auto"}})
+            self.assertEqual(self.websocket_turn(defaults, nested),
+                             {**nested, "response": {"input": "more", "reasoning": {"summary": "detailed"}}})
+        self.assertIn("moved reasoning_effort into the reasoning object of a turn of a Responses WebSocket for gpt-5, as "
+                      "the Responses API refuses a reasoning_effort of its own.", logs.output[0])
+        self.assertIn("removed reasoning.effort high from a turn of a Responses WebSocket for gpt-5", logs.output[1])
+        # A level: as the level that the deployment takes, where the turn's own object has none.
+        listed = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        listed["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        listed["litellm_params"]["extra_body"] = {"reasoning_effort": "xhigh"}
+        _, defaults = self.opened_websocket(listed, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first), {**first, "reasoning": {"effort": "high"}})
+            self.assertEqual(self.websocket_turn(defaults, {**first, "reasoning": {"effort": "low"}}),
+                             {**first, "reasoning": {"effort": "low"}})
+        # The deployment's own default stays as it is.
+        self.assertEqual(empty["litellm_params"]["extra_body"],
+                         {"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+        # The object goes into the reasoning object before the rule for a model that does not reason, so what a
+        # deployment that allows reasoning brings back is that object: here openai/team/gpt-4o, which declares no level
+        # and says that its model reasons, whose reasoning the rule removes.
+        unlisted = self.model_deployment("team", "openai/team/gpt-4o")
+        unlisted["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        unlisted["litellm_params"].update(allowed_openai_params=["reasoning"],
+                                          extra_body={"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+        _, defaults = self.opened_websocket(unlisted, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first), {**first, "reasoning": {"summary": "detailed"}})
+        # An empty object adds no reasoning object.
+        bare = self.model_deployment("gpt-5", "openai/gpt-5")
+        bare["litellm_params"]["extra_body"] = {"reasoning_effort": {}}
+        _, defaults = self.opened_websocket(bare, opened)
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, first), first)
+
+    def test_a_responses_websocket_turn_keeps_out_an_effort_that_the_deployment_does_not_take(self):
+        # Fourth review of #752: with reasoning_effort_levels [] and allowed_openai_params [reasoning], a turn with only
+        # reasoning {effort: high} lost the object to the empty declaration, and the guard then put the turn's object
+        # back as one that the deployment allows: the turn kept high, which a call over HTTP loses. With a summary, the
+        # object stayed without its effort. Only what the rules for a model that does not reason or for the sampling
+        # removed comes back, as the effort left it.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        declared = self.model_deployment("gpt-5", "openai/gpt-5")
+        declared["model_info"]["reasoning_effort_levels"] = []
+        declared["litellm_params"]["allowed_openai_params"] = ["reasoning", "temperature"]
+        _, defaults = self.opened_websocket(declared, opened)
+        create = {"type": "response.create", "input": "hi"}
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high"}}), create)
+            self.assertEqual(self.websocket_turn(defaults, {**create, "reasoning": {"effort": "high", "summary": "auto"}}),
+                             {**create, "reasoning": {"summary": "auto"}})
+            self.assertNotIn("reasoning", self.responses({"reasoning": {"effort": "high"}}, declared))
+            # Review 6263346919 of #729: the sampling that the model refuses beside the reasoning that the turn sends,
+            # here gpt-5's default effort, goes, also where the deployment allows it, as the provider refuses it.
+            self.assertEqual(self.websocket_turn(defaults, {**create, "temperature": 0, "reasoning": {"effort": "high"}}),
+                             create)
+
+    def test_a_responses_websocket_turn_goes_as_it_is_when_the_guard_cannot_judge_it(self):
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        gpt55 = self.model_deployment("gpt-5.5", "openai/gpt-5.5")
+        gpt55["litellm_params"]["temperature"] = 0
+        _, defaults = self.opened_websocket(gpt55, opened)
+
+        def failing(*args, **kwargs):
+            raise ValueError("synthetic: the guard fails")
+
+        self.module.strip_sampling = failing
+        with self.assertLogs(LOGGER, "ERROR") as logs:
+            turn = self.websocket_turn(defaults, {"type": "response.create", "input": "hi",
+                                                  "reasoning": {"effort": "high"}})
+        self.assertEqual(turn["temperature"], 0)
+        self.assertIn("could not judge a turn of a Responses WebSocket for gpt-5.5; it goes as it is.", logs.output[0])
+
+    def test_defaults_that_litellm_builds_without_the_hooks_record_are_litellms(self):
+        # The guard judges the turns of the connection whose opening its deployment hook saw, once.
+        self.with_litellms_rules()
+        opened = self.with_responses_websocket()
+        build = sys.modules[RESPONSES_API]._build_responses_websocket_request_defaults
+        plain = build({"temperature": 0})
+        self.assertNotIsInstance(plain, self.module.JudgedTurns)
+        _, judged = self.opened_websocket(self.model_deployment("gpt-5.5", "openai/gpt-5.5"), opened)
+        self.assertIsInstance(judged, self.module.JudgedTurns)
+        self.assertNotIsInstance(build({"temperature": 0}), self.module.JudgedTurns)
+        self.assertEqual(judged.fill_missing, {})
+
+        # Also in the task of the connection: defaults that LiteLLM builds there again are its own.
+        async def built_twice():
+            await self.guard.async_pre_call_deployment_hook({"model": "openai/gpt-4o", "model_info": {}},
+                                                            CallType("_aresponses_websocket"))
+            return build({"temperature": 0}), build({"temperature": 0})
+
+        first, again = asyncio.run(built_twice())
+        self.assertIsInstance(first, self.module.JudgedTurns)
+        self.assertNotIsInstance(again, self.module.JudgedTurns)
+
+    def test_the_build_needs_the_turns_of_a_responses_websocket_judged(self):
+        # Fifth review of #729: the build opens a connection to a native Responses WebSocket the way LiteLLM opens one,
+        # and fills its defaults into turns the way LiteLLM fills them in.
+        self.with_litellms_rules()
+        self.with_responses_websocket()
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        main = sys.modules[RESPONSES_API]
+        # Not a LiteLLM that calls the connection by another type: the hook judged it as Chat Completions.
+        self.set_module_attribute(CALL_TYPES, "CallTypes", types.SimpleNamespace(aresponses_websocket=CallType("ws")))
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        self.set_module_attribute(CALL_TYPES, "CallTypes",
+                                  types.SimpleNamespace(aresponses_websocket=CallType("_aresponses_websocket")))
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that builds the defaults by another function, which the guard does not wrap.
+        opening = main._aresponses_websocket
+        defaults_type = type(main._build_responses_websocket_request_defaults({}))
+
+        async def other_builder(model, websocket, api_base=None, **kwargs):
+            defaults = defaults_type({"temperature": 0}, {})
+            return await main.base_llm_http_handler.async_responses_websocket(model=model, request_defaults=defaults)
+
+        async def decorated(*args, **kwargs):
+            return await other_builder(*args, **kwargs)
+
+        decorated.__wrapped__ = other_builder
+        main._aresponses_websocket = decorated
+        self.assertIs(self.module.exercise_websocket_turns(), False)
+        main._aresponses_websocket = opening
+        # Nor one that fills a turn otherwise than by the defaults it was given.
+        streaming = sys.modules[RESPONSES_STREAMING].ResponsesWebSocketStreaming
+        fill = streaming._with_request_defaults
+        streaming._with_request_defaults = lambda self, msg_obj: {**self.request_defaults.fill_missing, **msg_obj}
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            streaming._with_request_defaults = fill
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that fills no defaults into a turn, or fills them in over the turn's own.
+        for merge in ("none", "override"):
+            with self.subTest(merge=merge):
+                self.with_responses_websocket(merge=merge)
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        self.with_responses_websocket()
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor a guard that judges a turn without the rule of the sampling, or of a model that does not reason, or
+        # without the effort that the deployment takes (second review of #752: gpt-5 got none).
+        for rule in ("strip_sampling", "strip_refused_reasoning", "send_taken_effort"):
+            with self.subTest(rule=rule):
+                judged = getattr(self.module, rule)
+                setattr(self.module, rule, (lambda *args, **kwargs: ([], None)) if rule == "send_taken_effort"
+                        else (lambda *args, **kwargs: []))
+                try:
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+                finally:
+                    setattr(self.module, rule, judged)
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that judges the reasoning of a turn only where the deployment declares levels or says that its model
+        # reasons, and leaves it for a model that does not reason and says nothing of it.
+        judged = self.module.strip_refused_reasoning
+        self.module.strip_refused_reasoning = lambda request, deployment, responses=False, mapped=True: (
+            judged(request, deployment, responses, mapped)
+            if self.module.declares_levels(deployment) or self.module.declares_reasoning(deployment) else [])
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.strip_refused_reasoning = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Sixth review of #729: nor a guard that judges the reasoning of a turn by LiteLLM's mapper of the Responses
+        # API, which a turn does not go through: it removed the reasoning that the deployment's declared levels take.
+        judged = self.module.strip_refused_reasoning
+        self.module.strip_refused_reasoning = lambda request, deployment, responses=False, mapped=True: judged(
+            request, deployment, responses)
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.strip_refused_reasoning = judged
+        self.assertTrue(any("removed reasoning from a turn of a Responses WebSocket for openai/team/gpt-4o," in line
+                            for line in logs.output))
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Fourth review of #752: nor a guard that puts back each parameter that the deployment allows as the turn gave
+        # it, also an effort that the deployment does not take.
+        judged = self.module.judged_turn
+
+        def restoring(turn, deployment, model, allowed):
+            found = judged(turn, deployment, model, allowed)
+            return {**found, **{name: turn[name] for name in allowed if name in turn and name not in found}}
+
+        self.module.judged_turn = restoring
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.judged_turn = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that leaves out a level that the deployment does not take, where the deployment takes another one:
+        # gpt-5 lost none.
+        taken = self.module.taken_effort
+        self.module.taken_effort = lambda level, efforts, rounding=None: None
+        try:
+            self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.taken_effort = taken
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Seventh review of #729: nor one that keeps it only by the declared levels, not by a model_info that says that
+        # the model reasons.
+        declares = self.module.declares_reasoning
+        self.module.declares_reasoning = lambda deployment: False
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.declares_reasoning = declares
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that keeps it only by such a model_info where no levels are declared, not by the declared levels.
+        declaration = self.module.declaration_takes_effort
+        self.module.declaration_takes_effort = lambda kwargs, deployment, responses=False, mapped=True: (
+            self.module.declares_reasoning(deployment) and not self.module.declares_levels(deployment)
+            if responses and not mapped else declaration(kwargs, deployment, responses, mapped))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Follow-up of the eighth review of #729: nor one that keeps the effort of a turn where the deployment declares
+        # no level, or the summary goes with it. Here a turn first gets a level that the deployment takes
+        # (send_taken_effort), which removes the effort where it takes none.
+        taken = self.module.send_taken_effort
+
+        def summary_lost(request_kwargs, deployment, responses=False):
+            changes, efforts = taken(request_kwargs, deployment, responses)
+            if efforts is not None and not efforts:
+                request_kwargs.pop("reasoning", None)
+            return changes, efforts
+
+        def empty(deployment):
+            return self.module.deployment_declaration(deployment) == ()
+
+        for name, mutated in (("kept", lambda request_kwargs, deployment, responses=False: ([], None)
+                               if empty(deployment) else taken(request_kwargs, deployment, responses)),
+                              # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                              ("kept in a nested turn", lambda request_kwargs, deployment, responses=False:
+                               ([], None) if empty(deployment) and "type" not in request_kwargs
+                               else taken(request_kwargs, deployment, responses)),
+                              ("summary lost", summary_lost)):
+            self.module.send_taken_effort = mutated
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING") as logs:
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+                # The turns are judged: the exercise fails on what they send, not on the guard's own failure.
+                self.assertFalse([line for line in logs.output if line.startswith("ERROR:")], logs.output)
+            finally:
+                self.module.send_taken_effort = taken
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Eighth review of #729: nor one that takes such a model_info's word over the levels that the deployment
+        # declares, or over an empty declaration, on a turn or a nested one. Here the turns of the connection with an
+        # empty declaration lose their effort before that rule (send_taken_effort), so the rules' exercise tells it.
+        for name, declares_levels in (("none read", lambda deployment: False),
+                                      ("an empty one as none", lambda deployment: bool(
+                                          self.module.declared_efforts(deployment)))):
+            reads = self.module.declares_levels
+            self.module.declares_levels = declares_levels
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.declares_levels = reads
+        judged = self.module.judged_turn
+        for nested in (False, True):
+            def judged_by_the_word(turn, deployment, model, allowed, nested=nested):
+                # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                kept = judged(turn, deployment, model, allowed)
+                if self.module.declares_reasoning(deployment) and ("type" in turn) is not nested:
+                    kept.update({name: turn[name] for name in ("reasoning",) if name in turn})
+                return kept
+
+            self.module.judged_turn = judged_by_the_word
+            try:
+                with self.subTest(nested=nested), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Review 6263346919 of #729: nor one that judges a turn's sampling without the reasoning that the turn sends.
+        as_sent, strip = self.module.taking_turn_effort, self.module.strip_sampling
+
+        def without_reasoning(request, deployment, responses=False):
+            refused = self.module.refused_sampling(
+                {key: value for key, value in request.items() if key != "reasoning"}, deployment, responses)
+            for name in refused:
+                request.pop(name, None)
+            return refused
+
+        # Here a turn gets a level that the deployment takes before its sampling is judged, so LiteLLM's rounding to the
+        # declaration leaves it as it is, and no allowance brings back an effort that the deployment does not take.
+        for name, attribute, mutated in (
+                ("without the reasoning", "strip_sampling", without_reasoning),
+                # A frame's own turn has its type; LiteLLM fills a nested one without it.
+                ("without the reasoning of a nested turn", "strip_sampling",
+                 lambda request, deployment, responses=False: (strip if "type" in request else without_reasoning)(
+                     request, deployment, responses))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.taking_turn_effort, self.module.strip_sampling = as_sent, strip
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Review 6266566001 of #752: nor one that leaves an effort of default, or takes it from a deployment without a
+        # declaration too, or leaves reasoning_effort at the top of a turn, or lets it override the turn's own fields.
+        defaulted, folded = self.module.strip_default_effort, self.module.fold_turn_effort
+
+        def overriding(request_kwargs):
+            value = request_kwargs.pop("reasoning_effort", None)
+            if value is None:
+                return False
+            own = request_kwargs.get("reasoning") if isinstance(request_kwargs.get("reasoning"), dict) else {}
+            request_kwargs["reasoning"] = {**own, **(value if isinstance(value, dict) else {"effort": value})}
+            return True
+
+        for name, attribute, mutated in (
+                ("default left", "strip_default_effort", lambda request_kwargs, deployment: []),
+                ("default taken from every deployment", "strip_default_effort",
+                 lambda request_kwargs, deployment: defaulted(
+                     request_kwargs, {**deployment, "model_info": {**(deployment.get("model_info") or {}),
+                                                                   "reasoning_effort_levels": []}})),
+                ("reasoning_effort left", "fold_turn_effort", lambda request_kwargs: False),
+                ("reasoning_effort over the turn's own", "fold_turn_effort", overriding)):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.strip_default_effort, self.module.fold_turn_effort = defaulted, folded
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that removes a turn's reasoning object with its summary where the deployment takes no effort.
+        taken = self.module.send_taken_effort
+
+        def whole_object(request_kwargs, deployment, responses=False):
+            changes, efforts = taken(request_kwargs, deployment, responses)
+            if any(field == "reasoning" and sent is None for field, _, sent in changes):
+                request_kwargs.pop("reasoning", None)
+            return changes, efforts
+
+        self.module.send_taken_effort = whole_object
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_websocket_turns(), False)
+        finally:
+            self.module.send_taken_effort = taken
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that, with drop_params for the process, puts back the reasoning that the deployment allows as the turn
+        # asks for it, as LiteLLM's Responses API puts back what a call allows over HTTP, or leaves the effort of a
+        # deployment that declares no level to LiteLLM, which drops it over HTTP only: gpt-5.1 that declares no level
+        # would get high. Nor one that judges a nested turn's sampling beside the effort that the turn asks for, not the
+        # one that it sends: that gpt-5.1 would lose temperature 0. Nor one that removes an effort of default only for
+        # one kind of declaration, or before reasoning_effort goes into the reasoning object (review 6274290271 of #752:
+        # the default of reasoning_effort then took the place of the default that the turn selects), or folds an object
+        # of reasoning_effort only into a turn's own reasoning object. Nor one that lets the other fields of an object
+        # of reasoning_effort override the turn's own, leaves a scalar reasoning_effort beside a turn's own reasoning
+        # object without an effort, or takes the levels only from a declaration, not from LiteLLM's for the model's
+        # name (gpt-5 would keep none). Here every call of send_taken_effort is a turn's.
+        judged_turn = self.module.judged_turn
+
+        def dropping():
+            return getattr(self.module.litellm, "drop_params", None) is True
+
+        def put_back_with_drops(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            if dropping():
+                kept.update({name: turn[name] for name in allowed
+                             if name in self.module.REASONING_PARAMETERS and name in turn})
+            return kept
+
+        def left_with_drops(request_kwargs, deployment, responses=False):
+            if dropping() and self.module.deployment_declaration(deployment) == ():
+                return [], None
+            return taken(request_kwargs, deployment, responses)
+
+        def nested_as_asked(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            if "type" not in turn:
+                for name in self.module.refused_sampling(
+                        dict(turn), self.module.taking_turn_effort(deployment, dict(turn)), True):
+                    kept.pop(name, None)
+            return kept
+
+        def default_before_fold(turn, deployment, model, allowed):
+            early = dict(turn)
+            defaulted(early, deployment)
+            return judged_turn(early, deployment, model, allowed)
+
+        # A frame's own turn has its type; LiteLLM fills a nested one without it.
+        def default_before_fold_flat(turn, deployment, model, allowed):
+            return (default_before_fold if "type" in turn else judged_turn)(turn, deployment, model, allowed)
+
+        def default_before_fold_nested(turn, deployment, model, allowed):
+            return (judged_turn if "type" in turn else default_before_fold)(turn, deployment, model, allowed)
+
+        def folded_as_asked(turn, deployment, model, allowed):
+            kept = judged_turn(turn, deployment, model, allowed)
+            alias, own, sent = turn.get("reasoning_effort"), turn.get("reasoning"), kept.get("reasoning")
+            if (isinstance(alias, str) and not (isinstance(own, dict) and "effort" in own) and isinstance(sent, dict)
+                    and "effort" in sent):
+                kept["reasoning"] = {**sent, "effort": alias}
+            return kept
+
+        def fields_of_reasoning_effort_first(request_kwargs):
+            value, own = request_kwargs.get("reasoning_effort"), request_kwargs.get("reasoning")
+            moved = folded(request_kwargs)
+            if isinstance(value, dict) and isinstance(own, dict):
+                request_kwargs["reasoning"] = {**request_kwargs["reasoning"],
+                                               **{name: item for name, item in value.items() if name != "effort"}}
+            return moved
+
+        for name, attribute, mutated in (
+                ("the allowed reasoning put back as asked with drop_params", "judged_turn", put_back_with_drops),
+                ("an empty declaration's effort left to LiteLLM with drop_params", "send_taken_effort",
+                 left_with_drops),
+                ("a nested turn's sampling judged beside the effort that it asks for", "judged_turn", nested_as_asked),
+                ("default removed before the fold", "judged_turn", default_before_fold),
+                ("default removed before the fold on a frame's own turn", "judged_turn", default_before_fold_flat),
+                ("default removed before the fold on a nested turn", "judged_turn", default_before_fold_nested),
+                ("a level folded from reasoning_effort sent as asked", "judged_turn", folded_as_asked),
+                ("default removed for an empty declaration only", "strip_default_effort",
+                 lambda request_kwargs, deployment: defaulted(request_kwargs, deployment)
+                 if self.module.deployment_declaration(deployment) == () else []),
+                ("default removed for declared levels only", "strip_default_effort",
+                 lambda request_kwargs, deployment: defaulted(request_kwargs, deployment)
+                 if self.module.deployment_declaration(deployment) else []),
+                ("an object of reasoning_effort folded only into a turn's own reasoning object", "fold_turn_effort",
+                 lambda request_kwargs: False if (isinstance(request_kwargs.get("reasoning_effort"), dict)
+                                                  and not isinstance(request_kwargs.get("reasoning"), dict))
+                 else folded(request_kwargs)),
+                ("the other fields of an object of reasoning_effort over the turn's own", "fold_turn_effort",
+                 fields_of_reasoning_effort_first),
+                ("a scalar reasoning_effort left beside a turn's own reasoning object without an effort",
+                 "fold_turn_effort",
+                 lambda request_kwargs: False if (isinstance(request_kwargs.get("reasoning_effort"), str)
+                                                  and isinstance(request_kwargs.get("reasoning"), dict)
+                                                  and "effort" not in request_kwargs["reasoning"])
+                 else folded(request_kwargs)),
+                ("the levels taken only from a declaration", "send_taken_effort",
+                 lambda request_kwargs, deployment, responses=False: ([], None)
+                 if self.module.deployment_declaration(deployment) is None
+                 else taken(request_kwargs, deployment, responses))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn, self.module.send_taken_effort = judged_turn, taken
+                self.module.strip_default_effort, self.module.fold_turn_effort = defaulted, folded
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one that puts back a sampling parameter that the deployment allows beside reasoning that refuses it, also
+        # where it puts back no reasoning that the deployment allows.
+        judged = self.module.judged_turn
+
+        def put_back(turn, deployment, model, allowed):
+            kept = judged(turn, deployment, model, allowed)
+            kept.update({name: turn[name] for name in allowed if name in turn})
+            return kept
+
+        def sampling_put_back(turn, deployment, model, allowed):
+            kept = judged(turn, deployment, model, allowed)
+            kept.update({name: turn[name] for name in allowed
+                         if name in turn and name not in self.module.REASONING_PARAMETERS})
+            return kept
+
+        for name, mutated in (("every allowed parameter", put_back), ("the allowed sampling", sampling_put_back)):
+            self.module.judged_turn = mutated
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_websocket_turns(), False)
+            finally:
+                self.module.judged_turn = judged
+        self.assertIs(self.module.exercise_websocket_turns(), True)
+        # Nor one whose opening has no plain function under its decorator.
+        opening = main._aresponses_websocket
+        main._aresponses_websocket = lambda *args, **kwargs: None
+        try:
+            with self.assertRaises(AttributeError):
+                self.module.exercise_websocket_turns()
+        finally:
+            main._aresponses_websocket = opening
+
+    def test_the_rules_are_those_of_the_provider_that_litellm_resolves_for_the_call(self):
+        # Third review of #729: LiteLLM calls an azure_ai deployment of a model that OpenAI's catalogue lists through the
+        # azure provider, unless its api_base is Foundry's model inference endpoint; Azure's rules then judge the call's
+        # base_model. Foundry's deployment of gpt-4o backed by gpt-5 refuses temperature 0, and the reverse takes it.
+        asked = self.with_provider_resolution()
+        judged = self.with_gpt5_rules()
+        self.with_foundry_rule()
+        self.with_responses_api()
+        azure_openai, foundry = "https://example.openai.azure.com", "https://example.services.ai.azure.com/models"
+
+        def deployment(model, api_base, base_model=None):
+            target = self.model_deployment("foundry", f"azure_ai/{model}")
+            target["litellm_params"]["api_base"] = api_base
+            if base_model:
+                target["litellm_params"]["base_model"] = base_model
+            return target
+
+        for target, kept, rules in ((deployment("gpt-4o", azure_openai, "azure/gpt-5"), False, ["azure/gpt-5"]),
+                                    (deployment("gpt-5", azure_openai, "azure/gpt-4o"), True, ["azure/gpt-4o"]),
+                                    (deployment("gpt-5", azure_openai), False, ["gpt-5"]),
+                                    # Foundry's own endpoint: Foundry's rules judge the model, whatever its base_model.
+                                    (deployment("gpt-4o", foundry, "azure/gpt-5"), True, []),
+                                    (deployment("gpt-5", foundry, "azure/gpt-4o"), False, []),
+                                    # A model that OpenAI's catalogue does not list stays on Foundry.
+                                    (deployment("gpt-5-custom", azure_openai, "azure/gpt-4o"), False, [])):
+            with self.subTest(model=target["litellm_params"]):
+                del judged[:]
+                with (self.assertNoLogs if kept else self.assertLogs)(LOGGER, "WARNING"):
+                    call = self.called(self.routed(temperature=0), target)
+                self.assertEqual("temperature" in call, kept)
+                self.assertEqual(judged[:1], rules)
+        self.assertIn(("azure_ai/gpt-4o", None, azure_openai), asked)
+        # On the Responses API, LiteLLM's mapper for Azure judges the model by the name that LiteLLM resolves for it:
+        # with Foundry's prefix when the call names no provider, and without it when the call names azure_ai, as
+        # LiteLLM's router does for a Responses API call.
+        asked_configs = self.with_responses_api()
+        for provider, name in ((None, "azure_ai/gpt-5"), ("azure_ai", "gpt-5")):
+            with self.subTest(custom_llm_provider=provider):
+                target = deployment("gpt-5", azure_openai, "azure/gpt-4o")
+                if provider:
+                    target["litellm_params"]["custom_llm_provider"] = provider
+                del asked_configs[:]
+                with self.assertLogs(LOGGER, "WARNING"):
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0), target)
+                self.assertNotIn("temperature", call)
+                self.assertIn(("azure", name, azure_openai), asked_configs)
+                self.assertEqual(self.module.responses_dispatch(target), (name, "azure"))
+
+    def test_a_provider_that_signs_in_on_lookup_is_not_resolved(self):
+        # LiteLLM's get_llm_provider starts GitHub's device sign-in for github_copilot; the guard takes such a provider
+        # from the deployment, as LiteLLM's other callers do.
+        asked = self.with_provider_resolution()
+        self.with_gpt5_rules()
+        for model in ("github_copilot/gpt-5", "chatgpt/gpt-5"):
+            with self.subTest(model=model):
+                self.assertEqual(self.module.deployment_provider({"litellm_params": {"model": model}})[:2],
+                                 tuple(reversed(model.split("/", 1))))
+        self.assertEqual(asked, [])
+        self.assertEqual(self.module.deployment_provider({"litellm_params": {"model": "team-model"}}), None)
+        self.assertEqual(asked, [("team-model", None, None)])
+
+    def test_without_litellms_configurations_the_responses_api_is_not_judged(self):
+        # As in a LiteLLM whose modules the guard does not find: the call goes on as it is, for LiteLLM to judge.
+        self.with_gpt5_rules()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        self.assertEqual(self.responses(self.routed(bucket="litellm_metadata", input="hi", temperature=0),
+                                        gpt5)["temperature"], 0)
+
+    def test_an_effort_of_none_stays_on_the_responses_api(self):
+        # LiteLLM's check of the Responses API refuses only an effort that the price table marks as refused, and the
+        # guard leaves the effort to it: without the reasoning object, LiteLLM sends reasoning_effort in its place.
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="none"), astra)
+        self.assertEqual(call["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="none"), astra))
+
+    def test_the_calls_drop_params_reaches_litellms_resolution(self):
+        # With drop_params, LiteLLM sends no effort for a level that the deployment's declaration lacks and that it
+        # cannot round; the model then reasons at its default effort, here none. A deployment can give drop_params as
+        # text.
+        self.with_gpt5_rules(none_effort=("gpt-5.1",))
+        self.with_effort_resolution()
+        declared = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        declared["model_info"]["reasoning_effort_levels"] = ["none", "high"]
+        for drop_params, kept in ((None, False), ("true", True), (True, True)):
+            with self.subTest(drop_params=drop_params):
+                request = self.routed(reasoning_effort="ultra", temperature=0)
+                if drop_params is not None:
+                    request["drop_params"] = drop_params
+                self.assertEqual("temperature" in self.called(request, declared), kept)
+
+    def test_an_effort_that_the_deployments_declaration_takes_stays(self):
+        # Second review of #729: LiteLLM sends an effort that the levels a deployment declares take, also to a model
+        # whose parameters lack it. On Chat Completions it allows reasoning_effort for the call itself, at the level
+        # that it rounds the effort to.
+        self.with_supported_params(reasoning=("gpt-5",))
+        declared = self.model_deployment("nano-declared", "openai/gpt-4o")
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        plain = self.model_deployment("nano", "openai/gpt-4o")
+        # Without LiteLLM's resolution, as in a LiteLLM that has none, the declaration does not count.
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="medium"), declared))
+        self.with_effort_resolution()
+        # The guard sends the level that LiteLLM rounds the effort to (first review of #752).
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertEqual(self.called(self.routed(reasoning_effort="medium"), declared)["reasoning_effort"], "high")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("sent reasoning_effort medium as high", logs.output[0])
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="medium"), plain))
+        # The Responses API's form on Chat Completions is not LiteLLM's effort there, and goes.
+        call = self.called(self.routed(reasoning_effort="low", reasoning={"effort": "low"}), declared)
+        self.assertEqual(call["reasoning_effort"], "low")
+        self.assertNotIn("reasoning", call)
+        # On the Responses API, LiteLLM sends the reasoning on, unless its mapper refuses reasoning for the model: OpenAI's
+        # own API does for gpt-4o.
+        self.with_responses_api()
+        azure = self.model_deployment("azure-41-declared", "azure/gpt-4.1")
+        azure["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        request = self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "medium"})
+        self.assertEqual(self.responses(request, azure)["reasoning"], {"effort": "high"})
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertNotIn("reasoning", self.responses(request, declared))
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertNotIn("reasoning", self.responses(request, self.model_deployment("azure-41", "azure/gpt-4.1")))
+
+    # ----- a reasoning effort that the deployment does not take -----
+
+    def with_efforts(self, rows=None, catalog=True):
+        """LiteLLM's catalog with the rows, every row of the catalog as loaded (LOADED_ROWS) unless given, unless
+        catalog is off, and its module that answers which reasoning efforts a deployment takes
+        (resolve_supported_reasoning_efforts), reads those that it declares, and resolves the effort of a call to it
+        (with_effort_resolution)."""
+        modules = {EFFORT_CAPABILITY: {"resolve_supported_reasoning_efforts": resolve_supported_reasoning_efforts,
+                                       "deployment_reasoning_effort_levels": deployment_reasoning_effort_levels,
+                                       "_deployment_rounding": deployment_rounding,
+                                       "resolve_deployment_reasoning_effort": resolve_deployment_reasoning_effort,
+                                       "resolve_chat_reasoning": resolve_chat_reasoning}}
+        if catalog:
+            modules[CATALOG] = vars(catalog_module(rows=LOADED_ROWS if rows is None else rows))
+        self.install_modules(modules)
+        if catalog:
+            # As LiteLLM loaded it, before its router copies any deployment's model info onto it.
+            self.with_loaded_catalog(LOADED_ROWS if rows is None else rows)
+
+    @staticmethod
+    def copilot_route(model, efforts=None, name=None, base=None):
+        """An Agent's GitHub Copilot route of the model, under the model's name or another; efforts lists the levels
+        GitHub takes for the model, as the operator writes them, unless None; base is the price table's entry that
+        the operator bills the route as."""
+        info = {"id": f"cetirun-copilot-alice-{model}", "access_groups": ["cetirun-copilot-alice"]}
+        if efforts is not None:
+            info["cetirun_reasoning_efforts"] = list(efforts)
+        if base is not None:
+            info["base_model"] = base
+        return {"model_name": name or model, "litellm_params": {"model": f"litellm_proxy/{model}"}, "model_info": info}
+
+    def with_azure_gpt5_rule(self, none_effort=(), module="gpt_reasoning_transformation", refused=None):
+        """LiteLLM's Azure GPT-5 rule; none_effort lists the models marked as taking none and defaulting to it. Its
+        Chat Completions check (refuses_reasoning_effort_level, which LiteLLM 1.110.1 has) refuses none for the other
+        models, as Azure's rule does for a model that the price table does not mark, and the levels that refused maps a
+        model to. The names the rule judged, in order."""
+        judged = []
 
         class AzureOpenAIGPT5Config:
+            ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset(("max",))
+
             @classmethod
             def is_model_gpt_5_model(cls, model):
+                judged.append(model)
                 return "gpt-5" in model or "gpt-6" in model
 
             @classmethod
             def _supports_reasoning_effort_level(cls, model, level):
                 return level == "none" and model in none_effort
 
-        names = ("litellm.llms", "litellm.llms.azure", "litellm.llms.azure.chat",
-                 "litellm.llms.azure.chat.gpt_5_transformation")
-        stubs = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
-        stubs[names[-1]] = types.ModuleType(names[-1])
-        stubs[names[-1]].AzureOpenAIGPT5Config = AzureOpenAIGPT5Config
-        saved = {name: sys.modules.get(name) for name in stubs}
-        sys.modules.update(stubs)
+            @classmethod
+            def effort_resolves_to_none(cls, model, effort):
+                return effort == "none" if effort is not None else model in none_effort
 
-        def restore():
-            for name, previous in saved.items():
-                if previous is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = previous
+            @classmethod
+            def refuses_reasoning_effort_level(cls, model, level):
+                if level == "none":
+                    return not cls._supports_reasoning_effort_level(model, level)
+                return level in (refused or {}).get(model, ())
 
-        self.addCleanup(restore)
+        self.addCleanup(self.install_rule_module("azure", module, "AzureOpenAIGPT5Config", AzureOpenAIGPT5Config))
+        return judged
 
-    def test_an_azure_model_that_refuses_no_reasoning_gets_the_request_without_it(self):
-        # Measured on the e2e cluster: Hermes sends side tasks with
-        # reasoning_effort none; a router's Azure tier whose model the price
-        # table does not mark as taking none failed them with LiteLLM's 400.
+    def test_the_level_sent_for_each_level_asked(self):
+        taken = self.module.taken_effort
+        claude, gemini, mai = ("low", "medium", "high", "xhigh", "max"), ("low", "medium", "high"), (
+            "minimal", "low", "medium", "high")
+        for efforts, asked, sent in ((claude, "none", "low"), (claude, "minimal", "low"), (claude, "xhigh", "xhigh"),
+                                     (gemini, "xhigh", "high"), (gemini, "max", "high"), (gemini, "minimal", "low"),
+                                     (mai, "none", "minimal"), (mai, "max", "high"), (mai, "low", "low"),
+                                     (("none", "high"), "low", "high"), (("none", "high"), "max", "high"),
+                                     (("none", "high"), "none", "none"), ((), "low", None), ((), "none", None),
+                                     (("none",), "low", None), (("none",), "none", "none")):
+            with self.subTest(efforts=efforts, asked=asked):
+                self.assertEqual(taken(asked, efforts), sent)
+
+    def test_an_effort_of_none_gets_the_weakest_level_of_a_model_that_cannot_stop_reasoning(self):
+        # Measured on the e2e cluster: Hermes sends side tasks with reasoning_effort none; gpt-6-astra, also as a
+        # router's tier, refused them with LiteLLM's 400. The guard used to remove the effort, and the model then
+        # reasoned at its default effort, more than the caller asked for.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        for deployment, weakest in ((self.model_deployment("gpt-6-astra", "azure/gpt-6-astra"), "low"),
+                                    (self.model_deployment("gpt-6-astra", "openai/gpt-6-astra"), "low"),
+                                    (self.model_deployment("gpt-5", "azure/gpt-5"), "minimal")):
+            for effort, sent in (("none", weakest), ({"effort": "none"}, {"effort": weakest})):
+                for request in (self.routed(reasoning_effort=effort, temperature=0, max_tokens=16),
+                                {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "reasoning_effort": effort,
+                                 "temperature": 0, "max_tokens": 16}):
+                    with self.subTest(model=deployment["litellm_params"]["model"], effort=effort,
+                                      routed="routing_decision" in request["metadata"]):
+                        with self.assertLogs(LOGGER, level="WARNING") as logs:
+                            call = self.called(request, deployment)
+                        self.assertEqual(call["reasoning_effort"], sent)
+                        # The model reasons at that level, so temperature goes too.
+                        self.assertNotIn("temperature", call)
+                        self.assertEqual(call["max_tokens"], 16)
+                        self.assertIn(f"sent reasoning_effort none as {weakest} in a request", logs.output[0])
+                        self.assertIn(f"{deployment['model_name']}, which takes {weakest}, ", logs.output[0])
+                        self.assertEqual(request["reasoning_effort"], effort)
+
+    def test_a_level_that_a_deployment_does_not_take_becomes_the_nearest_stronger_one(self):
+        self.with_efforts()
+        astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        terra = self.model_deployment("gpt-5.6-terra", "openai/gpt-5.6-terra")
+        for deployment, asked, sent in ((astra, "minimal", "low"), (astra, "max", "xhigh"), (astra, "xhigh", "xhigh"),
+                                        (astra, "low", "low"), (terra, "minimal", "low"), (terra, "none", "none"),
+                                        (terra, "max", "xhigh"), (terra, "high", "high")):
+            with self.subTest(model=deployment["litellm_params"]["model"], asked=asked):
+                self.assertEqual(self.called(self.routed(reasoning_effort=asked), deployment)["reasoning_effort"], sent)
+
+    def test_the_responses_form_gets_a_level_the_deployment_takes(self):
+        self.with_efforts()
+        astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        request = self.routed(bucket="litellm_metadata", reasoning={"effort": "none", "summary": "auto"},
+                              input=[{"role": "user", "content": "hi"}])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(request, astra, "aresponses")
+        self.assertEqual(call["reasoning"], {"effort": "low", "summary": "auto"})
+        # The request's own object stays as it is: it may serve the calls to other deployments.
+        self.assertEqual(request["reasoning"], {"effort": "none", "summary": "auto"})
+        self.assertIn("sent reasoning.effort none as low", logs.output[0])
+        # Both forms in one request get a level each.
+        call = self.called(self.routed(reasoning_effort="minimal", reasoning={"effort": "max"}), astra)
+        self.assertEqual((call["reasoning_effort"], call["reasoning"]), ("low", {"effort": "xhigh"}))
+
+    def test_on_the_responses_api_the_levels_are_those_of_litellms_mapper_for_the_name(self):
+        # LiteLLM's mapper of the Responses API refuses a level that the price table marks as refused for the name of the
+        # deployment, also on Azure, where its check of Chat Completions judges the base_model.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        named = self.model_deployment("gpt-5.1", "azure/gpt-5.1", base_model="azure/gpt-5")
+        for asked, chat, responses in (("minimal", "minimal", "low"), ("none", "minimal", "low"),
+                                       ("high", "high", "high")):
+            with self.subTest(asked=asked):
+                with self.assertLogs(LOGGER, level="WARNING") if chat != asked else self.assertNoLogs(LOGGER, "WARNING"):
+                    self.assertEqual(self.called(self.routed(reasoning_effort=asked), named)["reasoning_effort"], chat)
+                request = self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": asked})
+                with self.assertLogs(LOGGER, level="WARNING") if responses != asked else self.assertNoLogs(LOGGER,
+                                                                                                          "WARNING"):
+                    self.assertEqual(self.responses(request, named)["reasoning"], {"effort": responses})
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "minimal"}), named)
+        self.assertIn("sent reasoning.effort minimal as low in a request", logs.output[0])
+        self.assertIn("gpt-5.1, which takes low, medium, high.", logs.output[0])
+
+    def test_on_the_responses_api_the_levels_are_those_of_the_name_that_litellm_dispatches(self):
+        # LiteLLM calls Foundry's deployment of gpt-5 on an Azure OpenAI endpoint through Azure, and its Responses API
+        # keeps the prefix of the model, by which its mapper reads the price table's azure_ai/ row.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_provider_resolution()
+        self.with_responses_api(disabled={"azure_ai/gpt-5": ("none", "minimal"), "gpt-5": ("none",)})
+        foundry = self.model_deployment("gpt-5", "azure_ai/gpt-5")
+        foundry["litellm_params"]["api_base"] = "https://example.openai.azure.com"
+        request = self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "none", "summary": "auto"})
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(request, foundry)
+        self.assertEqual(call["reasoning"], {"effort": "low", "summary": "auto"})
+        self.assertIn("sent reasoning.effort none as low in a request", logs.output[0])
+        self.assertEqual(request["reasoning"], {"effort": "none", "summary": "auto"})
+
+    def test_a_responses_api_call_through_chat_completions_gets_a_level_on_that_call(self):
+        # Third review of #729: LiteLLM makes a Responses API call through Chat Completions when the deployment asks for
+        # that, with the effort of the reasoning object as reasoning_effort, and calls the deployment hook again for
+        # that call. Third review of #752: with drop_params, LiteLLM dropped none for a deployment that declares low
+        # and high as it built the Chat Completions call, whose hook then saw no effort, and the model reasoned at its
+        # default. Such a Responses API call now gets a level that the declaration takes, in its own form, and the
+        # Chat Completions call keeps it; a call without an effort gets none. Fifth review of #752: the levels of the
+        # model's name are the Chat Completions call's to judge, after LiteLLM's model_alias_map: without a
+        # declaration, the Responses API call keeps its effort, and the Chat Completions call gets the level.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        bridged = self.model_deployment("gpt-5", "openai/gpt-5")
+        bridged["litellm_params"]["use_chat_completions_api"] = True
+        reasoning = {"effort": "none", "summary": "auto"}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning), bridged)
+        self.assertEqual(call["reasoning"], {"effort": "none", "summary": "auto"})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="none"), bridged)
+        self.assertEqual(call["reasoning_effort"], "minimal")
+        self.assertIn("sent reasoning_effort none as minimal in a request", logs.output[0])
+        declared = copy.deepcopy(bridged)
+        declared["litellm_params"]["drop_params"] = True
+        declared["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning), declared)
+        self.assertEqual(call["reasoning"], {"effort": "low", "summary": "auto"})
+        self.assertEqual(reasoning, {"effort": "none", "summary": "auto"})
+        self.assertIn("sent reasoning.effort none as low in a request", logs.output[0])
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(reasoning_effort="low", _skip_responses_api_bridge=True), declared)
+        self.assertEqual(call["reasoning_effort"], "low")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), declared)
+        self.assertNotIn("reasoning", call)
+        self.assertNotIn("reasoning_effort", call)
+        # Also an empty declaration: LiteLLM drops every level with drop_params there.
+        empty = copy.deepcopy(declared)
+        empty["model_info"]["reasoning_effort_levels"] = []
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning), empty)
+        self.assertEqual(call["reasoning"], {"summary": "auto"})
+        # A level of a deployment whose levels the guard does not know is the Chat Completions call's to judge, by the
+        # rules of that API, not by the mapper of the Responses API, which refuses low here.
+        self.with_responses_api(disabled={f"gpt-5-{self.module.EXERCISE_MODEL}": ("low",)})
+        unknown = self.model_deployment("unknown", f"openai/gpt-5-{self.module.EXERCISE_MODEL}")
+        unknown["litellm_params"]["use_chat_completions_api"] = True
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "low"}),
+                                  unknown)
+        self.assertEqual(call["reasoning"], {"effort": "low"})
+
+    def test_a_responses_api_call_through_chat_completions_is_judged_for_the_model_that_the_alias_map_names(self):
+        # Fifth review of #752: with use_chat_completions_api and no declared levels, the guard turned none into
+        # gpt-6-astra's weakest level, low, on the Responses API call, before LiteLLM's model_alias_map renamed the
+        # model of the Chat Completions call to gpt-5.1, which takes none: the caller could no longer turn reasoning
+        # off. The hook of that call now judges the effort, for the model that the map names.
+        self.with_litellms_rules()
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-6-astra"), no_sampling=("gpt-5",))
+        missing = object()
+        previous = getattr(self.module.litellm, "model_alias_map", missing)
+        self.module.litellm.model_alias_map = {"gpt-6-astra": "gpt-5.1"}
+        self.addCleanup(lambda: delattr(self.module.litellm, "model_alias_map") if previous is missing
+                        else setattr(self.module.litellm, "model_alias_map", previous))
+        astra = self.model_deployment("astra", "openai/gpt-6-astra")
+        astra["litellm_params"]["use_chat_completions_api"] = True
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "none"}), astra)
+        self.assertEqual(call["reasoning"], {"effort": "none"})
+        # The Chat Completions call that LiteLLM makes for it names the model without its provider, which the map
+        # renames.
+        inner = copy.deepcopy(astra)
+        inner["litellm_params"].update(model="gpt-6-astra", custom_llm_provider="openai")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.called(self.routed(reasoning_effort="none", _skip_responses_api_bridge=True), inner)
+        self.assertEqual(call["reasoning_effort"], "none")
+        # Without the map, gpt-6-astra gets its weakest level there.
+        self.module.litellm.model_alias_map = {}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="none", _skip_responses_api_bridge=True), inner)
+        self.assertEqual(call["reasoning_effort"], "low")
+        self.assertIn("sent reasoning_effort none as low", logs.output[0])
+
+    def test_max_goes_from_the_chat_completions_call_that_litellm_makes_for_a_responses_api_call(self):
+        # Third review of #752: LiteLLM keeps on Chat Completions the call that it makes for a Responses API call
+        # (_skip_responses_api_bridge), also where it would otherwise send a Chat Completions call through its
+        # Responses API, as with route_all_chat_openai_to_responses. The guard took that call for one through the
+        # Responses API, and max went to Chat Completions, which refused it. It now gets xhigh there.
+        self.with_efforts()
+        self.with_gpt5_rules()
+        self.with_responses_api()
+        self.with_provider_resolution()
+        asked = self.with_chat_bridge()
+        sol = self.model_deployment("gpt-6-sol", "azure/gpt-6-sol")
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="max", tools=tools), sol)["reasoning_effort"],
+                             "max")
+        del asked[:]
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="max", tools=tools, _skip_responses_api_bridge=True), sol)
+        self.assertEqual(call["reasoning_effort"], "xhigh")
+        self.assertIn("sent reasoning_effort max as xhigh", logs.output[0])
+        self.assertEqual(asked, [])
+        # The Responses API call that LiteLLM makes through Chat Completions keeps max for that call, which gets xhigh:
+        # without a declaration, the levels are those of the model that the Chat Completions call names.
+        bridged = copy.deepcopy(sol)
+        bridged["litellm_params"]["use_chat_completions_api"] = True
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "max"},
+                                              tools=tools), bridged)
+        self.assertEqual(call["reasoning"], {"effort": "max"})
+
+    def test_a_copilot_route_takes_the_levels_github_lists_for_its_model(self):
+        # Measured on the e2e cluster: GitHub Copilot takes low to max for its Claude models and low to high for its
+        # Gemini models, and refuses the others with 400. LiteLLM in the Agent's Copilot proxy refuses none and
+        # minimal for gpt-6.1-sol by the price table's row of the model, whatever GitHub lists.
+        self.with_gpt5_rule(refused={"gpt-6.1-sol": ("none", "minimal"), "gpt-6-sol": ("minimal",)})
+        claude = self.copilot_route("claude-sonnet-5.5", ("low", "medium", "high", "xhigh", "max"))
+        gemini = self.copilot_route("gemini-3.8-flash", ("low", "medium", "high"))
+        sol = self.copilot_route("gpt-6.1-sol", EFFORT_ORDER)
+        # A Copilot model that serves a shared model's name.
+        merged = self.copilot_route("gpt-6-sol", EFFORT_ORDER, name="enterprise-sol")
+        for route, asked, sent in ((claude, "none", "low"), (claude, "minimal", "low"), (claude, "max", "max"),
+                                   (gemini, "xhigh", "high"), (gemini, "max", "high"), (gemini, "none", "low"),
+                                   (gemini, "medium", "medium"), (sol, "none", "low"), (sol, "minimal", "low"),
+                                   (sol, "xhigh", "xhigh"), (merged, "minimal", "low"), (merged, "none", "none")):
+            with self.subTest(model=route["model_name"], asked=asked):
+                self.assertEqual(self.called(self.routed(reasoning_effort=asked), route)["reasoning_effort"], sent)
+
+    def test_a_copilot_route_of_a_model_that_takes_no_effort_gets_none(self):
+        # Measured on the e2e cluster: GitHub Copilot refuses every reasoning effort for claude-haiku-4.5.
+        haiku = self.copilot_route("claude-haiku-4.5", ())
+        request = self.routed(reasoning_effort="high", reasoning={"effort": "high", "summary": "auto"})
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(request, haiku)
+        self.assertNotIn("reasoning_effort", call)
+        self.assertEqual(call["reasoning"], {"summary": "auto"})
+        self.assertIn("removed reasoning_effort high from a request", logs.output[0])
+        self.assertIn("claude-haiku-4.5, which takes no reasoning effort", logs.output[0])
+        self.assertIn("removed reasoning.effort high", logs.output[1])
+        for effort in ({"effort": "low"}, "none"):
+            with self.subTest(effort=effort):
+                call = self.called(self.routed(reasoning_effort=effort, reasoning={"effort": "low"}), haiku)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertNotIn("reasoning", call)
+
+    def test_a_copilot_route_without_the_list_keeps_the_effort(self):
+        # Before its owner signs in with a version that reads them, the levels GitHub takes are not known. The price
+        # table's entry that the route is billed as tells nothing of them: its marks are the provider's.
+        self.with_efforts()
+        self.with_gpt5_rule(refused={"gpt-6.1-sol": ("none", "minimal")})
+        for route in (self.copilot_route("gemini-3.8-flash"), self.copilot_route("gpt-6.1-sol"),
+                      self.copilot_route("gpt-6-astra", base="gpt-6-astra")):
+            for asked in ("none", "minimal", "xhigh"):
+                with self.subTest(model=route["model_name"], asked=asked), self.assertNoLogs(LOGGER, level="WARNING"):
+                    call = self.called(self.routed(reasoning_effort=asked), route)
+                    self.assertEqual(call["reasoning_effort"], asked)
+                    self.assertNotIn("extra_body", call)
+
+    def test_a_copilot_route_with_the_list_has_its_proxy_pass_the_effort_on(self):
+        # Measured with the AI Gateway image: LiteLLM in the Agent's Copilot proxy leaves the effort out of a Claude
+        # model's request and refuses it for a Gemini model, unless the request allows it (allowed_openai_params),
+        # which the Gateway's LiteLLM sends the proxy as a field of the request (extra_body).
+        claude = self.copilot_route("claude-sonnet-5.5", ("low", "medium", "high", "xhigh", "max"))
+        for value in ("high", {"effort": "high"}):
+            request = self.routed(reasoning_effort=value)
+            call = self.called(request, claude)
+            with self.subTest(value=value):
+                self.assertEqual(call["reasoning_effort"], value)
+                self.assertEqual(call["extra_body"], {"allowed_openai_params": ["reasoning_effort"]})
+                self.assertNotIn("extra_body", request)
+        # The Responses form too, with a level the route takes in place of one it does not.
+        call = self.called(self.routed(bucket="litellm_metadata", reasoning={"effort": "none"},
+                                       input=[{"role": "user", "content": "hi"}]), claude, "aresponses")
+        self.assertEqual((call["reasoning"], call["extra_body"]),
+                         ({"effort": "low"}, {"allowed_openai_params": ["reasoning_effort"]}))
+        # The request's own fields of extra_body stay, in a copy.
+        extra = {"allowed_openai_params": ["tool_choice"], "thinking_budget": 2048}
+        request = self.routed(reasoning_effort="medium", extra_body=extra)
+        call = self.called(request, claude)
+        self.assertEqual(call["extra_body"], {"allowed_openai_params": ["tool_choice", "reasoning_effort"],
+                                              "thinking_budget": 2048})
+        self.assertEqual(request["extra_body"], {"allowed_openai_params": ["tool_choice"], "thinking_budget": 2048})
+        allowed = {"allowed_openai_params": ["reasoning_effort"]}
+        self.assertEqual(self.called(self.routed(reasoning_effort="low", extra_body=allowed), claude)["extra_body"],
+                         allowed)
+        # Without an effort, or without a level the model takes, nothing is passed on.
+        haiku = self.copilot_route("claude-haiku-4.5", ())
+        for route, request in ((claude, self.routed(temperature=1)), (haiku, self.routed(reasoning_effort="high"))):
+            with self.subTest(model=route["model_name"]):
+                self.assertNotIn("extra_body", self.called(request, route))
+
+    def test_each_deployment_of_a_name_gets_a_level_it_takes(self):
+        self.with_efforts()
+        request = self.routed(reasoning_effort="none")
+        shared = self.called(request, self.model_deployment("gpt-6-sol", "azure/gpt-6-sol"))
+        self.assertEqual(shared["reasoning_effort"], "none")
+        copilot = self.called(request, self.copilot_route("gpt-6-sol", ("low", "medium", "high")))
+        self.assertEqual(copilot["reasoning_effort"], "low")
+        self.assertEqual(request["reasoning_effort"], "none")
+
+    def test_an_effort_stays_where_it_is_taken_or_the_levels_are_not_known(self):
+        self.with_efforts()
+        for deployment, effort in (
+                (self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano"), "none"),
+                # Named after no model; LiteLLM goes by base_model.
+                (self.model_deployment("enterprise-sol", "azure/enterprise", base_model="azure/gpt-6-sol"), "none"),
+                # Not in the catalog: LiteLLM does not know its levels.
+                (self.model_deployment("mystery", "azure/mystery"), "minimal"),
+                # In the catalog without reasoning: the rule of the parameters LiteLLM takes for the model decides.
+                (self.model_deployment("gpt-4.1", "azure/gpt-4.1"), "high"),
+                # Values that are not LiteLLM's levels go on as they are.
+                (self.model_deployment("gpt-6-astra", "azure/gpt-6-astra"), "ultra"),
+                (self.model_deployment("gpt-6-astra", "azure/gpt-6-astra"), "default")):
+            for value in (effort, {"effort": effort}):
+                with self.subTest(model=deployment["litellm_params"]["model"], value=value), \
+                        self.assertNoLogs(LOGGER, level="WARNING"):
+                    self.assertEqual(self.called(self.routed(reasoning_effort=value), deployment)["reasoning_effort"],
+                                     value)
+        # A deployment's model_info that lists the levels it takes decides, as for LiteLLM.
+        listed = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        listed["model_info"]["reasoning_effort_levels"] = ["none", "low", "high"]
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), listed)["reasoning_effort"], "none")
+        self.assertEqual(self.called(self.routed(reasoning_effort="medium"), listed)["reasoning_effort"], "high")
+
+    def test_without_litellms_answer_the_effort_stays(self):
+        astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), astra)["reasoning_effort"], "none")
+        # LiteLLM's answer without the catalog's row knows nothing of the model.
+        self.install_modules({EFFORT_CAPABILITY: {"resolve_supported_reasoning_efforts":
+                                                  resolve_supported_reasoning_efforts}})
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), astra)["reasoning_effort"], "none")
+
+    def test_without_litellms_rule_nothing_is_removed(self):
+        terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
+        self.assertEqual(self.called(self.routed(temperature=0, reasoning_effort="none"), terra)["temperature"], 0)
+
+    # ----- a reasoning effort that LiteLLM refuses, where the levels are not known -----
+
+    def test_a_level_that_litellm_refuses_goes_where_the_levels_are_not_known(self):
+        # Measured on the e2e cluster: Hermes sends side tasks with reasoning_effort none; a router's Azure tier whose
+        # model the price table does not mark as taking none failed them with LiteLLM's 400. Without LiteLLM's answer
+        # of the levels, the guard cannot choose another level: it removes the effort, as LiteLLM's drop_params does.
         self.with_azure_gpt5_rule()
-        self.with_gpt5_rule()
+        self.with_gpt5_rule(refused={"gpt-5-preview": ("xhigh",)})
         astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
         for effort in ("none", {"effort": "none"}):
             for request in (self.routed(reasoning_effort=effort, temperature=0, max_tokens=16),
@@ -1873,56 +6099,203 @@ class GuardTest(unittest.TestCase):
                              "temperature": 0, "max_tokens": 16}):
                 with self.subTest(effort=effort, routed="routing_decision" in request["metadata"]):
                     with self.assertLogs(LOGGER, level="WARNING") as logs:
-                        kept = self.filtered(request, [astra], "gpt-6-astra")
-                    self.assertEqual(kept, [astra])
+                        call = self.called(request, astra)
                     # Without the effort the model reasons, so temperature goes too.
-                    self.assertNotIn("reasoning_effort", request)
-                    self.assertNotIn("temperature", request)
-                    self.assertEqual(request["max_tokens"], 16)
-                    self.assertIn("reasoning_effort none", logs.output[0])
+                    self.assertNotIn("reasoning_effort", call)
+                    self.assertNotIn("temperature", call)
+                    self.assertEqual(call["max_tokens"], 16)
+                    self.assertIn("removed reasoning_effort none from a request", logs.output[0])
+                    self.assertIn("gpt-6-astra, which does not take it; the model reasons at its default effort",
+                                  logs.output[0])
+                    self.assertEqual(request["reasoning_effort"], effort)
+        # Any level that LiteLLM's check refuses for the call, on OpenAI too; a level it takes stays.
+        preview = self.model_deployment("gpt-5-preview", "openai/gpt-5-preview")
+        self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="xhigh"), preview))
+        self.assertEqual(self.called(self.routed(reasoning_effort="high"), preview)["reasoning_effort"], "high")
+        # And on Azure AI Foundry, by LiteLLM's rules for the series there.
+        self.with_foundry_rule(refused={"gpt-5-foundry": ("xhigh",)})
+        foundry = self.model_deployment("gpt-5-foundry", "azure_ai/gpt-5-foundry")
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="xhigh"), foundry))
+        self.assertIn("removed reasoning_effort xhigh from a request", logs.output[0])
+        self.assertEqual(self.called(self.routed(reasoning_effort="high"), foundry)["reasoning_effort"], "high")
+        # LiteLLM's check of the Responses API form refuses only a level that the price table marks as refused.
+        call = self.called(self.routed(bucket="litellm_metadata", reasoning={"effort": "none"},
+                                       input=[{"role": "user", "content": "hi"}]), astra, "aresponses")
+        self.assertEqual(call["reasoning"], {"effort": "none"})
 
-    def test_no_reasoning_stays_where_it_is_taken(self):
+    def test_a_level_that_litellms_responses_mapper_refuses_goes_where_the_levels_are_not_known(self):
+        # LiteLLM's mapper of the Responses API refuses a level that the price table marks as refused for the name of the
+        # deployment, unless the deployment declares it, and keeps the rest of the reasoning object. LiteLLM's answer
+        # of the levels is not there, so the guard cannot choose another level.
+        self.with_gpt5_rules()
+        self.with_declared_efforts()
+        self.with_responses_api()
+        gpt5 = self.model_deployment("gpt-5", "openai/gpt-5")
+        request = self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "none", "summary": "auto"})
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(request, gpt5)
+        self.assertEqual(call["reasoning"], {"summary": "auto"})
+        self.assertEqual(request["reasoning"], {"effort": "none", "summary": "auto"})
+        self.assertIn("removed reasoning.effort none from a request", logs.output[0])
+        self.assertIn("gpt-5, which does not take it; the model reasons at its default effort", logs.output[0])
+        # Without the object, LiteLLM's mapper judges reasoning_effort in its place.
+        with self.assertLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="xhigh"), gpt5)
+        self.assertNotIn("reasoning_effort", call)
+        # A level that the mapper takes, or that the deployment declares, stays; so does the effort on Chat Completions,
+        # which LiteLLM's check of that API takes here.
+        declared = self.model_deployment("gpt-5", "openai/gpt-5")
+        declared["model_info"]["reasoning_effort_levels"] = ["none", "low"]
+        for deployment, reasoning in ((gpt5, {"effort": "high"}), (declared, {"effort": "none"})):
+            with self.subTest(declared="reasoning_effort_levels" in deployment["model_info"]), \
+                    self.assertNoLogs(LOGGER, level="WARNING"):
+                call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning=reasoning), deployment)
+                self.assertEqual(call["reasoning"], reasoning)
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.called(self.routed(reasoning_effort="none"), gpt5)["reasoning_effort"], "none")
+        # With the object, LiteLLM's mapper does not judge reasoning_effort, which a deployment can set.
+        default = self.model_deployment("gpt-5", "openai/gpt-5")
+        default["litellm_params"]["reasoning_effort"] = "none"
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  default)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"effort": "high"}, "none"))
+        # The mapper judges the levels of a model of the series only: the price table also marks none as refused for
+        # gpt-5-chat.
+        chat_model = self.model_deployment("gpt-5-chat", "openai/gpt-5-chat")
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "none"}),
+                                  chat_model)
+        self.assertEqual(call["reasoning"], {"effort": "none"})
+
+    def test_on_the_responses_api_a_reasoning_effort_that_a_removed_object_overrode_goes_too(self):
+        # First review of #752: LiteLLM's Responses API sends reasoning_effort, which a deployment can set as a default,
+        # in place of a reasoning object that goes. Removing the object that overrode it sent the default: gpt-5.1 with
+        # a default of xhigh, which LiteLLM's mapper refuses, answered 400, and a default of high changed the request.
+        # Both go, and the model reasons at its default effort; the rest of an object stays.
+        self.with_gpt5_rules()
+        self.with_declared_efforts()
+        self.with_responses_api()
+        default = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        for effort in ("xhigh", "high"):
+            default["litellm_params"]["reasoning_effort"] = effort
+            with self.subTest(default=effort):
+                with self.assertLogs(LOGGER, level="WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                                      reasoning={"effort": "minimal"}), default)
+                self.assertFalse({"reasoning", "reasoning_effort"} & set(call))
+                self.assertEqual(len(logs.output), 2)
+                self.assertIn("removed reasoning.effort minimal from a request", logs.output[0])
+                self.assertIn(f"removed reasoning_effort {effort} from a request", logs.output[1])
+                self.assertIn("in place of the reasoning object that the guard removed", logs.output[1])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi",
+                                              reasoning={"effort": "minimal", "summary": "auto"}), default)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"summary": "auto"}, "high"))
+        self.assertEqual(len(logs.output), 1)
+        # A Copilot route of a model that takes no effort: both go.
+        haiku = self.copilot_route("claude-haiku-4.5", ())
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"},
+                                              reasoning_effort="low"), haiku)
+        self.assertFalse({"reasoning", "reasoning_effort"} & set(call))
+        self.assertIn("removed reasoning.effort high", logs.output[0])
+        self.assertIn("removed reasoning_effort low", logs.output[1])
+        # With the rest of the object, LiteLLM sends that object without an effort, and not reasoning_effort: the
+        # Copilot proxy has no effort to pass on.
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning_effort="low",
+                                              reasoning={"effort": "high", "summary": "auto"}), haiku)
+        self.assertEqual((call["reasoning"], call["reasoning_effort"]), ({"summary": "auto"}, "low"))
+        self.assertNotIn("extra_body", call)
+        self.assertEqual(len(logs.output), 1)
+        # On Chat Completions, LiteLLM sends reasoning_effort itself, and judges it by itself.
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="high", reasoning={"effort": "high"}), haiku)
+        self.assertFalse({"reasoning", "reasoning_effort"} & set(call))
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn("in place of", logs.output[0] + logs.output[1])
+        # A reasoning_effort that the guard leaves stays beside an object that goes: here one that the call's
+        # additional_drop_params name, which LiteLLM removes itself.
+        none_taken = self.model_deployment("gpt-5", "openai/gpt-5")
+        none_taken["model_info"].update(supports_reasoning=True, reasoning_effort_levels=[])
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="high", reasoning={"effort": "high"},
+                                           additional_drop_params=["reasoning_effort"]), none_taken)
+        self.assertNotIn("reasoning", call)
+        self.assertEqual(call["reasoning_effort"], "high")
+        self.assertEqual(len(logs.output), 1)
+
+    def test_an_effort_that_litellm_takes_stays_where_the_levels_are_not_known(self):
         self.with_azure_gpt5_rule(none_effort=("gpt-5.4-nano", "azure/gpt-6-sol"))
         self.with_gpt5_rule(none_effort=("gpt-5.4-nano",))
         for deployment in (self.model_deployment("gpt-5.4-nano", "azure/gpt-5.4-nano"),
                            # Named after no model; LiteLLM goes by base_model.
                            self.model_deployment("enterprise-sol", "azure/enterprise", base_model="azure/gpt-6-sol"),
-                           # Copilot routes and other providers decide themselves.
+                           # An Agent's Copilot route without GitHub's list, another LiteLLM proxy, and OpenAI, which
+                           # takes none, decide themselves.
+                           self.copilot_route("gpt-6-astra"),
                            self.model_deployment("gpt-6-astra", "litellm_proxy/gpt-6-astra"),
                            self.model_deployment("gpt-6-astra", "openai/gpt-6-astra"),
                            # Not of the series LiteLLM applies the rule to.
                            self.model_deployment("gpt-4.1", "azure/gpt-4.1")):
-            with self.subTest(deployment=deployment["litellm_params"]["model"]):
-                request = self.routed(reasoning_effort="none")
-                self.filtered(request, [deployment], deployment["model_name"])
-                self.assertEqual(request["reasoning_effort"], "none")
+            with self.subTest(deployment=deployment["litellm_params"]["model"]), \
+                    self.assertNoLogs(LOGGER, level="WARNING"):
+                self.assertEqual(self.called(self.routed(reasoning_effort="none"), deployment)["reasoning_effort"], "none")
         astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
         for effort in ("low", {"effort": "high"}, None):
             with self.subTest(effort=effort):
-                request = self.routed(reasoning_effort=effort)
-                self.filtered(request, [astra], "gpt-6-astra")
-                self.assertEqual(request["reasoning_effort"], effort)
+                self.assertEqual(self.called(self.routed(reasoning_effort=effort), astra)["reasoning_effort"], effort)
 
-    def test_one_azure_deployment_that_refuses_no_reasoning_is_enough(self):
+    def test_each_deployment_of_a_name_keeps_an_effort_of_none_it_takes(self):
         self.with_azure_gpt5_rule()
-        deployments = [self.model_deployment("gpt-6-astra", "litellm_proxy/gpt-6-astra"),
-                       self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")]
         request = self.routed(reasoning_effort="none")
-        self.filtered(request, deployments, "gpt-6-astra")
-        self.assertNotIn("reasoning_effort", request)
-    def test_without_litellms_rule_nothing_is_removed(self):
-        terra = self.model_deployment("gpt-5.6-terra", "azure/gpt-5.6-terra")
-        request = self.routed(temperature=0)
-        self.filtered(request, [terra], "gpt-5.6-terra")
-        self.assertEqual(request["temperature"], 0)
+        copilot = self.called(request, self.copilot_route("gpt-6-astra"))
+        self.assertEqual(copilot["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", self.called(request, self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")))
+        self.assertEqual(request["reasoning_effort"], "none")
+
+    def with_declared_efforts(self):
+        """LiteLLM's reader of the reasoning efforts that a deployment declares (reasoning_effort_levels), without its
+        answer to which efforts a deployment takes, or its resolution of a call's effort."""
+        self.install_modules({EFFORT_CAPABILITY: {"deployment_reasoning_effort_levels": deployment_reasoning_effort_levels}})
+
+    def test_an_effort_of_none_that_the_deployment_declares_stays(self):
+        # Review of #729: an Azure deployment can declare none in model_info.reasoning_effort_levels although the
+        # price table does not mark its model as taking it. LiteLLM takes the declaration, and so does the guard.
+        self.with_gpt5_rules()
+        astra = self.model_deployment("gpt-6-astra", "azure/gpt-6-astra")
+        astra["model_info"]["reasoning_effort_levels"] = ["none", "low", "medium", "high"]
+        undeclared = copy.deepcopy(astra)
+        undeclared["model_info"]["reasoning_effort_levels"] = ["low", "medium", "high"]
+        # Without LiteLLM's reader, as in a LiteLLM that reads no declaration, the table decides.
+        self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="none"), astra))
+        self.with_declared_efforts()
+        for effort in ("none", {"effort": "none"}):
+            with self.subTest(effort=effort):
+                call = self.called(self.routed(reasoning_effort=effort, temperature=0), astra)
+                self.assertEqual(call["reasoning_effort"], effort)
+                # LiteLLM's rule for sampling goes by the table: it refuses temperature 0 all the same.
+                self.assertNotIn("temperature", call)
+        # The declaration alone tells the levels that the deployment takes, as it tells LiteLLM how to round an
+        # effort (first review of #752).
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), undeclared)["reasoning_effort"], "low")
+        # With LiteLLM's answer, the declared levels are those that the deployment takes.
+        self.with_efforts()
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), astra)["reasoning_effort"], "none")
+        self.assertEqual(self.called(self.routed(reasoning_effort="none"), undeclared)["reasoning_effort"], "low")
 
     # ----- reasoning parameters for models that do not reason -----
 
-    def with_supported_params(self, reasoning=(), unknown=(), failing=()):
-        """LiteLLM's get_supported_openai_params, as 1.108.3 states it, for (model, provider, base_model).
+    def with_supported_params(self, reasoning=(), unknown=(), failing=(), no_sampling=(), unlisted=()):
+        """LiteLLM's get_supported_openai_params, as 1.110.1 has it, for (model, provider, base_model).
 
-        A model or base_model in reasoning supports reasoning_effort; a model in
-        unknown gives None; a model in failing raises. Records each call.
+        A model or base_model in reasoning supports reasoning_effort; on Azure, a base_model picks LiteLLM's
+        configuration, which lists its own parameters for the model too, so the base_model decides there. One in
+        no_sampling lacks top_p, logprobs and top_logprobs, as a model of the GPT-5 series that takes no effort of
+        none; a model in unknown gives None; a model in failing raises; a model in unlisted, which LiteLLM's catalogue
+        does not have, gets every parameter of its provider, reasoning_effort too. Records each call.
         """
         calls = []
 
@@ -1933,8 +6306,11 @@ class GuardTest(unittest.TestCase):
                 raise ValueError("lookup failed")
             if model in unknown:
                 return None
-            params = ["max_tokens", "temperature", "top_p"]
-            if model in reasoning or base_model in reasoning:
+            judged = (base_model,) if custom_llm_provider == "azure" and base_model else (model, base_model)
+            params = ["max_tokens", "temperature"]
+            if not any(name in no_sampling for name in judged):
+                params += ["top_p", "logprobs", "top_logprobs"]
+            if any(name in reasoning for name in judged) or model in unlisted:
                 params.append("reasoning_effort")
             return params
 
@@ -1963,10 +6339,9 @@ class GuardTest(unittest.TestCase):
             with self.subTest(bucket=bucket):
                 request = self.routed(bucket=bucket, reasoning_effort="high", max_tokens=16)
                 with self.assertLogs(LOGGER, level="WARNING") as logs:
-                    kept = self.filtered(request, [mini], "gpt-4.1-mini")
-                self.assertEqual(kept, [mini])
-                self.assertNotIn("reasoning_effort", request)
-                self.assertEqual(request["max_tokens"], 16)
+                    call = self.called(request, mini)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual(call["max_tokens"], 16)
                 self.assertIn("removed reasoning_effort", logs.output[0])
                 self.assertIn("the router auto sent to gpt-4.1-mini", logs.output[0])
         self.assertIn(("gpt-4.1-mini", "azure", None), calls)
@@ -1977,17 +6352,17 @@ class GuardTest(unittest.TestCase):
         request = self.routed(bucket="litellm_metadata", reasoning={"effort": "medium", "summary": "auto"},
                               input=[{"role": "user", "content": "hi"}])
         with self.assertLogs(LOGGER, level="WARNING"):
-            self.filtered(request, [mini], "gpt-4.1-mini")
-        self.assertNotIn("reasoning", request)
-        self.assertEqual(request["input"], [{"role": "user", "content": "hi"}])
+            call = self.called(request, mini, "aresponses")
+        self.assertNotIn("reasoning", call)
+        self.assertEqual(call["input"], [{"role": "user", "content": "hi"}])
 
     def test_a_model_asked_for_by_name_that_does_not_reason_gets_no_reasoning_effort(self):
         self.with_supported_params()
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
         request = {"metadata": {"user_api_key_auth": Key(["cetirun-shared"])}, "reasoning_effort": "low"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
-            self.filtered(request, [mini], "gpt-4.1-mini")
-        self.assertNotIn("reasoning_effort", request)
+            call = self.called(request, mini)
+        self.assertNotIn("reasoning_effort", call)
         self.assertIn("for gpt-4.1-mini", logs.output[0])
 
     def test_reasoning_stays_where_litellm_knows_it_is_taken_or_cannot_tell(self):
@@ -2004,45 +6379,82 @@ class GuardTest(unittest.TestCase):
                 self.model_deployment("mystery", "azure/mystery"),
                 self.model_deployment("broken", "azure/broken")):
             with self.subTest(deployment=deployment["litellm_params"]):
-                request = self.routed(reasoning_effort="high", reasoning={"effort": "high"})
-                self.filtered(request, [deployment], deployment["model_name"])
-                self.assertEqual(request["reasoning_effort"], "high")
-                self.assertEqual(request["reasoning"], {"effort": "high"})
+                call = self.called(self.routed(reasoning_effort="high", reasoning={"effort": "high"}), deployment)
+                self.assertEqual(call["reasoning_effort"], "high")
+                self.assertEqual(call["reasoning"], {"effort": "high"})
         self.assertIn(("enterprise", "azure", "gpt-5"), calls)
         self.assertFalse([call for call in calls if call[1] in ("litellm_proxy", "github_copilot")])
 
-    def test_one_deployment_that_reasons_keeps_the_effort(self):
-        # The deployment that reasons may serve the request.
+    def test_a_reasoning_parameter_that_the_call_allows_stays(self):
+        # Review of #729: a compatible backend can take reasoning_effort through litellm_params.allowed_openai_params,
+        # and a request can allow it too; LiteLLM's check then lets it through, and LiteLLM sends it.
+        self.with_supported_params()
+        mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
+        allowing = copy.deepcopy(mini)
+        allowing["litellm_params"]["allowed_openai_params"] = ["reasoning_effort"]
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            call = self.called(self.routed(reasoning_effort="low", reasoning={"effort": "low"}), allowing)
+        self.assertEqual(call["reasoning_effort"], "low")
+        # The other form is not allowed.
+        self.assertNotIn("reasoning", call)
+        self.assertIn("removed reasoning from", logs.output[0])
+        call = self.called(self.routed(reasoning_effort="low", allowed_openai_params=["reasoning_effort"]), mini)
+        self.assertEqual(call["reasoning_effort"], "low")
+        responses = self.routed(bucket="litellm_metadata", reasoning={"effort": "low"}, allowed_openai_params=["reasoning"])
+        self.assertEqual(self.called(responses, mini, "aresponses")["reasoning"], {"effort": "low"})
+        # Without an allowance, as before.
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.assertNotIn("reasoning_effort", self.called(self.routed(reasoning_effort="low"), mini))
+
+    def test_each_deployment_of_a_name_keeps_the_effort_if_it_reasons(self):
+        # Each call is judged by the deployment it goes to. Before LiteLLM 1.110.1, the filter kept the effort
+        # when any deployment of the name reasoned, and a call to one that did not failed with LiteLLM's 400.
         self.with_supported_params(reasoning=("gpt-5",))
-        deployments = [self.model_deployment("mixed", "azure/gpt-4.1-mini"), self.model_deployment("mixed", "azure/gpt-5")]
         request = self.routed(reasoning_effort="high")
-        self.filtered(request, deployments, "mixed")
-        self.assertEqual(request["reasoning_effort"], "high")
-        deployments = [self.model_deployment("mixed", "azure/gpt-4.1-mini"),
-                       self.model_deployment("mixed", "litellm_proxy/gpt-4.1-mini")]
-        request = self.routed(reasoning_effort="high")
-        self.filtered(request, deployments, "mixed")
+        for deployment, kept in ((self.model_deployment("mixed", "azure/gpt-5"), True),
+                                 (self.model_deployment("mixed", "litellm_proxy/gpt-4.1-mini"), True),
+                                 (self.model_deployment("mixed", "azure/gpt-4.1-mini"), False)):
+            with self.subTest(deployment=deployment["litellm_params"]["model"]):
+                self.assertEqual("reasoning_effort" in self.called(request, deployment), kept)
         self.assertEqual(request["reasoning_effort"], "high")
 
     def test_an_effort_of_none_goes_from_a_model_that_does_not_reason(self):
-        self.with_azure_gpt5_rule()
+        self.with_efforts()
         self.with_supported_params()
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
         for effort in ("none", {"effort": "none"}):
             with self.subTest(effort=effort):
-                request = self.routed(reasoning_effort=effort, temperature=0)
                 with self.assertLogs(LOGGER, level="WARNING") as logs:
-                    self.filtered(request, [mini], "gpt-4.1-mini")
-                self.assertNotIn("reasoning_effort", request)
-                self.assertEqual(request["temperature"], 0)
+                    call = self.called(self.routed(reasoning_effort=effort, temperature=0), mini)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual(call["temperature"], 0)
                 self.assertEqual(len(logs.output), 1)
 
     def test_without_reasoning_parameters_nothing_is_looked_up(self):
         calls = self.with_supported_params()
         mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
-        request = self.routed(max_tokens=16)
-        self.filtered(request, [mini], "gpt-4.1-mini")
+        self.called(self.routed(max_tokens=16), mini)
         self.assertEqual(calls, [])
+
+    def test_the_filter_leaves_the_parameters_to_the_call(self):
+        # LiteLLM 1.110.1 gives the filter a copy of the request: a parameter that it removed reached the
+        # deployment. The filter now changes none of them, and logs none.
+        self.with_supported_params()
+        self.with_gpt5_rule()
+        self.with_efforts()
+        for deployment, params in ((self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini"), {"reasoning_effort": "high"}),
+                                   (self.model_deployment("gpt-6-sol", "azure/gpt-6-sol"), {"temperature": 0}),
+                                   (self.model_deployment("gpt-6-astra", "azure/gpt-6-astra"), {"reasoning_effort": "none"})):
+            with self.subTest(deployment=deployment["model_name"]):
+                request = self.routed(**params)
+                with self.assertNoLogs(LOGGER, level="WARNING"):
+                    self.assertEqual(self.filtered(request, [deployment], deployment["model_name"]), [deployment])
+                self.assertEqual({name: request[name] for name in params}, params)
+
+    def test_a_call_without_a_model_is_left_alone(self):
+        for kwargs in ({"reasoning_effort": "high", "temperature": 0}, {"model": None}, {"model": ""}, None, []):
+            with self.subTest(kwargs=kwargs), self.assertNoLogs(LOGGER, level="WARNING"):
+                self.assertIsNone(asyncio.run(self.guard.async_pre_call_deployment_hook(kwargs, None)))
 
     # ----- encrypted reasoning without the Gateway's mark -----
 
@@ -2308,21 +6720,24 @@ class GuardTest(unittest.TestCase):
         self.install_listing(proxy_loaded=True, deployed_argument=True)
         self.install_savings()
         self.install_responses_utils()
-        self.install_router_modules()
+        self.install_router_modules(self.calling_router())
         self.install_answer_modules()
         self.install_upstream_info()
-        self.install_catalog()
+        self.install_catalog(rows={**CATALOG_ROWS, **LOADED_ROWS})
+        self.with_litellms_rules(catalog=False)
+        self.with_responses_websocket()
         for install in (self.module.install_mark_form, self.module.install_router_alias_listing,
-                        self.module.install_savings_provider_lookup):
+                        self.module.install_savings_provider_lookup, self.module.install_unshared_effort_levels):
             self.assertTrue(install())
         self.assertEqual(self.module.exercise_patches(),
                          {**dict.fromkeys(self.module.PATCHED, True), "credentials_cooldown": True,
-                          "credentials_answer": True, "table_limits": True})
+                          "credentials_answer": True, "table_limits": True, "reasoning_rules": True,
+                          "call_changes": True})
 
     def test_the_build_check_keeps_the_exercises_out_of_the_log(self):
-        # The exercises fail requests and a credential on purpose: neither the guard's log lines nor LiteLLM's show
-        # them as failures of the build, and both logs work again afterwards.
-        loggers = [logging.getLogger(name) for name in (LOGGER, LITELLM_LOGGER)]
+        # The exercises fail requests and a credential on purpose: neither the guard's log lines nor LiteLLM's, its
+        # router's included, show them as failures of the build, and the logs work again afterwards.
+        loggers = [logging.getLogger(name) for name in (LOGGER, LITELLM_LOGGER, ROUTER_LOGGER)]
 
         def noisy():
             for logger in loggers:
@@ -2331,9 +6746,9 @@ class GuardTest(unittest.TestCase):
 
         for name in [name for name in vars(self.module) if name.startswith("exercise_") and name != "exercise_patches"]:
             setattr(self.module, name, noisy)
-        with self.assertNoLogs(LOGGER), self.assertNoLogs(LITELLM_LOGGER):
+        with self.assertNoLogs(LOGGER), self.assertNoLogs(LITELLM_LOGGER), self.assertNoLogs(ROUTER_LOGGER):
             self.assertTrue(all(value is True for value in self.module.exercise_patches().values()))
-        self.assertEqual([logger.disabled for logger in loggers], [False, False])
+        self.assertEqual([logger.disabled for logger in loggers], [False, False, False])
 
     def test_items_in_the_gateways_form_are_marked(self):
         self.with_affinity(EncryptedContentAffinityCheck())
@@ -2786,6 +7201,1042 @@ class GuardTest(unittest.TestCase):
         self.install_router_modules(Router)
         self.assertIs(self.module.exercise_credentials_cooldown(), False)
 
+    # ----- what the guard removes from a call, through LiteLLM's router -----
+
+    def calling_router(self, uses_the_answer=True, endpoints=CallingRouter.endpoints, fills_credentials=True):
+        """CallingRouter with the callbacks of the guard's LiteLLM, which do not include the guard."""
+        if not hasattr(self.module.litellm, "callbacks"):
+            self.module.litellm.callbacks = []
+            self.addCleanup(delattr, self.module.litellm, "callbacks")
+        return type("Router", (CallingRouter,), {"litellm": self.module.litellm, "uses_the_answer": uses_the_answer,
+                                                 "endpoints": endpoints, "fills_credentials": fills_credentials})
+
+    def with_litellms_rules(self, catalog=True):
+        """LiteLLM's pieces that the guard's changes to a call read: its resolution of a call's provider, its
+        parameters for the models, its rules for the series on OpenAI, Azure and Azure AI Foundry (gpt-5.1 takes none
+        and defaults to it, refuses xhigh; gpt-5.5 takes none and defaults to another level), its answer to which
+        reasoning efforts a deployment takes, with the catalog's rows unless catalog is off, its resolution of a call's
+        effort, its Responses API, its removal of a path that additional_drop_params name, its choice of API for a
+        Messages API call, its answer to whether a Chat Completions call ends in its Responses API, its rounding of a
+        level onto the declared ones, its catalog as loaded, and its stored credentials, of which it has none."""
+        self.with_provider_resolution()
+        self.with_supported_params(reasoning=("gpt-5", f"gpt-5-{self.module.EXERCISE_MODEL}", "gpt-5.1", "gpt-5.4",
+                                              "gpt-5.5", "gpt-6-sol", f"gpt-6-{self.module.EXERCISE_MODEL}"),
+                                   no_sampling=("gpt-5",), unlisted=("team/gpt-4o",))
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal", "xhigh")})
+        self.with_azure_gpt5_rule()
+        self.with_foundry_rule()
+        self.with_efforts(catalog=catalog)
+        self.with_responses_api()
+        self.with_nested_drops()
+        self.with_messages_api()
+        self.with_chat_bridge()
+        self.with_effort_strength()
+        self.with_loaded_catalog(LOADED_ROWS)
+        self.with_extra_body_builder()
+        self.with_stored_credentials()
+
+    def with_effort_strength(self):
+        """LiteLLM's rounding of a level onto the levels that a deployment declares (nearest_declared_reasoning_effort)."""
+        self.set_module_attribute(EFFORT_STRENGTH, "nearest_declared_reasoning_effort", nearest_declared_reasoning_effort)
+
+    def test_the_build_calls_each_deployment_without_what_the_guard_removed(self):
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        credentials = self.module.litellm.credential_list
+        callbacks = self.module.litellm.callbacks
+        missing = object()
+        previous = getattr(self.module.litellm, "model_alias_map", missing)
+        self.module.litellm.model_alias_map = renames = {"openai/elsewhere": "openai/gpt-4o"}
+        self.addCleanup(lambda: delattr(self.module.litellm, "model_alias_map") if previous is missing
+                        else setattr(self.module.litellm, "model_alias_map", previous))
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # gpt-4o's effort; gpt-5's sampling; gpt-5 on Azure: none as its weakest level, then the sampling; the
+        # sampling of the Azure deployment with a name of its own, of gpt-5 on Foundry, of the Foundry deployment that
+        # LiteLLM calls through Azure, and of the one whose base_url names Azure's endpoint; none for the Azure
+        # deployment whose levels are not known; the effort that additional_drop_params name by a path; the sampling of
+        # the Azure deployment whose deployment_id names gpt-5, of the one with the azure flag, and of the one that
+        # model_alias_map renames to gpt-5, of the Foundry deployment whose stored credential names Azure's endpoint,
+        # and of gpt-5 on Foundry's own endpoint with such a credential; then, on the
+        # Responses API, the sampling of the call that LiteLLM's mapper judges by the deployment's name, gpt-4o's
+        # reasoning that the call allows, the reasoning of gpt-4o under a path, and none as gpt-5's weakest level;
+        # then, on Chat Completions, low for none to the deployment that declares low and high, xhigh for max to
+        # Azure's gpt-6-sol, none that goes from a call with a function tool to gpt-5.4 on an endpoint of its own, and
+        # low for none where the deployment lists the Responses API, xhigh for max to Azure's gpt-6-sol with the
+        # summary that the call drops by its name, xhigh for the default max in the extra_body of another deployment
+        # of Azure's gpt-6-sol, and that max gone for a model of the series whose levels are not known, low for the
+        # default none of gpt-5.1 that declares low and high, and then its sampling, of the call and of extra_body; the
+        # sampling of gpt-5.5 with a default of none in extra_body, which LiteLLM's check refuses by the call's own
+        # effort; minimal for the default none of the reasoning object in the extra_body of gpt-5 on the Responses API,
+        # and low for the default none of such an object of gpt-5.1 that declares low and high, and then its sampling,
+        # of the call and of extra_body; low for that default of another such deployment, and the temperature of the
+        # call that the deployment allows, which the provider refuses beside low; high for xhigh at the top of gpt-5.1,
+        # then the call's logprobs beside it, and the top_logprobs of extra_body without them; none in the extra_body of
+        # gpt-5.4 on an endpoint of its own, which low would send through the Responses API; then, for the Responses API
+        # calls that LiteLLM makes through Chat Completions, kept off its Responses API, max that goes from the Chat
+        # Completions call to a model of the GPT-6 series whose levels are not known, and low for none to a deployment
+        # that declares low and high before its drop_params drop none. Nothing from the deployments that LiteLLM calls
+        # through Azure for gpt-4o, from the other Responses API calls that LiteLLM makes through Chat Completions or
+        # to Foundry's api_base, among them none for gpt-6-astra that model_alias_map renames to gpt-5.1 on Chat
+        # Completions, from the deployment with a default effort at the top and another in extra_body, or from the
+        # Messages API calls.
+        self.assertEqual(len(logs.output), 42)
+        self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-base-url,", logs.output[7])
+        self.assertIn("removed reasoning_effort none from a request for cetirun-exercise-azure-unknown", logs.output[8])
+        self.assertIn("removed reasoning_effort.effort from a request for cetirun-exercise-azure-nested before",
+                      logs.output[9])
+        self.assertIn("removed temperature from a request for cetirun-exercise-azure-deployment-id,", logs.output[10])
+        self.assertIn("removed temperature from a request for cetirun-exercise-azure-flag,", logs.output[11])
+        self.assertIn("removed temperature from a request for cetirun-exercise-alias,", logs.output[12])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-credential,", logs.output[13])
+        self.assertIn("removed temperature from a request for cetirun-exercise-foundry-credential-own,", logs.output[14])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses,", logs.output[15])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-no-reasoning,", logs.output[16])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-path,", logs.output[17])
+        self.assertIn("sent reasoning.effort none as minimal in a request for cetirun-exercise-responses-effort",
+                      logs.output[18])
+        self.assertIn("sent reasoning_effort none as low in a request for cetirun-exercise-declared", logs.output[19])
+        self.assertIn("sent reasoning_effort max as xhigh in a request for cetirun-exercise-sol", logs.output[20])
+        self.assertIn("removed reasoning_effort none from a request for cetirun-exercise-compatible, which takes low, "
+                      "high: with one of these", logs.output[21])
+        self.assertIn("sent reasoning_effort none as low in a request for cetirun-exercise-compatible-listed",
+                      logs.output[22])
+        self.assertIn("sent reasoning_effort max as xhigh in a request for cetirun-exercise-sol-summary",
+                      logs.output[23])
+        self.assertIn("sent extra_body.reasoning_effort max as xhigh in a request for cetirun-exercise-sol-default",
+                      logs.output[24])
+        self.assertIn("removed extra_body.reasoning_effort max from a request for cetirun-exercise-unknown-default",
+                      logs.output[25])
+        self.assertIn("sent extra_body.reasoning_effort none as low in a request for cetirun-exercise-low-default",
+                      logs.output[26])
+        self.assertIn("removed temperature from a request for cetirun-exercise-low-default,", logs.output[27])
+        self.assertIn("removed extra_body.temperature from a request for cetirun-exercise-low-default,",
+                      logs.output[28])
+        self.assertIn("removed temperature from a request for cetirun-exercise-strict-default,", logs.output[29])
+        self.assertIn("sent extra_body.reasoning.effort none as minimal in a request for "
+                      "cetirun-exercise-responses-default", logs.output[30])
+        self.assertIn("sent extra_body.reasoning.effort none as low in a request for "
+                      "cetirun-exercise-responses-low-default", logs.output[31])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses-low-default,", logs.output[32])
+        self.assertIn("removed extra_body.temperature from a request for cetirun-exercise-responses-low-default,",
+                      logs.output[33])
+        self.assertIn("sent extra_body.reasoning.effort none as low in a request for cetirun-exercise-responses-allowed",
+                      logs.output[34])
+        self.assertIn("removed temperature from a request for cetirun-exercise-responses-allowed,", logs.output[35])
+        self.assertIn("sent reasoning_effort xhigh as high in a request for cetirun-exercise-split-logprobs",
+                      logs.output[36])
+        self.assertIn("removed logprobs from a request for cetirun-exercise-split-logprobs,", logs.output[37])
+        self.assertIn("removed extra_body.top_logprobs from a request for cetirun-exercise-split-logprobs, as the "
+                      "provider refuses top_logprobs without the logprobs that the guard removed.", logs.output[38])
+        self.assertIn("removed extra_body.reasoning_effort none from a request for cetirun-exercise-chat-only-default, "
+                      "which takes low, high: with one of these, LiteLLM would send the call through its Responses API",
+                      logs.output[39])
+        self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
+                      "take it", logs.output[40])
+        self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
+                      logs.output[41])
+        # The guard is LiteLLM's callback for the exercise only.
+        self.assertIs(self.module.litellm.callbacks, callbacks)
+        self.assertNotIn(self.module.handler, callbacks)
+        # So are the exercise's names in LiteLLM's model_alias_map, and its credential in LiteLLM's stored ones.
+        self.assertIs(self.module.litellm.model_alias_map, renames)
+        self.assertEqual(renames, {"openai/elsewhere": "openai/gpt-4o"})
+        self.assertIs(self.module.litellm.credential_list, credentials)
+        self.assertEqual(credentials, [])
+
+    def test_the_build_needs_the_effort_of_extra_body_judged_where_the_levels_are_not_known(self):
+        # Fourth review of #752: a guard that judged only a call's own reasoning_effort for a deployment whose levels it
+        # does not know left max in the deployment's extra_body, which plain Chat Completions refuse.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        remove = self.module.remove_refused_effort
+        self.module.remove_refused_effort = (
+            lambda request_kwargs, deployment, asked, responses=False: remove(
+                request_kwargs, deployment,
+                {field: level for field, level in asked.items() if field != self.module.EXTRA_BODY_EFFORT}, responses))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.remove_refused_effort = remove
+        # Nor one that leaves a default of max in extra_body as it is where it knows the levels: Azure's gpt-6-sol got
+        # max. Fifth review of #752: the default of none that gpt-5.1 declaring low and high gets as low is another
+        # check.
+        put = self.module.set_effort_value
+        self.module.set_effort_value = lambda request_kwargs, field, value: (
+            None if field == self.module.EXTRA_BODY_EFFORT and value == "xhigh" else put(request_kwargs, field, value))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.set_effort_value = put
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+
+    def test_the_build_needs_the_effort_that_each_call_sends_as_litellm_sends_it(self):
+        # Fifth review of #752: a guard that judged the sampling without the effort of extra_body left temperature 0
+        # beside low for gpt-5.1; one that did not judge a reasoning object in the extra_body of a Responses API call
+        # sent none to gpt-5; and one that gave a Responses API call through Chat Completions a level before LiteLLM's
+        # model_alias_map named the model there sent low for none to gpt-6-astra, which the map renames to gpt-5.1.
+        # Sixth review of #752: and one that judged the sampling of a Responses API call without the reasoning object of
+        # its extra_body left temperature 0 beside low for gpt-5.1; one that kept only the effort of that object lost
+        # gpt-5's summary. Seventh review of #752: one that judged a Chat Completions call's sampling by the effort that
+        # the model gets alone left temperature 0 for gpt-5.5, which LiteLLM's check refuses; one that left the
+        # sampling parameters of extra_body left temperature 0 there beside low. Review 6266566001 of #752: one that
+        # judged the sampling beside the effort at the top where extra_body has one too lost gpt-5.1's logprobs beside the
+        # none of its extra_body; one that let a call's allowance keep a sampling parameter from the provider's check
+        # left temperature 0 beside low for gpt-5.1. And one that judged a Chat Completions call's own sampling beside
+        # the effort of extra_body as asked, not as sent, or ran the provider's check of a Responses API call only where
+        # drop_params put back what the call allows, left temperature 0 beside low for gpt-5.1.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        sent = self.module.chat_sent_effort
+        levels = self.module.requested_levels
+        overlaid = self.module.overlaid_reasoning
+        put = self.module.set_effort_value
+        overlay_sampling = self.module.strip_extra_body_sampling
+        refused_responses, mapped = self.module.responses_refused_sampling, self.module.responses_mapped
+        strip = self.module.strip_sampling
+        unpaired, resolved = self.module.strip_unpaired_top_logprobs, self.module.resolved_chat_reasoning
+        module = self.module
+
+        def raw_for_the_bridge(request_kwargs, deployment):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                return request_kwargs.get("reasoning_effort"), False
+            return resolved(request_kwargs, deployment)
+
+        def effort_only(request_kwargs, field, value):
+            if field == self.module.EXTRA_BODY_REASONING and isinstance(value, dict):
+                value = {"effort": value["effort"]} if "effort" in value else None
+            return put(request_kwargs, field, value)
+        hook = self.module.Guard.async_pre_call_deployment_hook
+
+        async def early(guard, kwargs, call_type):
+            if self.module.responses_call(call_type):
+                deployment = self.module.called_deployment(kwargs)
+                if self.module.responses_route(kwargs, deployment) == self.module.CHAT_COMPLETIONS:
+                    self.module.send_taken_effort(kwargs, deployment, True)
+            return await hook(guard, kwargs, call_type)
+
+        async def as_asked(guard, kwargs, call_type):
+            asked = copy.deepcopy(kwargs.get("extra_body"))
+
+            def beside_the_asked(request_kwargs, deployment, responses=False):
+                judged = (request_kwargs if responses or not isinstance(asked, dict)
+                          else {**request_kwargs, "extra_body": asked})
+                removed = module.refused_sampling(judged, deployment, responses)
+                for name in removed:
+                    request_kwargs.pop(name, None)
+                return removed
+
+            module.strip_sampling = beside_the_asked
+            try:
+                return await hook(guard, kwargs, call_type)
+            finally:
+                module.strip_sampling = strip
+
+        def restored_only(request_kwargs, deployment):
+            given = module.responses_sent(request_kwargs, deployment)
+            present = [name for name in module.RESPONSES_SAMPLING_PARAMETERS
+                       if given.get(name) is not None and not (name == "temperature" and given[name] == 1)]
+            judged = module.responses_mapped(request_kwargs, deployment) if present else None
+            if judged is None:
+                return []
+            restored = module.drops_params(request_kwargs) and bool(
+                module.allowed_parameters(request_kwargs) & set(module.RESPONSES_SAMPLING_PARAMETERS))
+            provided = (module.responses_mapped(request_kwargs, deployment,
+                                                module.overlaid_reasoning(request_kwargs) is not None, allowance=False)
+                        if restored else None)
+            return [name for name in present if name not in judged or (provided is not None and name not in provided)]
+
+        for name, attribute, mutated in (
+                ("sampling", "chat_sent_effort", lambda kwargs, deployment, found, checked=False: sent(
+                    {key: value for key, value in kwargs.items() if key != "extra_body"}, deployment, found, checked)),
+                ("overlay", "requested_levels", lambda kwargs, responses=False: {
+                    field: level for field, level in levels(kwargs, responses).items()
+                    if field != self.module.EXTRA_BODY_REASONING}),
+                ("early", None, early),
+                ("responses sampling", "overlaid_reasoning", lambda kwargs: None),
+                ("rest of the overlay", "set_effort_value", effort_only),
+                ("the model's effort alone", "chat_sent_effort",
+                 lambda kwargs, deployment, found, checked=False: sent(kwargs, deployment, found)),
+                ("extra_body's sampling", "strip_extra_body_sampling", lambda kwargs, deployment, responses=False: []),
+                ("extra_body's sampling on Chat Completions", "strip_extra_body_sampling",
+                 lambda kwargs, deployment, responses=False: overlay_sampling(kwargs, deployment, True)
+                 if responses else []),
+                ("extra_body's sampling on the Responses API", "strip_extra_body_sampling",
+                 lambda kwargs, deployment, responses=False: [] if responses
+                 else overlay_sampling(kwargs, deployment, False)),
+                ("the effort at the top over the one of extra_body", "chat_sent_effort",
+                 lambda kwargs, deployment, found, checked=False: sent(
+                     {key: value for key, value in kwargs.items() if key != "extra_body"}
+                     if kwargs.get("reasoning_effort") is not None else kwargs, deployment, found, checked)),
+                ("the provider's check with the call's allowance", "responses_mapped",
+                 lambda kwargs, deployment, overlaid=False, sampling=None, allowance=True: mapped(
+                     kwargs, deployment, overlaid, sampling)),
+                ("the call's sampling beside the effort of extra_body as asked", None, as_asked),
+                ("the provider's check only where drop_params put back a sampling parameter",
+                 "responses_refused_sampling", restored_only),
+                # Review 6274290271 of #752: gpt-5.1 sent top_logprobs of extra_body without the call's logprobs, which
+                # the guard removed; and gpt-5.4 on an endpoint of its own got low for the none of extra_body, which
+                # took a call with a function tool to the Responses API, as the guard asked the bridge with default.
+                ("top_logprobs left without the logprobs that the guard removed", "strip_unpaired_top_logprobs",
+                 lambda request_kwargs, asked: []),
+                ("the bridge asked with the call's raw effort", "resolved_chat_reasoning", raw_for_the_bridge)):
+            if attribute is None:
+                self.module.Guard.async_pre_call_deployment_hook = mutated
+            else:
+                setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"):
+                    self.assertIs(self.module.exercise_call_changes(), False)
+            finally:
+                self.module.chat_sent_effort, self.module.requested_levels = sent, levels
+                self.module.overlaid_reasoning, self.module.set_effort_value = overlaid, put
+                self.module.strip_extra_body_sampling = overlay_sampling
+                self.module.responses_refused_sampling, self.module.responses_mapped = refused_responses, mapped
+                self.module.strip_sampling = strip
+                self.module.strip_unpaired_top_logprobs, self.module.resolved_chat_reasoning = unpaired, resolved
+                self.module.Guard.async_pre_call_deployment_hook = hook
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # Nor one that keeps in extra_body what additional_drop_params name by its bare name, or a LiteLLM that keeps
+        # it: Azure's gpt-6-sol kept max for plain Chat Completions.
+        extra_body = self.module.chat_extra_body
+        self.module.chat_extra_body = lambda kwargs, packed=(): (
+            self.module.without_configured_drops({"extra_body": dict(kwargs["extra_body"])},
+                                                 self.module.configured_drops(kwargs)).get("extra_body")
+            if isinstance(kwargs.get("extra_body"), dict) else None)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.chat_extra_body = extra_body
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM whose builder drops nothing from extra_body, or one that packs a call's summary into it and
+        # drops it whole but leaves there each bare name that additional_drop_params list, which the guard's
+        # chat_extra_body leaves out as LiteLLM 1.110.1 does.
+        for name, builder in (
+                ("drops nothing", lambda optional_params, passed_params, custom_llm_provider, openai_params,
+                 additional_drop_params=None: {**optional_params,
+                                               "extra_body": dict(passed_params.get("extra_body") or {})}),
+                ("leaves the bare names", lambda optional_params, passed_params, custom_llm_provider, openai_params,
+                 additional_drop_params=None: add_provider_specific_params_to_optional_params(
+                     optional_params, passed_params, custom_llm_provider, openai_params,
+                     [drop for drop in additional_drop_params or () if drop == "extra_body"]))):
+            self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params", builder)
+            with self.subTest(name):
+                self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Review 6266566001 of #752: nor one that reads a call's summary at its top where LiteLLM packs it into
+        # extra_body before the drops, or a LiteLLM that does not pack it there.
+        self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params",
+                                  add_provider_specific_params_to_optional_params)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        packing = self.module.chat_extra_body
+        self.module.chat_extra_body = lambda kwargs, packed=(): packing(kwargs)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.chat_extra_body = packing
+        # Nor one that leaves out by its bare name only the summary of the call's own extra_body, or only the one that
+        # LiteLLM packs into it from the call's top: LiteLLM leaves out both.
+        drops_name = self.module.ADDITIONAL_DROPS
+
+        def by_name_for_packed_only(kwargs, packed=()):
+            drops, extra = kwargs.get(drops_name), kwargs.get("extra_body")
+            if not isinstance(drops, list) or not isinstance(extra, dict):
+                return packing(kwargs, packed)
+            own = [name for name in packed if kwargs.get(name) is not None]
+            return packing({**kwargs, drops_name: [name for name in drops if name not in extra or name in own]}, packed)
+
+        def by_name_for_own_only(kwargs, packed=()):
+            drops = kwargs.get(drops_name)
+            own = [name for name in packed if kwargs.get(name) is not None]
+            if not isinstance(drops, list) or not own:
+                return packing(kwargs, packed)
+            return packing({**kwargs, drops_name: [name for name in drops if name not in own]}, packed)
+
+        for name, mutated in (("the packed summary only", by_name_for_packed_only),
+                              ("the summary of the call's own extra_body only", by_name_for_own_only)):
+            self.module.chat_extra_body = mutated
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.chat_extra_body = packing
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        self.set_module_attribute(CATALOG, "add_provider_specific_params_to_optional_params",
+                                  lambda optional_params, passed_params, custom_llm_provider, openai_params,
+                                  additional_drop_params=None: add_provider_specific_params_to_optional_params(
+                                      optional_params, {name: value for name, value in passed_params.items()
+                                                        if name == "extra_body"}, custom_llm_provider, openai_params,
+                                      additional_drop_params))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+
+    def test_a_litellm_without_the_answer_for_a_model_that_does_not_reason_fails_the_build(self):
+        # Third review of #752: LiteLLM answers no level for a deployment whose model_info says that its model does not
+        # reason, and the guard sends that deployment no effort, whatever the rules for its model's name take.
+        self.with_litellms_rules()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        resolve = sys.modules[EFFORT_CAPABILITY].resolve_supported_reasoning_efforts
+        self.set_module_attribute(
+            EFFORT_CAPABILITY, "resolve_supported_reasoning_efforts",
+            lambda info, *, deployment_is_mapped: (None if info.get("supports_reasoning") is False
+                                                   else resolve(info, deployment_is_mapped=deployment_is_mapped)))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+
+    def test_the_build_needs_the_levels_of_the_calls_through_chat_completions_and_of_a_default(self):
+        # Third review of #752: a guard that left a Responses API call through Chat Completions to that call lost none,
+        # which drop_params drop as LiteLLM builds it; one that took that call for one through the Responses API kept
+        # max, which Chat Completions refuse; and one that did not read a deployment's default effort in extra_body
+        # sent it max.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        hook = self.module.handler.async_pre_call_deployment_hook
+
+        async def left_to_that_call(kwargs, call_type):
+            if self.module.responses_call(call_type):
+                deployment = self.module.called_deployment(kwargs)
+                if self.module.responses_route(kwargs, deployment) == self.module.CHAT_COMPLETIONS:
+                    return kwargs
+            return await hook(kwargs, call_type)
+
+        self.module.handler.async_pre_call_deployment_hook = left_to_that_call
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            del self.module.handler.async_pre_call_deployment_hook
+        self.assertFalse(any("cetirun-exercise-inner-declared," in line for line in logs.output), logs.output)
+        levels = self.module.requested_levels
+        for name, replacement, missed in (
+                ("SKIP_RESPONSES_BRIDGE", "cetirun-synthetic", "inner-unknown"),
+                ("requested_levels", lambda kwargs, responses=False: {
+                    field: level for field, level in levels(kwargs, responses).items()
+                    if field != self.module.EXTRA_BODY_EFFORT}, "sol-default")):
+            with self.subTest(name=name):
+                previous = getattr(self.module, name)
+                setattr(self.module, name, replacement)
+                try:
+                    with self.assertLogs(LOGGER, "WARNING") as logs:
+                        self.assertIs(self.module.exercise_call_changes(), False)
+                finally:
+                    setattr(self.module, name, previous)
+                self.assertFalse(any(f"cetirun-exercise-{missed}," in line for line in logs.output), logs.output)
+
+    def test_the_build_needs_the_effort_that_each_deployment_gets(self):
+        # First review of #752: the build looks at the effort that LiteLLM's router sends to the deployment of gpt-4o
+        # that declares low and high, and to gpt-6-sol on Azure. A guard that read no declaration removed the effort of
+        # none from gpt-4o, which does not reason, and the call went on without one.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        self.addCleanup(setattr, self.module, "deployment_declaration", self.module.deployment_declaration)
+        self.module.deployment_declaration = lambda deployment: None
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), False)
+        self.assertTrue(any("removed reasoning_effort" in line and "cetirun-exercise-declared," in line
+                            for line in logs.output), logs.output)
+
+    def test_the_build_needs_the_calls_that_litellm_makes_kept_as_they_are(self):
+        # Third review of #729: a guard that judged a Foundry deployment that LiteLLM calls through Azure by Foundry's
+        # rules left temperature 0, which LiteLLM refuses; one that judged a Responses API call that LiteLLM makes
+        # through Chat Completions by the mapper of the Responses API removed top_p, which LiteLLM sends.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        self.set_module_attribute(PROVIDER_LOGIC, "declared_authenticating_provider",
+                                  lambda model, custom_llm_provider=None: model)
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+        self.with_provider_resolution()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        self.set_module_attribute(RESPONSES_API, "_will_bridge_to_chat_completions", lambda *args: False)
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), False)
+        self.assertTrue(any("removed temperature, top_p from a request for cetirun-exercise-responses-chat," in line
+                            for line in logs.output))
+        # A guard that judged every Azure model as one that reasons removed temperature from the Foundry deployment
+        # that LiteLLM calls through Azure with base_model gpt-4o, which LiteLLM sends.
+        self.with_responses_api()
+        judged = self.module.call_reasoning_rules
+
+        def every_azure_model_reasons(deployment):
+            found = judged(deployment)
+            if found is None and self.module.deployment_provider(deployment)[1] == "azure":
+                return self.module.reasoning_rules("azure", "AzureOpenAIGPT5Config"), "gpt-5", "azure"
+            return found
+
+        self.module.call_reasoning_rules = every_azure_model_reasons
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), False)
+        self.assertTrue(any("removed temperature from a request for cetirun-exercise-foundry-azure-kept," in line
+                            for line in logs.output))
+
+    def test_the_build_needs_the_endpoint_that_each_api_calls(self):
+        # Fifth review of #729: a guard that judged a Chat Completions call by its api_base, Foundry's endpoint, and not
+        # by the base_url that LiteLLM calls, Azure's, left temperature 0 for azure_ai/gpt-4o backed by azure/gpt-5,
+        # which LiteLLM refuses; one that judged every call by its base_url removed the reasoning of a Responses API
+        # call to azure_ai/gpt-5 on Foundry's api_base, which LiteLLM sends.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        deployment = self.module.called_deployment
+        try:
+            self.module.called_deployment = lambda kwargs, chat=False: deployment(kwargs)
+            with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                self.module.exercise_call_changes()
+            self.module.called_deployment = lambda kwargs, chat=False: deployment(kwargs, True)
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed reasoning from a request for cetirun-exercise-responses-base-url," in line
+                                for line in logs.output))
+        finally:
+            self.module.called_deployment = deployment
+        # Nor is a LiteLLM whose Chat Completions call the api_base over the base_url: there, gpt-5 on Foundry refuses
+        # the temperature that the guard leaves for the base_model of Azure's endpoint.
+        self.install_router_modules(self.calling_router(endpoints=("api_base", "base_url")))
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+
+    def test_the_build_needs_the_model_and_the_provider_that_chat_completions_call(self):
+        # Sixth review of #729: a guard that judged an Azure Chat Completions call by its model, and not by its
+        # deployment_id, which LiteLLM calls, left temperature 0 for azure/gpt-4o with deployment_id gpt-5, which
+        # LiteLLM refuses, and removed it for azure/gpt-5 with deployment_id gpt-4o, which LiteLLM sends. One that did
+        # not take the azure flag left temperature 0 for gpt-4o backed by azure/gpt-5, which LiteLLM refuses on Azure,
+        # and removed it for gpt-5 backed by azure/gpt-4o, which LiteLLM sends there.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        deployment = self.module.called_deployment
+
+        def without(name, model=None):
+            return lambda kwargs, chat=False: deployment(
+                {key: value for key, value in kwargs.items()
+                 if key != name or model not in (None, kwargs.get("model"))}, chat)
+
+        try:
+            for name in ("deployment_id", "azure"):
+                self.module.called_deployment = without(name)
+                with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                    self.module.exercise_call_changes()
+            self.module.called_deployment = without("deployment_id", "azure/gpt-5")
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-azure-deployment-id-kept,"
+                                in line for line in logs.output))
+            self.module.called_deployment = without("azure", "gpt-5")
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-azure-flag-kept,"
+                                in line for line in logs.output))
+            # Seventh review of #729: nor one that judged a call by its model as named, not as LiteLLM's model_alias_map
+            # renames it.
+            for kept_only in (False, True):
+                def unaliased(kwargs, chat=False, kept_only=kept_only):
+                    renames = self.module.litellm.model_alias_map
+                    self.module.litellm.model_alias_map = {
+                        name: target for name, target in renames.items()
+                        if kept_only and name != f"openai/gpt-5-{self.module.EXERCISE_MODEL}-alias"}
+                    try:
+                        return deployment(kwargs, chat)
+                    finally:
+                        self.module.litellm.model_alias_map = renames
+
+                self.module.called_deployment = unaliased
+                with self.subTest(kept_only=kept_only):
+                    if kept_only:
+                        with self.assertLogs(LOGGER, "WARNING") as logs:
+                            self.assertIs(self.module.exercise_call_changes(), False)
+                        self.assertTrue(any("removed temperature from a request for cetirun-exercise-alias-kept,"
+                                            in line for line in logs.output))
+                    else:
+                        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                            self.module.exercise_call_changes()
+        finally:
+            self.module.called_deployment = deployment
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+
+    def test_the_build_needs_the_endpoint_of_a_stored_credential(self):
+        # Eighth review of #729: a guard that judged a call without the api_base of the stored credential that it
+        # names, which LiteLLM fills in after the deployment hook, left temperature 0 for azure_ai/gpt-4o backed by
+        # azure/gpt-5, which LiteLLM then refuses on Azure, and removed it for azure_ai/gpt-5 backed by azure/gpt-4o,
+        # which LiteLLM sends there. One that took that api_base over the deployment's own left temperature 0 for gpt-5
+        # on Foundry's model inference endpoint, which LiteLLM refuses there.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        filled, litellm = self.module.with_stored_credential, self.module.litellm
+
+        def over_the_calls_own(kwargs):
+            found = [credential for credential in litellm.credential_list
+                     if credential.credential_name == kwargs.get("litellm_credential_name")]
+            return {**kwargs, **found[0].credential_values} if found else kwargs
+
+        try:
+            for name, mutated in (("ignored", lambda kwargs: kwargs), ("over the call's own", over_the_calls_own)):
+                self.module.with_stored_credential = mutated
+                with self.subTest(name), self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+                    self.module.exercise_call_changes()
+            self.module.with_stored_credential = lambda kwargs: (
+                kwargs if kwargs.get("model") == "azure_ai/gpt-5" else filled(kwargs))
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+            self.assertTrue(any("removed temperature from a request for cetirun-exercise-foundry-credential-kept,"
+                                in line for line in logs.output))
+        finally:
+            self.module.with_stored_credential = filled
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # Nor is a LiteLLM that no longer fills in the credential: there, gpt-5 on Foundry refuses the temperature that
+        # the guard leaves for the base_model of the credential's Azure endpoint.
+        self.install_router_modules(self.calling_router(fills_credentials=False))
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+
+    def test_the_build_needs_a_messages_api_call_left_to_the_call_that_litellm_sends_it_through(self):
+        # Fourth and fifth reviews of #729: a guard that judged a Messages API call by the rules of Chat Completions
+        # removed temperature 0, which the Responses API took with the deployment's reasoning object of effort none,
+        # and which LiteLLM's formatter of the Messages API sends to a deployment that serves that API itself.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # Whichever API LiteLLM sends the call through.
+        self.with_messages_api(native=("anthropic", "openai"))
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), True)
+        # So did a guard that took a Messages API call for a call of another API.
+        self.with_messages_api()
+        self.module.MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages",))
+        try:
+            with self.assertLogs(LOGGER, "WARNING"):
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            self.module.MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages", "anthropic_messages"))
+        # And one that judged a call to the deployment's own Messages API by the rules of Chat Completions.
+        hook = self.module.handler.async_pre_call_deployment_hook
+
+        async def judged_as_chat(kwargs, call_type):
+            native = self.module.messages_call(call_type) and not self.module.messages_translated(
+                self.module.called_deployment(kwargs))
+            return await hook(kwargs, "acompletion" if native else call_type)
+
+        self.module.handler.async_pre_call_deployment_hook = judged_as_chat
+        try:
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                self.assertIs(self.module.exercise_call_changes(), False)
+        finally:
+            del self.module.handler.async_pre_call_deployment_hook
+        self.assertTrue(any("removed temperature from a request for cetirun-exercise-messages-native," in line
+                            for line in logs.output))
+
+    def test_a_litellm_that_calls_a_deployment_without_the_hooks_answer_fails_the_build(self):
+        # As LiteLLM 1.110.1 does with what async_filter_deployments changes: it gets a copy of the request.
+        self.install_router_modules(self.calling_router(uses_the_answer=False))
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"), self.assertRaises(ValueError):
+            self.module.exercise_call_changes()
+        self.assertNotIn(self.module.handler, self.module.litellm.callbacks)
+
+    def test_a_litellm_with_another_type_for_responses_api_calls_fails_the_build(self):
+        # The guard tells a Responses API call by the type that LiteLLM gives the deployment hook; with another type,
+        # it would judge the call by Chat Completions' rules.
+        async def aresponses(self, model, input, **params):
+            kwargs = await self.hooked(model, "aresponses_v2", input=input, **params)
+            return types.SimpleNamespace(output_text=kwargs["mock_response"])
+
+        self.install_router_modules(type("Router", (self.calling_router(),), {"aresponses": aresponses}))
+        self.with_litellms_rules()
+        with self.assertLogs(LOGGER, "WARNING"):
+            self.assertIs(self.module.exercise_call_changes(), False)
+        self.assertNotIn(self.module.handler, self.module.litellm.callbacks)
+
+    def test_a_litellm_without_its_answer_of_gpt5s_levels_fails_the_build(self):
+        # Without LiteLLM's answer to which efforts gpt-5 takes, the guard cannot send gpt-5's weakest level for none on
+        # the Responses API: it removes the effort that LiteLLM's mapper refuses.
+        self.install_router_modules(self.calling_router())
+        self.with_litellms_rules()
+        self.with_efforts(rows={name: row for name, row in EFFORT_ROWS.items() if name != "gpt-5"})
+        self.with_responses_api()
+        # with_efforts replaced litellm.utils, and with it LiteLLM's function for the stored credentials.
+        self.with_stored_credentials()
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            self.assertIs(self.module.exercise_call_changes(), False)
+        self.assertTrue(any("removed reasoning.effort none from a request for cetirun-exercise-responses-effort" in line
+                            for line in logs.output))
+
+    def test_the_build_needs_litellms_rules_and_answers(self):
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5", "gpt-6-sol"), no_sampling=("gpt-5",),
+                                   unlisted=("team/gpt-4o",))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal", "xhigh")})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # The earlier name of the module of Azure's rule, as LiteLLM before 1.110.1 has it, is found too.
+        self.with_azure_gpt5_rule(module="gpt_5_transformation")
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_foundry_rule()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # LiteLLM's resolution of a call's effort, without its answer to which efforts a deployment takes.
+        self.with_effort_resolution()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_efforts()
+        # Without the catalog as loaded, which the last step installs.
+        self.set_module_attribute(COST_MAP, "GetModelCostMap", None)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Third review of #729: and LiteLLM's resolution of the provider of a call.
+        self.with_provider_resolution()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Fourth review of #729: and LiteLLM's choice of API for a Messages API call, and its removal of a path that a
+        # call's additional_drop_params name.
+        self.with_messages_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_nested_drops()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # First review of #752: and LiteLLM's answer to whether a Chat Completions call ends in its Responses API, its
+        # rounding of a level onto the declared ones, and its catalog as loaded.
+        self.with_chat_bridge()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_effort_strength()
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_loaded_catalog(LOADED_ROWS)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Fifth review of #752: and LiteLLM's builder of a Chat Completions call's extra_body.
+        self.with_extra_body_builder()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Second review of #752: nor a LiteLLM that sends a call with a function tool to gpt-5.4 on OpenAI's endpoint
+        # through Chat Completions without an effort: the guard would remove none from such a call, which goes
+        # through the Responses API also without one.
+        bridge = sys.modules[BRIDGE_CHECK].responses_api_bridge_check
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, reasoning_effort=None, **kwargs: bridge(
+                                      model, *args, reasoning_effort=reasoning_effort, **kwargs)
+                                  if reasoning_effort not in (None, "none") else ({}, model))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", bridge)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # First review of #752: nor one that sends no call to Azure's gpt-6-sol through its Responses API: the guard
+        # would remove max, which that API takes, from such a call with a function tool.
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, custom_llm_provider, *args, **kwargs: ({}, model)
+                                  if custom_llm_provider == "azure" else bridge(model, custom_llm_provider, *args,
+                                                                                **kwargs))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check", bridge)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that refuses max on Chat Completions also where LiteLLM sends the call through its Responses API.
+        refuses = self.module.refuses_effort
+
+        def refused_on_any_route(deployment, level, request_kwargs=None):
+            found = self.module.call_reasoning_rules(deployment)
+            if (found is not None and level in getattr(found[0], "ROUTE_SPECIFIC_REASONING_EFFORTS", ())
+                    and level not in self.module.declared_efforts(deployment)):
+                return True
+            return refuses(deployment, level, request_kwargs)
+
+        self.module.refuses_effort = refused_on_any_route
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.refuses_effort = refuses
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Review 6274290271 of #752: nor one that asks the bridge with the call's raw effort, where LiteLLM resolves a
+        # default of default to no effort for a deployment that declares its levels first.
+        resolved = self.module.resolved_chat_reasoning
+
+        def raw_for_the_bridge(request_kwargs, deployment):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                return request_kwargs.get("reasoning_effort"), False
+            return resolved(request_kwargs, deployment)
+
+        self.module.resolved_chat_reasoning = raw_for_the_bridge
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.resolved_chat_reasoning = resolved
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Seventh review of #752: nor a guard that asks LiteLLM's bridge with the provider that LiteLLM resolves
+        # without the call's own endpoint: a process-wide one decides there.
+        resolve = self.module.resolved_call
+
+        def bridge_without_endpoint(model, provider, api_base):
+            if sys._getframe(1).f_code.co_name == "chat_ends_in_responses":
+                api_base = None
+            return resolve(model, provider, api_base)
+
+        for name, mutated in (("everywhere", lambda model, provider, api_base: resolve(model, provider, None)),
+                              ("for the bridge", bridge_without_endpoint)):
+            self.module.resolved_call = mutated
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.resolved_call = resolve
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM that resolves a call with an endpoint of its own by the process-wide one.
+        self.with_provider_resolution(process_wide_first=True)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_provider_resolution()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor one that leaves the field at a path that a call's additional_drop_params name.
+        self.set_module_attribute(NESTED_PATHS, "delete_nested_value", lambda data, path: dict(data))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_nested_drops()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Rules that take an effort of none for gpt-5 on Azure are not LiteLLM's: the later name decides.
+        self.with_azure_gpt5_rule(none_effort=("gpt-5",))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_azure_gpt5_rule()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor is a LiteLLM without a mapper of the Responses API for Azure: the guard would leave the parameters that
+        # LiteLLM refuses there.
+        self.with_responses_api(native=("openai", "azure_ai", "litellm_proxy"))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor is one that makes no Responses API call through Chat Completions when the deployment asks for that.
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        self.set_module_attribute(RESPONSES_API, "_will_bridge_to_chat_completions",
+                                  lambda model, provider, use_chat_completions_api, model_info, api_base: False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor a guard that reads the deployment's request for Chat Completions under another name.
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        self.module.USE_CHAT_COMPLETIONS = "cetirun-other"
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.module.USE_CHAT_COMPLETIONS = "use_chat_completions_api"
+        # Nor a LiteLLM that calls Foundry's deployment on Foundry's own endpoint through Azure.
+        self.with_provider_resolution(foundry_endpoint=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor a guard that judges each Foundry deployment by the rules of one that LiteLLM calls through Azure, also on
+        # Foundry's own endpoint. The route of a call is resolved apart (resolved_call), so the routes do not tell it.
+        self.with_provider_resolution()
+        provider_of = self.module.resolved_provider
+        self.module.resolved_provider = lambda model, provider, api_base: (
+            lambda found: (found[0], "azure") if found is not None and found[1] == "azure_ai" else found)(
+            provider_of(model, provider, api_base))
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.resolved_provider = provider_of
+        # Nor one that calls Foundry's deployment of gpt-4o on an Azure OpenAI endpoint through Foundry. The catalogue
+        # keeps gpt-5.4, whose routes the exercise asks about too, so only the rules for gpt-4o tell it.
+        self.with_provider_resolution(catalogued=("gpt-5", "gpt-5.4"))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one whose Responses API drops the prefix of Foundry's deployment that it calls through Azure, by which
+        # its mapper reads the price table's azure_ai/ row.
+        self.with_provider_resolution(keeps_prefix=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one whose mapper of the Responses API sends reasoning on for gpt-4o.
+        self.with_provider_resolution()
+        self.with_responses_api(refused_reasoning=())
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor a mapper that takes every level of gpt-5: the guard would send a level that LiteLLM refuses there.
+        self.with_responses_api(disabled={})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one whose mapper judges a model name with a path by the whole name, as Chat Completions do: the guard
+        # would remove the reasoning that it sends.
+        self.with_responses_api(last_part=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor is an answer that gpt-5 on Azure takes none.
+        self.with_efforts(rows={**EFFORT_ROWS, "azure/gpt-5": effort_row("azure", none=True, minimal=True)})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor a rule of the Copilot proxy that takes minimal for gpt-5.1.
+        self.with_efforts()
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("xhigh",)})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # The earlier name of the module of OpenAI's rule is found too.
+        for module in ("gpt_reasoning_transformation", "gpt_5_transformation"):
+            sys.modules.pop(f"litellm.llms.openai.chat.{module}", None)
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal", "xhigh")},
+                            module="gpt_5_transformation")
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Fourth review of #729: nor one whose Responses API keeps out, with drop_params, what the call allows: the
+        # sampling parameters, or the reasoning.
+        for restores in (False, ("reasoning",), ("temperature", "top_p")):
+            with self.subTest(restores=restores):
+                self.with_responses_api(restores=restores)
+                self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Review 6266566001 of #752: nor a guard whose check of the provider keeps a sampling parameter that the call
+        # allows, which LiteLLM's drop_params put back beside reasoning that gpt-5 refuses it with.
+        mapped = self.module.responses_mapped
+        self.module.responses_mapped = lambda kwargs, deployment, overlaid=False, sampling=None, allowance=True: mapped(
+            kwargs, deployment, overlaid, sampling)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.responses_mapped = mapped
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor rules that take xhigh for gpt-5.1, which LiteLLM drops with drop_params, or none as the default effort of
+        # gpt-5.5, which reasons when additional_drop_params remove its effort of none.
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal",)})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_gpt5_rule(none_effort=("gpt-5.1", "gpt-5.5"), refused={"gpt-5.1": ("minimal", "xhigh")})
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal", "xhigh")})
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM that sends a Messages API call to gpt-5 through the Messages API, or every such call through
+        # another API.
+        for native in (("anthropic", "openai"), ()):
+            with self.subTest(native=native):
+                self.with_messages_api(native=native)
+                self.assertIs(self.module.exercise_reasoning_rules(), False)
+        # Nor one that sends it so to a deployment that serves the Messages API itself.
+        self.with_messages_api(endpoints=False)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_messages_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor one whose mapper of the Responses API for Azure refuses the reasoning of gpt-4.1, which the guard would then
+        # remove although the call allows it.
+        self.with_responses_api(refusing=("openai", "azure"), refused_reasoning=("gpt-4o", "gpt-4.1"))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_responses_api()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that keeps the reasoning_effort that a call allows on the Responses API, where LiteLLM sends
+        # reasoning, or that reads no additional_drop_params on Chat Completions, or that keeps the reasoning that a
+        # call allows on the Responses API without its mapper, which refuses it for gpt-4o also then, or that asks the
+        # mapper whether a model reasons at the call's own level, which gpt-5 refuses for none.
+        allowed, reasoning = self.module.allowed_parameters, self.module.chat_reasoning
+        refuses, any_level = self.module.mapper_refuses_reasoning, self.module.mapper_refuses_any_reasoning
+        try:
+            self.module.allowed_parameters = lambda kwargs: allowed(kwargs) | (
+                {"reasoning"} if "reasoning_effort" in allowed(kwargs) else set())
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+            self.module.allowed_parameters = allowed
+            self.module.chat_reasoning = lambda kwargs, deployment: reasoning(
+                {name: value for name, value in kwargs.items() if name != "additional_drop_params"}, deployment)
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+            self.module.chat_reasoning = reasoning
+            self.module.mapper_refuses_reasoning = lambda kwargs, deployment: (
+                "reasoning" not in allowed(kwargs) and refuses(kwargs, deployment))
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+            self.module.mapper_refuses_reasoning = refuses
+            self.module.mapper_refuses_any_reasoning = refuses
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.allowed_parameters, self.module.chat_reasoning = allowed, reasoning
+            self.module.mapper_refuses_reasoning, self.module.mapper_refuses_any_reasoning = refuses, any_level
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Sixth review of #729: nor a guard that keeps the reasoning that the declared levels take on a Responses API
+        # call over HTTP, which the mapper refuses for openai/team/gpt-4o, or that removes it from a turn of a native
+        # Responses WebSocket, which LiteLLM sends without the mapper.
+        declaration = self.module.declaration_takes_effort
+        try:
+            for mapped in (True, False):
+                with self.subTest(mapped=mapped):
+                    self.module.declaration_takes_effort = (
+                        lambda kwargs, deployment, responses=False, given=True, forced=mapped:
+                        declaration(kwargs, deployment, responses, forced))
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.declaration_takes_effort = declaration
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a LiteLLM whose Chat Completions know openai/team/gpt-4o as a model that does not reason: the guard's rules
+        # for a model name with a path would not be LiteLLM's.
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5", "gpt-6-sol"), no_sampling=("gpt-5",))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_supported_params(reasoning=("gpt-5", "gpt-5.1", "gpt-5.5", "gpt-6-sol"), no_sampling=("gpt-5",),
+                                   unlisted=("team/gpt-4o",))
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Seventh review of #729: nor a guard that keeps a turn's reasoning by the declared levels only, and not where
+        # the deployment says that its model reasons.
+        declares = self.module.declares_reasoning
+        self.module.declares_reasoning = lambda deployment: False
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.declares_reasoning = declares
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # First review of #752: nor rules that leave nothing to the route, by which max would go to a plain Chat
+        # Completions call; nor a LiteLLM that sends no Chat Completions call through its Responses API, which takes
+        # max, or that has no catalog as loaded, or that rounds a declared level up whatever the deployment says.
+        self.with_gpt5_rule(none_effort=("gpt-5.1",), takes_none=("gpt-5.5",), refused={"gpt-5.1": ("minimal", "xhigh")},
+                            route_specific=())
+        self.with_azure_gpt5_rule()
+        sol = {"litellm_params": {"model": "azure/gpt-6-sol"}}
+        azure_rules = self.module.reasoning_rules("azure", "AzureOpenAIGPT5Config")
+        self.addCleanup(setattr, azure_rules, "ROUTE_SPECIFIC_REASONING_EFFORTS", frozenset(("max",)))
+        azure_rules.ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset()
+        self.assertIn("max", self.module.deployment_efforts(sol))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        azure_rules.ROUTE_SPECIFIC_REASONING_EFFORTS = frozenset(("max",))
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        self.set_module_attribute(BRIDGE_CHECK, "responses_api_bridge_check",
+                                  lambda model, *args, **kwargs: ({}, model))
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_chat_bridge()
+        self.with_loaded_catalog(EFFORT_ROWS)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_loaded_catalog(LOADED_ROWS)
+        self.set_module_attribute(EFFORT_CAPABILITY, "_deployment_rounding", lambda model_info: "up")
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.set_module_attribute(EFFORT_CAPABILITY, "_deployment_rounding", deployment_rounding)
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that leaves max out on the Responses API too, where gpt-6-sol takes it.
+        refuses = self.module.responses_refuses_effort
+        self.module.responses_refuses_effort = lambda deployment, level, request_kwargs=None: (
+            level == "max" or refuses(deployment, level, request_kwargs))
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.responses_refuses_effort = refuses
+        # Nor a LiteLLM that reads an empty declaration as none, or that rounds a declared level otherwise than the guard.
+        self.set_module_attribute(EFFORT_CAPABILITY, "deployment_reasoning_effort_levels",
+                                  lambda model_info: deployment_reasoning_effort_levels(model_info) or None)
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.set_module_attribute(EFFORT_CAPABILITY, "deployment_reasoning_effort_levels",
+                                  deployment_reasoning_effort_levels)
+        self.set_module_attribute(EFFORT_STRENGTH, "nearest_declared_reasoning_effort",
+                                  lambda level, declared, rounding="up": declared[-1])
+        self.assertIs(self.module.exercise_reasoning_rules(), False)
+        self.with_effort_strength()
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that reads an empty declaration as none for the levels that a deployment takes, or that judges the
+        # sampling of a Responses API call by an effort that the call's additional_drop_params remove: each has a check
+        # of its own in the rules' exercise.
+        declaration, sent = self.module.deployment_declaration, self.module.responses_sent
+        for name, attribute, mutated in (
+                ("empty declaration", "deployment_declaration", lambda deployment: declaration(deployment) or None),
+                ("drops", "responses_sent", lambda kwargs, deployment, overlaid=False: sent(
+                    {key: value for key, value in kwargs.items() if key != self.module.ADDITIONAL_DROPS}, deployment,
+                    overlaid))):
+            setattr(self.module, attribute, mutated)
+            try:
+                with self.subTest(name):
+                    self.assertIs(self.module.exercise_reasoning_rules(), False)
+            finally:
+                self.module.deployment_declaration, self.module.responses_sent = declaration, sent
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Fourth review of #752: nor a guard that asks LiteLLM whether a call goes through its Responses API with the
+        # reasoning summary that the call's additional_drop_params remove.
+        ends = self.module.chat_ends_in_responses
+        self.module.chat_ends_in_responses = lambda kwargs, deployment: ends(
+            {name: value for name, value in kwargs.items() if name != self.module.ADDITIONAL_DROPS}
+            if isinstance(kwargs, dict) else kwargs, deployment)
+        try:
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+        finally:
+            self.module.chat_ends_in_responses = ends
+        self.assertIs(self.module.exercise_reasoning_rules(), True)
+        # Nor a guard that sends gpt-5 on Azure, which takes no none, none or no level for none.
+        self.addCleanup(setattr, self.module, "taken_effort", self.module.taken_effort)
+        for sent in (lambda level, efforts: level, lambda level, efforts: None):
+            self.module.taken_effort = sent
+            self.assertIs(self.module.exercise_reasoning_rules(), False)
+
     # ----- how the proxy answers the refusal of the Gateway's credentials -----
 
     def install_modules(self, modules):
@@ -2895,15 +8346,20 @@ class GuardTest(unittest.TestCase):
 
     def install_catalog(self, backend=("model", "stripped"), **catalog):
         """LiteLLM's catalog (catalog_module) and model table, and the proxy's /model/info, which reads the catalog
-        (model_info_enrichment). The catalog's module keeps the resolution of credentials that is installed."""
+        (model_info_enrichment, model_info_lookups). The catalog's module keeps the resolution of credentials that is
+        installed. The catalog's lookups read the model table, which LiteLLM's router changes (CallingRouter); an
+        empty catalog finds no model, with the usual table."""
         proxy = dict(vars(sys.modules[PROXY_SERVER])) if PROXY_SERVER in sys.modules else {}
         litellm = dict(vars(sys.modules["litellm"])) if "litellm" in sys.modules else {}
         installed = getattr(sys.modules.get(CATALOG), "aresolve_api_key_secret_reference", None)
-        utils = vars(catalog_module(**catalog))
+        rows = catalog.pop("rows", None)
+        table = dict(rows or CATALOG_ROWS)
+        utils = vars(catalog_module(rows=table if rows or rows is None else rows, **catalog))
         self.install_modules({
             CATALOG: utils if installed is None else {**utils, "aresolve_api_key_secret_reference": installed},
-            "litellm": {**litellm, "model_cost": dict(catalog.get("rows") or CATALOG_ROWS)},
-            PROXY_SERVER: {**proxy, "_enrich_model_info_with_litellm_data": model_info_enrichment(backend)},
+            "litellm": {**litellm, "model_cost": table},
+            PROXY_SERVER: {**proxy, "_enrich_model_info_with_litellm_data": model_info_enrichment(),
+                           **model_info_lookups(backend)},
         })
         return sys.modules[CATALOG]
 

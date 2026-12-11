@@ -221,8 +221,10 @@ func reasoningInput(agentType string, reasoning ...any) map[string]any {
 // and OpenClaw sends the effort to the Gateway: reasoning true and
 // compat.supportsReasoningEffort true, which OpenClaw does not assume for a
 // Gateway address. The others get reasoning false, so OpenClaw offers only
-// the level off. Hermes' configuration does not change. Both renderers read
-// the same template.
+// the level off. Hermes marks each model as reasoning or not, for the request
+// path (provider custom) and its Webapp (the provider's name): it sends its
+// default effort only to a model that reasons. Both renderers read the same
+// template.
 func TestOpenClawReasonsWithTheModelsThatReason(t *testing.T) {
 	for _, renderer := range []struct {
 		name   string
@@ -242,6 +244,9 @@ func TestOpenClawReasonsWithTheModelsThatReason(t *testing.T) {
 			if router["reasoning"] != true || !reflect.DeepEqual(router["compat"], map[string]any{"supportsReasoningEffort": true}) {
 				t.Fatalf("OpenClaw router = %v", router)
 			}
+			if _, set := router["thinkingLevelMap"]; set {
+				t.Fatalf("OpenClaw router without known levels = %v", router)
+			}
 			if _, set := other["compat"]; other["reasoning"] != false || set {
 				t.Fatalf("OpenClaw model = %v", other)
 			}
@@ -255,20 +260,91 @@ func TestOpenClawReasonsWithTheModelsThatReason(t *testing.T) {
 					t.Fatalf("OpenClaw model = %v", model)
 				}
 			}
-			// Hermes does not read the value.
-			with, err := renderer.render(t, reasoningInput("hermes", testRouterGatewayModel))
+			rendered, err = renderer.render(t, reasoningInput("hermes", testRouterGatewayModel))
 			if err != nil {
 				t.Fatal(err)
 			}
-			without := routerInput("hermes")
-			before, err := renderer.render(t, without)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if with["cetirun/templates/configmap.yaml"] != before["cetirun/templates/configmap.yaml"] {
-				t.Fatal("Hermes: the reasoning models changed the configuration")
+			overrides := parseHermes(t, rendered).config["model_overrides"].(map[string]any)
+			for _, provider := range []string{"custom", "cetirun-gateway"} {
+				want := map[string]any{
+					testRouterGatewayModel: map[string]any{"supports_reasoning": true},
+					"gpt-6-sol":            map[string]any{"supports_reasoning": false},
+				}
+				if !reflect.DeepEqual(overrides[provider], want) {
+					t.Fatalf("Hermes model_overrides.%s = %v", provider, overrides[provider])
+				}
 			}
 		})
+	}
+}
+
+// Where the operator knows the levels a reasoning model takes, OpenClaw
+// offers those only: compat lists them, which adds xhigh and max, and each of
+// its base levels the model does not take is null in thinkingLevelMap, off
+// for a model without none. Levels of a model that does not reason change
+// nothing.
+func TestOpenClawOffersTheLevelsTheModelTakes(t *testing.T) {
+	for _, renderer := range []struct {
+		name   string
+		render func(*testing.T, map[string]any) (map[string]string, error)
+	}{{"standalone", renderStandalone}, {"prepared", renderAIGateway}} {
+		t.Run(renderer.name, func(t *testing.T) {
+			for _, test := range []struct {
+				levels []any
+				hidden map[string]any
+			}{
+				// GitHub Copilot's Claude models.
+				{[]any{"low", "medium", "high", "xhigh", "max"}, map[string]any{"off": nil, "minimal": nil}},
+				// A GPT model whose price table entry refuses minimal.
+				{[]any{"none", "low", "medium", "high", "xhigh"}, map[string]any{"minimal": nil}},
+				// Low, high and max only.
+				{[]any{"low", "high", "max"}, map[string]any{"off": nil, "minimal": nil, "medium": nil}},
+				{[]any{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, nil},
+			} {
+				input := reasoningInput("openclaw", testRouterGatewayModel)
+				input["aiGateway"].(map[string]any)["reasoningEfforts"] = map[string]any{
+					testRouterGatewayModel: test.levels, "gpt-6-sol": []any{"low"},
+				}
+				rendered, err := renderer.render(t, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				models := map[string]map[string]any{}
+				for _, entry := range openClawProvider(t, rendered)["models"].([]any) {
+					model := entry.(map[string]any)
+					models[model["id"].(string)] = model
+				}
+				router, other := models[testRouterGatewayModel], models["gpt-6-sol"]
+				compat := map[string]any{"supportsReasoningEffort": true, "supportedReasoningEfforts": test.levels}
+				if router["reasoning"] != true || !reflect.DeepEqual(router["compat"], compat) {
+					t.Fatalf("%v: OpenClaw router = %v", test.levels, router)
+				}
+				if hidden, set := router["thinkingLevelMap"]; (test.hidden == nil && set) || (test.hidden != nil && !reflect.DeepEqual(hidden, test.hidden)) {
+					t.Fatalf("%v: thinkingLevelMap = %v, want %v", test.levels, hidden, test.hidden)
+				}
+				if _, set := other["compat"]; other["reasoning"] != false || set {
+					t.Fatalf("OpenClaw model that does not reason = %v", other)
+				}
+			}
+		})
+	}
+}
+
+// The chart refuses what the operator never sends.
+func TestReasoningEffortsMustBeKnownLevels(t *testing.T) {
+	for name, value := range map[string]any{
+		"an unknown level":   map[string]any{testRouterGatewayModel: []any{"ultra"}},
+		"a repeated level":   map[string]any{testRouterGatewayModel: []any{"low", "low"}},
+		"not a list":         map[string]any{testRouterGatewayModel: "low"},
+		"not a map":          []any{"low"},
+		"not strings":        map[string]any{testRouterGatewayModel: []any{7}},
+		"an empty model key": map[string]any{"": []any{"low"}},
+	} {
+		input := reasoningInput("openclaw", testRouterGatewayModel)
+		input["aiGateway"].(map[string]any)["reasoningEfforts"] = value
+		if _, err := renderAIGateway(t, input); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 

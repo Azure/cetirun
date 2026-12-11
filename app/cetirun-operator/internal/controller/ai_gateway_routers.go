@@ -130,10 +130,12 @@ func (plan modelRouterPlan) tierModels() ([]string, []string) {
 // nonReasoningModels are the router's tier models, as the tiers name them and
 // sorted, that do not reason according to the Gateway, for the Team's status:
 // a hint that the router does not reason as a whole (modelRouterReasoning). A
-// shared tier counts by the catalog. A copilot/<ID> tier counts by its GitHub
-// Copilot model (copilotRouteReasons), when the price table is known and has
-// an entry for the model; one that joins a shared model also counts by that
-// shared model, which the Agent's requests for the tier may reach too.
+// shared tier counts by the catalog. A copilot/<ID> tier counts by the price
+// table's entry of its GitHub Copilot model, when the price table is known and
+// has an entry for the model: the Team does not know the levels that GitHub
+// takes for an Agent's model (copilotRouteReasoning). One that joins a shared
+// model also counts by that shared model, which the Agent's requests for the
+// tier may reach too.
 func (plan modelRouterPlan) nonReasoningModels(shared []aiGatewayCatalogModel, table *aigateway.PriceTable) []string {
 	reasons := make(map[string]bool, len(shared))
 	for _, model := range shared {
@@ -149,7 +151,7 @@ func (plan modelRouterPlan) nonReasoningModels(shared []aiGatewayCatalogModel, t
 		sharedReasons, isShared := reasons[name]
 		notReasoning := isShared && !sharedReasons
 		if isCopilot && table != nil {
-			if base, priced := copilotBaseModel(id, table.Priced); priced && !copilotRouteReasons(id, base, *table) {
+			if base, priced := copilotBaseModel(id, table.Priced); priced && !table.Reasoning[base] {
 				notReasoning = true
 			}
 		}

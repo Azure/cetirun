@@ -205,6 +205,7 @@ type SandboxRecord struct {
 	Name       string `json:"name"`
 	UID        string `json:"uid"`
 	Type       string `json:"type,omitempty"`
+	Pool       string `json:"pool,omitempty"`
 	Generation int64  `json:"generation,omitempty"`
 	Ready      string `json:"ready,omitempty"`
 	Created    string `json:"created,omitempty"`
@@ -362,6 +363,7 @@ func SandboxRecordOf(sandbox *api.Sandbox) *SandboxRecord {
 		Name:       sandbox.Name,
 		UID:        string(sandbox.UID),
 		Type:       string(sandbox.Spec.Type),
+		Pool:       sandbox.Spec.Pool,
 		Generation: sandbox.Generation,
 		Ready:      conditionStatus(sandbox.Status.Conditions, "Ready"),
 		Created:    timestamp(sandbox.CreationTimestamp),

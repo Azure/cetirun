@@ -325,3 +325,74 @@ func TestConfigurationCoordinationRequiresStrictPinnedAuthority(t *testing.T) {
 		}
 	}
 }
+
+func TestCoordinatedSandboxPoolMoveConflictsWithAgentSkillOverrideAndTeamCreate(t *testing.T) {
+	ctx := context.Background()
+	f, store := coordinatedFixture(t)
+	stampFixtureAuthorization(t, f)
+
+	// Start with a suspended Agent selecting f.box.
+	suspended := f.agent.DeepCopy()
+	suspended.ResourceVersion = ""
+	suspended.Spec.Suspended = true
+	if err := f.client.Create(ctx, suspended); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reserve an effective Sandbox change (e.g. changing pool/resources).
+	movedBox := f.box.DeepCopy()
+	movedBox.Spec.Storage.Scratch.SizeLimit = movedBox.Spec.Storage.Home.Size.DeepCopy()
+	ticket, err := store.AcquireConfigurationChange(ctx, f.box, movedBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent suspended Agent update adding skillOverrides.add must conflict and retry against committed state.
+	withOverride := suspended.DeepCopy()
+	withOverride.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	resp := f.handler.Validate(ctx, requestFor(t, admissionv1.Update, withOverride, suspended, "administrator"))
+	if resp.Allowed || resp.Result == nil || resp.Result.Code != 409 || !strings.Contains(resp.Result.Message, "CoordinationConflict") {
+		t.Fatalf("expected 409 CoordinationConflict on suspended Agent override during Sandbox change, got %+v", resp.Result)
+	}
+
+	// Concurrent Agent Create with skillOverrides.add must also conflict while Sandbox is changing.
+	newAgent := f.agent.DeepCopy()
+	newAgent.Name, newAgent.UID, newAgent.ResourceVersion = "bob-work", "", ""
+	newAgent.Spec.SkillOverrides.Add = []string{"npm:@example/tool"}
+	stampFixtureAuthorization(t, fixture{agent: newAgent, team: f.team, box: f.box, policy: f.policy})
+	resp = f.handler.Validate(ctx, requestFor(t, admissionv1.Create, newAgent, nil, "administrator"))
+	if resp.Allowed || resp.Result == nil || resp.Result.Code != 409 {
+		t.Fatalf("expected 409 CoordinationConflict on Agent Create with override during Sandbox change, got %+v", resp.Result)
+	}
+
+	// Concurrent governed Team Create referencing the changing Sandbox must also conflict.
+	newTeam := f.team.DeepCopy()
+	newTeam.Name, newTeam.UID, newTeam.ResourceVersion = "other-team", "", ""
+	resp = f.handler.Validate(ctx, requestFor(t, admissionv1.Create, newTeam, nil, "administrator"))
+	if resp.Allowed || resp.Result == nil || resp.Result.Code != 409 {
+		t.Fatalf("expected 409 CoordinationConflict on governed Team Create during Sandbox change, got %+v", resp.Result)
+	}
+
+	// Clearing skillOverrides.add on a suspended Agent remains allowed even while the Sandbox is changing.
+	clearing := withOverride.DeepCopy()
+	clearing.Spec.SkillOverrides.Add = nil
+	requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, clearing, withOverride, "administrator")), true, "")
+
+	// Releasing the Sandbox change unblocks the retry against the committed Sandbox state.
+	ticket, err = store.BeginChange(ctx, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseChange(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, withOverride, suspended, "administrator")), true, "")
+
+	// A metadata-only Sandbox update must not block Agent skillOverrides.add.
+	metaBox := f.box.DeepCopy()
+	metaBox.Annotations = map[string]string{"example.com/note": "metadata-only"}
+	if _, err := store.AcquireConfigurationChange(ctx, f.box, metaBox); err != nil {
+		t.Fatal(err)
+	}
+	requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, withOverride, suspended, "administrator")), true, "")
+}

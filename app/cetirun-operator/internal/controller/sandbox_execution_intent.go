@@ -62,7 +62,7 @@ func (r *AgentReconciler) SandboxExecutionIntent(ctx context.Context, requested 
 	}
 	plan, err := sandboxpolicy.Compile(sandboxpolicy.CompileInput{
 		Resolution: *attempt.resolution, AgentName: attempt.agent.Name, Namespace: attempt.input.Namespace.Name,
-		Platform: attempt.configuration.Platforms[attempt.resolution.Sandbox.Type],
+		Platform: attempt.platform(),
 	})
 	if err != nil {
 		return empty, err
@@ -176,7 +176,7 @@ func (r *AgentReconciler) checkSandboxExecutionSources(ctx context.Context, inte
 	if err := r.checkSandboxExecutionPrerequisites(ctx, attempt, intent, running); err != nil {
 		return nil, err
 	}
-	platform := attempt.configuration.Platforms[attempt.resolution.Sandbox.Type]
+	platform := attempt.platform()
 	if err := sandboxpolicy.VerifyPolicyGrants(ctx, r.APIReader, attempt.selectedPolicy(), platform.Grants); err != nil {
 		return nil, err
 	}

@@ -253,10 +253,15 @@ Do not leave an old scheduler running after a rejected configuration.
 job ID, creation phase, and last synchronized timezone. Initial create is
 paused, without `model`, until the binding and native readback succeed. The job
 then gets `model` as an ordinary change, before it resumes. Ordinary changes edit
-that ID; disabled monitoring only pauses it. Missing jobs, unknown same-name
-jobs, foreign binding files, and uncertain creates require inspection. Never
-clear the record and retry creation blindly. Preserve output and notepad;
-native remove is a separate, explicitly approved retirement after archival.
+that ID; disabled monitoring only pauses it. A create that stopped before the
+binding got the job ID settles at the next start, also with the monitor off.
+Without a job of the name, the record goes, and an enabled monitor creates the
+job again. A single job of the name that is still paused with the creation
+marker gets bound, and stays paused while the monitor is off. Missing bound jobs,
+other same-name jobs, and foreign binding files require inspection. Never clear
+the record and retry creation while a job of the name exists. Preserve output
+and notepad; native remove is a separate, explicitly approved retirement after
+archival.
 
 The `commit` field in the runtime image's `install-stamp.json` must match
 `b200f5bc60e31588ba2cb60e288029c4a54ba5fa`. The bridge calls that version's
