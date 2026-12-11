@@ -4,14 +4,14 @@
 pins their versions. Each standalone tool archive uses a version or commit pin
 and a checksum. npm tools use explicit release versions. The versions below
 were compared with the public upstream releases on 2026-10-08, and the
-Microsoft Go builder on 2026-11-11.
+Microsoft Go builder on 2026-12-11.
 
 | Component | Selected version | Upstream source |
 | --- | --- | --- |
 | Azure Linux | 3.0, refreshed core image digest | [Releases](https://github.com/microsoft/azurelinux/releases) |
 | Node.js | 24.21.0 LTS | [Release index](https://nodejs.org/dist/index.json) |
 | npm | 12.2.0 | [Release notes](https://github.com/npm/cli/releases/tag/v12.2.0) |
-| Microsoft Go builder | 1.27.4-1 | [Microsoft Go](https://github.com/microsoft/go) |
+| Microsoft Go builder | 1.27.5-1 | [Microsoft Go](https://github.com/microsoft/go) |
 | Codex | 0.160.1 | [npm package](https://www.npmjs.com/package/@openai/codex/v/0.160.1) |
 | Claude Code | 2.1.292 | [npm package](https://www.npmjs.com/package/@anthropic-ai/claude-code/v/2.1.292) |
 | OpenCode | 1.18.35 | [npm package](https://www.npmjs.com/package/opencode-ai/v/1.18.35) |
@@ -26,9 +26,15 @@ Microsoft Go builder on 2026-11-11.
 | pip-vendored setuptools | 81.0.0, compatibility ceiling | [Removal of pkg_resources in 82.0.0](https://setuptools.pypa.io/en/latest/history.html#v82-0-0) |
 | Oh My Zsh | `60c9a7a839b790cd905d0fd4419435124fd1bdc0` | [Upstream commit](https://github.com/ohmyzsh/ohmyzsh/commit/60c9a7a839b790cd905d0fd4419435124fd1bdc0) |
 
-All Go builders use the same digest-pinned Microsoft Go 1.27.4 release, also
-for the Go-built tools of the runtime image. This release contains the fix for
-[GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) in `net/http`.
+All Go builders use the same digest-pinned Microsoft Go 1.27.5 release, also
+for the Go-built tools of the runtime image. This release contains the fixes
+for [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037),
+[GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038),
+[GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039),
+[GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049),
+[GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), and
+[GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) in `encoding/json`,
+`mime/multipart`, and `net/http`.
 
 ## Compatibility choices
 

@@ -1,6 +1,6 @@
 module github.com/Azure/CetiRun/app/internal
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Azure/CetiRun/app/cetirun-operator v0.2.3
