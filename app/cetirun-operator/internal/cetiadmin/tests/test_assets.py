@@ -88,10 +88,10 @@ class AssetContractTest(unittest.TestCase):
         self.assertIn('exactly `{"result": "unchanged"}`, return exactly `[SILENT]`', " ".join(prompt.split()))
         self.assertRegex(prompt[prompt.index("## 6. Save the outcome"):],
                          r"with\s+`commit --check-id <checkId>` in place of `check`, with the `checkId` of step\s+0")
-        # A run that could not judge an object that the check reads leaves the next tick complete.
-        self.assertIn("Do not run it when step 0 gave no `checkId`, when this run stopped early, when it could not "
-                      "save its state, or when you could not judge an object that step 0 covers because a request "
-                      "for it failed, was denied, or timed out",
+        # A run that saved its state commits, also after failed or denied requests: the commit and the confirmation
+        # decide whether its state is recorded.
+        self.assertIn("Run it after every run that saved its state, also when some of its requests failed or were "
+                      "denied: it decides from the state whether to record it.",
                       " ".join(prompt[prompt.index("## 6. Save the outcome"):].split()))
 
     def test_command_examples_select_context_and_history_preserving_rollback(self):

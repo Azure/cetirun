@@ -36,7 +36,8 @@ than 24 hours ago, checked the same state and saved the same issue keys,
 `monitor-state.json` is still the issue state that the later one saved, and no
 Slack report waits for its delivery check. On any other
 output, an error, or no output, run all steps. A `changed` result has a
-`checkId`; keep it for step 6. Do not change or delete the files of the change
+`checkId`; keep it for step 6. Its output is all that you need from the check;
+do not read its source. Do not change or delete the files of the change
 check, `monitor-digest.json` and `monitor-digest-pending.json`.
 
 ## 1. Check current Agents
@@ -298,10 +299,11 @@ this completed run; otherwise it prints `not_committed`, and the next tick
 runs all steps. A tick is skipped only after two completed runs
 recorded the same state with the same issue keys, so the tick after the first
 run on a new state, or with new or recovered issues, also runs all steps.
-Neither result needs an action. Do not run it when step 0 gave no `checkId`,
-when this run stopped early, when it could not save its state, or when you
-could not judge an object that step 0 covers because a request for it failed,
-was denied, or timed out: the next tick then runs all steps again.
+Neither result needs an action. Run it after every run that saved its state,
+also when some of its requests failed or were denied: it decides from the state
+whether to record it. Do not run it only when step 0 gave no `checkId`, when
+this run stopped early, or when it could not save its state: the next tick
+then runs all steps again.
 
 If there are no new issues, repair attempts, or permission gaps, save the fresh
 check time and recovery changes. Unless a confirmed non-delivery or newly

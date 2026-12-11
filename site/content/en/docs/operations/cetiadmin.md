@@ -133,12 +133,11 @@ is unchanged, the complete run before it found the same state and the same
 issues, and no Slack report waits for its delivery check. Otherwise the run is
 complete. At its end, it reads the state again, and it records that state with
 the issue state that it saved only when the state is still the one that the
-check read, and when the run could judge everything that the check reads. A
-change that began and ended while the run diagnosed is seen by neither read,
-so a complete run alone never lets a later run skip. A check that fails makes
-the run complete, and after a complete run that could not record its state, or
-that was the first to find its state or its issues, the next run is complete
-too.
+check read. A change that began and ended while the run diagnosed is seen by
+neither read, so a complete run alone never lets a later run skip. A check that
+fails makes the run complete, and after a complete run that could not record
+its state, or that was the first to find its state or its issues, the next run
+is complete too.
 
 So the monitor reports a change of that state at the next run, as before. A
 problem that does not change that state waits for the next complete run, within
