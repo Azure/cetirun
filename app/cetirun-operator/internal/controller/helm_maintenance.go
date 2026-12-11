@@ -1683,32 +1683,7 @@ func (r *AgentReconciler) maintenanceObjectApplied(ctx context.Context, want *un
 	if !identityMatches(ref.ObjectIdentity, actual) {
 		return false, fmt.Errorf("Helm maintenance object identity changed during readback")
 	}
-	return maintenanceObjectMatches(want, actual), nil
-}
-
-// maintenanceObjectMatches compares the declarative fields of a normalized
-// object of a release with a live or admitted object, allowing API defaults.
-// Server status and unrelated metadata remain owned by their existing writers.
-func maintenanceObjectMatches(want, actual *unstructured.Unstructured) bool {
-	for key, value := range want.Object {
-		if key == "metadata" || key == "status" || key == "apiVersion" || key == "kind" {
-			continue
-		}
-		if !equality.Semantic.DeepDerivative(value, actual.Object[key]) {
-			return false
-		}
-	}
-	for key, value := range want.GetLabels() {
-		if actual.GetLabels()[key] != value {
-			return false
-		}
-	}
-	for key, value := range want.GetAnnotations() {
-		if actual.GetAnnotations()[key] != value {
-			return false
-		}
-	}
-	return true
+	return helm.ReleaseObjectMatches(want, actual), nil
 }
 
 // maintenanceLiveObjects checks before Held that the restoration can bring the
@@ -1826,8 +1801,9 @@ func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, o
 // restoration would then wait for fields that the cluster never keeps, so the
 // object of the dry run must match the release as the readback compares it.
 // normalized is the planned object in the form that the readback compares.
-// The dry run writes nothing. A cluster whose admission cannot run a dry run
-// keeps only the checks above.
+// The dry run writes nothing. Admission that cannot run a dry run leaves the
+// write unvalidated, and the request stays before Held, where it can be
+// withdrawn.
 func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, planned, normalized, live *unstructured.Unstructured) error {
 	gvk := planned.GroupVersionKind()
 	typed, err := r.Scheme.New(gvk)
@@ -1877,11 +1853,11 @@ func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, plann
 	switch {
 	case err == nil:
 	case apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "does not support dry run"):
-		return nil
+		return fmt.Errorf("%w: admission cannot run a dry run of the write to the live %s %s", errMaintenanceWriteUnvalidated, gvk.Kind, planned.GetName())
 	default:
 		return fmt.Errorf("the write of the restoration to the live %s %s failed its dry run: %w", gvk.Kind, planned.GetName(), err)
 	}
-	if !maintenanceObjectMatches(normalized, admitted) {
+	if !helm.ReleaseObjectMatches(normalized, admitted) {
 		return fmt.Errorf("the cluster changes the write of the restoration to the live %s %s, so its readback could not finish", gvk.Kind, planned.GetName())
 	}
 	return nil
@@ -2102,11 +2078,17 @@ func (r *AgentReconciler) maintenanceRestorationPlan(ctx context.Context, agent 
 	if err != nil {
 		return "MaintenanceRestorationIncompatible", err
 	}
-	if err := r.maintenanceLiveObjects(ctx, manifest, baseline, record.Target); err != nil {
+	if err := r.maintenanceLiveObjects(ctx, manifest, baseline, record.Target); errors.Is(err, errMaintenanceWriteUnvalidated) {
+		return "MaintenanceRestorationUnvalidated", err
+	} else if err != nil {
 		return "MaintenanceRestorationIncompatible", err
 	}
 	return "", nil
 }
+
+// errMaintenanceWriteUnvalidated marks a write of the restoration whose dry run
+// admission could not run, so that Kubernetes did not check it.
+var errMaintenanceWriteUnvalidated = errors.New("a write of the restoration stays unvalidated")
 
 func (r *AgentReconciler) prepareHelmMaintenanceWith(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, held *release.Release,
 	prepare func(string, map[string]any, string) (*helm.PreparedRelease, error),

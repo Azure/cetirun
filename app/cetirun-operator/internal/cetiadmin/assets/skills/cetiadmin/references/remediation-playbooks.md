@@ -123,10 +123,14 @@ disconnect, unknown command result, incomplete old writer, revision conflict,
 or incompatible immutable field leaves the target stopped for inspection.
 `Blocked` records missing or conflicting completion evidence. It does not permit
 aborting a handoff that reached `Held`. The Operator retries a failed preflight
-only when no write was submitted. A first write that Kubernetes refused, for
-example while a quota of the namespace has no room for the next revision or
-for an object that the restoration creates, submitted nothing: the request
-shows `Blocked` with `MaintenanceApplyUnconfirmed` until a retry succeeds.
+only when no write was submitted. Before its first write, the restoration also
+checks that the quotas of the namespace have room for all the objects that it
+creates, and sends each create as a dry run, which admission must accept and
+keep as the release has it. A first write that Kubernetes refused or throttled,
+or that the Operator stopped before it sent it, submitted nothing either. In
+these cases the request shows `Blocked` with `MaintenanceApplyUnconfirmed`
+until a retry succeeds, for example once a quota has room, or once a webhook
+that cannot run a dry run declares `sideEffects: None` or `NoneOnDryRun`.
 Do not clear the request or resume merely
 because a timeout elapsed. Another administrator can continue the same request
 after it reaches `Held`. A request that stays `Blocked` before `Held`, for
@@ -178,10 +182,13 @@ with another number, so it may not change the data of an immutable ConfigMap,
 put a key in both the data and the binary data of a ConfigMap, or leave two
 Service ports with one name. Admission may not change such an update either,
 for example to another image pull policy, since the restoration then could not
-confirm its readback. If the restoration could not release the handoff, the
-request stays `Blocked` before `Held`, for example with
-`MaintenanceRestorationIncompatible`,
-`MaintenanceManifestUnbound`, or `MaintenanceConfigurationUnavailable`.
+confirm its readback. An update whose dry run admission cannot run stays
+unvalidated, with `MaintenanceRestorationUnvalidated`: a webhook that is
+called for it must declare `sideEffects: None` or `NoneOnDryRun`. If the
+restoration could not release the handoff, the request stays `Blocked` before
+`Held`, for example with `MaintenanceRestorationIncompatible`,
+`MaintenanceRestorationUnvalidated`, `MaintenanceManifestUnbound`, or
+`MaintenanceConfigurationUnavailable`.
 Withdraw it as described above. The Operator marks a pending revision `failed`
 in the next ordinary upgrade of the Agent once the Operator Pod that wrote it
 has ended. Report anything else to an administrator.

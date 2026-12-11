@@ -66,6 +66,7 @@ type Client struct {
 	writer     WriterIdentity
 	pods       func(context.Context, string, string) (*corev1.Pod, error)
 	secrets    func(*action.Configuration, string) (typedcore.SecretInterface, error)
+	quotas     func(*action.Configuration, string) (typedcore.ResourceQuotaInterface, error)
 	chartsMu   sync.Mutex
 	charts     map[string]cachedChart
 	inflight   map[chartLoadKey]*chartLoad

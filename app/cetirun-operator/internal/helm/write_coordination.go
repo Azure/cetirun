@@ -5,10 +5,13 @@ package helm
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -774,7 +777,7 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 		if state.cfg == nil {
 			return nil
 		}
-		return c.recordCompletion(state.cfg, namespace, name, created.version)
+		return c.recordCompletion(state.cfg, namespace, name, *created)
 	}, nil
 }
 
@@ -783,32 +786,63 @@ func (c *Client) beginReleaseWrite(namespace, name string) (*releaseWriteState, 
 // update that is conditional on the version of the Secret that it read, and
 // reads the Secret again after a conflict: another Operator Pod can claim the
 // settlement of the revision after the read, and the receipt keeps that claim.
-func (c *Client) recordCompletion(cfg *action.Configuration, namespace, name string, revision int) error {
+// Each read must hold the very revision that the write created: a release that
+// is deleted and installed again under its name reuses the name of the Secret,
+// and its revision of that number is the write of another Pod.
+func (c *Client) recordCompletion(cfg *action.Configuration, namespace, name string, created revisionIdentity) error {
 	ctx, cancel := context.WithTimeout(context.Background(), maintenanceTimeout)
 	defer cancel()
 	secrets, err := c.releaseSecrets(cfg, namespace)
 	if err != nil {
 		return fmt.Errorf("record completed Helm revision: %w", err)
 	}
-	key := fmt.Sprintf("%s.%s.v%d", storage.HelmStorageType, name, revision)
+	revision := strconv.Itoa(created.version)
+	key := fmt.Sprintf("%s.%s.v%s", storage.HelmStorageType, name, revision)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		secret, err := secrets.Get(ctx, key, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("read completed Helm revision: %w", err)
 		}
-		if secret.Labels["owner"] != "helm" || secret.Labels["name"] != name || secret.Labels["version"] != strconv.Itoa(revision) {
+		if secret.Labels["owner"] != "helm" || secret.Labels["name"] != name || secret.Labels["version"] != revision {
 			return fmt.Errorf("completed Helm revision identity changed")
 		}
-		if secret.Labels[completedRevisionLabel] == strconv.Itoa(revision) {
+		if stored, err := storedRelease(secret); err != nil || !created.names(stored) {
+			return fmt.Errorf("completed Helm revision identity changed")
+		}
+		if secret.Labels[completedRevisionLabel] == revision {
 			return nil
 		}
 		completed := secret.DeepCopy()
-		completed.Labels[completedRevisionLabel] = strconv.Itoa(revision)
+		completed.Labels[completedRevisionLabel] = revision
 		if _, err := secrets.Update(ctx, completed, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("record completed Helm revision: %w", err)
 		}
 		return nil
 	})
+}
+
+// storedRelease decodes the release that a release Secret of the Secrets
+// driver of Helm holds: the base64 of its gzipped JSON.
+func storedRelease(secret *corev1.Secret) (*release.Release, error) {
+	raw, err := base64.StdEncoding.DecodeString(string(secret.Data["release"]))
+	if err != nil {
+		return nil, err
+	}
+	if bytes.HasPrefix(raw, []byte{0x1f, 0x8b, 0x08}) {
+		unpacked, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer unpacked.Close()
+		if raw, err = io.ReadAll(unpacked); err != nil {
+			return nil, err
+		}
+	}
+	rel := &release.Release{}
+	if err := json.Unmarshal(raw, rel); err != nil {
+		return nil, err
+	}
+	return rel, nil
 }
 
 // trackReleaseWrites records the revision that a write creates, and labels it
@@ -898,7 +932,7 @@ func (c *Client) holdSettlement(ctx context.Context, namespace string, current *
 	var cfg *action.Configuration
 	if c.secrets == nil {
 		var err error
-		if cfg, err = maintenanceActionConfig(ctx, namespace, nil); err != nil {
+		if cfg, err = maintenanceActionConfig(ctx, namespace, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -938,7 +972,7 @@ func (c *Client) releaseMaintenanceSettlement(ctx context.Context, namespace, na
 	defer cancel()
 	var cfg *action.Configuration
 	if c.secrets == nil {
-		if cfg, err = maintenanceActionConfig(ctx, namespace, nil); err != nil {
+		if cfg, err = maintenanceActionConfig(ctx, namespace, nil, nil); err != nil {
 			return err
 		}
 	}

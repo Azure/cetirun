@@ -112,6 +112,11 @@ rules:
     resources: ["pods"]
     # Recorded native lifetimes still need finalization after starts are disabled.
     verbs: ["get", "list", "delete", "patch"]
+  # The restoration of a Helm maintenance handoff checks, before it writes, that
+  # the quotas of the namespace have room for every object that it creates.
+  - apiGroups: [""]
+    resources: ["resourcequotas"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["endpoints"]
     resourceNames: ["kubernetes"]

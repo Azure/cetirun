@@ -1398,6 +1398,9 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 		f.h.current.Manifest = strings.Join(documents, "\n---\n")
 		f.reach(api.HelmMaintenancePhaseHeld)
 	})
+	// Admission that cannot run a dry run leaves a write of the restoration
+	// unvalidated, here a merge that leaves two ports of a Service with one
+	// name: the request stays before Held, where it can be withdrawn.
 	t.Run("admission that cannot run a dry run", func(t *testing.T) {
 		f := newMaintenanceFixture(t, api.AgentTypeHermes)
 		f.h.current.Info.Status = release.StatusPendingUpgrade
@@ -1407,9 +1410,20 @@ func TestHelmMaintenancePlansItsRestorationBeforeHeld(t *testing.T) {
 			return apierrors.NewBadRequest(`admission webhook "policy.example.com" does not support dry run`)
 		}
 		portDrift(f)
-		f.reach(api.HelmMaintenancePhaseHeld)
+		f.requireGrantRefused("MaintenanceRestorationUnvalidated")
 		if dryRuns == 0 {
 			t.Fatal("the restoration sent no dry run")
+		}
+		f.updateAgent(func(a *api.Agent) { a.Spec.Helm.Maintenance = nil })
+		for range 6 {
+			_, _ = f.runMaintenance()
+			f.observeStopped()
+			if f.agentCurrent().Status.HelmMaintenance == nil {
+				break
+			}
+		}
+		if status := f.agentCurrent().Status.HelmMaintenance; status != nil || f.marked() {
+			t.Fatalf("the unvalidated request was not withdrawn: %+v", status)
 		}
 	})
 	// The live pull policy of the runtime differs, so the restoration sets the

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -137,8 +138,8 @@ func maintenanceFixture(t *testing.T, hooks bool) (*PreparedRelease, *action.Con
 }
 
 func maintenanceApply(ctx context.Context, p *PreparedRelease, cfg *action.Configuration, revision int, guard func(context.Context) error) error {
-	return (&Client{}).installOrUpgradeMaintenance(ctx, maintenanceNamespace, maintenanceReleaseName, p, revision, guard,
-		func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
+	return clientWithQuotas(&quotaList{}).installOrUpgradeMaintenance(ctx, maintenanceNamespace, maintenanceReleaseName, p, revision, guard,
+		func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error) {
 			return cfg, nil
 		})
 }
@@ -689,7 +690,7 @@ func (v *releaseSecretView) Get(_ context.Context, name string, _ metav1.GetOpti
 		labels[key] = value
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rel.Namespace, Labels: labels,
-		ResourceVersion: fmt.Sprint(version)}}
+		ResourceVersion: fmt.Sprint(version)}, Data: map[string][]byte{"release": encodedRelease(rel)}}
 	if v.read != nil {
 		v.read(secret)
 	}
@@ -1851,7 +1852,7 @@ func TestMaintenanceRejectsArgumentsBeforeConfiguration(t *testing.T) {
 			}
 			configured := false
 			err := (&Client{}).installOrUpgradeMaintenance(ctx, maintenanceNamespace, maintenanceReleaseName, p, revision, guard,
-				func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
+				func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error) {
 					configured = true
 					return nil, nil
 				})
@@ -1950,18 +1951,47 @@ func TestMaintenanceHistoryRoomMatchesTheReapply(t *testing.T) {
 // API server may have stored the revision and keeps the attempt.
 func TestMaintenanceRetriesAWriteThatKubernetesRefused(t *testing.T) {
 	quota := apierrors.NewForbidden(corev1.Resource("secrets"), "sh.helm.release.v1.cetirun-example.v2", errors.New("exceeded quota"))
-	t.Run("the revision, refused by a quota", func(t *testing.T) {
-		p, cfg, kube, store := maintenanceFixture(t, false)
-		store.createError = quota
-		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); !errors.Is(err, ErrMaintenanceNotSubmitted) || len(kube.writes) != 0 {
-			t.Fatalf("a refused revision counted as submitted: %v, %d object writes", err, len(kube.writes))
-		}
-		store.createError = nil
-		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil {
-			t.Fatal(err)
-		}
-		if latest, err := cfg.Releases.Last(maintenanceReleaseName); err != nil || latest.Version != 2 || latest.Info.Status != release.StatusDeployed {
-			t.Fatal("the attempt after the refusal did not restore the release", err)
+	// The transport stops a write whose grant ended before it sends it; the
+	// client and the Secrets driver of Helm wrap that error.
+	notSent := fmt.Errorf("create: failed to create: %w", &url.Error{Op: "Post", URL: "https://example.com/api/v1/namespaces/test/secrets",
+		Err: maintenanceNotSent{errors.New("synthetic withdrawn grant")}})
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"the revision, refused by a quota", quota},
+		{"the revision, throttled", apierrors.NewTooManyRequests("synthetic priority and fairness", 1)},
+		{"the revision, stopped before it was sent", notSent},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, store := maintenanceFixture(t, false)
+			store.createError = test.err
+			if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); !errors.Is(err, ErrMaintenanceNotSubmitted) || len(kube.writes) != 0 {
+				t.Fatalf("a revision that was not stored counted as submitted: %v, %d object writes", err, len(kube.writes))
+			}
+			store.createError = nil
+			if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil {
+				t.Fatal(err)
+			}
+			if latest, err := cfg.Releases.Last(maintenanceReleaseName); err != nil || latest.Version != 2 || latest.Info.Status != release.StatusDeployed {
+				t.Fatal("the attempt after the refusal did not restore the release", err)
+			}
+		})
+	}
+	// The client sends the revision again after an answer that asks it to
+	// retry. An earlier send without a definite answer may have stored it.
+	t.Run("the revision, throttled after a send without an answer", func(t *testing.T) {
+		p, cfg, _, store := maintenanceFixture(t, false)
+		var sent func(*http.Response, error)
+		store.beforeCreate = func() { sent(nil, errors.New("synthetic lost reply")) }
+		store.createError = apierrors.NewTooManyRequests("synthetic priority and fairness", 1)
+		err := (&Client{}).installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, allowMaintenance,
+			func(_ context.Context, _ string, _ func(context.Context) error, observe func(*http.Response, error)) (*action.Configuration, error) {
+				sent = observe
+				return cfg, nil
+			})
+		if err == nil || errors.Is(err, ErrMaintenanceNotSubmitted) {
+			t.Fatalf("a revision whose earlier send got no answer counted as unsubmitted: %v", err)
 		}
 	})
 	t.Run("the revision, without an answer", func(t *testing.T) {
@@ -2009,20 +2039,50 @@ func TestMaintenanceRetriesAWriteThatKubernetesRefused(t *testing.T) {
 			t.Fatal("the attempt after the refusal did not create the missing ConfigMap")
 		}
 	})
-	t.Run("a missing object, and admission that cannot run a dry run", func(t *testing.T) {
-		p, cfg, kube, _ := maintenanceFixture(t, false)
-		path := missing(t, kube)
-		kube.dryRunRefusal = &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: metav1.StatusFailure,
-			Code: http.StatusBadRequest, Reason: metav1.StatusReasonBadRequest, Message: `admission webhook "policy.example.com" does not support dry run`}
-		if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil || kube.objects[path] == nil {
-			t.Fatalf("the restoration did not create the missing ConfigMap without its dry run: %v", err)
-		}
-	})
+	// Admission that cannot run a dry run leaves the create unvalidated, and
+	// admission can change the object that it admits, after which the readback
+	// of the restoration would wait for data that the cluster never keeps.
+	// Either stops the attempt before it writes anything, and the next
+	// attempt goes on once admission validates the create and keeps the
+	// release, also with an annotation of its own.
+	for _, test := range []struct {
+		name    string
+		refusal *metav1.Status
+		admit   func(*unstructured.Unstructured)
+	}{
+		{"a missing object, and admission that cannot run a dry run", &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+			Status: metav1.StatusFailure, Code: http.StatusBadRequest, Reason: metav1.StatusReasonBadRequest,
+			Message: `admission webhook "policy.example.com" does not support dry run`}, nil},
+		{"a missing object whose create admission changes", nil, func(admitted *unstructured.Unstructured) {
+			if err := unstructured.SetNestedField(admitted.Object, "changed by admission", "data", "message"); err != nil {
+				panic(err)
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, kube, store := maintenanceFixture(t, false)
+			path := missing(t, kube)
+			kube.dryRunRefusal, kube.dryRunAdmit = test.refusal, test.admit
+			err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance)
+			if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(kube.writes) != 0 || kube.objects[path] != nil {
+				t.Fatalf("an unvalidated or changed create counted as submitted: %v, %d revision writes, %d object writes", err, store.writes, len(kube.writes))
+			}
+			kube.dryRunRefusal = nil
+			kube.dryRunAdmit = func(admitted *unstructured.Unstructured) {
+				annotations := admitted.GetAnnotations()
+				annotations["policy.example.com/checked"] = "true"
+				admitted.SetAnnotations(annotations)
+			}
+			if err := maintenanceApply(context.Background(), p, cfg, 1, allowMaintenance); err != nil || kube.objects[path] == nil {
+				t.Fatalf("the attempt after admission kept the release did not create the missing ConfigMap: %v", err)
+			}
+		})
+	}
 }
 
 func TestMaintenanceRecordsItsRevisionForTheNextHandoff(t *testing.T) {
-	configure := func(cfg *action.Configuration) func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
-		return func(context.Context, string, func(context.Context) error) (*action.Configuration, error) {
+	configure := func(cfg *action.Configuration) func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error) {
+		return func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error) {
 			return cfg, nil
 		}
 	}
@@ -2523,6 +2583,61 @@ func TestMaintenanceSecretQueriesAreBoundedAndCorruptionIsNotSkipped(t *testing.
 type maintenanceTestTransport func(*http.Request) (*http.Response, error)
 
 func (f maintenanceTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The transport stops a write whose guard fails, or that comes after its
+// context ended, before it sends it, and marks that error, so that the
+// restoration counts such a revision as not submitted. It reports each write
+// that it sends, and the restoration counts the ones without a definite
+// answer, after which a write may have been stored.
+func TestMaintenanceTransportMarksTheWritesThatItDidNotSend(t *testing.T) {
+	answer := func(*http.Request) (*http.Response, error) { return nil, errors.New("unexpected send") }
+	sends := 0
+	base := maintenanceTestTransport(func(request *http.Request) (*http.Response, error) {
+		sends++
+		return answer(request)
+	})
+	mode := &maintenanceMode{}
+	post := func(ctx context.Context, guard func(context.Context) error) error {
+		request, err := http.NewRequest(http.MethodPost, "https://example.com/api/v1/namespaces/test/secrets", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := maintenanceTransport{ctx: ctx, base: base, guard: guard, sent: mode.observe}.RoundTrip(request)
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		return err
+	}
+	var notSent maintenanceNotSent
+	denied := errors.New("synthetic withdrawn grant")
+	if err := post(context.Background(), func(context.Context) error { return denied }); !errors.As(err, &notSent) || !errors.Is(err, denied) || sends != 0 {
+		t.Fatalf("a write whose guard failed was sent or not marked: %v, %d sends", err, sends)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := post(ended, allowMaintenance); !errors.As(err, &notSent) || sends != 0 {
+		t.Fatalf("a write after its context ended was sent or not marked: %v, %d sends", err, sends)
+	}
+	for _, test := range []struct {
+		name      string
+		answer    func(*http.Request) (*http.Response, error)
+		ambiguous int
+	}{
+		{"a throttled write", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
+		}, 0},
+		{"a write without a reply", func(*http.Request) (*http.Response, error) { return nil, errors.New("synthetic lost reply") }, 1},
+		{"a write that timed out in the API server", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusGatewayTimeout, Body: http.NoBody}, nil
+		}, 2},
+	} {
+		answer = test.answer
+		_ = post(context.Background(), allowMaintenance)
+		if got := mode.ambiguousWrites(); got != test.ambiguous {
+			t.Fatalf("%s: %d writes without a definite answer, want %d", test.name, got, test.ambiguous)
+		}
+	}
+}
 
 func TestMaintenanceHTTPGuardRunsBeforeEachAPIWrite(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {

@@ -19,9 +19,13 @@ import (
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/cli-runtime/pkg/resource"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 	restfake "k8s.io/client-go/rest/fake"
 )
 
@@ -99,7 +103,7 @@ func (k *restorationSDKKube) request(request *http.Request) (*http.Response, err
 			if k.dryRunRefusal != nil {
 				return sandboxSDKResponse(int(k.dryRunRefusal.Code), k.dryRunRefusal)
 			}
-			return sandboxSDKResponse(http.StatusCreated, obj)
+			return sandboxSDKResponse(http.StatusCreated, k.admitted(obj))
 		}
 		written, err := k.writeObject(obj)
 		if err != nil {
@@ -154,11 +158,135 @@ func restorationFixture(t *testing.T, template string) (*PreparedRelease, *actio
 }
 
 func applyRestoration(p *PreparedRelease, cfg *action.Configuration, k *restorationSDKKube, guard func(context.Context) error) error {
-	return (&Client{}).installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, guard,
-		func(_ context.Context, _ string, beforeWrite func(context.Context) error) (*action.Configuration, error) {
+	return applyRestorationWith(clientWithQuotas(&quotaList{}), p, cfg, k, guard)
+}
+
+func applyRestorationWith(c *Client, p *PreparedRelease, cfg *action.Configuration, k *restorationSDKKube, guard func(context.Context) error) error {
+	return c.installOrUpgradeMaintenance(context.Background(), maintenanceNamespace, maintenanceReleaseName, p, 1, guard,
+		func(_ context.Context, _ string, beforeWrite func(context.Context) error, _ func(*http.Response, error)) (*action.Configuration, error) {
 			k.beforeWrite = beforeWrite
 			return cfg, nil
 		})
+}
+
+// quotaList lists the quotas of a namespace, or fails with err.
+type quotaList struct {
+	typedcore.ResourceQuotaInterface
+	items []corev1.ResourceQuota
+	err   error
+}
+
+func (q *quotaList) List(context.Context, metav1.ListOptions) (*corev1.ResourceQuotaList, error) {
+	if q.err != nil {
+		return nil, q.err
+	}
+	return &corev1.ResourceQuotaList{Items: q.items}, nil
+}
+
+// clientWithQuotas is a Client that reads the given quotas.
+func clientWithQuotas(quotas *quotaList) *Client {
+	return &Client{quotas: func(*action.Configuration, string) (typedcore.ResourceQuotaInterface, error) { return quotas, nil }}
+}
+
+// The runtime and the Copilot proxy ConfigMaps of an interrupted install are
+// both missing. Each create passes its own dry run, also when a quota of the
+// namespace has room for only one more ConfigMap: the restoration counts them
+// together and stops before it writes anything, and creates both once the
+// quota has room. An Operator that may not read quotas keeps the single dry
+// runs.
+func TestMaintenanceRestorationCountsItsCreatesAgainstTheQuotas(t *testing.T) {
+	template := maintenanceTemplate + "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: proxy-config\n  namespace: {{ .Release.Namespace }}\ndata:\n  message: proxy\n"
+	quota := func(name corev1.ResourceName, hard, used int64) corev1.ResourceQuota {
+		return corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "objects", Namespace: maintenanceNamespace},
+			Status: corev1.ResourceQuotaStatus{Hard: corev1.ResourceList{name: *apiresource.NewQuantity(hard, apiresource.DecimalSI)},
+				Used: corev1.ResourceList{name: *apiresource.NewQuantity(used, apiresource.DecimalSI)}}}
+	}
+	for _, test := range []struct {
+		name   string
+		quotas *quotaList
+		// key is the name of the count that a quota without room limits.
+		key corev1.ResourceName
+	}{
+		{"a quota with room for one of them", &quotaList{items: []corev1.ResourceQuota{quota("count/configmaps", 4, 3)}}, "count/configmaps"},
+		{"a quota by the plain name with room for one of them", &quotaList{items: []corev1.ResourceQuota{quota("configmaps", 4, 3)}}, "configmaps"},
+		{"a quota with room for both", &quotaList{items: []corev1.ResourceQuota{quota("count/configmaps", 5, 3)}}, ""},
+		{"quotas that the Operator may not read", &quotaList{err: apierrors.NewForbidden(corev1.Resource("resourcequotas"), "", errors.New("synthetic RBAC"))}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, cfg, k, store := restorationFixture(t, template)
+			missing := 0
+			for key, obj := range k.objects {
+				if obj.GetKind() == "ConfigMap" {
+					missing++
+					delete(k.objects, key)
+				}
+			}
+			if missing != 2 {
+				t.Fatalf("the fixture has %d ConfigMaps", missing)
+			}
+			c := clientWithQuotas(test.quotas)
+			if test.key != "" {
+				err := applyRestorationWith(c, p, cfg, k, allowMaintenance)
+				if !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(k.created) != 0 || !strings.Contains(fmt.Sprint(err), "the restoration creates 2") {
+					t.Fatalf("creates beyond the room of a quota counted as submitted: %v, %d revision writes, created %v", err, store.writes, k.created)
+				}
+				test.quotas.items[0] = quota(test.key, 5, 3)
+			}
+			if err := applyRestorationWith(c, p, cfg, k, allowMaintenance); err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(k.created)
+			if !slices.Equal(k.created, []string{"ConfigMap/proxy-config", "ConfigMap/runtime-config"}) {
+				t.Fatalf("the restoration did not create both ConfigMaps: %v", k.created)
+			}
+		})
+	}
+}
+
+// The create of a missing Deployment goes through admission, which can change
+// its planned pull policy, for example to Always: the readback of the
+// restoration would then wait for IfNotPresent. The restoration stops before it
+// writes anything, and creates the Deployment once admission keeps the
+// release; a default of the API server changes nothing that the release has.
+func TestMaintenanceRestorationChecksTheAdmittedCreate(t *testing.T) {
+	template := strings.Replace(maintenanceTemplate, "kind: StatefulSet", "kind: Deployment", 1)
+	start, end := strings.Index(template, "  serviceName:"), strings.Index(template, "  template:")
+	template = template[:start] + "  selector:\n    matchLabels: {app: runtime}\n" + template[end:]
+	template = strings.Replace(template, "image: registry.example.com/runtime:1", "image: registry.example.com/runtime:1\n          imagePullPolicy: IfNotPresent", 1)
+	p, cfg, k, store := restorationFixture(t, template)
+	var removed *unstructured.Unstructured
+	for key, obj := range k.objects {
+		if obj.GetKind() == "Deployment" {
+			removed = obj.DeepCopy()
+			delete(k.objects, key)
+		}
+	}
+	if removed == nil {
+		t.Fatal("the fixture has no Deployment")
+	}
+	k.dryRunAdmit = func(admitted *unstructured.Unstructured) {
+		containers, _, _ := unstructured.NestedSlice(admitted.Object, "spec", "template", "spec", "containers")
+		for i := range containers {
+			containers[i].(map[string]any)["imagePullPolicy"] = "Always"
+		}
+		if err := unstructured.SetNestedSlice(admitted.Object, containers, "spec", "template", "spec", "containers"); err != nil {
+			panic(err)
+		}
+	}
+	if err := applyRestoration(p, cfg, k, allowMaintenance); !errors.Is(err, ErrMaintenanceNotSubmitted) || store.writes != 0 || len(k.created) != 0 {
+		t.Fatalf("a create that admission changes counted as submitted: %v, %d revision writes, created %v", err, store.writes, k.created)
+	}
+	k.dryRunAdmit = func(admitted *unstructured.Unstructured) {
+		if err := unstructured.SetNestedField(admitted.Object, int64(600), "spec", "progressDeadlineSeconds"); err != nil {
+			panic(err)
+		}
+	}
+	if err := applyRestoration(p, cfg, k, allowMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(k.created, []string{"Deployment/" + removed.GetName()}) || k.objects[sandboxTestPath(removed)] == nil {
+		t.Fatalf("the restoration did not create the Deployment that admission keeps: %v", k.created)
+	}
 }
 
 func TestMaintenanceRestoresOnlyMissingOriginalRuntimeObjects(t *testing.T) {

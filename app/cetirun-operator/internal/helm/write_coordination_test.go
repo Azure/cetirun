@@ -4,7 +4,11 @@
 package helm
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -39,10 +43,32 @@ func heldRevisionSecret(c *Client, rel *release.Release) *revisionSecret {
 	return secret
 }
 
+// encodedRelease encodes a release as the Secrets driver of Helm stores it in
+// its Secret: the base64 of its gzipped JSON.
+func encodedRelease(rel *release.Release) []byte {
+	raw, err := json.Marshal(rel)
+	if err != nil {
+		panic(err)
+	}
+	var packed bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&packed, gzip.BestCompression)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := writer.Write(raw); err != nil {
+		panic(err)
+	}
+	if err := writer.Close(); err != nil {
+		panic(err)
+	}
+	return []byte(base64.StdEncoding.EncodeToString(packed.Bytes()))
+}
+
 func (s *revisionSecret) Get(_ context.Context, name string, _ metav1.GetOptions) (*corev1.Secret, error) {
 	labels := map[string]string{"owner": "helm", "name": s.rel.Name, "version": strconv.Itoa(s.rel.Version), "status": string(s.rel.Info.Status)}
 	maps.Copy(labels, s.rel.Labels)
-	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, ResourceVersion: strconv.Itoa(s.version)}}, nil
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, ResourceVersion: strconv.Itoa(s.version)},
+		Data: map[string][]byte{"release": encodedRelease(s.rel)}}, nil
 }
 
 func (s *revisionSecret) Update(_ context.Context, secret *corev1.Secret, _ metav1.UpdateOptions) (*corev1.Secret, error) {
@@ -256,6 +282,70 @@ func writerPods(pod *corev1.Pod, err error) func(context.Context, string, string
 			return nil, fmt.Errorf("unexpected Pod read %s/%s", namespace, name)
 		}
 		return pod, err
+	}
+}
+
+// A write created revision 3 of a release. Before its completion receipt is
+// recorded, or between the read of the receipt and its retry after a
+// conflict, the release is deleted and installed again under its name, and
+// another Operator Pod writes revision 3 of the new release, in a Secret of
+// the same name. The receipt labels no revision but the one that the write
+// created.
+func TestCompletionReceiptLabelsOnlyTheRevisionThatItsWriteCreated(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		conflict bool
+	}{
+		{"a delayed receipt", false},
+		{"a receipt that reads again after a conflict", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := &Client{}
+			c.SetWriter(testWriter, writerPods(runningWriter(), nil))
+			cfg := &action.Configuration{Releases: storage.Init(driver.NewMemory())}
+			view := claimableRevisions(t, c, cfg)
+			state, done, err := c.beginReleaseWrite("test", "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			trackReleaseWrites(cfg, state)
+			installed := time.Now().Add(-time.Hour)
+			if err := cfg.Releases.Create(&release.Release{Name: "example", Namespace: "test", Version: 3, Info: &release.Info{Status: release.StatusDeployed,
+				FirstDeployed: helmtime.Time{Time: installed}, LastDeployed: helmtime.Time{Time: installed.Add(time.Minute)}}}); err != nil {
+				t.Fatal(err)
+			}
+			key := "sh.helm.release.v1.example.v3"
+			replace := func() {
+				recreated := &release.Release{Name: "example", Namespace: "test", Version: 3, Labels: writerLabels(otherWriter, 3),
+					Info: &release.Info{Status: release.StatusPendingUpgrade, FirstDeployed: helmtime.Time{Time: installed.Add(30 * time.Minute)},
+						LastDeployed: helmtime.Time{Time: installed.Add(40 * time.Minute)}}}
+				if err := cfg.Releases.Update(recreated); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.conflict {
+				reads := 0
+				view.afterGet = func(name string) {
+					if name == key {
+						if reads++; reads == 1 {
+							replace()
+						}
+					}
+				}
+			} else {
+				replace()
+			}
+			if err := done(); err == nil {
+				t.Fatal("the receipt accepted a revision of another release")
+			}
+			stored, err := view.releases.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Labels[completedRevisionLabel] != "" || stored.Labels[writerPodLabel] != otherWriter.Name {
+				t.Fatalf("the receipt labelled the revision of another writer as complete: %v", stored.Labels)
+			}
+		})
 	}
 }
 

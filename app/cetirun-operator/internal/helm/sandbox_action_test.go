@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	kubeyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/resource"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	restfake "k8s.io/client-go/rest/fake"
 	"k8s.io/utils/ptr"
 )
@@ -107,6 +108,31 @@ type sandboxActionStorage struct {
 	queryError    error
 	createError   error
 	deployedError error
+	// beforeCreate runs as a revision is created, for example to report a
+	// send of it to the API server.
+	beforeCreate func()
+}
+
+// admitted is the object with which the API server answers a dry run of a
+// create: the object decoded into its type, which normalizes it, for example a
+// quantity to its canonical form, as admission may have changed it.
+func (k *sandboxActionKube) admitted(object *unstructured.Unstructured) *unstructured.Unstructured {
+	answer := object.DeepCopy()
+	if typed, err := clientgoscheme.Scheme.New(object.GroupVersionKind()); err == nil {
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, typed); err != nil {
+			panic(err)
+		}
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+		if err != nil {
+			panic(err)
+		}
+		answer = &unstructured.Unstructured{Object: content}
+		answer.SetGroupVersionKind(object.GroupVersionKind())
+	}
+	if k.dryRunAdmit != nil {
+		k.dryRunAdmit(answer)
+	}
+	return answer
 }
 
 func sandboxReleaseCopy(rel *release.Release) *release.Release {
@@ -127,6 +153,9 @@ func sandboxReleaseCopy(rel *release.Release) *release.Release {
 
 func (s *sandboxActionStorage) Create(key string, rel *release.Release) error {
 	s.writes++
+	if s.beforeCreate != nil {
+		s.beforeCreate()
+	}
 	if s.createError != nil {
 		return s.createError
 	}
@@ -176,9 +205,11 @@ type sandboxActionKube struct {
 	deleteError error
 	// dryRunCreates keeps the paths of the creates sent as a dry run;
 	// dryRunRefusal, if set, answers them, for example as a quota without
-	// room does.
+	// room does. dryRunAdmit changes the object that a dry run admits, as
+	// admission can.
 	dryRunCreates []string
 	dryRunRefusal *metav1.Status
+	dryRunAdmit   func(*unstructured.Unstructured)
 	// helmDeleteFails makes the deletions of Update fail, which Helm only
 	// logs.
 	helmDeleteFails bool
@@ -337,7 +368,7 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					if k.objects[path] != nil {
 						return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonAlreadyExists)
 					}
-					return sandboxSDKResponse(http.StatusCreated, created)
+					return sandboxSDKResponse(http.StatusCreated, k.admitted(created))
 				}
 				if request.Method != http.MethodGet {
 					return nil, fmt.Errorf("unexpected fake API request %s", request.Method)

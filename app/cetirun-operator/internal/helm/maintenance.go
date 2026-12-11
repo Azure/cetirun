@@ -89,7 +89,7 @@ func (c *Client) RepairHeldRevision(ctx context.Context, namespace, name string,
 	defer func() { err = errors.Join(err, done()) }()
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
-	cfg, err := maintenanceActionConfig(ctx, namespace, nil)
+	cfg, err := maintenanceActionConfig(ctx, namespace, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,7 @@ func (c *Client) ReleaseHistory(ctx context.Context, namespace, name string, lim
 	}
 	ctx, cancel := context.WithTimeout(ctx, maintenanceTimeout)
 	defer cancel()
-	cfg, err := maintenanceActionConfig(ctx, namespace, nil)
+	cfg, err := maintenanceActionConfig(ctx, namespace, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -163,14 +163,15 @@ func maintenanceContentBound(rel *release.Release) error {
 
 // No registry client or registry credential lookup is needed for stored releases
 // or an already-loaded PreparedRelease. Bind SDK background requests to ctx.
-func maintenanceActionConfig(ctx context.Context, namespace string, guard func(context.Context) error) (*action.Configuration, error) {
+// sent, if set, sees the outcome of each write that the transport sends.
+func maintenanceActionConfig(ctx context.Context, namespace string, guard func(context.Context) error, sent func(*http.Response, error)) (*action.Configuration, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		return nil, err
 	}
 	config.Timeout = maintenanceTimeout
 	config.Wrap(func(base http.RoundTripper) http.RoundTripper {
-		return maintenanceTransport{ctx: ctx, base: base, guard: guard}
+		return maintenanceTransport{ctx: ctx, base: base, guard: guard, sent: sent}
 	})
 	cfg := new(action.Configuration)
 	if err := cfg.Init(restClientGetter(config, namespace), namespace, "secret", func(string, ...any) {}); err != nil {
@@ -188,21 +189,38 @@ type maintenanceTransport struct {
 	ctx   context.Context
 	base  http.RoundTripper
 	guard func(context.Context) error
+	sent  func(*http.Response, error)
 }
 
+// maintenanceNotSent is the error of a write that the transport stopped before
+// it sent the write, so that the API server stored nothing.
+type maintenanceNotSent struct{ err error }
+
+func (e maintenanceNotSent) Error() string { return e.err.Error() }
+
+func (e maintenanceNotSent) Unwrap() error { return e.err }
+
 func (t maintenanceTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	write := request.Method == http.MethodPost || request.Method == http.MethodPut || request.Method == http.MethodPatch || request.Method == http.MethodDelete
 	if err := t.ctx.Err(); err != nil {
+		if write {
+			return nil, maintenanceNotSent{err}
+		}
 		return nil, err
 	}
-	if t.guard != nil && (request.Method == http.MethodPost || request.Method == http.MethodPut || request.Method == http.MethodPatch || request.Method == http.MethodDelete) {
+	if t.guard != nil && write {
 		if err := t.guard(t.ctx); err != nil {
-			return nil, err
+			return nil, maintenanceNotSent{err}
 		}
 		if request.Method == http.MethodDelete {
-			return nil, fmt.Errorf("maintenance cannot delete Kubernetes resources")
+			return nil, maintenanceNotSent{fmt.Errorf("maintenance cannot delete Kubernetes resources")}
 		}
 	}
-	return t.base.RoundTrip(request.WithContext(t.ctx))
+	response, err := t.base.RoundTrip(request.WithContext(t.ctx))
+	if write && t.sent != nil {
+		t.sent(response, err)
+	}
+	return response, err
 }
 
 type boundedReleaseSecrets struct {
@@ -260,14 +278,12 @@ func exactStoredRelease(store driver.Driver, key string) (rel *release.Release, 
 // caller holds its current Agent/namespace startup fence. It never installs a
 // missing release, runs hooks, prunes history, or resumes the Agent.
 func (c *Client) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int, guard func(context.Context) error) error {
-	return c.installOrUpgradeMaintenance(ctx, namespace, name, prepared, expectedRevision, guard,
-		func(ctx context.Context, namespace string, beforeWrite func(context.Context) error) (*action.Configuration, error) {
-			return maintenanceActionConfig(ctx, namespace, beforeWrite)
-		})
+	return c.installOrUpgradeMaintenance(ctx, namespace, name, prepared, expectedRevision, guard, maintenanceActionConfig)
 }
 
 func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *PreparedRelease, expectedRevision int,
-	guard func(context.Context) error, configure func(context.Context, string, func(context.Context) error) (*action.Configuration, error),
+	guard func(context.Context) error,
+	configure func(context.Context, string, func(context.Context) error, func(*http.Response, error)) (*action.Configuration, error),
 ) (err error) {
 	if err := maintenanceReadArguments(ctx, namespace, name, 1); err != nil {
 		return errors.Join(ErrMaintenanceNotSubmitted, err)
@@ -290,9 +306,20 @@ func (c *Client) installOrUpgradeMaintenance(ctx context.Context, namespace, nam
 	mode := &maintenanceMode{ctx: ctx, guard: guard, source: prepared, input: prepared.inputDigest(), namespace: namespace, name: name, revision: expectedRevision}
 	copy.maintenance = mode
 	err = c.installOrUpgrade(namespace, name, &copy, func(namespace string) (*action.Configuration, error) {
-		cfg, err := configure(ctx, namespace, func(context.Context) error { return mode.check() })
+		cfg, err := configure(ctx, namespace, func(context.Context) error { return mode.check() }, mode.observe)
 		if err != nil {
 			return nil, err
+		}
+		mode.quotas = func(ctx context.Context) ([]corev1.ResourceQuota, error) {
+			quotas, err := c.resourceQuotas(cfg, namespace)
+			if err != nil {
+				return nil, err
+			}
+			list, err := quotas.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return list.Items, nil
 		}
 		trackCreatedRevision(cfg, state)
 		return cfg, nil
@@ -316,7 +343,7 @@ var errMaintenancePreflightWrite = errors.New("the maintenance preflight writes 
 // Helm patches from. It writes nothing.
 func (c *Client) MaintenancePreflight(ctx context.Context, namespace, name string, prepared *PreparedRelease, heldRevision int) (string, string, error) {
 	return maintenancePreflight(ctx, namespace, name, prepared, heldRevision, func(ctx context.Context, namespace string) (*action.Configuration, error) {
-		return maintenanceActionConfig(ctx, namespace, func(context.Context) error { return errMaintenancePreflightWrite })
+		return maintenanceActionConfig(ctx, namespace, func(context.Context) error { return errMaintenancePreflightWrite }, nil)
 	})
 }
 
@@ -438,6 +465,11 @@ type maintenanceMode struct {
 	mu             sync.Mutex
 	err            error
 	writeAttempted bool
+	// ambiguous counts the writes that reached the API server without a
+	// definite answer.
+	ambiguous int
+	// quotas lists the quotas of the namespace of the release.
+	quotas func(context.Context) ([]corev1.ResourceQuota, error)
 }
 
 func (m *maintenanceMode) result(err error) error {
@@ -477,13 +509,33 @@ func (m *maintenanceMode) unsubmit() {
 	m.writeAttempted = false
 }
 
-// maintenanceRefused reports a refusal of the API server, which stored
-// nothing: for example a quota without room, admission, or validation. A
+// observe counts a write that reached the API server without a definite
+// answer: a reply that never came, or a server error, after either of which
+// the write may have been stored.
+func (m *maintenanceMode) observe(response *http.Response, err error) {
+	if err == nil && response != nil && response.StatusCode < http.StatusInternalServerError {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ambiguous++
+}
+
+func (m *maintenanceMode) ambiguousWrites() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ambiguous
+}
+
+// maintenanceRefused reports a write that stored nothing: the transport
+// stopped it before it sent it, or the API server refused it, for example for
+// a quota without room, in admission, or in validation, or throttled it. A
 // failure without such an answer, for example a timeout, may have stored the
 // write.
 func maintenanceRefused(err error) bool {
-	return err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) ||
-		apierrors.IsRequestEntityTooLargeError(err))
+	var notSent maintenanceNotSent
+	return err != nil && (errors.As(err, &notSent) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) ||
+		apierrors.IsRequestEntityTooLargeError(err) || apierrors.IsTooManyRequests(err))
 }
 
 func (m *maintenanceMode) failure() error {
@@ -867,11 +919,15 @@ func (d *maintenanceDriver) Create(key string, rel *release.Release) error {
 	if err := d.mode.startWrite(); err != nil {
 		return err
 	}
+	ambiguous := d.mode.ambiguousWrites()
 	err = d.Driver.Create(key, rel)
-	if first && maintenanceRefused(err) {
-		// The upgrade writes no object before its revision, and the API server
-		// stored nothing: the attempt submitted nothing, and the handoff can
-		// try it again, for example once a quota has room.
+	if first && maintenanceRefused(err) && d.mode.ambiguousWrites() == ambiguous {
+		// The upgrade writes no object before its revision. The revision was
+		// not sent, or the API server refused or throttled each send of it,
+		// so it stored nothing: the attempt submitted nothing, and the handoff
+		// can try it again, for example once a quota has room. A send of it
+		// without a definite answer, which a retry of the client can follow,
+		// may have stored it.
 		d.mode.unsubmit()
 	}
 	return d.mode.stop(err)
