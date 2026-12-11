@@ -4841,6 +4841,10 @@ def evaluate_verify_governance(
         ev_uid = evidence.get("clusterUID")
         if ev_uid is not None and ev_uid != target["clusterUID"]:
             raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
+        if "kataPoolPresent" in evidence:
+            ev_kata = evidence.get("kataPoolPresent")
+            if type(ev_kata) is not bool or ev_kata != bool(kata_pool_present):
+                raise FlexCiliumError("governance-evidence-kata-pool-mismatch")
         ev_site = evidence.get("siteType")
         if ev_site is not None and ev_site != site_type:
             raise FlexCiliumError("governance-evidence-site-type-mismatch")
@@ -4920,6 +4924,8 @@ def evaluate_verify_governance(
     raw_optional = evidence.get("optionalCapabilities", {})
     if not isinstance(raw_mandatory, dict) or not isinstance(raw_optional, dict):
         raise FlexCiliumError("invalid-governance-case-maps")
+    if not kata_pool_present and "kata-pod-connectivity" in raw_mandatory:
+        raise FlexCiliumError("governance-evidence-unexpected-kata-case")
 
     tcp_rec = (delegated_receipts.get("network-smoke-tcp") or {}).get("receipt")
     udp_rec = (delegated_receipts.get("network-smoke-udp") or {}).get("receipt")
@@ -5863,6 +5869,8 @@ def _validate_single_governance_report(report):
     mandatory = report.get("mandatoryBaseline")
     if not isinstance(mandatory, dict):
         raise FlexCiliumError("missing-mandatory-baseline-results")
+    if not kata_present and "kata-pod-connectivity" in mandatory:
+        raise FlexCiliumError("report-unexpected-kata-baseline-case")
     for case_id in mandatory_cases_for_cluster(kata_present):
         case = mandatory.get(case_id)
         if (
@@ -6141,6 +6149,22 @@ def generate_registration_draft(report, topology_input, pins, *, expected_cluste
     return draft
 
 
+def _validate_running_pod_map(pod_map):
+    """Return True only when pod_map is a dict of well-typed running Pod readiness/version records."""
+    if not isinstance(pod_map, dict):
+        return False
+    for pod_name, info in pod_map.items():
+        if not isinstance(pod_name, str) or not pod_name or not isinstance(info, dict):
+            return False
+        if not isinstance(info.get("node"), str) or not info["node"]:
+            return False
+        if type(info.get("ready")) is not bool:
+            return False
+        if not isinstance(info.get("version"), str):
+            return False
+    return True
+
+
 def evaluate_status(target, snapshot):
     """Report read-only version drift, WireGuard/MTU health, node membership, CIDR drift, and ownership."""
     if not isinstance(snapshot, dict):
@@ -6304,8 +6328,10 @@ def evaluate_status(target, snapshot):
     nfs_ctrl_on_flex = False
     nfs_ctrl_ready_system = False
     nfs_node_ready_flex = False
+    csi_pod_evidence_ok = True
     missing_nfs_flex = []
     if not isinstance(csi, dict):
+        csi_pod_evidence_ok = False
         add_finding("csiCoverage", "error", "missing-csi-observation")
     else:
         drivers = csi.get("drivers", [])
@@ -6321,27 +6347,35 @@ def evaluate_status(target, snapshot):
             n for n in (csi.get("missingNfsNodeFlexNodes") or [])
             if isinstance(n, str) and n
         })
-        if isinstance(csi_node_pods, dict) and live_flex_names:
+        invalid_csi_pod_maps = []
+        if not _validate_running_pod_map(csi_ctrl_pods):
+            invalid_csi_pod_maps.append("csiDriverNfsControllerRunningPods")
+        if live_flex_names and not _validate_running_pod_map(csi_node_pods):
+            invalid_csi_pod_maps.append("csiDriverNfsNodeRunningPods")
+        if invalid_csi_pod_maps:
+            csi_pod_evidence_ok = False
+            add_finding("csiCoverage", "error", "csi-pod-readiness-evidence-missing-or-invalid", {
+                "fields": invalid_csi_pod_maps,
+            })
+        if _validate_running_pod_map(csi_node_pods) and live_flex_names:
             ready_csi_node_flex = {
-                info.get("node", "")
+                info["node"]
                 for info in csi_node_pods.values()
-                if isinstance(info, dict) and info.get("ready") is True and info.get("node") in set(live_flex_names)
+                if info["ready"] is True and info["node"] in set(live_flex_names)
             }
             pod_missing_csi_flex = sorted(set(live_flex_names) - ready_csi_node_flex)
             if pod_missing_csi_flex:
                 nfs_node_ready_flex = False
                 missing_nfs_flex = sorted(set(missing_nfs_flex) | set(pod_missing_csi_flex))
-        if isinstance(csi_ctrl_pods, dict):
+        if _validate_running_pod_map(csi_ctrl_pods):
             has_ready_ctrl_on_system = False
             for info in csi_ctrl_pods.values():
-                if not isinstance(info, dict):
-                    continue
-                node_name = info.get("node", "")
+                node_name = info["node"]
                 if node_name in set(live_flex_names):
                     nfs_ctrl_on_flex = True
                 if node_name not in aks_system_names:
                     nfs_ctrl_ready_system = False
-                elif info.get("ready") is True:
+                elif info["ready"] is True:
                     has_ready_ctrl_on_system = True
             if not has_ready_ctrl_on_system:
                 nfs_ctrl_ready_system = False
@@ -6355,18 +6389,26 @@ def evaluate_status(target, snapshot):
             })
 
     missing_cilium_nodes = []
+    cilium_readiness_ok = True
     expected_cilium_nodes = sorted(set(live_flex_names) | set(aks_node_names))
-    if isinstance(cilium_running_pods, dict) and expected_cilium_nodes:
-        ready_cilium_nodes = {
-            info.get("node", "")
-            for info in cilium_running_pods.values()
-            if isinstance(info, dict) and info.get("ready") is True and info.get("node")
-        }
-        missing_cilium_nodes = [n for n in expected_cilium_nodes if n not in ready_cilium_nodes]
-        if missing_cilium_nodes:
-            add_finding("ownership", "error", "cilium-not-ready-on-all-nodes", {
-                "missingNodes": missing_cilium_nodes,
+    if expected_cilium_nodes:
+        if not _validate_running_pod_map(cilium_running_pods):
+            cilium_readiness_ok = False
+            add_finding("ownership", "error", "cilium-pod-readiness-evidence-missing-or-invalid", {
+                "field": "versions.ciliumRunningPods",
             })
+        else:
+            ready_cilium_nodes = {
+                info["node"]
+                for info in cilium_running_pods.values()
+                if info["ready"] is True
+            }
+            missing_cilium_nodes = [n for n in expected_cilium_nodes if n not in ready_cilium_nodes]
+            if missing_cilium_nodes:
+                cilium_readiness_ok = False
+                add_finding("ownership", "error", "cilium-not-ready-on-all-nodes", {
+                    "missingNodes": missing_cilium_nodes,
+                })
 
     host_readiness = snapshot.get("flexHostReadiness")
     min_kernel = tuple(int(part) for part in PINNED_VERSION_MATRIX["hostKernelMin"].split("."))
@@ -6583,6 +6625,7 @@ def evaluate_status(target, snapshot):
             "missingNfsNodeFlexNodes": missing_nfs_flex,
             "compliant": (
                 isinstance(csi, dict)
+                and csi_pod_evidence_ok
                 and nfs_driver_present
                 and not nfs_ctrl_on_flex
                 and nfs_ctrl_ready_system
@@ -6603,7 +6646,7 @@ def evaluate_status(target, snapshot):
             "unregisteredFlexNodeIPs": unregistered_flex_ips,
         },
         "ownership": {
-            "compliant": ownership_check["status"] == "passed" and len(missing_cilium_nodes) == 0,
+            "compliant": ownership_check["status"] == "passed" and cilium_readiness_ok,
             "reason": ownership_check["reason"],
             **({"missingCiliumNodes": missing_cilium_nodes} if missing_cilium_nodes else {}),
             "details": ownership_check.get("details", {}),

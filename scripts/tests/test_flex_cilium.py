@@ -80,7 +80,20 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
         "versions": {
             "aksFlexNode": "0.4.0",
             "cilium": "1.20.5",
+            "ciliumRunningPods": {
+                "cilium-aks-0": {"node": "aks-system-0", "ready": True, "version": "1.20.5"},
+                "cilium-flex-0": {"node": "flex-site-a-01", "ready": True, "version": "1.20.5"},
+            },
             "csiDriverNfs": "4.11.0",
+            "csiDriverNfsController": "4.11.0",
+            "csiDriverNfsNode": "4.11.0",
+            "csiDriverNfsControllerRunningPods": {
+                "csi-nfs-controller-0": {"node": "aks-system-0", "ready": True, "version": "4.11.0"},
+            },
+            "csiDriverNfsNodeRunningPods": {
+                "csi-nfs-node-aks-0": {"node": "aks-system-0", "ready": True, "version": "4.11.0"},
+                "csi-nfs-node-flex-0": {"node": "flex-site-a-01", "ready": True, "version": "4.11.0"},
+            },
         },
         "aks": {
             "autoUpgradeChannel": "patch",
@@ -4343,6 +4356,118 @@ class Round8ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(code_ok, 0, out_ok)
         self.assertEqual(out_ok["status"], "healthy")
         self.assertTrue(out_ok["wireguardAndMTU"]["strictModeEgressCIDRMatchesPodCIDR"])
+
+
+class Round9ReviewHardeningTests(unittest.TestCase):
+    """Regression coverage for PR #766 Round 9 review findings."""
+
+    def test_status_fails_closed_when_cilium_or_csi_pod_readiness_evidence_is_missing_or_malformed(self):
+        # 1. Omitting ciliumRunningPods from an offline snapshot must NOT produce healthy status.
+        snap_missing = healthy_snapshot()
+        snap_missing["versions"].pop("ciliumRunningPods")
+        res_missing = flex.evaluate_status(valid_target(), snap_missing)
+        self.assertEqual(res_missing["status"], "drifted")
+        self.assertFalse(res_missing["ownership"]["compliant"])
+        self.assertTrue(
+            any(f["reason"] == "cilium-pod-readiness-evidence-missing-or-invalid" for f in res_missing["findings"]),
+            res_missing["findings"],
+        )
+
+        # 2. Malformed ciliumRunningPods (non-dict or non-bool ready) must NOT produce healthy status.
+        for label, bad_val in (
+            ("list-instead-of-dict", ["cilium-flex-0"]),
+            ("non-bool-ready", {
+                "cilium-aks-0": {"node": "aks-system-0", "ready": "true", "version": "1.20.5"},
+                "cilium-flex-0": {"node": "flex-site-a-01", "ready": True, "version": "1.20.5"},
+            }),
+            ("missing-node-field", {
+                "cilium-aks-0": {"node": "", "ready": True, "version": "1.20.5"},
+            }),
+        ):
+            with self.subTest(case=label):
+                snap_bad = healthy_snapshot()
+                snap_bad["versions"]["ciliumRunningPods"] = bad_val
+                res_bad = flex.evaluate_status(valid_target(), snap_bad)
+                self.assertEqual(res_bad["status"], "drifted")
+                self.assertFalse(res_bad["ownership"]["compliant"])
+                self.assertTrue(
+                    any(f["reason"] == "cilium-pod-readiness-evidence-missing-or-invalid" for f in res_bad["findings"]),
+                    res_bad["findings"],
+                )
+
+        # 3. Missing or malformed CSI running-pod readiness maps also fail closed.
+        for field in ("csiDriverNfsControllerRunningPods", "csiDriverNfsNodeRunningPods"):
+            with self.subTest(missing_csi_field=field):
+                snap_csi = healthy_snapshot()
+                snap_csi["versions"].pop(field)
+                res_csi = flex.evaluate_status(valid_target(), snap_csi)
+                self.assertEqual(res_csi["status"], "drifted")
+                self.assertFalse(res_csi["csiCoverage"]["compliant"])
+                self.assertTrue(
+                    any(f["reason"] == "csi-pod-readiness-evidence-missing-or-invalid" for f in res_csi["findings"]),
+                    res_csi["findings"],
+                )
+
+    def test_imported_governance_rejects_kata_mismatch_instead_of_discarding_failed_kata_case(self):
+        # 1. Imported evidence containing a FAILED kata-pod-connectivity case (even without kataPoolPresent)
+        #    must be REJECTED under --no-kata-pool rather than silently discarded to produce a passing draft.
+        ev_failed_kata = passing_governance_evidence(kata_pool_present=True)
+        ev_failed_kata["mandatoryBaseline"]["kata-pod-connectivity"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "kata-pod-unreachable",
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "governance-evidence-unexpected-kata-case"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                evidence=ev_failed_kata,
+            )
+
+        # 2. Imported evidence explicitly declaring kataPoolPresent=True rejected when --no-kata-pool is requested.
+        ev_with_flag = passing_governance_evidence(kata_pool_present=True)
+        ev_with_flag["kataPoolPresent"] = True
+        with self.assertRaisesRegex(flex.FlexCiliumError, "governance-evidence-kata-pool-mismatch"):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                evidence=ev_with_flag,
+            )
+
+        # 3. registration-draft also rejects a tampered report claiming kataPoolPresent=False while carrying kata-pod-connectivity.
+        ev_kataless = passing_governance_evidence(kata_pool_present=False)
+        report_kataless = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=ev_kataless,
+        )
+        # Genuinely Kata-less cluster with no Kata case still passes verify-governance and registration-draft!
+        self.assertEqual(report_kataless["status"], "passed")
+        self.assertFalse(report_kataless["kataPoolPresent"])
+        self.assertNotIn("kata-pod-connectivity", report_kataless["mandatoryBaseline"])
+        draft = flex.generate_registration_draft(report_kataless, sample_topology_input(), sample_pins())
+        self.assertEqual(draft["version"], "v2")
+
+        tampered_report = copy.deepcopy(report_kataless)
+        tampered_report["mandatoryBaseline"]["kata-pod-connectivity"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "kata-pod-unreachable",
+        }
+        with self.assertRaisesRegex(flex.FlexCiliumError, "report-unexpected-kata-baseline-case"):
+            flex.generate_registration_draft(tampered_report, sample_topology_input(), sample_pins())
 
 
 if __name__ == "__main__":
