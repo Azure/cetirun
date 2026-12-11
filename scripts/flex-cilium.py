@@ -2071,7 +2071,7 @@ def evaluate_probe_environment(target, snapshot):
         checks.append(_check_entry("flex-csi-drivers", "blocked", "missing-csi-observation"))
     else:
         drivers = csi.get("drivers", [])
-        if not isinstance(drivers, list) or "nfs.csi.k8s.io" not in drivers:
+        if not isinstance(drivers, list) or not any(driver == "nfs.csi.k8s.io" for driver in drivers):
             checks.append(_check_entry(
                 "flex-csi-drivers",
                 "failed",
@@ -6309,7 +6309,7 @@ def evaluate_status(target, snapshot):
         add_finding("csiCoverage", "error", "missing-csi-observation")
     else:
         drivers = csi.get("drivers", [])
-        nfs_driver_present = isinstance(drivers, list) and "nfs.csi.k8s.io" in drivers
+        nfs_driver_present = isinstance(drivers, list) and any(driver == "nfs.csi.k8s.io" for driver in drivers)
         if not nfs_driver_present:
             add_finding("csiCoverage", "error", "nfs-csi-driver-required", {
                 "drivers": drivers if isinstance(drivers, list) else [],
