@@ -803,10 +803,9 @@ Also watch these signals of the platform:
 - Outbound HTTPS from the platform namespace to the Kusto cluster, its
   `ingest-` endpoint, the Azure Storage endpoints of ADX ingestion, and Entra
   ID. With the alerter, also to the alert receiver.
-- Pods can resolve the names of the nodes. The collector scrapes the kubelet of
-  its node at the node's name, port 10250. The Azure-provided DNS of the virtual
-  network resolves these names. A custom DNS server of the virtual network must
-  resolve them too.
+- Pods can reach port 10250 of the IPv4 address of their node. The collector
+  scrapes the kubelet at the address in its Pod's `status.hostIP`, on AKS nodes
+  and on AKS Flex nodes behind NAT alike.
 
 ## Set it up with make deploy
 
