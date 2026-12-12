@@ -11,6 +11,36 @@ or a guessed namespace. Do not print environment variables or credentials.
 If the input is absent, conflicts with this instance, or has `enabled=false`,
 stop without repairs or external delivery and record the reason locally.
 
+## 0. Skip a tick in which nothing changed
+
+First run the change check, with `--state-dir` set to the bound `stateDirectory`:
+
+```sh
+"$HERMES_PYTHON" /opt/cetirun/cetiadmin/scripts/monitor_digest.py check --state-dir "<stateDirectory>"
+```
+
+It reads, with read-only requests, the state that steps 1 to 4 check: each
+Agent's phase, suspension, maintenance, and conditions; the workloads, Pods,
+PVCs, Services with their ports and endpoints, routes, and network policies,
+with the policy selectors that select each Pod, in the Agent namespaces and in
+the other namespaces whose Pods you may list; the nodes; the cluster-wide
+Cilium policies; and the delivery destination of this monitor. It leaves out
+your own Agent and namespace, times, messages, addresses, and the names of
+clean, healthy Pods, but not the name of a Pod that is unhealthy or has
+restarted, the identity of a PVC, or container restarts. It compares that state
+with the state that the last completed run checked.
+
+If it prints exactly `{"result": "unchanged"}`, return exactly `[SILENT]` and
+end the run without the other steps: each of its reads succeeded, two completed
+runs, the later one less than 24 hours ago, checked the same state and saved
+the same issue keys, `monitor-state.json` is still the issue state that the
+later one saved and has no `Unassessed` issue (step 2), and no Slack report
+waits for its delivery check. On any other output, an error, or no output, run
+all steps. A `changed` result has a `checkId`; keep it for step 6. Its output
+is all that you need from the check; do not read its source. Do not change or
+delete the files of the change check, `monitor-digest.json` and
+`monitor-digest-pending.json`.
+
 ## 1. Check current Agents
 
 1. List current Agent CRs through the Kubernetes API. For each candidate, verify the
@@ -111,6 +141,14 @@ For a platform resource without an Agent, use its actual resource UID in an
 explicit `platform/<resource UID>/...` key. A same-name replacement is a new
 identity. Do not copy old `.openclaw` state into this file. Migration conversion
 or archival is a separate, approved operation.
+
+If a request that you need to judge an object that step 0 reads fails or times
+out, so that you cannot tell whether the object is healthy, keep its known
+records and save one more with the fault `Unassessed`, for example
+`<Agent UID>/<namespace>/VirtualService/<name>/Unassessed`. Remove it when a
+run judges the object. While it is saved, the change check runs all steps on
+each tick. A Forbidden answer, a denied exec, or a namespace whose Pods you may
+not list is a permission gap that you report, not a reason for `Unassessed`.
 
 ## 3. Separate new, unchanged, and recovered problems
 
@@ -261,6 +299,21 @@ unsent. Keep both byte size and serialized structure valid. Replace only
 an atomic rename. Do not touch native jobs, output, notepad, user files, or
 owner-private Memory. If state persistence fails, return `[SILENT]` and report
 the local failure rather than sending an untracked report.
+
+After `monitor-state.json` is saved, run the command of step 0 with
+`commit --check-id <checkId>` in place of `check`, with the `checkId` of step
+0. It reads the state again, and only when that is still the state that step 0
+read does it record it, with the issue state that you saved, as checked by
+this completed run; otherwise it prints `not_committed`, and the next tick
+runs all steps. A tick is skipped only after two completed runs
+recorded the same state with the same issue keys, so the tick after the first
+run on a new state, or with new or recovered issues, also runs all steps.
+Neither result needs an action. Run it after every run that saved its state,
+also when some of its requests failed or were denied: it decides from the state
+whether to record it, and an `Unassessed` issue (step 2) keeps the next tick
+complete. Do not run it only when step 0 gave no `checkId`, when
+this run stopped early, or when it could not save its state: the next tick
+then runs all steps again.
 
 If there are no new issues, repair attempts, or permission gaps, save the fresh
 check time and recovery changes. Unless a confirmed non-delivery or newly

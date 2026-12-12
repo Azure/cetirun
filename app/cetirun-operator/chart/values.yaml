@@ -121,8 +121,9 @@ cetiadmin:
     enabled: false
   monitor:
     enabled: true
-    # Each run reads about one million input tokens, also when nothing changed: every 6h is 4 runs a day. Choose the
-    # schedule, the model, and model.initialMonthlyBudgetUSD together.
+    # A complete run reads about one million input tokens. A run whose change check finds no change since two complete
+    # runs agreed on the state ends after that check, but at least one run a day is complete: every 6h is up to 4
+    # complete runs a day. Choose the schedule, the model, and model.initialMonthlyBudgetUSD together.
     schedule: every 6h
     timezone: UTC
     deliver: local
