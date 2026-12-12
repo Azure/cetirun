@@ -52,6 +52,9 @@ type fakeHelmClient struct {
 	prepareErr          error
 	disableChatContract bool
 	uninstallCalls      int
+	// settle runs once before InstallOrUpgrade checks the intent of a
+	// settlement, as the Helm client does once it holds its claim.
+	settle func()
 }
 
 func (f *fakeHelmClient) ResolveImageUpgrade(_, _, _, _, image, _ string) (string, error) {
@@ -184,6 +187,13 @@ func TestReconcileInvalidHarnessPreservesWorkload(t *testing.T) {
 func (f *fakeHelmClient) InstallOrUpgrade(namespace, releaseName string, prepared *helm.PreparedRelease) error {
 	f.installCalled = true
 	f.installCalls++
+	if settle := f.settle; settle != nil {
+		f.settle = nil
+		settle()
+		if err := prepared.CheckSettlement(context.Background()); err != nil {
+			return err
+		}
+	}
 	f.lastChartVersion = prepared.ChartVersion
 	f.lastValues = prepared.Values
 	if f.installErr == nil {
@@ -1558,6 +1568,61 @@ func (c staleAgentClient) Get(ctx context.Context, key client.ObjectKey, obj cli
 		return nil
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// An upgrade that settles failed revisions checks the Agent again once it
+// holds the claim of that settlement. A maintenance request that came after
+// the pass read the Agent changed it, so the pass stops and reads the Agent
+// again, without recording a failed install.
+func TestReconcile_SettlementStopsWhenTheAgentChanged(t *testing.T) {
+	requireLegacyDirectRuntime(t)
+	ctx := context.Background()
+	alias := "settling"
+	cr := newCR(alias, cetirunv1alpha1.PhaseReady, nil, 1, 1, "outdated-hash")
+	s := testScheme()
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(cr, instanceNamespace(alias), statefulSet(alias, 1)).
+		WithStatusSubresource(cr).
+		Build()
+	key := types.NamespacedName{Name: alias}
+	helmFake := &fakeHelmClient{useHarness: true, settle: func() {
+		latest := &cetirunv1alpha1.Agent{}
+		if err := fakeClient.Get(ctx, key, latest); err != nil {
+			t.Fatal(err)
+		}
+		latest.Annotations = map[string]string{"example.com/maintenance-request": "synthetic"}
+		if err := fakeClient.Update(ctx, latest); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	r := &controller.AgentReconciler{
+		Client: fakeClient, APIReader: fakeClient, Scheme: s, EventRecorder: record.NewFakeRecorder(10),
+		HelmClient: helmFake, OperatorNamespace: "cetirun-system",
+		OperatorSAName: "cetirun-operator-controller-manager", ChartVersion: "0.1.28", DomainSuffix: "example.com",
+	}
+	controller.ConfigureTestGateway(t, r)
+	for pass := 0; pass < 4 && helmFake.installCalls == 0; pass++ {
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if helmFake.installCalls == 0 {
+			continue
+		}
+		if err != nil || !result.Requeue {
+			t.Fatalf("the pass whose settlement found a changed Agent did not requeue: result %+v, err %v", result, err)
+		}
+	}
+	if helmFake.installCalls != 1 {
+		t.Fatalf("the fixture did not reach the upgrade: %d calls", helmFake.installCalls)
+	}
+	agent := &cetirunv1alpha1.Agent{}
+	if err := fakeClient.Get(ctx, key, agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, condition := range agent.Status.Conditions {
+		if condition.Type == cetirunv1alpha1.ConditionHelmDeployed && condition.Reason == "HelmInstallFailed" {
+			t.Fatalf("a settlement that stopped for a changed Agent was recorded as a failed install: %+v", condition)
+		}
+	}
 }
 
 func TestReconcile_StaleAgentCopyDoesNotInstall(t *testing.T) {

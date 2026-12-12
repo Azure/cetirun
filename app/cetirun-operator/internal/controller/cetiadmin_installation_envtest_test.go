@@ -858,6 +858,14 @@ func (h *cetiAdminInstallationHelm) MaintenanceHistoryRoom(context.Context, stri
 	return nil
 }
 
+func (h *cetiAdminInstallationHelm) PrepareHeld(namespace string, values map[string]any, version string, _ int) (*helm.PreparedRelease, error) {
+	return h.Prepare(namespace, values, version)
+}
+
+func (h *cetiAdminInstallationHelm) MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) (string, string, error) {
+	return "", "", nil
+}
+
 func newCetiAdminInstallationAPI(t *testing.T, enabled bool) *cetiAdminInstallationAPI {
 	t.Helper()
 	assets := os.Getenv("KUBEBUILDER_ASSETS")

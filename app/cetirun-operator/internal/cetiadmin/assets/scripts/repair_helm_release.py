@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
-"""Repair one Helm 3.22 pending-install revision under a current Held handoff.
+"""Repair one pending Helm 3.22 revision under a current Held handoff.
 
+A pending-install revision needs a history without success. A pending-upgrade
+or pending-rollback revision may follow deployed, superseded, or failed ones in
+a contiguous history. Only the last deployed revision, which Helm keeps when it
+prunes the failed revisions after it, may stand before a gap; a success that
+stopped between its two status writes leaves that revision superseded.
 Uses context cetiadmin and requires CETIADMIN_AGENT_UID for self-exclusion.
 The controller must record status.namespace/status.helmReleaseName before Held.
 Requires spec.helm.maintenance requestID/expectedRevision and a matching current
@@ -33,6 +38,7 @@ MAX_ENCODED_BYTES = 2 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 MAX_REPLY_BYTES = 12 * 1024 * 1024
 MAX_HISTORY = 4096
+PENDING = ("pending-install", "pending-upgrade", "pending-rollback")
 API = "cetirun.microsoft.com/v1alpha1"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*\Z")
@@ -183,7 +189,8 @@ def check_stopped(args):
     for resource, kind in (("pods", "Pod"), ("jobs.batch", "Job")):
         objects, _ = get_json(resource, namespace=args.namespace)
         objects = mapping(objects)
-        require(objects.get("kind") == kind + "List" and isinstance(objects.get("items"), list)
+        # kubectl get -o json wraps the items in a v1 List; the API returns a typed list.
+        require(objects.get("kind") in ("List", kind + "List") and isinstance(objects.get("items"), list)
                 and not mapping(objects.get("metadata", {})).get("continue"), "incomplete_writer_inventory")
         for obj in objects["items"]:
             meta = metadata(obj, kind, "v1" if kind == "Pod" else "batch/v1")
@@ -236,12 +243,25 @@ def latest_revision(args):
                 and re.fullmatch(r"[1-9][0-9]{0,9}", version), "invalid_revision_metadata")
         revision = int(version)
         require(name == prefix + version and revision not in revisions, "ambiguous_revision_history")
-        require(status in ("pending-install", "failed"), "successful_or_uncertain_history")
+        require(status in (*PENDING, "deployed", "superseded", "failed"), "successful_or_uncertain_history")
         revisions[revision] = (uid, rv, status)
-    require(revisions and max(revisions) == args.revision and len(revisions) == args.revision
-            and min(revisions) == 1, "latest_revision_or_history_gap")
-    require(all(value[2] == "failed" for revision, value in revisions.items() if revision != args.revision),
-            "unfinished_earlier_revision")
+    ordered = sorted(revisions)
+    require(ordered and ordered[-1] == args.revision, "latest_revision_or_history_gap")
+    contiguous = ordered
+    if len(ordered) > 1 and ordered[1] - ordered[0] > 1:
+        # Helm prunes the oldest revisions but keeps the last deployed one. Only
+        # failed revisions can follow it, because a success supersedes it. A
+        # success that stopped between its two status writes leaves it
+        # superseded and its own revision pending, the latest one.
+        require(revisions[ordered[0]][2] in ("deployed", "superseded")
+                and all(revisions[revision][2] == "failed" for revision in ordered[1:-1]), "latest_revision_or_history_gap")
+        contiguous = ordered[1:]
+    require(len(contiguous) == contiguous[-1] - contiguous[0] + 1, "latest_revision_or_history_gap")
+    earlier = [value[2] for revision, value in revisions.items() if revision != args.revision]
+    require(revisions[args.revision][2] in (*PENDING, "failed"), "successful_or_uncertain_history")
+    require(not any(status in PENDING for status in earlier), "unfinished_earlier_revision")
+    if revisions[args.revision][2] == "pending-install":
+        require(min(revisions) == 1 and all(status == "failed" for status in earlier), "successful_or_uncertain_history")
     return revisions[args.revision]
 
 
@@ -289,7 +309,7 @@ def snapshot(args):
     check_stopped(args)
     latest = latest_revision(args)
     secret, raw = get_json("secret", args.secret_name, args.namespace)
-    check_secret(secret, args, context["runtime"], ("pending-install", "failed"))
+    check_secret(secret, args, context["runtime"], (*PENDING, "failed"))
     meta = secret["metadata"]
     require(latest == (meta["uid"], meta["resourceVersion"], meta["labels"]["status"]), "revision_changed_during_read")
     return context, secret, raw
@@ -413,7 +433,6 @@ def arguments(argv):
     require(all(identifier(value) for value in (args.agent_uid, args.namespace_uid, args.request_id)), "invalid_identity_argument")
     require(re.fullmatch(r"[1-9][0-9]{0,9}", args.revision), "invalid_revision")
     args.revision = int(args.revision)
-    require(args.revision <= MAX_HISTORY, "revision_inventory_too_large")
     require(identifier(os.environ.get("CETIADMIN_AGENT_UID")), "self_identity_required")
     require(os.path.isabs(args.backup_dir) and os.path.normpath(args.backup_dir) == args.backup_dir,
             "backup_path_not_absolute_and_clean")
@@ -435,14 +454,14 @@ def main(argv=None):
         if existing:
             original_raw, record = load_backup(recovery)
             original = read_json(original_raw)
-            raw = check_secret(original, args, context["runtime"], ("pending-install",))
+            raw = check_secret(original, args, context["runtime"], PENDING)
             require(record == recovery_record(context, original, original_raw), "backup_request_mismatch")
             output.update(status="unknown", backupFile=str(recovery / "original-secret.json"))
             matches_repair(original, current, failed_payload(raw), args, context["runtime"])
             output["status"] = "already-repaired"
         else:
             original = current
-            raw = check_secret(original, args, context["runtime"], ("pending-install",))
+            raw = check_secret(original, args, context["runtime"], PENDING)
             expected = failed_payload(raw)
             save_backup(args.backup_dir, recovery, original_raw, recovery_record(context, original, original_raw))
             output["backupFile"] = str(recovery / "original-secret.json")

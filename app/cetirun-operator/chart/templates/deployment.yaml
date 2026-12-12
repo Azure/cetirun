@@ -76,6 +76,15 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Helm revisions carry the identity of the Pod that writes them.
+            - name: OPERATOR_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPERATOR_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: OPERATOR_SA_NAME
               value: {{ .Values.serviceAccount.name }}
             {{- if .Values.istioRevision }}

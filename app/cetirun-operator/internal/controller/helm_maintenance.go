@@ -38,6 +38,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -49,11 +51,36 @@ import (
 type helmMaintenanceClient interface {
 	CurrentRelease(context.Context, string, string) (*release.Release, error)
 	MaintenanceHistoryRoom(context.Context, string, string) error
-	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error) error
+	InstallOrUpgradeMaintenance(context.Context, string, string, *helm.PreparedRelease, int, func(context.Context) error, func(*unstructured.Unstructured) bool) error
 }
 
 type helmMaintenanceQuiescence interface {
 	MaintenanceQuiescent(context.Context, string, string) error
+}
+
+// helmMaintenanceSettlement gives up the claim of the settlement of the current
+// revision that MaintenanceQuiescent takes for this Pod.
+type helmMaintenanceSettlement interface {
+	ReleaseMaintenanceSettlement(context.Context, string, string) error
+}
+
+// releaseMaintenanceSettlement gives up the claim of the settlement of the
+// release that the quiescence of its Helm writer took for this Pod. Only a
+// handoff that reaches Held holds that claim on; a withdrawal, and a pass that
+// stops before Held, give it up, so that the Operator Pod that leads next need
+// not wait until this one ends.
+func (r *AgentReconciler) releaseMaintenanceSettlement(ctx context.Context, namespace, release string) error {
+	settlement, ok := r.HelmClient.(helmMaintenanceSettlement)
+	if !ok || settlement == nil {
+		return nil
+	}
+	return settlement.ReleaseMaintenanceSettlement(ctx, namespace, release)
+}
+
+// helmMaintenanceRepair marks a held revision failed that is still pending
+// when its handoff is released.
+type helmMaintenanceRepair interface {
+	RepairHeldRevision(context.Context, string, string, int) error
 }
 
 func (r *AgentReconciler) maintenanceQuiescent(ctx context.Context, target cetiadmin.TargetIdentity) error {
@@ -736,35 +763,58 @@ func (r *AgentReconciler) reconcileHelmMaintenance(ctx context.Context, agent *a
 		if err := r.stopMaintenanceTarget(ctx, current, record); err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", err)
 		}
+		// The quiescence of the Helm writer claims the settlement of a failed
+		// or pending revision for this Pod, and the handoff holds the claim
+		// once it reaches Held. A pass that stops before gives it up, and the
+		// next pass claims it again.
+		notHeld := func(reason string, cause error) (ctrl.Result, bool, error) {
+			return r.maintenanceBlocked(ctx, current, request, reason,
+				errors.Join(cause, r.releaseMaintenanceSettlement(ctx, record.Target.Namespace.Name, record.Target.Release)))
+		}
 		if err := r.maintenanceQuiescent(ctx, record.Target); err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWriterUnconfirmed", err)
+			return notHeld("MaintenanceWriterUnconfirmed", err)
 		}
 		rel, err := backend.CurrentRelease(ctx, target.Namespace.Name, target.Release)
 		if err != nil || !maintenanceReleaseCanBeHeld(rel, target) {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceOperationUnknown", err)
+			return notHeld("MaintenanceOperationUnknown", err)
 		}
 		if int64(rel.Version) != request.ExpectedRevision {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceRevisionChanged", nil)
+			return notHeld("MaintenanceRevisionChanged", nil)
 		}
 		if err := backend.MaintenanceHistoryRoom(ctx, target.Namespace.Name, target.Release); err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceHistoryFull", err)
+			return notHeld("MaintenanceHistoryFull", err)
 		}
 		restoration, err := r.maintenanceHandoffManifest(ctx, rel, record.Target)
 		if err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceManifestUnbound", err)
+			return notHeld("MaintenanceManifestUnbound", err)
 		}
 		record.Restoration = restoration
+		// The restoration reads the held revision back as this handoff binds
+		// it. Check that now, while the request can still be withdrawn.
+		if err := r.maintenanceRestorationManifest(ctx, current, rel, record); err != nil {
+			return notHeld("MaintenanceManifestUnbound", err)
+		}
 		if err := maintenanceHooksStopped(ctx, r.customReader(), rel, record.Target); err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceHookUnconfirmed", err)
+			return notHeld("MaintenanceHookUnconfirmed", err)
 		}
 		stopped, err := maintenanceWritersStopped(ctx, r.customReader(), target.Namespace.Name)
 		if err != nil || !stopped {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWriterUnconfirmed", err)
+			return notHeld("MaintenanceWriterUnconfirmed", err)
+		}
+		// The restoration, and the repair of the held revision, require every
+		// Job of the namespace to have ended, also a suspended one that never
+		// started, which the check above lets pass.
+		if stopped, err = maintenanceComputeStopped(ctx, r.customReader(), target.Namespace.Name); err != nil || !stopped {
+			return notHeld("MaintenanceWriterUnconfirmed", err)
+		}
+		if reason, err := r.maintenanceRestorationPlan(ctx, current, record, rel); err != nil {
+			return notHeld(reason, err)
 		}
 		if err := r.maintenanceGuard(ctx, current, record); err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceIntentChanged", err)
+			return notHeld("MaintenanceIntentChanged", err)
 		}
 		record.Phase = api.HelmMaintenancePhaseHeld
+		// A save that fails may still have recorded Held, so the claim stays.
 		if err := r.saveMaintenance(ctx, current, object, record); err != nil {
 			return r.maintenanceBlocked(ctx, current, request, "MaintenanceCheckpointUnconfirmed", err)
 		}
@@ -912,6 +962,17 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 	// confirms that the prior writer finished before it reads the stop below,
 	// so that this read shows every write of that writer.
 	writerErr := r.withdrawalQuiescent(ctx, current, namespace.Name, record)
+	// That confirmation claims the settlement of a failed or pending revision
+	// for this Pod, which a handoff holds through Held. A withdrawal grants
+	// nothing, so it gives the claim up again wherever it ends, and the next
+	// pass claims it again.
+	release := helmReleaseName(current.Name)
+	if record != nil {
+		release = record.Target.Release
+	}
+	blocked := func(reason string, cause error) (ctrl.Result, bool, error) {
+		return r.maintenanceBlocked(ctx, current, request, reason, errors.Join(cause, r.releaseMaintenanceSettlement(ctx, namespace.Name, release)))
+	}
 	// The startup markers, and the status that keeps the ordinary
 	// reconciliation away, stay until the suspension holds: the Agent's
 	// Gateway key is blocked, also if no maintenance stop ran before, and no
@@ -922,10 +983,10 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 		_, _, keyErr = r.maintenanceGateway(ctx, current, false)
 	}
 	if stopped, err := r.stopWithdrawnWorkloads(ctx, current, namespace.Name); keyErr != nil || err != nil || !stopped {
-		return r.maintenanceBlocked(ctx, current, request, "MaintenanceStopUnconfirmed", errors.Join(keyErr, err))
+		return blocked("MaintenanceStopUnconfirmed", errors.Join(keyErr, err))
 	}
 	if writerErr != nil {
-		return r.maintenanceBlocked(ctx, current, request, "MaintenanceWriterUnconfirmed", writerErr)
+		return blocked("MaintenanceWriterUnconfirmed", writerErr)
 	}
 	if marked {
 		before := namespace.DeepCopy()
@@ -933,7 +994,7 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 			delete(namespace.Annotations, marker)
 		}
 		if err := r.Patch(ctx, namespace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
+			return blocked("MaintenanceWithdrawalUnconfirmed", err)
 		}
 	}
 	// The record of a resumed handoff proves that its release completed. A
@@ -944,8 +1005,11 @@ func (r *AgentReconciler) withdrawHelmMaintenance(ctx context.Context, agent, cu
 	resumed := record != nil && record.Resumed
 	if object != nil && !resumed {
 		if err := r.Delete(ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
-			return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
+			return blocked("MaintenanceWithdrawalUnconfirmed", err)
 		}
+	}
+	if err := r.releaseMaintenanceSettlement(ctx, namespace.Name, release); err != nil {
+		return r.maintenanceBlocked(ctx, current, request, "MaintenanceWithdrawalUnconfirmed", err)
 	}
 	result, handled, err := r.completeHelmMaintenance(ctx, agent, current)
 	if err != nil || handled || object == nil || !resumed {
@@ -1205,9 +1269,19 @@ func (r *AgentReconciler) maintenanceRestorationIdentities(ctx context.Context, 
 }
 
 func maintenanceCreatedRestorationMatches(actual *unstructured.Unstructured, ref helmMaintenanceRestoreObject, agent *api.Agent, record *helmMaintenanceRecord) bool {
-	return agent != nil && record.Restoration != nil && record.Phase == api.HelmMaintenancePhaseReapplying && record.ApplyRevision == record.Restoration.Revision &&
+	return record.Restoration != nil && record.Phase == api.HelmMaintenancePhaseReapplying && record.ApplyRevision == record.Restoration.Revision &&
 		actual.GetName() == ref.Name && actual.GetNamespace() == ref.Namespace && actual.GetAPIVersion() == ref.APIVersion && actual.GetKind() == ref.Kind &&
-		actual.GetUID() != "" && actual.GetUID() != ref.PreviousUID && actual.GetDeletionTimestamp() == nil && maintenanceRestorableObject(actual, true) &&
+		actual.GetUID() != "" && actual.GetUID() != ref.PreviousUID && maintenanceRestoredObjectBindable(actual, agent, record)
+}
+
+// maintenanceRestoredObjectBindable checks an object that the restoration
+// created before the readback binds its UID: a stopped object of a restorable
+// kind, which Helm owns for the release and which has no owner or the Agent
+// among its owners. The dry run of each create of the restoration applies the
+// same check to the object that Kubernetes admits, so that admission cannot
+// give the object, for example, another owner after the revision was recorded.
+func maintenanceRestoredObjectBindable(actual *unstructured.Unstructured, agent *api.Agent, record *helmMaintenanceRecord) bool {
+	return agent != nil && actual.GetDeletionTimestamp() == nil && maintenanceRestorableObject(actual, true) &&
 		actual.GetLabels()["app.kubernetes.io/managed-by"] == "Helm" && actual.GetAnnotations()["meta.helm.sh/release-name"] == record.Target.Release &&
 		actual.GetAnnotations()["meta.helm.sh/release-namespace"] == record.Target.Namespace.Name &&
 		(len(actual.GetOwnerReferences()) == 0 || hasAgentOwner(actual, agent))
@@ -1421,6 +1495,35 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 			return r.maintenanceBlocked(ctx, agent, request, "MaintenanceStopUnconfirmed", err)
 		}
 	}
+	// Held confirmed that the writer of the held revision had ended. When
+	// CetiAdmin did not mark that revision failed, the Operator does, under the
+	// writer lock of the release, before the preparation, which rejects a
+	// pending revision of a Custom release. It first repeats the ownership and
+	// writer checks that precede the reapply.
+	if record.ApplyRevision == 0 && record.Phase == api.HelmMaintenancePhaseReapplying {
+		rel, err := backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
+		if err == nil && maintenanceReleaseCanBeHeld(rel, record.Target) && rel.Info.Status.IsPending() && int64(rel.Version) == request.ExpectedRevision {
+			if err := r.maintenanceRestorationManifest(ctx, agent, rel, record); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceManifestUnbound", err)
+			}
+			if err := maintenanceHooksStopped(ctx, r.customReader(), rel, record.Target); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceHookUnconfirmed", err)
+			}
+			if stopped, err := maintenanceWritersStopped(ctx, r.customReader(), record.Target.Namespace.Name); err != nil || !stopped {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceWriterUnconfirmed", err)
+			}
+			if err := r.maintenanceGuard(ctx, agent, record); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceIntentChanged", err)
+			}
+			repair, ok := backend.(helmMaintenanceRepair)
+			if !ok {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", nil)
+			}
+			if err := repair.RepairHeldRevision(ctx, record.Target.Namespace.Name, record.Target.Release, rel.Version); err != nil {
+				return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
+			}
+		}
+	}
 	rel, err := backend.CurrentRelease(ctx, record.Target.Namespace.Name, record.Target.Release)
 	if err != nil || !maintenanceReleaseSettled(rel, record.Target) {
 		return r.maintenanceBlocked(ctx, agent, request, "MaintenanceOperationUnknown", err)
@@ -1478,7 +1581,10 @@ func (r *AgentReconciler) reapplyHelmMaintenance(ctx context.Context, agent *api
 			}
 			return nil
 		}
-		if err := backend.InstallOrUpgradeMaintenance(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, record.ApplyRevision, guard); err != nil {
+		bindable := func(object *unstructured.Unstructured) bool {
+			return maintenanceRestoredObjectBindable(object, agent, record)
+		}
+		if err := backend.InstallOrUpgradeMaintenance(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, record.ApplyRevision, guard, bindable); err != nil {
 			if errors.Is(err, helm.ErrMaintenanceNotSubmitted) {
 				record.ApplyRevision, record.PreparedHash, record.ValuesHash = 0, "", ""
 				err = errors.Join(err, r.saveMaintenance(ctx, agent, object, record))
@@ -1554,55 +1660,298 @@ func (r *AgentReconciler) maintenanceApplied(ctx context.Context, rel *release.R
 		return false, err
 	}
 	for i := range objects {
-		want := &objects[i]
-		// Native credentials are validated by their capability owners. Neither
-		// their plaintext nor the Helm Secret payload enters the checkpoint.
-		if want.GetKind() == "Secret" {
-			continue
-		}
-		if typed, err := r.Scheme.New(want.GroupVersionKind()); err == nil {
-			// Typed serialization normalizes quantities (8000m == 8) and
-			// omitted zero values just as the API does, without discarding fields.
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
-				return false, fmt.Errorf("maintenance desired object cannot be decoded")
-			}
-			normalized, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
-			if err != nil {
-				return false, err
-			}
-			want.Object = normalized
-		}
-		actual := &unstructured.Unstructured{}
-		actual.SetGroupVersionKind(want.GroupVersionKind())
-		if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), actual); err != nil {
+		if applied, err := r.maintenanceObjectApplied(ctx, &objects[i], target); err != nil || !applied {
 			return false, err
-		}
-		ref, _ := maintenanceResource(target, want)
-		if !identityMatches(ref.ObjectIdentity, actual) {
-			return false, fmt.Errorf("Helm maintenance object identity changed during readback")
-		}
-		// Compare declarative fields, allowing API defaults. Server status and
-		// unrelated metadata remain owned by their existing writers.
-		for key, value := range want.Object {
-			if key == "metadata" || key == "status" || key == "apiVersion" || key == "kind" {
-				continue
-			}
-			if !equality.Semantic.DeepDerivative(value, actual.Object[key]) {
-				return false, nil
-			}
-		}
-		for key, value := range want.GetLabels() {
-			if actual.GetLabels()[key] != value {
-				return false, nil
-			}
-		}
-		for key, value := range want.GetAnnotations() {
-			if actual.GetAnnotations()[key] != value {
-				return false, nil
-			}
 		}
 	}
 	return maintenanceWritersStopped(ctx, r.customReader(), target.Namespace.Name)
+}
+
+// maintenanceObjectApplied compares an object of a release with its live
+// object, as the readback of the restoration does.
+func (r *AgentReconciler) maintenanceObjectApplied(ctx context.Context, want *unstructured.Unstructured, target cetiadmin.TargetIdentity) (bool, error) {
+	// Native credentials are validated by their capability owners. Neither
+	// their plaintext nor the Helm Secret payload enters the checkpoint.
+	if want.GetKind() == "Secret" {
+		return true, nil
+	}
+	if typed, err := r.Scheme.New(want.GroupVersionKind()); err == nil {
+		// Typed serialization normalizes quantities (8000m == 8) and
+		// omitted zero values just as the API does, without discarding fields.
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
+			return false, fmt.Errorf("maintenance desired object cannot be decoded")
+		}
+		normalized, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+		if err != nil {
+			return false, err
+		}
+		want.Object = normalized
+	}
+	actual := &unstructured.Unstructured{}
+	actual.SetGroupVersionKind(want.GroupVersionKind())
+	if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), actual); err != nil {
+		return false, err
+	}
+	ref, _ := maintenanceResource(target, want)
+	if !identityMatches(ref.ObjectIdentity, actual) {
+		return false, fmt.Errorf("Helm maintenance object identity changed during readback")
+	}
+	return helm.ReleaseObjectMatches(want, actual), nil
+}
+
+// maintenanceLiveObjects checks before Held that the restoration can bring the
+// live objects to the planned release. It writes only workloads, ConfigMaps,
+// and Services, and its readback compares the other objects too, so these must
+// already match; and Kubernetes must accept its writes of the others, which
+// the update of Helm patches from their version in the baseline manifest.
+func (r *AgentReconciler) maintenanceLiveObjects(ctx context.Context, manifest, baseline string, target cetiadmin.TargetIdentity) error {
+	objects, err := maintenanceManifest(manifest, target.Namespace.Name)
+	if err != nil {
+		return err
+	}
+	previous, err := maintenanceManifest(baseline, target.Namespace.Name)
+	if err != nil {
+		return err
+	}
+	identity := func(object *unstructured.Unstructured) string {
+		return object.GetAPIVersion() + "/" + object.GetKind() + "/" + object.GetNamespace() + "/" + object.GetName()
+	}
+	originals := make(map[string]*unstructured.Unstructured, len(previous))
+	for i := range previous {
+		originals[identity(&previous[i])] = &previous[i]
+	}
+	for i := range objects {
+		object := &objects[i]
+		if helm.MaintenanceWrites(object.GetAPIVersion(), object.GetKind()) {
+			// Helm patches an object that its baseline lacks from the planned
+			// version.
+			original := originals[identity(object)]
+			if original == nil {
+				original = object
+			}
+			if err := r.maintenanceObjectWritable(ctx, object, original); err != nil {
+				return err
+			}
+			continue
+		}
+		if applied, err := r.maintenanceObjectApplied(ctx, object, target); err != nil {
+			return err
+		} else if !applied {
+			return fmt.Errorf("the live %s %s differs from the planned release, which the restoration does not write", object.GetKind(), object.GetName())
+		}
+	}
+	return nil
+}
+
+// maintenanceObjectWritable checks that Kubernetes accepts the write of an
+// object that the restoration writes, which would otherwise fail after Held.
+// It checks the fields that Kubernetes does not let a write change: the data
+// of an immutable ConfigMap; the selector, Service name, claim templates, and
+// Pod management policy of a StatefulSet; the selector of a Deployment; and
+// the cluster IPs of a Service. Then it sends the write as a dry run.
+// original is the version that the update of Helm patches from.
+func (r *AgentReconciler) maintenanceObjectWritable(ctx context.Context, want, original *unstructured.Unstructured) error {
+	gvk := want.GroupVersionKind()
+	planned := want.Object
+	if typed, err := r.Scheme.New(gvk); err == nil {
+		// As the readback, compare the typed form, which normalizes
+		// quantities and omitted zero values as the API does.
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(want.Object, typed); err != nil {
+			return fmt.Errorf("maintenance desired object cannot be decoded")
+		}
+		if planned, err = runtime.DefaultUnstructuredConverter.ToUnstructured(typed); err != nil {
+			return err
+		}
+	}
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(gvk)
+	if err := r.customReader().Get(ctx, client.ObjectKeyFromObject(want), live); apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	refused := func(field string) error {
+		return fmt.Errorf("the restoration would change %s of the live %s %s, which Kubernetes refuses", field, gvk.Kind, want.GetName())
+	}
+	var fields [][]string
+	switch {
+	case gvk.Group == "" && gvk.Kind == "ConfigMap":
+		if err := maintenanceConfigMapWritable(original, want, live); err != nil {
+			return err
+		}
+	case gvk.Group == "apps" && gvk.Kind == "StatefulSet":
+		fields = [][]string{{"spec", "selector"}, {"spec", "serviceName"}, {"spec", "volumeClaimTemplates"}, {"spec", "podManagementPolicy"}}
+	case gvk.Group == "apps" && gvk.Kind == "Deployment":
+		fields = [][]string{{"spec", "selector"}}
+	case gvk.Group == "" && gvk.Kind == "Service":
+		fields = [][]string{{"spec", "clusterIP"}, {"spec", "clusterIPs"}}
+	}
+	for _, path := range fields {
+		wanted, found, _ := unstructured.NestedFieldNoCopy(planned, path...)
+		if !found {
+			continue
+		}
+		current, _, _ := unstructured.NestedFieldNoCopy(live.Object, path...)
+		// A list is replaced as a whole, so a live list of another length
+		// changes too.
+		wantedList, isList := wanted.([]any)
+		currentList, _ := current.([]any)
+		if !equality.Semantic.DeepDerivative(wanted, current) || (isList && len(wantedList) != len(currentList)) {
+			return refused(strings.Join(path, "."))
+		}
+	}
+	return r.maintenanceDryRun(ctx, original, want, &unstructured.Unstructured{Object: planned}, live)
+}
+
+// maintenanceDryRun sends the patch that the update of Helm sends for an
+// object, a three-way strategic merge from the version that Helm patches from
+// to the planned one, to the live object as a dry run. Kubernetes then checks
+// the object that the patch leaves, with the fields that only the live object
+// has, as it will check the write of the restoration: for example two ports of
+// a Service with one name, after a merge of the ports by number, or two
+// handlers of a probe. Admission can also change that object, for example a
+// policy that sets the pull policy of every image, and the readback of the
+// restoration would then wait for fields that the cluster never keeps, so the
+// object of the dry run must match the release as the readback compares it.
+// normalized is the planned object in the form that the readback compares.
+// The dry run writes nothing. Admission that cannot run a dry run leaves the
+// write unvalidated, and the request stays before Held, where it can be
+// withdrawn.
+func (r *AgentReconciler) maintenanceDryRun(ctx context.Context, original, planned, normalized, live *unstructured.Unstructured) error {
+	gvk := planned.GroupVersionKind()
+	typed, err := r.Scheme.New(gvk)
+	if err != nil {
+		return err
+	}
+	schema, err := strategicpatch.NewPatchMetaFromStruct(typed)
+	if err != nil {
+		return err
+	}
+	from, err := json.Marshal(original.Object)
+	if err != nil {
+		return err
+	}
+	to, err := json.Marshal(planned.Object)
+	if err != nil {
+		return err
+	}
+	current, err := json.Marshal(live.Object)
+	if err != nil {
+		return err
+	}
+	patch, err := strategicpatch.CreateThreeWayMergePatch(from, to, current, schema, true)
+	if err != nil {
+		return err
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(patch, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		// Helm sends no patch that changes nothing.
+		return nil
+	}
+	// Bound to the live object that the checks above read.
+	metadata, _ := fields["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["resourceVersion"] = live.GetResourceVersion()
+	fields["metadata"] = metadata
+	if patch, err = json.Marshal(fields); err != nil {
+		return err
+	}
+	admitted := live.DeepCopy()
+	err = r.Patch(ctx, admitted, client.RawPatch(types.StrategicMergePatchType, patch), client.DryRunAll)
+	switch {
+	case err == nil:
+	case apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "does not support dry run"):
+		return fmt.Errorf("%w: admission cannot run a dry run of the write to the live %s %s", errMaintenanceWriteUnvalidated, gvk.Kind, planned.GetName())
+	default:
+		return fmt.Errorf("the write of the restoration to the live %s %s failed its dry run: %w", gvk.Kind, planned.GetName(), err)
+	}
+	if !helm.ReleaseObjectMatches(normalized, admitted) {
+		return fmt.Errorf("the cluster changes the write of the restoration to the live %s %s, so its readback could not finish", gvk.Kind, planned.GetName())
+	}
+	return nil
+}
+
+// maintenanceConfigMapWritable checks the ConfigMap that the update of Helm
+// writes: the three-way strategic merge patch from the version that Helm
+// patches from to the planned one, applied to the live object, which keeps the
+// keys that only the live object has. Kubernetes refuses a ConfigMap whose
+// data and binary data have a key in both, an invalid key, or more than its
+// size; and the update of an immutable ConfigMap that changes its data, its
+// binary data, or its immutability.
+func maintenanceConfigMapWritable(original, planned, live *unstructured.Unstructured) error {
+	from, err := json.Marshal(original.Object)
+	if err != nil {
+		return err
+	}
+	to, err := json.Marshal(planned.Object)
+	if err != nil {
+		return err
+	}
+	current, err := json.Marshal(live.Object)
+	if err != nil {
+		return err
+	}
+	schema, err := strategicpatch.NewPatchMetaFromStruct(&corev1.ConfigMap{})
+	if err != nil {
+		return err
+	}
+	patch, err := strategicpatch.CreateThreeWayMergePatch(from, to, current, schema, true)
+	if err != nil {
+		return err
+	}
+	merged, err := strategicpatch.StrategicMergePatchUsingLookupPatchMeta(current, patch, schema)
+	if err != nil {
+		return err
+	}
+	// Decoded as the API server decodes them, which tells absent data from
+	// empty data.
+	var before, after corev1.ConfigMap
+	if err := json.Unmarshal(current, &before); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(merged, &after); err != nil {
+		return err
+	}
+	name := planned.GetName()
+	if ptr.Deref(before.Immutable, false) {
+		field := ""
+		switch {
+		case !ptr.Deref(after.Immutable, false):
+			field = "immutable"
+		case !reflect.DeepEqual(after.Data, before.Data):
+			field = "data"
+		case !reflect.DeepEqual(after.BinaryData, before.BinaryData):
+			field = "binaryData"
+		}
+		if field != "" {
+			return fmt.Errorf("the restoration would change %s of the immutable live ConfigMap %s, which Kubernetes refuses", field, name)
+		}
+	}
+	size := 0
+	for key, value := range after.Data {
+		if _, found := after.BinaryData[key]; found {
+			return fmt.Errorf("the restoration would put the key %s in both data and binaryData of the live ConfigMap %s, which Kubernetes refuses", key, name)
+		}
+		if len(validation.IsConfigMapKey(key)) != 0 {
+			return fmt.Errorf("the restoration would write the invalid key %q to the live ConfigMap %s, which Kubernetes refuses", key, name)
+		}
+		size += len(value)
+	}
+	for key, value := range after.BinaryData {
+		if len(validation.IsConfigMapKey(key)) != 0 {
+			return fmt.Errorf("the restoration would write the invalid key %q to the live ConfigMap %s, which Kubernetes refuses", key, name)
+		}
+		size += len(value)
+	}
+	if size > corev1.MaxSecretSize {
+		return fmt.Errorf("the restoration would make the live ConfigMap %s larger than %d bytes, which Kubernetes refuses", name, corev1.MaxSecretSize)
+	}
+	return nil
 }
 
 func (r *AgentReconciler) resumeHelmMaintenance(ctx context.Context, agent *api.Agent, object *corev1.ConfigMap, record *helmMaintenanceRecord, backend helmMaintenanceClient) (ctrl.Result, bool, error) {
@@ -1710,6 +2059,53 @@ func (r *AgentReconciler) maintenanceGateway(ctx context.Context, agent *api.Age
 // prepareHelmMaintenance prepares the stopped release that a handoff restores
 // from the held release.
 func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, held *release.Release) (*helm.PreparedRelease, error) {
+	return r.prepareHelmMaintenanceWith(ctx, agent, record, held, r.HelmClient.Prepare)
+}
+
+// helmMaintenancePlanner plans the restoration of a handoff before Held.
+type helmMaintenancePlanner interface {
+	PrepareHeld(string, map[string]any, string, int) (*helm.PreparedRelease, error)
+	MaintenancePreflight(context.Context, string, string, *helm.PreparedRelease, int) (string, string, error)
+}
+
+// maintenanceRestorationPlan prepares, before Held, the stopped release that
+// the restoration applies once the request is cleared, and plans it against
+// the held revision with the checks of the restoration. A handoff that the
+// restoration could not release stays Blocked while its request can still be
+// withdrawn. It returns the reason of such a block.
+func (r *AgentReconciler) maintenanceRestorationPlan(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, held *release.Release) (string, error) {
+	planner, ok := r.HelmClient.(helmMaintenancePlanner)
+	if !ok {
+		return "MaintenanceRestorationUnplanned", fmt.Errorf("Helm maintenance cannot plan its restoration")
+	}
+	revision := held.Version
+	released := agent.DeepCopy()
+	released.Spec.Helm.Maintenance, released.Generation = nil, agent.Generation+1
+	prepared, err := r.prepareHelmMaintenanceWith(ctx, released, record, held, func(namespace string, values map[string]any, version string) (*helm.PreparedRelease, error) {
+		return planner.PrepareHeld(namespace, values, version, revision)
+	})
+	if err != nil {
+		return "MaintenanceConfigurationUnavailable", err
+	}
+	manifest, baseline, err := planner.MaintenancePreflight(ctx, record.Target.Namespace.Name, record.Target.Release, prepared, revision)
+	if err != nil {
+		return "MaintenanceRestorationIncompatible", err
+	}
+	if err := r.maintenanceLiveObjects(ctx, manifest, baseline, record.Target); errors.Is(err, errMaintenanceWriteUnvalidated) {
+		return "MaintenanceRestorationUnvalidated", err
+	} else if err != nil {
+		return "MaintenanceRestorationIncompatible", err
+	}
+	return "", nil
+}
+
+// errMaintenanceWriteUnvalidated marks a write of the restoration whose dry run
+// admission could not run, so that Kubernetes did not check it.
+var errMaintenanceWriteUnvalidated = errors.New("a write of the restoration stays unvalidated")
+
+func (r *AgentReconciler) prepareHelmMaintenanceWith(ctx context.Context, agent *api.Agent, record *helmMaintenanceRecord, held *release.Release,
+	prepare func(string, map[string]any, string) (*helm.PreparedRelease, error),
+) (*helm.PreparedRelease, error) {
 	if !agent.Spec.Suspended || agent.Spec.Helm.Maintenance != nil || agent.Spec.Agent.Image == nil || agent.Spec.Helm.Version == "" {
 		return nil, fmt.Errorf("maintenance reapplication requires suspended, paired Agent runtime pins")
 	}
@@ -1741,7 +2137,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 		return nil, fmt.Errorf("maintenance Gateway grant must match its current retained owner and models")
 	}
 	if agent.Spec.Agent.Type == api.AgentTypeCustom {
-		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record, held)
+		return r.prepareCustomHelmMaintenance(ctx, agent, team, secret, record, held, prepare)
 	}
 	values, err := buildHelmValuesWithAgentIdentity(agent, team, r.DomainSuffix, r.SkillsStorageAccount, r.CetiRunHelmValues, r.ChartRegistry, r.DefaultModel, AgentIdentityHelmConfig{
 		Enabled: r.AgentIdentityEnabled, BrokerURL: r.AgentIdentityBrokerURL, ConnectionsMCPURL: r.ConnectionsMCPURL,
@@ -1805,7 +2201,7 @@ func (r *AgentReconciler) prepareHelmMaintenance(ctx context.Context, agent *api
 		}
 		values["podAnnotations"] = deepMerge(values["podAnnotations"], map[string]any{"cetirun.microsoft.com/connections-ca-hash": hash})
 	}
-	prepared, err := r.HelmClient.Prepare(record.Target.Namespace.Name, values, agent.Spec.Helm.Version)
+	prepared, err := prepare(record.Target.Namespace.Name, values, agent.Spec.Helm.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -1827,6 +2223,7 @@ func maintenanceNativeAuthSecret(secret *corev1.Secret, agent *api.Agent, releas
 
 func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agent *api.Agent, team *api.Team, model *corev1.Secret, record *helmMaintenanceRecord,
 	held *release.Release,
+	prepare func(string, map[string]any, string) (*helm.PreparedRelease, error),
 ) (*helm.PreparedRelease, error) {
 	provider, ok := r.CustomBindings.(*KubernetesCustomBindings)
 	if !ok || provider == nil {
@@ -1945,7 +2342,7 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 	values["agentRequest"].(map[string]any)["releaseName"] = record.Target.Release
 	values["customBindings"], values["memoryOptions"] = bindings, r.memoryOptions()
 	values["fullnameOverride"], values["replicaCount"] = instanceServiceName(agent.Name), 0
-	prepared, err := r.HelmClient.Prepare(namespace.Name, values, agent.Spec.Helm.Version)
+	prepared, err := prepare(namespace.Name, values, agent.Spec.Helm.Version)
 	if err != nil {
 		return nil, err
 	}

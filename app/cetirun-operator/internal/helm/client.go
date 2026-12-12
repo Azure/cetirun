@@ -22,6 +22,8 @@ import (
 	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	corev1 "k8s.io/api/core/v1"
+	typedcore "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -61,6 +63,10 @@ type Client struct {
 	chartRef   ChartReference
 	writesMu   sync.Mutex
 	writes     map[string]*releaseWriteState
+	writer     WriterIdentity
+	pods       func(context.Context, string, string) (*corev1.Pod, error)
+	secrets    func(*action.Configuration, string) (typedcore.SecretInterface, error)
+	quotas     func(*action.Configuration, string) (typedcore.ResourceQuotaInterface, error)
 	chartsMu   sync.Mutex
 	charts     map[string]cachedChart
 	inflight   map[chartLoadKey]*chartLoad
@@ -257,6 +263,21 @@ func (c *Client) InspectChart(ctx context.Context, version string) (*ChartValues
 
 // Prepare loads the selected chart and builds its native Agent configuration.
 func (c *Client) Prepare(namespace string, values map[string]any, chartVersion string) (*PreparedRelease, error) {
+	return c.prepare(namespace, values, chartVersion, 0)
+}
+
+// PrepareHeld prepares the release that the restoration of a handoff applies
+// once the held revision is no longer pending. The action preflight of a
+// Custom release reads a pending held revision as the failed revision that its
+// repair leaves.
+func (c *Client) PrepareHeld(namespace string, values map[string]any, chartVersion string, heldRevision int) (*PreparedRelease, error) {
+	if heldRevision < 1 {
+		return nil, fmt.Errorf("a held preparation requires the held revision")
+	}
+	return c.prepare(namespace, values, chartVersion, heldRevision)
+}
+
+func (c *Client) prepare(namespace string, values map[string]any, chartVersion string, heldRevision int) (*PreparedRelease, error) {
 	cfg, err := actionConfig(namespace)
 	if err != nil {
 		return nil, err
@@ -272,6 +293,9 @@ func (c *Client) Prepare(namespace string, values map[string]any, chartVersion s
 	}
 	prepared.namespace = namespace
 	if prepared.custom {
+		if heldRevision > 0 {
+			cfg = heldRevisionView(cfg, heldRevision)
+		}
 		if err := prepared.prepareCustomAction(cfg, namespace, prepared.releaseName); err != nil {
 			return nil, err
 		}
@@ -361,16 +385,75 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 	}
 
 	if exists {
-		previous, err := cfg.Releases.Deployed(releaseName)
+		// An Agent's ordinary upgrade starts again from a revision whose
+		// writer ended while it was pending, which it reads as failed. After
+		// revisions that failed, it first settles their objects, and it marks
+		// an abandoned revision failed only afterwards.
+		ordinary := prepared.maintenance == nil && prepared.sandboxReconcile == nil
+		var abandoned *release.Release
+		if ordinary {
+			abandoned = c.abandonedRevision(ctx, cfg, releaseName)
+		}
+		view := cfg
+		if abandoned != nil {
+			view = heldRevisionView(cfg, abandoned.Version)
+		}
+		var unsettled []*release.Release
+		var decided *release.Release
+		if ordinary && c.writer.valid() {
+			if unsettled, decided, err = unsettledRevisions(view, releaseName); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
+			// The decision and the write rest on one latest revision: an
+			// abandoned one must still be the latest revision of the history
+			// that the decision read. Another Operator Pod can have recovered
+			// it, and written the next revision, between the two reads.
+			if abandoned != nil && (decided == nil || decided.Version != abandoned.Version) {
+				return fmt.Errorf("helm upgrade %s: the latest Helm revision changed while the Operator decided on its settlement", releaseName)
+			}
+		}
+		// A write that stops before Helm could write its revision gives its
+		// claim up, so that another Operator Pod need not wait for work that
+		// ended. Once Helm may have written, the claim stays until this Pod ends.
+		var claimed *release.Release
+		claims := cfg
+		giveUp := func(err error) error {
+			if claimed == nil {
+				return err
+			}
+			return errors.Join(err, c.releaseSettlement(ctx, claims, namespace, claimed))
+		}
+		if len(unsettled) > 0 {
+			latest := abandoned
+			if latest == nil {
+				latest = unsettled[len(unsettled)-1]
+			}
+			if err := c.claimSettlement(ctx, cfg, namespace, latest); err != nil {
+				return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			}
+			claimed = latest
+		}
+		// The intent of the write is checked again once the decision is made,
+		// and once the write holds the claim of its settlement: another
+		// Operator Pod can have deployed a newer intent of the Agent before the
+		// history that the decision read, and a maintenance request that came
+		// before the claim has its handoff hold the claim instead. A write whose
+		// intent changed gives the claim up and stops.
+		if ordinary {
+			if err := prepared.CheckSettlement(ctx); err != nil {
+				return giveUp(fmt.Errorf("helm upgrade %s: %w", releaseName, err))
+			}
+		}
+		previous, err := view.Releases.Deployed(releaseName)
 		if err != nil {
-			previous, err = cfg.Releases.Last(releaseName)
+			previous, err = view.Releases.Last(releaseName)
 		}
 		if err != nil {
-			return fmt.Errorf("read previous release for registry rollout classification")
+			return giveUp(fmt.Errorf("read previous release for registry rollout classification"))
 		}
-		last, err := cfg.Releases.Last(releaseName)
+		last, err := view.Releases.Last(releaseName)
 		if err != nil {
-			return fmt.Errorf("read latest release for registry rollout classification")
+			return giveUp(fmt.Errorf("read latest release for registry rollout classification"))
 		}
 		pullOnly := prepared.maintenance == nil && registryBindingOnly(previous, chrt, values)
 		noHooks := hooklessUpgrade(previous, last, chrt, values, pullOnly)
@@ -378,6 +461,21 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 		// manifest, not a late mutation of the sealed input values.
 		if pullOnly && prepared.sandboxReconcile == nil {
 			ensureObject(values, "runtime")["preserveRunningPod"] = true
+		}
+		if len(unsettled) > 0 {
+			if err := settleRevisions(ctx, view, namespace, releaseName, unsettled, chrt, values); err != nil {
+				return giveUp(fmt.Errorf("helm upgrade %s: %w", releaseName, err))
+			}
+		}
+		if abandoned != nil {
+			if err := markRevisionFailed(cfg, abandoned, "The writer of this revision ended; the CetiRun Operator marked it failed"); err != nil {
+				return err
+			}
+		}
+		var bound *revisionBoundDriver
+		if decided != nil && decided.Info != nil {
+			// The view reads an abandoned revision as failed, as it is now.
+			cfg, bound = revisionBound(cfg, releaseName, decided)
 		}
 		upgrade := action.NewUpgrade(cfg)
 		upgrade.Namespace = namespace
@@ -394,7 +492,11 @@ func (c *Client) installOrUpgrade(namespace, releaseName string, prepared *Prepa
 			upgrade.PostRenderer = reconciledSandboxRenderer{prepared}
 		}
 		if _, err := upgrade.RunWithContext(ctx, releaseName, chrt, values); err != nil {
-			return fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			err = fmt.Errorf("helm upgrade %s: %w", releaseName, err)
+			if bound != nil && !bound.attempted {
+				return giveUp(err)
+			}
+			return err
 		}
 	} else {
 		install := action.NewInstall(cfg)

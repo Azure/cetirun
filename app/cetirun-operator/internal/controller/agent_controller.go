@@ -73,6 +73,7 @@ import (
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;delete
+// +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
@@ -1176,8 +1177,25 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if reconciledSandbox {
 			instance.Status.Phase = cetirunv1alpha1.PhaseProvisioning
 		}
+		// An upgrade checks again, once it decided from the history of its
+		// release, and once it holds the claim of a settlement of failed
+		// revisions, that this Agent did not change, for example by a newer
+		// intent that another Operator Pod deployed, or by a maintenance
+		// request whose handoff then holds the claim.
+		prepared.GuardSettlement(func(ctx context.Context) error {
+			if current, err := r.agentIsCurrent(ctx, instance); err != nil {
+				return err
+			} else if !current {
+				return errAgentChangedBeforeSettlement
+			}
+			return nil
+		})
 		logger.Info("Installing/upgrading Helm chart", "release", releaseName, "namespace", ns)
-		if err := r.HelmClient.InstallOrUpgrade(ns, releaseName, prepared); err != nil {
+		if err := r.HelmClient.InstallOrUpgrade(ns, releaseName, prepared); stderrors.Is(err, errAgentChangedBeforeSettlement) {
+			logger.Info("Agent changed before its Helm upgrade; not upgrading from the older copy", "release", releaseName)
+			prerequisitesComplete = true
+			return ctrl.Result{Requeue: true}, nil
+		} else if err != nil {
 			logger.Error(err, "Helm install/upgrade failed", "release", releaseName)
 			setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionHelmDeployed,
 				metav1.ConditionFalse, "HelmInstallFailed", err.Error())
@@ -2246,6 +2264,8 @@ func (r *AgentReconciler) setPhase(ctx context.Context, instance *cetirunv1alpha
 // later pass skipped the install and the Agent kept the older configuration.
 // Installing only from the latest revision keeps the release and the
 // recorded hash in step.
+var errAgentChangedBeforeSettlement = stderrors.New("the Agent changed before its Helm upgrade")
+
 func (r *AgentReconciler) agentIsCurrent(ctx context.Context, instance *cetirunv1alpha1.Agent) (bool, error) {
 	if r.APIReader == nil || instance.ResourceVersion == "" {
 		return true, nil

@@ -104,8 +104,8 @@ class AssetContractTest(unittest.TestCase):
                       f"that you report, not a reason for `{fault}`.", issue_state)
         self.assertIn(f"has no `{fault}` issue (step 2)", " ".join(prompt.split()))
 
-    def test_command_examples_select_context_and_history_preserving_rollback(self):
-        helm_rollbacks = 0
+    def test_command_examples_select_context_and_only_read_releases(self):
+        helm_commands = 0
         kubectl_commands = 0
         for path in ASSETS.rglob("*.md"):
             for block in code_blocks(path.read_text(), "sh"):
@@ -120,12 +120,12 @@ class AssetContractTest(unittest.TestCase):
                         self.assertNotIn("--force", args)
                         if args[0] == "kubectl":
                             kubectl_commands += 1
-                        if args[:2] == ["helm", "rollback"]:
-                            helm_rollbacks += 1
-                            for flag in ("--no-hooks", "--wait=false", "--history-max=0"):
-                                self.assertIn(flag, args)
+                        else:
+                            # The Operator writes Agent releases; CetiAdmin only reads them.
+                            helm_commands += 1
+                            self.assertIn(args[1], {"status", "history"})
         self.assertGreater(kubectl_commands, 0)
-        self.assertGreater(helm_rollbacks, 0)
+        self.assertGreater(helm_commands, 0)
 
 
 if __name__ == "__main__":

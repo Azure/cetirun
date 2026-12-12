@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/kube"
@@ -30,10 +32,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	kubeyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/resource"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	restfake "k8s.io/client-go/rest/fake"
 	"k8s.io/utils/ptr"
 )
@@ -96,12 +101,38 @@ func TestSandboxStageDigestIsReadOnlyAndDetectsReleaseDrift(t *testing.T) {
 
 // Unlike driver.Memory's pointer storage, API-backed Helm storage serializes
 // releases. Copies also make final-status write failures observable in tests.
+// The Secrets driver keeps the labels of a release apart from its payload.
 type sandboxActionStorage struct {
 	driver.Driver
 	writes        int
 	queryError    error
 	createError   error
 	deployedError error
+	// beforeCreate runs as a revision is created, for example to report a
+	// send of it to the API server.
+	beforeCreate func()
+}
+
+// admitted is the object with which the API server answers a dry run of a
+// create: the object decoded into its type, which normalizes it, for example a
+// quantity to its canonical form, as admission may have changed it.
+func (k *sandboxActionKube) admitted(object *unstructured.Unstructured) *unstructured.Unstructured {
+	answer := object.DeepCopy()
+	if typed, err := clientgoscheme.Scheme.New(object.GroupVersionKind()); err == nil {
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, typed); err != nil {
+			panic(err)
+		}
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+		if err != nil {
+			panic(err)
+		}
+		answer = &unstructured.Unstructured{Object: content}
+		answer.SetGroupVersionKind(object.GroupVersionKind())
+	}
+	if k.dryRunAdmit != nil {
+		k.dryRunAdmit(answer)
+	}
+	return answer
 }
 
 func sandboxReleaseCopy(rel *release.Release) *release.Release {
@@ -116,11 +147,15 @@ func sandboxReleaseCopy(rel *release.Release) *release.Release {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		panic(err)
 	}
+	out.Labels = maps.Clone(rel.Labels)
 	return &out
 }
 
 func (s *sandboxActionStorage) Create(key string, rel *release.Release) error {
 	s.writes++
+	if s.beforeCreate != nil {
+		s.beforeCreate()
+	}
 	if s.createError != nil {
 		return s.createError
 	}
@@ -154,18 +189,42 @@ func (s *sandboxActionStorage) Query(labels map[string]string) ([]*release.Relea
 
 type sandboxActionKube struct {
 	kubefake.PrintingKubeClient
-	mu         sync.Mutex
-	objects    map[string]*unstructured.Unstructured
-	writes     []*unstructured.Unstructured
-	reads      int
-	failAt     int
-	readError  error
-	afterWrite func()
-	afterRead  func()
-	skipWrites bool
-	hooks      int
-	waits      int
-	deletes    int
+	mu          sync.Mutex
+	objects     map[string]*unstructured.Unstructured
+	writes      []*unstructured.Unstructured
+	reads       int
+	failAt      int
+	readError   error
+	afterWrite  func()
+	afterRead   func()
+	skipWrites  bool
+	hooks       int
+	waits       int
+	deletes     int
+	removed     []string
+	deleteError error
+	// dryRunCreates keeps the paths of the creates sent as a dry run;
+	// dryRunRefusal, if set, answers them, for example as a quota without
+	// room does. dryRunAdmit changes the object that a dry run admits, as
+	// admission can.
+	dryRunCreates []string
+	dryRunRefusal *metav1.Status
+	dryRunAdmit   func(*unstructured.Unstructured)
+	// helmDeleteFails makes the deletions of Update fail, which Helm only
+	// logs.
+	helmDeleteFails bool
+	// patched keeps the result of each API patch; patchInvalid rejects a
+	// patch of a path as invalid.
+	patched      map[string]*unstructured.Unstructured
+	patchInvalid map[string]bool
+	// helmPatches makes Update patch an existing object as Helm does, instead
+	// of replacing it: a custom resource with a two-way JSON merge patch from
+	// its original version, other kinds with a three-way strategic merge patch
+	// with the live object.
+	helmPatches bool
+	// reachable runs whenever Helm checks that the cluster is reachable, as
+	// it does first in each action.
+	reachable func()
 }
 
 func sandboxActionConfig() (*action.Configuration, *sandboxActionKube, *sandboxActionStorage) {
@@ -238,6 +297,9 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					if current == nil {
 						return sandboxSDKStatus(http.StatusNotFound, metav1.StatusReasonNotFound)
 					}
+					if k.patchInvalid[request.URL.Path] {
+						return sandboxSDKStatus(http.StatusUnprocessableEntity, metav1.StatusReasonInvalid)
+					}
 					raw, err := io.ReadAll(request.Body)
 					if err != nil {
 						return nil, err
@@ -253,10 +315,60 @@ func (k *sandboxActionKube) Build(reader io.Reader, _ bool) (kube.ResourceList, 
 					if err != nil {
 						return nil, err
 					}
+					if k.patched == nil {
+						k.patched = map[string]*unstructured.Unstructured{}
+					}
+					k.patched[request.URL.Path] = written.DeepCopy()
 					if k.afterWrite != nil {
 						k.afterWrite()
 					}
 					return sandboxSDKResponse(http.StatusOK, written)
+				}
+				if request.Method == http.MethodDelete {
+					if k.deleteError != nil {
+						return nil, k.deleteError
+					}
+					current := k.objects[request.URL.Path]
+					if current == nil {
+						return sandboxSDKStatus(http.StatusNotFound, metav1.StatusReasonNotFound)
+					}
+					var options metav1.DeleteOptions
+					if request.Body != nil {
+						raw, err := io.ReadAll(request.Body)
+						if err != nil {
+							return nil, err
+						}
+						if len(raw) != 0 {
+							if err := json.Unmarshal(raw, &options); err != nil {
+								return nil, err
+							}
+						}
+					}
+					if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != current.GetUID() {
+						return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonConflict)
+					}
+					delete(k.objects, request.URL.Path)
+					k.removed = append(k.removed, request.URL.Path)
+					return sandboxSDKResponse(http.StatusOK, current)
+				}
+				if request.Method == http.MethodPost && request.URL.Query().Get("dryRun") == metav1.DryRunAll {
+					raw, err := io.ReadAll(request.Body)
+					if err != nil {
+						return nil, err
+					}
+					created := &unstructured.Unstructured{}
+					if err := created.UnmarshalJSON(raw); err != nil {
+						return nil, err
+					}
+					path := sandboxTestPath(created)
+					k.dryRunCreates = append(k.dryRunCreates, path)
+					if k.dryRunRefusal != nil {
+						return sandboxSDKResponse(int(k.dryRunRefusal.Code), k.dryRunRefusal)
+					}
+					if k.objects[path] != nil {
+						return sandboxSDKStatus(http.StatusConflict, metav1.StatusReasonAlreadyExists)
+					}
+					return sandboxSDKResponse(http.StatusCreated, k.admitted(created))
 				}
 				if request.Method != http.MethodGet {
 					return nil, fmt.Errorf("unexpected fake API request %s", request.Method)
@@ -337,11 +449,18 @@ func (k *sandboxActionKube) Update(original, target kube.ResourceList, force boo
 	if force {
 		return &kube.Result{}, fmt.Errorf("unexpected forced replacement")
 	}
-	result, err := k.apply(target)
+	write := k.apply
+	if k.helmPatches {
+		write = func(target kube.ResourceList) (*kube.Result, error) { return k.patchAsHelm(original, target) }
+	}
+	result, err := write(target)
 	if err != nil {
 		return result, err
 	}
 	for _, removed := range original.Difference(target) {
+		if k.helmDeleteFails {
+			continue
+		}
 		k.mu.Lock()
 		key := sandboxTestPath(removed.Object.(*unstructured.Unstructured))
 		if k.objects[key] != nil {
@@ -351,6 +470,84 @@ func (k *sandboxActionKube) Update(original, target kube.ResourceList, force boo
 		k.mu.Unlock()
 	}
 	return result, nil
+}
+
+// patchAsHelm writes target as the update of Helm does. Helm adopts an
+// existing object that the original lacks with its target version as the
+// original.
+func (k *sandboxActionKube) patchAsHelm(original, target kube.ResourceList) (*kube.Result, error) {
+	result := &kube.Result{}
+	for _, info := range target {
+		desired := info.Object.(*unstructured.Unstructured)
+		k.mu.Lock()
+		next := desired
+		if live := k.objects[sandboxTestPath(desired)]; live != nil {
+			from := desired
+			if old := original.Get(info); old != nil {
+				from = old.Object.(*unstructured.Unstructured)
+			}
+			patched, err := helmPatchedObject(from, desired, live)
+			if err != nil {
+				k.mu.Unlock()
+				return result, err
+			}
+			next = patched
+		}
+		obj, err := k.writeObject(next)
+		k.mu.Unlock()
+		if err != nil {
+			return result, err
+		}
+		if err := info.Refresh(obj, true); err != nil {
+			return result, err
+		}
+		result.Updated = append(result.Updated, info)
+		if k.afterWrite != nil {
+			k.afterWrite()
+		}
+	}
+	return result, nil
+}
+
+func helmPatchedObject(original, target, live *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	from, err := original.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	to, err := target.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	current, err := live.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	var patch, patched []byte
+	versioned := kube.AsVersioned(&resource.Info{Object: target, Mapping: sandboxTestMapping(target)})
+	if _, custom := versioned.(runtime.Unstructured); custom {
+		if patch, err = jsonpatch.CreateMergePatch(from, to); err == nil {
+			patched, err = jsonpatch.MergePatch(current, patch)
+		}
+	} else {
+		var schema strategicpatch.LookupPatchMeta
+		if schema, err = strategicpatch.NewPatchMetaFromStruct(versioned); err == nil {
+			if patch, err = strategicpatch.CreateThreeWayMergePatch(from, to, current, schema, true); err == nil {
+				patched, err = strategicpatch.StrategicMergePatch(current, patch, versioned)
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	result := &unstructured.Unstructured{}
+	return result, result.UnmarshalJSON(patched)
+}
+
+func (k *sandboxActionKube) IsReachable() error {
+	if k.reachable != nil {
+		k.reachable()
+	}
+	return nil
 }
 
 func (k *sandboxActionKube) WatchUntilReady(kube.ResourceList, time.Duration) error {

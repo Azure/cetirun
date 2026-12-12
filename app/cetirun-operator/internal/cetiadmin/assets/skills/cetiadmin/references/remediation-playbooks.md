@@ -81,36 +81,35 @@ helm history "$CETIADMIN_TARGET_RELEASE" --namespace "$CETIADMIN_TARGET_NAMESPAC
 Inspect only necessary fields locally and keep recovery material private.
 Never include complete release Secrets or values in an Event or report.
 
-For direct Helm writes, complete this sequence for one ordinary target:
+For a stuck release, complete this sequence for one ordinary target:
 
-1. Determine the current Agent UID/RV, latest release revision, desired recovery
-   Chart/image pair, and supported object set. Exclude CetiAdmin, platform
-   releases, protected Sandbox, deleting targets, and active migration. Prove
-   that an old Helm writer or hook is no longer running; a fixed delay is not
-   that proof.
-2. Conditionally submit `spec.suspended=true`, the agreed target Chart/image
-   intent, and `spec.helm.maintenance` containing a stable `requestID` and
-   `expectedRevision`. Save the previous suspension state. Suspension alone
-   is not permission to run Helm writes.
+1. Determine the current Agent UID/RV, latest release revision, and supported
+   object set. Exclude CetiAdmin, platform releases, protected Sandbox,
+   deleting targets, and active migration. Prove that an old Helm writer or
+   hook is no longer running; a fixed delay is not that proof.
+2. Conditionally submit `spec.suspended=true` and `spec.helm.maintenance`
+   containing a stable `requestID` and `expectedRevision`, without other
+   changes of the Agent intent. Save the previous suspension state. Suspension
+   alone is not permission to run Helm writes.
 3. Wait for matching `status.helmMaintenance` phase `Held`, request ID, observed
    generation, and revision. Verify that the Operator stopped normal release
    writes, confirmed all HOME writers and old hooks stopped, and installed
    startup blocking for every workload creator. Do not rely only on an old
    `HelmMaintenanceReady=True` condition.
-4. Preflight both current and target manifests. Read all supported unchanged
-   objects that Helm needs, including SA, RBAC, network, admission, and storage
-   objects. Only bound runtime ConfigMaps, permitted existing workloads/Services,
-   and this release's revision Secrets can be written. A historical Chart that
-   changes forbidden GVKs, identity, storage ownership, or another namespace
-   requires administrator recovery, not wider CetiAdmin permission.
-5. Run one native maintenance action with hooks disabled, no Pod Ready wait,
-   and history pruning disabled. Keep the target stopped. Do not create new
-   workload types or replay historical hooks.
-6. After the command has a known outcome, read the actual revision. Clear only
-   this maintenance request conditionally while preserving `suspended=true`.
-   The Operator enters `Reapplying`, rejects further CetiAdmin Helm writes,
-   invalidates stale configuration, and reapplies authoritative Agent intent
-   with `DisableHooks=true`. `Wait=false` is not a substitute for no hooks.
+4. Do not run `helm rollback` or `helm upgrade` on the Agent release. A native
+   action also patches release objects that CetiAdmin cannot write, for example
+   the Istio `Sidecar` and the Agent's `ValidatingAdmissionPolicy`, so it fails
+   part way. The Operator applies its own release when the handoff ends, so the
+   result of a native action would not remain anyway.
+5. If the latest revision is `pending-install`, `pending-upgrade`, or
+   `pending-rollback`, mark it `failed` with the repair helper of the stuck
+   release branch. This is the only Helm write of CetiAdmin in `Held`.
+6. Clear only this maintenance request conditionally while preserving
+   `suspended=true`. The Operator enters `Reapplying`, rejects further
+   CetiAdmin Helm writes, invalidates stale configuration, and reapplies
+   authoritative Agent intent with `DisableHooks=true`. `Wait=false` is not a
+   substitute for no hooks. If the held revision is still pending then, the
+   Operator marks it `failed` itself before it reapplies.
 7. Wait for this request's `Released` state, current intended configuration,
    and zero runtime replicas. Startup remains blocked. Only then submit a
    separate authorized resume and verify this generation's Ready state. Do not
@@ -124,7 +123,20 @@ disconnect, unknown command result, incomplete old writer, revision conflict,
 or incompatible immutable field leaves the target stopped for inspection.
 `Blocked` records missing or conflicting completion evidence. It does not permit
 aborting a handoff that reached `Held`. The Operator retries a failed preflight
-only when no write was submitted. Do not clear the request or resume merely
+only when no write was submitted. Before its first write, the restoration also
+checks that the quotas of the namespace have room for all the objects that it
+creates, and sends each create as a dry run, which admission must accept and
+keep as the release has it. Admission may not give such an object another
+owner or make a ConfigMap immutable either, since the Operator could then not
+confirm the object. A first write that Kubernetes refused, for example for an
+expired token, a quota, or a revision that another writer created first, or
+throttled, or that the Operator stopped before it sent it or could not send
+without a connection, submitted nothing either, unless an earlier send of it
+got no definite answer. In these cases the request shows `Blocked` with
+`MaintenanceApplyUnconfirmed` until a retry succeeds, for example once a quota
+has room, or once a webhook that cannot run a dry run declares
+`sideEffects: None` or `NoneOnDryRun`.
+Do not clear the request or resume merely
 because a timeout elapsed. Another administrator can continue the same request
 after it reaches `Held`. A request that stays `Blocked` before `Held`, for
 example with `MaintenanceWriterUnconfirmed` or `MaintenanceRevisionChanged`, can
@@ -145,46 +157,82 @@ While a released target stays suspended, submit configuration changes with a
 fresh maintenance request, or resume first.
 
 The handoff does not add a human approval to an already-authorized autonomous
-fault rollback. Planned upgrades, proactive rollback, and new choices still
+fault repair. Planned upgrades, proactive rollback, and new choices still
 require confirmation. Never reuse one request ID for a different recovery target.
 
 ## Release stuck in pending-upgrade or pending-install
 
 Read native status, history, revision metadata, and old-operation evidence.
-Do not read every Secret by prefix. If successful compatible history exists,
-choose the confirmed last known-good revision and use the maintenance handoff.
+Do not read every Secret by prefix. Use the maintenance handoff. The Operator
+remains the chart writer.
 
-Within matching `Held`, a fault rollback uses:
+The Operator's restoration renders the current Agent intent with zero replicas
+and must match both the pending revision and the last deployed one. Keep the
+Agent intent in the request; do not put another image or Chart in it. The hook
+Job of the Agent chart runs the Agent image, and the restoration cannot change
+hooks. A recovery that needs another image or Chart is a planned change; report
+it.
 
-```sh
-helm rollback "$CETIADMIN_TARGET_RELEASE" "$CETIADMIN_TARGET_REVISION" \
-  --namespace "$CETIADMIN_TARGET_NAMESPACE" --kube-context cetiadmin \
-  --no-hooks --wait=false --history-max=0
-```
+Before it grants `Held`, the Operator prepares that stopped release from the
+current Agent intent and platform settings, plans it against the held revision
+as the restoration will once that revision is marked `failed`, and runs the
+checks of the restoration: the objects and hooks of the release, the fields
+that it may change, the live objects that it binds, the live state of the
+objects that it does not write, such as NetworkPolicies, which must already
+match the release, and the objects that it writes, as the update of Helm writes
+them, which Kubernetes must accept and keep as the release has them; the
+Operator sends each such update as a dry run first. The update keeps the fields
+that only the live object has, such as a key of a ConfigMap or a Service port
+with another number, so it may not change the data of an immutable ConfigMap,
+put a key in both the data and the binary data of a ConfigMap, or leave two
+Service ports with one name. Admission may not change such an update either,
+for example to another image pull policy, since the restoration then could not
+confirm its readback. An update whose dry run admission cannot run stays
+unvalidated, with `MaintenanceRestorationUnvalidated`: a webhook that is
+called for it must declare `sideEffects: None` or `NoneOnDryRun`. If the
+restoration could not release the handoff, the request stays `Blocked` before
+`Held`, for example with `MaintenanceRestorationIncompatible`,
+`MaintenanceRestorationUnvalidated`, `MaintenanceManifestUnbound`, or
+`MaintenanceConfigurationUnavailable`.
+Withdraw it as described above. The Operator marks a pending revision `failed`
+in the next ordinary upgrade of the Agent once the Operator Pod that wrote it
+has ended. Report anything else to an administrator.
 
-Helm 3.22 rollback otherwise prunes history at the default limit. The explicit
-`--history-max=0` preserves revision Secrets and does not require Secret delete
-permission. A native maintenance `helm upgrade` may reapply only the held
-revision's stored chart, values, manifest, and hooks, with the same no-hook,
-no-Ready-wait, and no-pruning rules. A rollback must retain those fields from
-one existing historical revision. Make configuration or version changes through
-the Agent fields after maintenance. The Operator remains the chart writer.
-Normal Operator history retention remains separate from maintenance and prior
-recovery archival.
-
-For `pending-install` with no successful history, use the shipped
-`/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration after the same
-handoff. Its job is to verify the exact latest revision Secret UID/RV, fixed
-Helm 3.22 encoding, pending status, and ended old operation, then mark both
-label and encoded status `failed`. It preserves values and history and never
-fabricates `deployed`. Save the original object only as a private, sensitive
-recovery artifact through that helper's supported interface.
+Within matching `Held`, use the shipped
+`/opt/cetirun/cetiadmin/scripts/repair_helm_release.py` integration for the
+latest revision when it is `pending-install`, `pending-upgrade`, or
+`pending-rollback`. Its job is to verify the exact latest revision Secret
+UID/RV, fixed Helm 3.22 encoding, pending status, a finished history, and the
+ended old operation, then mark both label and encoded status `failed`. Before a
+`pending-install` revision, every revision must be `failed`. Before a
+`pending-upgrade` or `pending-rollback` revision, no other revision may be
+pending, and the history must be contiguous, except for the last deployed
+revision, which Helm keeps when it prunes the failed revisions after it; a
+success that stopped between its two status writes leaves that revision
+`superseded`. The helper preserves values and history and never fabricates
+`deployed`. Save the original object only as a private, sensitive recovery
+artifact through that helper's supported interface. Then clear the request,
+and the Operator's restoration applies the release.
 
 The helper is supplied by the runtime integration, not by this Markdown skill.
 Read its shipped `--help` for finalized flags and supported input files. Do not
 invent a shell replacement, delete revision Secrets, or use `helm uninstall`
 when the helper is absent, incompatible, or cannot prove its preconditions.
 Finish with the handoff's Reapplying, Released, and separate resume checks.
+
+If the request stays `Blocked` with `MaintenanceWriterUnconfirmed`, the Operator
+cannot yet confirm that the writer of the pending revision has ended. A revision
+that the Operator writes names the Operator Pod that wrote it. Once that Pod no
+longer exists or has terminated, the handoff reaches `Held`, and an ordinary
+upgrade of the Agent also recovers the revision by itself. The age of a
+revision is no such evidence, and a revision that names no Operator Pod, for
+example one written with the Helm CLI, stays pending. The request also waits
+while another Operator Pod cleans up after a failed or abandoned revision of
+the release, until that Pod has finished or ended. It also waits while a Job in
+the Agent's namespace has not finished, also a suspended Job that never
+started, because the restoration and the repair helper require every Job there
+to have finished. Do not run Helm writes outside the handoff; report a request
+that stays `Blocked` to an administrator.
 
 ## Release failed
 
@@ -455,8 +503,8 @@ the AI Gateway team of the Agent can be spent.
 | CrashLoopBackOff | Diagnose; one eligible ordinary-target restart | Persistent failure, config decision, unknown source, protected target |
 | OOMKilled | Diagnose; eligible restart | More than 3 in 1 hour or any limit change |
 | ImagePullBackOff | Read image and Events | Image or registry repair |
-| pending-upgrade | Known-good fault rollback after matching Held | Unknown writer, conflict, unsupported history, or failed rollback |
-| pending-install | Held, fixed-format status repair without history deletion | No compatible helper or uncertain preconditions |
+| pending-upgrade or pending-rollback | Held, fixed-format status repair without history deletion, then Operator restoration | Unknown writer, conflict, unsupported history, a change that the restoration cannot match, or no compatible helper |
+| pending-install | Held, fixed-format status repair without history deletion, then Operator restoration | No compatible helper or uncertain preconditions |
 | failed release | Inspect and report | Recovery decision outside the stuck-release branch |
 | Standard route drift | Recover through Operator intent/reconciliation | Nonstandard routing or infrastructure fault |
 | DNS failure | Read authorized DNS, endpoint, and network policy state; no restart | Infrastructure or policy repair |
