@@ -1050,10 +1050,12 @@ func restoreHermesWebappSchema(schema []byte) ([]byte, error) {
                             "default": ""
                         }
 `},
+		{`                "homeStorageNFS": {"const": true, "description": "Internal Operator-verified NFS CSI HOME provisioner flag; absent for non-NFS HOME"},
+`, ``},
 		{`        {
             "if": {"properties": {"agentType": {"const": "hermes"}}},
             "then": {"properties": {
-                "extraEnv": {"items": {"properties": {"name": {"not": {"pattern": "^(API_SERVER_|HERMES_WEBAPP_|HERMES_DASHBOARD_|CETIRUN_(AI_GATEWAY$|AUTH_KEY$|GATEWAY_.*|INGRESS_.*)|HERMES_(HOME|PROFILE.*|CONFIG.*|ENV.*|MANAGED.*|PYTHON|INSTALL_.*|RUNTIME_DIR|IGNORE_USER_CONFIG|GATEWAY_CONFIG)$|HOME$|PATH$|PYTHONPATH$|PYTHONHOME$)"}}}}},
+                "extraEnv": {"items": {"properties": {"name": {"not": {"pattern": "^(API_SERVER_|HERMES_WEBAPP_|HERMES_DASHBOARD_|CETIRUN_(AI_GATEWAY$|AUTH_KEY$|GATEWAY_.*|INGRESS_.*|HERMES_NFS_HOME$)|HERMES_(HOME|PROFILE.*|CONFIG.*|ENV.*|MANAGED.*|PYTHON|INSTALL_.*|RUNTIME_DIR|IGNORE_USER_CONFIG|GATEWAY_CONFIG)$|HOME$|PATH$|PYTHONPATH$|PYTHONHOME$)"}}}}},
                 "extraEnvFrom": {"maxItems": 0}
             }}
         },

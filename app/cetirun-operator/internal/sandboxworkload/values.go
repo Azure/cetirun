@@ -388,6 +388,25 @@ func (b *Bundle) Apply(values map[string]any) (map[string]any, error) {
 		}
 		out["openclaw"] = native
 	}
+	if b.input.AgentType == "hermes" && b.input.HomeStorageProvisioner == NFSStorageProvisioner {
+		overlay[ValuesKey].(map[string]any)["homeStorageNFS"] = true
+		native, _ := out["hermes"].(map[string]any)
+		if native == nil {
+			native = map[string]any{}
+		}
+		config, _ := native["config"].(map[string]any)
+		if config == nil {
+			config = map[string]any{}
+		}
+		database, _ := config["database"].(map[string]any)
+		if database == nil {
+			database = map[string]any{}
+		}
+		database["journal_mode"] = HermesNFSJournalMode
+		config["database"] = database
+		native["config"] = config
+		out["hermes"] = native
+	}
 	if b.input.Controls.IngressMTLS != nil {
 		if err := b.applyIngressMTLS(out); err != nil {
 			return nil, err

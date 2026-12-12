@@ -27,7 +27,7 @@ agent_check_requirements() {
       init_error "HermesPythonUnavailable"
       return 1
     }
-  required="hermes-config.yaml hermes-apply-config.py"
+  required="hermes-config.yaml hermes-apply-config.py hermes-nfs-sqlite.py"
   for file in $required; do
     [ -f "$CETIRUN_CONFIG_DIR/$file" ] || { init_error "HermesInputMissing: $file"; return 1; }
   done
@@ -86,6 +86,9 @@ agent_apply_config() {
   if [ "${CETIRUN_INGRESS_MTLS:-}" = "true" ]; then
     set -- "$@" --ingress-mtls
   fi
+  if [ "${CETIRUN_HERMES_NFS_HOME:-}" = "true" ]; then
+    set -- "$@" --nfs-home
+  fi
   "$PYTHON_BIN" "$CETIRUN_CONFIG_DIR/hermes-apply-config.py" "$@"
 }
 
@@ -108,6 +111,9 @@ agent_verify() {
   set -- --home "$TARGET_HOME" --check
   if [ "${CETIRUN_INGRESS_MTLS:-}" = "true" ]; then
     set -- "$@" --ingress-mtls
+  fi
+  if [ "${CETIRUN_HERMES_NFS_HOME:-}" = "true" ]; then
+    set -- "$@" --nfs-home
   fi
   "$PYTHON_BIN" "$CETIRUN_CONFIG_DIR/hermes-apply-config.py" "$@"
   home_write_marker "$LEGACY_HOME_MARKER" initialized-v1

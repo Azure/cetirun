@@ -78,6 +78,13 @@ jobs:
         working-directory: .
         run: |
           "$RUNNER_TEMP/cetirun-memory-native/hermes/.venv/bin/python" -B scripts/tests/hermes_mcp_host.py --source "$RUNNER_TEMP/cetirun-memory-native/hermes"
+      - name: Qualify native Hermes NFS SQLite journal mode
+        working-directory: .
+        env:
+          MEMORY_HERMES_SOURCE: ${{ runner.temp }}/cetirun-memory-native/hermes
+        run: |
+          python3 scripts/ci/install_tools.py --bin-dir "$RUNNER_TEMP/cetirun-tools" helm
+          PATH="$RUNNER_TEMP/cetirun-tools:$PATH" "$RUNNER_TEMP/cetirun-memory-native/hermes/.venv/bin/python" -B -m unittest scripts.tests.test_hermes_nfs_journal_mode -v
       - name: Qualify OpenClaw skill context and bundled script execution
         working-directory: .
         env:

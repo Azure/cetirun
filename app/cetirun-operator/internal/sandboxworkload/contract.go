@@ -33,6 +33,8 @@ const (
 	HomePath                = "/home/vibe"
 	SkillsPath              = "/home/vibe/.aks/skills"
 	NativePodFinalizer      = "cetirun.microsoft.com/native-pod-lifetime"
+	NFSStorageProvisioner   = "nfs.csi.k8s.io"
+	HermesNFSJournalMode    = "delete"
 )
 
 var (
@@ -89,9 +91,10 @@ type Input struct {
 	Namespace         ObjectIdentity
 	WorkloadName      string
 	ReleaseName       string
-	RuntimeClass      *nodev1.RuntimeClass
-	Home              *corev1.PersistentVolumeClaim
-	Skills            *corev1.PersistentVolumeClaim
+	RuntimeClass           *nodev1.RuntimeClass
+	Home                   *corev1.PersistentVolumeClaim
+	HomeStorageProvisioner string `json:",omitempty"`
+	Skills                 *corev1.PersistentVolumeClaim
 	SkillsMode        SkillsMode             `json:",omitempty"`
 	SkillMarketplace  *SkillMarketplaceInput `json:",omitempty"`
 	Helpers           Helpers

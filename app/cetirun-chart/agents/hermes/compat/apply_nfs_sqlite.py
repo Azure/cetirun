@@ -1,0 +1,136 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Install NFS SQLite DELETE guards into pinned Hermes profile import, plugin storage, and Kanban connect."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+
+
+PROFILES_SHA256 = "9d3879d8bba807f03249b82595e8082116613c5e205cb902c67a825bece22e46"
+PROFILES_REPLACEMENTS = (
+    (
+        "        for child in final_source.iterdir():\n"
+        "            if child.name in PM_RUNTIME_ROOT_DIRS:\n"
+        "                if child.is_dir():\n"
+        "                    shutil.rmtree(child)\n"
+        "                else:\n"
+        "                    child.unlink()\n"
+        "        shutil.move(str(final_source), str(profile_dir))\n",
+        "        for child in final_source.iterdir():\n"
+        "            if child.name in PM_RUNTIME_ROOT_DIRS:\n"
+        "                if child.is_dir():\n"
+        "                    shutil.rmtree(child)\n"
+        "                else:\n"
+        "                    child.unlink()\n"
+        "        from cetirun_compat.nfs_sqlite import prepare_imported_profile_for_nfs\n"
+        "        prepare_imported_profile_for_nfs(final_source)\n"
+        "        shutil.move(str(final_source), str(profile_dir))\n",
+    ),
+)
+
+PLUGIN_STORAGE_SHA256 = "97a396933dab9e8f3a2d3bf1d437881c5d2677cd2c0e993f05c681d489a7c758"
+PLUGIN_STORAGE_REPLACEMENTS = (
+    (
+        '    return open_db(plugin_data_dir(name) / filename, db_label=f"plugin-data/{name}/{filename}",\n'
+        '                   foreign_keys=True, row_factory=None, check_same_thread=False)\n',
+        '    target = plugin_data_dir(name) / filename\n'
+        '    from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n'
+        '    ensure_store_delete_for_nfs(target)\n'
+        '    return open_db(target, db_label=f"plugin-data/{name}/{filename}",\n'
+        '                   foreign_keys=True, row_factory=None, check_same_thread=False)\n',
+    ),
+)
+
+KANBAN_CONNECT_SHA256 = "4b6e14bd4796db77c255d8267ff2ae24cc463db25a4ee80abe3d80d83d29ccbc"
+KANBAN_CONNECT_REPLACEMENTS = (
+    (
+        "    resolved = str(path.resolve())\n"
+        "    if resolved in _INITIALIZED_PATHS:\n",
+        "    resolved = str(path.resolve())\n"
+        "    from cetirun_compat.nfs_sqlite import is_wal_store_for_nfs\n"
+        "    if resolved in _INITIALIZED_PATHS and not is_wal_store_for_nfs(path):\n",
+    ),
+    (
+        "        _validate_sqlite_header(path)\n"
+        "        _guard_existing_db_is_healthy(path)\n",
+        "        _validate_sqlite_header(path)\n"
+        "        from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n"
+        "        ensure_store_delete_for_nfs(path)\n"
+        "        _guard_existing_db_is_healthy(path)\n",
+    ),
+)
+
+STATE_WAL_SHA256 = "5fb152d748a373995093e253b10af3ab662f7331202ebd99d2897340d14b0e61"
+STATE_WAL_REPLACEMENTS = (
+    (
+        "    # Vulnerable SQLite: never enable WAL on non-WAL files (configured mode resolved first so an explicit DELETE\n"
+        "    # request is still verified).\n"
+        "    if is_sqlite_wal_reset_vulnerable():\n",
+        "    # In-memory fallback connections (e.g. ResponseStore / RunIdempotencyStore when disk open fails)\n"
+        "    # report journal_mode='memory'; keep strict DELETE verification for file-backed stores only.\n"
+        "    if configured == \"delete\" and not require_wal and not _connection_db_file(conn):\n"
+        "        if _on_disk_journal_mode(conn) == \"memory\":\n"
+        "            return \"memory\"\n"
+        "    # Vulnerable SQLite: never enable WAL on non-WAL files (configured mode resolved first so an explicit DELETE\n"
+        "    # request is still verified).\n"
+        "    if is_sqlite_wal_reset_vulnerable():\n",
+    ),
+)
+
+TARGETS = (
+    ("hermes_cli/profiles.py", PROFILES_SHA256, PROFILES_REPLACEMENTS),
+    ("plugins/plugin_storage.py", PLUGIN_STORAGE_SHA256, PLUGIN_STORAGE_REPLACEMENTS),
+    ("hermes_cli/kanban_db_connect.py", KANBAN_CONNECT_SHA256, KANBAN_CONNECT_REPLACEMENTS),
+    ("hermes_state_wal.py", STATE_WAL_SHA256, STATE_WAL_REPLACEMENTS),
+)
+
+
+def _prepare(source: bytes | str, expected_sha256: str, replacements: tuple[tuple[str, str], ...], label: str) -> str:
+    if isinstance(source, bytes):
+        source = source.decode("utf-8")
+    original = source
+    for before, after in reversed(replacements):
+        if after in original:
+            original = original.replace(after, before, 1)
+    if hashlib.sha256(original.encode("utf-8")).hexdigest() != expected_sha256:
+        raise ValueError(f"Unsupported Hermes {label} source; review the pinned integration")
+    updated = original
+    for before, after in replacements:
+        if updated.count(before) != 1:
+            raise ValueError(f"Hermes {label} integration point changed")
+        updated = updated.replace(before, after, 1)
+    return updated
+
+
+def prepare_patch(relative: str, source: bytes | str) -> str:
+    for rel, expected_sha, replacements in TARGETS:
+        if rel == relative:
+            return _prepare(source, expected_sha, replacements, rel)
+    raise ValueError(f"Unknown Hermes NFS SQLite patch target: {relative}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    try:
+        # Prepare every target before writing any file so a refused source changes nothing.
+        updated = [
+            (args.root / rel, _prepare((args.root / rel).read_bytes(), expected_sha, replacements, rel))
+            for rel, expected_sha, replacements in TARGETS
+        ]
+        if not args.check:
+            for path, text in updated:
+                path.write_text(text, encoding="utf-8")
+    except (OSError, ValueError) as error:
+        parser.exit(1, str(error) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

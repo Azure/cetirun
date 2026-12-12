@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -32,9 +34,29 @@ except ImportError:
     # Repository helper tests also run with the shared initializer's PyYAML dependency.
     import yaml
 
+
+def _load_nfs_sqlite():
+    candidates = (
+        Path(__file__).resolve().with_name("hermes-nfs-sqlite.py"),
+        Path(__file__).resolve().parents[1] / "compat/nfs_sqlite.py",
+    )
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("cetirun_nfs_sqlite", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    from cetirun_compat import nfs_sqlite
+    return nfs_sqlite
+
+
+_NFS_SQLITE = _load_nfs_sqlite()
+RetainedWALError = _NFS_SQLITE.RetainedWALError
+
 # The provider the chart renders for the platform AI Gateway.
 GATEWAY_PROVIDER = "cetirun-gateway"
-RESERVED_ENV = ("CETIRUN_AI_GATEWAY",)
+RESERVED_ENV = ("CETIRUN_AI_GATEWAY", "CETIRUN_HERMES_NFS_HOME")
 INGRESS_ENV = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT", "HERMES_WEBAPP_PUBLIC_URL")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 # Hermes' OFFER_VERSION for the shared-metrics offer (2 = after the type-ahead fix).
@@ -48,6 +70,13 @@ PLATFORM_LIST_ENTRIES = (
 # The CetiRun session log plugin, which logger.enabled turns on, and its files.
 SESSION_LOG_PLUGIN = "cetirun-session-log"
 SESSION_LOG_DIR = Path(".hermes/cetirun-session-log")
+# Shared root-only stores (gateway/hosted_rooms.py, hermes_cli/kanban_db.py).
+HERMES_ROOT_ONLY_DATABASES = (
+    Path("shared-state.db"),
+    Path("kanban.db"),
+)
+HERMES_ROOT_KANBAN_DB = Path("kanban.db")
+HERMES_ROOT_KANBAN_BOARDS_DIR = Path("kanban/boards")
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
@@ -178,6 +207,109 @@ def apply_gateway(config: dict[str, Any], desired: dict[str, Any]) -> dict[str, 
     return config
 
 
+def apply_database(config: dict[str, Any], desired: dict[str, Any]) -> dict[str, Any]:
+    """Keep a generated SQLite journal mode (for example delete on NFS) authoritative."""
+    database = desired.get("database")
+    if not isinstance(database, dict) or "journal_mode" not in database:
+        return config
+    section = config.get("database")
+    updated = copy.deepcopy(section) if isinstance(section, dict) else {}
+    updated["journal_mode"] = copy.deepcopy(database["journal_mode"])
+    config["database"] = updated
+    return config
+
+
+def requests_delete_journal_mode(config: dict[str, Any]) -> bool:
+    """Return True when config explicitly requests SQLite DELETE journal mode."""
+    database = config.get("database")
+    raw = database.get("journal_mode") if isinstance(database, dict) else None
+    return isinstance(raw, str) and raw.strip().lower() == "delete"
+
+
+def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
+    """Return existing root and named-profile Hermes SQLite stores using shared per-profile discovery."""
+    candidates = _NFS_SQLITE.iter_profile_databases(hermes_dir, display_root=hermes_dir)
+    for relative in HERMES_ROOT_ONLY_DATABASES:
+        found = _NFS_SQLITE.resolve_database(hermes_dir, hermes_dir, relative)
+        if found is not None:
+            candidates.append(found)
+    boards_dir: Path | None = hermes_dir
+    for part in HERMES_ROOT_KANBAN_BOARDS_DIR.parts:
+        boards_dir = boards_dir / part
+        entry = _NFS_SQLITE.lstat_path(hermes_dir, boards_dir, context="cannot inspect kanban directory")
+        if entry is None:
+            boards_dir = None
+            break
+        if stat.S_ISLNK(entry.st_mode):
+            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
+        if not stat.S_ISDIR(entry.st_mode):
+            boards_dir = None
+            break
+    if boards_dir is not None:
+        try:
+            board_entries = sorted(boards_dir.iterdir())
+        except OSError as exc:
+            raise RetainedWALError(
+                _NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, f"cannot list kanban boards: {type(exc).__name__}")
+            ) from exc
+        for board_dir in board_entries:
+            entry = _NFS_SQLITE.lstat_path(hermes_dir, board_dir, context="cannot inspect kanban board directory")
+            if entry is None:
+                continue
+            if stat.S_ISLNK(entry.st_mode):
+                raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
+            if not stat.S_ISDIR(entry.st_mode):
+                continue
+            found = _NFS_SQLITE.resolve_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
+            if found is not None:
+                candidates.append(found)
+    profiles_dir = hermes_dir / "profiles"
+    profiles_entry = _NFS_SQLITE.lstat_path(hermes_dir, profiles_dir, context="cannot inspect profiles directory")
+    if profiles_entry is not None:
+        if stat.S_ISLNK(profiles_entry.st_mode):
+            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
+        if stat.S_ISDIR(profiles_entry.st_mode):
+            try:
+                profile_entries = sorted(profiles_dir.iterdir())
+            except OSError as exc:
+                raise RetainedWALError(
+                    _NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, f"cannot list profiles: {type(exc).__name__}")
+                ) from exc
+            for profile_dir in profile_entries:
+                entry = _NFS_SQLITE.lstat_path(hermes_dir, profile_dir, context="cannot inspect profile directory")
+                if entry is None:
+                    continue
+                if stat.S_ISLNK(entry.st_mode):
+                    raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
+                if not stat.S_ISDIR(entry.st_mode):
+                    continue
+                candidates.extend(_NFS_SQLITE.iter_profile_databases(profile_dir, display_root=hermes_dir))
+    return candidates
+
+
+def _ensure_hermes_dir_for_wal_scan(hermes_dir: Path) -> bool:
+    entry = _NFS_SQLITE.lstat_path(hermes_dir, hermes_dir, context="cannot inspect .hermes directory")
+    if entry is None:
+        return False
+    if stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
+        raise RetainedWALError("RetainedSQLiteWALDatabase: .hermes is not a regular directory")
+    return True
+
+
+def find_retained_wal_databases(hermes_dir: Path) -> list[Path]:
+    """Locate Hermes-owned SQLite databases that still use WAL mode or retain -wal/-shm sidecars."""
+    if not _ensure_hermes_dir_for_wal_scan(hermes_dir):
+        return []
+    return _NFS_SQLITE.find_wal_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir))
+
+
+def reconcile_retained_wal_databases(hermes_dir: Path, *, check_only: bool = False) -> list[Path]:
+    """Convert or verify all retained WAL SQLite databases under hermes_dir before Hermes starts."""
+    if not _ensure_hermes_dir_for_wal_scan(hermes_dir):
+        return []
+    return _NFS_SQLITE.reconcile_databases(hermes_dir, _iter_hermes_database_paths(hermes_dir), check_only=check_only)
+
+
 def reserve_ingress_listeners(config: dict[str, Any], env: dict[str, str]) -> None:
     """Keep only the Pod's listener settings authoritative, not HOME overrides."""
     # The native loader merges all three YAML spellings over gateway.json.
@@ -243,9 +375,10 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--gateway-key-env", default="CETIRUN_GATEWAY_API_KEY", help="the variable carrying the Agent's Gateway key")
     parser.add_argument("--ingress-mtls", action="store_true", help="reserve the managed API listener bindings")
+    parser.add_argument("--nfs-home", action="store_true", help="enforce SQLite DELETE journal mode and convert retained Hermes WAL databases for NFS HOME")
     parser.add_argument("--listeners-only", action="store_true", help="enforce mTLS listener authority before a supervised gateway start")
     args = parser.parse_args()
-    if args.listeners_only and (not args.ingress_mtls or args.check or args.config is not None or args.env is not None):
+    if args.listeners_only and (not args.ingress_mtls or args.check or args.nfs_home or args.config is not None or args.env is not None):
         parser.error("--listeners-only requires only --home and --ingress-mtls")
     if not args.check and not args.listeners_only and (args.config is None or args.env is None):
         parser.error("--config and --env are required unless --check is used")
@@ -271,6 +404,10 @@ def main() -> int:
         if args.check or args.listeners_only:
             if not config_path.is_file() or not env_path.is_file():
                 raise ValueError("required configuration is missing")
+            if args.check and args.nfs_home:
+                if not requests_delete_journal_mode(existing_config):
+                    raise ValueError("NFS HOME database journal_mode override remains")
+                reconcile_retained_wal_databases(root / ".hermes", check_only=True)
             if args.ingress_mtls:
                 config, env = copy.deepcopy(existing_config), dict(existing_env)
                 reserve_ingress_listeners(config, env)
@@ -296,6 +433,9 @@ def main() -> int:
             desired_config["platforms"] = {key: value for key, value in platforms.items() if key != "cetirun_teams"}
         reconcile_platform_lists(existing_config, generated, desired_config, root)
         desired_config = apply_gateway(desired_config, generated)
+        if args.nfs_home:
+            desired_config = apply_database(desired_config, {"database": {"journal_mode": "delete"}})
+            reconcile_retained_wal_databases(root / ".hermes")
         answer_shared_metrics(existing_config, desired_config)
         for key, value in generated_env.items():
             if value or key not in existing_env:
@@ -314,6 +454,10 @@ def main() -> int:
             replace_file(legacy_path, json.dumps(legacy, indent=2) + "\n")
         remove_session_log(root, generated)
         return 0
+    except RetainedWALError as exc:
+        # Recovery guidance contains only the sanitized relative database path, never credentials.
+        print(f"[agent-init] {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, yaml.YAMLError):
         # Parser diagnostics can contain credential values. Do not echo them.
         print("[agent-init] HermesConfigApplyFailed: preserving unapplied files", file=sys.stderr)

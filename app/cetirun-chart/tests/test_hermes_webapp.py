@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -61,6 +62,7 @@ class WebappRuntimeTests(unittest.TestCase):
         }
         (self.config / "hermes-config.yaml").write_text(yaml.safe_dump(self.gateway))
         shutil.copy(BOOTSTRAP / "hermes-apply-config.py", self.config)
+        shutil.copy(CHART / "agents/hermes/compat/nfs_sqlite.py", self.config / "hermes-nfs-sqlite.py")
         for name, value in {"HOME": self.home, "CONFIG": self.config, "MANAGED": self.managed, "ROOT": self.image}.items():
             mock = patch.object(runtime, name, value)
             mock.start()
@@ -69,13 +71,15 @@ class WebappRuntimeTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def write_managed(self, value=None):
+    def write_managed(self, value=None, *, database=None):
         path = self.managed / "config.yaml"
         if path.exists():
             path.chmod(0o644)
         managed = {"webapp": self.expected if value is None else value}
         if self.expected["host"] == "0.0.0.0":
             managed["dashboard"] = {"trusted_proxies": ["127.0.0.6"]}
+        if database is not None:
+            managed["database"] = database
         path.write_text(yaml.safe_dump(managed))
         path.chmod(0o444)
 
@@ -164,6 +168,102 @@ class WebappRuntimeTests(unittest.TestCase):
         self.assertEqual(actual["providers"], self.gateway["providers"])
         self.assertEqual(actual["preferences"], {"theme": "dark"})
 
+    def test_restart_restores_nfs_database_journal_mode(self):
+        # On a non-NFS HOME, generated database.journal_mode=delete alone does NOT enable the NFS pin
+        # or trigger WAL conversion.
+        generated = dict(self.gateway, database={"journal_mode": "delete"})
+        (self.config / "hermes-config.yaml").write_text(yaml.safe_dump(generated))
+        self.assertEqual(runtime.contract(), self.expected)
+
+        # Once the Operator sets CETIRUN_HERMES_NFS_HOME=true, contract() refuses startup unless
+        # HERMES_MANAGED_DIR/config.yaml also pins database.journal_mode=delete.
+        with patch.dict(os.environ, {"CETIRUN_HERMES_NFS_HOME": "true"}):
+            with self.assertRaisesRegex(ValueError, "ManagedWebappInvalid"):
+                runtime.contract()
+            self.write_managed(database={"journal_mode": "delete"})
+            self.assertEqual(runtime.contract(), self.expected)
+
+            path = self.home / "config.yaml"
+            current = yaml.safe_load(path.read_text())
+            current["database"] = {"journal_mode": "wal", "busy_timeout": 5000}
+            path.write_text(yaml.safe_dump(current))
+
+            # Seed root state.db, a named profile state.db, a read-only inactive profile dir,
+            # and an unrelated user WAL database under .hermes/memories.
+            state_db = self.home / "state.db"
+            profile_dir = self.home / "profiles/work"
+            profile_dir.mkdir(parents=True)
+            profile_cfg_text = yaml.safe_dump({"preferences": {"theme": "light"}, "database": {"journal_mode": "wal"}})
+            (profile_dir / "config.yaml").write_text(profile_cfg_text)
+            profile_db = profile_dir / "state.db"
+
+            ro_profile_dir = self.home / "profiles/readonly-inactive"
+            ro_profile_dir.mkdir(parents=True)
+            (ro_profile_dir / "config.yaml").write_text(yaml.safe_dump({"database": {"journal_mode": "wal"}}))
+            (ro_profile_dir / "config.yaml").chmod(0o444)
+            ro_profile_dir.chmod(0o555)
+
+            user_backup_db = self.home / "memories/user-backup.sqlite"
+            user_backup_db.parent.mkdir(parents=True, exist_ok=True)
+            for db, row in ((state_db, (1, "retained")), (profile_db, (2, "profile-retained")), (user_backup_db, (3, "backup"))):
+                conn = sqlite3.connect(str(db), isolation_level=None)
+                try:
+                    self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+                    conn.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, body TEXT)")
+                    conn.execute("INSERT INTO sessions VALUES (?, ?)", row)
+                finally:
+                    conn.close()
+
+            try:
+                # Optional memory-fallback stores as non-symlink directories with no sidecars
+                # must allow gateway restart so native stores can fall back to :memory:.
+                resp_dir = self.home / "response_store.db"
+                idem_dir = self.home / "runs_idempotency.db"
+                resp_dir.mkdir()
+                idem_dir.mkdir()
+                runtime.remove_home_overrides()
+                actual = yaml.safe_load(path.read_text())
+                self.assertEqual(actual["database"], {"journal_mode": "delete", "busy_timeout": 5000})
+                self.assertEqual(actual["preferences"], {"theme": "dark"})
+                # Orphan sidecar beside an optional directory store must still refuse restart.
+                resp_wal = self.home / "response_store.db-wal"
+                resp_wal.write_bytes(b"orphan-resp-wal")
+                try:
+                    with self.assertRaisesRegex(ValueError, "^RetainedSQLiteWALDatabase$"):
+                        runtime.remove_home_overrides()
+                    self.assertEqual(resp_wal.read_bytes(), b"orphan-resp-wal")
+                finally:
+                    resp_wal.unlink(missing_ok=True)
+                    resp_dir.rmdir()
+                    idem_dir.rmdir()
+                # Profile configs are never mutated; the read-only managed overlay enforces delete.
+                self.assertEqual((profile_dir / "config.yaml").read_text(), profile_cfg_text)
+                # User backup database in .hermes/memories stays untouched in WAL mode.
+                backup_hdr = user_backup_db.read_bytes()[:20]
+                self.assertEqual((backup_hdr[18], backup_hdr[19]), (2, 2))
+                for db, expected_row in ((state_db, (1, "retained")), (profile_db, (2, "profile-retained"))):
+                    verify = sqlite3.connect(str(db))
+                    try:
+                        self.assertEqual(verify.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                        self.assertEqual(verify.execute("SELECT id, body FROM sessions").fetchall(), [expected_row])
+                    finally:
+                        verify.close()
+
+                # When another connection holds a retained WAL database open, restart check refuses startup.
+                conn = sqlite3.connect(str(state_db), isolation_level=None)
+                try:
+                    self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+                    conn.execute("BEGIN")
+                    conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+                    with self.assertRaisesRegex(ValueError, "^RetainedSQLiteWALDatabase$"):
+                        runtime.remove_home_overrides()
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+            finally:
+                ro_profile_dir.chmod(0o755)
+                (ro_profile_dir / "config.yaml").chmod(0o644)
+
     def test_readiness_requires_live_socket_provider_and_private_persistent_token(self):
         os.environ["API_SERVER_PORT"] = "8080"
         dist = self.image / "apps/desktop/dist-webapp"
@@ -247,10 +347,25 @@ class WebappChartTests(unittest.TestCase):
         self.assertEqual(config["data"]["hermes-health-probe.cjs"], (BOOTSTRAP / "hermes-health-probe.cjs").read_text())
         self.assertIn({"name": "webapp", "containerPort": 9120, "protocol": "TCP"}, main["ports"])
         self.assertNotIn(9119, [port["containerPort"] for port in main["ports"]])
+        self.assertNotIn("database", managed)
+
+        # User-set hermes.config.database.journal_mode=delete alone (without Operator-verified
+        # sandboxWorkload.homeStorageNFS) must NOT pin hermes-managed.yaml or set CETIRUN_HERMES_NFS_HOME.
+        user_delete = self.render("--set", "hermes.config.database.journal_mode=delete")
+        self.assertEqual(user_delete.returncode, 0, user_delete.stderr)
+        user_docs = list(yaml.safe_load_all(user_delete.stdout))
+        user_config = next(d for d in user_docs if d and d["kind"] == "ConfigMap" and "hermes-managed.yaml" in d["data"])
+        user_managed = yaml.safe_load(user_config["data"]["hermes-managed.yaml"])
+        self.assertNotIn("database", user_managed)
+        user_pod = next(d for d in user_docs if d and d["kind"] == "StatefulSet")["spec"]["template"]["spec"]
+        for container in (*user_pod["containers"], *user_pod["initContainers"]):
+            self.assertNotIn("CETIRUN_HERMES_NFS_HOME", [e["name"] for e in container.get("env", [])])
 
     def test_old_and_unmanaged_binding_inputs_are_rejected(self):
         for override in ("hermes.env.HERMES_DASHBOARD_PUBLIC_URL=https://example.com", "hermes.env.API_SERVER_PORT=9120",
-                         "extraEnv[0].name=HERMES_MANAGED_DIR,extraEnv[0].value=/tmp/bypass", "hermes.config.webapp.port=9121"):
+                         "extraEnv[0].name=HERMES_MANAGED_DIR,extraEnv[0].value=/tmp/bypass",
+                         "extraEnv[0].name=CETIRUN_HERMES_NFS_HOME,extraEnv[0].value=true",
+                         "hermes.config.webapp.port=9121"):
             with self.subTest(override=override):
                 self.assertNotEqual(self.render("--set", override).returncode, 0)
 
