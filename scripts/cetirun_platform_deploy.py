@@ -842,6 +842,46 @@ def bundled_postgresql_enabled(gateway):
     return gateway.get("enabled", True) and gateway["postgresql"]["bundled"]["enabled"]
 
 
+def configure_portal_sandbox_storage(config, values):
+    """Align Portal sandboxStorage with the Operator's selected platform source."""
+    pns = config["platform"]["namespace"]
+    platform = values["platform"]
+    operator = platform["cetirun-operator"]
+    operator_enabled = operator["enabled"]
+    sources = mapping(operator.get("sandboxSources", {}), "cetirun-operator.sandboxSources")
+    standalone = "portal" in values
+
+    def validate_target(block, requested, prefix, *, active):
+        storage_values = mapping(block.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
+        requested_storage = mapping(requested.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
+        if active and operator_enabled and sources.get("enabled") is True:
+            source_name = sources.get("platformConfigMapName")
+            if not isinstance(source_name, str) or not source_name:
+                raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
+            for field, expected in (("platformNamespace", pns), ("platformConfigMapName", source_name)):
+                supplied = requested_storage.get(field, "")
+                if supplied not in ("", expected):
+                    raise ValueError(f"{prefix}.sandboxStorage.{field} conflicts with the selected Operator platform source")
+            block["sandboxStorage"] = {
+                "platformNamespace": pns,
+                "platformConfigMapName": source_name,
+                "defaultStorageClassName": storage_values.get("defaultStorageClassName", ""),
+            }
+        elif requested_storage.get("platformNamespace") or requested_storage.get("platformConfigMapName"):
+            if standalone and prefix == "platform.values.cetirun-portal":
+                raise ValueError("platform.values.cetirun-portal.sandboxStorage cannot be set when standalone portal is active")
+            raise ValueError("cetirun-portal.sandboxStorage requires enabled cetirun-operator.sandboxSources")
+
+    requested_platform_portal = mapping(config["platform"].get("values", {}).get("cetirun-portal", {}),
+                                        "platform.values.cetirun-portal")
+    umbrella_active = not standalone and platform["cetirun-portal"].get("enabled", True) is not False
+    validate_target(platform["cetirun-portal"], requested_platform_portal,
+                    "platform.values.cetirun-portal", active=umbrella_active)
+    if standalone:
+        requested_standalone = mapping(config["portal"].get("values", {}), "portal.values")
+        validate_target(values["portal"], requested_standalone, "portal.values", active=True)
+
+
 def infrastructure_configuration(path, artifacts, scratch):
     """Compile existing-installation values without selecting Agent runtimes.
 
@@ -989,6 +1029,7 @@ def infrastructure_configuration(path, artifacts, scratch):
     tls = platform.get("publicTLS", {})
     if tls.get("bootstrapOnly"):
         raise ValueError("Infrastructure deployment cannot enter certificate bootstrap mode")
+    configure_portal_sandbox_storage(config, values)
     config["_source"] = copy.deepcopy(config)
     return config, values, logical_roots
 
@@ -1171,28 +1212,7 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
     # The Portal can offer only StorageClasses pinned by the same selected
     # platform source as the Operator. Deployment input may choose a UI
     # preference, but must not redirect that source or invent an approval.
-    portal_values = mapping(platform["cetirun-portal"], "cetirun-portal values")
-    storage_values = mapping(portal_values.get("sandboxStorage", {}), "cetirun-portal.sandboxStorage")
-    requested_portal = mapping(config["platform"].get("values", {}).get("cetirun-portal", {}),
-                               "platform.values.cetirun-portal")
-    requested_storage = requested_portal.get("sandboxStorage", {})
-    requested_storage = mapping(requested_storage, "platform.values.cetirun-portal.sandboxStorage")
-    sources = mapping(platform["cetirun-operator"].get("sandboxSources", {}), "cetirun-operator.sandboxSources")
-    if operator_enabled and sources.get("enabled") is True:
-        source_name = sources.get("platformConfigMapName")
-        if not isinstance(source_name, str) or not source_name:
-            raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
-        for field, expected in (("platformNamespace", pns), ("platformConfigMapName", source_name)):
-            requested = requested_storage.get(field, "")
-            if requested not in ("", expected):
-                raise ValueError(f"platform.values.cetirun-portal.sandboxStorage.{field} conflicts with the selected Operator platform source")
-        portal_values["sandboxStorage"] = {
-            "platformNamespace": pns,
-            "platformConfigMapName": source_name,
-            "defaultStorageClassName": storage_values.get("defaultStorageClassName", ""),
-        }
-    elif requested_storage.get("platformNamespace") or requested_storage.get("platformConfigMapName"):
-        raise ValueError("cetirun-portal.sandboxStorage requires enabled cetirun-operator.sandboxSources")
+    configure_portal_sandbox_storage(config, values)
     gateway = f"{config['istio']['ingressNamespace']}/cetirun-gateway"
     broker_http = f"http://cetirun-agent-broker.{bns}.svc.cluster.local:8080"
     assignments = {
@@ -1800,10 +1820,11 @@ class Deployment:
                 or operator["env"]["CONNECTIONS_MCP_NATIVE_ENABLED"].lower() == "true"):
             raise ValueError("Preserve existing native execution protection before Operator removal")
         coordination = ("CONFIGURATION_COORDINATION_NAMESPACE", "CONFIGURATION_COORDINATION_NAME", "CONFIGURATION_COORDINATION_UID")
-        portal = self.current_control("cetirun-portal", "portal", coordination)
+        sandbox_storage = ("SANDBOX_STORAGE_PLATFORM_NAMESPACE", "SANDBOX_STORAGE_PLATFORM_CONFIG_MAP_NAME")
+        portal = self.current_control("cetirun-portal", "portal", (*coordination, *sandbox_storage))
         mcp = self.current_control("cetirun-connections-mcp", "cetirun-connections-mcp", ("OPERATOR_NAMESPACE",))
         if (portal and any(portal["env"].values())) or (mcp and mcp["env"]["OPERATOR_NAMESPACE"]):
-            raise ValueError("Preserve existing Portal coordination and native MCP identity before Operator removal")
+            raise ValueError("Preserve existing Portal coordination, Sandbox storage and native MCP identity before Operator removal")
 
     def render(self):
         offline = {**os.environ, "KUBECONFIG": os.devnull, "HELM_REGISTRY_CONFIG": os.devnull}
@@ -1934,6 +1955,22 @@ class Deployment:
         _, broker = self.rendered_component("broker", "broker")
         broker_env = self.literal_environment(broker)
         operator_namespace = operator_doc["metadata"].get("namespace", self.config["platform"]["namespace"])
+        operator_sources = self.control_json({"env": {k: v or "" for k, v in operator_env.items()}}, "CETIRUN_SANDBOX_SOURCES")
+        expected_platform_source = ("", "")
+        if operator_sources.get("enabled") is True:
+            source_name = operator_sources.get("platformConfigMapName", "")
+            if not source_name:
+                raise ValueError("Active Operator Sandbox sources must render platformConfigMapName")
+            expected_platform_source = (operator_namespace, source_name)
+        admission_rendered = any(item.get("name") == "admission"
+                                 for doc in self.documents["platform"] if doc.get("kind") == "Deployment"
+                                 for item in doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []))
+        if admission_rendered or get_value(self.values, "platform.cetirun-operator.sandboxAdmission.enabled") is True:
+            _, admission = self.rendered_component("platform", "admission")
+            admission_env = self.literal_environment(admission)
+            admission_cfg = self.control_json({"env": {k: v or "" for k, v in admission_env.items()}}, "CETIRUN_SANDBOX_ADMISSION", required=True)
+            if (admission_cfg.get("platformNamespace", ""), admission_cfg.get("platformConfigMapName", "")) != expected_platform_source:
+                raise ValueError("Operator and Sandbox admission platformConfigMapName settings must match")
         operator_account = operator_doc["spec"]["template"]["spec"].get("serviceAccountName") or "default"
         if (broker_env.get("OPERATOR_NAMESPACE"), broker_env.get("OPERATOR_SERVICE_ACCOUNT")) != (operator_namespace, operator_account):
             raise ValueError("Broker caller policy must reference the Operator namespace and ServiceAccount")
@@ -1943,6 +1980,9 @@ class Deployment:
             return
         portal_doc, portal = self.rendered_component(portal_release, "portal")
         portal_env = self.literal_environment(portal)
+        if (portal_env.get("SANDBOX_STORAGE_PLATFORM_NAMESPACE", ""),
+                portal_env.get("SANDBOX_STORAGE_PLATFORM_CONFIG_MAP_NAME", "")) != expected_platform_source:
+            raise ValueError("Operator, Sandbox admission and active Portal platformConfigMapName settings must match")
         namespace = portal_doc["metadata"].get("namespace", self.config[portal_release]["namespace"])
         account = portal_doc["spec"]["template"]["spec"].get("serviceAccountName") or "default"
         if (broker_env.get("PORTAL_NAMESPACE"), broker_env.get("PORTAL_SERVICE_ACCOUNT")) != (namespace, account):
@@ -2292,12 +2332,19 @@ class Deployment:
                     raise ValueError(f"Preserve existing Broker storage identity field {field}, including when native MCP is disabled")
 
         coordination = ("CONFIGURATION_COORDINATION_NAMESPACE", "CONFIGURATION_COORDINATION_NAME", "CONFIGURATION_COORDINATION_UID")
+        sandbox_storage = ("SANDBOX_STORAGE_PLATFORM_NAMESPACE", "SANDBOX_STORAGE_PLATFORM_CONFIG_MAP_NAME")
         new_portal = self.rendered_control("cetirun-portal", "portal")
-        old_portal = self.current_control("cetirun-portal", "portal", coordination) if new_portal is not None else None
+        old_portal = self.current_control("cetirun-portal", "portal", (*coordination, *sandbox_storage)) if new_portal is not None else None
         if old_portal:
+            if not self.enforced and any(old_portal["env"][field] for field in (*coordination, *sandbox_storage)):
+                raise ValueError("Preserve existing Portal coordination and Sandbox storage protection; "
+                                 "bootstrap recovery when Operator or admission is missing needs a separate approved procedure")
             for field in coordination:
                 if old_portal["env"][field] and old_portal["env"][field] != new_portal["env"].get(field, ""):
                     raise ValueError(f"Preserve existing Portal coordination protection field {field}")
+            for field in sandbox_storage:
+                if old_portal["env"][field] and old_portal["env"][field] != new_portal["env"].get(field, ""):
+                    raise ValueError(f"Preserve existing Portal Sandbox storage protection field {field}; do not reset it through defaults")
         old_mcp = self.current_control("cetirun-connections-mcp", "cetirun-connections-mcp", ("OPERATOR_NAMESPACE",))
         if old_mcp and old_mcp["env"]["OPERATOR_NAMESPACE"]:
             current_peer = self.kubectl("get", "deployment", "cetirun-connections-mcp", "--namespace", self.config["platform"]["namespace"],
@@ -2839,6 +2886,7 @@ class Deployment:
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
         self.check_mesh_configuration()
+        self.check_istio_redirection()
         if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
             raise ValueError("istio.mode=external requires the named existing CetiRun Istio release")
         tls = self.resource("Secret", "cetirun-tls", c["istio"]["ingressNamespace"])
@@ -2918,6 +2966,48 @@ class Deployment:
                                  f"does not exist, and AKS managed Istio reads {shared}, which exists")
             if c["istio"].get("mode", "manage") == "external":
                 raise ValueError("External Istio requires the existing OAuth2 mesh provider")
+
+    def check_istio_redirection(self):
+        """Require managed Istio InitContainers traffic redirection; reject CNIChaining or unknown mode."""
+        c = self.config
+        control_ns = c["istio"]["controlPlaneNamespace"]
+        revision = c["istio"]["revision"]
+        cni_daemonsets = (
+            "azure-service-mesh-istio-cni-addon-node",
+            f"azure-service-mesh-istio-cni-addon-node-{revision}",
+            f"istio-cni-node-{revision}",
+            "istio-cni-node",
+        )
+        for ns in dict.fromkeys((control_ns, "kube-system")):
+            for ds_name in dict.fromkeys(cni_daemonsets):
+                if self.resource("daemonset", ds_name, ns):
+                    raise ValueError("Managed Istio must use proxyRedirectionMechanism: InitContainers; "
+                                     f"CNIChaining DaemonSet {ns}/{ds_name} is not supported")
+        cm_name = f"istio-sidecar-injector-{revision}" if revision else "istio-sidecar-injector"
+        raw = self.kubectl("get", "configmap", cm_name, "--namespace", control_ns, "--ignore-not-found", "-o", "json")
+        if not raw.strip():
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} is missing")
+        try:
+            document = json.loads(raw)
+            values_raw = (document.get("data") or {}).get("values", "")
+            injector_values = json.loads(values_raw) if isinstance(values_raw, str) and values_raw.strip() else None
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} has invalid values JSON") from error
+        if not isinstance(injector_values, dict):
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"sidecar injector ConfigMap {control_ns}/{cm_name} omits values")
+        pilot_cni = get_value(injector_values, "pilot.cni.enabled")
+        istio_cni = get_value(injector_values, "istio_cni.enabled")
+        if pilot_cni is True or istio_cni is True:
+            raise ValueError("Managed Istio must use proxyRedirectionMechanism: InitContainers; "
+                             f"CNIChaining is enabled in {control_ns}/{cm_name}")
+        if (not (pilot_cni is None or pilot_cni is False)
+                or not (istio_cni is None or istio_cni is False)
+                or (pilot_cni is None and istio_cni is None)):
+            raise ValueError("Cannot verify managed Istio proxyRedirectionMechanism: InitContainers; "
+                             f"{control_ns}/{cm_name} does not declare CNI redirection disabled")
 
     def retained_tls_values(self):
         """Carry only the chart-owned TLS material into a reset-values upgrade."""
