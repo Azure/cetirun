@@ -257,8 +257,9 @@ When the Skill Marketplace is off, a Team with an Agent Policy cannot select
 skills. Its Sandbox Agents do not start, and their status names the skills.
 Refer to [Disable the Skill Marketplace](#turn-off-the-skill-marketplace).
 
-`make deploy` requires the `sharedSkills` container, but it does not add skills
-to it. If no Agent uses the container, the container stays empty.
+The `sharedSkills` block of `make deploy` is optional for the Skill
+Marketplace. `make deploy` adds no skills to the container of that block. If no
+Agent uses the container, the container stays empty.
 
 An OpenClaw or Hermes Agent of the Skill Marketplace loads its skills from
 these locations:

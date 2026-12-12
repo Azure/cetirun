@@ -216,17 +216,17 @@ PUBLIC_NETWORK_ACCESS=Disabled \
 
 ### Shared skills storage for `make deploy`
 
-`make deploy` sets `skills.shared: true` for all Agents. Each standard Agent,
-which does not run in a Sandbox, then mounts a static Blob NFS volume. The volume uses the
-top-level `sharedSkills` fields of the environment file.
+The top-level `sharedSkills` block of the environment file is optional. With
+the block, `make deploy` sets `skills.shared: true`, and each standard Agent
+mounts a static Blob NFS volume. Without the block, no Agent mounts the volume.
 
-> **Warning:** `make deploy` examines only that the StorageClass exists. It
-> does not examine the storage account or the container. If they do not exist,
+> **Warning:** `make deploy` checks only that the StorageClass exists. It
+> does not check the storage account or the container. If they do not exist,
 > the shared skills volume cannot mount, and the Agent Pods stay in
 > `ContainerCreating`. Provision the storage before the first `make deploy`.
 
-Set the four necessary `sharedSkills` fields. Copy three of them from the
-`Deployment Summary` that the storage helper prints:
+If you use the block, set its four necessary fields. Copy three of them from
+the `Deployment Summary` that the storage helper prints:
 
 | Environment file field | Value |
 | --- | --- |

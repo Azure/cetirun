@@ -184,6 +184,8 @@ platform:
                 COMPLEX: gpt-main
                 REASONING: gpt-main
             complexity_router_default_model: gpt-main
+# Optional. The Blob NFS storage of the shared skills volume, which every
+# standard Agent mounts. Without this block, no Agent mounts the volume.
 sharedSkills:
   storageClassName: example-skills
   resourceGroup: example-skills-rg
