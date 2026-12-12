@@ -101,6 +101,16 @@ class CetiAdminInputTests(full.DeploymentFixture, unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "cetiadmin.instanceName"):
                                 self.configure(config)
 
+    def test_shared_skills_need_the_top_level_block_before_tools(self):
+        # Without the block, there is no shared skills storage that CetiAdmin can mount.
+        self.config.pop("sharedSkills")
+        with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):
+            with self.assertRaisesRegex(ValueError, r"cetiadmin\.sharedSkills\.enabled needs the top-level sharedSkills block"):
+                self.configure(self.config)
+            self.admin["sharedSkills"]["enabled"] = False
+            _, values = self.configure(self.config)
+        self.assertIs(values["platform"]["cetirun-operator"]["cetiadmin"]["sharedSkills"]["enabled"], False)
+
     def test_legacy_wire_format_is_only_an_explicit_disabled_upgrade(self):
         self.admin.update(enabled=False, legacyDisabledSource=True)
         with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("configuration ran a command")):

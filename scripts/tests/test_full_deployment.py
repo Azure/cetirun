@@ -1767,6 +1767,70 @@ class SkillMarketplaceTests(DeploymentFixture, unittest.TestCase):
                         deployment.objects[("storageclass", "", "example-marketplace")] = removed
 
 
+class SharedSkillsTests(DeploymentFixture, unittest.TestCase):
+    def refused(self, config, message):
+        with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("External command before validation")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.configure(config)
+
+    def without_the_block(self):
+        config = copy.deepcopy(self.config)
+        config.pop("sharedSkills")
+        return config
+
+    def test_an_incomplete_block_is_refused_before_tools(self):
+        for field in ("storageClassName", "resourceGroup", "storageAccount", "containerName"):
+            with self.subTest(field=field):
+                config = copy.deepcopy(self.config)
+                config["sharedSkills"].pop(field)
+                self.refused(config, rf"sharedSkills\.{field} is required")
+        config = copy.deepcopy(self.config)
+        config["sharedSkills"] = None
+        self.refused(config, "sharedSkills must be a mapping")
+
+    @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
+    def test_the_block_mounts_the_volume_in_every_agent_and_needs_its_storage_class(self):
+        deployment = self.deployment(name="with-shared-skills")
+        runtime = deployment.values["platform"]["cetirun-operator"]["cetirun"]["helmValues"]
+        self.assertEqual(runtime["skills"], {**self.config["sharedSkills"], "shared": True})
+        self.assertIn(("StorageClass", "", "example-skills", ""), deployment.references())
+
+    @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
+    def test_without_the_block_no_agent_mounts_the_volume_and_no_blob_storage_is_needed(self):
+        # For example a cluster whose Sandboxes run only on AKS Flex nodes, which may not reach Blob NFS. As with the
+        # block, a runtime skills value under platform.values has no effect.
+        config = self.without_the_block()
+        DEPLOY.set_value(config["platform"]["values"], "cetirun-operator.cetirun.helmValues.skills",
+                         {"shared": True, "storageAccount": "exampleskills"})
+        deployment = self.deployment(config, "without-shared-skills")
+        self.assertEqual(deployment.values["platform"]["cetirun-operator"]["cetirun"]["helmValues"]["skills"], {"shared": False})
+        operator = next(doc for doc in deployment.documents["platform"]
+                        if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "cetirun-operator")
+        manager = next(item for item in operator["spec"]["template"]["spec"]["containers"] if item["name"] == "manager")
+        runtime = json.loads(next(item["value"] for item in manager["env"] if item["name"] == "CETIRUN_HELM_VALUES"))
+        self.assertEqual(runtime["skills"], {"shared": False})
+        self.assertEqual({name for kind, _, name, _ in deployment.references() if kind == "StorageClass"},
+                         {"example-home", "example-database"})
+        documents = [doc for docs in deployment.documents.values() for doc in docs]
+        self.assertEqual([doc for doc in documents if doc["kind"] in ("PersistentVolume", "StorageClass")
+                          and "blob.csi.azure.com" in json.dumps(doc)], [])
+        deployment.execute()
+        self.assertNotIn(("storageclass", "", "example-skills"), deployment.objects)
+        self.assertTrue(deployment.writes)
+
+    def test_the_marketplace_does_not_need_the_block(self):
+        # Marketplace Agents mount claims of the marketplace container, not the shared skills volume.
+        config = self.without_the_block()
+        operator = config["platform"]["values"]["cetirun-operator"]
+        operator["sandboxAdmission"]["podsEnabled"] = True
+        operator["sandboxSources"] = {"enabled": True, "nativeExecution": True, "bootstrapOwnedPrerequisites": True,
+                                      "platformConfigMapName": "sandbox-platform"}
+        config["skillMarketplace"] = copy.deepcopy(MARKETPLACE)
+        _, values = self.configure(config)
+        self.assertIs(values["platform"]["cetirun-operator"]["skillMarketplace"]["enabled"], True)
+        self.assertEqual(values["platform"]["cetirun-operator"]["cetirun"]["helmValues"]["skills"], {"shared": False})
+
+
 # Synthetic ADX-Mon inputs without database names; the example file names them.
 OBSERVABILITY = {
     "clusterName": "example",
