@@ -1,0 +1,64 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Example Sandbox, AgentPolicy, and Team targeting named Flex pool flex-site-a.
+#
+# Notes:
+# - Non-Azure Flex pools declare skillsStorage: false in v1, so Team.spec.skills
+#   and AgentPolicy.spec.skills.allowed remain empty.
+# - Upgrade Operator, Sandbox admission replicas, and Portal to v2-capable
+#   releases before applying platform.json v2 and Sandbox.spec.pool manifests.
+apiVersion: cetirun.microsoft.com/v1alpha1
+kind: Sandbox
+metadata:
+  name: flex-site-a
+spec:
+  type: container
+  pool: flex-site-a
+  resources:
+    agent:
+      requests: {cpu: "1", memory: 1Gi, ephemeral-storage: 1Gi}
+      limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 2Gi}
+    helpers:
+      requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi}
+      limits: {cpu: 500m, memory: 2Gi, ephemeral-storage: 512Mi}
+  storage:
+    home:
+      storageClassName: flex-nfs-site-a
+      size: 10Gi
+      # Baseline pools offer ReadWriteOnce; switching to ReadWriteOncePod requires
+      # explicit per-pool optional homeAccessModes probe evidence during Stage 2.
+      accessMode: ReadWriteOnce
+    scratch:
+      sizeLimit: 1Gi
+---
+apiVersion: cetirun.microsoft.com/v1alpha1
+kind: AgentPolicy
+metadata:
+  name: flex-site-a-policy
+spec:
+  harnesses:
+    allowed: [openclaw, hermes]
+  skills:
+    allowed: []
+  modelAccess:
+    sharedModels:
+      allowed: [example-model]
+    gatewayBudget:
+      defaultMonthlyUSD: "10"
+      maxMonthlyUSD: "10"
+  security:
+    readOnlyRootFilesystem: true
+  network:
+    ingress:
+      mode: authenticated
+---
+apiVersion: cetirun.microsoft.com/v1alpha1
+kind: Team
+metadata:
+  name: team-site-a
+spec:
+  agentPolicyRef: flex-site-a-policy
+  sandboxRefs: [flex-site-a]
+  defaultSandboxRef: flex-site-a
+  skills: []

@@ -1,0 +1,292 @@
+{
+  "version": "v2",
+  "registrations": {},
+  "platforms": {},
+  "pools": {
+    "flex-site-a": {
+      "type": "container",
+      "registration": {
+        "Capabilities": {
+          "profile": "native-single-start",
+          "runtimeClassName": "flex-site-a",
+          "revision": "flex-site-a-rev-1",
+          "hostResourceLimits": true,
+          "perContainerResourceLimits": true,
+          "requirePerContainerResourceLimits": true,
+          "readOnlyRootFilesystem": true,
+          "homeAccessModes": [
+            "ReadWriteOncePod",
+            "ReadWriteOnce"
+          ],
+          "ipFamilies": [
+            "IPv4"
+          ],
+          "protocols": [
+            "TCP",
+            "UDP"
+          ],
+          "guestExternalNetwork": true,
+          "denyPrecedence": true,
+          "nodeTraffic": true,
+          "dnsIPRestrictions": true,
+          "blockedPorts": true,
+          "blockedFQDNs": false,
+          "authenticatedIngress": true,
+          "disabledIngress": true,
+          "mutualTLS": false,
+          "kubernetesAccess": false,
+          "entraID": false,
+          "skillsStorage": false,
+          "enforcementObservation": false,
+          "restrictiveFailure": false
+        },
+        "Available": false
+      },
+      "platform": {
+        "adapter": {
+          "name": "cilium",
+          "revision": "cilium-1.20.5-site-a",
+          "qualified": false,
+          "available": true
+        },
+        "topology": {
+          "revision": "topology-site-a-rev-1",
+          "managedPeersComplete": true,
+          "dnsResolverIPs": [
+            "10.84.0.10"
+          ],
+          "dns": [
+            {
+              "name": "kube-dns",
+              "namespace": "kube-system",
+              "uid": "example-kube-dns-svc-uid",
+              "ips": [
+                "10.84.0.10"
+              ],
+              "podSelector": {
+                "k8s-app": "kube-dns"
+              }
+            }
+          ],
+          "gateway": [
+            {
+              "peer": {
+                "name": "cetirun-ai-gateway",
+                "namespace": "cetirun",
+                "uid": "example-ai-gateway-svc-uid",
+                "ips": [
+                  "10.84.0.50"
+                ],
+                "podSelector": {
+                  "sandbox.cetirun.microsoft.com/peer": "ai-gateway"
+                }
+              },
+              "ports": [
+                {
+                  "port": 4000,
+                  "protocol": "TCP"
+                }
+              ]
+            }
+          ],
+          "ingress": [
+            {
+              "peer": {
+                "name": "aks-istio-ingressgateway-external",
+                "namespace": "aks-istio-ingress",
+                "uid": "example-istio-ingress-gw-uid",
+                "podSelector": {
+                  "istio": "aks-istio-ingressgateway-external"
+                }
+              },
+              "ports": [
+                {
+                  "port": 8080,
+                  "protocol": "TCP"
+                }
+              ],
+              "trustedProxyCIDRs": [
+                "10.83.0.0/24"
+              ]
+            }
+          ],
+          "podCIDRs": [
+            "10.83.0.0/16"
+          ],
+          "serviceCIDRs": [
+            "10.84.0.0/16"
+          ],
+          "nodeCIDRs": [
+            "10.81.0.0/16",
+            "10.82.1.0/24"
+          ],
+          "managementCIDRs": [
+            "10.90.1.0/24"
+          ],
+          "metadataCIDRs": [
+            "169.254.169.254/32",
+            "10.91.1.0/24"
+          ]
+        }
+      },
+      "allowedHomeStorageClasses": [
+        "flex-nfs-site-a"
+      ],
+      "allowedTeams": [
+        "team-site-a"
+      ]
+    },
+    "flex-site-b": {
+      "type": "container",
+      "registration": {
+        "Capabilities": {
+          "profile": "native-single-start",
+          "runtimeClassName": "flex-site-b",
+          "revision": "flex-site-b-rev-1",
+          "hostResourceLimits": true,
+          "perContainerResourceLimits": true,
+          "requirePerContainerResourceLimits": true,
+          "readOnlyRootFilesystem": true,
+          "homeAccessModes": [
+            "ReadWriteOnce"
+          ],
+          "ipFamilies": [
+            "IPv4"
+          ],
+          "protocols": [
+            "TCP",
+            "UDP"
+          ],
+          "guestExternalNetwork": true,
+          "denyPrecedence": true,
+          "nodeTraffic": true,
+          "dnsIPRestrictions": true,
+          "blockedPorts": true,
+          "blockedFQDNs": false,
+          "authenticatedIngress": true,
+          "disabledIngress": true,
+          "mutualTLS": false,
+          "kubernetesAccess": false,
+          "entraID": false,
+          "skillsStorage": false,
+          "enforcementObservation": false,
+          "restrictiveFailure": false
+        },
+        "Available": false
+      },
+      "platform": {
+        "adapter": {
+          "name": "cilium",
+          "revision": "cilium-1.20.5-site-b",
+          "qualified": false,
+          "available": true
+        },
+        "topology": {
+          "revision": "topology-site-b-rev-1",
+          "managedPeersComplete": true,
+          "dnsResolverIPs": [
+            "10.84.0.10"
+          ],
+          "dns": [
+            {
+              "name": "kube-dns",
+              "namespace": "kube-system",
+              "uid": "example-kube-dns-svc-uid",
+              "ips": [
+                "10.84.0.10"
+              ],
+              "podSelector": {
+                "k8s-app": "kube-dns"
+              }
+            }
+          ],
+          "gateway": [
+            {
+              "peer": {
+                "name": "cetirun-ai-gateway",
+                "namespace": "cetirun",
+                "uid": "example-ai-gateway-svc-uid",
+                "ips": [
+                  "10.84.0.50"
+                ],
+                "podSelector": {
+                  "sandbox.cetirun.microsoft.com/peer": "ai-gateway"
+                }
+              },
+              "ports": [
+                {
+                  "port": 4000,
+                  "protocol": "TCP"
+                }
+              ]
+            }
+          ],
+          "ingress": [
+            {
+              "peer": {
+                "name": "aks-istio-ingressgateway-external",
+                "namespace": "aks-istio-ingress",
+                "uid": "example-istio-ingress-gw-uid",
+                "podSelector": {
+                  "istio": "aks-istio-ingressgateway-external"
+                }
+              },
+              "ports": [
+                {
+                  "port": 8080,
+                  "protocol": "TCP"
+                }
+              ],
+              "trustedProxyCIDRs": [
+                "10.83.0.0/24"
+              ]
+            }
+          ],
+          "podCIDRs": [
+            "10.83.0.0/16"
+          ],
+          "serviceCIDRs": [
+            "10.84.0.0/16"
+          ],
+          "nodeCIDRs": [
+            "10.81.0.0/16",
+            "10.82.2.0/24"
+          ],
+          "managementCIDRs": [
+            "10.90.2.0/24"
+          ],
+          "metadataCIDRs": [
+            "169.254.169.254/32",
+            "10.91.2.0/24"
+          ]
+        }
+      },
+      "allowedHomeStorageClasses": [
+        "flex-nfs-site-b"
+      ],
+      "allowedTeams": [
+        "team-site-b"
+      ]
+    }
+  },
+  "runtimeClasses": {
+    "flex-site-a": {
+      "UID": "example-rc-flex-site-a-uid",
+      "Handler": "runc"
+    },
+    "flex-site-b": {
+      "UID": "example-rc-flex-site-b-uid",
+      "Handler": "runc"
+    }
+  },
+  "storageClasses": {
+    "flex-nfs-site-a": {
+      "UID": "example-sc-flex-nfs-site-a-uid",
+      "Provisioner": "nfs.csi.k8s.io"
+    },
+    "flex-nfs-site-b": {
+      "UID": "example-sc-flex-nfs-site-b-uid",
+      "Provisioner": "nfs.csi.k8s.io"
+    }
+  }
+}

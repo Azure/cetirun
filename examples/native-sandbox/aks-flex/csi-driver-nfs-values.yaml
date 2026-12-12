@@ -1,0 +1,28 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Pinned reference Helm values for csi-driver-nfs v4.11.0 on AKS Flex Node clusters.
+#
+# Security boundary:
+# - csi-nfs-controller stays on trusted AKS system nodes (never tolerate the Flex
+#   pool taint) because it holds cluster-wide PV/PVC RBAC.
+# - Each pool's NFSv4.1/4.2 server export must restrict IP access to ONLY that
+#   pool's Flex node IPs plus the AKS csi-nfs-controller source IPs.
+
+controller:
+  replicas: 2
+  # Keep csi-nfs-controller on the AKS system pool (tolerate CriticalAddonsOnly;
+  # never add Flex taint tolerations here).
+  tolerations:
+    - key: CriticalAddonsOnly
+      operator: Exists
+  nodeSelector:
+    kubernetes.io/os: linux
+    kubernetes.azure.com/mode: system
+
+node:
+  # Allow csi-nfs-node DaemonSet Pods onto tainted Flex worker pools.
+  tolerations:
+    - key: cetirun.microsoft.com/flex
+      operator: Exists
+      effect: NoSchedule
