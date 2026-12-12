@@ -11,8 +11,6 @@ a commitment to release dates. For the features that CetiRun has, read the
 
 - **More execution targets:** self-managed Kubernetes with KVM or Firecracker,
   in addition to AKS.
-- **Usage reports:** model spend and use for each Agent, user, and Team in the
-  Portal.
 - **Shared agent pools:** an Agent mode with many interchangeable replicas for
   headless, queue-driven work. The replicas use throwaway home storage instead
   of a private volume and have no inbound route. They share one AI Gateway key

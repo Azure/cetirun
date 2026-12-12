@@ -1,6 +1,6 @@
 ---
 title: "Tour the portal"
-description: "Find the parts of the CetiRun portal: the header, the Agent list, the Agent sidebar, and the Overview and Status tabs."
+description: "Find the parts of the CetiRun portal: the header, the Agent list, the Agent sidebar, the Overview and Status tabs, and the Usage page."
 weight: 5
 ---
 
@@ -14,8 +14,9 @@ The header shows on every page of the portal.
 | Item | What it does | When it shows |
 | --- | --- | --- |
 | **CetiRun Portal** | Opens **My Agents**. | Always. |
-| **Agents** | Opens **My Agents**. | Only when **Connections** or **Admin** shows. |
+| **Agents** | Opens **My Agents**. | Only when **Connections**, **Usage**, or **Admin** shows. |
 | **Connections** | Lists the personal accounts that you connected, and the Agents that use them. Refer to [Agent Connections and Identity](../agent-identity/#manage-identities-and-connections). | Only when the deployment allows connected services. |
+| **Usage** | Shows the model use and the spend of your Agents. Refer to [Usage page](#usage-page). | Only when the Portal reads the usage report. |
 | **Admin** | Opens the administration pages. | Only for Portal administrators. |
 | **Local history** | Opens the Chat conversations that this browser keeps. Refer to [Chat with a Custom Agent](../custom-chat/#where-history-lives). | Only when the deployment allows Portal Chat. |
 | **Theme** | Selects **System**, **Light**, or **Dark**. The three buttons show a screen, a sun, and a moon. | Always. |
@@ -76,7 +77,8 @@ instructions. Automatic sign-in requires the Webapp on the Portal address.
 
 The **Overview** tab of an Agent shows these items, from top to bottom:
 
-- The display name and the phase.
+- The display name and the phase. When the spend of the Agent reaches its
+  budget, **Budget reached** shows next to the phase.
 - A governance message, if the platform holds the Agent. The message gives a
   next step.
 - The lifecycle buttons: **Upgrade to Latest**, **Edit Agent**,
@@ -86,6 +88,11 @@ The **Overview** tab of an Agent shows these items, from top to bottom:
   request limits of the Agent Policy, and the GitHub Copilot sign-in. Refer to
   [Choose a model](../models/#select-and-switch-models). This section does not
   show while the Agent is suspended.
+- **Usage**: the budget and the spend of the Agent in the current month. If
+  the AI Gateway refuses the key of the Agent, this section shows the reason.
+  With the usage report, it also shows the last 30 days, by model and by day.
+  Refer to [Read the spend](../../operations/budgets/#read-the-spend). This
+  section also shows while the Agent is suspended.
 - **Team skills**: the skills that your Team selected for the Agent. Refer to
   [Use skills](../skills/#team-skills).
 - **Identities**: the accounts and the Azure identity that the Agent uses for
@@ -121,8 +128,31 @@ The **Status** tab shows the progress and the health of the Agent.
 Use the **Status** tab when the Agent does not become **Ready**. Refer to
 [Troubleshoot your Agent](../troubleshooting/).
 
+## Usage page
+
+The **Usage** page shows the model use and the spend of your Agents, also of
+deleted Agents. It shows only when the Portal reads the usage report.
+
+- **Period** selects this month, last month, the last 90 days, or custom dates
+  in UTC.
+- **Group by** shows one row for each Agent, model, or day. To see the parts of
+  a row, select its name: the models of an Agent, or the days of a model.
+- Each selection adds a filter above the table. To remove a filter, select it.
+  The back button of the browser also returns to the previous view.
+- The totals and each row show the answered requests, the failed attempts, the
+  tokens, and the spend in US dollars.
+- The calls of your GitHub Copilot routes have a row of their own for each
+  model, marked **GitHub Copilot**.
+- A day that the collection did not cover completely is marked
+  **May be incomplete**.
+
+Portal administrators see the usage of the cluster in **Admin → Usage**. Refer
+to [Read the spend](../../operations/budgets/#read-the-spend).
+
 Sources: [header]({{< repo "app/cetirun-portal/web/src/components/Header.tsx" >}}),
 [Agent list]({{< repo "app/cetirun-portal/web/src/pages/InstanceListPage.tsx" >}}),
 [Agent page]({{< repo "app/cetirun-portal/web/src/pages/WorkspacePage.tsx" >}}),
 [Overview tab]({{< repo "app/cetirun-portal/web/src/components/OverviewSection.tsx" >}}),
-and [Status tab]({{< repo "app/cetirun-portal/web/src/components/StatusTab.tsx" >}}).
+[Usage section]({{< repo "app/cetirun-portal/web/src/components/UsageBlock.tsx" >}}),
+[Status tab]({{< repo "app/cetirun-portal/web/src/components/StatusTab.tsx" >}}),
+and [Usage page]({{< repo "app/cetirun-portal/web/src/components/UsageReport.tsx" >}}).
