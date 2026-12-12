@@ -183,6 +183,12 @@ Do not remove the `azure_ai/` prefix from the base model. LiteLLM has no price
 for the name without the prefix. With the default `blockUnpricedModels: true`,
 the Operator does not offer an unpriced model, and then `auto` does not work.
 
+For a Microsoft-Decision-1.1 deployment, use `model_info.base_model:
+azure_ai/Microsoft-Decision-1.1` and set `model_info.max_input_tokens` to its
+positive integer input limit. Set both `litellm_params.input_cost_per_token`
+and `litellm_params.output_cost_per_token` to finite, nonnegative USD/token
+rates. Prices in `model_info` do not configure the Gateway's deployment price.
+
 Put all four tiers and the real provider deployments in the environment file.
 The router's price fields are necessary guard metadata, not an average of route
 prices. Use the highest real tier rates. Billing stays on the selected backend
