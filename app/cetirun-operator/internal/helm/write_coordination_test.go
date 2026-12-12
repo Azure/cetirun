@@ -71,6 +71,15 @@ func (s *revisionSecret) Get(_ context.Context, name string, _ metav1.GetOptions
 		Data: map[string][]byte{"release": encodedRelease(s.rel)}}, nil
 }
 
+// List presents the one revision as the whole history of its release.
+func (s *revisionSecret) List(ctx context.Context, _ metav1.ListOptions) (*corev1.SecretList, error) {
+	secret, err := s.Get(ctx, fmt.Sprintf("%s.%s.v%d", storage.HelmStorageType, s.rel.Name, s.rel.Version), metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return &corev1.SecretList{Items: []corev1.Secret{*secret}}, nil
+}
+
 func (s *revisionSecret) Update(_ context.Context, secret *corev1.Secret, _ metav1.UpdateOptions) (*corev1.Secret, error) {
 	if secret.ResourceVersion != strconv.Itoa(s.version) {
 		return nil, apierrors.NewConflict(corev1.Resource("secrets"), secret.Name, errors.New("stale resource version"))

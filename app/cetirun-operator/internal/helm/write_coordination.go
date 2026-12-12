@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/jsonmergepatch"
@@ -241,11 +242,12 @@ func settlerOf(rel *release.Release) (WriterIdentity, bool) {
 // was read. Another Operator Pod that also settles the release, for example
 // while leader election is off, fails to claim it, or finds this Pod settling
 // it while that Pod runs, so only one of them plans the upgrade and changes
-// objects.
+// objects. The claim holds only while its revision is the latest of the
+// release.
 func (c *Client) claimSettlement(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
 	if settler, ok := settlerOf(rel); ok {
 		if settler == c.writer {
-			return nil
+			return c.claimedLatest(ctx, cfg, namespace, rel)
 		}
 		if !c.podGone(ctx, settler) {
 			return fmt.Errorf("the Operator Pod %s/%s settles the Helm revision %d", settler.Namespace, settler.Name, rel.Version)
@@ -281,7 +283,37 @@ func (c *Client) claimSettlement(ctx context.Context, cfg *action.Configuration,
 		rel.Labels = make(map[string]string)
 	}
 	maps.Copy(rel.Labels, claim)
-	return nil
+	return c.claimedLatest(ctx, cfg, namespace, rel)
+}
+
+// claimedLatest checks, once this Pod holds the claim of the settlement of a
+// revision, that the revision is still the latest of its release, before a
+// settlement or a handoff relies on the claim. The Operator Pod that settled a
+// failed revision can have written a newer revision after this Pod read the
+// history, and then ended, so that this Pod took its claim over: the newer
+// revision leaves the Secret of the failed one as it was. A settlement from the
+// failed revision would then undo the newer one, for example the image of its
+// Copilot proxy, before Helm refused the stale upgrade. This Pod gives such a
+// claim up, and the next write decides again.
+func (c *Client) claimedLatest(ctx context.Context, cfg *action.Configuration, namespace string, rel *release.Release) error {
+	secrets, err := c.releaseSecrets(cfg, namespace)
+	if err == nil {
+		var list *corev1.SecretList
+		list, err = secrets.List(ctx, metav1.ListOptions{LabelSelector: labels.Set{"owner": "helm", "name": rel.Name}.String()})
+		if err == nil {
+			latest := 0
+			for _, secret := range list.Items {
+				if version, err := strconv.Atoi(secret.Labels["version"]); err == nil && version > latest {
+					latest = version
+				}
+			}
+			if latest == rel.Version {
+				return nil
+			}
+			err = fmt.Errorf("the Helm revision %d is no longer the latest revision of its release", rel.Version)
+		}
+	}
+	return errors.Join(err, c.releaseSettlement(ctx, cfg, namespace, rel))
 }
 
 // releaseSettlement gives up the claim of this Pod on a revision, so that a
