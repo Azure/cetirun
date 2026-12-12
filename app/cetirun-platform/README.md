@@ -618,8 +618,9 @@ The helper examines key names, not values.
 `monitor.model` optionally names the model of the scheduled runs, for example a
 fixed model that the CetiAdmin key may use. Without it, the runs use
 `model.default`, or a model that the owner chose for the job in CetiAdmin; with
-the `auto` router, the long monitor prompt goes to its most expensive tier. A monitor run reads about one million input tokens, also
-when nothing changed, so choose the schedule and `initialMonthlyBudgetUSD`
+the `auto` router, the long monitor prompt goes to its most expensive tier. A complete monitor run reads about one million
+input tokens. A run whose change check finds the checked state unchanged since two complete runs agreed on it ends
+after that check, but at least one run a day is complete, so choose the schedule and `initialMonthlyBudgetUSD`
 together. Refer to
 [Model use and budget](../../site/content/en/docs/operations/cetiadmin.md#model-use-and-budget).
 

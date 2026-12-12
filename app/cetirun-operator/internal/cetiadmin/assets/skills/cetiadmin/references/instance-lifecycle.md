@@ -242,6 +242,10 @@ A model that `model` set earlier is removed. The helper records each model that
 it sets, with the job's ID, in `cron-models.json` of its state directory, so an
 edit of the job's prompt does not keep such a model.
 
+The monitor task's change check, `scripts/monitor_digest.py`, keeps
+`monitor-digest.json` and `monitor-digest-pending.json` in the same directory.
+`cron_sync.py` does not read them, and you do not edit them.
+
 The runtime must stop startup on a nonzero exit. On success it must export the
 returned validated `timezone` as `HERMES_TIMEZONE` before starting the scheduler.
 A child CLI cannot modify its parent's environment. Do not rewrite system
