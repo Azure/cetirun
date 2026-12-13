@@ -6320,6 +6320,47 @@ def generate_registration_draft(
     if not isinstance(raw_rc_pins, dict) or not isinstance(raw_sc_pins, dict):
         raise FlexCiliumError("pins-require-runtimeClasses-and-storageClasses")
 
+    # Reject conflicting kataPoolPresent values across reports for one draft (e.g. pool A verified
+    # before a Kata pool was added and pool B verified afterward on the same cluster) and identify
+    # the pool(s) that require fresh governance evidence.
+    report_kata_flags = {item["kataPoolPresent"] for item in validated_reports}
+    if len(report_kata_flags) > 1:
+        stale_targets = set()
+        for item in validated_reports:
+            if item["kataPoolPresent"] is not False:
+                continue
+            t = item["testedTarget"]
+            matched_pool_names = []
+            for pool_name, pool_spec in sorted(raw_pools.items()):
+                if not isinstance(pool_spec, dict):
+                    continue
+                if pool_spec.get("runtimeClassName") != t["runtimeClassName"]:
+                    continue
+                allowed_scs = pool_spec.get("allowedHomeStorageClasses")
+                if not isinstance(allowed_scs, list) or len(allowed_scs) == 0 or t["storageClassName"] in allowed_scs:
+                    matched_pool_names.append(pool_name)
+            if matched_pool_names:
+                stale_targets.update(matched_pool_names)
+            else:
+                stale_targets.add(f"{t['runtimeClassName']}/{t['storageClassName']}")
+        raise FlexCiliumError(
+            "governance-reports-kata-pool-conflict:fresh-evidence-required:"
+            + ",".join(sorted(stale_targets))
+        )
+
+    # Reject conflicting comparison Kata RuntimeClass UID/handler for the same class name across reports.
+    seen_kata_rc_identities = {}
+    for item in validated_reports:
+        if not item["kataPoolPresent"]:
+            continue
+        t = item["testedTarget"]
+        k_name = t["kataRuntimeClassName"]
+        k_id = (t["kataRuntimeClassUID"], t["kataRuntimeHandler"])
+        prev = seen_kata_rc_identities.get(k_name)
+        if prev is not None and prev != k_id:
+            raise FlexCiliumError(f"governance-reports-kata-runtimeclass-conflict:{k_name}")
+        seen_kata_rc_identities[k_name] = k_id
+
     # Index validated reports by exact (runtimeClassName, runtimeClassUID, runtimeHandler,
     # storageClassName, storageClassUID, storageProvisioner) tuple.
     reports_by_identity = {}

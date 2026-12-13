@@ -5130,6 +5130,143 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             err_doc = json.loads(stdout_buf.getvalue())
             self.assertEqual(err_doc["error"], "non-kata-runtimeclass-pin-handler:kata-vm-isolation-v2")
 
+    def test_multi_report_draft_rejects_conflicting_kata_pool_present_and_identifies_stale_pools(self):
+        def _make_report(rc, rc_uid, sc, sc_uid, *, kata_present, kata_rc_uid="live-rc-kata-1001"):
+            ev = passing_governance_evidence(
+                kata_pool_present=kata_present,
+                kata_runtime_class="kata-vm-isolation",
+                kata_runtime_class_uid=kata_rc_uid,
+                kata_runtime_handler="kata",
+                runtime_class=rc,
+                runtime_class_uid=rc_uid,
+                storage_class=sc,
+                storage_class_uid=sc_uid,
+            )
+            return flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class=rc,
+                runtime_handler="runc",
+                storage_class=sc,
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=kata_present,
+                evidence=ev,
+            )
+
+        base_pool_spec = sample_topology_input()["pools"]["flex-site-a"]
+        topo_two = {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "registrations": {},
+            "platforms": {},
+            "pools": {
+                "pool-east": {
+                    **copy.deepcopy(base_pool_spec),
+                    "runtimeClassName": "flex-site-a",
+                    "allowedHomeStorageClasses": ["flex-nfs-site-a"],
+                },
+                "pool-west": {
+                    **copy.deepcopy(base_pool_spec),
+                    "runtimeClassName": "flex-site-b",
+                    "allowedHomeStorageClasses": ["flex-nfs-site-b"],
+                },
+            },
+        }
+        pins_two = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-a-uid", "Handler": "runc"},
+                "flex-site-b": {"UID": "live-rc-b-uid", "Handler": "runc"},
+            },
+            "storageClasses": {
+                "flex-nfs-site-a": {"UID": "live-sc-a-uid", "Provisioner": "nfs.csi.k8s.io"},
+                "flex-nfs-site-b": {"UID": "live-sc-b-uid", "Provisioner": "nfs.csi.k8s.io"},
+            },
+        }
+
+        rep_a_before_kata = _make_report(
+            "flex-site-a", "live-rc-a-uid", "flex-nfs-site-a", "live-sc-a-uid", kata_present=False
+        )
+        rep_b_after_kata = _make_report(
+            "flex-site-b", "live-rc-b-uid", "flex-nfs-site-b", "live-sc-b-uid", kata_present=True
+        )
+
+        # 1. Pool A verified before Kata was added + Pool B verified afterward -> rejected regardless of order,
+        #    identifying pool-east as needing fresh evidence.
+        for pair in ([rep_a_before_kata, rep_b_after_kata], [rep_b_after_kata, rep_a_before_kata]):
+            with self.assertRaisesRegex(
+                flex.FlexCiliumError,
+                r"^governance-reports-kata-pool-conflict:fresh-evidence-required:pool-east$",
+            ):
+                flex.generate_registration_draft(pair, topo_two, pins_two)
+
+        # 2. Multiple stale pools without Kata are all identified in deterministic sorted order.
+        topo_three = copy.deepcopy(topo_two)
+        topo_three["pools"]["pool-north"] = {
+            **copy.deepcopy(base_pool_spec),
+            "runtimeClassName": "flex-site-c",
+            "allowedHomeStorageClasses": ["flex-nfs-site-c"],
+        }
+        pins_three = copy.deepcopy(pins_two)
+        pins_three["runtimeClasses"]["flex-site-c"] = {"UID": "live-rc-c-uid", "Handler": "runc"}
+        pins_three["storageClasses"]["flex-nfs-site-c"] = {"UID": "live-sc-c-uid", "Provisioner": "nfs.csi.k8s.io"}
+        rep_c_before_kata = _make_report(
+            "flex-site-c", "live-rc-c-uid", "flex-nfs-site-c", "live-sc-c-uid", kata_present=False
+        )
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^governance-reports-kata-pool-conflict:fresh-evidence-required:pool-east,pool-north$",
+        ):
+            flex.generate_registration_draft(
+                [rep_c_before_kata, rep_b_after_kata, rep_a_before_kata], topo_three, pins_three
+            )
+
+        # 3. Single pool with two StorageClasses verified across a Kata-pool addition is also rejected.
+        topo_dual_sc = copy.deepcopy(sample_topology_input())
+        topo_dual_sc["pools"]["flex-site-a"]["allowedHomeStorageClasses"] = ["flex-nfs-site-a", "flex-nfs-site-a2"]
+        pins_dual_sc = {
+            "runtimeClasses": {"flex-site-a": {"UID": "live-rc-a-uid", "Handler": "runc"}},
+            "storageClasses": {
+                "flex-nfs-site-a": {"UID": "live-sc-a-uid", "Provisioner": "nfs.csi.k8s.io"},
+                "flex-nfs-site-a2": {"UID": "live-sc-a2-uid", "Provisioner": "nfs.csi.k8s.io"},
+            },
+        }
+        rep_a2_after_kata = _make_report(
+            "flex-site-a", "live-rc-a-uid", "flex-nfs-site-a2", "live-sc-a2-uid", kata_present=True
+        )
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^governance-reports-kata-pool-conflict:fresh-evidence-required:flex-site-a$",
+        ):
+            flex.generate_registration_draft([rep_a_before_kata, rep_a2_after_kata], topo_dual_sc, pins_dual_sc)
+
+        # 4. Two kataPoolPresent=True reports disagreeing on comparison Kata RuntimeClass UID are rejected.
+        rep_a_stale_kata_uid = _make_report(
+            "flex-site-a",
+            "live-rc-a-uid",
+            "flex-nfs-site-a",
+            "live-sc-a-uid",
+            kata_present=True,
+            kata_rc_uid="live-rc-kata-old-uid",
+        )
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^governance-reports-kata-runtimeclass-conflict:kata-vm-isolation$",
+        ):
+            flex.generate_registration_draft([rep_a_stale_kata_uid, rep_b_after_kata], topo_two, pins_two)
+
+        # 5. Once pool-east is reverified with Kata (or both are consistently Kata-less), draft succeeds.
+        rep_a_after_kata = _make_report(
+            "flex-site-a", "live-rc-a-uid", "flex-nfs-site-a", "live-sc-a-uid", kata_present=True
+        )
+        draft_both_kata = flex.generate_registration_draft([rep_a_after_kata, rep_b_after_kata], topo_two, pins_two)
+        self.assertEqual(sorted(draft_both_kata["pools"]), ["pool-east", "pool-west"])
+
+        rep_b_before_kata = _make_report(
+            "flex-site-b", "live-rc-b-uid", "flex-nfs-site-b", "live-sc-b-uid", kata_present=False
+        )
+        draft_both_kataless = flex.generate_registration_draft(
+            [rep_a_before_kata, rep_b_before_kata], topo_two, pins_two
+        )
+        self.assertEqual(sorted(draft_both_kataless["pools"]), ["pool-east", "pool-west"])
+
 
 if __name__ == "__main__":
     unittest.main()
