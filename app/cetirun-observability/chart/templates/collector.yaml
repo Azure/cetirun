@@ -110,11 +110,18 @@ spec:
             # The node's name: it selects the Pods of this node and replaces
             # $(HOSTNAME) in the configuration.
             - --hostname=$(NODE_NAME)
+            # The node's IP address: it replaces $(HOSTIP), the address of the
+            # node's kubelet.
+            - --host-ip=$(HOST_IP)
           env:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             # The ingestor's certificate is checked against the chart's CA only.
             - name: SSL_CERT_FILE
               value: /etc/cetirun-adx-mon/ca/ca.crt
