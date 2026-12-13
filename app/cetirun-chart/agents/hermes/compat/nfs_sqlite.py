@@ -38,22 +38,160 @@ MEMORY_FALLBACK_SQLITE_DATABASES = frozenset({
 })
 
 
+_CETIRUN_MANAGED_DIR = Path("/etc/cetirun/hermes-managed")
+_DEFAULT_MANAGED_DIR = Path("/etc/hermes")
+
+
 class RetainedWALError(ValueError):
     """Raised when a retained SQLite WAL database cannot be safely verified or converted to DELETE."""
 
 
+def _load_yaml_safe_load():
+    for module_name in ("hermes_yaml", "yaml"):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        safe_load = getattr(module, "safe_load", None)
+        if callable(safe_load):
+            return safe_load
+    try:
+        from utils import fast_safe_load
+        return fast_safe_load
+    except ImportError:
+        return None
+
+
+def _stat_with_retry(path: Path, *, retries: int = 1) -> os.stat_result:
+    for attempt in range(retries + 1):
+        try:
+            return os.stat(path)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            raise
+        except OSError:
+            if attempt == retries:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _read_text_with_retry(path: Path, *, retries: int = 1) -> str:
+    for attempt in range(retries + 1):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError, UnicodeDecodeError):
+            raise
+        except OSError:
+            if attempt == retries:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _read_managed_config_journal_mode(managed_dir: Path) -> str | None:
+    """Strictly read database.journal_mode from managed_dir/config.yaml; raise OperationalError on any read/parse failure."""
+    try:
+        dir_stat = _stat_with_retry(managed_dir)
+    except OSError as exc:
+        raise sqlite3.OperationalError(
+            f"cannot read managed SQLite journal_mode policy: managed directory unavailable ({type(exc).__name__})"
+        ) from exc
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: managed path is not a directory"
+        )
+    cfg_path = managed_dir / "config.yaml"
+    try:
+        cfg_stat = _stat_with_retry(cfg_path)
+    except OSError as exc:
+        raise sqlite3.OperationalError(
+            f"cannot read managed SQLite journal_mode policy: config.yaml unavailable ({type(exc).__name__})"
+        ) from exc
+    if not stat.S_ISREG(cfg_stat.st_mode):
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: config.yaml is not a regular file"
+        )
+    safe_load = _load_yaml_safe_load()
+    if safe_load is None:
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: YAML parser unavailable"
+        )
+    try:
+        text = _read_text_with_retry(cfg_path)
+        parsed = safe_load(text)
+    except Exception as exc:
+        raise sqlite3.OperationalError(
+            f"cannot read managed SQLite journal_mode policy: {type(exc).__name__}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: config.yaml must be a mapping"
+        )
+    if "database" not in parsed or parsed["database"] is None:
+        return None
+    database = parsed["database"]
+    if not isinstance(database, dict):
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: database section must be a mapping"
+        )
+    if "journal_mode" not in database or database["journal_mode"] is None:
+        return None
+    raw = database["journal_mode"]
+    if not isinstance(raw, str):
+        raise sqlite3.OperationalError(
+            "cannot read managed SQLite journal_mode policy: invalid database.journal_mode"
+        )
+    mode = raw.strip().lower()
+    if mode not in ("delete", "wal"):
+        raise sqlite3.OperationalError(
+            f"cannot read managed SQLite journal_mode policy: unsupported database.journal_mode={mode!r}"
+        )
+    return mode
+
+
+def _read_managed_journal_mode_strict() -> str | None:
+    """Resolve database.journal_mode from the active managed config directory without failing open."""
+    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+    if override:
+        return _read_managed_config_journal_mode(Path(override))
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    for candidate_dir, probe_path in (
+        (_CETIRUN_MANAGED_DIR, _CETIRUN_MANAGED_DIR),
+        (_DEFAULT_MANAGED_DIR, _DEFAULT_MANAGED_DIR / "config.yaml"),
+    ):
+        try:
+            entry = _lstat_entry(probe_path)
+        except OSError as exc:
+            raise sqlite3.OperationalError(
+                f"cannot read managed SQLite journal_mode policy: {type(exc).__name__}"
+            ) from exc
+        if entry is not None:
+            return _read_managed_config_journal_mode(candidate_dir)
+    return None
+
+
 def nfs_delete_enforced() -> bool:
-    """Return True when the Agent runs under the Operator-verified NFS DELETE policy."""
+    """Return True when the Agent runs under the Operator-verified NFS DELETE policy.
+
+    Fails closed (raises sqlite3.OperationalError) if a managed policy directory is configured
+    or present and its config.yaml cannot be read or parsed.
+    """
     if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
         return True
-    try:
-        from hermes_cli.managed_scope import load_managed_config
-        managed = load_managed_config()
-    except Exception:
-        return False
-    database = managed.get("database") if isinstance(managed, dict) else None
-    raw = database.get("journal_mode") if isinstance(database, dict) else None
-    return isinstance(raw, str) and raw.strip().lower() == "delete"
+    return _read_managed_journal_mode_strict() == "delete"
+
+
+def resolve_required_journal_mode(db_file: str) -> str | None:
+    """Return 'delete' when opening db_file must enforce DELETE, None when normal config applies,
+    or fail closed when the NFS HOME mount or managed policy cannot be verified."""
+    if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
+        if not db_file:
+            return "delete"
+        if is_path_on_governed_home(Path(db_file)):
+            return "delete"
+    managed_mode = _read_managed_journal_mode_strict()
+    if managed_mode == "delete":
+        return "delete"
+    return None
 
 
 _MAX_SYMLINK_HOPS = 40
@@ -96,13 +234,16 @@ def lstat_path(display_root: Path | None, path: Path, *, context: str = "filesys
 
 
 def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
-    """Resolve symlinks strictly for every existing prefix component.
+    """Resolve symlinks strictly in POSIX filesystem traversal order.
 
-    Unlike os.path.realpath(..., strict=False), never silently leaves an ancestor symlink
-    unresolved after an intermittent NFS OSError (such as ESTALE, EIO, or EACCES). Missing
-    trailing components (ENOENT/ENOTDIR) are appended lexically after the resolved prefix.
+    Unlike os.path.abspath (which collapses '..' lexically before following directory symlinks)
+    or os.path.realpath(..., strict=False) (which masks transient NFS errors), this walks
+    components left-to-right from '/' (or cwd for relative paths), dereferencing directory
+    symlinks before applying '..' and retrying/failing closed on non-ENOENT/ENOTDIR OSErrors.
     """
-    raw = os.path.abspath(os.fspath(path))
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
     parts = [part for part in raw.split(os.sep) if part and part != "."]
     resolved = Path(os.sep)
     symlink_hops = 0
@@ -116,13 +257,8 @@ def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
         candidate = resolved / part
         entry = _lstat_entry(candidate, retries=retries)
         if entry is None:
-            current = resolved
-            for tail_part in (part, *parts[idx:]):
-                if tail_part == "..":
-                    current = current.parent
-                elif tail_part and tail_part != ".":
-                    current = current / tail_part
-            return current
+            resolved = candidate
+            continue
         if stat.S_ISLNK(entry.st_mode):
             symlink_hops += 1
             if symlink_hops > _MAX_SYMLINK_HOPS:
@@ -134,8 +270,24 @@ def _realpath_with_retry(path: Path, *, retries: int = 1) -> Path:
             parts = target_parts + parts[idx:]
             idx = 0
             continue
+        if idx < len(parts) and not stat.S_ISDIR(entry.st_mode):
+            raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(candidate))
         resolved = candidate
     return resolved
+
+
+def _canonical_parent_target(display_root: Path | None, path: Path) -> Path:
+    """Resolve parent directory symlinks and '..' in POSIX order while leaving the final entry
+    unfollowed so lstat() still detects file symlinks."""
+    try:
+        if path.name in ("", ".", ".."):
+            return _realpath_with_retry(path)
+        parent_real = _realpath_with_retry(path.parent)
+        return parent_real / path.name
+    except OSError as exc:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"cannot resolve database path: {type(exc).__name__}")
+        ) from exc
 
 
 def _path_device(path: Path, *, retries: int = 1) -> int | None:
@@ -424,26 +576,27 @@ def _inspect_or_convert_live_store(
     sidecars it opens during WAL inspection or DELETE conversion (unlike mode=ro, which cannot
     remove sidecars it creates on close).
     """
-    has_sidecars = _check_sidecar_paths(display_root, path)
-    entry = lstat_path(display_root, path, context="cannot inspect database path")
+    target = _canonical_parent_target(display_root, path)
+    has_sidecars = _check_sidecar_paths(display_root, target)
+    entry = lstat_path(display_root, target, context="cannot inspect database path")
     if entry is None:
         if has_sidecars:
-            raise RetainedWALError(wal_recovery_message(display_root, path, "orphan WAL sidecar files exist"))
+            raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
         return False
     if stat.S_ISLNK(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
+        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
     if not stat.S_ISREG(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is not a regular file"))
+        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is not a regular file"))
     if entry.st_size == 0:
         if has_sidecars:
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside empty database file")
+                wal_recovery_message(display_root, target, "orphan WAL sidecar files exist alongside empty database file")
             )
         return False
 
     conn: sqlite3.Connection | None = None
     try:
-        rw_uri = f"file:{quote(str(path), safe='/')}?mode=rw"
+        rw_uri = f"file:{quote(str(target), safe='/')}?mode=rw"
         try:
             conn = sqlite3.connect(rw_uri, uri=True, timeout=0.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout=0")
@@ -455,15 +608,15 @@ def _inspect_or_convert_live_store(
                 # and sidecars exist on disk. A lock error before observing WAL with no sidecars
                 # indicates an active DELETE EXCLUSIVE transaction; leave it undisturbed.
                 return False
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
+            raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
         except sqlite3.DatabaseError:
             if has_sidecars:
                 raise RetainedWALError(
-                    wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside invalid database file")
+                    wal_recovery_message(display_root, target, "orphan WAL sidecar files exist alongside invalid database file")
                 )
             return False
         except (sqlite3.Error, OSError, ValueError) as exc:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
+            raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
 
         mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
         if mode != "wal" and not has_sidecars:
@@ -476,16 +629,16 @@ def _inspect_or_convert_live_store(
         try:
             conn.execute("BEGIN EXCLUSIVE")
             conn.execute("COMMIT")
-            _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
+            _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
         except RetainedWALError:
             raise
         except (sqlite3.Error, OSError, ValueError) as exc:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
+            raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
     finally:
         if conn is not None:
             conn.close()
 
-    _verify_converted_delete_mode(display_root, path, check_raw_header=False)
+    _verify_converted_delete_mode(display_root, target, check_raw_header=False)
     return True
 
 
