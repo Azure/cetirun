@@ -509,12 +509,17 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                 self.assertFalse(self.helper.ensure_store_delete_for_nfs(board_via_home_symlink))
                 self.assertEqual(scratch_board.read_bytes()[18], 2)
 
-    def test_strict_managed_policy_enforces_delete_on_nfs_home_and_fails_closed_when_unreadable(self):
+    def test_strict_managed_policy_enforces_delete_on_nfs_home_and_preserves_verified_non_nfs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home_dir, _, env = self._make_home_fixture(root)
+            home_real = os.path.realpath(home_dir)
+            scratch_dir = root / "scratch"
+            scratch_dir.mkdir()
+            scratch_real = os.path.realpath(scratch_dir)
             home_db = home_dir / "workspace/new.db"
-            scratch_db = root / "scratch/new.db"
+            scratch_db = scratch_dir / "new.db"
+
             missing_managed = root / "missing-managed"
             bad_managed = root / "bad-managed"
             bad_managed.mkdir()
@@ -522,36 +527,106 @@ class NFSSQLiteCompatTests(unittest.TestCase):
             non_nfs_managed = root / "non-nfs-managed"
             non_nfs_managed.mkdir()
             (non_nfs_managed / "config.yaml").write_text("webapp:\n  enabled: true\n", encoding="utf-8")
+            delete_managed = root / "delete-managed"
+            delete_managed.mkdir()
+            (delete_managed / "config.yaml").write_text("database:\n  journal_mode: delete\n", encoding="utf-8")
 
-            # 1. With CETIRUN_HERMES_NFS_HOME=true, files on governed HOME enforce DELETE even when
-            #    HERMES_MANAGED_DIR is unreadable or missing.
+            ext4_mountinfo = root / "mountinfo-ext4"
+            ext4_mountinfo.write_text("28 1 8:17 / / rw - ext4 /dev/root rw\n", encoding="utf-8")
+            nfs_home_mountinfo = root / "mountinfo-nfs-home"
+            nfs_home_mountinfo.write_text(
+                f"28 1 8:17 / / rw - ext4 /dev/root rw\n"
+                f"29 28 0:55 / {home_real} rw - nfs4 nfs.example:/exports/home rw\n",
+                encoding="utf-8",
+            )
+            nfs_scratch_mountinfo = root / "mountinfo-nfs-scratch"
+            nfs_scratch_mountinfo.write_text(
+                f"28 1 8:17 / / rw - ext4 /dev/root rw\n"
+                f"30 28 0:56 / {scratch_real} rw - nfs4 nfs.example:/exports/scratch rw\n",
+                encoding="utf-8",
+            )
+            autofs_mountinfo = root / "mountinfo-autofs"
+            autofs_mountinfo.write_text(
+                f"28 1 8:17 / / rw - ext4 /dev/root rw\n"
+                f"31 28 0:57 / {home_real} rw - autofs systemd-1 rw\n",
+                encoding="utf-8",
+            )
+            missing_mountinfo = str(root / "no-mountinfo")
+
+            # 1. With CETIRUN_HERMES_NFS_HOME=true and unreadable managed config:
+            #    - files on governed HOME enforce DELETE;
+            #    - files verified off governed HOME on local scratch preserve native handling (None);
+            #    - external files sitting on their own NFS mount still enforce DELETE;
+            #    - uncertain in-HOME stat errors fail closed (RetainedWALError).
             with mock.patch.dict(os.environ, {**env, "HERMES_MANAGED_DIR": str(missing_managed)}):
-                self.assertEqual(self.helper.resolve_required_journal_mode(str(home_db)), "delete")
-                with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                    self.helper.resolve_required_journal_mode(str(scratch_db))
+                with mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(ext4_mountinfo)):
+                    self.assertEqual(self.helper.resolve_required_journal_mode(str(home_db)), "delete")
+                    self.assertIsNone(self.helper.resolve_required_journal_mode(str(scratch_db)))
+                with mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(nfs_scratch_mountinfo)):
+                    self.assertEqual(self.helper.resolve_required_journal_mode(str(scratch_db)), "delete")
+                real_stat = os.stat
+                home_ws = home_dir / "workspace"
+                home_ws.mkdir(parents=True, exist_ok=True)
+                home_ws_real = Path(os.path.realpath(home_ws))
 
-            # 2. Without CETIRUN_HERMES_NFS_HOME, unreadable/missing/malformed HERMES_MANAGED_DIR fails closed.
+                def fail_home_ws_stat(p, *args, **kwargs):
+                    if Path(os.path.realpath(os.fspath(p))) == home_ws_real:
+                        raise OSError(116, "Stale file handle")
+                    return real_stat(p, *args, **kwargs)
+
+                with mock.patch.object(self.helper.os, "stat", side_effect=fail_home_ws_stat):
+                    with self.assertRaisesRegex(ValueError, "cannot verify governed HOME mount device"):
+                        self.helper.resolve_required_journal_mode(str(home_db))
+
+            # 2. Without CETIRUN_HERMES_NFS_HOME and unreadable managed config:
+            #    - verified non-NFS disk-backed Agent (ext4) preserves native handling;
+            #    - actual nfs4 mount enforces DELETE;
+            #    - uncertain mount boundary (unreadable mountinfo or autofs) fails closed.
             for bad_dir in (missing_managed, bad_managed):
-                with self.subTest(bad_dir=bad_dir.name), mock.patch.dict(os.environ, {
+                disk_env = {
                     "HOME": str(home_dir),
                     "HERMES_HOME": str(home_dir / ".hermes"),
                     "CETIRUN_HERMES_NFS_HOME": "",
                     "HERMES_MANAGED_DIR": str(bad_dir),
-                }):
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                        self.helper.nfs_delete_enforced()
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                        self.helper.resolve_required_journal_mode(str(home_db))
+                }
+                with self.subTest(bad_dir=bad_dir.name), mock.patch.dict(os.environ, disk_env):
+                    with mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(ext4_mountinfo)):
+                        self.assertFalse(self.helper.nfs_delete_enforced())
+                        self.assertIsNone(self.helper.resolve_required_journal_mode(str(home_db)))
+                    with mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(nfs_home_mountinfo)):
+                        self.assertTrue(self.helper.nfs_delete_enforced())
+                        self.assertEqual(self.helper.resolve_required_journal_mode(str(home_db)), "delete")
+                        self.assertIsNone(self.helper.resolve_required_journal_mode(str(scratch_db)))
+                    for uncertain_mi in (missing_mountinfo, str(autofs_mountinfo)):
+                        with mock.patch.object(self.helper, "_MOUNTINFO_PATH", uncertain_mi):
+                            with self.assertRaisesRegex(
+                                sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"
+                            ):
+                                self.helper.nfs_delete_enforced()
+                            with self.assertRaisesRegex(
+                                sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"
+                            ):
+                                self.helper.resolve_required_journal_mode(str(home_db))
 
-            # 3. Readable non-NFS managed config without database.journal_mode allows normal handling.
+            # 3. Readable managed configs: non-NFS allows native handling; explicit delete scopes to governed HOME.
             with mock.patch.dict(os.environ, {
                 "HOME": str(home_dir),
                 "HERMES_HOME": str(home_dir / ".hermes"),
                 "CETIRUN_HERMES_NFS_HOME": "",
                 "HERMES_MANAGED_DIR": str(non_nfs_managed),
-            }):
+            }), mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(ext4_mountinfo)):
                 self.assertFalse(self.helper.nfs_delete_enforced())
                 self.assertIsNone(self.helper.resolve_required_journal_mode(str(home_db)))
+
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home_dir),
+                "HERMES_HOME": str(home_dir / ".hermes"),
+                "CETIRUN_HERMES_NFS_HOME": "",
+                "HERMES_MANAGED_DIR": str(delete_managed),
+            }), mock.patch.object(self.helper, "_MOUNTINFO_PATH", str(ext4_mountinfo)):
+                self.assertTrue(self.helper.nfs_delete_enforced())
+                self.assertEqual(self.helper.resolve_required_journal_mode(str(home_db)), "delete")
+                self.assertIsNone(self.helper.resolve_required_journal_mode(str(scratch_db)))
 
 
 def _find_helm() -> str | None:
@@ -1325,184 +1400,490 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 _assert_delete_on_disk(self, real_home_board)
                 self.assertFalse((scratch_dir / "board.db").exists())
 
-    def test_fresh_stores_never_enter_wal_when_managed_config_unreadable_and_memory_fallback_works(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
-            plugin_storage_mod = modules["plugin_storage"]
-            kanban_connect_mod = modules["kanban_connect"]
-            state_wal_mod = modules["state_wal"]
+    def _prepare_unreadable_managed_fixture(self, root: Path):
+        modules, home, hermes_dir, managed_dir = self._prepare_patched_native_env(root)
+        unreadable_managed = root / "unreadable-managed"
+        unreadable_managed.mkdir()
+        (unreadable_managed / "config.yaml").write_text("database:\n  journal_mode: [unclosed\n", encoding="utf-8")
+        home_real = os.path.realpath(home)
+        ext4_mountinfo = root / "mountinfo-ext4"
+        ext4_mountinfo.write_text("28 1 8:17 / / rw - ext4 /dev/root rw\n", encoding="utf-8")
+        nfs_home_mountinfo = root / "mountinfo-nfs-home"
+        nfs_home_mountinfo.write_text(
+            f"28 1 8:17 / / rw - ext4 /dev/root rw\n"
+            f"29 28 0:55 / {home_real} rw - nfs4 nfs.example:/exports/home rw\n",
+            encoding="utf-8",
+        )
+        missing_mountinfo = str(root / "no-mountinfo")
 
-            wal_profile = hermes_dir / "profiles/wal-request"
-            wal_profile.mkdir(parents=True)
-            (wal_profile / "config.yaml").write_text(
+        def make_wal_profile(name: str) -> Path:
+            profile_dir = hermes_dir / "profiles" / name
+            profile_dir.mkdir(parents=True)
+            (profile_dir / "config.yaml").write_text(
                 yaml.safe_dump({"database": {"journal_mode": "wal"}}, sort_keys=False), encoding="utf-8",
             )
-            unreadable_managed = root / "unreadable-managed"
-            unreadable_managed.mkdir()
-            broken_cfg = unreadable_managed / "config.yaml"
-            broken_cfg.write_text("database:\n  journal_mode: [unclosed\n", encoding="utf-8")
-            unopenable_dir = root / "unopenable-dir-as-db"
-            unopenable_dir.mkdir()
+            return profile_dir
+
+        return {
+            "modules": modules,
+            "home": home,
+            "hermes_dir": hermes_dir,
+            "managed_dir": managed_dir,
+            "unreadable_managed": unreadable_managed,
+            "ext4_mountinfo": str(ext4_mountinfo),
+            "nfs_home_mountinfo": str(nfs_home_mountinfo),
+            "missing_mountinfo": missing_mountinfo,
+            "make_wal_profile": make_wal_profile,
+        }
+
+    def test_fresh_session_db_policy_under_unreadable_managed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
 
             with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
                     mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
                     mock.patch.object(self.hermes_state, "apply_wal_with_fallback", state_wal_mod.apply_wal_with_fallback), \
                     mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
+                # 1. Verified NFS HOME (CETIRUN_HERMES_NFS_HOME=true) + unreadable managed config:
+                #    brand-new SessionDB stays DELETE and retains sessions after restoring managed config.
+                with self.subTest(mode="verified-nfs-home"):
+                    nfs_profile = fx["make_wal_profile"]("nfs-session")
+                    nfs_state_db = nfs_profile / "state.db"
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(nfs_profile),
+                        "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }):
+                        self._reset_caches()
+                        sdb = self.hermes_state.SessionDB(db_path=nfs_state_db)
+                        try:
+                            sdb.create_session("fresh-nfs-session", source="cli")
+                            self.assertFalse(sdb._wal_active)
+                        finally:
+                            sdb.close()
+                    _assert_delete_on_disk(self, nfs_state_db)
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(nfs_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }):
+                        self._reset_caches()
+                        sdb_reopened = self.hermes_state.SessionDB(db_path=nfs_state_db)
+                        try:
+                            self.assertFalse(sdb_reopened._wal_active)
+                            self.assertIsNotNone(sdb_reopened.get_session("fresh-nfs-session"))
+                        finally:
+                            sdb_reopened.close()
+                    _assert_delete_on_disk(self, nfs_state_db)
+
+                # 2. Actual nfs4 mount without CETIRUN_HERMES_NFS_HOME + unreadable managed config:
+                #    enforces DELETE on SessionDB and retains rows after restore.
+                with self.subTest(mode="nfs4-mount-without-env"):
+                    mount_profile = fx["make_wal_profile"]("mount-nfs-session")
+                    mount_state_db = mount_profile / "state.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(mount_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                            }):
+                        self._reset_caches()
+                        mdb = self.hermes_state.SessionDB(db_path=mount_state_db)
+                        try:
+                            mdb.create_session("mount-nfs-session", source="cli")
+                            self.assertFalse(mdb._wal_active)
+                        finally:
+                            mdb.close()
+                    _assert_delete_on_disk(self, mount_state_db)
+
+                # 3. Uncertain NFS boundary (unreadable mountinfo) + unreadable managed config:
+                #    refuses opening SessionDB; restoring managed config creates clean DELETE DB and retains rows.
+                with self.subTest(mode="uncertain-boundary-refusal"):
+                    uncertain_profile = fx["make_wal_profile"]("uncertain-session")
+                    uncertain_state_db = uncertain_profile / "state.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["missing_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(uncertain_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                            }):
+                        self._reset_caches()
+                        with self.assertRaisesRegex(
+                            sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"
+                        ):
+                            self.hermes_state.SessionDB(db_path=uncertain_state_db)
+                    self.assertFalse(uncertain_state_db.with_name("state.db-wal").exists())
+                    self.assertFalse(uncertain_state_db.with_name("state.db-shm").exists())
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(uncertain_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "",
+                    }):
+                        self._reset_caches()
+                        recovered = self.hermes_state.SessionDB(db_path=uncertain_state_db)
+                        try:
+                            recovered.create_session("after-restore-session", source="cli")
+                            self.assertFalse(recovered._wal_active)
+                            self.assertIsNotNone(recovered.get_session("after-restore-session"))
+                        finally:
+                            recovered.close()
+                    _assert_delete_on_disk(self, uncertain_state_db)
+
+                # 4. Disk-backed Agent (verified ext4 mount, no CETIRUN_HERMES_NFS_HOME) + unreadable managed config:
+                #    preserves native handling so SessionDB keeps opening.
+                with self.subTest(mode="disk-backed-native"):
+                    disk_profile = fx["make_wal_profile"]("disk-session")
+                    disk_state_db = disk_profile / "state.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["ext4_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(disk_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                            }):
+                        self._reset_caches()
+                        ddb = self.hermes_state.SessionDB(db_path=disk_state_db)
+                        try:
+                            ddb.create_session("disk-session-row", source="cli")
+                            self.assertTrue(ddb._wal_active)
+                            self.assertIsNotNone(ddb.get_session("disk-session-row"))
+                        finally:
+                            ddb.close()
+
+    def test_fresh_plugin_db_policy_under_unreadable_managed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            plugin_storage_mod = modules["plugin_storage"]
+            state_wal_mod = modules["state_wal"]
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
+                # 1. Verified NFS HOME + unreadable managed config: brand-new plugin_db stays DELETE
+                #    and retains rows after managed config is restored.
+                with self.subTest(mode="verified-nfs-home"):
+                    nfs_profile = fx["make_wal_profile"]("nfs-plugin")
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(nfs_profile),
+                        "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }):
+                        self._reset_caches()
+                        pdb = plugin_storage_mod.plugin_db("fresh-plugin")
+                        try:
+                            pdb.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                            pdb.execute("INSERT INTO kv VALUES ('k1', 'on-nfs')")
+                            pdb.commit()
+                        finally:
+                            pdb.close()
+                    nfs_plugin_db = nfs_profile / "plugin-data/fresh-plugin/data.db"
+                    _assert_delete_on_disk(self, nfs_plugin_db)
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(nfs_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }):
+                        self._reset_caches()
+                        pdb_reopened = plugin_storage_mod.plugin_db("fresh-plugin")
+                        try:
+                            self.assertEqual(pdb_reopened.execute("SELECT k, v FROM kv").fetchall(), [("k1", "on-nfs")])
+                        finally:
+                            pdb_reopened.close()
+                    _assert_delete_on_disk(self, nfs_plugin_db)
+
+                # 2. Uncertain NFS boundary + unreadable managed config: refuses open;
+                #    restoring managed config creates clean DELETE store and retains rows.
+                with self.subTest(mode="uncertain-boundary-refusal"):
+                    uncertain_profile = fx["make_wal_profile"]("uncertain-plugin")
+                    uncertain_plugin_db = uncertain_profile / "plugin-data/refused-plugin/data.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["missing_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(uncertain_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                            }):
+                        self._reset_caches()
+                        with self.assertRaisesRegex(
+                            sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"
+                        ):
+                            plugin_storage_mod.plugin_db("refused-plugin")
+                    self.assertFalse(uncertain_plugin_db.with_name("data.db-wal").exists())
+                    self.assertFalse(uncertain_plugin_db.with_name("data.db-shm").exists())
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(uncertain_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "",
+                    }):
+                        self._reset_caches()
+                        pdb_recovered = plugin_storage_mod.plugin_db("refused-plugin")
+                        try:
+                            pdb_recovered.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                            pdb_recovered.execute("INSERT INTO kv VALUES ('k2', 'restored')")
+                            pdb_recovered.commit()
+                            self.assertEqual(
+                                pdb_recovered.execute("SELECT k, v FROM kv").fetchall(), [("k2", "restored")]
+                            )
+                        finally:
+                            pdb_recovered.close()
+                    _assert_delete_on_disk(self, uncertain_plugin_db)
+
+                # 3. Disk-backed Agent (verified ext4 mount) + unreadable managed config:
+                #    preserves native handling so plugin_db keeps opening.
+                with self.subTest(mode="disk-backed-native"):
+                    disk_profile = fx["make_wal_profile"]("disk-plugin")
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["ext4_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(disk_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                            }):
+                        self._reset_caches()
+                        pdb_disk = plugin_storage_mod.plugin_db("disk-plugin")
+                        try:
+                            self.assertEqual(pdb_disk.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                            pdb_disk.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                            pdb_disk.execute("INSERT INTO kv VALUES ('k3', 'on-disk')")
+                            pdb_disk.commit()
+                            self.assertEqual(pdb_disk.execute("SELECT k, v FROM kv").fetchall(), [("k3", "on-disk")])
+                        finally:
+                            pdb_disk.close()
+
+    def test_kanban_db_home_and_local_scratch_policy_under_unreadable_managed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            kanban_connect_mod = modules["kanban_connect"]
+            state_wal_mod = modules["state_wal"]
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
+                # 1. Verified NFS HOME + unreadable managed config: brand-new board on HOME stays DELETE
+                #    and retains task rows after restoring managed config.
+                with self.subTest(mode="verified-nfs-home"):
+                    nfs_profile = fx["make_wal_profile"]("nfs-kanban")
+                    nfs_board = nfs_profile / "workspace/kanban.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(nfs_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "true",
+                                "HERMES_KANBAN_DB": str(nfs_board),
+                            }):
+                        self._reset_caches()
+                        kdb = kanban_connect_mod.connect()
+                        try:
+                            kdb.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-nfs', 'on-nfs', 'todo', 1700000020)"
+                            )
+                            kdb.commit()
+                        finally:
+                            kdb.close()
+                    _assert_delete_on_disk(self, nfs_board)
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(nfs_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                        "HERMES_KANBAN_DB": str(nfs_board),
+                    }):
+                        self._reset_caches()
+                        kdb_reopened = kanban_connect_mod.connect()
+                        try:
+                            rows = kdb_reopened.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("k-nfs", "on-nfs")])
+                        finally:
+                            kdb_reopened.close()
+                    _assert_delete_on_disk(self, nfs_board)
+
+                # 2. Verified NFS HOME + unreadable managed config + healthy WAL Kanban board on local scratch
+                #    (verified off governed volume): reopening succeeds natively and preserves WAL & rows.
+                with self.subTest(mode="local-scratch-off-governed-volume"):
+                    scratch_board = root / "local-scratch/kanban.db"
+                    scratch_board.parent.mkdir(parents=True)
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(root / "seed-home"),
+                        "HERMES_MANAGED_DIR": "",
+                        "CETIRUN_HERMES_NFS_HOME": "",
+                        "PYTEST_CURRENT_TEST": "unmanaged-seed",
+                        "HERMES_KANBAN_DB": str(scratch_board),
+                    }):
+                        self._reset_caches()
+                        seed = kanban_connect_mod.connect()
+                        try:
+                            seed.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-scr-1', 'scratch-init', 'todo', 1700000021)"
+                            )
+                            seed.commit()
+                        finally:
+                            seed.close()
+                    self.assertEqual(scratch_board.read_bytes()[18], 2)
+                    kanban_connect_mod._INITIALIZED_PATHS.discard(str(scratch_board.resolve()))
+
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(fx["hermes_dir"]),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "true",
+                                "HERMES_KANBAN_DB": str(scratch_board),
+                            }):
+                        self._reset_caches()
+                        kdb_scratch = kanban_connect_mod.connect()
+                        try:
+                            self.assertEqual(kdb_scratch.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                            kdb_scratch.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-scr-2', 'scratch-next', 'todo', 1700000022)"
+                            )
+                            kdb_scratch.commit()
+                            rows = kdb_scratch.execute("SELECT id, title FROM tasks ORDER BY id").fetchall()
+                            self.assertEqual(
+                                [(r[0], r[1]) for r in rows],
+                                [("k-scr-1", "scratch-init"), ("k-scr-2", "scratch-next")],
+                            )
+                        finally:
+                            kdb_scratch.close()
+                    self.assertEqual(scratch_board.read_bytes()[18], 2)
+
+                # 3. Uncertain NFS boundary + unreadable managed config: refuses open;
+                #    restoring managed config creates clean DELETE board and retains rows.
+                with self.subTest(mode="uncertain-boundary-refusal"):
+                    uncertain_profile = fx["make_wal_profile"]("uncertain-kanban")
+                    uncertain_board = uncertain_profile / "workspace/kanban.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["missing_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(uncertain_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                                "HERMES_KANBAN_DB": str(uncertain_board),
+                            }):
+                        self._reset_caches()
+                        with self.assertRaisesRegex(
+                            sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"
+                        ):
+                            kanban_connect_mod.connect()
+                    self.assertFalse(uncertain_board.with_name("kanban.db-wal").exists())
+                    self.assertFalse(uncertain_board.with_name("kanban.db-shm").exists())
+
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(uncertain_profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "",
+                        "HERMES_KANBAN_DB": str(uncertain_board),
+                    }):
+                        self._reset_caches()
+                        kdb_restored = kanban_connect_mod.connect()
+                        try:
+                            kdb_restored.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-res', 'restored', 'todo', 1700000023)"
+                            )
+                            kdb_restored.commit()
+                            rows = kdb_restored.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("k-res", "restored")])
+                        finally:
+                            kdb_restored.close()
+                    _assert_delete_on_disk(self, uncertain_board)
+
+                # 4. Disk-backed Agent (verified ext4 mount) + unreadable managed config:
+                #    preserves native handling so Kanban board keeps opening.
+                with self.subTest(mode="disk-backed-native"):
+                    disk_profile = fx["make_wal_profile"]("disk-kanban")
+                    disk_board = disk_profile / "workspace/kanban.db"
+                    with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["ext4_mountinfo"]), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(disk_profile),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": "",
+                                "HERMES_KANBAN_DB": str(disk_board),
+                            }):
+                        self._reset_caches()
+                        kdb_disk = kanban_connect_mod.connect()
+                        try:
+                            self.assertEqual(kdb_disk.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                            kdb_disk.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-dsk', 'on-disk', 'todo', 1700000024)"
+                            )
+                            kdb_disk.commit()
+                            rows = kdb_disk.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("k-dsk", "on-disk")])
+                        finally:
+                            kdb_disk.close()
+
+    def test_memory_fallback_stores_keep_working_under_unreadable_managed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
+            unopenable_dir = root / "unopenable-dir-as-db"
+            unopenable_dir.mkdir()
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)):
                 from gateway.platforms.api_server_response_store import ResponseStore
                 from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
 
-                # 1. Verified NFS HOME (CETIRUN_HERMES_NFS_HOME=true) + unreadable managed config +
-                #    profile requesting WAL: brand-new SessionDB, plugin_db, and kanban DB all stay DELETE.
-                fresh_session_db = wal_profile / "state.db"
-                fresh_kanban_db = wal_profile / "workspace/kanban.db"
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(wal_profile),
-                    "HERMES_MANAGED_DIR": str(unreadable_managed),
-                    "CETIRUN_HERMES_NFS_HOME": "true",
-                    "HERMES_KANBAN_DB": str(fresh_kanban_db),
-                }):
-                    self._reset_caches()
-                    sdb = self.hermes_state.SessionDB(db_path=fresh_session_db)
-                    try:
-                        sdb.create_session("fresh-nfs-no-managed", source="cli")
-                        self.assertFalse(sdb._wal_active)
-                    finally:
-                        sdb.close()
-
-                    pdb = plugin_storage_mod.plugin_db("fresh-plugin")
-                    try:
-                        pdb.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
-                        pdb.execute("INSERT INTO kv VALUES ('a', '1')")
-                        pdb.commit()
-                    finally:
-                        pdb.close()
-
-                    kdb = kanban_connect_mod.connect()
-                    try:
-                        kdb.execute(
-                            "INSERT INTO tasks (id, title, status, created_at) VALUES ('f-1', 'fresh', 'todo', 1700000020)"
-                        )
-                        kdb.commit()
-                    finally:
-                        kdb.close()
-
-                    # In-memory fallback still works under unreadable managed config + NFS HOME.
-                    rs = ResponseStore(db_path=str(unopenable_dir))
-                    try:
-                        self.assertIsNone(rs._db_path)
-                        rs.put("resp-nfs", {"ok": True})
-                        self.assertEqual(rs.get("resp-nfs"), {"ok": True})
-                    finally:
-                        rs._conn.close()
-                    idem = RunIdempotencyStore(db_path=str(unopenable_dir))
-                    try:
-                        self.assertFalse(idem.durable)
-                        outcome, _ = idem.reserve("scope-nfs", "key-1", "fp-1", "run-1", {"status": "running"})
-                        self.assertEqual(outcome, "created")
-                    finally:
-                        idem.close()
-
-                fresh_plugin_db = wal_profile / "plugin-data/fresh-plugin/data.db"
-                for db in (fresh_session_db, fresh_plugin_db, fresh_kanban_db):
-                    _assert_delete_on_disk(self, db)
-
-                # Reopening after restoring managed config keeps DELETE.
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(wal_profile),
-                    "HERMES_MANAGED_DIR": str(managed_dir),
-                    "CETIRUN_HERMES_NFS_HOME": "true",
-                }):
-                    self._reset_caches()
-                    sdb2 = self.hermes_state.SessionDB(db_path=fresh_session_db)
-                    try:
-                        self.assertFalse(sdb2._wal_active)
-                        self.assertIsNotNone(sdb2.get_session("fresh-nfs-no-managed"))
-                    finally:
-                        sdb2.close()
-                _assert_delete_on_disk(self, fresh_session_db)
-
-                # 2. Without CETIRUN_HERMES_NFS_HOME, unreadable managed policy REFUSES opening brand-new
-                #    SessionDB / plugin_db / kanban DB (never falls back to profile's WAL), while in-memory
-                #    fallback keeps working; restoring managed config then creates clean DELETE DBs.
-                refused_profile = hermes_dir / "profiles/refused-wal"
-                refused_profile.mkdir(parents=True)
-                (refused_profile / "config.yaml").write_text(
-                    yaml.safe_dump({"database": {"journal_mode": "wal"}}, sort_keys=False), encoding="utf-8",
+                cases = (
+                    ("nfs-home-unreadable-managed", "true", fx["nfs_home_mountinfo"]),
+                    ("uncertain-boundary-unreadable-managed", "", fx["missing_mountinfo"]),
                 )
-                refused_state_db = refused_profile / "state.db"
-                refused_kanban_db = refused_profile / "workspace/kanban.db"
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(refused_profile),
-                    "HERMES_MANAGED_DIR": str(unreadable_managed),
-                    "CETIRUN_HERMES_NFS_HOME": "",
-                    "HERMES_KANBAN_DB": str(refused_kanban_db),
-                }):
-                    self._reset_caches()
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                        self.hermes_state.SessionDB(db_path=refused_state_db)
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                        plugin_storage_mod.plugin_db("refused-plugin")
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "cannot read managed SQLite journal_mode policy"):
-                        kanban_connect_mod.connect()
-
-                    # In-memory fallback MUST still work when managed policy is unreadable.
-                    rs2 = ResponseStore(db_path=str(unopenable_dir))
-                    try:
-                        self.assertIsNone(rs2._db_path)
-                        rs2.put("resp-refused", {"ok": True})
-                        self.assertEqual(rs2.get("resp-refused"), {"ok": True})
-                    finally:
-                        rs2._conn.close()
-                    idem2 = RunIdempotencyStore(db_path=str(unopenable_dir))
-                    try:
-                        self.assertFalse(idem2.durable)
-                        outcome, _ = idem2.reserve("scope-refused", "key-2", "fp-2", "run-2", {"status": "running"})
-                        self.assertEqual(outcome, "created")
-                    finally:
-                        idem2.close()
-
-                # None of the refused stores entered WAL mode.
-                for p in (refused_state_db, refused_profile / "plugin-data/refused-plugin/data.db", refused_kanban_db):
-                    self.assertFalse(p.with_name(p.name + "-wal").exists())
-                    self.assertFalse(p.with_name(p.name + "-shm").exists())
-                    if p.exists():
-                        self.assertEqual(p.stat().st_size, 0)
-
-                # Once managed config is restored, reopening creates clean DELETE databases.
-                with mock.patch.dict(os.environ, {
-                    "HOME": str(home),
-                    "HERMES_HOME": str(refused_profile),
-                    "HERMES_MANAGED_DIR": str(managed_dir),
-                    "CETIRUN_HERMES_NFS_HOME": "",
-                    "HERMES_KANBAN_DB": str(refused_kanban_db),
-                }):
-                    self._reset_caches()
-                    sdb3 = self.hermes_state.SessionDB(db_path=refused_state_db)
-                    try:
-                        sdb3.create_session("after-restore", source="cli")
-                        self.assertFalse(sdb3._wal_active)
-                    finally:
-                        sdb3.close()
-                    pdb3 = plugin_storage_mod.plugin_db("refused-plugin")
-                    try:
-                        pdb3.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
-                        pdb3.commit()
-                    finally:
-                        pdb3.close()
-                    kdb3 = kanban_connect_mod.connect()
-                    try:
-                        kdb3.execute(
-                            "INSERT INTO tasks (id, title, status, created_at) VALUES ('r-1', 'restored', 'todo', 1700000021)"
-                        )
-                        kdb3.commit()
-                    finally:
-                        kdb3.close()
-                for p in (refused_state_db, refused_profile / "plugin-data/refused-plugin/data.db", refused_kanban_db):
-                    _assert_delete_on_disk(self, p)
+                for label, nfs_flag, mountinfo in cases:
+                    with self.subTest(case=label), \
+                            mock.patch.object(compat_mod, "_MOUNTINFO_PATH", mountinfo), \
+                            mock.patch.dict(os.environ, {
+                                "HOME": str(fx["home"]),
+                                "HERMES_HOME": str(fx["hermes_dir"]),
+                                "HERMES_MANAGED_DIR": str(fx["unreadable_managed"]),
+                                "CETIRUN_HERMES_NFS_HOME": nfs_flag,
+                            }):
+                        self._reset_caches()
+                        rs = ResponseStore(db_path=str(unopenable_dir))
+                        try:
+                            self.assertIsNone(rs._db_path)
+                            rs.put(f"resp-{label}", {"ok": True})
+                            self.assertEqual(rs.get(f"resp-{label}"), {"ok": True})
+                        finally:
+                            rs._conn.close()
+                        idem = RunIdempotencyStore(db_path=str(unopenable_dir))
+                        try:
+                            self.assertFalse(idem.durable)
+                            outcome, _ = idem.reserve(
+                                f"scope-{label}", "key-1", "fp-1", "run-1", {"status": "running"}
+                            )
+                            self.assertEqual(outcome, "created")
+                        finally:
+                            idem.close()
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
+import sys
 import tempfile
 from urllib.parse import quote
 
@@ -40,6 +42,10 @@ MEMORY_FALLBACK_SQLITE_DATABASES = frozenset({
 
 _CETIRUN_MANAGED_DIR = Path("/etc/cetirun/hermes-managed")
 _DEFAULT_MANAGED_DIR = Path("/etc/hermes")
+_MOUNTINFO_PATH = "/proc/self/mountinfo"
+_NFS_FSTYPES = frozenset({"nfs", "nfs4"})
+_UNCERTAIN_FSTYPES = frozenset({"autofs"})
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 
 class RetainedWALError(ValueError):
@@ -169,29 +175,141 @@ def _read_managed_journal_mode_strict() -> str | None:
     return None
 
 
-def nfs_delete_enforced() -> bool:
-    """Return True when the Agent runs under the Operator-verified NFS DELETE policy.
+def _unescape_mountinfo_path(raw: str) -> str:
+    return _OCTAL_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), raw)
 
-    Fails closed (raises sqlite3.OperationalError) if a managed policy directory is configured
-    or present and its config.yaml cannot be read or parsed.
+
+def _nearest_existing_path(path: Path, *, retries: int = 1) -> Path | None:
+    """Return path or its nearest existing ancestor without walking past non-ENOENT stat errors."""
+    current = path
+    while True:
+        for attempt in range(retries + 1):
+            try:
+                os.stat(current)
+                return current
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            except OSError:
+                if attempt == retries:
+                    return None
+        else:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _mountinfo_fstype_for_path(target: Path, *, mountinfo_path: str | None = None, retries: int = 1) -> str | None:
+    """Return the mounted filesystem type for target from Linux mountinfo, or None if unavailable."""
+    if sys.platform != "linux":
+        return None
+    source = _MOUNTINFO_PATH if mountinfo_path is None else mountinfo_path
+    try:
+        text = _read_text_with_retry(Path(source), retries=retries)
+    except OSError:
+        return None
+    target_str = os.fspath(target)
+    best_len = -1
+    best_fstype: str | None = None
+    for line in text.splitlines():
+        fields, sep, tail = line.partition(" - ")
+        if not sep or not tail:
+            continue
+        parts = fields.split()
+        tail_parts = tail.split()
+        if len(parts) < 5 or not tail_parts:
+            continue
+        mount_point = _unescape_mountinfo_path(parts[4])
+        if len(mount_point) > 1:
+            mount_point = mount_point.rstrip("/")
+        if mount_point == "/":
+            matched = target_str.startswith("/")
+        else:
+            matched = target_str == mount_point or target_str.startswith(mount_point + "/")
+        if matched and len(mount_point) >= best_len:
+            best_len = len(mount_point)
+            best_fstype = tail_parts[0].strip().lower()
+    return best_fstype
+
+
+def _inspect_path_nfs_mount(path: Path, *, mountinfo_path: str | None = None) -> str:
+    """Classify path's backing mount as 'nfs', 'non-nfs', or 'uncertain'."""
+    try:
+        target_real = _realpath_with_retry(path)
+    except OSError:
+        return "uncertain"
+    existing = _nearest_existing_path(target_real)
+    if existing is None:
+        return "uncertain"
+    fstype = _mountinfo_fstype_for_path(existing, mountinfo_path=mountinfo_path)
+    if not fstype or fstype in _UNCERTAIN_FSTYPES:
+        return "uncertain"
+    if fstype in _NFS_FSTYPES or fstype.startswith("nfs."):
+        return "nfs"
+    return "non-nfs"
+
+
+def _inspect_governed_home_nfs_mount(*, mountinfo_path: str | None = None) -> str:
+    """Classify the governed HOME mount as 'nfs', 'non-nfs', or 'uncertain'."""
+    try:
+        _, anchor = _governed_home_boundary()
+    except OSError:
+        return "uncertain"
+    if anchor is None:
+        return "uncertain"
+    return _inspect_path_nfs_mount(anchor, mountinfo_path=mountinfo_path)
+
+
+def nfs_delete_enforced() -> bool:
+    """Return True when the Agent's governed HOME runs under the NFS DELETE policy.
+
+    Disk-backed Agents whose governed HOME is verified non-NFS preserve native handling if
+    the managed config becomes unreadable; when the NFS boundary is uncertain and a configured
+    managed policy cannot be read, fail closed with sqlite3.OperationalError.
     """
     if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
         return True
-    return _read_managed_journal_mode_strict() == "delete"
+    home_mount = _inspect_governed_home_nfs_mount()
+    if home_mount == "nfs":
+        return True
+    try:
+        managed_mode = _read_managed_journal_mode_strict()
+    except sqlite3.OperationalError:
+        if home_mount == "non-nfs":
+            return False
+        raise
+    return managed_mode == "delete"
+
+
+def _nfs_delete_applies_to_path(path: Path) -> bool:
+    """Return True when path requires NFS DELETE enforcement, False when verified off NFS,
+    or raise when the NFS boundary or required policy cannot be verified."""
+    if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
+        if is_path_on_governed_home(path):
+            return True
+        return _inspect_path_nfs_mount(path) == "nfs"
+
+    mount_kind = _inspect_path_nfs_mount(path)
+    if mount_kind == "nfs":
+        return True
+    try:
+        managed_mode = _read_managed_journal_mode_strict()
+    except sqlite3.OperationalError:
+        if mount_kind == "non-nfs":
+            return False
+        raise
+    if managed_mode == "delete":
+        return is_path_on_governed_home(path)
+    return False
 
 
 def resolve_required_journal_mode(db_file: str) -> str | None:
-    """Return 'delete' when opening db_file must enforce DELETE, None when normal config applies,
-    or fail closed when the NFS HOME mount or managed policy cannot be verified."""
-    if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
-        if not db_file:
-            return "delete"
-        if is_path_on_governed_home(Path(db_file)):
-            return "delete"
-    managed_mode = _read_managed_journal_mode_strict()
-    if managed_mode == "delete":
-        return "delete"
-    return None
+    """Return 'delete' when opening db_file must enforce DELETE, None when native handling
+    applies, or fail closed when the NFS boundary or required policy cannot be verified."""
+    if not db_file:
+        return "delete" if nfs_delete_enforced() else None
+    return "delete" if _nfs_delete_applies_to_path(Path(db_file)) else None
 
 
 _MAX_SYMLINK_HOPS = 40
@@ -692,14 +810,14 @@ def reconcile_databases(display_root: Path | None, paths: list[Path], *, check_o
 
 def is_wal_store_for_nfs(path: Path) -> bool:
     """Lock-safe probe used to detect WAL mode on a selected live store under governed NFS HOME."""
-    if not nfs_delete_enforced() or not is_path_on_governed_home(path):
+    if not _nfs_delete_applies_to_path(path):
         return False
     return _inspect_or_convert_live_store(path.parent, path, convert=False)
 
 
 def ensure_store_delete_for_nfs(path: Path, *, display_root: Path | None = None) -> bool:
     """Convert a single selected live SQLite store on governed NFS HOME from WAL to DELETE."""
-    if not nfs_delete_enforced() or not is_path_on_governed_home(path):
+    if not _nfs_delete_applies_to_path(path):
         return False
     root = display_root if display_root is not None else path.parent
     return _inspect_or_convert_live_store(root, path, convert=True)

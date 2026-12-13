@@ -67,18 +67,6 @@ KANBAN_CONNECT_REPLACEMENTS = (
 STATE_WAL_SHA256 = "5fb152d748a373995093e253b10af3ab662f7331202ebd99d2897340d14b0e61"
 STATE_WAL_REPLACEMENTS = (
     (
-        "def resolve_journal_mode() -> str:\n"
-        "    \"\"\"The configured ``database.journal_mode`` (``wal`` default; ``delete`` for filesystems without WAL-safe\n"
-        "    durability: macOS virtiofs, NFS, SMB). Invalid values fail safe to ``wal``.\"\"\"\n"
-        "    try:\n",
-        "def resolve_journal_mode() -> str:\n"
-        "    \"\"\"The configured ``database.journal_mode`` (``wal`` default; ``delete`` for filesystems without WAL-safe\n"
-        "    durability: macOS virtiofs, NFS, SMB). Invalid values fail safe to ``wal``.\"\"\"\n"
-        "    if os.environ.get(\"CETIRUN_HERMES_NFS_HOME\") == \"true\":\n"
-        "        return \"delete\"\n"
-        "    try:\n",
-    ),
-    (
         "    config_module = sys.modules.get(\"hermes_cli.config\")\n"
         "    if getattr(getattr(config_module, \"__spec__\", None), \"_initializing\", False):\n"
         "        config_module = None\n"
