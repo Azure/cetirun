@@ -246,15 +246,17 @@ class ObservabilityChartTests(unittest.TestCase):
         self.assertEqual(config["add-labels"], {"cluster": "example", "host": "$(HOSTNAME)"})
         self.assertIn({"name": "host", "column": "Host"}, config["lift-labels"])
         urls = [target["url"] for target in scrape["static-scrape-target"]]
-        # The kubelet is addressed by the node's name, as in ADX-Mon's own
-        # manifests; --hostname sets it. ADX-Mon v0.4 also has $(HOSTIP), from
-        # --host-ip, which the chart does not pass.
-        self.assertIn("https://$(HOSTNAME):10250/metrics/cadvisor", urls)
-        self.assertFalse([url for url in urls if "$(HOSTIP)" in url])
+        # The kubelet is addressed by the node's IP address, which --host-ip sets from status.hostIP: a Pod cannot
+        # always resolve the name of its node, for example on an AKS Flex node behind NAT. The name stays the Host.
+        for path in ("/metrics/cadvisor", "/metrics/resource", "/metrics"):
+            self.assertIn(f"https://$(HOSTIP):10250{path}", urls)
+        self.assertFalse([url for url in urls if "$(HOSTNAME)" in url])
         daemonset = self.find(self.render(), "DaemonSet", "cetirun-adx-mon-collector")
-        args = daemonset["spec"]["template"]["spec"]["containers"][0]["args"]
-        self.assertIn("--hostname=$(NODE_NAME)", args)
-        self.assertFalse([arg for arg in args if arg.startswith("--host-ip")])
+        container = daemonset["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("--hostname=$(NODE_NAME)", container["args"])
+        self.assertIn("--host-ip=$(HOST_IP)", container["args"])
+        fields = {item["name"]: item.get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") for item in container["env"]}
+        self.assertEqual((fields["NODE_NAME"], fields["HOST_IP"]), ("spec.nodeName", "status.hostIP"))
 
     def test_only_the_health_metrics_of_the_cilium_agent_are_kept(self):
         # As the observability page shows: the collector keeps these metrics of a Cilium agent whose Pods have the

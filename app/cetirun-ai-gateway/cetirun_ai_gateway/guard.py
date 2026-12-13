@@ -4155,37 +4155,36 @@ def taking_turn_effort(deployment, request_kwargs):
 
 
 def strip_default_effort(request_kwargs, deployment):
-    """Remove, in place, an effort of default from a turn of a native Responses WebSocket to a deployment that declares
-    its levels (reasoning_effort_levels, also an empty list), in the reasoning object and in reasoning_effort, whose
-    other fields stay, in a new object; the names removed. LiteLLM fills a deployment's scalar default into a turn's
-    reasoning object (_deployment_reasoning_default), and sends no effort for default to such a deployment over HTTP
-    (resolve_deployment_reasoning_effort), so the model reasons at its own default; a turn goes as it is, and the
-    provider refuses default as a level. Without a declaration, LiteLLM sends default over HTTP too, and the turn
-    keeps it."""
+    """Remove, in place, an effort of default from the reasoning object of a turn of a native Responses WebSocket to a
+    deployment that declares its levels (reasoning_effort_levels, also an empty list), whose other fields stay, in a
+    new object; the names removed. The turn's reasoning_effort is in that object by then (fold_turn_effort). LiteLLM
+    fills a deployment's scalar default into a turn's reasoning object (_deployment_reasoning_default), and sends no
+    effort for default to such a deployment over HTTP (resolve_deployment_reasoning_effort), so the model reasons at
+    its own default; a turn goes as it is, and the provider refuses default as a level. Without a declaration, LiteLLM
+    sends default over HTTP too, and the turn keeps it."""
     if deployment_declaration(deployment) is None:
         return []
-    removed = []
-    for field in REASONING_PARAMETERS:
-        value = request_kwargs.get(field)
-        if effort_level(value) != DEFAULT_EFFORT:
-            continue
-        rest = {name: item for name, item in value.items() if name != "effort"} if isinstance(value, dict) else {}
-        if rest:
-            request_kwargs[field] = rest
-        else:
-            request_kwargs.pop(field)
-        removed.append(f"{field}.effort" if isinstance(value, dict) else field)
-    return removed
+    value = request_kwargs.get("reasoning")
+    if effort_level(value) != DEFAULT_EFFORT:
+        return []
+    rest = {name: item for name, item in value.items() if name != "effort"} if isinstance(value, dict) else {}
+    if rest:
+        request_kwargs["reasoning"] = rest
+    else:
+        request_kwargs.pop("reasoning")
+    return ["reasoning.effort" if isinstance(value, dict) else "reasoning"]
 
 
 def fold_turn_effort(request_kwargs):
     """Move, in place, the reasoning_effort of a turn of a native Responses WebSocket into its reasoning object, without
     overriding that object's own fields, in a new object; whether the turn had one. LiteLLM lays a deployment's
     extra_body over each turn at its top, so a reasoning_effort there goes on the wire as a field of its own, which
-    the Responses API refuses also without an effort; over HTTP, LiteLLM sends it as the reasoning object where the
-    call has none of its own (responses_reasoning). The turn's own effort wins, also one of default, which then means
-    no effort where the deployment declares its levels (strip_default_effort): the guard folds before it judges
-    default and the levels, so a default that the turn selects is not filled with the effort of reasoning_effort."""
+    the Responses API refuses also without an effort. Over HTTP, LiteLLM maps only a call's own reasoning_effort into
+    the reasoning object, where the call has none (map_reasoning_effort); one in extra_body reaches the provider at
+    the top of the request there too, and the guard leaves it. The turn's own effort wins, also one of default, which
+    then means no effort where the deployment declares its levels (strip_default_effort): the guard folds before it
+    judges default and the levels, so a default that the turn selects is not filled with the effort of
+    reasoning_effort."""
     value = request_kwargs.pop("reasoning_effort", None)
     if value is None:
         return False

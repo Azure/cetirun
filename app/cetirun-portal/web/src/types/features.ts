@@ -10,6 +10,8 @@ export interface Features {
   agentToolsEnabled: boolean;
   maxInstancesPerUser: number; // 0 = unlimited
   allowedAgentTypes?: AgentType[];
+  /** Whether standard non-Sandbox Kata Agent creation is available on this cluster. */
+  standardRuntimeEnabled?: boolean;
   /** The platform AI Gateway: model sources, GitHub Copilot sign-in, Team required. */
   aiGatewayEnabled?: boolean;
   /** The Skill Marketplace: Teams choose skills from one synchronized repository. */

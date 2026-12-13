@@ -329,7 +329,7 @@ func TestHookCurrentReadyAndDisabled(t *testing.T) {
 }
 
 func TestHookOwnerSuspendedInstallation(t *testing.T) {
-	for _, scenario := range []string{"suspended", "not-suspended", "running-writer", "other-disabled-reason"} {
+	for _, scenario := range []string{"suspended", "not-suspended", "running-writer", "other-disabled-reason", "suspended-other-handoff"} {
 		t.Run(scenario, func(t *testing.T) {
 			kube, options, _, state := hookTestFixture(t, true)
 			state.Phase, state.Reason, state.Hold = PhaseDisabled, "UserSuspended", true
@@ -351,11 +351,32 @@ func TestHookOwnerSuspendedInstallation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if scenario == "suspended-other-handoff" {
+				hookTestOtherHandoff(t, kube)
+			}
 			err := RunHook(context.Background(), kube, options)
-			if (err == nil) != (scenario == "suspended") || kube.patches != 0 {
+			if (err == nil) != (scenario == "suspended" || scenario == "suspended-other-handoff") || kube.patches != 0 {
 				t.Fatalf("owner suspension check: error=%v writes=%d", err, kube.patches)
 			}
 		})
+	}
+}
+
+func TestHookDisabledWaitsForOtherHandoffs(t *testing.T) {
+	kube, options, _, _ := hookTestFixture(t, false)
+	hookTestOtherHandoff(t, kube)
+	if err := RunHook(context.Background(), kube, options); err == nil || !strings.Contains(err.Error(), "unresolved Helm maintenance") {
+		t.Fatalf("the disabled check did not wait for the handoff of another Agent: %v", err)
+	}
+}
+
+// hookTestOtherHandoff adds an Agent whose Helm maintenance request is unresolved.
+func hookTestOtherHandoff(t *testing.T, kube client.Client) {
+	t.Helper()
+	other := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "other-agent", UID: "other-agent-uid"},
+		Spec: api.AgentSpec{Suspended: true, Helm: api.HelmSpec{Maintenance: &api.HelmMaintenanceRequest{RequestID: "maintenance-other-agent", ExpectedRevision: 1}}}}
+	if err := kube.Create(context.Background(), other); err != nil {
+		t.Fatal(err)
 	}
 }
 

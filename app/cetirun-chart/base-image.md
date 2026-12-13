@@ -4,7 +4,7 @@
 pins their versions. Each standalone tool archive uses a version or commit pin
 and a checksum. npm tools use explicit release versions. The versions below
 were compared with the public upstream releases on 2026-10-08, and the
-Microsoft Go builder on 2026-11-11.
+Microsoft Go builder on 2026-12-11.
 
 | Component | Selected version | Upstream source |
 | --- | --- | --- |

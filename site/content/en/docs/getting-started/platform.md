@@ -64,7 +64,7 @@ it does not find newer releases or track `latest`.
 | Managed Istio traffic redirection set to `InitContainers` | Agents run in Kata VM-isolated Pods. With CNI chaining, the `istio-validation` init container of these Pods fails, and the Agent does not start |
 | OIDC issuer and Workload Identity | Federated identity for OAuth2 Proxy and Agent Identity |
 | Azure Disk CSI and the `default` StorageClass | Default persistent HOME volumes |
-| Blob CSI, a Blob NFS StorageClass such as `azureblob-nfs-premium`, and a Blob NFS storage account and container | Shared skills volumes. They are necessary for `make deploy`. Refer to [Shared skills storage for `make deploy`](../../operations/storage/#shared-skills-storage-for-make-deploy) |
+| Blob CSI, a Blob NFS StorageClass such as `azureblob-nfs-premium`, and a Blob NFS storage account and container | Shared skills volumes. They are optional. Without them, leave out the `sharedSkills` block of the environment file. Refer to [Shared skills storage for `make deploy`](../../operations/storage/#shared-skills-storage-for-make-deploy) |
 | A compatible `kata-vm-isolation` RuntimeClass | The Agent chart sets `runtimeClassName: kata-vm-isolation`. Keep this value unless you qualified another isolated runtime |
 | Kata node pools and Azure CNI powered by Cilium | Agents of Teams created in the portal run in a Sandbox. Refer to [Policy-bound Teams](../../operations/policy-teams/) |
 | Enforced Kubernetes NetworkPolicy and necessary admission APIs | Runtime isolation rules and the default exec-denial policy |
@@ -256,8 +256,8 @@ A NetworkPolicy also restricts the port.
 
 Before the first deployment, also review these settings:
 
-- **Shared skills:** `make deploy` needs shared skills storage, which is
-  separate from Agent HOME PVCs. Before the first run, provision it and set
+- **Shared skills:** Shared skills storage is optional, and it is separate
+  from Agent HOME PVCs. To use it, provision it before the first run, and set
   the `sharedSkills` fields, as
   [Shared skills storage for `make deploy`](../../operations/storage/#shared-skills-storage-for-make-deploy)
   shows.
@@ -691,9 +691,9 @@ for keys that the operator did not issue. The answer from `auto` has the header
 Then examine the `decision-1` entry, its key, and the AI Gateway's log. Stop the
 port-forward after the test.
 
-`make deploy` enables shared skills. Also examine the StorageClass in
-`sharedSkills.storageClassName` and the `blob.csi.azure.com` CSI driver. Blob
-CSI is not necessary for HOME storage.
+With the `sharedSkills` block, `make deploy` enables shared skills. Then also
+examine the StorageClass in `sharedSkills.storageClassName` and the
+`blob.csi.azure.com` CSI driver. Blob CSI is not necessary for HOME storage.
 
 ### Test a first Agent
 
@@ -881,8 +881,9 @@ Values of the platform release, under `platform.values`:
 you set for them under `platform.values` has no effect:
 
 - `cetirun-operator.cetirun.helmValues.skills` gets the top-level
-  `sharedSkills` block, with `shared: true`. To set another runtime `skills`
-  value for all Agents, for example `npmRegistry`, put it in `sharedSkills`.
+  `sharedSkills` block, with `shared: true`. Without the block, it gets only
+  `shared: false`. To set another runtime `skills` value for all Agents, for
+  example `npmRegistry`, put it in `sharedSkills`.
 - `cetirun-operator.aiGateway.masterKeySecret` gets the master key Secret of
   the AI Gateway.
 - `cetirun-operator.sandboxAdmission.portalServiceAccount` gets the Portal

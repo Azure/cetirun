@@ -772,6 +772,19 @@ class PublishedInfrastructureRenderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "runtime chart.*digest"):
                 DEPLOY.infrastructure_configuration(source, self.lock, scratch / "compile")
 
+    def test_shared_skills_block_is_optional_without_the_shared_skills_volume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            scratch = Path(temporary)
+            source = self.source_fixture(scratch)
+            source.pop("sharedSkills")
+            # The retained runtime values still mount the volume, whose StorageClass the deployment checks.
+            with self.assertRaisesRegex(ValueError, r"helmValues\.skills\.shared needs the top-level sharedSkills block"):
+                DEPLOY.infrastructure_configuration(source, self.lock, scratch / "refused")
+            source["platform"]["values"]["cetirun-operator"]["cetirun"]["helmValues"]["skills"] = {"shared": False}
+            config, values, _ = DEPLOY.infrastructure_configuration(source, self.lock, scratch / "compile")
+            self.assertNotIn("sharedSkills", config)
+            self.assertEqual(values["platform"]["cetirun-operator"]["cetirun"]["helmValues"]["skills"], {"shared": False})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -355,10 +355,10 @@ it.each([
     }],
   });
   const user = userEvent.setup(); renderPage("/admin/sandboxes/flex-box/edit");
-  const poolInput = await screen.findByRole("textbox", { name: "Pool" });
-  expect(poolInput).toHaveValue("flex-site-a");
-  expect(poolInput).toBeDisabled();
-  expect(screen.getByRole("combobox", { name: "Runtime" })).toBeDisabled();
+  const poolSelect = await screen.findByRole("combobox", { name: "Pool" });
+  expect(poolSelect).toHaveValue("flex-site-a");
+  expect(poolSelect).toBeEnabled();
+  expect(screen.getByText(/Named pools enforce workload placement/)).toBeInTheDocument();
   await waitFor(() => expect(screen.getByRole("combobox", { name: "HOME StorageClass" })).toHaveValue("nfs-site-a"));
   expect(screen.queryByRole("option", { name: /example-csi/ })).not.toBeInTheDocument();
   const cpuRequest = screen.getByRole("textbox", { name: "Agent cpu request" });
@@ -387,4 +387,68 @@ it("blocks saving a named Sandbox when its pool is not registered", async () => 
   renderPage("/admin/sandboxes/example/edit");
   expect(await screen.findByText(/missing-pool pool is not registered/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});
+
+it("dynamically filters HOME StorageClasses and access modes when switching between Pool A and Pool B", async () => {
+  vi.mocked(api.getSandboxStorageOptions).mockResolvedValue({
+    storageClasses: [
+      { name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true },
+      { name: "nfs-site-a", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+      { name: "nfs-site-b", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+    ],
+    defaultStorageClassName: "aks-premium",
+    homeAccessModes: {},
+    pools: [
+      {
+        name: "flex-site-a",
+        type: "container",
+        allowedHomeStorageClasses: ["nfs-site-a"],
+        homeAccessModes: ["ReadWriteOncePod"],
+        skillsStorage: false,
+      },
+      {
+        name: "flex-site-b",
+        type: "container",
+        allowedHomeStorageClasses: ["nfs-site-b"],
+        homeAccessModes: ["ReadWriteOnce"],
+        skillsStorage: false,
+      },
+    ],
+  });
+  const user = userEvent.setup();
+  renderPage("/admin/sandboxes/new");
+  const poolSelect = await screen.findByRole("combobox", { name: "Pool" });
+  await waitFor(() => expect(poolSelect).toBeEnabled());
+  expect(screen.getByRole("combobox", { name: "Runtime" })).toHaveValue("container");
+  expect(poolSelect).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "HOME StorageClass" })).toHaveValue("");
+  expect(screen.getByText(/to load its approved HOME StorageClasses and access modes/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+
+  await user.selectOptions(poolSelect, "flex-site-a");
+  expect(screen.getByText(/workload placement onto the selected pool's nodes and storage only, not Portal user isolation/)).toBeInTheDocument();
+  const storageClassSelect = screen.getByRole("combobox", { name: "HOME StorageClass" });
+  const accessModeSelect = screen.getByRole("combobox", { name: "HOME access mode" });
+  expect(storageClassSelect).toHaveValue("nfs-site-a");
+  expect(screen.queryByRole("option", { name: /nfs-site-b/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /aks-premium/ })).not.toBeInTheDocument();
+  expect(accessModeSelect).toHaveValue("ReadWriteOncePod");
+  expect(screen.queryByRole("option", { name: "ReadWriteOnce" })).not.toBeInTheDocument();
+
+  await user.selectOptions(poolSelect, "flex-site-b");
+  expect(storageClassSelect).toHaveValue("nfs-site-b");
+  expect(screen.queryByRole("option", { name: /nfs-site-a/ })).not.toBeInTheDocument();
+  expect(accessModeSelect).toHaveValue("ReadWriteOnce");
+  expect(screen.queryByRole("option", { name: "ReadWriteOncePod" })).not.toBeInTheDocument();
+
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "flex-b-sandbox");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(api.createSandbox).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    name: "flex-b-sandbox",
+    type: "container",
+    pool: "flex-site-b",
+    storage: expect.objectContaining({
+      home: { storageClassName: "nfs-site-b", size: "10Gi", accessMode: "ReadWriteOnce" },
+    }),
+  })));
 });

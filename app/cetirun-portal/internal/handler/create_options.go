@@ -17,6 +17,7 @@ import (
 // choices. It is a form projection, not evidence of runtime authorization.
 type CreateOptionsResponse struct {
 	Team              string                   `json:"team"`
+	SandboxRequired   bool                     `json:"sandboxRequired,omitempty"`
 	PolicyName        string                   `json:"policyName,omitempty"`
 	AllowedAgentTypes []api.AgentType          `json:"allowedAgentTypes"`
 	AIGatewayEnabled  bool                     `json:"aiGatewayEnabled"`
@@ -59,14 +60,19 @@ func (h *InstanceHandler) GetCreateOptions(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, options.CreateOptionsResponse)
 }
 
+func (h *InstanceHandler) sandboxTeamRequired() bool {
+	return !h.Config.StandardRuntimeEnabled()
+}
+
 func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam string) (*creationOptions, error) {
 	team, sandboxRef, err := h.resolveSelectedTeam(r, requestedTeam)
 	if err != nil {
 		return nil, err
 	}
+	sandboxRequired := h.sandboxTeamRequired()
 	claims, _ := auth.ClaimsFromContext(r.Context())
 	options := &creationOptions{CreateOptionsResponse: CreateOptionsResponse{
-		Team: strings.TrimSpace(requestedTeam), AllowedAgentTypes: []api.AgentType{},
+		Team: strings.TrimSpace(requestedTeam), SandboxRequired: sandboxRequired, AllowedAgentTypes: []api.AgentType{},
 		AIGatewayEnabled: h.Config.AIGatewayEnabled,
 		Gateway:          AIGatewayCatalogResponse{SharedModels: []api.AIGatewayCatalogModel{}, AgentTypes: []api.AgentType{}},
 		AgentIdentity:    CreateIdentityOptions{Allowed: h.Config.AgentIdentityEnabled && claims.TenantID != "" && claims.ObjectID != ""},
@@ -89,6 +95,12 @@ func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam 
 	// is created with one.
 	options.Gateway.DecisionModels = nil
 	options.ModelRouters = teamModelRouterNames(team, nil)
+	if sandboxRequired && sandboxRef == "" {
+		if team == nil {
+			return block("sandbox_team_required", "Standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox to create an Agent.")
+		}
+		return block("sandbox_team_required", "The selected Team has no Sandbox configured, and standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox, or ask an administrator to bind a Sandbox and Agent Policy to this Team.")
+	}
 	if team != nil && team.Spec.PolicyConfigured() {
 		policy, err := h.Kube.GetAgentPolicy(r.Context(), team.Spec.AgentPolicyRef)
 		if err != nil {

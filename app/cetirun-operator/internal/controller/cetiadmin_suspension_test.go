@@ -235,3 +235,39 @@ func TestCetiAdminAgentDisabledKeepsStopFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestCetiAdminStopWaitsForOtherHandoffsOnlyWhenDisabled(t *testing.T) {
+	for _, change := range []string{"operator upgrade", "disable"} {
+		t.Run(change, func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			f.converge()
+			other, _ := f.target("other-agent", "ordinary-team", api.AgentTypeHermes, true)
+			other.Spec.Suspended = true
+			other.Spec.Helm.Maintenance = &api.HelmMaintenanceRequest{RequestID: "maintenance-other-agent", ExpectedRevision: 1}
+			other.Generation++
+			if err := f.kube.Update(f.ctx, other); err != nil {
+				t.Fatal(err)
+			}
+			if change == "disable" {
+				f.config.Enabled = false
+				f.updateConfig()
+			} else {
+				f.r.OperatorImage, f.r.ChartVersion = "registry.example.com/operator:0.1.1-test.2", "0.1.1-test.2"
+			}
+			var last error
+			for range 16 {
+				last = f.run()
+			}
+			state := f.state()
+			if change == "disable" {
+				if (state.Phase == cetiadmin.PhaseDisabled && state.Reason == "Disabled") || last == nil || !strings.Contains(last.Error(), "unresolved Helm maintenance") {
+					t.Fatalf("CetiAdmin was disabled while another Agent had an unresolved Helm maintenance handoff: phase %s, reason %s, error %v", state.Phase, state.Reason, last)
+				}
+				return
+			}
+			if !state.Bootstrapped || !state.CanRun() || state.OperatorImage != f.r.OperatorImage {
+				t.Fatalf("an operator upgrade waited for the handoff of another Agent: phase %s, reason %s", state.Phase, state.Reason)
+			}
+		})
+	}
+}

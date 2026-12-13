@@ -6,6 +6,7 @@ import type { AgentPolicyRateLimits } from "./rateLimits";
 export interface TeamSummary {
   name: string;
   role: string;
+  sandboxConfigured?: boolean;
 }
 
 export type AgentType = "openclaw" | "hermes" | "custom";

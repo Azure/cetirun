@@ -9,6 +9,7 @@ import type { AgentPolicyRateLimits } from "../types/rateLimits";
 
 export interface CreateOptions {
   team: string;
+  sandboxRequired?: boolean;
   policyName?: string;
   allowedAgentTypes: AgentType[];
   aiGatewayEnabled: boolean;
