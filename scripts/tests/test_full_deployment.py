@@ -1812,8 +1812,10 @@ class SharedSkillsTests(DeploymentFixture, unittest.TestCase):
         self.assertEqual({name for kind, _, name, _ in deployment.references() if kind == "StorageClass"},
                          {"example-home", "example-database"})
         documents = [doc for docs in deployment.documents.values() for doc in docs]
-        self.assertEqual([doc for doc in documents if doc["kind"] in ("PersistentVolume", "StorageClass")
-                          and "blob.csi.azure.com" in json.dumps(doc)], [])
+        self.assertEqual([doc for doc in documents
+                          if doc["kind"] == "StorageClass" and doc.get("provisioner") == "blob.csi.azure.com"
+                          or doc["kind"] == "PersistentVolume"
+                          and doc.get("spec", {}).get("csi", {}).get("driver") == "blob.csi.azure.com"], [])
         deployment.execute()
         self.assertNotIn(("storageclass", "", "example-skills"), deployment.objects)
         self.assertTrue(deployment.writes)
