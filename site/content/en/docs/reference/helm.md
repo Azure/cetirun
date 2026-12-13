@@ -389,7 +389,7 @@ Sources: [OpenClaw helpers]({{< repo "app/cetirun-chart/templates/agents/opencla
 | `networkPolicy.allowedInternalCIDRs` | `[]`. Each entry allows one internal CIDR on the listed ports. |
 | `sidecarScope.enabled` | `true`. It limits the scope of service discovery. |
 | `logger.enabled`, `logger.scanInterval` | `true`, 30 seconds |
-| `skills.shared` | `false`. An optional static Blob CSI PV and PVC. `make deploy` sets `true` from the `sharedSkills` block of the environment file. |
+| `skills.shared` | `false`. An optional static Blob CSI PV and PVC. `make deploy` sets `true` when the environment file has the `sharedSkills` block, and `false` without the block. |
 | `skills.protocol`, `skills.mountPath` | `nfs`, `/home/vibe/.aks/skills`. Native Agents mount shared skills directly, read-only. Custom exposes a read-only alias to its composed context view. |
 | `skills.secretName`, `skills.mountOptions` | Empty, `[]`. Non-NFS protocols must have a namespace-local staging Secret. |
 | `skills.npm`, `skills.clawHub` | Empty lists. The ClawHub installer is not implemented. |

@@ -73,7 +73,7 @@ The file contains these inputs:
 | `broker` | Separate credential namespace/release and Broker Chart values, for example, references to TLS Secrets that exist and references to provider credential Secrets. The helper stops if a provider Secret that the file names does not exist. Remove the providers that you do not register |
 | `platform` | Platform release/namespace and umbrella values, for example, admission, provider credentials, model deployments, and qualified Custom images |
 | `platform.values.cetirun-operator.cetiadmin` | CetiAdmin owner assignment, initial budget, exact API access, optional migration source, and runtime options |
-| `sharedSkills` | Necessary. The shared Skills storage fields that exist in the agent chart: storage class, resource group, account, and container. The helper sets `skills.shared: true` for all Agents. It examines only that the StorageClass exists, so provision the Blob NFS account and container first. Refer to [Storage](../../site/content/en/docs/operations/storage.md#shared-skills-storage-for-make-deploy) |
+| `sharedSkills` | Optional. The shared Skills storage fields that exist in the agent chart: storage class, resource group, account, and container. With the block, the helper sets `skills.shared: true` for all Agents. It checks only that the StorageClass exists, so provision the Blob NFS account and container first. Without the block, the helper sets `skills.shared: false`, and the cluster needs no Blob NFS storage for shared skills. Refer to [Storage](../../site/content/en/docs/operations/storage.md#shared-skills-storage-for-make-deploy) |
 | `skillMarketplace` | Optional. The Git repository of the [Skill Marketplace](#skill-marketplace), its credentials Secret, and its Blob NFS container |
 | `observability` | The ADX-Mon collection of logs, events, and metrics: the name of this CetiRun cluster in every row, the query URI of the Kusto cluster, its logs, metrics, and Agent logs databases, and the client ID of the ingestor's managed identity. Optional blocks turn on the alerter, the AI Gateway's content database, and the Portal's usage identity. See [Monitoring and logs](../../site/content/en/docs/operations/observability.md) |
 
@@ -603,7 +603,8 @@ Keep admission and hooks enabled throughout. Do not edit Helm release history.
 If the installation was user-paused, keep it paused. Do not resume it.
 
 Enable `sharedSkills.enabled` to use the top-level `sharedSkills` storage
-configuration. The built-in operations skill stays available when shared skills
+configuration. Without that block, `make deploy` refuses this setting. The
+built-in operations skill stays available when shared skills
 are disabled. For optional Workload Identity, set
 `azureWorkloadIdentity.clientId` to a managed identity that already exists. That
 identity must have a federation for the new recorded ServiceAccount. CetiAdmin
