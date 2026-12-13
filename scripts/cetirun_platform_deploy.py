@@ -349,6 +349,21 @@ def skill_marketplace(config, platform, *, operator_defaults=None):
             "cetirun-portal.skillMarketplace.enabled": True, "cetirun-portal.skillMarketplace.catalogNamespace": namespace}
 
 
+def shared_skills(config):
+    """The top-level sharedSkills block, or None when the environment file leaves it out.
+
+    The block names the Blob NFS storage of the shared skills volume, which every standard Agent then mounts. Without
+    the block, the cluster needs no Blob NFS storage for that volume, for example when its Sandboxes run only on AKS
+    Flex nodes that cannot reach Blob NFS.
+    """
+    if "sharedSkills" not in config:
+        return None
+    skills = mapping(config["sharedSkills"], "sharedSkills")
+    for field in ("storageClassName", "resourceGroup", "storageAccount", "containerName"):
+        required(config, "sharedSkills." + field)
+    return skills
+
+
 def observability(config, *, observability_defaults=None, gateway_defaults=None):
     """Platform values of the ADX-Mon collection, of the AI Gateway's content and of the Portal's usage identity, from
     their input block."""
@@ -541,6 +556,8 @@ def validate_cetiadmin(config, operator):
     for field in ("model.githubCopilot", "azureWorkloadIdentity.enabled", "sharedSkills.enabled", "monitor.enabled"):
         if type(get_value(admin, field)) is not bool:
             raise ValueError("cetiadmin." + field + " must be a boolean")
+    if admin["sharedSkills"]["enabled"] and shared_skills(config) is None:
+        raise ValueError("cetiadmin.sharedSkills.enabled needs the top-level sharedSkills block, which names the shared skills storage")
     namespaces = admin.get("platformReadNamespaces", [])
     if not isinstance(namespaces, list) or any(not resource_name(name, label=True, limit=63) for name in namespaces):
         raise ValueError("cetiadmin.platformReadNamespaces must contain valid namespace names")
@@ -958,8 +975,9 @@ def infrastructure_configuration(path, artifacts, scratch):
         raise ValueError("customRuntime contains fields unsupported by the published Operator")
     for field in ("storageClass", "storageSize", "accessMode"):
         required(raw_custom, field)
-    for field in ("storageClassName", "resourceGroup", "storageAccount", "containerName"):
-        required(config, "sharedSkills." + field)
+    if shared_skills(config) is None and get_value(operator, "cetirun.helmValues.skills.shared"):
+        raise ValueError("platform.values.cetirun-operator.cetirun.helmValues.skills.shared needs the top-level sharedSkills "
+                         "block, which names the StorageClass of the shared skills volume")
     ai = platform["cetirun-ai-gateway"]
     audiences = {
         operator.get("connectionsMCP", {}).get("audience"),
@@ -1304,10 +1322,8 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
         raise ValueError("Custom runtime requires explicitly qualified approvedImages pinned by digest")
     if len(custom["approvedImages"]) > 64:
         raise ValueError("Custom runtime approvedImages cannot contain more than 64 images")
-    skills = mapping(config.get("sharedSkills"), "sharedSkills")
-    for field in ("storageClassName", "resourceGroup", "storageAccount", "containerName"):
-        required(skills, field)
-    operator["cetirun"]["helmValues"]["skills"] = {**skills, "shared": True}
+    skills = shared_skills(config)
+    operator["cetirun"]["helmValues"]["skills"] = {**skills, "shared": True} if skills is not None else {"shared": False}
     for field in ("providerCredentials.existingSecret", "auth.masterKey.existingSecret", "auth.saltKey.existingSecret",
                   "auth.adminUI.passwordSecret.existingSecret", "redis.passwordSecret.existingSecret"):
         required(ai, field)
@@ -2016,7 +2032,9 @@ class Deployment:
             for value in entry.get("litellm_params", {}).values():
                 if isinstance(value, str) and value.startswith("os.environ/"):
                     refs.add(("Secret", c["platform"]["namespace"], ai["providerCredentials"]["existingSecret"], value.removeprefix("os.environ/")))
-        storage_classes = [operator["customRuntime"]["storageClass"], c["sharedSkills"]["storageClassName"]]
+        storage_classes = [operator["customRuntime"]["storageClass"]]
+        if shared_skills(c) is not None:
+            storage_classes.append(c["sharedSkills"]["storageClassName"])
         if bundled_postgresql_enabled(ai):
             storage_classes.append(c["platform"].get("postgresqlStorage", {}).get("storageClassName")
                                    or ai["postgresql"]["bundled"]["persistence"]["storageClass"])

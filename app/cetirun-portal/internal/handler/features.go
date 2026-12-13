@@ -22,6 +22,7 @@ type FeaturesResponse struct {
 	AgentToolsEnabled       bool     `json:"agentToolsEnabled"`
 	MaxInstancesPerUser     int      `json:"maxInstancesPerUser"`
 	AllowedAgentTypes       []string `json:"allowedAgentTypes"`
+	StandardRuntimeEnabled  bool     `json:"standardRuntimeEnabled"`
 	AIGatewayEnabled        bool     `json:"aiGatewayEnabled"`
 	SkillMarketplaceEnabled bool     `json:"skillMarketplaceEnabled"`
 	// UsageReportEnabled tells that the Portal is configured to read the AI
@@ -39,6 +40,7 @@ func (h *FeaturesHandler) GetFeatures(w http.ResponseWriter, r *http.Request) {
 		AgentToolsEnabled:       h.Config.AgentToolsEnabled,
 		MaxInstancesPerUser:     h.Config.MaxInstancesPerUser,
 		AllowedAgentTypes:       h.Config.AllowedAgentTypes,
+		StandardRuntimeEnabled:  h.Config.StandardRuntimeEnabled(),
 		AIGatewayEnabled:        h.Config.AIGatewayEnabled,
 		SkillMarketplaceEnabled: h.Config.SkillMarketplaceEnabled,
 		UsageReportEnabled:      h.Config.UsageEnabled,

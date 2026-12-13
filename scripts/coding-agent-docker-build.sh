@@ -56,7 +56,8 @@ args=(
 if [[ "${push}" == "true" ]]; then
   "${script_dir}/cetirun-release-metadata.sh" check-push-registry "${registry}"
   args+=(--push)
-  buildx_driver="$(docker buildx inspect --bootstrap | awk '/^Driver:/ { print $2; exit }')"
+  buildx_driver=""
+  if buildx_driver="$(docker buildx inspect --bootstrap 2>/dev/null | awk '/^Driver:/ { print $2; exit }')"; then :; fi
   cetirun_configure_sbom_attestation "${buildx_driver}"
   args+=("${CETIRUN_SBOM_ATTESTATION_ARGS[@]}")
 else

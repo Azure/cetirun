@@ -37,6 +37,10 @@ type Config struct {
 	MaxInstancesPerUser int
 	// AllowedAgentTypes controls type availability in the form and backend.
 	AllowedAgentTypes []string
+	// StandardRuntimeDisabled disables non-Sandbox standard Helm Agent creation
+	// (default kata-vm-isolation RuntimeClass) on Kata-less clusters. Zero value
+	// keeps standard creation enabled by default.
+	StandardRuntimeDisabled bool
 	// SandboxRuntimes pins deployment-approved built-in creation inputs.
 	SandboxRuntimes map[string]SandboxRuntime
 	// SandboxControllerDefaults requires the common Sandbox executor.
@@ -102,6 +106,14 @@ func Load() Config {
 		slog.Error("Invalid Sandbox runtime profiles; controller defaults are disabled")
 		controllerDefaults = false
 	}
+	rawStandardRuntime := strings.TrimSpace(os.Getenv("FEATURE_STANDARD_RUNTIME_ENABLED"))
+	standardRuntimeDisabled := false
+	if rawStandardRuntime != "" && rawStandardRuntime != "true" {
+		if rawStandardRuntime != "false" {
+			slog.Error("Invalid FEATURE_STANDARD_RUNTIME_ENABLED; standard runtime creation is disabled")
+		}
+		standardRuntimeDisabled = true
+	}
 	return Config{
 		CustomChatEnabled:                  os.Getenv("FEATURE_CUSTOM_CHAT_ENABLED") == "true",
 		ChatIdentityRealm:                  os.Getenv("CHAT_IDENTITY_REALM"),
@@ -112,6 +124,7 @@ func Load() Config {
 		NoticeBanner:                       os.Getenv("NOTICE_BANNER"),
 		MaxInstancesPerUser:                envOrDefaultInt("MAX_INSTANCES_PER_USER", 1),
 		AllowedAgentTypes:                  envOrDefaultAgentTypes("ALLOWED_AGENT_TYPES", defaultAllowedAgentTypes),
+		StandardRuntimeDisabled:            standardRuntimeDisabled,
 		SandboxRuntimes:                    runtimes,
 		SandboxControllerDefaults:          controllerDefaults,
 		AgentIdentityEnabled:               os.Getenv("FEATURE_AGENT_IDENTITY_ENABLED") == "true",
@@ -141,6 +154,10 @@ func Load() Config {
 		UsageADXDatabase: os.Getenv("USAGE_ADX_DATABASE"),
 		UsageClusterName: os.Getenv("USAGE_CLUSTER_NAME"),
 	}
+}
+
+func (c Config) StandardRuntimeEnabled() bool {
+	return !c.StandardRuntimeDisabled
 }
 
 func (c Config) AgentTypeAllowed(kind string) bool {

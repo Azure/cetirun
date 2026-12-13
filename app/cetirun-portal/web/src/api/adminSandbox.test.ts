@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSandbox, getSandboxStorageOptions, updateSandbox, type SandboxUpsertRequest } from "./adminSandbox";
+import { filterSandboxStorageOptions } from "./sandboxStorageFilter";
 
 const request: SandboxUpsertRequest = {
   name: "example",
@@ -28,6 +29,7 @@ describe("admin Sandbox defaults", () => {
     fetchMock.mockReset();
     vi.stubGlobal("fetch", fetchMock);
   });
+  afterEach(() => vi.unstubAllGlobals());
 
   it.each([undefined, null, "kata", "gvisor", "container"] as const)("preserves the request type %s and every resource field", async (type) => {
     const body: SandboxUpsertRequest = { ...request, type };
@@ -69,5 +71,40 @@ describe("admin Sandbox defaults", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/admin/sandbox-storage-options", expect.objectContaining({
       headers: { "Content-Type": "application/json" },
     }));
+  });
+
+  it("encodes (type, pool) query parameters and ignores TanStack Query context objects", async () => {
+    const empty = { storageClasses: [], defaultStorageClassName: "", homeAccessModes: {} };
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify(empty), { status: 200, headers: { "content-type": "application/json" } })),
+    );
+    await getSandboxStorageOptions({ queryKey: ["admin", "sandbox-storage-options"] });
+    await getSandboxStorageOptions({ type: "container", pool: "flex-site-a" });
+    await getSandboxStorageOptions({ type: "kata" });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/admin/sandbox-storage-options");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/admin/sandbox-storage-options?type=container&pool=flex-site-a");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/v1/admin/sandbox-storage-options?type=kata");
+  });
+
+  it("returns empty StorageClasses and default when unpooled runtime is unregistered", () => {
+    const options = {
+      storageClasses: [{ name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true }],
+      defaultStorageClassName: "aks-premium",
+      homeAccessModes: {},
+      pools: [{
+        name: "flex-site-a",
+        type: "container" as const,
+        homeAccessModes: ["ReadWriteOncePod" as const],
+        storageClasses: ["aks-premium"],
+        defaultStorageClassName: "aks-premium",
+      }],
+    };
+    expect(filterSandboxStorageOptions(options, "container", "")).toEqual({
+      registered: false,
+      poolTypeMismatch: false,
+      storageClasses: [],
+      homeAccessModes: [],
+      defaultStorageClassName: "",
+    });
   });
 });

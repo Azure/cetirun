@@ -290,9 +290,11 @@ collected.
 {{/*
 The collector's configuration. Its listener binds the Pod's loopback address:
 it serves only the collector's own metrics, which it scrapes itself, and no
-write endpoint. The kubelet is scraped at the node's name, which the collector
-replaces for $(HOSTNAME), with the collector's service account, which may read
-node metrics only.
+write endpoint. The kubelet is scraped at the node's IP address, which the
+collector replaces for $(HOSTIP), with the collector's service account, which
+may read node metrics only. A Pod cannot always resolve the name of its node,
+for example on an AKS Flex node behind NAT. The scrape client does not verify
+the kubelet's certificate, so the address does not have to be in it.
 */}}
 {{- define "cetirun-observability.collectorConfig" -}}
 {{- $toml := "cetirun-observability.toml" -}}
@@ -341,9 +343,9 @@ drop-metrics = [
 ]
 static-scrape-target = [
   { host-regex = ".*", url = "http://127.0.0.1:8080/metrics", namespace = {{ include $toml .Release.Namespace }}, pod = {{ include $toml (include "cetirun-observability.collectorName" .) }}, container = "collector" },
-  { host-regex = ".*", url = "https://$(HOSTNAME):10250/metrics/cadvisor", namespace = "kube-system", pod = "kubelet", container = "cadvisor" },
-  { host-regex = ".*", url = "https://$(HOSTNAME):10250/metrics/resource", namespace = "kube-system", pod = "kubelet", container = "resource" },
-  { host-regex = ".*", url = "https://$(HOSTNAME):10250/metrics", namespace = "kube-system", pod = "kubelet", container = "kubelet" },
+  { host-regex = ".*", url = "https://$(HOSTIP):10250/metrics/cadvisor", namespace = "kube-system", pod = "kubelet", container = "cadvisor" },
+  { host-regex = ".*", url = "https://$(HOSTIP):10250/metrics/resource", namespace = "kube-system", pod = "kubelet", container = "resource" },
+  { host-regex = ".*", url = "https://$(HOSTIP):10250/metrics", namespace = "kube-system", pod = "kubelet", container = "kubelet" },
 ]
 
 [[host-log]]

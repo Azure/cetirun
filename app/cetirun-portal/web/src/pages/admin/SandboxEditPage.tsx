@@ -5,7 +5,17 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Divider, Field, Input, MessageBar, Select, Spinner, Text } from "@fluentui/react-components";
-import { createSandbox, getSandbox, getSandboxStorageOptions, updateSandbox, type SandboxHomeAccessMode, type SandboxSpec, type SandboxUpsertRequest } from "../../api/adminSandbox";
+import {
+  createSandbox,
+  getSandbox,
+  getSandboxStorageOptions,
+  updateSandbox,
+  type SandboxHomeAccessMode,
+  type SandboxSpec,
+  type SandboxStorageOptions,
+  type SandboxUpsertRequest,
+} from "../../api/adminSandbox";
+import { filterSandboxStorageOptions } from "../../api/sandboxStorageFilter";
 import { AdminConfigurationErrorMessage } from "../../components/AdminConfigurationErrorMessage";
 
 type SandboxForm = SandboxUpsertRequest & SandboxSpec;
@@ -26,6 +36,43 @@ const emptyForm: SandboxForm = {
   storage: { home: { storageClassName: "", size: "10Gi", accessMode: "ReadWriteOncePod" }, scratch: { sizeLimit: "1Gi" } },
 };
 
+function applyTargetSelection(
+  current: SandboxForm,
+  nextType: SandboxSpec["type"],
+  nextPool: string,
+  options: SandboxStorageOptions | undefined,
+): SandboxForm {
+  const trimmedPool = nextPool.trim();
+  const next: SandboxForm = {
+    ...current,
+    type: nextType,
+    pool: trimmedPool || undefined,
+  };
+  if (!options) {
+    return next;
+  }
+  const filtered = filterSandboxStorageOptions(options, nextType, trimmedPool);
+  let storageClassName = current.storage.home.storageClassName;
+  if (!filtered.storageClasses.some((item) => item.name === storageClassName)) {
+    storageClassName = filtered.defaultStorageClassName || (filtered.storageClasses.length === 1 ? filtered.storageClasses[0].name : "");
+  }
+  let accessMode = current.storage.home.accessMode;
+  if (filtered.homeAccessModes.length > 0 && !filtered.homeAccessModes.includes(accessMode)) {
+    accessMode = filtered.homeAccessModes[0];
+  }
+  return {
+    ...next,
+    storage: {
+      ...current.storage,
+      home: {
+        ...current.storage.home,
+        storageClassName,
+        accessMode,
+      },
+    },
+  };
+}
+
 export function SandboxEditPage() {
   const { name } = useParams<{ name: string }>();
   const isCreate = !name;
@@ -35,29 +82,42 @@ export function SandboxEditPage() {
   const [submitError, setSubmitError] = useState<Error | null>(null);
   const { data: existing, isLoading, error } = useQuery({ queryKey: ["admin", "sandbox", name], queryFn: () => getSandbox(name!), enabled: !isCreate });
   const storageOptions = useQuery({ queryKey: ["admin", "sandbox-storage-options"], queryFn: getSandboxStorageOptions, retry: false });
-  const allClasses = storageOptions.data?.storageClasses ?? [];
+  const pools = storageOptions.data?.pools ?? [];
   const namedPool = form.pool?.trim() || "";
-  const selectedPool = namedPool
-    ? storageOptions.data?.pools?.find((item) => item.name === namedPool && item.type === form.type)
-    : undefined;
-  const classes = namedPool
-    ? (selectedPool ? allClasses.filter((item) => selectedPool.allowedHomeStorageClasses.includes(item.name)) : [])
-    : allClasses;
-  const homeAccessModes = namedPool
-    ? (selectedPool?.homeAccessModes ?? [])
-    : (storageOptions.data?.homeAccessModes[form.type] ?? []);
+  const defaultRegisteredTypes = runtimeOrder.filter((type) => (storageOptions.data?.homeAccessModes[type]?.length ?? 0) > 0);
+  const poolRegisteredTypes = runtimeOrder.filter((type) => pools.some((item) => item.type === type));
+  // Only runtimes registered directly or through a named pool appear as registered.
+  const registeredTypes = runtimeOrder.filter((type) => defaultRegisteredTypes.includes(type) || poolRegisteredTypes.includes(type));
+  const hasDefaultForType = defaultRegisteredTypes.includes(form.type);
+  const targetOptions = storageOptions.data ? filterSandboxStorageOptions(storageOptions.data, form.type, namedPool) : undefined;
+  const selectedPool = targetOptions?.selectedPool;
+  const classes = targetOptions?.storageClasses ?? [];
+  const homeAccessModes = targetOptions?.homeAccessModes ?? [];
   const selectedStorageClassIsApproved = classes.some((item) => item.name === form.storage.home.storageClassName);
   const selectedAccessModeIsSupported = homeAccessModes.includes(form.storage.home.accessMode);
-  // Only runtimes the platform registered appear in the storage options.
-  const registeredTypes = runtimeOrder.filter((type) => (storageOptions.data?.homeAccessModes[type]?.length ?? 0) > 0);
-  const selectedTypeIsRegistered = namedPool ? !!selectedPool : registeredTypes.includes(form.type);
+  const selectedTypeIsRegistered = targetOptions?.registered ?? false;
   const runtimeOptionsReady = !!storageOptions.data && !storageOptions.isFetching && !storageOptions.isError;
+  const showPoolSelector = pools.length > 0 || !!namedPool;
   useEffect(() => {
     if (!isCreate || !storageOptions.data || storageOptions.isError) return;
-    const registered = runtimeOrder.filter((type) => (storageOptions.data.homeAccessModes[type]?.length ?? 0) > 0);
-    if (registered.length === 0 || registered.includes(form.type)) return;
-    setForm((current) => ({ ...current, type: registered[0] }));
-  }, [isCreate, storageOptions.data, storageOptions.isError, form.type]);
+    const data = storageOptions.data;
+    const availablePools = data.pools ?? [];
+    const defaultTypes = runtimeOrder.filter((type) => (data.homeAccessModes[type]?.length ?? 0) > 0);
+    const poolTypes = runtimeOrder.filter((type) => availablePools.some((item) => item.type === type));
+    const registered = runtimeOrder.filter((type) => defaultTypes.includes(type) || poolTypes.includes(type));
+    if (registered.length === 0) return;
+    const nextType = registered.includes(form.type) ? form.type : registered[0];
+    const currentPool = form.pool?.trim() || "";
+    let nextPool = currentPool;
+    if (!currentPool && !defaultTypes.includes(nextType)) {
+      const matchingPools = availablePools.filter((item) => item.type === nextType);
+      if (matchingPools.length === 1) {
+        nextPool = matchingPools[0].name;
+      }
+    }
+    if (nextType === form.type && nextPool === currentPool) return;
+    setForm((current) => applyTargetSelection(current, nextType, nextPool, data,));
+  }, [isCreate, storageOptions.data, storageOptions.isError, form.type, form.pool]);
   useEffect(() => {
     if (existing) {
       setForm({
@@ -73,17 +133,16 @@ export function SandboxEditPage() {
   }, [existing]);
   useEffect(() => {
     if (!isCreate || !storageOptions.data || form.storage.home.storageClassName) return;
-    const configuredDefault = storageOptions.data.defaultStorageClassName;
-    const configuredClassExists = storageOptions.data.storageClasses.some((item) => item.name === configuredDefault);
-    const selected = configuredClassExists ? configuredDefault : storageOptions.data.storageClasses.length === 1 ? storageOptions.data.storageClasses[0].name : "";
+    if (!namedPool && !hasDefaultForType && pools.some((item) => item.type === form.type)) return;
+    const configuredDefault = targetOptions?.defaultStorageClassName ?? "";
+    const selected = configuredDefault || (classes.length === 1 ? classes[0].name : "");
     if (selected) setForm((current) => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, storageClassName: selected } } }));
-  }, [isCreate, storageOptions.data, form.storage.home.storageClassName]);
+  }, [isCreate, storageOptions.data, targetOptions?.defaultStorageClassName, classes, form.storage.home.storageClassName, namedPool, hasDefaultForType, pools, form.type]);
   useEffect(() => {
     if (!isCreate || !storageOptions.data) return;
-    const supportedModes = storageOptions.data.homeAccessModes[form.type] ?? [];
-    if (supportedModes.includes(form.storage.home.accessMode) || supportedModes.length === 0) return;
-    setForm((current) => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, accessMode: supportedModes[0] } } }));
-  }, [isCreate, storageOptions.data, form.storage.home.accessMode, form.type]);
+    if (homeAccessModes.includes(form.storage.home.accessMode) || homeAccessModes.length === 0) return;
+    setForm((current) => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, accessMode: homeAccessModes[0] } } }));
+  }, [isCreate, storageOptions.data, homeAccessModes, form.storage.home.accessMode]);
   const success = () => {
     queryClient.invalidateQueries({ queryKey: ["admin", "sandboxes"] });
     if (name) queryClient.invalidateQueries({ queryKey: ["admin", "sandbox", name] });
@@ -99,9 +158,22 @@ export function SandboxEditPage() {
     }
     if (storageOptions.isFetching) { setSubmitError(new Error("Approved StorageClasses are still loading.")); return; }
     if (storageOptions.isError) { setSubmitError(new Error("Approved StorageClasses could not be loaded. Retry before saving.")); return; }
+    if (!selectedTypeIsRegistered) { setSubmitError(new Error(namedPool ? `The ${namedPool} pool is not registered for the ${form.type} runtime.` : `Choose a registered pool or runtime.`)); return; }
     if (!selectedStorageClassIsApproved) { setSubmitError(new Error("Choose an approved StorageClass used for Agent HOME.")); return; }
-    if (!selectedAccessModeIsSupported) { setSubmitError(new Error(`Choose a HOME access mode supported by the ${form.type} runtime.`)); return; }
-    mutation.mutate({ ...form, name: form.name?.trim(), storage: { ...form.storage, home: { ...form.storage.home, storageClassName: form.storage.home.storageClassName.trim() } } });
+    if (!selectedAccessModeIsSupported) { setSubmitError(new Error(namedPool ? `Choose a HOME access mode supported by pool ${namedPool}.` : `Choose a HOME access mode supported by the ${form.type} runtime.`)); return; }
+    const payload: SandboxUpsertRequest = {
+      ...form,
+      name: form.name?.trim(),
+      storage: { ...form.storage, home: { ...form.storage.home, storageClassName: form.storage.home.storageClassName.trim() } },
+    };
+    if (namedPool) {
+      payload.pool = namedPool;
+    } else if (!isCreate && existing?.pool) {
+      payload.pool = "";
+    } else {
+      delete payload.pool;
+    }
+    mutation.mutate(payload);
   };
   if (!isCreate && isLoading) return <Spinner label="Loading Sandbox..." />;
   if (!isCreate && error) return <MessageBar intent="error">Failed to load: {error.message}</MessageBar>;
@@ -110,17 +182,62 @@ export function SandboxEditPage() {
       <h1 className="portal-page-title portal-page-title--section">{isCreate ? "New Sandbox" : `Sandbox: ${name}`}</h1>
       <p className="portal-page-lede">A Sandbox defines reusable runtime, resource and storage settings. The selected runtime requires an explicitly registered RuntimeClass and verified handler; the StorageClass must also be approved.</p>
       <Field label="Name" required><Input value={form.name || ""} disabled={!isCreate} onChange={(_, data) => setForm(current => ({ ...current, name: data.value }))} placeholder="e.g. standard" required /></Field>
-      <Field label="Runtime" required hint={namedPool ? "Named pool Sandboxes keep their registered pool and runtime type." : "Only runtimes that the platform registered are listed."}><Select value={form.type} disabled={!runtimeOptionsReady || !!namedPool} onChange={event => {
+      <Field label="Runtime" required hint="Only runtimes that the platform registered are listed."><Select value={form.type} disabled={!runtimeOptionsReady} onChange={event => {
         const type = event.target.value as SandboxSpec["type"];
-        setForm(current => ({ ...current, type }));
+        const matchingPools = pools.filter((item) => item.type === type);
+        const keepCurrentPool = !!namedPool && matchingPools.some((item) => item.name === namedPool);
+        let nextPool = keepCurrentPool ? namedPool : "";
+        if (!nextPool && !defaultRegisteredTypes.includes(type) && matchingPools.length === 1) {
+          nextPool = matchingPools[0].name;
+        }
+        setForm(current => applyTargetSelection(current, type, nextPool, storageOptions.data));
       }}>
         {runtimeOrder.filter((type) => !registeredTypes.includes(type) && (type === form.type || type === existing?.type)).map((type) =>
           <option key={type} value={type}>{runtimeLabels[type]}{runtimeOptionsReady && !(namedPool && selectedPool && type === form.type) ? " (not registered)" : ""}</option>)}
         {registeredTypes.map((type) => <option key={type} value={type}>{runtimeLabels[type]}</option>)}
       </Select></Field>
-      {namedPool && <Field label="Pool" hint="Preserved when saving edits to this Sandbox."><Input value={namedPool} disabled /></Field>}
+      {showPoolSelector && (
+        <Field
+          label="Pool"
+          required={!hasDefaultForType}
+          hint="Selects a registered runtime pool and filters approved HOME StorageClasses and access modes."
+        >
+          <Select
+            value={namedPool}
+            disabled={!runtimeOptionsReady}
+            onChange={event => {
+              const nextPool = event.target.value;
+              const matchedPool = pools.find((item) => item.name === nextPool);
+              const nextType = matchedPool ? matchedPool.type : form.type;
+              setForm(current => applyTargetSelection(current, nextType, nextPool, storageOptions.data));
+            }}
+          >
+            {hasDefaultForType ? (
+              <option value="">(default — no named pool)</option>
+            ) : (
+              <option value="" disabled={isCreate || !!existing?.pool}>
+                {isCreate || !!existing?.pool ? "Choose a registered pool" : "(default — not registered)"}
+              </option>
+            )}
+            {namedPool && !pools.some((item) => item.name === namedPool) && (
+              <option value={namedPool}>{namedPool}{runtimeOptionsReady ? " (not registered)" : ""}</option>
+            )}
+            {pools.map((poolOption) => (
+              <option key={poolOption.name} value={poolOption.name}>
+                {poolOption.name}{poolOption.type !== form.type ? ` (${runtimeLabels[poolOption.type]})` : ""}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      )}
+      {namedPool && (
+        <MessageBar intent="info">
+          Named pools enforce workload placement onto the selected pool&apos;s nodes and storage only, not Portal user isolation. Any signed-in Portal user can select any Team.
+        </MessageBar>
+      )}
       {runtimeOptionsReady && !namedPool && registeredTypes.length === 0 && <MessageBar intent="warning">No Sandbox runtime is registered. Register a runtime before creating a Sandbox.</MessageBar>}
-      {runtimeOptionsReady && !namedPool && registeredTypes.length > 0 && !selectedTypeIsRegistered && <MessageBar intent="warning">The {runtimeLabels[form.type]} runtime is not registered. Agents cannot start in this Sandbox until it is registered.</MessageBar>}
+      {runtimeOptionsReady && !namedPool && registeredTypes.length > 0 && !hasDefaultForType && !pools.some((item) => item.type === form.type) && <MessageBar intent="warning">The {runtimeLabels[form.type]} runtime is not registered. Agents cannot start in this Sandbox until it is registered.</MessageBar>}
+      {runtimeOptionsReady && !namedPool && !hasDefaultForType && pools.some((item) => item.type === form.type) && <MessageBar intent="info">Choose a registered pool for the {runtimeLabels[form.type]} runtime to load its approved HOME StorageClasses and access modes.</MessageBar>}
       {runtimeOptionsReady && namedPool && !selectedPool && <MessageBar intent="warning">The {namedPool} pool is not registered for the {runtimeLabels[form.type]} runtime. Agents cannot start in this Sandbox until it is registered.</MessageBar>}
       {form.type === "container" && <MessageBar intent="warning">Ordinary containers share the node kernel and do not provide Kata VM isolation. AgentPolicy, HOME ownership and lifecycle controls still apply. Resource limits are per container; no VM overhead is added automatically.</MessageBar>}
       {!isCreate && <Text size={300}>Changing this configuration does not convert a running Agent to another runtime. Use a separate Sandbox and a new Agent for a different backend.</Text>}
@@ -138,8 +255,8 @@ export function SandboxEditPage() {
       </div>)}
       <Divider />
       <h2 className="portal-section-title">Agent HOME</h2>
-      <Field label="HOME StorageClass" required hint="Choose an approved StorageClass for Agent HOME.">
-        <Select value={form.storage.home.storageClassName} required disabled={storageOptions.isFetching || storageOptions.isError || classes.length === 0}
+      <Field label="HOME StorageClass" required hint={namedPool ? `Choose a StorageClass approved for pool ${namedPool}.` : "Choose an approved StorageClass for Agent HOME."}>
+        <Select value={form.storage.home.storageClassName} required disabled={storageOptions.isFetching || storageOptions.isError || (!namedPool && !hasDefaultForType && pools.some((item) => item.type === form.type)) || classes.length === 0}
           onChange={event => {
             const storageClassName = event.target.value;
             setForm(current => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, storageClassName } } }));
@@ -151,22 +268,22 @@ export function SandboxEditPage() {
       </Field>
       {storageOptions.isPending && <Spinner size="tiny" label="Loading approved StorageClasses..." />}
       {storageOptions.isError && <MessageBar intent="warning">Failed to load approved StorageClasses: {storageOptions.error.message}</MessageBar>}
-      {!storageOptions.isPending && !storageOptions.isError && classes.length === 0 && <MessageBar intent="warning">No approved StorageClasses are available. Configure one before creating a Sandbox.</MessageBar>}
-      {!storageOptions.isPending && !storageOptions.isError && form.storage.home.storageClassName && !selectedStorageClassIsApproved && <MessageBar intent="warning">The selected StorageClass is no longer available or approved. Choose another StorageClass before saving.</MessageBar>}
+      {!storageOptions.isPending && !storageOptions.isError && selectedTypeIsRegistered && classes.length === 0 && <MessageBar intent="warning">No approved StorageClasses are available{namedPool ? ` for pool ${namedPool}` : ""}. Configure one before creating a Sandbox.</MessageBar>}
+      {!storageOptions.isPending && !storageOptions.isError && selectedTypeIsRegistered && form.storage.home.storageClassName && !selectedStorageClassIsApproved && <MessageBar intent="warning">The selected StorageClass is no longer available or approved{namedPool ? ` for pool ${namedPool}` : ""}. Choose another StorageClass before saving.</MessageBar>}
       <Button type="button" appearance="subtle" style={{ alignSelf: "flex-start" }} disabled={storageOptions.isFetching} onClick={() => { void storageOptions.refetch(); }}>{storageOptions.isError ? "Retry StorageClasses" : "Refresh StorageClasses"}</Button>
       <Field label="HOME size" required><Input value={form.storage.home.size} required onChange={(_, data) => setForm(current => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, size: data.value } } }))} /></Field>
-      <Field label="HOME access mode" required hint="The selected runtime determines the supported access modes."><Select value={form.storage.home.accessMode} disabled={storageOptions.isFetching || storageOptions.isError || homeAccessModes.length === 0} onChange={event => {
+      <Field label="HOME access mode" required hint={namedPool ? `Pool ${namedPool} determines the supported access modes.` : "The selected runtime determines the supported access modes."}><Select value={form.storage.home.accessMode} disabled={storageOptions.isFetching || storageOptions.isError || homeAccessModes.length === 0} onChange={event => {
         const accessMode = event.target.value as SandboxHomeAccessMode;
         setForm(current => ({ ...current, storage: { ...current.storage, home: { ...current.storage.home, accessMode } } }));
       }}>
-        {!selectedAccessModeIsSupported && <option value={form.storage.home.accessMode}>{form.storage.home.accessMode}{storageOptions.data && !storageOptions.isError ? " (not supported by this runtime)" : ""}</option>}
+        {!selectedAccessModeIsSupported && <option value={form.storage.home.accessMode}>{form.storage.home.accessMode}{storageOptions.data && !storageOptions.isError ? (namedPool ? ` (not supported by pool ${namedPool})` : " (not supported by this runtime)") : ""}</option>}
         {homeAccessModes.map((accessMode) => <option key={accessMode} value={accessMode}>{accessMode}</option>)}
       </Select></Field>
-      {!storageOptions.isPending && !storageOptions.isError && !selectedAccessModeIsSupported && <MessageBar intent="warning">The selected HOME access mode is not supported by the {form.type} runtime. Choose a supported mode before saving.</MessageBar>}
+      {!storageOptions.isPending && !storageOptions.isError && selectedTypeIsRegistered && !selectedAccessModeIsSupported && <MessageBar intent="warning">The selected HOME access mode is not supported by {namedPool ? `pool ${namedPool}` : `the ${form.type} runtime`}. Choose a supported mode before saving.</MessageBar>}
       <Field label="Scratch size limit" required><Input value={form.storage.scratch.sizeLimit} required onChange={(_, data) => setForm(current => ({ ...current, storage: { ...current.storage, scratch: { sizeLimit: data.value } } }))} /></Field>
       {submitError && <AdminConfigurationErrorMessage error={submitError} />}
       <div className="portal-form-actions">
-        <Button appearance="primary" type="submit" disabled={mutation.isPending || !!existing?.deleting || storageOptions.isFetching || storageOptions.isError || !selectedStorageClassIsApproved || !selectedAccessModeIsSupported}>{mutation.isPending ? "Saving..." : isCreate ? "Create" : "Save"}</Button>
+        <Button appearance="primary" type="submit" disabled={mutation.isPending || !!existing?.deleting || storageOptions.isFetching || storageOptions.isError || !selectedTypeIsRegistered || !selectedStorageClassIsApproved || !selectedAccessModeIsSupported}>{mutation.isPending ? "Saving..." : isCreate ? "Create" : "Save"}</Button>
         <Button type="button" onClick={() => navigate("/admin/sandboxes")}>Cancel</Button>
       </div>
     </form>

@@ -12,7 +12,7 @@ RUN test "$(go env GOVERSION)" = "go$(cat /go-version)"
 
 # The upstream Helm binary can embed an older, vulnerable Go standard library.
 # Download checksum-pinned source, retaining the shared CLI version lock.
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/azurelinux/base/core:3.0@sha256:a333b3233076d8b47d63237760e7b36576c0fe47fbf670d5d3517d2fd6fe5030 AS helm-source
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/azurelinux/base/core:3.0@sha256:3d80808f5246bec33b0ba1c13c11ae5639fb322520b4781a8ca8e061e3817cf9 AS helm-source
 RUN tdnf install -y ca-certificates python3 && tdnf clean all
 COPY scripts/ci/install_tools.py scripts/ci/prepare_helm_source.py scripts/ci/tools.json /tools/
 RUN python3 /tools/prepare_helm_source.py --output-dir /out
@@ -63,7 +63,7 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build \
 
 # ──────────────────────────────────────────────
 # Runtime stage
-FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:11ecd8f7cd1cad0e4fbb565ab98768f1a2ce35cb2730c867217baac011ae8645
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:84b96d08965f8a5ecd638076e9dc2e3e11ba306b980a6ab8882dd8110b08170a
 ARG VERSION
 ARG GIT_SHA
 

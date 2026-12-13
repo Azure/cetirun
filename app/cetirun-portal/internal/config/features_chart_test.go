@@ -50,6 +50,22 @@ func TestCustomChartKeepsAgentIdentitySeparate(t *testing.T) {
 		if env["ALLOWED_AGENT_TYPES"] != tc.want {
 			t.Fatalf("type availability = %q, want %q", env["ALLOWED_AGENT_TYPES"], tc.want)
 		}
+		if env["FEATURE_STANDARD_RUNTIME_ENABLED"] != "true" {
+			t.Fatalf("default FEATURE_STANDARD_RUNTIME_ENABLED = %q, want true", env["FEATURE_STANDARD_RUNTIME_ENABLED"])
+		}
+	}
+	kataless := append(append([]string{}, args...), "--set", "features.standardRuntimeEnabled=false")
+	output, err = exec.Command(helm, kataless...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("standardRuntimeEnabled=false render: %v\n%s", err, output)
+	}
+	env, _ := renderedPortal(t, output)
+	if env["FEATURE_STANDARD_RUNTIME_ENABLED"] != "false" {
+		t.Fatalf("FEATURE_STANDARD_RUNTIME_ENABLED = %q, want false", env["FEATURE_STANDARD_RUNTIME_ENABLED"])
+	}
+	badStandard := append(append([]string{}, args...), "--set-string", "features.standardRuntimeEnabled=false")
+	if out, err := exec.Command(helm, badStandard...).CombinedOutput(); err == nil || !strings.Contains(string(out), "features.standardRuntimeEnabled must be a boolean") {
+		t.Fatalf("non-boolean standardRuntimeEnabled was accepted: %v\n%s", err, out)
 	}
 	args = append(args, "--set", "features.agentIdentityEnabled=true")
 	output, err = exec.Command(helm, args...).CombinedOutput()
