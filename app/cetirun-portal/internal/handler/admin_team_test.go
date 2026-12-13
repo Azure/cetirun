@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -408,5 +409,128 @@ func TestAdminTeamRequiresCurrentVersion(t *testing.T) {
 		if w.Code != want {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
+	}
+}
+
+// A Sandbox in a named pool without skills storage, such as an AKS Flex pool,
+// cannot run Team skills. The platform fixture registers the Kata runtime and
+// the container pools flex-site-a and flex-site-b, both without skills storage.
+func poolSandboxFixtures() []client.Object {
+	return []client.Object{
+		&cetirunv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "flex"},
+			Spec: cetirunv1alpha1.SandboxSpec{Type: cetirunv1alpha1.SandboxContainer, Pool: "flex-site-b"}},
+		&cetirunv1alpha1.AgentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "multi-policy"}, Spec: cetirunv1alpha1.AgentPolicySpec{
+			SandboxSelection: cetirunv1alpha1.SandboxSelectionPolicy{AllowMultiple: true},
+			Skills:           cetirunv1alpha1.AgentPolicySkills{Allowed: []string{"npm:@scope/skill"}},
+		}},
+	}
+}
+
+func assertTeamSkillsRefused(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400: %s", w.Code, w.Body.String())
+	}
+	for _, part := range []string{`"invalid_team_binding"`, "Sandbox flex uses pool flex-site-b, which does not support Team skills or skill storage",
+		"Remove the skills and the skill storage from this Team, or remove the Sandbox"} {
+		if !strings.Contains(w.Body.String(), part) {
+			t.Errorf("response does not contain %q: %s", part, w.Body.String())
+		}
+	}
+}
+
+func TestAdminTeamRefusesSkillsOnSandboxesWithoutSkillsStorage(t *testing.T) {
+	storage := &TeamSkillStorageDTO{ResourceGroup: "example-rg", StorageAccount: "exampleskills", ContainerName: "skills"}
+	for _, test := range []struct {
+		name      string
+		sandboxes []string
+		skills    []string
+		storage   *TeamSkillStorageDTO
+		refused   bool
+	}{
+		{name: "skills on a pool without skills storage", sandboxes: []string{"flex"}, skills: []string{"npm:@scope/skill"}, refused: true},
+		{name: "skill storage on a pool without skills storage", sandboxes: []string{"flex"}, storage: storage, refused: true},
+		{name: "skills on an AKS Sandbox and a pool without skills storage", sandboxes: []string{"standard", "flex"}, skills: []string{"npm:@scope/skill"}, refused: true},
+		{name: "no skills on a pool without skills storage", sandboxes: []string{"flex"}},
+		{name: "skills and skill storage on an AKS Sandbox", sandboxes: []string{"standard"}, skills: []string{"npm:@scope/skill"}, storage: storage},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, platform, cfg := multiPoolStorageFixture()
+			h := newAdminTeamHandler(append(platform, poolSandboxFixtures()...)...)
+			h.Config = cfg
+			body, _ := json.Marshal(TeamUpsertRequest{Name: "example", AgentPolicyRef: "multi-policy", SandboxRefs: test.sandboxes,
+				DefaultSandboxRef: test.sandboxes[0], Skills: test.skills, SkillStorage: test.storage})
+			w := httptest.NewRecorder()
+			h.CreateTeam(w, httptest.NewRequest(http.MethodPost, "/api/v1/admin/teams", bytes.NewReader(body)))
+			if !test.refused {
+				if w.Code != http.StatusCreated {
+					t.Fatalf("status %d, want 201: %s", w.Code, w.Body.String())
+				}
+				return
+			}
+			assertTeamSkillsRefused(t, w)
+			if _, err := h.Kube.GetTeam(context.Background(), "example"); !kube.IsNotFound(err) {
+				t.Fatalf("refused Team was created: %v", err)
+			}
+		})
+	}
+}
+
+func TestAdminTeamUpdateRefusesSkillsOnSandboxesWithoutSkillsStorage(t *testing.T) {
+	// The Team of a pool without skills storage may already have Agents; an update must not add skills either.
+	team := &cetirunv1alpha1.Team{ObjectMeta: metav1.ObjectMeta{Name: "flex-team"},
+		Spec: cetirunv1alpha1.TeamSpec{AgentPolicyRef: "multi-policy", SandboxRefs: []string{"flex"}, DefaultSandboxRef: "flex"}}
+	_, platform, cfg := multiPoolStorageFixture()
+	h := newAdminTeamHandler(append(append(platform, poolSandboxFixtures()...), team)...)
+	h.Config = cfg
+	current, err := h.Kube.GetTeam(context.Background(), team.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(TeamUpsertRequest{UID: string(current.UID), ResourceVersion: current.ResourceVersion, AgentPolicyRef: "multi-policy",
+		SandboxRefs: []string{"flex"}, DefaultSandboxRef: "flex", Skills: []string{"npm:@scope/skill"}})
+	r := httptest.NewRequest(http.MethodPut, "/api/v1/admin/teams/flex-team", bytes.NewReader(body))
+	r.SetPathValue("name", team.Name)
+	w := httptest.NewRecorder()
+	h.UpdateTeam(w, r)
+	assertTeamSkillsRefused(t, w)
+	stored, err := h.Kube.GetTeam(context.Background(), team.Name)
+	if err != nil || len(stored.Spec.Skills) != 0 || stored.ResourceVersion != current.ResourceVersion {
+		t.Fatalf("refused update changed the Team: %+v, %v", stored, err)
+	}
+}
+
+func TestAdminTeamSkillsSupportNeedsTheApprovedPlatformConfiguration(t *testing.T) {
+	cm, platform, cfg := multiPoolStorageFixture()
+	withoutConfiguration := func() []client.Object {
+		objects := slices.DeleteFunc(slices.Clone(platform), func(object client.Object) bool { return object == client.Object(cm) })
+		return append(objects, poolSandboxFixtures()...)
+	}
+	create := func(h *AdminTeamHandler, sandbox string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(TeamUpsertRequest{Name: "example", AgentPolicyRef: "multi-policy", SandboxRefs: []string{sandbox},
+			DefaultSandboxRef: sandbox, Skills: []string{"npm:@scope/skill"}})
+		w := httptest.NewRecorder()
+		h.CreateTeam(w, httptest.NewRequest(http.MethodPost, "/api/v1/admin/teams", bytes.NewReader(body)))
+		return w
+	}
+
+	// The configuration cannot be read: a Team with skills and a pool Sandbox is not created.
+	h := newAdminTeamHandler(withoutConfiguration()...)
+	h.Config = cfg
+	if w := create(h, "flex"); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "sandbox_storage_unavailable") {
+		t.Fatalf("unchecked pool accepted: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := h.Kube.GetTeam(context.Background(), "example"); !kube.IsNotFound(err) {
+		t.Fatalf("unchecked Team was created: %v", err)
+	}
+	// A Team without pool Sandboxes does not read the configuration.
+	if w := create(h, "standard"); w.Code != http.StatusCreated {
+		t.Fatalf("AKS Team refused: %d %s", w.Code, w.Body.String())
+	}
+
+	// Without a configured platform source, Sandbox admission alone checks the pools.
+	h = newAdminTeamHandler(withoutConfiguration()...)
+	if w := create(h, "flex"); w.Code != http.StatusCreated {
+		t.Fatalf("status %d without a platform source: %s", w.Code, w.Body.String())
 	}
 }

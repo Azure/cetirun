@@ -6,6 +6,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -458,6 +459,7 @@ func (h *AdminTeamHandler) validateTeamBindings(w http.ResponseWriter, r *http.R
 	if message := validateTeamModelRouters(req.ModelRouters); message != "" {
 		return invalid(message)
 	}
+	boxes := make([]*cetirunv1alpha1.Sandbox, 0, len(req.SandboxRefs))
 	for _, name := range req.SandboxRefs {
 		box, err := h.Kube.GetSandbox(r.Context(), name)
 		if err != nil {
@@ -466,6 +468,39 @@ func (h *AdminTeamHandler) validateTeamBindings(w http.ResponseWriter, r *http.R
 		}
 		if !box.DeletionTimestamp.IsZero() {
 			return invalid("A selected Sandbox is being deleted")
+		}
+		boxes = append(boxes, box)
+	}
+	if len(req.Skills) > 0 || req.SkillStorage != nil {
+		return h.validateTeamSkillsSupport(w, r, boxes)
+	}
+	return true
+}
+
+// validateTeamSkillsSupport refuses Team skills and skill storage when an
+// allowed Sandbox runs in a named pool without skills storage, which Sandbox
+// admission also refuses, with a message that names the Sandbox and its pool.
+// Without the approved platform configuration, admission alone checks this.
+// The configuration lists skills support only for named pools.
+func (h *AdminTeamHandler) validateTeamSkillsSupport(w http.ResponseWriter, r *http.Request, boxes []*cetirunv1alpha1.Sandbox) bool {
+	pooled := slices.ContainsFunc(boxes, func(box *cetirunv1alpha1.Sandbox) bool { return box.Spec.Pool != "" })
+	if !pooled || h.Config.SandboxStoragePlatformNamespace == "" || h.Config.SandboxStoragePlatformConfigMapName == "" {
+		return true
+	}
+	options, err := h.Kube.GetSandboxStorageOptions(r.Context(), h.Config.SandboxStoragePlatformNamespace, h.Config.SandboxStoragePlatformConfigMapName)
+	if err != nil {
+		slog.Error("admin: read Sandbox pools for Team skills", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "sandbox_storage_unavailable", "Unable to check whether the Sandbox pools support Team skills. Retry or ask the platform administrator to check the configuration and Portal read permissions.")
+		return false
+	}
+	for _, box := range boxes {
+		for _, pool := range options.Pools {
+			if pool.Name == box.Spec.Pool && !pool.SkillsStorage {
+				writeError(w, http.StatusBadRequest, "invalid_team_binding", fmt.Sprintf(
+					"Sandbox %s uses pool %s, which does not support Team skills or skill storage. Remove the skills and the skill storage from this Team, or remove the Sandbox. Give skills only to Teams whose Sandboxes all support them, for example AKS Kata Sandboxes.",
+					box.Name, pool.Name))
+				return false
+			}
 		}
 	}
 	return true

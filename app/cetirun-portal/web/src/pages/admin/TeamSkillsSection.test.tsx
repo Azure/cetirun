@@ -31,14 +31,15 @@ const catalog: SkillMarketplaceCatalog = {
 };
 
 /** The section with its selection kept like the Team editor keeps it. */
-function Harness({ initial, allowed, catalog: shown = catalog, onChange }: {
+function Harness({ initial, allowed, catalog: shown = catalog, locked, onChange }: {
   initial: string[];
   allowed?: string[];
   catalog?: SkillMarketplaceCatalog | null;
+  locked?: string;
   onChange?: (names: string[]) => void;
 }) {
   const [value, setValue] = useState(initial);
-  return <TeamSkillsSection value={value} allowed={allowed} catalog={shown} onChange={(names) => { setValue(names); onChange?.(names); }} />;
+  return <TeamSkillsSection value={value} allowed={allowed} catalog={shown} locked={locked} onChange={(names) => { setValue(names); onChange?.(names); }} />;
 }
 
 describe("Team skill helpers", () => {
@@ -145,6 +146,21 @@ describe("TeamSkillsSection", () => {
     for (const name of ["code-review", "pdf-tools", "web-search"]) {
       expect(screen.getByRole("checkbox", { name })).toBeDisabled();
     }
+  });
+
+  it("adds no skill while locked but keeps chosen ones removable", async () => {
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    render(<Harness initial={["pdf-tools"]} locked="No skill can be added now." onChange={onChange} />);
+    expect(screen.getByText("No skill can be added now.")).toBeInTheDocument();
+    for (const name of ["code-review", "web-search"]) {
+      expect(screen.getByRole("checkbox", { name })).toBeDisabled();
+    }
+    const pdf = screen.getByRole("checkbox", { name: "pdf-tools" });
+    expect(pdf).toBeEnabled();
+    await user.click(pdf);
+    expect(onChange).toHaveBeenLastCalledWith([]);
+    expect(screen.getByRole("checkbox", { name: "pdf-tools" })).toBeDisabled();
   });
 
   it("keeps chosen skills removable while the catalog is not known", async () => {
