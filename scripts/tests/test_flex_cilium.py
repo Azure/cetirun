@@ -65,12 +65,7 @@ def valid_target():
     )
 
 
-def healthy_snapshot(*, profile="A", path_mtu=1500):
-    connectivity = {
-        "directPrivateL3": profile == "A",
-        "boundaryTunnel": profile == "B",
-        "natOnlyWithoutVPN": profile == "nat-only",
-    }
+def healthy_snapshot(*, path_mtu=1420):
     return {
         "target": {
             "clusterId": EXAMPLE_CLUSTER_ID,
@@ -79,9 +74,18 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
         "kubernetesVersion": "v1.37.1",
         "versions": {
             "aksFlexNode": "0.4.0",
+            "unbounded": "0.27.0",
+            "unboundedRunningPods": {
+                "unbounded-net-node-aks-0": {"node": "aks-system-0", "ready": True, "version": "0.27.0"},
+                "unbounded-net-node-gw-0": {"node": "aks-extgw1-0", "ready": True, "version": "0.27.0"},
+                "unbounded-net-node-gw-1": {"node": "aks-extgw1-1", "ready": True, "version": "0.27.0"},
+                "unbounded-net-node-flex-0": {"node": "flex-site-a-01", "ready": True, "version": "0.27.0"},
+            },
             "cilium": "1.20.5",
             "ciliumRunningPods": {
                 "cilium-aks-0": {"node": "aks-system-0", "ready": True, "version": "1.20.5"},
+                "cilium-gw-0": {"node": "aks-extgw1-0", "ready": True, "version": "1.20.5"},
+                "cilium-gw-1": {"node": "aks-extgw1-1", "ready": True, "version": "1.20.5"},
                 "cilium-flex-0": {"node": "flex-site-a-01", "ready": True, "version": "1.20.5"},
             },
             "csiDriverNfs": "4.11.0",
@@ -96,12 +100,13 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
             },
         },
         "aks": {
-            "autoUpgradeChannel": "patch",
+            "autoUpgradeChannel": "none",
             "networkPlugin": "none",
             "podCidr": "10.83.0.0/16",
             "serviceCidr": "10.84.0.0/16",
             "agentPools": [
                 {"name": "system", "localDNSMode": "Disabled"},
+                {"name": "extgw1", "localDNSMode": "Disabled"},
                 {"name": "kata", "localDNSMode": "Disabled"},
             ],
             "istio": {
@@ -110,21 +115,104 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
                 "proxyRedirectionMechanism": "InitContainers",
             },
         },
+        "unbounded": {
+            "installed": True,
+            "version": "0.27.0",
+            "controllerReady": True,
+            "nodeDaemonSetReady": True,
+            "sites": [
+                {
+                    "name": "cluster",
+                    "manageCniPlugin": False,
+                    "assignmentEnabled": True,
+                    "nodeCidrs": ["10.81.0.0/16"],
+                    "podCidrs": ["10.83.0.0/17"],
+                    "localCidrs": [],
+                },
+                {
+                    "name": "flex-site-a",
+                    "manageCniPlugin": False,
+                    "assignmentEnabled": True,
+                    "nodeCidrs": ["10.82.1.0/24"],
+                    "podCidrs": ["10.83.128.0/18"],
+                    "localCidrs": ["10.82.1.6/32"],
+                },
+            ],
+            "gatewayPools": [
+                {
+                    "name": "extgw1",
+                    "type": "External",
+                    "tunnelProtocol": "WireGuard",
+                    "healthCheckEnabled": True,
+                    "nodeSelector": {"net.unbounded-cloud.io/gateway": "aks-public"},
+                    "routedCidrs": [],
+                    "matchedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
+                    "readyNodeCount": 2,
+                    "readyPublicIPNodeCount": 2,
+                },
+                {
+                    "name": "flex-gw-site-a",
+                    "type": "Internal",
+                    "tunnelProtocol": "WireGuard",
+                    "healthCheckEnabled": True,
+                    "nodeSelector": {"unbounded-cloud.io/gateway-pool": "flex-gw-site-a"},
+                    "routedCidrs": ["10.82.1.6/32"],
+                    "matchedNodes": ["flex-gw-a-01"],
+                    "readyNodeCount": 1,
+                    "readyPublicIPNodeCount": 0,
+                },
+            ],
+            "siteGatewayPoolAssignments": [
+                {
+                    "name": "cluster-extgw1",
+                    "enabled": True,
+                    "sites": ["cluster"],
+                    "gatewayPools": ["extgw1"],
+                },
+                {
+                    "name": "flex-site-a-flex-gw",
+                    "enabled": True,
+                    "sites": ["flex-site-a"],
+                    "gatewayPools": ["flex-gw-site-a"],
+                },
+            ],
+            "gatewayPoolPeerings": [
+                {
+                    "name": "extgw1-flex-gw-site-a",
+                    "enabled": True,
+                    "gatewayPools": ["extgw1", "flex-gw-site-a"],
+                    "tunnelProtocol": "WireGuard",
+                    "healthCheckEnabled": True,
+                },
+            ],
+            "missingPodCIDRNodes": [],
+        },
         "cilium": {
             "version": "1.20.5",
-            "clusterPoolIPv4CIDR": "10.83.0.0/16",
-            "bpfLbSockHostnsOnly": "true",
-            "kubeProxyReplacement": True,
-            "wireguardEnabled": True,
-            "strictModeEgress": True,
-            "strictModeEgressCIDR": "10.83.0.0/16",
-            "strictModeIngress": True,
-            "mtu": path_mtu,
+            "ipamMode": "kubernetes",
+            "devices": "{eth+,en+,bond+}",
+            "bpfLbSock": "false",
+            "bpfLbSockHostnsOnly": "false",
+            "kubeProxyReplacement": False,
+            "wireguardEnabled": False,
+            "bpfMasquerade": False,
+            "hostLegacyRouting": True,
+            "autoDirectNodeRoutes": False,
+            "operatorTolerations": [
+                {"key": "CriticalAddonsOnly", "operator": "Exists"},
+                {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
+                {"key": "node.kubernetes.io/unreachable", "operator": "Exists"},
+                {"key": "node.cilium.io/agent-not-ready", "operator": "Exists"},
+            ],
+            "operatorNodeSelector": {
+                "kubernetes.io/os": "linux",
+                "kubernetes.azure.com/mode": "system",
+            },
+            "mtu": 1350,
             "unreachableNodes": 0,
             "controllersFailing": 0,
         },
         "firewall": {name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
-        "connectivity": connectivity,
         "measuredPathMTU": path_mtu,
         "networks": {
             "aksNodeCIDRs": ["10.81.0.0/16"],
@@ -136,9 +224,14 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
         },
         "cniOwnership": {
             "activeCNIs": ["cilium"],
-            "kubeProxyReplacement": True,
-            "serviceOwners": ["cilium-kube-proxy-replacement"],
-            "unboundedComponents": [],
+            "kubeProxyReplacement": False,
+            "serviceOwners": ["kube-proxy", "unbounded-net-kube-proxy"],
+            "unboundedComponents": [
+                "unbounded-net-controller",
+                "unbounded-net-kube-proxy-flex-site-a",
+                "unbounded-net-node",
+            ],
+            "aksServiceOwnerPresent": True,
             "flexServiceOwnerPresent": True,
         },
         "nodes": {
@@ -148,7 +241,42 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
                     "labels": {"kubernetes.io/os": "linux", "kubernetes.azure.com/mode": "system"},
                     "taints": [],
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0",
+                    "podCIDR": "10.83.0.0/24",
+                    "ready": True,
                     "internalIPs": ["10.81.1.4"],
+                    "externalIPs": [],
+                },
+                {
+                    "name": "aks-extgw1-0",
+                    "labels": {"kubernetes.io/os": "linux", "net.unbounded-cloud.io/gateway": "aks-public"},
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                    "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/0",
+                    "podCIDR": "10.83.1.0/24",
+                    "ready": True,
+                    "internalIPs": ["10.81.1.5"],
+                    "externalIPs": ["198.51.100.50"],
+                },
+                {
+                    "name": "aks-extgw1-1",
+                    "labels": {"kubernetes.io/os": "linux", "net.unbounded-cloud.io/gateway": "aks-public"},
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                    "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/1",
+                    "podCIDR": "10.83.2.0/24",
+                    "ready": True,
+                    "internalIPs": ["10.81.1.6"],
+                    "externalIPs": ["198.51.100.51"],
+                },
+            ],
+            "flexGateways": [
+                {
+                    "name": "flex-gw-a-01",
+                    "labels": {"kubernetes.io/os": "linux", "unbounded-cloud.io/gateway-pool": "flex-gw-site-a"},
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                    "providerID": "",
+                    "podCIDR": "10.83.128.0/24",
+                    "ready": True,
+                    "internalIPs": ["10.82.1.4"],
+                    "externalIPs": [],
                 },
             ],
             "flex": [
@@ -166,7 +294,10 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
                         },
                     ],
                     "providerID": "",
+                    "podCIDR": "10.83.129.0/24",
+                    "ready": True,
                     "internalIPs": ["10.82.1.11"],
+                    "externalIPs": [],
                 },
             ],
         },
@@ -194,6 +325,9 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
                 "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
                 "iptablesMode": "nft",
                 "iptablesNftNetAdminOnly": True,
+                "unboundedEncapIntact": True,
+                "ciliumAttachedToTunnelDevices": False,
+                "nodeDotOneReservedHost": True,
             },
         ],
         "csi": {
@@ -319,7 +453,11 @@ def passing_governance_evidence(
                 },
             }
         elif case_id == "large-payload-mtu-wireguard-recovery":
-            entry["subResults"] = {"largePayloadTransfer": "passed", "wireguardRecovery": "passed"}
+            entry["subResults"] = {
+                "largePayloadTransfer": "passed",
+                "gatewayFailover": "passed",
+                "daemonsetRestartCoexistence": "passed",
+            }
         elif case_id == "pool-scoped-nfs-provisioning":
             entry["subResults"] = {"provisioning": "passed", "crossPoolIsolation": "passed"}
         elif case_id == "cross-tunnel-from-endpoints":
@@ -628,32 +766,56 @@ class FlexCiliumCLITests(unittest.TestCase):
 
 
 class ProbeEnvironmentTests(unittest.TestCase):
-    def test_probe_environment_profile_a_passes_with_exact_underlay_mtu(self):
-        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(profile="A", path_mtu=1500))
-        self.assertEqual(result["status"], "passed")
+    def test_probe_environment_unbounded_cilium_passes_with_pinned_1350_mtu(self):
+        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(path_mtu=1420))
+        self.assertEqual(result["status"], "passed", result)
         self.assertFalse(result["qualifiesExecution"])
         self.assertTrue(result["readOnly"])
-        self.assertEqual(result["recommendedProfile"], "Profile A")
-        self.assertEqual(result["recommendedCiliumMTU"], 1500)
+        self.assertEqual(result["networkArchitecture"], "unbounded-cilium-vxlan")
+        self.assertEqual(result["recommendedCiliumMTU"], 1350)
         self.assertTrue(result["supportedInV1"])
 
-    def test_probe_environment_profile_b_does_not_double_subtract_mtu(self):
-        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(profile="B", path_mtu=1400))
-        self.assertEqual(result["status"], "passed")
-        self.assertEqual(result["recommendedProfile"], "Profile B")
-        self.assertEqual(result["recommendedCiliumMTU"], 1400)
-        mtu_check = next(c for c in result["checks"] if c["check"] == "path-mtu")
-        self.assertFalse(mtu_check["details"]["manualSubtractionApplied"])
-
-    def test_probe_environment_nat_only_without_tunnel_is_flagged_unsupported(self):
-        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(profile="nat-only", path_mtu=1400))
-        self.assertEqual(result["status"], "blocked")
-        self.assertIsNone(result["recommendedProfile"])
+    def test_probe_environment_rejects_pure_cilium_without_unbounded_net(self):
+        snap = healthy_snapshot()
+        snap["unbounded"]["installed"] = False
+        result = flex.evaluate_probe_environment(valid_target(), snap)
+        self.assertEqual(result["status"], "failed")
+        self.assertIsNone(result["networkArchitecture"])
         self.assertIsNone(result["recommendedCiliumMTU"])
         self.assertFalse(result["supportedInV1"])
-        mtu_check = next(c for c in result["checks"] if c["check"] == "path-mtu")
-        self.assertEqual(mtu_check["status"], "unsupported")
-        self.assertEqual(mtu_check["reason"], "nat-only-without-direct-l3-or-boundary-tunnel-unsupported")
+        unb_check = next(c for c in result["checks"] if c["check"] == "unbounded-underlay")
+        self.assertEqual(unb_check["status"], "failed")
+        self.assertEqual(unb_check["reason"], "pure-cilium-without-unbounded-net-unsupported-in-v1")
+
+    def test_probe_environment_rejects_single_gateway_overlapping_assignment_and_bootstrap_drift(self):
+        # < 2 Ready public-IP External GatewayPool nodes
+        snap_single_gw = healthy_snapshot()
+        snap_single_gw["unbounded"]["gatewayPools"][0]["readyPublicIPNodeCount"] = 1
+        res_single = flex.evaluate_probe_environment(valid_target(), snap_single_gw)
+        self.assertEqual(res_single["status"], "failed")
+        chk_single = next(c for c in res_single["checks"] if c["check"] == "unbounded-underlay")
+        self.assertIn("requires-at-least-2-ready-public-ip-nodes", chk_single["reason"])
+
+        # Overlapping direct flex-site-a -> extgw1 assignment alongside active flex-gw GatewayPoolPeering
+        snap_overlap = healthy_snapshot()
+        snap_overlap["unbounded"]["siteGatewayPoolAssignments"].append({
+            "name": "stale-direct-flex-site-a-extgw1",
+            "enabled": True,
+            "sites": ["flex-site-a"],
+            "gatewayPools": ["extgw1"],
+        })
+        res_overlap = flex.evaluate_probe_environment(valid_target(), snap_overlap)
+        self.assertEqual(res_overlap["status"], "failed")
+        chk_overlap = next(c for c in res_overlap["checks"] if c["check"] == "unbounded-underlay")
+        self.assertIn("overlapping-site-gateway-pool-assignment:flex-site-a", chk_overlap["reason"])
+
+        # AKS patch exceeding installed Unbounded v0.27.0 bootstrap artifacts (max 1.37.1)
+        snap_patch = healthy_snapshot()
+        snap_patch["kubernetesVersion"] = "v1.37.2"
+        res_patch = flex.evaluate_probe_environment(valid_target(), snap_patch)
+        self.assertEqual(res_patch["status"], "failed")
+        chk_patch = next(c for c in res_patch["checks"] if c["check"] == "unbounded-underlay")
+        self.assertIn("aks-patch-exceeds-unbounded-bootstrap-artifacts", chk_patch["reason"])
 
     def test_probe_environment_cluster_uid_mismatch_fails_closed_immediately(self):
         snap = healthy_snapshot()
@@ -663,30 +825,76 @@ class ProbeEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(result["checks"]), 1)
         self.assertEqual(result["checks"][0]["reason"], "cluster-uid-mismatch")
 
-    def test_probe_environment_rejects_pod_cidr_mismatch(self):
-        snap = healthy_snapshot()
-        snap["cilium"]["clusterPoolIPv4CIDR"] = "10.244.0.0/16"
-        result = flex.evaluate_probe_environment(valid_target(), snap)
-        self.assertEqual(result["status"], "failed")
-        check = next(c for c in result["checks"] if c["check"] == "pod-cidr-alignment")
-        self.assertEqual(check["status"], "failed")
-        self.assertEqual(check["reason"], "aks-pod-cidr-cilium-cluster-pool-mismatch")
-
-    def test_probe_environment_rejects_bpf_lb_sock_hostns_only_missing_or_false(self):
-        for value in (None, "", "false", False):
-            with self.subTest(value=value):
+    def test_probe_environment_rejects_unset_devices_bpf_displacement_and_missing_bootstrap_tolerations(self):
+        for bad_devices in ("", None, "*", "{eth+,unbounded+}", "{eth+,wg+}"):
+            with self.subTest(devices=bad_devices):
                 snap = healthy_snapshot()
-                snap["cilium"]["bpfLbSockHostnsOnly"] = value
+                snap["cilium"]["devices"] = bad_devices
                 result = flex.evaluate_probe_environment(valid_target(), snap)
                 self.assertEqual(result["status"], "failed")
-                check = next(c for c in result["checks"] if c["check"] == "cilium-socket-lb")
+                check = next(c for c in result["checks"] if c["check"] == "cilium-coexistence")
                 self.assertEqual(check["status"], "failed")
 
-    def test_probe_environment_rejects_istio_cni_chaining_and_localdns_and_old_k8s(self):
+        snap_bpf = healthy_snapshot()
+        snap_bpf["flexHostReadiness"][0]["unboundedEncapIntact"] = False
+        res_bpf = flex.evaluate_probe_environment(valid_target(), snap_bpf)
+        self.assertEqual(res_bpf["status"], "failed")
+        self.assertIn(
+            "bpf-displacement-on-unbounded0",
+            next(c for c in res_bpf["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+        snap_dot1 = healthy_snapshot()
+        snap_dot1["flexHostReadiness"][0]["nodeDotOneReservedHost"] = False
+        res_dot1 = flex.evaluate_probe_environment(valid_target(), snap_dot1)
+        self.assertEqual(res_dot1["status"], "failed")
+        self.assertIn(
+            "node-dot-one-not-reserved-host",
+            next(c for c in res_dot1["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+        snap_tol = healthy_snapshot()
+        snap_tol["cilium"]["operatorTolerations"] = [{"key": "CriticalAddonsOnly", "operator": "Exists"}]
+        res_tol = flex.evaluate_probe_environment(valid_target(), snap_tol)
+        self.assertEqual(res_tol["status"], "failed")
+        self.assertIn(
+            "cilium-operator-missing-bootstrap-toleration",
+            next(c for c in res_tol["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+    def test_probe_environment_rejects_socket_lb_not_false_or_cluster_pool_or_bad_mtu(self):
+        for value in (None, "", "true", True):
+            with self.subTest(bpfLbSock=value):
+                snap = healthy_snapshot()
+                snap["cilium"]["bpfLbSock"] = value
+                result = flex.evaluate_probe_environment(valid_target(), snap)
+                self.assertEqual(result["status"], "failed")
+                check = next(c for c in result["checks"] if c["check"] == "cilium-coexistence")
+                self.assertIn("cilium-socket-lb-must-be-false", check["reason"])
+
+        snap_ipam = healthy_snapshot()
+        snap_ipam["cilium"]["ipamMode"] = "cluster-pool"
+        res_ipam = flex.evaluate_probe_environment(valid_target(), snap_ipam)
+        self.assertEqual(res_ipam["status"], "failed")
+        self.assertIn(
+            "cilium-ipam-mode-must-be-kubernetes",
+            next(c for c in res_ipam["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+        snap_mtu = healthy_snapshot(path_mtu=1380)
+        res_mtu = flex.evaluate_probe_environment(valid_target(), snap_mtu)
+        self.assertEqual(res_mtu["status"], "failed")
+        self.assertIn(
+            "underlay-path-mtu-below-1420-or-missing",
+            next(c for c in res_mtu["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+    def test_probe_environment_rejects_istio_cni_chaining_localdns_old_k8s_and_non_none_autoupgrade(self):
         cases = [
             ("cni-chaining", lambda s: s["aks"]["istio"].update(proxyRedirectionMechanism="CNIChaining"), "aks-managed-istio"),
             ("localdns", lambda s: s["aks"]["agentPools"][0].update(localDNSMode="Required"), "aks-localdns-disabled"),
             ("old-k8s", lambda s: s.update(kubernetesVersion="v1.36.9"), "kubernetes-version"),
+            ("patch-upgrade-rejected", lambda s: s["aks"].update(autoUpgradeChannel="patch"), "aks-auto-upgrade-channel"),
             ("rapid-upgrade", lambda s: s["aks"].update(autoUpgradeChannel="rapid"), "aks-auto-upgrade-channel"),
             ("azure-cni-plugin", lambda s: s["aks"].update(networkPlugin="azure"), "aks-network-plugin"),
         ]
@@ -1064,24 +1272,31 @@ class RegistrationDraftTests(unittest.TestCase):
 
 class StatusDriftTests(unittest.TestCase):
     def test_status_healthy_when_aligned_with_pinned_v1_matrix(self):
-        result = flex.evaluate_status(valid_target(), healthy_snapshot(profile="B", path_mtu=1400))
-        self.assertEqual(result["status"], "healthy")
+        result = flex.evaluate_status(valid_target(), healthy_snapshot(path_mtu=1420))
+        self.assertEqual(result["status"], "healthy", result)
         self.assertTrue(result["readOnly"])
         self.assertFalse(result["qualifiesExecution"])
         self.assertEqual(result["findings"], [])
+        self.assertTrue(result["unboundedGatewayHA"]["compliant"])
+        self.assertTrue(result["bpfCoexistence"]["compliant"])
+        self.assertTrue(result["socketLB"]["compliant"])
 
-    def test_status_detects_version_mtu_wireguard_cidr_and_ownership_drift(self):
-        snap = healthy_snapshot(profile="B", path_mtu=1400)
+    def test_status_detects_unbounded_gateway_bpf_socketlb_cidr_and_ownership_drift(self):
+        snap = healthy_snapshot(path_mtu=1420)
         snap["kubernetesVersion"] = "v1.38.0"
-        snap["aks"]["autoUpgradeChannel"] = "stable"
+        snap["aks"]["autoUpgradeChannel"] = "patch"
+        snap["versions"]["unbounded"] = "0.26.0"
         snap["versions"]["cilium"] = "1.19.4"
         snap["versions"]["aksFlexNode"] = "0.3.9"
         snap["versions"]["csiDriverNfs"] = "4.9.0"
         snap["aks"]["istio"]["proxyRedirectionMechanism"] = "CNIChaining"
-        snap["cilium"]["bpfLbSockHostnsOnly"] = "false"
-        snap["cilium"]["strictModeIngress"] = False
-        snap["cilium"]["mtu"] = 1255  # wrong manual double-subtraction
+        snap["cilium"]["bpfLbSock"] = "true"
+        snap["cilium"]["devices"] = ""
+        snap["flexHostReadiness"][0]["unboundedEncapIntact"] = False
+        snap["unbounded"]["gatewayPools"][0]["readyPublicIPNodeCount"] = 1
+        snap["cilium"]["mtu"] = 1255
         snap["nodes"]["flex"][0]["internalIPs"] = ["10.82.99.10"]  # outside flexNodeCIDRs
+        snap["cniOwnership"]["kubeProxyReplacement"] = True
         snap["cniOwnership"]["serviceOwners"] = ["cilium-kube-proxy-replacement", "unbounded-net-kube-proxy"]
 
         result = flex.evaluate_status(valid_target(), snap)
@@ -1089,23 +1304,26 @@ class StatusDriftTests(unittest.TestCase):
         self.assertFalse(result["qualifiesExecution"])
         self.assertTrue(result["versionDrift"]["kubernetesMinorDrifted"])
         self.assertTrue(result["versionDrift"]["aksAutoUpgradeRisk"])
+        self.assertTrue(result["versionDrift"]["unboundedDrifted"])
         self.assertTrue(result["versionDrift"]["ciliumDrifted"])
         self.assertTrue(result["versionDrift"]["aksFlexNodeDrifted"])
         self.assertTrue(result["versionDrift"]["csiDriverNfsDrifted"])
         self.assertTrue(result["versionDrift"]["managedIstioDrifted"])
         self.assertFalse(result["socketLB"]["compliant"])
-        self.assertFalse(result["wireguardAndMTU"]["mtuMatchesUnderlay"])
+        self.assertFalse(result["unboundedGatewayHA"]["compliant"])
+        self.assertFalse(result["bpfCoexistence"]["compliant"])
+        self.assertFalse(result["wireguardAndMTU"]["mtuCompliant"])
         self.assertEqual(len(result["cidrDrift"]["unregisteredFlexNodeIPs"]), 1)
         self.assertFalse(result["ownership"]["compliant"])
 
     def test_cli_status_and_probe_via_snapshot_mock(self):
-        snap = healthy_snapshot(profile="A", path_mtu=1500)
+        snap = healthy_snapshot(path_mtu=1420)
         with patch.object(flex, "read_json_file", return_value=snap):
             code_probe, out_probe = invoke_cli(["probe-environment", *target_argv(), "--snapshot-file", "in-memory.json"])
             code_status, out_status = invoke_cli(["status", *target_argv(), "--snapshot-file", "in-memory.json"])
-        self.assertEqual(code_probe, 0)
+        self.assertEqual(code_probe, 0, out_probe)
         self.assertEqual(out_probe["status"], "passed")
-        self.assertEqual(code_status, 0)
+        self.assertEqual(code_status, 0, out_status)
         self.assertEqual(out_status["status"], "healthy")
 
 
@@ -1425,14 +1643,13 @@ class ExampleAssetsTests(unittest.TestCase):
             self.assertIn(required_phrase, readme)
 
 
-def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
+def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
     data = {
         "target": {
             "clusterUID": EXAMPLE_CLUSTER_UID,
             "clusterId": EXAMPLE_CLUSTER_ID,
         },
         "firewall": {name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
-        "connectivity": {"directPrivateL3": True, "boundaryTunnel": False, "natOnlyWithoutVPN": False},
         "measuredPathMTU": path_mtu,
         "networks": {
             "flexNodeCIDRs": ["10.82.1.0/24"],
@@ -1445,6 +1662,9 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
                 "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
                 "iptablesMode": "nft",
                 "iptablesNftNetAdminOnly": True,
+                "unboundedEncapIntact": True,
+                "ciliumAttachedToTunnelDevices": False,
+                "nodeDotOneReservedHost": True,
             },
         ],
     }
@@ -1509,8 +1729,14 @@ def _make_healthy_live_runner(
     csi_node_ready_nodes=None,
     csi_controller_on_system=True,
     csi_controller_ready=True,
-    kpr_enabled=True,
+    kpr_enabled=False,
     kube_proxy_on_flex=False,
+    unbounded_kp_on_flex=True,
+    extgw_ready_count=2,
+    cilium_devices="{eth+,en+,bond+}",
+    cilium_bpf_lb_sock="false",
+    cilium_ipam="kubernetes",
+    node_pod_cidr_override=None,
     rc_tolerations=None,
     azure_fabric_reachable=True,
     policy_cidr_match_mode="",
@@ -1594,12 +1820,68 @@ def _make_healthy_live_runner(
                 "metadata": {"name": "aks-system-0", "labels": aks_labels},
                 "spec": {
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0",
+                    "podCIDR": "10.83.0.0/24",
                     # Real AKS system pool CriticalAddonsOnly taint.
                     "taints": [{"key": "CriticalAddonsOnly", "value": "true", "effect": "NoSchedule"}],
                 },
                 "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
                     "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
                     "addresses": [{"type": "InternalIP", "address": "10.81.1.4"}],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "aks-extgw1-0",
+                    "labels": {"kubernetes.io/os": "linux", "net.unbounded-cloud.io/gateway": "aks-public"},
+                },
+                "spec": {
+                    "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/0",
+                    "podCIDR": "10.83.1.0/24",
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True" if extgw_ready_count >= 1 else "False"}],
+                    "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
+                    "addresses": [
+                        {"type": "InternalIP", "address": "10.81.1.5"},
+                        {"type": "ExternalIP", "address": "198.51.100.50"},
+                    ],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "aks-extgw1-1",
+                    "labels": {"kubernetes.io/os": "linux", "net.unbounded-cloud.io/gateway": "aks-public"},
+                },
+                "spec": {
+                    "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/1",
+                    "podCIDR": "10.83.2.0/24",
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True" if extgw_ready_count >= 2 else "False"}],
+                    "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
+                    "addresses": [
+                        {"type": "InternalIP", "address": "10.81.1.6"},
+                        {"type": "ExternalIP", "address": "198.51.100.51"},
+                    ],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "flex-gw-a-01",
+                    "labels": {"kubernetes.io/os": "linux", "unbounded-cloud.io/gateway-pool": "flex-gw-site-a"},
+                },
+                "spec": {
+                    "providerID": "",
+                    "podCIDR": "10.83.128.0/24",
+                    "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
+                    "addresses": [{"type": "InternalIP", "address": "10.82.1.4"}],
                 },
             },
             {
@@ -1613,9 +1895,11 @@ def _make_healthy_live_runner(
                 },
                 "spec": {
                     "providerID": "",
+                    "podCIDR": node_pod_cidr_override if node_pod_cidr_override is not None else "10.83.129.0/24",
                     "taints": [{"key": "cetirun.microsoft.com/flex", "value": "flex-site-a", "effect": "NoSchedule"}],
                 },
                 "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
                     "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
                     "addresses": [{"type": "InternalIP", "address": "10.82.1.11"}],
                 },
@@ -1633,11 +1917,13 @@ def _make_healthy_live_runner(
                 },
                 "spec": {
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-kata/virtualMachines/0",
+                    "podCIDR": "10.83.3.0/24",
                     "taints": [{"key": "kata", "value": "true", "effect": "NoSchedule"}],
                 },
                 "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
                     "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
-                    "addresses": [{"type": "InternalIP", "address": "10.81.1.5"}],
+                    "addresses": [{"type": "InternalIP", "address": "10.81.1.7"}],
                 },
             })
         if extra_aks_nodes:
@@ -1838,7 +2124,7 @@ def _make_healthy_live_runner(
                 aks_doc = {
                     "id": EXAMPLE_CLUSTER_ID,
                     "fqdn": EXAMPLE_AKS_FQDN,
-                    "autoUpgradeProfile": {"upgradeChannel": "patch"},
+                    "autoUpgradeProfile": {"upgradeChannel": "none"},
                     "networkProfile": {
                         "networkPlugin": "none",
                         "podCidr": pod_cidr,
@@ -2486,29 +2772,155 @@ def _make_healthy_live_runner(
                     }))
                 if "configmap" in cmd and "cilium-config" in cmd:
                     cm_data = {
-                        "cluster-pool-ipv4-cidr": pod_cidr,
-                        "bpf-lb-sock-hostns-only": "true",
+                        "ipam": cilium_ipam,
+                        "devices": cilium_devices,
+                        "bpf-lb-sock": cilium_bpf_lb_sock,
+                        "bpf-lb-sock-hostns-only": "false",
                         "kube-proxy-replacement": "true" if kpr_enabled else "false",
-                        "enable-wireguard": "true",
-                        "enable-encryption-strict-mode-egress": "true",
-                        "enable-encryption-strict-mode-ingress": "true",
-                        "mtu": "1500",
+                        "enable-wireguard": "false",
+                        "enable-bpf-masquerade": "false",
+                        "enable-host-legacy-routing": "true",
+                        "auto-direct-node-routes": "false",
+                        "mtu": "1350",
                     }
-                    if strict_egress_cidr is not None:
-                        cm_data["encryption-strict-egress-cidr"] = strict_egress_cidr
                     return completed(json.dumps({"data": cm_data}))
+                if "sites.unbounded-cloud.io" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "cluster"},
+                                "spec": {
+                                    "manageCniPlugin": False,
+                                    "nodeCidrs": ["10.81.0.0/16"],
+                                    "podCidrAssignments": [{"cidrBlocks": ["10.83.0.0/17"], "assignmentEnabled": True}],
+                                },
+                            },
+                            {
+                                "metadata": {"name": "flex-site-a"},
+                                "spec": {
+                                    "manageCniPlugin": False,
+                                    "nodeCidrs": ["10.82.1.0/24"],
+                                    "podCidrAssignments": [{"cidrBlocks": ["10.83.128.0/18"], "assignmentEnabled": True}],
+                                    "localCidrs": ["10.82.1.6/32"],
+                                },
+                            },
+                        ],
+                    }))
+                if "gatewaypools.net.unbounded-cloud.io" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "extgw1"},
+                                "spec": {
+                                    "type": "External",
+                                    "nodeSelector": {"net.unbounded-cloud.io/gateway": "aks-public"},
+                                    "tunnelProtocol": "WireGuard",
+                                    "healthCheckSettings": {"enabled": True},
+                                },
+                            },
+                            {
+                                "metadata": {"name": "flex-gw-site-a"},
+                                "spec": {
+                                    "type": "Internal",
+                                    "nodeSelector": {"unbounded-cloud.io/gateway-pool": "flex-gw-site-a"},
+                                    "tunnelProtocol": "WireGuard",
+                                    "routedCidrs": ["10.82.1.6/32"],
+                                    "healthCheckSettings": {"enabled": True},
+                                },
+                            },
+                        ],
+                    }))
+                if "sitegatewaypoolassignments.net.unbounded-cloud.io" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "cluster-extgw1"},
+                                "spec": {"enabled": True, "sites": ["cluster"], "gatewayPools": ["extgw1"]},
+                            },
+                            {
+                                "metadata": {"name": "flex-site-a-flex-gw"},
+                                "spec": {"enabled": True, "sites": ["flex-site-a"], "gatewayPools": ["flex-gw-site-a"]},
+                            },
+                        ],
+                    }))
+                if "gatewaypoolpeerings.net.unbounded-cloud.io" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "extgw1-flex-gw-site-a"},
+                                "spec": {
+                                    "enabled": True,
+                                    "gatewayPools": ["extgw1", "flex-gw-site-a"],
+                                    "tunnelProtocol": "WireGuard",
+                                    "healthCheckSettings": {"enabled": True},
+                                },
+                            },
+                        ],
+                    }))
                 if "nodes" in cmd:
                     if nodes_lookup_fails:
                         return completed("", returncode=1, stderr="Error from server (Forbidden): nodes is forbidden")
                     return completed(json.dumps({"items": _cluster_nodes()}))
                 if "csidrivers" in cmd:
                     return completed(json.dumps({"items": [{"metadata": {"name": "nfs.csi.k8s.io"}}]}))
+                if "daemonsets" in cmd and "unbounded-system" in cmd:
+                    all_nodes_cnt = len(_cluster_nodes())
+                    unb_ds = [
+                        {
+                            "metadata": {"name": "unbounded-net-node", "labels": {"app.kubernetes.io/version": "0.27.0"}},
+                            "spec": {"template": {"spec": {"containers": [{"name": "unbounded-net-node", "image": "ghcr.io/azure/unbounded-net-node:v0.27.0"}]}}},
+                            "status": {"desiredNumberScheduled": all_nodes_cnt, "numberReady": all_nodes_cnt, "numberUnavailable": 0},
+                        },
+                    ]
+                    if unbounded_kp_on_flex:
+                        unb_ds.append({
+                            "metadata": {"name": "unbounded-net-kube-proxy-flex-site-a"},
+                            "status": {"desiredNumberScheduled": 1, "numberReady": 1, "numberUnavailable": 0},
+                        })
+                    return completed(json.dumps({"items": unb_ds}))
+                if "deployments" in cmd and "unbounded-system" in cmd:
+                    return completed(json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "unbounded-net-controller", "labels": {"app.kubernetes.io/version": "0.27.0"}},
+                                "spec": {
+                                    "replicas": 1,
+                                    "template": {"spec": {"containers": [{"name": "controller", "image": "ghcr.io/azure/unbounded-net-controller:v0.27.0"}]}},
+                                },
+                                "status": {"availableReplicas": 1},
+                            },
+                        ],
+                    }))
+                if "pods" in cmd and "unbounded-system" in cmd:
+                    unb_pods = []
+                    for nd in _cluster_nodes():
+                        n_name = nd["metadata"]["name"]
+                        unb_pods.append({
+                            "metadata": {"name": f"unbounded-net-node-{n_name}", "labels": {"app.kubernetes.io/name": "unbounded-net-node"}},
+                            "spec": {"nodeName": n_name},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "unbounded-net-node", "image": "ghcr.io/azure/unbounded-net-node:v0.27.0", "ready": True}],
+                            },
+                        })
+                    if unbounded_kp_on_flex:
+                        flex_names_all = ["flex-site-a-01"] + [extra["metadata"]["name"] for extra in (extra_flex_nodes or [])]
+                        for fn in flex_names_all:
+                            unb_pods.append({
+                                "metadata": {"name": f"unbounded-net-kube-proxy-flex-site-a-{fn}", "labels": {"app.kubernetes.io/name": "unbounded-net-kube-proxy-flex-site-a"}},
+                                "spec": {"nodeName": fn},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "kube-proxy", "image": "registry.k8s.io/kube-proxy:v1.37.1", "ready": True}],
+                                },
+                            })
+                    return completed(json.dumps({"items": unb_pods}))
                 if "daemonsets" in cmd:
                     ds_items = [
                         {
                             "metadata": {"name": "cilium", "labels": {"app.kubernetes.io/version": "1.20.5"}},
                             "spec": {"template": {"spec": {"containers": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5"}]}}},
-                            "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+                            "status": {"desiredNumberScheduled": 5, "numberReady": 5},
                         },
                         {
                             "metadata": {"name": "csi-nfs-node"},
@@ -2519,7 +2931,7 @@ def _make_healthy_live_runner(
                     if not kpr_enabled:
                         ds_items.append({
                             "metadata": {"name": "kube-proxy"},
-                            "status": {"desiredNumberScheduled": 1, "numberReady": 1},
+                            "status": {"desiredNumberScheduled": 3, "numberReady": 3, "numberUnavailable": 0},
                         })
                     return completed(json.dumps({"items": ds_items}))
                 if "deployments" in cmd:
@@ -2528,6 +2940,26 @@ def _make_healthy_live_runner(
                             {
                                 "metadata": {"name": "csi-nfs-controller"},
                                 "spec": {"template": {"spec": {"containers": [{"name": "nfs", "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}]}}},
+                            },
+                            {
+                                "metadata": {"name": "cilium-operator"},
+                                "spec": {
+                                    "template": {
+                                        "spec": {
+                                            "nodeSelector": {
+                                                "kubernetes.io/os": "linux",
+                                                "kubernetes.azure.com/mode": "system",
+                                            },
+                                            "tolerations": [
+                                                {"key": "CriticalAddonsOnly", "operator": "Exists"},
+                                                {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
+                                                {"key": "node.kubernetes.io/unreachable", "operator": "Exists"},
+                                                {"key": "node.cilium.io/agent-not-ready", "operator": "Exists"},
+                                            ],
+                                            "containers": [{"name": "cilium-operator", "image": "quay.io/cilium/operator-generic:v1.20.5"}],
+                                        },
+                                    },
+                                },
                             },
                         ],
                     }))
@@ -2673,14 +3105,40 @@ def _make_healthy_live_runner(
                                 "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": cilium_aks_pod_ready}],
                             },
                         })
-                    items.append({
-                        "metadata": {"name": "cilium-flex-0"},
-                        "spec": {"nodeName": "flex-site-a-01"},
-                        "status": {
-                            "conditions": [{"type": "Ready", "status": "True"}],
-                            "containerStatuses": [{"name": "cilium-agent", "image": f"quay.io/cilium/cilium:v{cilium_flex_pod_version}", "ready": True}],
+                    items.extend([
+                        {
+                            "metadata": {"name": "cilium-extgw-0"},
+                            "spec": {"nodeName": "aks-extgw1-0"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
                         },
-                    })
+                        {
+                            "metadata": {"name": "cilium-extgw-1"},
+                            "spec": {"nodeName": "aks-extgw1-1"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
+                        },
+                        {
+                            "metadata": {"name": "cilium-flex-gw-0"},
+                            "spec": {"nodeName": "flex-gw-a-01"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                            },
+                        },
+                        {
+                            "metadata": {"name": "cilium-flex-0"},
+                            "spec": {"nodeName": "flex-site-a-01"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": f"quay.io/cilium/cilium:v{cilium_flex_pod_version}", "ready": True}],
+                            },
+                        },
+                    ])
                     if effective_include_kata_node:
                         items.append({
                             "metadata": {"name": "cilium-aks-kata-0"},
@@ -2869,16 +3327,19 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(code_probe, 0, out_probe)
         self.assertEqual(out_probe["status"], "passed")
         self.assertFalse(out_probe["qualifiesExecution"])
-        self.assertEqual(out_probe["recommendedProfile"], "Profile A")
-        self.assertEqual(out_probe["recommendedCiliumMTU"], 1500)
+        self.assertEqual(out_probe["networkArchitecture"], "unbounded-cilium-vxlan")
+        self.assertEqual(out_probe["recommendedCiliumMTU"], 1350)
 
         self.assertEqual(code_status, 0, out_status)
         self.assertEqual(out_status["status"], "healthy")
         self.assertEqual(out_status["findings"], [])
+        self.assertEqual(out_status["versionDrift"]["unbounded"], "0.27.0")
         self.assertEqual(out_status["versionDrift"]["cilium"], "1.20.5")
         self.assertEqual(out_status["versionDrift"]["csiDriverNfs"], "4.11.0")
         self.assertEqual(out_status["versionDrift"]["aksFlexNode"], "0.4.0")
-        self.assertTrue(out_status["wireguardAndMTU"]["mtuMatchesUnderlay"])
+        self.assertTrue(out_status["wireguardAndMTU"]["mtuCompliant"])
+        self.assertTrue(out_status["unboundedGatewayHA"]["compliant"])
+        self.assertTrue(out_status["bpfCoexistence"]["compliant"])
 
     def test_live_probe_without_measurements_stays_fail_closed_blocked(self):
         runner, _, _ = _make_healthy_live_runner()
@@ -2887,7 +3348,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(out["status"], "blocked")
         checks = {item["check"]: item for item in out["checks"]}
         self.assertEqual(checks["firewall-prerequisites"]["status"], "blocked")
-        self.assertEqual(checks["path-mtu"]["status"], "blocked")
+        self.assertEqual(checks["cilium-coexistence"]["status"], "blocked")
         self.assertEqual(checks["host-kernel-runtime"]["status"], "blocked")
         self.assertEqual(checks["cidr-overlap"]["status"], "blocked")
 
@@ -2900,6 +3361,11 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
             "interruptionObserved": True,
             "recovered": True,
             "encryptedVerified": True,
+            "gatewayFailoverVerified": True,
+            "zeroPolicyLeaks": True,
+            "ciliumRestartVerified": True,
+            "unboundedNodeRestartVerified": True,
+            "unboundedEncapPreserved": True,
         }
         isolation_ev = {
             "clusterUID": EXAMPLE_CLUSTER_UID,
@@ -2990,7 +3456,79 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(result_partial["mandatoryBaseline"]["default-deny-precedence-cidr-ports"]["subResults"], {"portSmoke": "passed", "cidrVerify": "passed"})
         self.assertEqual(result_partial["mandatoryBaseline"]["node-host-metadata-management-denials"]["status"], "not-run")
         self.assertEqual(result_partial["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["status"], "not-run")
-        self.assertEqual(result_partial["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["subResults"], {"largePayloadTransfer": "passed", "wireguardRecovery": "not-run"})
+        self.assertEqual(
+            result_partial["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["subResults"],
+            {
+                "largePayloadTransfer": "passed",
+                "gatewayFailover": "not-run",
+                "daemonsetRestartCoexistence": "not-run",
+            },
+        )
+
+        # Misconfigured Cilium coexistence (unset devices, socketLB=true, or cluster-pool IPAM) stops before Pod/PVC allocation.
+        for bad_kw, expected_err in (
+            ({"cilium_devices": ""}, "missing-cilium-devices"),
+            ({"cilium_bpf_lb_sock": "true"}, "cilium-socket-lb-must-be-false"),
+            ({"cilium_ipam": "cluster-pool"}, "cilium-ipam-mode-must-be-kubernetes"),
+        ):
+            with self.subTest(bad_kw=bad_kw):
+                bad_runner, _, _ = _make_healthy_live_runner(**bad_kw)
+                bad_res = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=bad_runner,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(bad_res["status"], "failed")
+                self.assertIn(expected_err, bad_res["delegatedReceiptFailures"])
+                self.assertEqual(bad_runner._test_allocations, [])
+
+        # Partial recovery_evidence (missing daemonset restart BPF coexistence) stays not-run; displaced BPF fails.
+        runner_rec, _, _ = _make_healthy_live_runner()
+        partial_rec = dict(recovery_ev)
+        partial_rec.pop("unboundedEncapPreserved")
+        res_partial_rec = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            recovery_evidence=partial_rec,
+            runner=runner_rec,
+            poll_interval=0.0,
+        )
+        self.assertEqual(
+            res_partial_rec["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["subResults"],
+            {"largePayloadTransfer": "passed", "gatewayFailover": "passed", "daemonsetRestartCoexistence": "not-run"},
+        )
+
+        runner_rec_fail, _, _ = _make_healthy_live_runner()
+        failed_rec = dict(recovery_ev)
+        failed_rec["unboundedEncapPreserved"] = False
+        res_failed_rec = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            recovery_evidence=failed_rec,
+            runner=runner_rec_fail,
+            poll_interval=0.0,
+        )
+        self.assertEqual(
+            res_failed_rec["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["status"],
+            "failed",
+        )
+        self.assertEqual(
+            res_failed_rec["mandatoryBaseline"]["large-payload-mtu-wireguard-recovery"]["reason"],
+            "daemonset-restart-bpf-coexistence-failed",
+        )
         self.assertEqual(result_partial["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["status"], "not-run")
         self.assertEqual(result_partial["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["subResults"], {"provisioning": "passed", "crossPoolIsolation": "not-run"})
         self.assertEqual(result_partial["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "passed")
@@ -3437,8 +3975,8 @@ class Round3ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(rc_chk["status"], "failed")
         self.assertTrue(any("missing-flex-tolerations" in v for v in rc_chk["details"]["violations"]))
 
-        # KPR disabled + kube-proxy running only on AKS (not Flex) fails service ownership check.
-        runner_kp_aks_only, _, _ = _make_healthy_live_runner(kpr_enabled=False, kube_proxy_on_flex=False)
+        # KPR disabled + unbounded-net-kube-proxy missing on Flex fails service ownership check.
+        runner_kp_aks_only, _, _ = _make_healthy_live_runner(kpr_enabled=False, unbounded_kp_on_flex=False)
         snap_kp = flex.collect_live_snapshot(valid_target(), runner_kp_aks_only, measurements=_synthetic_live_measurements())
         own_chk = next(c for c in flex.evaluate_probe_environment(valid_target(), snap_kp)["checks"] if c["check"] == "cni-service-ownership")
         self.assertEqual(own_chk["status"], "failed")
@@ -3572,6 +4110,11 @@ class Round3ReviewHardeningTests(unittest.TestCase):
                 "interruptionObserved": True,
                 "recovered": True,
                 "encryptedVerified": True,
+                "gatewayFailoverVerified": True,
+                "zeroPolicyLeaks": True,
+                "ciliumRestartVerified": True,
+                "unboundedNodeRestartVerified": True,
+                "unboundedEncapPreserved": True,
             },
             isolation_evidence={
                 "clusterUID": EXAMPLE_CLUSTER_UID,
@@ -5095,9 +5638,11 @@ class Round8ReviewHardeningTests(unittest.TestCase):
             },
             "spec": {
                 "providerID": "",
+                "podCIDR": "10.83.130.0/24",
                 "taints": [{"key": "cetirun.microsoft.com/flex", "value": "flex-site-a", "effect": "NoSchedule"}],
             },
             "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
                 "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
                 "addresses": [{"type": "InternalIP", "address": "10.82.1.12"}],
             },
@@ -5109,6 +5654,9 @@ class Round8ReviewHardeningTests(unittest.TestCase):
             "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
             "iptablesMode": "nft",
             "iptablesNftNetAdminOnly": True,
+            "unboundedEncapIntact": True,
+            "ciliumAttachedToTunnelDevices": False,
+            "nodeDotOneReservedHost": True,
         })
 
         # 1. Two Flex workers, all images pinned to 4.11.0, but Ready csi-nfs-node on only ONE worker.
@@ -5155,46 +5703,39 @@ class Round8ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(out_ok["status"], "healthy")
         self.assertTrue(out_ok["csiCoverage"]["compliant"])
 
-    def test_status_reports_missing_or_stale_wireguard_strict_egress_cidr_as_drift(self):
-        # 1. Pod CIDR moved to 10.93.0.0/16 in both AKS and Cilium cluster-pool, both strict switches are true,
-        # but encryption-strict-egress-cidr still points at the old 10.83.0.0/16 range -> drift!
-        runner_stale, _, _ = _make_healthy_live_runner(
-            pod_cidr="10.93.0.0/16",
-            strict_egress_cidr="10.83.0.0/16",
-        )
+    def test_status_reports_unbounded_gateway_ha_bpf_displacement_and_node_pod_cidr_drift(self):
+        # 1. Single-gateway HA degradation (only 1 Ready public-IP extgw1 node) -> drifted!
+        runner_single_gw, _, _ = _make_healthy_live_runner(extgw_ready_count=1)
         with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
-            code_s, out_s = invoke_cli(
+            code_gw, out_gw = invoke_cli(
                 ["status", *target_argv(), "--measurements-file", "measurements.json"],
-                runner=runner_stale,
+                runner=runner_single_gw,
             )
-        self.assertEqual(code_s, 1, out_s)
-        self.assertEqual(out_s["status"], "drifted")
-        self.assertTrue(out_s["cidrDrift"]["podCidrAligned"])
-        self.assertFalse(out_s["wireguardAndMTU"]["strictModeEgressCIDRMatchesPodCIDR"])
-        stale_finding = next(f for f in out_s["findings"] if f["reason"] == "wireguard-strict-egress-cidr-drift")
-        self.assertEqual(stale_finding["severity"], "drift")
-        self.assertEqual(stale_finding["details"]["observedStrictEgressCidr"], "10.83.0.0/16")
-        self.assertEqual(stale_finding["details"]["expectedPodCidr"], "10.93.0.0/16")
-
-        # 2. encryption-strict-egress-cidr omitted -> drift!
-        runner_missing, _, _ = _make_healthy_live_runner(strict_egress_cidr=None)
-        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
-            code_m, out_m = invoke_cli(
-                ["status", *target_argv(), "--measurements-file", "measurements.json"],
-                runner=runner_missing,
-            )
-        self.assertEqual(code_m, 1, out_m)
-        self.assertEqual(out_m["status"], "drifted")
+        self.assertEqual(code_gw, 1, out_gw)
+        self.assertEqual(out_gw["status"], "drifted")
+        self.assertFalse(out_gw["unboundedGatewayHA"]["compliant"])
         self.assertTrue(
-            any(f["reason"] == "wireguard-strict-egress-cidr-missing-or-invalid" for f in out_m["findings"]),
-            out_m["findings"],
+            any("requires-at-least-2-ready-public-ip-nodes" in f["reason"] for f in out_gw["findings"]),
+            out_gw["findings"],
         )
 
-        # 3. encryption-strict-egress-cidr updated to match the new 10.93.0.0/16 Pod CIDR -> healthy!
-        runner_aligned, _, _ = _make_healthy_live_runner(
-            pod_cidr="10.93.0.0/16",
-            strict_egress_cidr="10.93.0.0/16",
+        # 2. Flex node PodCIDR outside cluster podCIDRs (10.83.0.0/16) -> cidrDrift error!
+        runner_cidr, _, _ = _make_healthy_live_runner(node_pod_cidr_override="10.99.1.0/24")
+        with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
+            code_c, out_c = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_cidr,
+            )
+        self.assertEqual(code_c, 1, out_c)
+        self.assertEqual(out_c["status"], "drifted")
+        self.assertFalse(out_c["cidrDrift"]["podCidrAligned"])
+        self.assertTrue(
+            any(f["reason"] == "unbounded-node-pod-cidr-drift" for f in out_c["findings"]),
+            out_c["findings"],
         )
+
+        # 3. Healthy 2-gateway Unbounded-Net + Cilium cluster with aligned Node PodCIDRs -> healthy!
+        runner_aligned, _, _ = _make_healthy_live_runner()
         with patch.object(flex, "read_json_file", return_value=_synthetic_live_measurements()):
             code_ok, out_ok = invoke_cli(
                 ["status", *target_argv(), "--measurements-file", "measurements.json"],
@@ -5202,7 +5743,9 @@ class Round8ReviewHardeningTests(unittest.TestCase):
             )
         self.assertEqual(code_ok, 0, out_ok)
         self.assertEqual(out_ok["status"], "healthy")
-        self.assertTrue(out_ok["wireguardAndMTU"]["strictModeEgressCIDRMatchesPodCIDR"])
+        self.assertTrue(out_ok["unboundedGatewayHA"]["compliant"])
+        self.assertTrue(out_ok["bpfCoexistence"]["compliant"])
+        self.assertTrue(out_ok["cidrDrift"]["podCidrAligned"])
 
 
 class Round9ReviewHardeningTests(unittest.TestCase):
@@ -5328,6 +5871,11 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             "interruptionObserved": True,
             "recovered": True,
             "encryptedVerified": True,
+            "gatewayFailoverVerified": True,
+            "zeroPolicyLeaks": True,
+            "ciliumRestartVerified": True,
+            "unboundedNodeRestartVerified": True,
+            "unboundedEncapPreserved": True,
         }
         isolation_ev = {
             "clusterUID": EXAMPLE_CLUSTER_UID,
