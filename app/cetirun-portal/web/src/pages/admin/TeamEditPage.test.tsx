@@ -32,6 +32,7 @@ beforeEach(() => {
   vi.mocked(teams.updateTeam).mockResolvedValue(team);
   vi.mocked(policies.listPolicies).mockResolvedValue([{ name: "standard", uid: "policy-uid", resourceVersion: "1", harnesses: { allowed: ["hermes"] }, sandboxSelection: { allowMultiple: true } }]);
   vi.mocked(sandboxes.listSandboxes).mockResolvedValue(["small", "large"].map(name => ({ name, deleting: false }) as sandboxes.SandboxDTO));
+  vi.mocked(sandboxes.getSandboxStorageOptions).mockResolvedValue({ storageClasses: [], defaultStorageClassName: "", homeAccessModes: {} });
 });
 
 function renderEditor(path = "/admin/teams/new") {
@@ -291,4 +292,98 @@ it("shows why the Team API refused new skills", async () => {
   await user.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByText(message)).toBeInTheDocument();
   expect(section.getByRole("checkbox", { name: "web-search" })).toBeChecked();
+});
+
+// The Sandbox flex runs in a pool without skills storage, as an AKS Flex pool; small and large are AKS Sandboxes.
+const flexPools: sandboxes.SandboxStorageOptions = {
+  storageClasses: [], defaultStorageClassName: "", homeAccessModes: {},
+  pools: [
+    { name: "flex-site-a", type: "container", allowedHomeStorageClasses: [], homeAccessModes: ["ReadWriteOncePod"], skillsStorage: false },
+    { name: "kata-skills", type: "kata", allowedHomeStorageClasses: [], homeAccessModes: ["ReadWriteOncePod"], skillsStorage: true },
+  ],
+};
+
+function withFlexSandbox() {
+  vi.mocked(sandboxes.listSandboxes).mockResolvedValue([
+    { name: "small", deleting: false }, { name: "large", type: "kata", pool: "kata-skills", deleting: false },
+    { name: "flex", type: "container", pool: "flex-site-a", deleting: false },
+  ] as sandboxes.SandboxDTO[]);
+  vi.mocked(sandboxes.getSandboxStorageOptions).mockResolvedValue(flexPools);
+}
+
+it("marks only the Sandboxes whose pool has no skills storage", async () => {
+  withFlexSandbox();
+  renderEditor();
+  expect(await screen.findByRole("checkbox", { name: "flex No Team skills" })).toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "small" })).toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "large" })).toBeInTheDocument();
+  expect(screen.queryByText(/runs? in (a pool|pools) without skills storage/)).not.toBeInTheDocument();
+});
+
+it("blocks Team skills with a Sandbox without skills storage until the skills are removed", async () => {
+  withFlexSandbox();
+  vi.mocked(teams.getTeam).mockResolvedValue({ ...team, sandboxRefs: ["small"], defaultSandboxRef: "small", skills: ["legacy-skill"] });
+  const user = userEvent.setup(); renderEditor("/admin/teams/example/edit");
+  await user.click(await screen.findByRole("checkbox", { name: "flex No Team skills" }));
+  expect(await screen.findByText(/^The Sandbox flex runs in a pool without skills storage\. Remove the skills and the skill storage from this Team, or remove the Sandbox\./)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  fireEvent.submit(screen.getByRole("button", { name: "Save" }).closest("form")!);
+  expect(await screen.findAllByText(/^The Sandbox flex runs in a pool without skills storage\. Remove/)).toHaveLength(2);
+  expect(teams.updateTeam).not.toHaveBeenCalled();
+
+  const skills = screen.getByRole("textbox", { name: "Skills" });
+  await user.clear(skills);
+  expect(await screen.findByText("The Sandbox flex runs in a pool without skills storage, so this Team cannot have skills or skill storage.")).toBeInTheDocument();
+  expect(skills).toBeDisabled();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(teams.updateTeam).toHaveBeenCalledOnce());
+  const request = vi.mocked(teams.updateTeam).mock.calls[0][1];
+  expect(request).toEqual(expect.objectContaining({ sandboxRefs: ["small", "flex"] }));
+  expect(request.skills).toBeUndefined();
+});
+
+it("lets the skill storage of a Team be removed when it allows a Sandbox without skills storage", async () => {
+  withFlexSandbox();
+  vi.mocked(teams.getTeam).mockResolvedValue({ ...team, sandboxRefs: ["flex"], defaultSandboxRef: "flex",
+    skillStorage: { resourceGroup: "example-rg", storageAccount: "exampleskills", containerName: "skills" } });
+  const user = userEvent.setup(); renderEditor("/admin/teams/example/edit");
+  const storage = await screen.findByRole("checkbox", { name: "Enable shared skill storage" });
+  await waitFor(() => expect(storage).toBeChecked());
+  expect(await screen.findByText(/^The Sandbox flex runs in a pool without skills storage\. Remove/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await user.click(storage);
+  expect(storage).toBeDisabled();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(teams.updateTeam).toHaveBeenCalledOnce());
+  expect(vi.mocked(teams.updateTeam).mock.calls[0][1].skillStorage).toBeUndefined();
+});
+
+it("offers no Skill Marketplace skills while the Team allows a Sandbox without skills storage", async () => {
+  withFlexSandbox();
+  enableMarketplace(["pdf-tools", "web-search", "npm:@scope/tool"]);
+  vi.mocked(marketplaceAPI.getSkillMarketplace).mockResolvedValue(marketplace);
+  vi.mocked(teams.getTeam).mockResolvedValue({ ...team, sandboxRefs: ["flex"], defaultSandboxRef: "flex" });
+  renderEditor("/admin/teams/example/edit");
+  const section = within(await screen.findByRole("region", { name: "Team skills" }));
+  await waitFor(() => expect(section.getByRole("checkbox", { name: "pdf-tools" })).toBeDisabled());
+  expect(section.getByRole("checkbox", { name: "web-search" })).toBeDisabled();
+  expect(section.getByText("No skill can be added while the Team allows a Sandbox without skills storage.")).toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "npm skill packages, one per line" })).toBeDisabled();
+  expect(screen.getByRole("checkbox", { name: "Enable shared skill storage" })).toBeDisabled();
+  expect(screen.getByText("The Sandbox flex runs in a pool without skills storage, so this Team cannot have skills or skill storage.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});
+
+it("leaves the check to the cluster when the approved pools cannot be read", async () => {
+  withFlexSandbox();
+  vi.mocked(sandboxes.getSandboxStorageOptions).mockRejectedValue(new Error("Sandbox storage options are not configured."));
+  vi.mocked(teams.getTeam).mockResolvedValue({ ...team, sandboxRefs: ["flex"], defaultSandboxRef: "flex", skills: ["legacy-skill"] });
+  const user = userEvent.setup(); renderEditor("/admin/teams/example/edit");
+  expect(await screen.findByRole("checkbox", { name: "flex" })).toBeChecked();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(teams.updateTeam).toHaveBeenCalledOnce());
+  expect(vi.mocked(teams.updateTeam).mock.calls[0][1].skills).toEqual(["legacy-skill"]);
 });

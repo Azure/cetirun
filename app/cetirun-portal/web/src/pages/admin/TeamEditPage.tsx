@@ -19,6 +19,7 @@ import {
   tokens,
   Select,
   Checkbox,
+  Badge,
 } from "@fluentui/react-components";
 import {
   createTeam,
@@ -31,7 +32,7 @@ import {
 } from "../../api/adminTeam";
 
 import { listPolicies } from "../../api/adminPolicy";
-import { listSandboxes } from "../../api/adminSandbox";
+import { getSandboxStorageOptions, listSandboxes } from "../../api/adminSandbox";
 import { getAIGatewayCatalog } from "../../api/aiGateway";
 import { useFeatures } from "../../hooks/useFeatures";
 import { useSkillMarketplace } from "../../hooks/useSkillMarketplace";
@@ -90,6 +91,16 @@ function splitLines(text: string): string[] {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
 }
+
+/** Why the Team cannot have skills or skill storage while it allows these Sandboxes. */
+function withoutSkillsMessage(names: string[], conflict: boolean): string {
+  const subject = names.length === 1 ? `The Sandbox ${names[0]} runs in a pool` : `The Sandboxes ${names.join(", ")} run in pools`;
+  return conflict
+    ? `${subject} without skills storage. Remove the skills and the skill storage from this Team, or remove the Sandbox. Give skills only to Teams whose Sandboxes all support them, for example AKS Kata Sandboxes.`
+    : `${subject} without skills storage, so this Team cannot have skills or skill storage.`;
+}
+
+const SKILLS_LOCKED = "No skill can be added while the Team allows a Sandbox without skills storage.";
 
 /** With the Skill Marketplace, the skills are the chosen marketplace names and the npm entries. */
 function toRequest(s: FormState, marketplace: boolean): TeamUpsertRequest {
@@ -223,6 +234,18 @@ export function TeamEditPage() {
   const marketplaceQuery = useSkillMarketplace(marketplaceEnabled);
   // A policy without an allowed list allows no skills.
   const allowedSkills = selectedPolicy ? selectedPolicy.skills?.allowed ?? [] : undefined;
+  // A Sandbox in a pool without skills storage, such as an AKS Flex pool, cannot run Team skills or skill storage,
+  // and Sandbox admission refuses such a Team. Without the approved platform configuration, no Sandbox is marked.
+  const storageOptionsQuery = useQuery({ queryKey: ["admin", "sandbox-storage-options"], queryFn: getSandboxStorageOptions, retry: false });
+  const poolsWithoutSkills = new Set((storageOptionsQuery.data?.pools ?? []).filter(pool => !pool.skillsStorage).map(pool => pool.name));
+  const withoutSkills = (ref: string) => {
+    const pool = sandboxes.find(box => box.name === ref)?.pool;
+    return !!pool && poolsWithoutSkills.has(pool);
+  };
+  const sandboxesWithoutSkills = form.sandboxRefs.filter(withoutSkills);
+  const skillsLocked = sandboxesWithoutSkills.length > 0;
+  const draft = toRequest(form, marketplaceEnabled);
+  const skillsConflict = skillsLocked && (!!draft.skills?.length || !!draft.skillStorage);
 
   const onSuccess = () => {
     qc.invalidateQueries({ queryKey: ["teams"] });
@@ -255,6 +278,10 @@ export function TeamEditPage() {
       setSubmitError(new Error(hasTooManySandboxes
         ? "The selected Agent Policy allows one Sandbox per Team. Remove extra Sandboxes before saving."
         : "Choose an available Agent Policy, allowed Sandboxes, and a default Sandbox."));
+      return;
+    }
+    if (skillsConflict) {
+      setSubmitError(new Error(withoutSkillsMessage(sandboxesWithoutSkills, true)));
       return;
     }
     const routerProblem = modelRouterProblem(form.modelRouters);
@@ -329,7 +356,10 @@ export function TeamEditPage() {
         <Text size={200}>Reusable runtime, resource and storage settings. Manage them in Sandboxes.</Text>
         <div style={{ display: "flex", flexDirection: "column" }}>
           {[...new Set([...sandboxes.map(box => box.name), ...form.sandboxRefs])].map(ref => <Checkbox key={ref}
-            label={sandboxes.some(box => box.name === ref) ? ref : `${ref} (unavailable)`}
+            label={<>
+              {sandboxes.some(box => box.name === ref) ? ref : `${ref} (unavailable)`}
+              {withoutSkills(ref) && <>{" "}<Badge appearance="tint" color="warning" size="small" style={{ marginLeft: tokens.spacingHorizontalXS }}>No Team skills</Badge></>}
+            </>}
             checked={form.sandboxRefs.includes(ref)} disabled={loadingConfiguration || (!allowsMultipleSandboxes && form.sandboxRefs.length > 0 && !form.sandboxRefs.includes(ref))}
             onChange={(_, data) => {
               const refs = data.checked ? [...form.sandboxRefs, ref] : form.sandboxRefs.filter(value => value !== ref);
@@ -337,6 +367,9 @@ export function TeamEditPage() {
             }} />)}
         </div>
       </fieldset>
+      {skillsLocked && <MessageBar intent={skillsConflict ? "warning" : "info"}>
+        <MessageBarBody>{withoutSkillsMessage(sandboxesWithoutSkills, skillsConflict)}</MessageBarBody>
+      </MessageBar>}
       <Field label="Default Sandbox" required hint="Used when a member creates an Agent.">
         <Select value={form.defaultSandboxRef} disabled={loadingConfiguration || form.sandboxRefs.length === 0} onChange={event => setForm({ ...form, defaultSandboxRef: event.target.value })}>
           <option value="">Choose a default Sandbox</option>
@@ -378,6 +411,7 @@ export function TeamEditPage() {
               value={form.marketplaceSkills}
               allowed={allowedSkills}
               catalog={marketplaceQuery.data?.catalog}
+              locked={skillsLocked ? SKILLS_LOCKED : undefined}
               onChange={(marketplaceSkills) => setForm({ ...form, marketplaceSkills })}
             />
           )}
@@ -385,6 +419,7 @@ export function TeamEditPage() {
             <Textarea
               rows={2}
               value={form.npmSkills}
+              disabled={skillsLocked && splitLines(form.npmSkills).length === 0}
               onChange={(_, data) => setForm({ ...form, npmSkills: data.value })}
               placeholder="npm:@scope/skill-a"
             />
@@ -395,6 +430,7 @@ export function TeamEditPage() {
           <Textarea
             rows={4}
             value={form.skills}
+            disabled={skillsLocked && splitLines(form.skills).length === 0}
             onChange={(_, data) => setForm({ ...form, skills: data.value })}
             placeholder={"@anthropic/skill-foo\n@scope/skill-bar"}
           />
@@ -417,6 +453,7 @@ export function TeamEditPage() {
           <input
             type="checkbox"
             checked={form.storageEnabled}
+            disabled={skillsLocked && !form.storageEnabled}
             onChange={(e) => setForm({ ...form, storageEnabled: e.target.checked })}
           />
           <Text size={300}>Enable shared skill storage</Text>
@@ -485,7 +522,7 @@ export function TeamEditPage() {
             <MessageBar intent="warning">{missing ? "This Team no longer exists. Your unsaved edits have been kept." : "This Team configuration changed since you opened it. Your unsaved edits have been kept."} Reloading will discard them and load the latest Team.</MessageBar>
             <Button type="button" style={{ alignSelf: "flex-start" }} disabled={pending} onClick={reload}>Discard edits and reload</Button>
           </div>}
-          <Button appearance="primary" type="submit" disabled={pending || reloading || needsReload || loadingConfiguration || !!configurationError || !validBindings}>
+          <Button appearance="primary" type="submit" disabled={pending || reloading || needsReload || loadingConfiguration || !!configurationError || !validBindings || skillsConflict}>
             {pending ? "Saving..." : isCreate ? "Create" : "Save"}
           </Button>
           <Button

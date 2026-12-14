@@ -46,11 +46,13 @@ export function npmSkillsProblem(entries: string[]): string | null {
  * catalog does not have, so they can be removed, then the catalog's skills.
  * Without a catalog the chosen names are listed as they are. A skill the
  * policy does not allow cannot be added; a chosen one stays so it can be removed.
+ * With locked, no skill can be added at all.
  */
 export function teamSkillChoices(
   catalog: SkillMarketplaceCatalog | null | undefined,
   selection: string[],
   allowed?: string[],
+  locked = false,
 ): SkillChoice[] {
   const permitted = (name: string) => allowed === undefined || allowed.includes(name);
   const skills = catalog?.skills ?? [];
@@ -69,7 +71,7 @@ export function teamSkillChoices(
       version: skill.version,
       updatedAt: skill.updatedAt,
       checked,
-      disabled: !checked && !permitted(skill.name),
+      disabled: !checked && (locked || !permitted(skill.name)),
       note: permitted(skill.name) ? undefined : NOT_ALLOWED_BY_POLICY,
     };
   })];
@@ -79,7 +81,7 @@ export function teamSkillChoices(
  * The Team's Skill Marketplace skills, chosen from the marketplace catalog.
  * npm packages are not part of it; the Team editor keeps them separately.
  */
-export function TeamSkillsSection({ value, onChange, allowed, catalog }: {
+export function TeamSkillsSection({ value, onChange, allowed, catalog, locked }: {
   /** The Team's Skill Marketplace skill names, without npm: entries. */
   value: string[];
   onChange: (names: string[]) => void;
@@ -87,6 +89,8 @@ export function TeamSkillsSection({ value, onChange, allowed, catalog }: {
   allowed?: string[];
   /** The marketplace catalog; null or undefined while it is not known. */
   catalog?: SkillMarketplaceCatalog | null;
+  /** Why no skill can be added now; chosen skills stay so they can be removed. */
+  locked?: string;
 }) {
   const count = new Set(value).size;
   return (
@@ -101,9 +105,10 @@ export function TeamSkillsSection({ value, onChange, allowed, catalog }: {
           <MessageBarBody>The skill catalog is not available, so no skill can be added now. Selected skills are kept.</MessageBarBody>
         </MessageBar>
       )}
+      {locked && <Text size={200}>{locked}</Text>}
       <SkillChecklist
         label="Marketplace skills"
-        choices={teamSkillChoices(catalog, value, allowed)}
+        choices={teamSkillChoices(catalog, value, allowed, !!locked)}
         emptyText={catalog ? "The skills repository has no valid skills yet." : "No skills selected."}
         onToggle={(name, checked) => onChange(toggleSkillSelection(value, name, checked))}
       />
