@@ -108,9 +108,10 @@ existing spend, budget periods, administrator adjustments, and key blocks.
 The CetiAdmin Helm-maintenance extension uses
 `spec.helm.maintenance.requestID` and `.expectedRevision`.
 `status.helmMaintenance` reports the matching request, observed generation,
-revision, and phase. Native writes require current `Held` evidence, not an old
-`HelmMaintenanceReady` condition. If the installed schema or controller does
-not provide the handoff, native Helm writes are unavailable. See
+revision, and phase. The only Helm write of CetiAdmin, the repair of a pending
+revision, requires current `Held` evidence, not an old `HelmMaintenanceReady`
+condition. If the installed schema or controller does not provide the handoff,
+Helm writes are unavailable. See
 [the maintenance procedure](remediation-playbooks.md#helm-maintenance-handoff).
 
 ## Observed status and readiness

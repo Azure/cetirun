@@ -253,13 +253,19 @@ func (h *restorationAPIHelm) Prepare(namespace string, values map[string]any, ve
 	return &helm.PreparedRelease{Values: values, ChartVersion: version}, nil
 }
 
+func (h *restorationAPIHelm) PrepareHeld(namespace string, values map[string]any, version string, _ int) (*helm.PreparedRelease, error) {
+	return h.Prepare(namespace, values, version)
+}
+
 func (h *restorationAPIHelm) MaintenanceQuiescent(context.Context, string, string) error { return nil }
 
-func (h *restorationAPIHelm) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int, guard func(context.Context) error) error {
+func (h *restorationAPIHelm) InstallOrUpgradeMaintenance(ctx context.Context, namespace, name string, prepared *helm.PreparedRelease, revision int,
+	guard func(context.Context) error, bindable func(*unstructured.Unstructured) bool,
+) error {
 	h.applies++
 	old := h.releases[namespace+"/"+name]
-	if old == nil || old.Version != revision || guard == nil {
-		return errors.New("unexpected maintenance revision or guard")
+	if old == nil || old.Version != revision || guard == nil || bindable == nil {
+		return errors.New("unexpected maintenance revision, guard, or check of restored objects")
 	}
 	if err := guard(ctx); err != nil {
 		return err

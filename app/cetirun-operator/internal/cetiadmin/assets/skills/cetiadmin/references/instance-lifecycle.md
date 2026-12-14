@@ -155,9 +155,12 @@ configuration.
 
 After a failed upgrade, restore both prior Chart and image intent conditionally,
 then observe Operator recovery. A proactive non-fault rollback requires
-confirmation. If a stuck release needs native Helm rollback for fault recovery,
-use the exact `Held` handoff and no-hook/history-preserving flags in the
-playbook. Do not run Helm writes concurrently with normal reconciliation.
+confirmation. If a release is stuck in a pending revision, follow the
+[stuck-release branch](remediation-playbooks.md#release-stuck-in-pending-upgrade-or-pending-install)
+of the playbook. When the Operator grants the `Held` handoff, the branch
+repairs the pending revision there and lets the Operator restore the release.
+Do not run a native Helm rollback or upgrade, and do not run Helm writes
+concurrently with normal reconciliation.
 
 ## Change allowed runtime configuration
 

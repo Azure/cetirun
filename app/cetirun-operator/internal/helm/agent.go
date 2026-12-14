@@ -62,6 +62,27 @@ type PreparedRelease struct {
 	sandboxGuard          func(context.Context) error
 	sandboxBindingCreate  func(context.Context, unstructured.Unstructured) (func(context.Context) error, error)
 	sandboxWorkloadCreate func(context.Context) (func(context.Context) error, error)
+	settlementGuard       func(context.Context) error
+}
+
+// GuardSettlement sets the check that an ordinary upgrade runs once it decided
+// from the history of its release, and once it holds the claim of the
+// settlement of failed or abandoned revisions, before it changes any object.
+// The check fails when the intent of the write no longer holds, for example
+// because another Operator Pod deployed a newer intent of the Agent, or a
+// maintenance request came meanwhile.
+func (p *PreparedRelease) GuardSettlement(guard func(context.Context) error) {
+	if p != nil {
+		p.settlementGuard = guard
+	}
+}
+
+// CheckSettlement runs the check that GuardSettlement set, if any.
+func (p *PreparedRelease) CheckSettlement(ctx context.Context) error {
+	if p == nil || p.settlementGuard == nil {
+		return nil
+	}
+	return p.settlementGuard(ctx)
 }
 
 // CacheKey includes actual rendered output as well as the consumed inputs.
