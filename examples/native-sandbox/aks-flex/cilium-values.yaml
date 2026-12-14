@@ -2,49 +2,44 @@
 # Licensed under the MIT License.
 #
 # Pinned reference Helm values for Cilium 1.20.5 on AKS Flex Node clusters
-# (Profile A: direct private L3; Profile B: customer-managed boundary VPN).
+# (Unbounded-Net GatewayPool WireGuard underlay + Cilium VXLAN overlay).
 #
-# Replace k8sServiceHost, Pod CIDRs, and MTU with the verified values for your
-# target cluster before running helm upgrade --install.
+# Install Unbounded-Net (unbounded-net.yaml) and confirm Node.spec.podCIDR
+# is assigned on every AKS and Flex node BEFORE installing Cilium.
 
 ipam:
-  mode: cluster-pool
-  operator:
-    # Must exactly match AKS networkProfile.podCidr for control-plane webhook reachability.
-    clusterPoolIPv4PodCIDRList:
-      - "10.83.0.0/16"
-    clusterPoolIPv4MaskSize: 24
+  # Consumes per-node PodCIDRs assigned by Unbounded-Net Sites.
+  mode: kubernetes
 
 routingMode: tunnel
 tunnelProtocol: vxlan
 
-kubeProxyReplacement: true
-# Replace with the target AKS cluster API server FQDN.
-k8sServiceHost: "aks-flex-example.hcp.example.com"
-k8sServicePort: 443
+# CRITICAL: restrict Cilium BPF attachment to physical/VM NICs only.
+# Leaving devices unset attaches tcx/ingress to unbounded0 and wg*, displacing
+# unbounded_encap and dropping cross-site traffic.
+devices: "{eth+,en+,bond+}"
 
+# Unbounded-Net owns cross-site WireGuard encryption; AKS kube-proxy (on AKS)
+# and unbounded-net-kube-proxy (on Flex) own Service forwarding.
+kubeProxyReplacement: false
 socketLB:
-  enabled: true
-  # Renders bpf-lb-sock-hostns-only: "true", required for AKS managed Istio
-  # sidecars (InitContainers + STRICT mTLS) and AKS Kata Pods.
-  hostNamespaceOnly: true
-
+  enabled: false
 encryption:
-  enabled: true
-  type: wireguard
-  strictMode:
-    egress:
-      enabled: true
-      # Must match clusterPoolIPv4PodCIDRList.
-      cidr: "10.83.0.0/16"
-      allowRemoteNodeIdentities: true
-    ingress:
-      enabled: true
+  enabled: false
 
-# Set MTU to the measured underlay Path MTU (for example 1500 for Profile A or
-# 1400 for a 1400-MTU Profile B boundary VPN). Cilium automatically subtracts
-# VXLAN (+50 B) and WireGuard (+80-95 B) overhead; do NOT subtract manually.
-MTU: 1500
+bpf:
+  masquerade: false
+  hostLegacyRouting: true
+
+autoDirectNodeRoutes: false
+directRoutingSkipUnreachable: false
+
+# Fits inside Unbounded WireGuard (forwardingMTU: 1420) + VXLAN encapsulation
+# (yields Kata guest VXLAN IP_MTU: 1300). Lower proportionally if WAN Path MTU < 1420.
+MTU: 1350
+
+cni:
+  exclusive: false
 
 prometheus:
   enabled: true
@@ -56,8 +51,9 @@ podAnnotations:
   adx-mon/path: "/metrics"
 
 operator:
-  # Keep cilium-operator on AKS system nodes (tolerate CriticalAddonsOnly;
-  # never add Flex NoSchedule tolerations).
+  # Keep cilium-operator on AKS system nodes (never add Flex NoSchedule tolerations),
+  # while retaining Kubernetes not-ready/unreachable/agent-not-ready bootstrap
+  # tolerations required for initial CRD registration on networkPlugin: none clusters.
   replicas: 2
   nodeSelector:
     kubernetes.io/os: linux

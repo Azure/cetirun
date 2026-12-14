@@ -1,0 +1,83 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Companion ADX-Mon AlertRule manifest for AKS Flex Node clusters
+# (Unbounded-Net GatewayPool + Cilium VXLAN).
+#
+# Uses existing CetiRunMetrics tables collected by app/cetirun-observability/chart
+# without extra Unbounded Prometheus scrape configuration:
+# - CiliumUnreachableNodes (cross-tunnel cilium-health probes) & CiliumControllersFailing
+# - KubeDaemonsetStatusNumberUnavailable for kube-system/cilium and unbounded-system/*
+# - KubeDeploymentSpecReplicas vs KubeDeploymentStatusReplicasAvailable in unbounded-system
+# - KubeNodeStatusCondition for node NotReady/NetworkUnavailable and < 2 Ready
+#   GatewayPool nodes (customize gatewayNodePrefix to match your extgw1 pool name).
+#
+# Apply with kubectl after replacing targetCluster, gatewayNodePrefix, namespace,
+# and destination. Keep the non-cetirun-prefixed rule name so make deploy never
+# conflicts with chart-owned cetirun-* AlertRules. The 12m window matches two
+# default 60s scrape intervals plus default 10m alerter.ingestionDelay.
+apiVersion: adx-mon.azure.com/v1
+kind: AlertRule
+metadata:
+  name: flex-unbounded-cilium-unhealthy
+  namespace: cetirun-system
+spec:
+  database: CetiRunMetrics
+  interval: 5m
+  destination: "example-destination"
+  query: |
+    let targetCluster = "example-flex-cluster";
+    let gatewayNodePrefix = "aks-extgw1-";
+    let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string) [];
+    let unreachableNodes = union isfuzzy=true none, CiliumUnreachableNodes
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
+        | summarize arg_max(Timestamp, Value) by Cluster, Host
+        | where Value > 0
+        | project Cluster, Scope = Host, Reason = strcat("Cilium reports ", toint(Value), " unreachable nodes across tunnel");
+    let failingControllers = union isfuzzy=true none, CiliumControllersFailing
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
+        | summarize arg_max(Timestamp, Value) by Cluster, Host
+        | where Value > 0
+        | project Cluster, Scope = Host, Reason = strcat("Cilium reports ", toint(Value), " failing controllers");
+    let unreadyDaemonSets = union isfuzzy=true none, KubeDaemonsetStatusNumberUnavailable
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
+        | extend Ns = tostring(Labels.namespace), Ds = tostring(Labels.daemonset)
+        | where (Ns == "kube-system" and Ds == "cilium") or Ns == "unbounded-system"
+        | summarize arg_max(Timestamp, Value) by Cluster, Ns, Ds
+        | where Value > 0
+        | project Cluster, Scope = strcat(Ns, "/", Ds), Reason = strcat("DaemonSet ", Ns, "/", Ds, " has ", toint(Value), " unavailable Pods");
+    let unboundedDesired = union isfuzzy=true none, KubeDeploymentSpecReplicas
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m and tostring(Labels.namespace) == "unbounded-system"
+        | summarize arg_max(Timestamp, Desired = Value) by Cluster, Deployment = tostring(Labels.deployment);
+    let unboundedAvailable = union isfuzzy=true none, KubeDeploymentStatusReplicasAvailable
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m and tostring(Labels.namespace) == "unbounded-system"
+        | summarize arg_max(Timestamp, Available = Value) by Cluster, Deployment = tostring(Labels.deployment);
+    let unreadyDeployments = unboundedDesired
+        | join kind=leftouter unboundedAvailable on Cluster, Deployment
+        | extend EffectiveAvailable = coalesce(Available, 0.0)
+        | where Desired > 0 and EffectiveAvailable < Desired
+        | project Cluster, Scope = strcat("unbounded-system/", Deployment),
+            Reason = strcat("Deployment unbounded-system/", Deployment, " has ", toint(EffectiveAvailable), " of ", toint(Desired), " available replicas");
+    let nodeConditions = union isfuzzy=true none, KubeNodeStatusCondition
+        | where Cluster == targetCluster and Timestamp > _endTime - 12m
+        | summarize arg_max(Timestamp, Value) by Cluster, Node = tostring(Labels.node),
+            Condition = tostring(Labels.condition), Status = tostring(Labels.status);
+    let unhealthyNodes = nodeConditions
+        | where (Condition == "Ready" and Status != "true" and Value > 0)
+            or (Condition == "NetworkUnavailable" and Status == "true" and Value > 0)
+        | project Cluster, Scope = strcat("node/", Node, "/", Condition),
+            Reason = strcat("Node ", Node, " condition ", Condition, " is ", Status);
+    let degradedGatewayPool = nodeConditions
+        | where Node startswith gatewayNodePrefix and Condition == "Ready" and Status == "true"
+        | summarize ReadyGateways = countif(Value > 0) by Cluster
+        | where ReadyGateways < 2
+        | project Cluster, Scope = "gatewaypool/extgw1",
+            Reason = strcat("Unbounded GatewayPool prefix ", gatewayNodePrefix, " has only ", ReadyGateways, " Ready gateway nodes (< 2 HA minimum)");
+    union unreachableNodes, failingControllers, unreadyDaemonSets, unreadyDeployments, unhealthyNodes, degradedGatewayPool
+    | project Title = strcat("Flex Unbounded-Net or Cilium issue on ", Cluster, " (", Scope, ")"),
+        Severity = 3,
+        Summary = Reason,
+        Description = "Inspect CiliumUnreachableNodes, CiliumControllersFailing, unbounded-system workloads, and GatewayPool node conditions in CetiRunMetrics.",
+        CorrelationId = strcat("flex-unbounded-cilium-unhealthy/", Cluster, "/", Scope),
+        Cluster,
+        Scope

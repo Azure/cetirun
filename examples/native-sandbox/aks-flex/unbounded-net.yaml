@@ -1,0 +1,197 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Pinned reference Unbounded-Net manifests for AKS Flex Node clusters.
+#
+# Install Unbounded-Net BEFORE Cilium so Unbounded allocates Node.spec.podCIDR
+# and creates unbounded0 before Cilium initializes its host ipcache.
+#
+# Prerequisites:
+# - AKS cluster created with networkPlugin: none and autoUpgradeChannel: none
+#   (synchronized with installed Unbounded release bootstrap artifacts).
+# - At least 2 public-IP AKS gateway nodes labeled net.unbounded-cloud.io/gateway=aks-public
+#   with inbound WireGuard UDP 51820-51899 allowed.
+# - Dedicated Flex gateway node(s) per Flex site outside all Agent worker pools
+#   (Unbounded taints GatewayPool nodes with net.unbounded-cloud.io/gateway-node=true:NoSchedule;
+#   do NOT apply node-restriction.kubernetes.io/cetirun-pool to Flex gateway nodes).
+# - Replace all example CIDRs and NFS server /32 addresses with your disjoint site values.
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: cluster
+  labels:
+    unbounded-cloud.io/site: "cluster"
+spec:
+  manageCniPlugin: false
+  nodeCidrs:
+    - "10.81.0.0/16"
+  podCidrAssignments:
+    - cidrBlocks:
+        - "10.83.0.0/17"
+      assignmentEnabled: true
+  components:
+    metalman:
+      enabled: false
+    gantry:
+      enabled: false
+    tokenRefresher:
+      enabled: false
+---
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: flex-site-a
+  labels:
+    unbounded-cloud.io/site: "flex-site-a"
+spec:
+  manageCniPlugin: false
+  nodeCidrs:
+    - "10.82.1.0/24"
+  podCidrAssignments:
+    - cidrBlocks:
+        - "10.83.128.0/18"
+      assignmentEnabled: true
+  # REQUIRED: matches flex-gw-site-a routedCidrs so the Flex gateway exits its
+  # LAN NIC instead of looping external NFS traffic back into unbounded0.
+  localCidrs:
+    - "10.82.1.6/32"
+  components:
+    metalman:
+      enabled: false
+    gantry:
+      enabled: false
+    tokenRefresher:
+      enabled: false
+---
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: flex-site-b
+  labels:
+    unbounded-cloud.io/site: "flex-site-b"
+spec:
+  manageCniPlugin: false
+  nodeCidrs:
+    - "10.82.2.0/24"
+  podCidrAssignments:
+    - cidrBlocks:
+        - "10.83.192.0/18"
+      assignmentEnabled: true
+  localCidrs:
+    - "10.82.2.6/32"
+  components:
+    metalman:
+      enabled: false
+    gantry:
+      enabled: false
+    tokenRefresher:
+      enabled: false
+---
+# External WireGuard GatewayPool on >= 2 public-IP AKS gateway nodes.
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPool
+metadata:
+  name: extgw1
+spec:
+  type: External
+  nodeSelector:
+    net.unbounded-cloud.io/gateway: "aks-public"
+  tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
+---
+# Dedicated Internal GatewayPool on Flex Site A (outside worker pools) for external Flex-LAN NFS routing.
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPool
+metadata:
+  name: flex-gw-site-a
+spec:
+  type: Internal
+  nodeSelector:
+    unbounded-cloud.io/gateway-pool: "flex-gw-site-a"
+  tunnelProtocol: WireGuard
+  routedCidrs:
+    - "10.82.1.6/32"
+  healthCheckSettings:
+    enabled: true
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPool
+metadata:
+  name: flex-gw-site-b
+spec:
+  type: Internal
+  nodeSelector:
+    unbounded-cloud.io/gateway-pool: "flex-gw-site-b"
+  tunnelProtocol: WireGuard
+  routedCidrs:
+    - "10.82.2.6/32"
+  healthCheckSettings:
+    enabled: true
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SiteGatewayPoolAssignment
+metadata:
+  name: cluster-extgw1
+  labels:
+    unbounded-cloud.io/site: "cluster"
+spec:
+  enabled: true
+  sites:
+    - cluster
+  gatewayPools:
+    - extgw1
+---
+# Replaces direct flex-site-a -> extgw1 assignment when flex-gw-site-a is active.
+# Never keep both a direct External assignment and an Internal GatewayPoolPeering for the same Flex site.
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SiteGatewayPoolAssignment
+metadata:
+  name: flex-site-a-flex-gw
+  labels:
+    unbounded-cloud.io/site: "flex-site-a"
+spec:
+  enabled: true
+  sites:
+    - flex-site-a
+  gatewayPools:
+    - flex-gw-site-a
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SiteGatewayPoolAssignment
+metadata:
+  name: flex-site-b-flex-gw
+  labels:
+    unbounded-cloud.io/site: "flex-site-b"
+spec:
+  enabled: true
+  sites:
+    - flex-site-b
+  gatewayPools:
+    - flex-gw-site-b
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPoolPeering
+metadata:
+  name: extgw1-flex-gw-site-a
+spec:
+  enabled: true
+  gatewayPools:
+    - extgw1
+    - flex-gw-site-a
+  tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPoolPeering
+metadata:
+  name: extgw1-flex-gw-site-b
+spec:
+  enabled: true
+  gatewayPools:
+    - extgw1
+    - flex-gw-site-b
+  tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
