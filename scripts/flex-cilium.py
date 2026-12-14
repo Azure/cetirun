@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 
@@ -58,10 +59,25 @@ AKS_SYSTEM_TOLERATIONS = [{"key": "CriticalAddonsOnly", "operator": "Exists"}]
 HOME_POD_UID_GID = 1024
 ADX_MON_COLLECTOR_CONTAINER_NAME = "collector"
 ADX_MON_COLLECTOR_LOG_DIR = "/var/log"
+ENTRA_AUDIENCE = "api://AzureADTokenExchange"
+RBAC_API_GROUP = "rbac.authorization.k8s.io"
+MTLS_ENVOY_INBOUND_LISTENER = "0.0.0.0_15006"
 MTLS_PLAINTEXT_REJECTION_OUTCOMES = (
     "connection-reset-after-plaintext",
     "closed-after-plaintext",
     "tls-alert",
+)
+MTLS_ENVOY_CONFIRMATION_REASONS = (
+    "envoy-inbound-strict-no-filter-chain-match",
+    "envoy-inbound-tls-handshake-rejected",
+)
+AKS_WITNESS_PROXY_STATS_CONFIG = (
+    "proxyStatsMatcher:\n"
+    "  inclusionSuffixes:\n"
+    "  - no_filter_chain_match\n"
+    "  - tls_not_found\n"
+    "  - ssl.connection_error\n"
+    "  - ssl.fail_verify_no_cert\n"
 )
 SUPPORTED_NFS_SUBDIR_TOKENS = frozenset({
     "${pv.metadata.name}",
@@ -2742,6 +2758,7 @@ def _stage2_probe_pod_manifest(
     sysctls=None,
     volume_mounts=None,
     volumes=None,
+    annotations=None,
 ):
     """Build a Stage 2 probe Pod reusing sandbox-platform-qualify.py security and resource defaults."""
     container = {
@@ -2799,8 +2816,11 @@ def _stage2_probe_pod_manifest(
         "namespace": namespace,
         "labels": {STAGE2_RUN_LABEL: run, "role": role},
     }
+    pod_annotations = dict(annotations) if isinstance(annotations, dict) else {}
     if not inject_sidecar:
-        metadata["annotations"] = {"sidecar.istio.io/inject": "false"}
+        pod_annotations["sidecar.istio.io/inject"] = "false"
+    if pod_annotations:
+        metadata["annotations"] = pod_annotations
     return {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": spec}
 
 
@@ -2968,6 +2988,138 @@ def _http_blocked(obs):
     )
 
 
+def _stage2_envoy_strict_rejection_stats_script():
+    """Read inbound 0.0.0.0:15006 STRICT mTLS rejection counters from the co-located istio-proxy admin endpoint."""
+    return (
+        "import json,urllib.request\n"
+        "KEYS={\n"
+        " 'listener.0.0.0.0_15006.no_filter_chain_match':'noFilterChainMatch',\n"
+        " 'tls_inspector.tls_not_found':'tlsNotFound',\n"
+        " 'listener.0.0.0.0_15006.ssl.connection_error':'sslConnectionError',\n"
+        " 'listener.0.0.0.0_15006.ssl.fail_verify_no_cert':'sslFailVerifyNoCert',\n"
+        "}\n"
+        "out={'statsAvailable':False,'counters':{v:None for v in KEYS.values()}}\n"
+        "try:\n"
+        " with urllib.request.urlopen('http://127.0.0.1:15000/stats',timeout=3) as r:\n"
+        "  if r.status==200:\n"
+        "   out['statsAvailable']=True\n"
+        "   for line in r.read().decode('utf-8','replace').splitlines():\n"
+        "    if ':' not in line: continue\n"
+        "    k,v=line.split(':',1); k=k.strip(); v=v.strip()\n"
+        "    if k in KEYS and v.isdigit(): out['counters'][KEYS[k]]=int(v)\n"
+        "except Exception as exc:\n"
+        " out['error']=type(exc).__name__\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def _compute_mtls_endpoint_confirmation(before_doc, after_doc):
+    """Derive enforcing-endpoint STRICT mTLS rejection confirmation from before/after Envoy inbound counters."""
+    stats_ok = (
+        isinstance(before_doc, dict)
+        and before_doc.get("statsAvailable") is True
+        and isinstance(after_doc, dict)
+        and after_doc.get("statsAvailable") is True
+    )
+    b_counters = before_doc.get("counters") if stats_ok and isinstance(before_doc.get("counters"), dict) else {}
+    a_counters = after_doc.get("counters") if stats_ok and isinstance(after_doc.get("counters"), dict) else {}
+
+    def _delta(key):
+        bv = b_counters.get(key)
+        av = a_counters.get(key)
+        if type(bv) is int and type(av) is int and bv >= 0 and av >= bv:
+            return av - bv
+        return None
+
+    nfcm_delta = _delta("noFilterChainMatch")
+    tnf_delta = _delta("tlsNotFound")
+    ssl_err_delta = _delta("sslConnectionError")
+    ssl_nocert_delta = _delta("sslFailVerifyNoCert")
+
+    if not stats_ok:
+        confirmed, reason = False, "enforcing-endpoint-stats-unavailable"
+    elif type(nfcm_delta) is int and nfcm_delta >= 1 and type(tnf_delta) is int and tnf_delta >= 1:
+        confirmed, reason = True, "envoy-inbound-strict-no-filter-chain-match"
+    elif (type(ssl_err_delta) is int and ssl_err_delta >= 1) or (
+        type(ssl_nocert_delta) is int and ssl_nocert_delta >= 1
+    ):
+        confirmed, reason = True, "envoy-inbound-tls-handshake-rejected"
+    else:
+        confirmed, reason = False, "enforcing-endpoint-did-not-confirm-strict-mtls-rejection"
+
+    return {
+        "enforcingPod": "aks-witness",
+        "listener": MTLS_ENVOY_INBOUND_LISTENER,
+        "statsAvailable": bool(stats_ok),
+        "noFilterChainMatchDelta": nfcm_delta,
+        "tlsNotFoundDelta": tnf_delta,
+        "sslConnectionErrorDelta": ssl_err_delta,
+        "sslFailVerifyNoCertDelta": ssl_nocert_delta,
+        "confirmed": confirmed,
+        "reason": reason,
+    }
+
+
+def _normalize_mtls_endpoint_confirmation(raw):
+    if not isinstance(raw, dict):
+        return None
+    pod = raw.get("enforcingPod")
+    listener = raw.get("listener")
+    stats_ok = raw.get("statsAvailable")
+    confirmed = raw.get("confirmed")
+    reason = raw.get("reason")
+    if (
+        not isinstance(pod, str)
+        or not pod
+        or not isinstance(listener, str)
+        or not listener
+        or type(stats_ok) is not bool
+        or type(confirmed) is not bool
+        or not isinstance(reason, str)
+        or not reason
+    ):
+        return None
+    deltas = {}
+    for key in (
+        "noFilterChainMatchDelta",
+        "tlsNotFoundDelta",
+        "sslConnectionErrorDelta",
+        "sslFailVerifyNoCertDelta",
+    ):
+        val = raw.get(key)
+        if val is not None and (type(val) is not int or val < 0):
+            return None
+        deltas[key] = val
+    return {
+        "enforcingPod": pod,
+        "listener": listener,
+        "statsAvailable": stats_ok,
+        **deltas,
+        "confirmed": confirmed,
+        "reason": reason,
+    }
+
+
+def _mtls_endpoint_confirmed(conf):
+    if conf is None:
+        return False
+    if (
+        conf["enforcingPod"] != "aks-witness"
+        or conf["listener"] != MTLS_ENVOY_INBOUND_LISTENER
+        or conf["statsAvailable"] is not True
+        or conf["confirmed"] is not True
+        or conf["reason"] not in MTLS_ENVOY_CONFIRMATION_REASONS
+    ):
+        return False
+    nfcm = conf["noFilterChainMatchDelta"]
+    tnf = conf["tlsNotFoundDelta"]
+    ssl_err = conf["sslConnectionErrorDelta"]
+    ssl_nocert = conf["sslFailVerifyNoCertDelta"]
+    if conf["reason"] == "envoy-inbound-strict-no-filter-chain-match":
+        return type(nfcm) is int and nfcm >= 1 and type(tnf) is int and tnf >= 1
+    return (type(ssl_err) is int and ssl_err >= 1) or (type(ssl_nocert) is int and ssl_nocert >= 1)
+
+
 def _normalize_mtls_plaintext_obs(raw):
     if not isinstance(raw, dict):
         return None
@@ -3003,7 +3155,7 @@ def _normalize_mtls_plaintext_obs(raw):
     return rec
 
 
-def _mtls_plaintext_rejected(obs, *, expected_ip=""):
+def _mtls_plaintext_closed_without_http(obs, *, expected_ip=""):
     if obs is None:
         return False
     if (
@@ -3012,13 +3164,19 @@ def _mtls_plaintext_rejected(obs, *, expected_ip=""):
         or parse_ipv4_address(obs["resolvedIP"]) is None
         or obs["transportConnected"] is not True
         or obs["httpResponded"] is not False
-        or obs["meshRejected"] is not True
         or obs["outcome"] not in MTLS_PLAINTEXT_REJECTION_OUTCOMES
     ):
         return False
     if expected_ip and obs["resolvedIP"] != expected_ip:
         return False
     return True
+
+
+def _mtls_rejection_confirmed(obs, endpoint_conf, *, expected_ip=""):
+    """Require BOTH client-side post-connect non-HTTP close/reset/alert AND enforcing-endpoint confirmation."""
+    if not _mtls_plaintext_closed_without_http(obs, expected_ip=expected_ip):
+        return False
+    return _mtls_endpoint_confirmed(endpoint_conf)
 
 
 def _extract_verified_dns_peer(kube_dns_svc):
@@ -3239,9 +3397,11 @@ def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
         if status.get("phase") in ("Failed", "Succeeded"):
             return False
         conds = status.get("conditions")
-        if isinstance(conds, list) and len(conds) > 0:
-            if not any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
-                return False
+        if not isinstance(conds, list) or not any(
+            isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"
+            for c in conds
+        ):
+            return False
         return True
 
     def _resolve_named_port(svc_port_name, target_port_name, proto):
@@ -3544,7 +3704,7 @@ def _stage2_dns_query_helpers_src():
         "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connection-refused'}\n"
         " except (ConnectionResetError,BrokenPipeError):\n"
         "  if connected and len(buf)==0:\n"
-        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'connection-reset-after-plaintext'}\n"
+        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'connection-reset-after-plaintext'}\n"
         "  if connected and (buf.startswith(b'HTTP/') or (len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03)): pass\n"
         "  elif connected:\n"
         "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'unexpected-reply'}\n"
@@ -3555,9 +3715,9 @@ def _stage2_dns_query_helpers_src():
         "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-error:'+type(exc).__name__}\n"
         " finally: s.close()\n"
         " if len(buf)==0:\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'closed-after-plaintext'}\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'closed-after-plaintext'}\n"
         " if len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03:\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'tls-alert'}\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'tls-alert'}\n"
         " if buf.startswith(b'HTTP/'):\n"
         "  parts=bytes(buf).split(b'\\n',1)[0].strip().split(b' ',2)\n"
         "  st=int(parts[1]) if len(parts)>=2 and parts[1].isdigit() and len(parts[1])==3 else None\n"
@@ -3598,7 +3758,7 @@ def _stage2_plaintext_control_script(
         "out={}\n"
         "mtls_p=mtls_plaintext_probe(strict_svc,8080,'/health',timeout=5,expected_ip=strict_svc_ip)\n"
         "out['plaintextMtls']=mtls_p\n"
-        "out['plaintextRejected']=bool(mtls_p['dnsResolved'] is True and mtls_p['transportConnected'] is True and mtls_p['httpResponded'] is False and mtls_p['meshRejected'] is True and mtls_p['outcome'] in ('connection-reset-after-plaintext','closed-after-plaintext','tls-alert'))\n"
+        "out['plaintextClosedWithoutHttp']=bool(mtls_p['dnsResolved'] is True and mtls_p['transportConnected'] is True and mtls_p['httpResponded'] is False and mtls_p['outcome'] in ('connection-reset-after-plaintext','closed-after-plaintext','tls-alert'))\n"
         "ct_d=http_probe(f'http://{aks_plain_ip}:8080/health',timeout=3)\n"
         "out['crossTunnelDenied']=ct_d\n"
         "out['crossTunnelDeniedBlocked']=bool(ct_d['transportReachable'] is False and ct_d['httpResponded'] is False and ct_d['outcome'] in ('timeout','policy-rejected'))\n"
@@ -4075,7 +4235,8 @@ def _run_live_stage2_probe_namespace(
         if isinstance(initial_vol, str) and initial_vol:
             pv_name = initial_vol
 
-        # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection).
+        # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection
+        # and Envoy inbound rejection stats enabled so the enforcing sidecar can confirm why plaintext closed).
         aks_pod_obj = runner.probe_create_json(
             target,
             _stage2_probe_pod_manifest(
@@ -4088,6 +4249,7 @@ def _run_live_stage2_probe_namespace(
                 aks_system_pool=True,
                 inject_sidecar=True,
                 ports=[{"containerPort": 8080}],
+                annotations={"proxy.istio.io/config": AKS_WITNESS_PROXY_STATS_CONFIG},
             ),
         )
         aks_pod_uid = aks_pod_obj.get("metadata", {}).get("uid", "")
@@ -4486,6 +4648,11 @@ def _run_live_stage2_probe_namespace(
             "flex-probe",
             _stage2_flex_probe_script(aks_plain_ip, strict_service_host, kata_ip),
         )
+        envoy_stats_script = _stage2_envoy_strict_rejection_stats_script()
+        try:
+            envoy_before = runner.probe_exec_json(target, probe_ns, "aks-witness", envoy_stats_script)
+        except FlexCiliumError:
+            envoy_before = {"statsAvailable": False, "counters": {}}
         plaintext_out = runner.probe_exec_json(
             target,
             probe_ns,
@@ -4508,6 +4675,11 @@ def _run_live_stage2_probe_namespace(
                 meta_port=meta_port,
             ),
         )
+        try:
+            envoy_after = runner.probe_exec_json(target, probe_ns, "aks-witness", envoy_stats_script)
+        except FlexCiliumError:
+            envoy_after = {"statsAvailable": False, "counters": {}}
+        mtls_endpoint_confirmation = _compute_mtls_endpoint_confirmation(envoy_before, envoy_after)
         governed_out = runner.probe_exec_json(
             target,
             probe_ns,
@@ -4697,15 +4869,18 @@ def _run_live_stage2_probe_namespace(
             },
         }
 
-        # sidecar-strict-mtls-clusterip: require verified mesh HTTP 200 AND confirmed post-connect
-        # mesh rejection of plaintext (DNS failure, pre-connect error, or HTTP error responses stay not-run).
+        # sidecar-strict-mtls-clusterip: require verified mesh HTTP 200 AND confirmed enforcing-endpoint
+        # rejection of plaintext (DNS failure, pre-connect error, HTTP errors, and unconfirmed closes stay not-run).
         aks_sidecar = _pod_has_ready_sidecar(aks_ready)
         flex_sidecar = _pod_has_ready_sidecar(flex_ready)
         plaintext_no_sidecar = not _pod_has_ready_sidecar(plaintext_ready)
         mesh_obs = _normalize_http_obs(probe_out.get("serviceClusterIP"))
         mesh_reachable = _http_responded(mesh_obs, require_status=200)
         plaintext_obs = _normalize_mtls_plaintext_obs(plaintext_out.get("plaintextMtls"))
-        plaintext_rejected = _mtls_plaintext_rejected(plaintext_obs, expected_ip=aks_witness_svc_ip)
+        plaintext_closed_no_http = _mtls_plaintext_closed_without_http(plaintext_obs, expected_ip=aks_witness_svc_ip)
+        plaintext_rejected = _mtls_rejection_confirmed(
+            plaintext_obs, mtls_endpoint_confirmation, expected_ip=aks_witness_svc_ip
+        )
         plaintext_leaked_200 = (
             plaintext_obs is not None
             and plaintext_obs["httpResponded"] is True
@@ -4720,6 +4895,7 @@ def _run_live_stage2_probe_namespace(
             "serviceClusterIP": aks_witness_svc_ip,
             "meshControl": mesh_obs,
             "plaintextControl": plaintext_obs,
+            "endpointConfirmation": mtls_endpoint_confirmation,
         }
         if not istio_rev_valid or not peer_auth_created:
             mtls_status, mtls_reason = "failed", "istio-revision-or-strict-peer-authentication-missing"
@@ -4735,6 +4911,8 @@ def _run_live_stage2_probe_namespace(
             mtls_status, mtls_reason = "failed", "strict-mtls-did-not-reject-plaintext"
         elif plaintext_rejected:
             mtls_status, mtls_reason = "passed", "sidecar-strict-mtls-clusterip-verified"
+        elif plaintext_closed_no_http:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint"
         elif plaintext_obs is not None and plaintext_obs["httpResponded"] is True:
             mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-http-error-unverified"
         elif plaintext_obs is not None and plaintext_obs["dnsResolved"] is False:
@@ -5636,12 +5814,15 @@ def _check_mandatory_case_consistency(
             return ("not-run", "strict-mtls-mesh-preconditions-unverified")
         mesh_ctrl = _normalize_http_obs(m_obs.get("meshControl"))
         plain_ctrl = _normalize_mtls_plaintext_obs(m_obs.get("plaintextControl"))
+        endpoint_conf = _normalize_mtls_endpoint_confirmation(m_obs.get("endpointConfirmation"))
         if not _http_responded(mesh_ctrl, require_status=200):
             return ("not-run", "strict-mtls-mesh-control-unverified")
         if plain_ctrl is not None and plain_ctrl["httpResponded"] is True and plain_ctrl.get("status") == 200:
             return ("failed", "strict-mtls-did-not-reject-plaintext")
-        if not _mtls_plaintext_rejected(plain_ctrl, expected_ip=svc_ip):
+        if not _mtls_plaintext_closed_without_http(plain_ctrl, expected_ip=svc_ip):
             return ("not-run", "strict-mtls-plaintext-rejection-unverified-or-inconclusive")
+        if not _mtls_endpoint_confirmed(endpoint_conf):
+            return ("not-run", "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint")
     elif case_id == "adx-mon-flex-mounts":
         mounts = case_out.get("collectorMounts")
         if not isinstance(mounts, dict) or len(mounts) == 0:
@@ -7040,8 +7221,163 @@ def _count_platform_control_input_entries(platform):
     return count
 
 
+def _sandbox_platform_value(value):
+    return isinstance(value, str) and value != "" and value.strip() == value
+
+
+def _identity_value(value):
+    return (
+        isinstance(value, str)
+        and value != ""
+        and value.strip() == value
+        and not any(unicodedata.category(ch) == "Cc" for ch in value)
+    )
+
+
+def _valid_path_segment_name(value):
+    """Match k8s.io/apimachinery/pkg/api/validation/path.IsValidPathSegmentName."""
+    return (
+        isinstance(value, str)
+        and value != ""
+        and value not in (".", "..")
+        and "/" not in value
+        and "%" not in value
+    )
+
+
+def _validate_platform_identities_and_grants(platform, caps, role_names, *, reject_fabricated_pins=False):
+    """Match Operator sandboxplatform/kubernetes.go + sandboxpolicy/identity_approval.go + network.go rules."""
+    raw_grants = platform.get("grants")
+    if raw_grants is not None and not isinstance(raw_grants, list):
+        raise FlexCiliumError("invalid-platform-grants")
+    grants = raw_grants if isinstance(raw_grants, list) else []
+
+    raw_identities = platform.get("identities")
+    if raw_identities is not None and not isinstance(raw_identities, list):
+        raise FlexCiliumError("invalid-platform-identities")
+    identities = raw_identities if isinstance(raw_identities, list) else []
+
+    raw_audience = platform.get("kubernetesAudience", "")
+    if not isinstance(raw_audience, str):
+        raise FlexCiliumError("invalid-platform-kubernetes-audience")
+    audience = raw_audience
+
+    raw_exp = platform.get("tokenExpirationSeconds", 0)
+    if type(raw_exp) is not int:
+        raise FlexCiliumError("invalid-platform-token-expiration-seconds")
+    expiration = raw_exp
+
+    if expiration != 0 and (expiration < 600 or expiration > 3600):
+        raise FlexCiliumError("platform-token-expiration-out-of-range")
+
+    k8s_cap = caps.get("kubernetesAccess") is True
+    entra_cap = caps.get("entraID") is True
+
+    if len(grants) != 0 and not k8s_cap:
+        raise FlexCiliumError("platform-grants-require-kubernetesAccess-capability")
+
+    if (len(identities) != 0 or audience != "" or expiration != 0) and caps.get("profile") == "native-single-start":
+        if not k8s_cap and not entra_cap:
+            raise FlexCiliumError("platform-identity-requires-kubernetesAccess-or-entraID-capability")
+
+    if audience != "" or len(grants) != 0 or len(identities) != 0:
+        if not _sandbox_platform_value(audience) or audience == ENTRA_AUDIENCE:
+            raise FlexCiliumError("platform-kubernetes-audience-required-and-distinct-from-entra")
+
+    # Validate identities (mirrors sandboxpolicy.ValidateIdentityApprovals + validateSandboxPlatformIdentities).
+    allowed_identity_keys = {"agentUID", "namespace", "serviceAccountName", "revision", "kubernetes", "entra"}
+    allowed_entra_keys = {"clientID", "tenantID"}
+    seen_agents = set()
+    seen_accounts = set()
+    for identity in identities:
+        if not isinstance(identity, dict) or not set(identity).issubset(allowed_identity_keys):
+            raise FlexCiliumError("invalid-platform-identity-approval")
+        agent_uid = identity.get("agentUID", "")
+        ns = identity.get("namespace", "")
+        sa = identity.get("serviceAccountName", "")
+        rev = identity.get("revision", "")
+        k8s_flag = identity.get("kubernetes", False)
+        entra_obj = identity.get("entra")
+        if type(k8s_flag) is not bool:
+            raise FlexCiliumError("invalid-platform-identity-approval")
+        account = (ns, sa)
+        if (
+            not valid_uid(agent_uid)
+            or agent_uid in seen_agents
+            or account in seen_accounts
+            or not valid_dns_label(ns)
+            or sa == "default"
+            or not valid_dns_subdomain(sa)
+            or not _identity_value(rev)
+            or (not k8s_flag and entra_obj is None)
+        ):
+            raise FlexCiliumError("invalid-platform-identity-approval")
+        if reject_fabricated_pins and is_fabricated_pin(agent_uid):
+            raise FlexCiliumError("fabricated-platform-identity-agent-uid")
+        if entra_obj is not None:
+            if not isinstance(entra_obj, dict) or not set(entra_obj).issubset(allowed_entra_keys):
+                raise FlexCiliumError("invalid-platform-entra-identity-approval")
+            if not _identity_value(entra_obj.get("clientID", "")) or not _identity_value(entra_obj.get("tenantID", "")):
+                raise FlexCiliumError("invalid-platform-entra-identity-approval")
+            if not entra_cap:
+                raise FlexCiliumError("platform-entra-identity-requires-entraID-capability")
+        if k8s_flag and not k8s_cap:
+            raise FlexCiliumError("platform-kubernetes-identity-requires-kubernetesAccess-capability")
+        seen_agents.add(agent_uid)
+        seen_accounts.add(account)
+
+    # Validate grants (mirrors sandboxplatform.validateSandboxPlatformGrants).
+    allowed_grant_keys = {
+        "policyUID", "namespace", "roleRef", "roleUID", "roleResourceVersion", "revision", "rules",
+    }
+    allowed_role_ref_keys = {"apiGroup", "kind", "name"}
+    allowed_rule_keys = {"verbs", "apiGroups", "resources", "resourceNames", "nonResourceURLs"}
+    for grant in grants:
+        if not isinstance(grant, dict) or not set(grant).issubset(allowed_grant_keys):
+            raise FlexCiliumError("invalid-platform-grant")
+        policy_uid = grant.get("policyUID", "")
+        role_uid = grant.get("roleUID", "")
+        role_rv = grant.get("roleResourceVersion", "")
+        rev = grant.get("revision", "")
+        ns = grant.get("namespace", "")
+        role_ref = grant.get("roleRef")
+        rules = grant.get("rules")
+        if (
+            not valid_uid(policy_uid)
+            or not valid_uid(role_uid)
+            or not _sandbox_platform_value(role_rv)
+            or not _sandbox_platform_value(rev)
+            or not isinstance(ns, str)
+            or (ns != "" and not valid_dns_label(ns))
+            or not isinstance(role_ref, dict)
+            or not set(role_ref).issubset(allowed_role_ref_keys)
+            or role_ref.get("apiGroup") != RBAC_API_GROUP
+            or role_ref.get("kind") != "ClusterRole"
+            or not _valid_path_segment_name(role_ref.get("name", ""))
+            or not isinstance(rules, list)
+            or len(rules) == 0
+        ):
+            raise FlexCiliumError("invalid-platform-grant")
+        if reject_fabricated_pins and (is_fabricated_pin(policy_uid) or is_fabricated_pin(role_uid)):
+            raise FlexCiliumError("fabricated-platform-grant-uid")
+        for rule in rules:
+            if not isinstance(rule, dict) or not set(rule).issubset(allowed_rule_keys):
+                raise FlexCiliumError("invalid-platform-grant-rule")
+            for r_field, r_val in rule.items():
+                if not isinstance(r_val, list) or not all(isinstance(item, str) for item in r_val):
+                    raise FlexCiliumError("invalid-platform-grant-rule")
+        role_names.add(role_ref["name"])
+
+
 def _validate_registration_and_platform(
-    sandbox_type, registration, platform, runtime_classes, role_names, *, require_unavailable=False
+    sandbox_type,
+    registration,
+    platform,
+    runtime_classes,
+    role_names,
+    *,
+    require_unavailable=False,
+    reject_fabricated_pins=False,
 ):
     if sandbox_type not in ("kata", "gvisor", "container"):
         raise FlexCiliumError("unsupported-sandbox-type")
@@ -7168,12 +7504,12 @@ def _validate_registration_and_platform(
         if platform["egressSNI"]["envoyImage"] != platform["ingressMTLS"]["image"]:
             raise FlexCiliumError("egressSNI-and-ingressMTLS-must-share-envoy-image")
 
-    for grant in platform.get("grants", []):
-        if not isinstance(grant, dict):
-            raise FlexCiliumError("invalid-platform-grant")
-        role_ref = grant.get("roleRef", {})
-        if isinstance(role_ref, dict) and isinstance(role_ref.get("name"), str) and role_ref["name"]:
-            role_names.add(role_ref["name"])
+    _validate_platform_identities_and_grants(
+        platform,
+        caps,
+        role_names,
+        reject_fabricated_pins=reject_fabricated_pins,
+    )
 
     if _count_platform_control_input_entries(platform) > MAX_PLATFORM_CONTROL_INPUT_ENTRIES:
         raise FlexCiliumError("platform-control-input-budget-exceeded")
@@ -7246,6 +7582,7 @@ def validate_platform_v2_document(
             runtime_classes,
             role_names,
             require_unavailable=require_unavailable,
+            reject_fabricated_pins=reject_fabricated_pins,
         )
 
     for pool_name, pool_cfg in sorted(pools.items()):
@@ -7263,6 +7600,7 @@ def validate_platform_v2_document(
             runtime_classes,
             role_names,
             require_unavailable=require_unavailable,
+            reject_fabricated_pins=reject_fabricated_pins,
         )
         allowed_scs = pool_cfg["allowedHomeStorageClasses"]
         if not isinstance(allowed_scs, list) or len(allowed_scs) == 0 or len(set(allowed_scs)) != len(allowed_scs):

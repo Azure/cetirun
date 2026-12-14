@@ -353,8 +353,19 @@ def passing_governance_evidence(
                     "resolvedIP": "10.84.1.10",
                     "transportConnected": True,
                     "httpResponded": False,
-                    "meshRejected": True,
+                    "meshRejected": False,
                     "outcome": "connection-reset-after-plaintext",
+                },
+                "endpointConfirmation": {
+                    "enforcingPod": "aks-witness",
+                    "listener": "0.0.0.0_15006",
+                    "statsAvailable": True,
+                    "noFilterChainMatchDelta": 1,
+                    "tlsNotFoundDelta": 1,
+                    "sslConnectionErrorDelta": 0,
+                    "sslFailVerifyNoCertDelta": 0,
+                    "confirmed": True,
+                    "reason": "envoy-inbound-strict-no-filter-chain-match",
                 },
             }
         elif case_id == "adx-mon-flex-mounts":
@@ -1273,11 +1284,16 @@ def _make_healthy_live_runner(
     reject_non_coredns_sysctl=False,
     copilot_proxy_pods=None,
     collector_pods=None,
+    envoy_confirms_strict=True,
+    envoy_stats_before=None,
+    envoy_stats_after=None,
+    envoy_stats_fail=False,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
     effective_include_kata_node = include_kata_pool if include_kata_node is None else include_kata_node
     kata_rc_reads = [0]
+    envoy_stats_reads = [0]
     created_ns = {}
     created_pods = {}
     created_svcs = {}
@@ -1772,6 +1788,42 @@ def _make_healthy_live_runner(
                 script_src = cmd[-1]
                 if interrupt_on_exec_pod and pod_name == interrupt_on_exec_pod:
                     raise KeyboardInterrupt("simulated local probe interrupt")
+                if pod_name == "aks-witness":
+                    if envoy_stats_fail:
+                        return completed("", returncode=1, stderr="envoy stats exec failed")
+                    envoy_stats_reads[0] += 1
+                    strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
+                    is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
+                    if envoy_stats_reads[0] == 1:
+                        doc = (
+                            copy.deepcopy(envoy_stats_before)
+                            if envoy_stats_before is not None
+                            else {
+                                "statsAvailable": True,
+                                "counters": {
+                                    "noFilterChainMatch": 0,
+                                    "tlsNotFound": 0,
+                                    "sslConnectionError": 0,
+                                    "sslFailVerifyNoCert": 0,
+                                },
+                            }
+                        )
+                    else:
+                        inc = 1 if (envoy_confirms_strict and plaintext_rejected and is_strict) else 0
+                        doc = (
+                            copy.deepcopy(envoy_stats_after)
+                            if envoy_stats_after is not None
+                            else {
+                                "statsAvailable": True,
+                                "counters": {
+                                    "noFilterChainMatch": inc,
+                                    "tlsNotFound": inc,
+                                    "sslConnectionError": 0,
+                                    "sslFailVerifyNoCert": 0,
+                                },
+                            }
+                        )
+                    return completed(json.dumps(doc))
                 if pod_name == "plaintext-client":
                     strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
                     is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
@@ -1805,7 +1857,7 @@ def _make_healthy_live_runner(
                             "resolvedIP": strict_ip,
                             "transportConnected": True,
                             "httpResponded": False,
-                            "meshRejected": True,
+                            "meshRejected": False,
                             "outcome": "connection-reset-after-plaintext",
                         }
                         if mtls_rej_ok
@@ -7171,6 +7223,78 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                     r"live-cluster-dns-backend-ports-unresolved:coredns-named-target-port-unresolved:",
                 ),
                 (
+                    "named-targetport-pod-missing-conditions",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {
+                            "items": [{
+                                "metadata": {"name": "coredns-rollout-0", "uid": "cdns-r0", "labels": {"k8s-app": "kube-dns"}},
+                                "spec": {
+                                    "containers": [{
+                                        "name": "coredns",
+                                        "ports": [
+                                            {"name": "coredns-udp", "containerPort": 53, "protocol": "UDP"},
+                                            {"name": "coredns-tcp", "containerPort": 53, "protocol": "TCP"},
+                                        ],
+                                    }],
+                                },
+                                "status": {"phase": "Pending"},
+                            }],
+                        },
+                    },
+                    r"live-cluster-dns-backend-ports-unresolved:coredns-named-target-port-unresolved:",
+                ),
+                (
+                    "named-targetport-pod-empty-conditions",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {
+                            "items": [{
+                                "metadata": {"name": "coredns-rollout-1", "uid": "cdns-r1", "labels": {"k8s-app": "kube-dns"}},
+                                "spec": {
+                                    "containers": [{
+                                        "name": "coredns",
+                                        "ports": [
+                                            {"name": "coredns-udp", "containerPort": 53, "protocol": "UDP"},
+                                            {"name": "coredns-tcp", "containerPort": 53, "protocol": "TCP"},
+                                        ],
+                                    }],
+                                },
+                                "status": {"phase": "Running", "conditions": []},
+                            }],
+                        },
+                    },
+                    r"live-cluster-dns-backend-ports-unresolved:coredns-named-target-port-unresolved:",
+                ),
+                (
+                    "named-targetport-pod-scheduled-without-ready-condition",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {
+                            "items": [{
+                                "metadata": {"name": "coredns-rollout-2", "uid": "cdns-r2", "labels": {"k8s-app": "kube-dns"}},
+                                "spec": {
+                                    "containers": [{
+                                        "name": "coredns",
+                                        "ports": [
+                                            {"name": "coredns-udp", "containerPort": 53, "protocol": "UDP"},
+                                            {"name": "coredns-tcp", "containerPort": 53, "protocol": "TCP"},
+                                        ],
+                                    }],
+                                },
+                                "status": {
+                                    "phase": "Running",
+                                    "conditions": [{"type": "PodScheduled", "status": "True"}],
+                                },
+                            }],
+                        },
+                    },
+                    r"live-cluster-dns-backend-ports-unresolved:coredns-named-target-port-unresolved:",
+                ),
+                (
                     "missing-service-port-53",
                     {"kube_dns_ports": []},
                     r"live-cluster-dns-backend-ports-unresolved:coredns-service-port-53-missing",
@@ -7314,19 +7438,20 @@ class Round10ReviewHardeningTests(unittest.TestCase):
         self.assertIs(res_stall["meshRejected"], False)
         self.assertEqual(res_stall["outcome"], "response-timeout")
 
-        # 1f. Sidecar reads plaintext and closes connection with zero bytes (Envoy STRICT filter-chain close) -> meshRejected=True!
+        # 1f. Sidecar reads plaintext and closes connection with zero bytes -> client alone marks meshRejected=False
+        #     (ordinary listeners can also close before headers; enforcing endpoint must confirm why it closed).
         res_close = _run_loopback_mtls_server(lambda c, _ev: c.recv(1024))
         self.assertIs(res_close["dnsResolved"], True)
         self.assertIs(res_close["transportConnected"], True)
         self.assertIs(res_close["httpResponded"], False)
-        self.assertIs(res_close["meshRejected"], True)
+        self.assertIs(res_close["meshRejected"], False)
         self.assertEqual(res_close["outcome"], "closed-after-plaintext")
 
-        # 1g. Sidecar returns TLS fatal alert record (0x15 0x03 ...) -> meshRejected=True, outcome=tls-alert!
+        # 1g. TLS fatal alert record (0x15 0x03 ...) -> outcome=tls-alert (still requires enforcing endpoint confirmation).
         res_alert = _run_loopback_mtls_server(lambda c, _ev: (c.recv(1024), c.sendall(b"\x15\x03\x03\x00\x02\x02\x28")))
         self.assertIs(res_alert["transportConnected"], True)
         self.assertIs(res_alert["httpResponded"], False)
-        self.assertIs(res_alert["meshRejected"], True)
+        self.assertIs(res_alert["meshRejected"], False)
         self.assertEqual(res_alert["outcome"], "tls-alert")
 
         # 2. Live verify-governance keeps DNS failures, pre-connect errors, and HTTP error responses unverified (not-run),
@@ -7659,6 +7784,409 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                     r"mandatory-baseline-case-contradicts-results:adx-mon-flex-mounts:",
                 ):
                     flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
+
+    def test_strict_mtls_requires_enforcing_endpoint_confirmation_across_live_import_and_draft(self):
+        import http.server as http_server_mod
+        import threading as threading_mod
+
+        # 1. Execute the REAL generated Envoy stats reader against a loopback HTTP server serving /stats text.
+        sample_stats = (
+            "listener.0.0.0.0_15006.no_filter_chain_match: 3\n"
+            "tls_inspector.tls_not_found: 2\n"
+            "listener.0.0.0.0_15006.ssl.connection_error: 1\n"
+            "listener.0.0.0.0_15006.ssl.fail_verify_no_cert: 0\n"
+            "unrelated.metric: 99\n"
+        ).encode("utf-8")
+
+        class _StatsHandler(http_server_mod.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(sample_stats)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http_server_mod.HTTPServer(("127.0.0.1", 0), _StatsHandler)
+        port = srv.server_address[1]
+        t = threading_mod.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            script = flex._stage2_envoy_strict_rejection_stats_script().replace("127.0.0.1:15000", f"127.0.0.1:{port}")
+            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+            parsed = json.loads(proc.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+        self.assertTrue(parsed["statsAvailable"], parsed)
+        self.assertEqual(
+            parsed["counters"],
+            {
+                "noFilterChainMatch": 3,
+                "tlsNotFound": 2,
+                "sslConnectionError": 1,
+                "sslFailVerifyNoCert": 0,
+            },
+        )
+
+        # 2. Live verify-governance: a client close/reset WITHOUT enforcing-endpoint confirmation stays not-run.
+        recovery_ev, isolation_ev = self._live_supplements()
+        unconfirmed_cases = (
+            ("ordinary-listener-zero-deltas", {"envoy_confirms_strict": False}),
+            ("envoy-stats-exec-failed", {"envoy_stats_fail": True}),
+            (
+                "envoy-stats-unavailable",
+                {"envoy_stats_before": {"statsAvailable": False, "counters": {}}, "envoy_stats_after": {"statsAvailable": False, "counters": {}}},
+            ),
+            (
+                "permissive-only-tls-not-found-no-filter-chain-delta",
+                {
+                    "envoy_stats_after": {
+                        "statsAvailable": True,
+                        "counters": {"noFilterChainMatch": 0, "tlsNotFound": 1, "sslConnectionError": 0, "sslFailVerifyNoCert": 0},
+                    },
+                },
+            ),
+            (
+                "no-filter-chain-without-tls-not-found",
+                {
+                    "envoy_stats_after": {
+                        "statsAvailable": True,
+                        "counters": {"noFilterChainMatch": 1, "tlsNotFound": 0, "sslConnectionError": 0, "sslFailVerifyNoCert": 0},
+                    },
+                },
+            ),
+        )
+        for label, extra_kw in unconfirmed_cases:
+            with self.subTest(live_unconfirmed=label):
+                runner_u, _, _ = _make_healthy_live_runner(include_kata_pool=False, **extra_kw)
+                res_u = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_u,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_u["status"], "blocked", res_u)
+                mc = res_u["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]
+                self.assertEqual(mc["status"], "not-run", mc)
+                self.assertEqual(mc["reason"], "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint")
+                self.assertFalse(mc["mtlsObservations"]["endpointConfirmation"]["confirmed"])
+
+        # 3. Live verify-governance passes when aks-witness sidecar confirms TLS handshake rejection
+        #    and verifies proxyStatsMatcher annotation was installed on aks-witness Pod.
+        runner_ssl, _, _ = _make_healthy_live_runner(
+            include_kata_pool=False,
+            envoy_stats_after={
+                "statsAvailable": True,
+                "counters": {"noFilterChainMatch": 0, "tlsNotFound": 0, "sslConnectionError": 1, "sslFailVerifyNoCert": 0},
+            },
+        )
+        res_ssl = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_ssl,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_ssl["status"], "passed", res_ssl)
+        self.assertEqual(
+            res_ssl["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["mtlsObservations"]["endpointConfirmation"]["reason"],
+            "envoy-inbound-tls-handshake-rejected",
+        )
+        aks_w_pod = next(p for (_, pn), p in runner_ssl._test_created_pods.items() if pn == "aks-witness")
+        proxy_cfg_annot = (aks_w_pod.get("metadata", {}).get("annotations") or {}).get("proxy.istio.io/config", "")
+        self.assertIn("no_filter_chain_match", proxy_cfg_annot)
+        self.assertIn("tls_not_found", proxy_cfg_annot)
+
+        # 4. Imported evidence & forged registration-draft reports reject unconfirmed close/reset.
+        base_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=passing_governance_evidence(kata_pool_present=False),
+        )
+        for label, mutate_fn in (
+            ("missing-endpoint-confirmation", lambda c: c["mtlsObservations"].pop("endpointConfirmation", None)),
+            (
+                "unconfirmed-flag-false",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("confirmed", False),
+            ),
+            (
+                "forged-confirmed-true-with-zero-deltas",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].update(
+                    {"noFilterChainMatchDelta": 0, "tlsNotFoundDelta": 0}
+                ),
+            ),
+            (
+                "forged-missing-tls-not-found-delta",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("tlsNotFoundDelta", 0),
+            ),
+            (
+                "wrong-enforcing-pod",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("enforcingPod", "other-pod"),
+            ),
+        ):
+            with self.subTest(imported_endpoint_conf=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate_fn(ev_bad["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"])
+                res_imp = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad,
+                )
+                self.assertEqual(res_imp["status"], "blocked")
+                self.assertEqual(res_imp["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["status"], "not-run")
+                self.assertEqual(
+                    res_imp["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["reason"],
+                    "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint",
+                )
+                forged = copy.deepcopy(base_report)
+                mutate_fn(forged["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"])
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"mandatory-baseline-case-contradicts-results:sidecar-strict-mtls-clusterip:strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint",
+                ):
+                    flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
+
+    def test_registration_draft_validates_copied_grants_identities_audience_and_token_lifetime(self):
+        ev = passing_governance_evidence(kata_pool_present=True)
+        report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            evidence=ev,
+        )
+        self.assertEqual(report["status"], "passed", report)
+
+        pins = sample_pins()
+        pins["runtimeClasses"]["kata-vm-isolation"] = {"UID": "live-rc-kata-1001", "Handler": "kata"}
+
+        def _topo_with_default_kata(
+            *,
+            kubernetes_access=True,
+            entra_id=True,
+            grants=None,
+            identities=None,
+            audience="https://cetirun.example.invalid/k8s",
+            token_exp=900,
+        ):
+            topo = sample_topology_input()
+            topo["registrations"] = {
+                "kata": {
+                    "Capabilities": {
+                        "profile": "native-single-start",
+                        "runtimeClassName": "kata-vm-isolation",
+                        "revision": "rev-kata-1",
+                        "hostResourceLimits": True,
+                        "perContainerResourceLimits": True,
+                        "requirePerContainerResourceLimits": True,
+                        "readOnlyRootFilesystem": True,
+                        "homeAccessModes": ["ReadWriteOnce"],
+                        "ipFamilies": ["IPv4"],
+                        "protocols": ["TCP", "UDP"],
+                        "guestExternalNetwork": True,
+                        "denyPrecedence": True,
+                        "nodeTraffic": True,
+                        "dnsIPRestrictions": True,
+                        "blockedPorts": True,
+                        "blockedFQDNs": False,
+                        "authenticatedIngress": True,
+                        "disabledIngress": True,
+                        "mutualTLS": False,
+                        "kubernetesAccess": kubernetes_access,
+                        "entraID": entra_id,
+                        "skillsStorage": False,
+                        "enforcementObservation": False,
+                        "restrictiveFailure": False,
+                    },
+                    "Available": False,
+                },
+            }
+            plat = {
+                "adapter": {"name": "cilium", "revision": "rev-kata-1", "qualified": False, "available": True},
+                "topology": copy.deepcopy(topo["pools"]["flex-site-a"]["topology"]),
+            }
+            if grants is not None:
+                plat["grants"] = grants
+            if identities is not None:
+                plat["identities"] = identities
+            if audience is not None:
+                plat["kubernetesAudience"] = audience
+            if token_exp is not None:
+                plat["tokenExpirationSeconds"] = token_exp
+            topo["platforms"] = {"kata": plat}
+            return topo
+
+        valid_grant = {
+            "policyUID": "live-policy-uid-1001",
+            "namespace": "team-a",
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "sandbox-reader",
+            },
+            "roleUID": "live-role-uid-1001",
+            "roleResourceVersion": "42",
+            "revision": "grant-rev-1",
+            "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}],
+        }
+        valid_identity = {
+            "agentUID": "live-agent-uid-1001",
+            "namespace": "team-a",
+            "serviceAccountName": "agent-alice",
+            "revision": "id-rev-1",
+            "kubernetes": True,
+            "entra": {"clientID": "client-1001", "tenantID": "tenant-1001"},
+        }
+
+        # 1. Valid copied default platform with complete grant, identity, distinct audience, and lifetime succeeds.
+        draft_ok = flex.generate_registration_draft(
+            report,
+            _topo_with_default_kata(grants=[valid_grant], identities=[valid_identity]),
+            pins,
+        )
+        self.assertEqual(draft_ok["platforms"]["kata"]["grants"][0]["roleRef"]["name"], "sandbox-reader")
+
+        # 2. Incomplete grants, invalid identity approvals, bad audience, and bad token lifetime fail closed!
+        bad_cases = (
+            (
+                "grant-only-role-name-missing-uid-rv-rules",
+                _topo_with_default_kata(
+                    grants=[{"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "sandbox-reader"}}],
+                ),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-missing-rules",
+                _topo_with_default_kata(grants=[{**valid_grant, "rules": []}]),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-missing-role-uid",
+                _topo_with_default_kata(grants=[{k: v for k, v in valid_grant.items() if k != "roleUID"}]),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-missing-role-rv",
+                _topo_with_default_kata(grants=[{k: v for k, v in valid_grant.items() if k != "roleResourceVersion"}]),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-wrong-roleref-kind",
+                _topo_with_default_kata(
+                    grants=[{**valid_grant, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "sandbox-reader"}}],
+                ),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-invalid-roleref-path-segment",
+                _topo_with_default_kata(
+                    grants=[{**valid_grant, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "bad/role"}}],
+                ),
+                r"invalid-platform-grant",
+            ),
+            (
+                "grant-without-kubernetesAccess-cap",
+                _topo_with_default_kata(kubernetes_access=False, grants=[valid_grant]),
+                r"platform-grants-require-kubernetesAccess-capability",
+            ),
+            (
+                "identity-default-service-account",
+                _topo_with_default_kata(identities=[{**valid_identity, "serviceAccountName": "default"}]),
+                r"invalid-platform-identity-approval",
+            ),
+            (
+                "identity-duplicate-agent-uid",
+                _topo_with_default_kata(
+                    identities=[valid_identity, {**valid_identity, "serviceAccountName": "agent-bob"}],
+                ),
+                r"invalid-platform-identity-approval",
+            ),
+            (
+                "identity-shared-service-account",
+                _topo_with_default_kata(
+                    identities=[valid_identity, {**valid_identity, "agentUID": "live-agent-uid-1002"}],
+                ),
+                r"invalid-platform-identity-approval",
+            ),
+            (
+                "identity-control-char-in-revision",
+                _topo_with_default_kata(identities=[{**valid_identity, "revision": "rev\x00bad"}]),
+                r"invalid-platform-identity-approval",
+            ),
+            (
+                "identity-entra-missing-tenant",
+                _topo_with_default_kata(identities=[{**valid_identity, "entra": {"clientID": "c1", "tenantID": ""}}]),
+                r"invalid-platform-entra-identity-approval",
+            ),
+            (
+                "identity-entra-without-entraID-cap",
+                _topo_with_default_kata(entra_id=False, identities=[valid_identity]),
+                r"platform-entra-identity-requires-entraID-capability",
+            ),
+            (
+                "identity-k8s-without-kubernetesAccess-cap",
+                _topo_with_default_kata(kubernetes_access=False, identities=[valid_identity]),
+                r"platform-kubernetes-identity-requires-kubernetesAccess-capability",
+            ),
+            (
+                "audience-missing-with-grants",
+                _topo_with_default_kata(grants=[valid_grant], audience=None),
+                r"platform-kubernetes-audience-required-and-distinct-from-entra",
+            ),
+            (
+                "audience-equals-entra-audience",
+                _topo_with_default_kata(grants=[valid_grant], audience="api://AzureADTokenExchange"),
+                r"platform-kubernetes-audience-required-and-distinct-from-entra",
+            ),
+            (
+                "token-expiration-too-short",
+                _topo_with_default_kata(grants=[valid_grant], token_exp=599),
+                r"platform-token-expiration-out-of-range",
+            ),
+            (
+                "token-expiration-too-long",
+                _topo_with_default_kata(grants=[valid_grant], token_exp=3601),
+                r"platform-token-expiration-out-of-range",
+            ),
+            (
+                "native-identity-settings-without-caps",
+                _topo_with_default_kata(kubernetes_access=False, entra_id=False, token_exp=900, audience="https://k8s.example.invalid"),
+                r"platform-identity-requires-kubernetesAccess-or-entraID-capability",
+            ),
+        )
+        for label, bad_topo, expected_re in bad_cases:
+            with self.subTest(bad_platform_identity_or_grant=label):
+                with self.assertRaisesRegex(flex.FlexCiliumError, expected_re):
+                    flex.generate_registration_draft(report, bad_topo, pins)
 
 
 if __name__ == "__main__":
