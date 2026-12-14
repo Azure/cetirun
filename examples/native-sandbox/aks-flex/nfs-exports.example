@@ -1,0 +1,33 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Reference Linux /etc/exports ACL templates for per-pool AKS Flex Node NFSv4.1 HOME exports.
+#
+# Security and Unbounded-Net routing rules:
+# 1. Admit ONLY that pool's Flex worker node IPs PLUS the dedicated Flex gateway
+#    (flex-gw-*) LAN IP(s) for that site. NEVER admit another pool's worker IPs
+#    or a wide subnet CIDR shared by multiple pools.
+# 2. Keep Flex gateway nodes strictly outside every Agent worker pool (no
+#    node-restriction.kubernetes.io/cetirun-pool label and no cetirun.microsoft.com/flex
+#    taint; Unbounded also taints gateway nodes with
+#    net.unbounded-cloud.io/gateway-node=true:NoSchedule).
+# 3. Standard Linux 'secure' exports (default) work without 'insecure' because
+#    UNBOUNDED-MASQUERADE on flex-gw-* translates AKS csi-nfs-controller traffic
+#    to the flex-gw-* LAN IP while preserving privileged source ports (< 1024).
+# 4. csi-driver-nfs v4.11.0 creates subdirectories as root and kubelet applies
+#    fsGroup (1024) via chown as root, requiring no_root_squash on each export.
+
+# --- Site A NFS server (10.82.1.6): pool flex-site-a ---
+# Worker node(s): 10.82.1.11/32
+# Dedicated Internal GatewayPool node(s) (flex-gw-site-a): 10.82.1.4/32
+/srv/nfs/site-a 10.82.1.11/32(rw,sync,no_subtree_check,no_root_squash) 10.82.1.4/32(rw,sync,no_subtree_check,no_root_squash)
+
+# If a single site hosts multiple isolated pools on one NFS server, create a
+# separate export directory and StorageClass per pool, admitting ONLY that
+# pool's worker IPs plus the dedicated site flex-gw LAN IP:
+# /srv/nfs/site-a-pool-2 10.82.1.12/32(rw,sync,no_subtree_check,no_root_squash) 10.82.1.4/32(rw,sync,no_subtree_check,no_root_squash)
+
+# --- Site B NFS server (10.82.2.6): pool flex-site-b ---
+# Worker node(s): 10.82.2.11/32
+# Dedicated Internal GatewayPool node(s) (flex-gw-site-b): 10.82.2.4/32
+/srv/nfs/site-b 10.82.2.11/32(rw,sync,no_subtree_check,no_root_squash) 10.82.2.4/32(rw,sync,no_subtree_check,no_root_squash)

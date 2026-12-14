@@ -1713,6 +1713,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     daemonsets_doc = runner.kubectl_json(target, ["get", "daemonsets", "-n", "kube-system", "-o", "json"])
     deployments_doc = runner.kubectl_json(target, ["get", "deployments", "-n", "kube-system", "-o", "json"])
     runtime_classes_doc = runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
+    storage_classes_doc = runner.kubectl_get_absent_ok(target, ["get", "storageclasses", "-o", "json"]) or {}
     nfs_ctrl_pods_doc = (
         runner.kubectl_get_absent_ok(
             target, ["get", "pods", "-n", "kube-system", "-l", "app=csi-nfs-controller", "-o", "json"]
@@ -2348,6 +2349,49 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         if n.get("name") and parse_ipv4_cidr(n.get("podCIDR", "")) is None
     )
 
+    flex_rc_selectors = [
+        rc.get("nodeSelector", {})
+        for rc in runtime_classes
+        if isinstance(rc, dict) and isinstance(rc.get("nodeSelector"), dict) and rc.get("nodeSelector")
+    ]
+    all_gw_selectors = [
+        gp.get("nodeSelector", {})
+        for gp in gw_pools_summary
+        if isinstance(gp.get("nodeSelector"), dict) and gp.get("nodeSelector")
+    ]
+    worker_shared_gateway_nodes = []
+    for n_rec in all_node_records:
+        n_name = n_rec.get("name", "")
+        if not n_name:
+            continue
+        n_labels = n_rec.get("labels", {}) if isinstance(n_rec.get("labels"), dict) else {}
+        n_taints = n_rec.get("taints", []) if isinstance(n_rec.get("taints"), list) else []
+        is_gw = any(_node_matches_selector(n_labels, sel) for sel in all_gw_selectors) or any(
+            isinstance(t, dict) and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY for t in n_taints
+        )
+        shares_worker = (
+            flex_label_key in n_labels
+            or any(_node_matches_selector(n_labels, r_sel) for r_sel in flex_rc_selectors)
+            or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in n_taints)
+        )
+        if is_gw and shares_worker:
+            worker_shared_gateway_nodes.append(n_name)
+    worker_shared_gateway_nodes = sorted(set(worker_shared_gateway_nodes))
+
+    nfs_storage_classes = []
+    for sc_item in storage_classes_doc.get("items", []):
+        if not isinstance(sc_item, dict):
+            continue
+        if sc_item.get("provisioner") != "nfs.csi.k8s.io":
+            continue
+        nfs_storage_classes.append({
+            "name": sc_item.get("metadata", {}).get("name", ""),
+            "reclaimPolicy": sc_item.get("reclaimPolicy", ""),
+            "parameters": sc_item.get("parameters", {}) if isinstance(sc_item.get("parameters"), dict) else {},
+            "mountOptions": sc_item.get("mountOptions", []) if isinstance(sc_item.get("mountOptions"), list) else [],
+        })
+    ctrl_default_policy, _ = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
+
     cilium_ds = ds_by_name.get("cilium")
     cilium_op_deploy = deploy_by_name.get("cilium-operator")
     cilium_op_spec = (
@@ -2510,6 +2554,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "gatewayPoolPeerings": peerings_summary,
             **({"sitePeerings": site_peerings_summary} if site_peerings_summary else {}),
             "missingPodCIDRNodes": missing_pod_cidr_nodes,
+            **({"workerSharedGatewayNodes": worker_shared_gateway_nodes} if worker_shared_gateway_nodes else {}),
         },
         "cilium": {
             "version": cilium_ver,
@@ -2560,7 +2605,9 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "drivers": csi_names,
             "nfsControllerOnFlex": nfs_controller_on_flex,
             "nfsControllerReadyOnSystem": nfs_controller_ready_on_system,
+            "nfsControllerDefaultOnDelete": ctrl_default_policy,
             "nfsNodeReadyOnFlex": nfs_node_ready_on_flex,
+            "nfsStorageClasses": nfs_storage_classes,
             **({"missingNfsNodeFlexNodes": missing_nfs_node_flex} if missing_nfs_node_flex else {}),
         },
         "nodes": {
@@ -3980,6 +4027,213 @@ def _verify_cross_site_wireguard_legs(entry, required_legs, *, disallowed_nets=(
 
     fully_verified_targets = verified_targets - targets_with_unverified
     return len(unverified) == 0, fully_verified_targets, unverified
+
+
+def check_unbounded_nfs_routing_and_storage(
+    unbounded,
+    nodes,
+    csi,
+    *,
+    networks=None,
+    runtime_classes=None,
+    flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL,
+):
+    """Validate dedicated Flex gateway separation, routedCidrs/localCidrs pairing, and NFS StorageClasses."""
+    if not isinstance(unbounded, dict) or unbounded.get("installed") is not True:
+        return _check_entry("unbounded-nfs-storage", "failed", "unbounded-net-required-for-flex-nfs-routing")
+    if not isinstance(csi, dict):
+        return _check_entry("unbounded-nfs-storage", "blocked", "missing-csi-observation")
+
+    issues = []
+    nodes_dict = nodes if isinstance(nodes, dict) else {}
+    aks_list = nodes_dict.get("aks", []) if isinstance(nodes_dict.get("aks"), list) else []
+    flex_list = nodes_dict.get("flex", []) if isinstance(nodes_dict.get("flex"), list) else []
+    flex_gw_list = nodes_dict.get("flexGateways", []) if isinstance(nodes_dict.get("flexGateways"), list) else []
+    flex_worker_names = {n.get("name") for n in flex_list if isinstance(n, dict) and n.get("name")}
+
+    rc_selectors = [
+        rc.get("nodeSelector", {})
+        for rc in (runtime_classes if isinstance(runtime_classes, list) else [])
+        if isinstance(rc, dict) and isinstance(rc.get("nodeSelector"), dict) and rc.get("nodeSelector")
+    ]
+    gw_pools = unbounded.get("gatewayPools") if isinstance(unbounded.get("gatewayPools"), list) else []
+    gw_selectors = [
+        gp.get("nodeSelector", {})
+        for gp in gw_pools
+        if isinstance(gp, dict) and isinstance(gp.get("nodeSelector"), dict) and gp.get("nodeSelector")
+    ]
+    gw_matched_names = {
+        m
+        for gp in gw_pools
+        if isinstance(gp, dict)
+        for m in (gp.get("matchedNodes") or [])
+        if isinstance(m, str) and m
+    }
+
+    shared_gw_nodes = set(unbounded.get("workerSharedGatewayNodes") or [])
+    shared_gw_nodes.update(gw_matched_names & flex_worker_names)
+    for n_rec in (*aks_list, *flex_list, *flex_gw_list):
+        if not isinstance(n_rec, dict) or not n_rec.get("name"):
+            continue
+        n_name = n_rec["name"]
+        n_labels = n_rec.get("labels", {}) if isinstance(n_rec.get("labels"), dict) else {}
+        n_taints = n_rec.get("taints", []) if isinstance(n_rec.get("taints"), list) else []
+        is_gw = (
+            n_name in gw_matched_names
+            or any(_node_matches_selector(n_labels, sel) for sel in gw_selectors)
+            or any(isinstance(t, dict) and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY for t in n_taints)
+        )
+        shares_worker = (
+            n_name in flex_worker_names
+            or flex_label_key in n_labels
+            or any(_node_matches_selector(n_labels, r_sel) for r_sel in rc_selectors)
+            or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in n_taints)
+        )
+        if is_gw and shares_worker:
+            shared_gw_nodes.add(n_name)
+    if shared_gw_nodes:
+        issues.append(
+            "flex-gateway-node-shares-worker-pool-label-or-taint:" + ",".join(sorted(shared_gw_nodes))
+        )
+
+    sites_by_name = {
+        s.get("name"): s
+        for s in (unbounded.get("sites") or [])
+        if isinstance(s, dict) and isinstance(s.get("name"), str) and s.get("name")
+    }
+    external_gw_names = {
+        gp.get("name")
+        for gp in gw_pools
+        if isinstance(gp, dict) and gp.get("type") == "External" and gp.get("name")
+    }
+    peered_internal_gws = set()
+    for p_rec in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(p_rec, dict) or p_rec.get("enabled") is False:
+            continue
+        p_gws = p_rec.get("gatewayPools") or []
+        if any(g in external_gw_names for g in p_gws):
+            peered_internal_gws.update(g for g in p_gws if g not in external_gw_names)
+
+    gw_to_sites = {}
+    for a_rec in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(a_rec, dict) or a_rec.get("enabled") is False:
+            continue
+        for g_name in (a_rec.get("gatewayPools") or []):
+            for s_name in (a_rec.get("sites") or []):
+                gw_to_sites.setdefault(g_name, set()).add(s_name)
+
+    verified_routed_nets = []
+    for gp in gw_pools:
+        if not isinstance(gp, dict) or gp.get("type") != "Internal":
+            continue
+        gp_name = gp.get("name", "<unnamed>")
+        raw_routed = gp.get("routedCidrs") or []
+        if not isinstance(raw_routed, list) or len(raw_routed) == 0:
+            continue
+        parsed_routed = []
+        for raw_c in raw_routed:
+            r_net = parse_ipv4_cidr(raw_c)
+            if r_net is None:
+                issues.append(f"invalid-internal-gateway-routed-cidr:{gp_name}:{raw_c}")
+            else:
+                parsed_routed.append(r_net)
+        if gp_name not in peered_internal_gws:
+            issues.append(f"internal-gateway-routed-cidr-unpeered:{gp_name}")
+        assigned_sites = sorted(gw_to_sites.get(gp_name, set()))
+        if not assigned_sites:
+            issues.append(f"internal-gateway-routed-cidr-unassigned-site:{gp_name}")
+            continue
+        all_sites_matched = gp_name in peered_internal_gws
+        for s_name in assigned_sites:
+            s_obj = sites_by_name.get(s_name)
+            local_nets = [
+                ln
+                for raw_ln in ((s_obj.get("localCidrs") or []) if isinstance(s_obj, dict) else [])
+                for ln in (parse_ipv4_cidr(raw_ln),)
+                if ln is not None
+            ]
+            for r_net in parsed_routed:
+                if not any(r_net.subnet_of(l_net) for l_net in local_nets):
+                    all_sites_matched = False
+                    issues.append(f"external-nfs-routed-cidr-missing-site-local-cidr:{s_name}:{r_net}")
+        if all_sites_matched:
+            verified_routed_nets.extend(parsed_routed)
+
+    ctrl_default = str(csi.get("nfsControllerDefaultOnDelete", "")).strip().lower()
+    if ctrl_default in ("retain", "archive"):
+        issues.append(f"csi-nfs-controller-default-ondelete-must-be-delete:{ctrl_default}")
+
+    all_node_ips = {
+        ip_obj
+        for n_rec in (*aks_list, *flex_list, *flex_gw_list)
+        if isinstance(n_rec, dict)
+        for raw_ip in (n_rec.get("internalIPs") or [])
+        for ip_obj in (parse_ipv4_address(raw_ip),)
+        if ip_obj is not None
+    }
+    service_nets = [
+        sn
+        for raw_sn in ((networks.get("serviceCIDRs") or []) if isinstance(networks, dict) else [])
+        for sn in (parse_ipv4_cidr(raw_sn),)
+        if sn is not None
+    ]
+
+    nfs_scs = csi.get("nfsStorageClasses") if isinstance(csi.get("nfsStorageClasses"), list) else []
+    for sc in nfs_scs:
+        if not isinstance(sc, dict):
+            continue
+        sc_name = sc.get("name", "<unnamed>")
+        if sc.get("reclaimPolicy") != "Delete":
+            issues.append(f"storageclass-reclaim-policy-must-be-Delete:{sc_name}")
+        params = sc.get("parameters") if isinstance(sc.get("parameters"), dict) else {}
+        raw_od, dup_od = _nfs_param_ci(params, "ondelete")
+        if dup_od:
+            issues.append(f"{sc_name}:{dup_od}")
+        elif raw_od.lower() not in ("", "delete"):
+            issues.append(f"storageclass-nfs-ondelete-must-be-delete:{sc_name}:{raw_od.lower()}")
+        sub_dir, dup_sd = _nfs_param_ci(params, "subdir")
+        if dup_sd:
+            issues.append(f"{sc_name}:{dup_sd}")
+        elif sub_dir:
+            if "#" in sub_dir or ".." in sub_dir.split("/") or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir):
+                issues.append(f"storageclass-invalid-nfs-subdir-template:{sc_name}")
+            else:
+                tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
+                if any(tok not in SUPPORTED_NFS_SUBDIR_TOKENS for tok in tokens) or not any(
+                    tok in UNIQUE_NFS_SUBDIR_TOKENS for tok in tokens
+                ):
+                    issues.append(f"storageclass-invalid-or-nonunique-nfs-subdir:{sc_name}")
+        mount_opts = sc.get("mountOptions") if isinstance(sc.get("mountOptions"), list) else []
+        if mount_opts:
+            has_nfsv4 = any(
+                isinstance(opt, str) and (opt.startswith("nfsvers=4.") or opt == "vers=4.1" or opt == "vers=4.2")
+                for opt in mount_opts
+            )
+            if not has_nfsv4:
+                issues.append(f"storageclass-nfs-v41-mount-option-required:{sc_name}")
+        raw_srv, _ = _nfs_param_ci(params, "server")
+        srv_ip = parse_ipv4_address(raw_srv)
+        if (
+            srv_ip is not None
+            and srv_ip not in all_node_ips
+            and not any(srv_ip in s_net for s_net in service_nets)
+            and not any(srv_ip in r_net for r_net in verified_routed_nets)
+        ):
+            issues.append(
+                f"storageclass-external-nfs-server-missing-routed-and-local-cidrs:{sc_name}:{srv_ip}"
+            )
+
+    if issues:
+        return _check_entry("unbounded-nfs-storage", "failed", ";".join(issues))
+    return _check_entry(
+        "unbounded-nfs-storage",
+        "passed",
+        "unbounded-nfs-routing-dedicated-gateway-and-storageclasses-verified",
+        {
+            "verifiedRoutedCIDRs": [str(n) for n in verified_routed_nets],
+            "nfsStorageClassCount": len(nfs_scs),
+        },
+    )
 
 
 def check_unbounded_underlay(
@@ -5406,7 +5660,7 @@ def evaluate_probe_environment(target, snapshot):
                 {"hostCount": len(host_checks)},
             ))
 
-    # 13. Flex CSI drivers (nfs.csi.k8s.io)
+    # 13. Flex CSI drivers (nfs.csi.k8s.io) and Unbounded external NFS routing / dedicated gateway separation
     csi = snapshot.get("csi")
     if not isinstance(csi, dict):
         checks.append(_check_entry("flex-csi-drivers", "blocked", "missing-csi-observation"))
@@ -5445,6 +5699,16 @@ def evaluate_probe_environment(target, snapshot):
                 "nfs-csi-driver-verified",
                 {"drivers": drivers},
             ))
+
+    checks.append(
+        check_unbounded_nfs_routing_and_storage(
+            snapshot.get("unbounded"),
+            nodes,
+            csi,
+            networks=snapshot.get("networks"),
+            runtime_classes=snapshot.get("runtimeClasses"),
+        )
+    )
 
     # 14. Zero CIDR overlap across all 5 networks
     cidr_ok, cidr_detail, _ = check_cidr_overlaps(snapshot.get("networks"))
@@ -10026,6 +10290,149 @@ def evaluate_verify_governance(
                 coexistence_gate_err = "cilium-auto-direct-node-routes-must-be-false"
             elif live_mtu_val is None or live_mtu_val < 1280 or live_mtu_val > PINNED_VERSION_MATRIX["ciliumMTU"]:
                 coexistence_gate_err = "cilium-mtu-exceeds-1420-or-invalid"
+
+            # Verify csi-nfs-controller placement (AKS system nodes only), dedicated Flex gateway
+            # separation, and Unbounded routedCidrs/localCidrs pairing for external NFS servers
+            # before allocating Stage 2 probe Pods or PVCs.
+            nfs_routing_gate_err = ""
+            if not sc_gate_err and not coexistence_gate_err:
+                live_sites_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
+                )
+                live_gws_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "gatewaypools.net.unbounded-cloud.io", "-o", "json"]) or {}
+                )
+                live_assign_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "sitegatewaypoolassignments.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_peer_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "gatewaypoolpeerings.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_int_sels = [
+                    item.get("spec", {}).get("nodeSelector", {})
+                    for item in live_gws_doc.get("items", [])
+                    if isinstance(item, dict)
+                    and isinstance(item.get("spec"), dict)
+                    and item["spec"].get("type") == "Internal"
+                    and isinstance(item["spec"].get("nodeSelector"), dict)
+                    and item["spec"].get("nodeSelector")
+                ]
+                live_aks_sys = set()
+                live_non_aks = set()
+                live_nodes_rec = {"aks": [], "flex": [], "flexGateways": []}
+                for n_it in nodes_doc.get("items", []):
+                    if not isinstance(n_it, dict):
+                        continue
+                    nm = n_it.get("metadata", {}).get("name", "")
+                    nl = n_it.get("metadata", {}).get("labels", {}) if isinstance(n_it.get("metadata", {}).get("labels"), dict) else {}
+                    nt = n_it.get("spec", {}).get("taints", []) if isinstance(n_it.get("spec", {}).get("taints"), list) else []
+                    n_ips = [
+                        a.get("address")
+                        for a in (n_it.get("status", {}).get("addresses", []) if isinstance(n_it.get("status"), dict) else [])
+                        if isinstance(a, dict) and a.get("type") == "InternalIP" and isinstance(a.get("address"), str)
+                    ]
+                    rec_n = {"name": nm, "labels": nl, "taints": nt, "internalIPs": n_ips}
+                    if _is_dedicated_flex_gateway_node_item(
+                        n_it, flex_label_key=flex_label_key, internal_gw_selectors=live_int_sels
+                    ):
+                        live_non_aks.add(nm)
+                        live_nodes_rec["flexGateways"].append(rec_n)
+                    elif _is_flex_node_item(
+                        n_it, flex_label_key=flex_label_key, internal_gw_selectors=live_int_sels
+                    ):
+                        live_non_aks.add(nm)
+                        live_nodes_rec["flex"].append(rec_n)
+                    else:
+                        live_nodes_rec["aks"].append(rec_n)
+                        if nl.get("kubernetes.azure.com/mode") == "system":
+                            live_aks_sys.add(nm)
+                ctrl_pods_live = [p for p in nfs_ctrl_pods_doc.get("items", []) if isinstance(p, dict)]
+                if any(
+                    isinstance(p.get("spec"), dict) and p["spec"].get("nodeName") in live_non_aks
+                    for p in ctrl_pods_live
+                ):
+                    nfs_routing_gate_err = "csi-nfs-controller-must-run-on-aks-system-nodes"
+                elif not any(
+                    isinstance(p.get("spec"), dict)
+                    and p["spec"].get("nodeName") in live_aks_sys
+                    and _pod_is_ready(p)
+                    for p in ctrl_pods_live
+                ):
+                    nfs_routing_gate_err = "csi-nfs-controller-not-ready-on-aks-system-pool"
+                else:
+                    live_unb_summary = {
+                        "installed": True,
+                        "sites": [
+                            {
+                                "name": s.get("metadata", {}).get("name", ""),
+                                "localCidrs": list((s.get("spec") or {}).get("localCidrs") or []),
+                            }
+                            for s in live_sites_doc.get("items", [])
+                            if isinstance(s, dict)
+                        ],
+                        "gatewayPools": [
+                            {
+                                "name": g.get("metadata", {}).get("name", ""),
+                                "type": (g.get("spec") or {}).get("type", ""),
+                                "nodeSelector": (g.get("spec") or {}).get("nodeSelector") or {},
+                                "routedCidrs": list((g.get("spec") or {}).get("routedCidrs") or []),
+                                "matchedNodes": [],
+                            }
+                            for g in live_gws_doc.get("items", [])
+                            if isinstance(g, dict)
+                        ],
+                        "siteGatewayPoolAssignments": [
+                            {
+                                "name": a.get("metadata", {}).get("name", ""),
+                                "enabled": (a.get("spec") or {}).get("enabled") is not False,
+                                "sites": list((a.get("spec") or {}).get("sites") or []),
+                                "gatewayPools": list((a.get("spec") or {}).get("gatewayPools") or []),
+                            }
+                            for a in live_assign_doc.get("items", [])
+                            if isinstance(a, dict)
+                        ],
+                        "gatewayPoolPeerings": [
+                            {
+                                "name": pr.get("metadata", {}).get("name", ""),
+                                "enabled": (pr.get("spec") or {}).get("enabled") is not False,
+                                "gatewayPools": list((pr.get("spec") or {}).get("gatewayPools") or []),
+                            }
+                            for pr in live_peer_doc.get("items", [])
+                            if isinstance(pr, dict)
+                        ],
+                    }
+                    live_csi_summary = {
+                        "nfsStorageClasses": [
+                            {
+                                "name": storage_class,
+                                "reclaimPolicy": sc_reclaim,
+                                "parameters": sc_obj.get("parameters", {}) if isinstance(sc_obj.get("parameters"), dict) else {},
+                                "mountOptions": sc_obj.get("mountOptions", []) if isinstance(sc_obj.get("mountOptions"), list) else [],
+                            }
+                        ],
+                    }
+                    aks_net_prof = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}
+                    svc_cidrs_live = (
+                        aks_net_prof.get("serviceCidrs")
+                        if isinstance(aks_net_prof.get("serviceCidrs"), list)
+                        else ([aks_net_prof["serviceCidr"]] if aks_net_prof.get("serviceCidr") else [])
+                    )
+                    nfs_chk_live = check_unbounded_nfs_routing_and_storage(
+                        live_unb_summary,
+                        live_nodes_rec,
+                        live_csi_summary,
+                        networks={"serviceCIDRs": svc_cidrs_live},
+                        flex_label_key=flex_label_key,
+                    )
+                    if nfs_chk_live["status"] != "passed":
+                        nfs_routing_gate_err = nfs_chk_live["reason"]
+
             if not preflight_ok:
                 preflight_gate_reason = "delegated-preflight-failed"
             elif rc_handler_live != runtime_handler or not valid_uid(rc_uid):
@@ -10034,6 +10441,8 @@ def evaluate_verify_governance(
                 preflight_gate_reason = sc_gate_err
             elif coexistence_gate_err:
                 preflight_gate_reason = coexistence_gate_err
+            elif nfs_routing_gate_err:
+                preflight_gate_reason = nfs_routing_gate_err
 
             # Read-only cluster checks for copilot-proxy placement and ADX-Mon Flex mounts.
             cluster_cases, aks_nodes, flex_nodes = _check_live_cluster_baseline_cases(
@@ -12680,7 +13089,7 @@ def evaluate_status(target, snapshot):
             "nodes": unregistered_flex_ips,
         })
 
-    # 6. CNI and Service ownership
+    # 6. CNI, Service ownership, and Unbounded NFS routing / dedicated gateway separation
     ownership_check = check_cni_service_ownership(
         snapshot.get("cniOwnership"),
         expected_aks_nodes=aks_node_names,
@@ -12690,6 +13099,16 @@ def evaluate_status(target, snapshot):
     if ownership_check["status"] != "passed":
         if not (not cilium_readiness_ok and ownership_check["reason"] == "cilium-not-ready-on-all-nodes"):
             add_finding("ownership", "error", ownership_check["reason"], ownership_check.get("details"))
+
+    nfs_routing_check = check_unbounded_nfs_routing_and_storage(
+        snapshot.get("unbounded"),
+        nodes,
+        csi,
+        networks=snapshot.get("networks"),
+        runtime_classes=snapshot.get("runtimeClasses"),
+    )
+    if nfs_routing_check["status"] != "passed":
+        add_finding("csiCoverage", "error", nfs_routing_check["reason"], nfs_routing_check.get("details"))
 
     # 7. AKS pool LocalDNS prerequisite (must remain Disabled on every pool)
     agent_pools = aks.get("agentPools")
@@ -12805,7 +13224,10 @@ def evaluate_status(target, snapshot):
                 and nfs_ctrl_ready_system
                 and nfs_node_ready_flex
                 and len(missing_nfs_flex) == 0
+                and nfs_routing_check["status"] == "passed"
             ),
+            "unboundedNfsRoutingCompliant": nfs_routing_check["status"] == "passed",
+            "unboundedNfsRoutingReason": nfs_routing_check["reason"],
         },
         "nodeMembership": {
             "aksNodeCount": len(aks_nodes),

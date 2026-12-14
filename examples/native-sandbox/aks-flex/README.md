@@ -288,10 +288,10 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
    ```
 
-3. **Install `csi-driver-nfs v4.11.0` and multi-pool `RuntimeClass` manifests**
-   with [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml) and
-   [`runtimeclasses.yaml`](runtimeclasses.yaml) together with your per-pool
-   `nfs.csi.k8s.io` `StorageClass` objects:
+3. **Install `csi-driver-nfs v4.11.0`, per-pool `StorageClass` manifests, and multi-pool `RuntimeClass` manifests** with
+   [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml), customized
+   [`nfs-storageclasses.yaml`](nfs-storageclasses.yaml), and
+   [`runtimeclasses.yaml`](runtimeclasses.yaml):
 
    ```bash
    helm upgrade --install csi-driver-nfs csi-driver-nfs/csi-driver-nfs \
@@ -302,18 +302,27 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      --wait --timeout 5m
 
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     apply -f examples/native-sandbox/aks-flex/nfs-storageclasses.yaml
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      apply -f examples/native-sandbox/aks-flex/runtimeclasses.yaml
    ```
 
-### NFS export ACLs and `no_root_squash`
+### NFS export ACLs (`nfs-exports.example`), `routedCidrs` + `localCidrs`, and `no_root_squash`
 
 `csi-driver-nfs v4.11.0` uses `fsGroupPolicy: File`, where `csi-nfs-controller`
 creates volume directories as root and kubelet applies `fsGroup` via `chown` as
-root. Pool exports therefore require `no_root_squash`:
+root. Pool exports therefore require `no_root_squash` (see
+[`nfs-exports.example`](nfs-exports.example)):
 
 - Keep `csi-nfs-controller` strictly on trusted AKS system nodes (never on
-  shared-kernel Flex workers or gateway nodes).
-- Provision one dedicated NFSv4.1 export per Flex pool whose IP ACL allows
+  shared-kernel Flex workers or Flex gateway nodes).
+- Pair every external Flex-LAN NFS server `/32` in the dedicated `flex-gw-*`
+  `Internal` `GatewayPool` `spec.routedCidrs` with matching `Site.spec.localCidrs`
+  (omitting `localCidrs` loops NFS packets back into `unbounded0`), and keep
+  `flex-gw-*` nodes outside all Agent worker pools.
+- Provision one dedicated NFSv4.1 export and `StorageClass`
+  (`reclaimPolicy: Delete`, `onDelete: "delete"`, `subDir: "${pv.metadata.name}"`,
+  `nfsvers=4.1,hard,timeo=600,retrans=2`) per Flex pool whose IP ACL allows
   **only** that pool's Flex worker node IPs **plus** that site's dedicated
   `flex-gw-*` LAN IPs (`UNBOUNDED-MASQUERADE` preserves privileged source ports
   `< 1024`, so standard Linux `secure` exports work without `insecure`). Never
@@ -432,6 +441,8 @@ and policy objects (requiring cluster write permissions) before cleaning them up
 | [`unbounded-net.yaml`](unbounded-net.yaml) | Pinned Unbounded-Net `Site` (`tunnelProtocol: WireGuard`), `GatewayPool` (`extgw1` + `flex-gw-*`), `SiteGatewayPoolAssignment`, and `GatewayPoolPeering` manifests |
 | [`cilium-values.yaml`](cilium-values.yaml) | Pinned Cilium `1.20.5` values (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR`, `enableIPv4Masquerade: false`, `devices` list, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `MTU: 1420`, bootstrap `operator.tolerations`) |
 | [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml) | Pinned `csi-driver-nfs v4.11.0` values (controller on AKS system pool, node tolerating Flex taints) |
+| [`nfs-storageclasses.yaml`](nfs-storageclasses.yaml) | Per-pool `nfs.csi.k8s.io` `StorageClass` manifests (`Delete`, `onDelete: delete`, `${pv.metadata.name}`, `nfsvers=4.1`) |
+| [`nfs-exports.example`](nfs-exports.example) | Per-pool `/etc/exports` ACL template (pool worker IPs + dedicated `flex-gw-*` LAN IPs, standard `secure` ports) |
 | [`runtimeclasses.yaml`](runtimeclasses.yaml) | Multi-pool `RuntimeClass` examples with `node-restriction.kubernetes.io/` selectors and `operator: Equal` tolerations |
 | [`platform-v2.json.example`](platform-v2.json.example) | Multi-pool `platform.json` v2 example with synthetic placeholder pins and `Available: false` |
 | [`sandbox-and-team.yaml`](sandbox-and-team.yaml) | `Sandbox` (`type: container`, `pool: flex-site-a`), `AgentPolicy`, and `Team` (empty skills) |
