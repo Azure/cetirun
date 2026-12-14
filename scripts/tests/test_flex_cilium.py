@@ -342,6 +342,8 @@ def passing_governance_evidence(
                 "flexSidecarReady": True,
                 "plaintextSidecarAbsent": True,
                 "serviceClusterIP": "10.84.1.10",
+                "servicePodIP": "10.83.1.10",
+                "plaintextPodIP": "10.83.2.11",
                 "meshControl": {
                     "transportReachable": True,
                     "httpResponded": True,
@@ -351,6 +353,8 @@ def passing_governance_evidence(
                 "plaintextControl": {
                     "dnsResolved": True,
                     "resolvedIP": "10.84.1.10",
+                    "sourceIP": "10.83.2.11",
+                    "sourcePort": 48291,
                     "transportConnected": True,
                     "httpResponded": False,
                     "meshRejected": False,
@@ -358,14 +362,17 @@ def passing_governance_evidence(
                 },
                 "endpointConfirmation": {
                     "enforcingPod": "aks-witness",
-                    "listener": "0.0.0.0_15006",
-                    "statsAvailable": True,
-                    "noFilterChainMatchDelta": 1,
-                    "tlsNotFoundDelta": 1,
-                    "sslConnectionErrorDelta": 0,
-                    "sslFailVerifyNoCertDelta": 0,
+                    "enforcingContainer": "istio-proxy",
+                    "logsAvailable": True,
+                    "matched": True,
                     "confirmed": True,
-                    "reason": "envoy-inbound-strict-no-filter-chain-match",
+                    "reason": "envoy-access-log-filter-chain-not-found",
+                    "downstreamRemoteAddress": "10.83.2.11:48291",
+                    "downstreamLocalAddress": "10.83.1.10:8080",
+                    "responseCode": 0,
+                    "responseFlags": "NR",
+                    "responseCodeDetails": "filter_chain_not_found",
+                    "connectionTerminationDetails": "-",
                 },
             }
         elif case_id == "adx-mon-flex-mounts":
@@ -1285,15 +1292,15 @@ def _make_healthy_live_runner(
     copilot_proxy_pods=None,
     collector_pods=None,
     envoy_confirms_strict=True,
-    envoy_stats_before=None,
-    envoy_stats_after=None,
-    envoy_stats_fail=False,
+    envoy_access_logs=None,
+    envoy_logs_fail=False,
+    plaintext_source_port=48291,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
     effective_include_kata_node = include_kata_pool if include_kata_node is None else include_kata_node
     kata_rc_reads = [0]
-    envoy_stats_reads = [0]
+    created_telemetries = {}
     created_ns = {}
     created_pods = {}
     created_svcs = {}
@@ -1629,6 +1636,9 @@ def _make_healthy_live_runner(
                 if kind == "PeerAuthentication":
                     created_peer_auths[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
                     return completed(json.dumps(manifest))
+                if kind == "Telemetry":
+                    created_telemetries[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
+                    return completed(json.dumps(manifest))
                 if kind == "CiliumNetworkPolicy":
                     created_cnps[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(manifest)
                     return completed(json.dumps(manifest))
@@ -1782,48 +1792,28 @@ def _make_healthy_live_runner(
                     ]:
                         created_pvs.pop(pv_key, None)
                 return completed(json.dumps({"status": "Success"}))
+            if "logs" in cmd:
+                ns_name = cmd[cmd.index("-n") + 1]
+                if envoy_logs_fail:
+                    return completed("", returncode=1, stderr="istio-proxy logs unavailable")
+                if envoy_access_logs is not None:
+                    return completed(envoy_access_logs)
+                strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
+                is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
+                if envoy_confirms_strict and plaintext_rejected and is_strict:
+                    log_line = (
+                        '[2026-12-14T11:00:00.000Z] "- - -" 0 NR filter_chain_not_found - "-" '
+                        '0 0 0 - "-" "-" "-" "-" "-" - - '
+                        f'10.83.1.10:8080 10.83.2.11:{plaintext_source_port} - -\n'
+                    )
+                    return completed(log_line)
+                return completed("")
             if "exec" in cmd:
                 pod_name = cmd[cmd.index("-n") + 2]
                 ns_name = cmd[cmd.index("-n") + 1]
                 script_src = cmd[-1]
                 if interrupt_on_exec_pod and pod_name == interrupt_on_exec_pod:
                     raise KeyboardInterrupt("simulated local probe interrupt")
-                if pod_name == "aks-witness":
-                    if envoy_stats_fail:
-                        return completed("", returncode=1, stderr="envoy stats exec failed")
-                    envoy_stats_reads[0] += 1
-                    strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
-                    is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
-                    if envoy_stats_reads[0] == 1:
-                        doc = (
-                            copy.deepcopy(envoy_stats_before)
-                            if envoy_stats_before is not None
-                            else {
-                                "statsAvailable": True,
-                                "counters": {
-                                    "noFilterChainMatch": 0,
-                                    "tlsNotFound": 0,
-                                    "sslConnectionError": 0,
-                                    "sslFailVerifyNoCert": 0,
-                                },
-                            }
-                        )
-                    else:
-                        inc = 1 if (envoy_confirms_strict and plaintext_rejected and is_strict) else 0
-                        doc = (
-                            copy.deepcopy(envoy_stats_after)
-                            if envoy_stats_after is not None
-                            else {
-                                "statsAvailable": True,
-                                "counters": {
-                                    "noFilterChainMatch": inc,
-                                    "tlsNotFound": inc,
-                                    "sslConnectionError": 0,
-                                    "sslFailVerifyNoCert": 0,
-                                },
-                            }
-                        )
-                    return completed(json.dumps(doc))
                 if pod_name == "plaintext-client":
                     strict_pa = created_peer_auths.get((ns_name, "strict-mtls-witness"), {})
                     is_strict = strict_pa.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
@@ -1855,6 +1845,8 @@ def _make_healthy_live_runner(
                         {
                             "dnsResolved": True,
                             "resolvedIP": strict_ip,
+                            "sourceIP": "10.83.2.11",
+                            "sourcePort": plaintext_source_port,
                             "transportConnected": True,
                             "httpResponded": False,
                             "meshRejected": False,
@@ -1864,6 +1856,8 @@ def _make_healthy_live_runner(
                         else {
                             "dnsResolved": True,
                             "resolvedIP": strict_ip,
+                            "sourceIP": "10.83.2.11",
+                            "sourcePort": plaintext_source_port,
                             "transportConnected": True,
                             "httpResponded": True,
                             "meshRejected": False,
@@ -2595,6 +2589,7 @@ def _make_healthy_live_runner(
     runner = flex.ExplicitTargetRunner(subprocess_run=fake_run)
     runner._test_allocations = allocations
     runner._test_created_pods = created_pods
+    runner._test_created_telemetries = created_telemetries
     runner._test_created_svcs = created_svcs
     runner._test_created_cnps = created_cnps
     runner._test_created_pvs = created_pvs
@@ -5490,8 +5485,8 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                         "runtimeClassName": kata_rc_name,
                         "revision": "rev-kata-1",
                         "hostResourceLimits": True,
-                        "perContainerResourceLimits": True,
-                        "requirePerContainerResourceLimits": True,
+                        "perContainerResourceLimits": False,
+                        "requirePerContainerResourceLimits": False,
                         "readOnlyRootFilesystem": True,
                         "homeAccessModes": ["ReadWriteOnce"],
                         "ipFamilies": ["IPv4"],
@@ -7786,77 +7781,84 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                     flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
 
     def test_strict_mtls_requires_enforcing_endpoint_confirmation_across_live_import_and_draft(self):
-        import http.server as http_server_mod
+        import http.client as http_client_mod
+        import socket as sock_mod
+        import struct as struct_mod
         import threading as threading_mod
+        import urllib.parse as urllib_parse_mod
 
-        # 1. Execute the REAL generated Envoy stats reader against a loopback HTTP server serving /stats text.
-        sample_stats = (
-            "listener.0.0.0.0_15006.no_filter_chain_match: 3\n"
-            "tls_inspector.tls_not_found: 2\n"
-            "listener.0.0.0.0_15006.ssl.connection_error: 1\n"
-            "listener.0.0.0.0_15006.ssl.fail_verify_no_cert: 0\n"
-            "unrelated.metric: 99\n"
-        ).encode("utf-8")
+        # 1. Execute the REAL generated mtls_plaintext_probe against a loopback socket and confirm
+        #    it records the exact client-side ephemeral sourceIP:sourcePort matching the server's peername.
+        ns = {
+            "http": __import__("http.client"),
+            "socket": sock_mod,
+            "struct": struct_mod,
+            "urllib": __import__("urllib.parse"),
+        }
+        ns["http"].client = http_client_mod
+        ns["urllib"].parse = urllib_parse_mod
+        exec(flex._stage2_dns_query_helpers_src(), ns)
+        mtls_plaintext_probe = ns["mtls_plaintext_probe"]
 
-        class _StatsHandler(http_server_mod.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(sample_stats)
+        observed_peer = []
+        srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
 
-            def log_message(self, *args):
-                pass
+        def _accept_record_and_close():
+            conn, peer = srv.accept()
+            observed_peer.append(peer)
+            try:
+                conn.recv(1024)
+            finally:
+                conn.close()
 
-        srv = http_server_mod.HTTPServer(("127.0.0.1", 0), _StatsHandler)
-        port = srv.server_address[1]
-        t = threading_mod.Thread(target=srv.serve_forever, daemon=True)
+        t = threading_mod.Thread(target=_accept_record_and_close, daemon=True)
         t.start()
         try:
-            script = flex._stage2_envoy_strict_rejection_stats_script().replace("127.0.0.1:15000", f"127.0.0.1:{port}")
-            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
-            parsed = json.loads(proc.stdout)
+            probe_res = mtls_plaintext_probe("127.0.0.1", port, "/health", timeout=2, expected_ip="127.0.0.1")
         finally:
-            srv.shutdown()
-            srv.server_close()
             t.join(timeout=2)
-        self.assertTrue(parsed["statsAvailable"], parsed)
-        self.assertEqual(
-            parsed["counters"],
-            {
-                "noFilterChainMatch": 3,
-                "tlsNotFound": 2,
-                "sslConnectionError": 1,
-                "sslFailVerifyNoCert": 0,
-            },
-        )
+            srv.close()
+        self.assertEqual(len(observed_peer), 1)
+        self.assertEqual(probe_res["sourceIP"], observed_peer[0][0])
+        self.assertEqual(probe_res["sourcePort"], observed_peer[0][1])
+        self.assertEqual(probe_res["outcome"], "closed-after-plaintext")
+        self.assertIs(probe_res["meshRejected"], False)
 
-        # 2. Live verify-governance: a client close/reset WITHOUT enforcing-endpoint confirmation stays not-run.
+        # 2. Verify Istio Envoy access log parser handles both default text and JSON formats and matches
+        #    ONLY the exact request 4-tuple (ignoring unrelated handshake errors on the same listener).
+        unrelated_text_log = (
+            '[2026-12-14T11:00:00.000Z] "- - -" 0 NR filter_chain_not_found - "-" '
+            '0 0 0 - "-" "-" "-" "-" "-" - - 10.83.1.10:8080 10.83.9.99:55555 - -\n'
+        )
+        same_pod_diff_port_log = (
+            '[2026-12-14T11:00:00.000Z] "- - -" 0 NR filter_chain_not_found - "-" '
+            '0 0 0 - "-" "-" "-" "-" "-" - - 10.83.1.10:8080 10.83.2.11:40000 - -\n'
+        )
+        wrong_dest_port_log = (
+            '[2026-12-14T11:00:00.000Z] "- - -" 0 NR filter_chain_not_found - "-" '
+            '0 0 0 - "-" "-" "-" "-" "-" - - 10.83.1.10:9090 10.83.2.11:48291 - -\n'
+        )
+        matching_json_tls_log = json.dumps({
+            "response_code": 0,
+            "response_flags": "DC",
+            "response_code_details": "downstream_tls_handshake_failed",
+            "connection_termination_details": "tls_error:268435708:SSL_routines:wrong_version_number",
+            "downstream_local_address": "10.83.1.10:8080",
+            "downstream_remote_address": "10.83.2.11:48291",
+        }) + "\n"
+
+        # 3. Live verify-governance: unrelated handshake errors, wrong source port, wrong dest port,
+        #    missing logs, or unavailable logs ALL stay unverified (not-run).
         recovery_ev, isolation_ev = self._live_supplements()
         unconfirmed_cases = (
-            ("ordinary-listener-zero-deltas", {"envoy_confirms_strict": False}),
-            ("envoy-stats-exec-failed", {"envoy_stats_fail": True}),
-            (
-                "envoy-stats-unavailable",
-                {"envoy_stats_before": {"statsAvailable": False, "counters": {}}, "envoy_stats_after": {"statsAvailable": False, "counters": {}}},
-            ),
-            (
-                "permissive-only-tls-not-found-no-filter-chain-delta",
-                {
-                    "envoy_stats_after": {
-                        "statsAvailable": True,
-                        "counters": {"noFilterChainMatch": 0, "tlsNotFound": 1, "sslConnectionError": 0, "sslFailVerifyNoCert": 0},
-                    },
-                },
-            ),
-            (
-                "no-filter-chain-without-tls-not-found",
-                {
-                    "envoy_stats_after": {
-                        "statsAvailable": True,
-                        "counters": {"noFilterChainMatch": 1, "tlsNotFound": 0, "sslConnectionError": 0, "sslFailVerifyNoCert": 0},
-                    },
-                },
-            ),
+            ("empty-envoy-logs-ordinary-listener", {"envoy_confirms_strict": False}),
+            ("envoy-logs-kubectl-failed", {"envoy_logs_fail": True}),
+            ("unrelated-client-ip-handshake-error", {"envoy_access_logs": unrelated_text_log}),
+            ("same-client-ip-different-ephemeral-port", {"envoy_access_logs": same_pod_diff_port_log}),
+            ("unrelated-destination-port-on-listener", {"envoy_access_logs": wrong_dest_port_log}),
         )
         for label, extra_kw in unconfirmed_cases:
             with self.subTest(live_unconfirmed=label):
@@ -7882,16 +7884,13 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                 self.assertEqual(mc["reason"], "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint")
                 self.assertFalse(mc["mtlsObservations"]["endpointConfirmation"]["confirmed"])
 
-        # 3. Live verify-governance passes when aks-witness sidecar confirms TLS handshake rejection
-        #    and verifies proxyStatsMatcher annotation was installed on aks-witness Pod.
-        runner_ssl, _, _ = _make_healthy_live_runner(
+        # 4. Live verify-governance passes when istio-proxy JSON access log ties TLS handshake rejection
+        #    to this exact request 4-tuple (even alongside unrelated noise) and creates Telemetry resource.
+        runner_tls_json, _, _ = _make_healthy_live_runner(
             include_kata_pool=False,
-            envoy_stats_after={
-                "statsAvailable": True,
-                "counters": {"noFilterChainMatch": 0, "tlsNotFound": 0, "sslConnectionError": 1, "sslFailVerifyNoCert": 0},
-            },
+            envoy_access_logs=unrelated_text_log + matching_json_tls_log,
         )
-        res_ssl = flex.evaluate_verify_governance(
+        res_tls = flex.evaluate_verify_governance(
             valid_target(),
             runtime_class="flex-site-a",
             runtime_handler="runc",
@@ -7903,20 +7902,19 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
             recovery_evidence=recovery_ev,
             isolation_evidence=isolation_ev,
-            runner=runner_ssl,
+            runner=runner_tls_json,
             poll_interval=0.0,
         )
-        self.assertEqual(res_ssl["status"], "passed", res_ssl)
-        self.assertEqual(
-            res_ssl["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["mtlsObservations"]["endpointConfirmation"]["reason"],
-            "envoy-inbound-tls-handshake-rejected",
+        self.assertEqual(res_tls["status"], "passed", res_tls)
+        ec = res_tls["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["mtlsObservations"]["endpointConfirmation"]
+        self.assertEqual(ec["reason"], "envoy-access-log-tls-handshake-rejected")
+        self.assertEqual(ec["downstreamRemoteAddress"], "10.83.2.11:48291")
+        self.assertTrue(
+            any(tname == "strict-mtls-witness-access-log" for (_, tname) in runner_tls_json._test_created_telemetries),
+            runner_tls_json._test_created_telemetries,
         )
-        aks_w_pod = next(p for (_, pn), p in runner_ssl._test_created_pods.items() if pn == "aks-witness")
-        proxy_cfg_annot = (aks_w_pod.get("metadata", {}).get("annotations") or {}).get("proxy.istio.io/config", "")
-        self.assertIn("no_filter_chain_match", proxy_cfg_annot)
-        self.assertIn("tls_not_found", proxy_cfg_annot)
 
-        # 4. Imported evidence & forged registration-draft reports reject unconfirmed close/reset.
+        # 5. Imported evidence & forged registration-draft reports reject any confirmation not tied to this request.
         base_report = flex.evaluate_verify_governance(
             valid_target(),
             runtime_class="flex-site-a",
@@ -7929,22 +7927,52 @@ class Round10ReviewHardeningTests(unittest.TestCase):
         for label, mutate_fn in (
             ("missing-endpoint-confirmation", lambda c: c["mtlsObservations"].pop("endpointConfirmation", None)),
             (
-                "unconfirmed-flag-false",
-                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("confirmed", False),
-            ),
-            (
-                "forged-confirmed-true-with-zero-deltas",
-                lambda c: c["mtlsObservations"]["endpointConfirmation"].update(
-                    {"noFilterChainMatchDelta": 0, "tlsNotFoundDelta": 0}
+                "legacy-listener-counter-only-not-tied-to-request",
+                lambda c: c["mtlsObservations"].__setitem__(
+                    "endpointConfirmation",
+                    {
+                        "enforcingPod": "aks-witness",
+                        "listener": "0.0.0.0_15006",
+                        "statsAvailable": True,
+                        "noFilterChainMatchDelta": 1,
+                        "tlsNotFoundDelta": 1,
+                        "confirmed": True,
+                        "reason": "envoy-inbound-strict-no-filter-chain-match",
+                    },
                 ),
             ),
             (
-                "forged-missing-tls-not-found-delta",
-                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("tlsNotFoundDelta", 0),
+                "different-ephemeral-port-in-log",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__(
+                    "downstreamRemoteAddress", "10.83.2.11:40000"
+                ),
             ),
             (
-                "wrong-enforcing-pod",
-                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__("enforcingPod", "other-pod"),
+                "different-client-ip-in-log",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__(
+                    "downstreamRemoteAddress", "10.83.9.99:48291"
+                ),
+            ),
+            (
+                "different-local-port-in-log",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__(
+                    "downstreamLocalAddress", "10.83.1.10:9090"
+                ),
+            ),
+            (
+                "non-tls-details-with-dc-flag",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].update({
+                    "reason": "envoy-access-log-tls-handshake-rejected",
+                    "responseFlags": "DC",
+                    "responseCodeDetails": "downstream_remote_disconnect",
+                    "connectionTerminationDetails": "-",
+                }),
+            ),
+            (
+                "wrong-enforcing-container",
+                lambda c: c["mtlsObservations"]["endpointConfirmation"].__setitem__(
+                    "enforcingContainer", "aks-witness"
+                ),
             ),
         ):
             with self.subTest(imported_endpoint_conf=label):
@@ -8006,8 +8034,8 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                         "runtimeClassName": "kata-vm-isolation",
                         "revision": "rev-kata-1",
                         "hostResourceLimits": True,
-                        "perContainerResourceLimits": True,
-                        "requirePerContainerResourceLimits": True,
+                        "perContainerResourceLimits": False,
+                        "requirePerContainerResourceLimits": False,
                         "readOnlyRootFilesystem": True,
                         "homeAccessModes": ["ReadWriteOnce"],
                         "ipFamilies": ["IPv4"],
@@ -8185,6 +8213,197 @@ class Round10ReviewHardeningTests(unittest.TestCase):
         )
         for label, bad_topo, expected_re in bad_cases:
             with self.subTest(bad_platform_identity_or_grant=label):
+                with self.assertRaisesRegex(flex.FlexCiliumError, expected_re):
+                    flex.generate_registration_draft(report, bad_topo, pins)
+
+    def test_registration_draft_validates_adapter_and_profile_for_both_profile_branches(self):
+        ev = passing_governance_evidence(kata_pool_present=True)
+        report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True,
+            evidence=ev,
+        )
+        pins = sample_pins()
+        pins["runtimeClasses"]["kata-vm-isolation"] = {"UID": "live-rc-kata-1001", "Handler": "kata"}
+
+        def _ip_only_topology():
+            topo = copy.deepcopy(sample_topology_input()["pools"]["flex-site-a"]["topology"])
+            topo["dns"][0].pop("podSelector", None)
+            topo["gateway"][0]["peer"].pop("podSelector", None)
+            topo["ingress"] = [{
+                "peer": {
+                    "name": "aks-istio-ingressgateway-external",
+                    "namespace": "aks-istio-ingress",
+                    "uid": "live-istio-ingress-1001",
+                    "ips": ["10.83.0.20"],
+                },
+                "ports": [{"port": 8080, "protocol": "TCP"}],
+            }]
+            return topo
+
+        def _kata_topo(*, profile, adapter, extra_caps=None, topology=None, sandbox_type="kata"):
+            topo = sample_topology_input()
+            caps = {
+                "runtimeClassName": "kata-vm-isolation",
+                "revision": "rev-kata-1",
+                "hostResourceLimits": True,
+                "perContainerResourceLimits": False,
+                "requirePerContainerResourceLimits": False,
+                "readOnlyRootFilesystem": True,
+                "homeAccessModes": ["ReadWriteOnce"],
+                "ipFamilies": ["IPv4"],
+                "protocols": ["TCP", "UDP"],
+                "guestExternalNetwork": True,
+                "denyPrecedence": True,
+                "nodeTraffic": True,
+                "dnsIPRestrictions": True,
+                "blockedPorts": True,
+                "blockedFQDNs": False,
+                "authenticatedIngress": True,
+                "disabledIngress": True,
+                "mutualTLS": False,
+                "kubernetesAccess": False,
+                "entraID": False,
+                "enforcementObservation": profile != "native-single-start",
+                "restrictiveFailure": profile != "native-single-start",
+            }
+            if profile is not None:
+                caps["profile"] = profile
+            if extra_caps:
+                caps.update(extra_caps)
+            topo["registrations"] = {sandbox_type: {"Capabilities": caps, "Available": False}}
+            topo["platforms"] = {
+                sandbox_type: {
+                    "adapter": adapter,
+                    "topology": topology if topology is not None else (
+                        copy.deepcopy(topo["pools"]["flex-site-a"]["topology"])
+                        if profile == "native-single-start"
+                        else _ip_only_topology()
+                    ),
+                },
+            }
+            return topo
+
+        # 1. Valid copied Kata default omitting profile with qualified azure-cni-overlay-cilium adapter succeeds.
+        valid_legacy = _kata_topo(
+            profile=None,
+            adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-qual-1", "qualified": True, "available": True},
+        )
+        draft_legacy = flex.generate_registration_draft(report, valid_legacy, pins)
+        self.assertEqual(draft_legacy["platforms"]["kata"]["adapter"]["name"], "azure-cni-overlay-cilium")
+
+        # 2. Both profile branches reject mismatched adapter name/qualification/revision/availability and invalid caps.
+        bad_profile_cases = (
+            (
+                "omitted-profile-with-unqualified-cilium-adapter",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "cilium", "revision": "rev-1", "qualified": False, "available": True},
+                ),
+                r"qualified-profile-requires-azure-cni-overlay-cilium-qualified-adapter",
+            ),
+            (
+                "empty-profile-with-unqualified-azure-cni-adapter",
+                _kata_topo(
+                    profile="",
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": False, "available": True},
+                ),
+                r"qualified-profile-requires-azure-cni-overlay-cilium-qualified-adapter",
+            ),
+            (
+                "omitted-profile-with-unavailable-adapter",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": True, "available": False},
+                ),
+                r"platform-adapter-must-be-available",
+            ),
+            (
+                "omitted-profile-with-empty-adapter-revision",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "", "qualified": True, "available": True},
+                ),
+                r"platform-adapter-revision-required",
+            ),
+            (
+                "omitted-profile-with-skillsStorage-false",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": True, "available": True},
+                    extra_caps={"skillsStorage": False},
+                ),
+                r"qualified-profile-forbids-skillsStorage-false",
+            ),
+            (
+                "omitted-profile-with-dns-pod-selector-in-topology",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": True, "available": True},
+                    topology=copy.deepcopy(sample_topology_input()["pools"]["flex-site-a"]["topology"]),
+                ),
+                r"unverified-topology-dns-peer:platform:kata:kube-dns",
+            ),
+            (
+                "omitted-profile-with-gateway-pod-selector-in-topology",
+                _kata_topo(
+                    profile=None,
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": True, "available": True},
+                    topology={
+                        **_ip_only_topology(),
+                        "gateway": copy.deepcopy(sample_topology_input()["pools"]["flex-site-a"]["topology"]["gateway"]),
+                    },
+                ),
+                r"pod-selector-unsupported-for-peer-type",
+            ),
+            (
+                "native-profile-with-qualified-azure-cni-adapter",
+                _kata_topo(
+                    profile="native-single-start",
+                    adapter={"name": "azure-cni-overlay-cilium", "revision": "rev-1", "qualified": True, "available": True},
+                ),
+                r"native-single-start-requires-cilium-unqualified-available-adapter",
+            ),
+            (
+                "native-profile-with-qualified-true-cilium",
+                _kata_topo(
+                    profile="native-single-start",
+                    adapter={"name": "cilium", "revision": "rev-1", "qualified": True, "available": True},
+                ),
+                r"native-single-start-requires-cilium-unqualified-available-adapter",
+            ),
+            (
+                "native-profile-with-unavailable-cilium",
+                _kata_topo(
+                    profile="native-single-start",
+                    adapter={"name": "cilium", "revision": "rev-1", "qualified": False, "available": False},
+                ),
+                r"platform-adapter-must-be-available",
+            ),
+            (
+                "native-kata-with-perContainerResourceLimits-true",
+                _kata_topo(
+                    profile="native-single-start",
+                    adapter={"name": "cilium", "revision": "rev-1", "qualified": False, "available": True},
+                    extra_caps={"perContainerResourceLimits": True},
+                ),
+                r"native-kata-forbids-perContainerResourceLimits",
+            ),
+            (
+                "unknown-profile-name",
+                _kata_topo(
+                    profile="custom-profile",
+                    adapter={"name": "cilium", "revision": "rev-1", "qualified": False, "available": True},
+                ),
+                r"unsupported-registration-profile",
+            ),
+        )
+        for label, bad_topo, expected_re in bad_profile_cases:
+            with self.subTest(profile_adapter_case=label):
                 with self.assertRaisesRegex(flex.FlexCiliumError, expected_re):
                     flex.generate_registration_draft(report, bad_topo, pins)
 

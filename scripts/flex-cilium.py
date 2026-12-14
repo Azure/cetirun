@@ -61,23 +61,49 @@ ADX_MON_COLLECTOR_CONTAINER_NAME = "collector"
 ADX_MON_COLLECTOR_LOG_DIR = "/var/log"
 ENTRA_AUDIENCE = "api://AzureADTokenExchange"
 RBAC_API_GROUP = "rbac.authorization.k8s.io"
-MTLS_ENVOY_INBOUND_LISTENER = "0.0.0.0_15006"
 MTLS_PLAINTEXT_REJECTION_OUTCOMES = (
     "connection-reset-after-plaintext",
     "closed-after-plaintext",
     "tls-alert",
 )
 MTLS_ENVOY_CONFIRMATION_REASONS = (
-    "envoy-inbound-strict-no-filter-chain-match",
-    "envoy-inbound-tls-handshake-rejected",
+    "envoy-access-log-filter-chain-not-found",
+    "envoy-access-log-tls-handshake-rejected",
 )
-AKS_WITNESS_PROXY_STATS_CONFIG = (
-    "proxyStatsMatcher:\n"
-    "  inclusionSuffixes:\n"
-    "  - no_filter_chain_match\n"
-    "  - tls_not_found\n"
-    "  - ssl.connection_error\n"
-    "  - ssl.fail_verify_no_cert\n"
+MTLS_TLS_REJECTION_MARKERS = (
+    "tls_error",
+    "ssl_error",
+    "downstream_tls",
+    "tlsv1_",
+    "wrong_version_number",
+    "certificate_required",
+    "handshake_failure",
+    "peer_did_not_return_a_certificate",
+)
+# Matches Istio pilot/pkg/model/telemetry_logging.go EnvoyTextLogFormat exactly.
+ISTIO_ENVOY_TEXT_ACCESS_LOG_RE = re.compile(
+    r'^\[(?P<start_time>[^\]]+)\]\s+'
+    r'"(?P<req>[^"]*)"\s+'
+    r'(?P<response_code>\d+)\s+'
+    r'(?P<response_flags>\S+)\s+'
+    r'(?P<response_code_details>\S+)\s+'
+    r'(?P<connection_termination_details>\S+)\s+'
+    r'"(?P<upstream_transport_failure_reason>[^"]*)"\s+'
+    r'(?P<bytes_received>\S+)\s+'
+    r'(?P<bytes_sent>\S+)\s+'
+    r'(?P<duration>\S+)\s+'
+    r'(?P<upstream_service_time>\S+)\s+'
+    r'"(?P<x_forwarded_for>[^"]*)"\s+'
+    r'"(?P<user_agent>[^"]*)"\s+'
+    r'"(?P<request_id>[^"]*)"\s+'
+    r'"(?P<authority>[^"]*)"\s+'
+    r'"(?P<upstream_host>[^"]*)"\s+'
+    r'(?P<upstream_cluster>\S+)\s+'
+    r'(?P<upstream_local_address>\S+)\s+'
+    r'(?P<downstream_local_address>\S+)\s+'
+    r'(?P<downstream_remote_address>\S+)\s+'
+    r'(?P<requested_server_name>\S+)\s+'
+    r'(?P<route_name>\S+)\s*$'
 )
 SUPPORTED_NFS_SUBDIR_TOKENS = frozenset({
     "${pv.metadata.name}",
@@ -645,6 +671,15 @@ class ExplicitTargetRunner:
             timeout=timeout,
         )
         return load_json_document(raw, max_bytes=1024 * 1024)
+
+    def probe_logs_text(self, target, namespace, pod_name, container, *, timeout=20):
+        """Read container logs from a disposable cetirun-flex-verify-* Pod."""
+        if not str(namespace).startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+            raise FlexCiliumError("disallowed-probe-logs-namespace")
+        return self.run_command(
+            self.kubectl_command(target, ["logs", "-n", namespace, pod_name, "-c", container]),
+            timeout=timeout,
+        )
 
     def kubectl_get_absent_ok(self, target, args, *, timeout=30):
         """Read-only kubectl get using --ignore-not-found; returns None only on exit 0 with empty stdout."""
@@ -2988,75 +3023,133 @@ def _http_blocked(obs):
     )
 
 
-def _stage2_envoy_strict_rejection_stats_script():
-    """Read inbound 0.0.0.0:15006 STRICT mTLS rejection counters from the co-located istio-proxy admin endpoint."""
-    return (
-        "import json,urllib.request\n"
-        "KEYS={\n"
-        " 'listener.0.0.0.0_15006.no_filter_chain_match':'noFilterChainMatch',\n"
-        " 'tls_inspector.tls_not_found':'tlsNotFound',\n"
-        " 'listener.0.0.0.0_15006.ssl.connection_error':'sslConnectionError',\n"
-        " 'listener.0.0.0.0_15006.ssl.fail_verify_no_cert':'sslFailVerifyNoCert',\n"
-        "}\n"
-        "out={'statsAvailable':False,'counters':{v:None for v in KEYS.values()}}\n"
-        "try:\n"
-        " with urllib.request.urlopen('http://127.0.0.1:15000/stats',timeout=3) as r:\n"
-        "  if r.status==200:\n"
-        "   out['statsAvailable']=True\n"
-        "   for line in r.read().decode('utf-8','replace').splitlines():\n"
-        "    if ':' not in line: continue\n"
-        "    k,v=line.split(':',1); k=k.strip(); v=v.strip()\n"
-        "    if k in KEYS and v.isdigit(): out['counters'][KEYS[k]]=int(v)\n"
-        "except Exception as exc:\n"
-        " out['error']=type(exc).__name__\n"
-        "print(json.dumps(out))\n"
-    )
+def _is_envoy_tls_handshake_rejection(response_code_details, connection_termination_details):
+    combined = f"{response_code_details} {connection_termination_details}".lower()
+    return any(marker in combined for marker in MTLS_TLS_REJECTION_MARKERS)
 
 
-def _compute_mtls_endpoint_confirmation(before_doc, after_doc):
-    """Derive enforcing-endpoint STRICT mTLS rejection confirmation from before/after Envoy inbound counters."""
-    stats_ok = (
-        isinstance(before_doc, dict)
-        and before_doc.get("statsAvailable") is True
-        and isinstance(after_doc, dict)
-        and after_doc.get("statsAvailable") is True
-    )
-    b_counters = before_doc.get("counters") if stats_ok and isinstance(before_doc.get("counters"), dict) else {}
-    a_counters = after_doc.get("counters") if stats_ok and isinstance(after_doc.get("counters"), dict) else {}
-
-    def _delta(key):
-        bv = b_counters.get(key)
-        av = a_counters.get(key)
-        if type(bv) is int and type(av) is int and bv >= 0 and av >= bv:
-            return av - bv
+def _parse_istio_envoy_access_log_line(line):
+    """Parse one Istio Envoy access log line (default EnvoyTextLogFormat or EnvoyJSONLogFormatIstio)."""
+    stripped = line.strip() if isinstance(line, str) else ""
+    if not stripped:
         return None
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        raw_code = doc.get("response_code")
+        if type(raw_code) is int:
+            code = raw_code
+        elif isinstance(raw_code, str) and raw_code.isdigit():
+            code = int(raw_code)
+        else:
+            return None
+        flags = doc.get("response_flags")
+        details = doc.get("response_code_details")
+        term = doc.get("connection_termination_details")
+        local_addr = doc.get("downstream_local_address")
+        remote_addr = doc.get("downstream_remote_address")
+        if not all(isinstance(v, str) for v in (flags, details, local_addr, remote_addr)):
+            return None
+        return {
+            "responseCode": code,
+            "responseFlags": flags,
+            "responseCodeDetails": details,
+            "connectionTerminationDetails": term if isinstance(term, str) else "-",
+            "downstreamLocalAddress": local_addr,
+            "downstreamRemoteAddress": remote_addr,
+        }
+    match = ISTIO_ENVOY_TEXT_ACCESS_LOG_RE.match(stripped)
+    if match is None:
+        return None
+    return {
+        "responseCode": int(match.group("response_code")),
+        "responseFlags": match.group("response_flags"),
+        "responseCodeDetails": match.group("response_code_details"),
+        "connectionTerminationDetails": match.group("connection_termination_details"),
+        "downstreamLocalAddress": match.group("downstream_local_address"),
+        "downstreamRemoteAddress": match.group("downstream_remote_address"),
+    }
 
-    nfcm_delta = _delta("noFilterChainMatch")
-    tnf_delta = _delta("tlsNotFound")
-    ssl_err_delta = _delta("sslConnectionError")
-    ssl_nocert_delta = _delta("sslFailVerifyNoCert")
 
-    if not stats_ok:
-        confirmed, reason = False, "enforcing-endpoint-stats-unavailable"
-    elif type(nfcm_delta) is int and nfcm_delta >= 1 and type(tnf_delta) is int and tnf_delta >= 1:
-        confirmed, reason = True, "envoy-inbound-strict-no-filter-chain-match"
-    elif (type(ssl_err_delta) is int and ssl_err_delta >= 1) or (
-        type(ssl_nocert_delta) is int and ssl_nocert_delta >= 1
-    ):
-        confirmed, reason = True, "envoy-inbound-tls-handshake-rejected"
-    else:
-        confirmed, reason = False, "enforcing-endpoint-did-not-confirm-strict-mtls-rejection"
-
+def _match_mtls_rejection_in_envoy_logs(
+    log_text,
+    *,
+    expected_remote_addr,
+    expected_local_addrs,
+    logs_available=True,
+):
+    """Find an istio-proxy access log entry tying STRICT mTLS rejection to this exact request 4-tuple."""
+    local_set = {a for a in (expected_local_addrs or ()) if _parse_ipv4_host_port(a) is not None}
+    remote_valid = _parse_ipv4_host_port(expected_remote_addr) is not None
+    if not logs_available:
+        return {
+            "enforcingPod": "aks-witness",
+            "enforcingContainer": "istio-proxy",
+            "logsAvailable": False,
+            "matched": False,
+            "confirmed": False,
+            "reason": "enforcing-endpoint-logs-unavailable",
+        }
+    if not remote_valid or not local_set:
+        return {
+            "enforcingPod": "aks-witness",
+            "enforcingContainer": "istio-proxy",
+            "logsAvailable": True,
+            "matched": False,
+            "confirmed": False,
+            "reason": "plaintext-request-tuple-unavailable",
+        }
+    for line in (log_text or "").splitlines():
+        rec = _parse_istio_envoy_access_log_line(line)
+        if rec is None:
+            continue
+        if rec["downstreamRemoteAddress"] != expected_remote_addr:
+            continue
+        if rec["downstreamLocalAddress"] not in local_set:
+            continue
+        if rec["responseCode"] != 0:
+            continue
+        if rec["responseFlags"] == "NR" and rec["responseCodeDetails"] == "filter_chain_not_found":
+            return {
+                "enforcingPod": "aks-witness",
+                "enforcingContainer": "istio-proxy",
+                "logsAvailable": True,
+                "matched": True,
+                "confirmed": True,
+                "reason": "envoy-access-log-filter-chain-not-found",
+                "downstreamRemoteAddress": rec["downstreamRemoteAddress"],
+                "downstreamLocalAddress": rec["downstreamLocalAddress"],
+                "responseCode": 0,
+                "responseFlags": rec["responseFlags"],
+                "responseCodeDetails": rec["responseCodeDetails"],
+                "connectionTerminationDetails": rec["connectionTerminationDetails"],
+            }
+        if _is_envoy_tls_handshake_rejection(rec["responseCodeDetails"], rec["connectionTerminationDetails"]):
+            return {
+                "enforcingPod": "aks-witness",
+                "enforcingContainer": "istio-proxy",
+                "logsAvailable": True,
+                "matched": True,
+                "confirmed": True,
+                "reason": "envoy-access-log-tls-handshake-rejected",
+                "downstreamRemoteAddress": rec["downstreamRemoteAddress"],
+                "downstreamLocalAddress": rec["downstreamLocalAddress"],
+                "responseCode": 0,
+                "responseFlags": rec["responseFlags"],
+                "responseCodeDetails": rec["responseCodeDetails"],
+                "connectionTerminationDetails": rec["connectionTerminationDetails"],
+            }
     return {
         "enforcingPod": "aks-witness",
-        "listener": MTLS_ENVOY_INBOUND_LISTENER,
-        "statsAvailable": bool(stats_ok),
-        "noFilterChainMatchDelta": nfcm_delta,
-        "tlsNotFoundDelta": tnf_delta,
-        "sslConnectionErrorDelta": ssl_err_delta,
-        "sslFailVerifyNoCertDelta": ssl_nocert_delta,
-        "confirmed": confirmed,
-        "reason": reason,
+        "enforcingContainer": "istio-proxy",
+        "logsAvailable": True,
+        "matched": False,
+        "confirmed": False,
+        "reason": "enforcing-endpoint-log-missing-matching-request-rejection",
     }
 
 
@@ -3064,60 +3157,80 @@ def _normalize_mtls_endpoint_confirmation(raw):
     if not isinstance(raw, dict):
         return None
     pod = raw.get("enforcingPod")
-    listener = raw.get("listener")
-    stats_ok = raw.get("statsAvailable")
+    container = raw.get("enforcingContainer")
+    logs_ok = raw.get("logsAvailable")
+    matched = raw.get("matched")
     confirmed = raw.get("confirmed")
     reason = raw.get("reason")
     if (
         not isinstance(pod, str)
         or not pod
-        or not isinstance(listener, str)
-        or not listener
-        or type(stats_ok) is not bool
+        or not isinstance(container, str)
+        or not container
+        or type(logs_ok) is not bool
+        or type(matched) is not bool
         or type(confirmed) is not bool
         or not isinstance(reason, str)
         or not reason
     ):
         return None
-    deltas = {}
-    for key in (
-        "noFilterChainMatchDelta",
-        "tlsNotFoundDelta",
-        "sslConnectionErrorDelta",
-        "sslFailVerifyNoCertDelta",
-    ):
-        val = raw.get(key)
-        if val is not None and (type(val) is not int or val < 0):
-            return None
-        deltas[key] = val
-    return {
+    rec = {
         "enforcingPod": pod,
-        "listener": listener,
-        "statsAvailable": stats_ok,
-        **deltas,
+        "enforcingContainer": container,
+        "logsAvailable": logs_ok,
+        "matched": matched,
         "confirmed": confirmed,
         "reason": reason,
     }
+    for str_key in (
+        "downstreamRemoteAddress",
+        "downstreamLocalAddress",
+        "responseFlags",
+        "responseCodeDetails",
+        "connectionTerminationDetails",
+    ):
+        if str_key in raw:
+            val = raw.get(str_key)
+            if not isinstance(val, str):
+                return None
+            rec[str_key] = val
+    if "responseCode" in raw:
+        rc = raw.get("responseCode")
+        if type(rc) is not int or rc < 0:
+            return None
+        rec["responseCode"] = rc
+    return rec
 
 
-def _mtls_endpoint_confirmed(conf):
+def _mtls_endpoint_confirmed(conf, *, expected_remote_addr="", expected_local_addrs=None):
     if conf is None:
         return False
     if (
         conf["enforcingPod"] != "aks-witness"
-        or conf["listener"] != MTLS_ENVOY_INBOUND_LISTENER
-        or conf["statsAvailable"] is not True
+        or conf["enforcingContainer"] != "istio-proxy"
+        or conf["logsAvailable"] is not True
+        or conf["matched"] is not True
         or conf["confirmed"] is not True
         or conf["reason"] not in MTLS_ENVOY_CONFIRMATION_REASONS
+        or conf.get("responseCode") != 0
     ):
         return False
-    nfcm = conf["noFilterChainMatchDelta"]
-    tnf = conf["tlsNotFoundDelta"]
-    ssl_err = conf["sslConnectionErrorDelta"]
-    ssl_nocert = conf["sslFailVerifyNoCertDelta"]
-    if conf["reason"] == "envoy-inbound-strict-no-filter-chain-match":
-        return type(nfcm) is int and nfcm >= 1 and type(tnf) is int and tnf >= 1
-    return (type(ssl_err) is int and ssl_err >= 1) or (type(ssl_nocert) is int and ssl_nocert >= 1)
+    remote_addr = conf.get("downstreamRemoteAddress", "")
+    local_addr = conf.get("downstreamLocalAddress", "")
+    if _parse_ipv4_host_port(remote_addr) is None or _parse_ipv4_host_port(local_addr) is None:
+        return False
+    if expected_remote_addr and remote_addr != expected_remote_addr:
+        return False
+    if expected_local_addrs is not None:
+        allowed_locals = {a for a in expected_local_addrs if _parse_ipv4_host_port(a) is not None}
+        if not allowed_locals or local_addr not in allowed_locals:
+            return False
+    flags = conf.get("responseFlags", "")
+    details = conf.get("responseCodeDetails", "")
+    term = conf.get("connectionTerminationDetails", "")
+    if conf["reason"] == "envoy-access-log-filter-chain-not-found":
+        return flags == "NR" and details == "filter_chain_not_found"
+    return _is_envoy_tls_handshake_rejection(details, term)
 
 
 def _normalize_mtls_plaintext_obs(raw):
@@ -3149,19 +3262,36 @@ def _normalize_mtls_plaintext_obs(raw):
         "meshRejected": mesh_rej,
         "outcome": outcome,
     }
+    if "sourceIP" in raw:
+        sip = raw.get("sourceIP")
+        if not isinstance(sip, str) or (sip and parse_ipv4_address(sip) is None):
+            return None
+        rec["sourceIP"] = sip
+    if "sourcePort" in raw:
+        sport = raw.get("sourcePort")
+        if sport is not None and (type(sport) is not int or not (1 <= sport <= 65535)):
+            return None
+        if sport is not None:
+            rec["sourcePort"] = sport
     st = raw.get("status")
     if type(st) is int:
         rec["status"] = st
     return rec
 
 
-def _mtls_plaintext_closed_without_http(obs, *, expected_ip=""):
+def _mtls_plaintext_closed_without_http(obs, *, expected_ip="", expected_source_ip=""):
     if obs is None:
         return False
+    src_ip = obs.get("sourceIP", "")
+    src_port = obs.get("sourcePort")
     if (
         obs["dnsResolved"] is not True
         or not obs["resolvedIP"]
         or parse_ipv4_address(obs["resolvedIP"]) is None
+        or not src_ip
+        or parse_ipv4_address(src_ip) is None
+        or type(src_port) is not int
+        or not (1 <= src_port <= 65535)
         or obs["transportConnected"] is not True
         or obs["httpResponded"] is not False
         or obs["outcome"] not in MTLS_PLAINTEXT_REJECTION_OUTCOMES
@@ -3169,14 +3299,30 @@ def _mtls_plaintext_closed_without_http(obs, *, expected_ip=""):
         return False
     if expected_ip and obs["resolvedIP"] != expected_ip:
         return False
+    if expected_source_ip and src_ip != expected_source_ip:
+        return False
     return True
 
 
-def _mtls_rejection_confirmed(obs, endpoint_conf, *, expected_ip=""):
-    """Require BOTH client-side post-connect non-HTTP close/reset/alert AND enforcing-endpoint confirmation."""
-    if not _mtls_plaintext_closed_without_http(obs, expected_ip=expected_ip):
+def _mtls_rejection_confirmed(
+    obs,
+    endpoint_conf,
+    *,
+    expected_ip="",
+    expected_source_ip="",
+    expected_local_addrs=None,
+):
+    """Require BOTH client-side post-connect non-HTTP close/reset/alert AND exact-request enforcing log proof."""
+    if not _mtls_plaintext_closed_without_http(
+        obs, expected_ip=expected_ip, expected_source_ip=expected_source_ip
+    ):
         return False
-    return _mtls_endpoint_confirmed(endpoint_conf)
+    expected_remote = f"{obs['sourceIP']}:{obs['sourcePort']}"
+    return _mtls_endpoint_confirmed(
+        endpoint_conf,
+        expected_remote_addr=expected_remote,
+        expected_local_addrs=expected_local_addrs,
+    )
 
 
 def _extract_verified_dns_peer(kube_dns_svc):
@@ -3684,9 +3830,18 @@ def _stage2_dns_query_helpers_src():
         " if expected_ip and resolved_ip!=expected_ip:\n"
         "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'dns-ip-mismatch'}\n"
         " s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.settimeout(timeout)\n"
-        " connected=False; buf=bytearray()\n"
+        " connected=False; buf=bytearray(); src_ip=''; src_port=None\n"
+        " def _rec(tc,hr,outc,st=None):\n"
+        "  r={'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':tc,'httpResponded':hr,'meshRejected':False,'outcome':outc}\n"
+        "  if src_ip: r['sourceIP']=src_ip\n"
+        "  if src_port is not None: r['sourcePort']=src_port\n"
+        "  if st is not None: r['status']=st\n"
+        "  return r\n"
         " try:\n"
         "  s.connect((resolved_ip,port)); connected=True\n"
+        "  try:\n"
+        "   lip,lport=s.getsockname(); src_ip=str(lip); src_port=int(lport)\n"
+        "  except Exception: pass\n"
         "  req=f'GET {path} HTTP/1.1\\r\\nHost: {host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'.encode('ascii')\n"
         "  s.sendall(req)\n"
         "  while len(buf)<1024:\n"
@@ -3695,36 +3850,29 @@ def _stage2_dns_query_helpers_src():
         "   buf.extend(part)\n"
         "   if (len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03) or b'\\r\\n' in buf or b'\\n' in buf: break\n"
         " except (socket.timeout,TimeoutError):\n"
-        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'response-timeout'}\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-timeout'}\n"
+        "  if connected: return _rec(True,False,'response-timeout')\n"
+        "  return _rec(False,False,'connect-timeout')\n"
         " except PermissionError:\n"
-        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'recv-error:PermissionError'}\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'policy-rejected'}\n"
+        "  if connected: return _rec(True,False,'recv-error:PermissionError')\n"
+        "  return _rec(False,False,'policy-rejected')\n"
         " except ConnectionRefusedError:\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connection-refused'}\n"
+        "  return _rec(False,False,'connection-refused')\n"
         " except (ConnectionResetError,BrokenPipeError):\n"
-        "  if connected and len(buf)==0:\n"
-        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'connection-reset-after-plaintext'}\n"
+        "  if connected and len(buf)==0: return _rec(True,False,'connection-reset-after-plaintext')\n"
         "  if connected and (buf.startswith(b'HTTP/') or (len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03)): pass\n"
-        "  elif connected:\n"
-        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'unexpected-reply'}\n"
-        "  else:\n"
-        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-reset'}\n"
+        "  elif connected: return _rec(True,False,'unexpected-reply')\n"
+        "  else: return _rec(False,False,'connect-reset')\n"
         " except Exception as exc:\n"
-        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'recv-error:'+type(exc).__name__}\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-error:'+type(exc).__name__}\n"
+        "  if connected: return _rec(True,False,'recv-error:'+type(exc).__name__)\n"
+        "  return _rec(False,False,'connect-error:'+type(exc).__name__)\n"
         " finally: s.close()\n"
-        " if len(buf)==0:\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'closed-after-plaintext'}\n"
-        " if len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03:\n"
-        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'tls-alert'}\n"
+        " if len(buf)==0: return _rec(True,False,'closed-after-plaintext')\n"
+        " if len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03: return _rec(True,False,'tls-alert')\n"
         " if buf.startswith(b'HTTP/'):\n"
         "  parts=bytes(buf).split(b'\\n',1)[0].strip().split(b' ',2)\n"
         "  st=int(parts[1]) if len(parts)>=2 and parts[1].isdigit() and len(parts[1])==3 else None\n"
-        "  rec={'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':True,'meshRejected':False,'outcome':'http-response'}\n"
-        "  if st is not None: rec['status']=st\n"
-        "  return rec\n"
-        " return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'unexpected-reply'}\n"
+        "  return _rec(True,True,'http-response',st)\n"
+        " return _rec(True,False,'unexpected-reply')\n"
     )
 
 
@@ -4218,6 +4366,25 @@ def _run_live_stage2_probe_namespace(
                 },
             })
             peer_auth_created = True
+            try:
+                runner.probe_create_json(target, {
+                    "apiVersion": "telemetry.istio.io/v1",
+                    "kind": "Telemetry",
+                    "metadata": {
+                        "name": "strict-mtls-witness-access-log",
+                        "namespace": probe_ns,
+                        "labels": {STAGE2_RUN_LABEL: run},
+                    },
+                    "spec": {
+                        "selector": {"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-witness"}},
+                        "accessLogging": [{
+                            "providers": [{"name": "envoy"}],
+                            "match": {"mode": "SERVER"},
+                        }],
+                    },
+                })
+            except FlexCiliumError:
+                pass
 
         pvc_create_attempted = True
         pvc_obj = runner.probe_create_json(target, {
@@ -4235,8 +4402,7 @@ def _run_live_stage2_probe_namespace(
         if isinstance(initial_vol, str) and initial_vol:
             pv_name = initial_vol
 
-        # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection
-        # and Envoy inbound rejection stats enabled so the enforcing sidecar can confirm why plaintext closed).
+        # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection).
         aks_pod_obj = runner.probe_create_json(
             target,
             _stage2_probe_pod_manifest(
@@ -4249,7 +4415,6 @@ def _run_live_stage2_probe_namespace(
                 aks_system_pool=True,
                 inject_sidecar=True,
                 ports=[{"containerPort": 8080}],
-                annotations={"proxy.istio.io/config": AKS_WITNESS_PROXY_STATS_CONFIG},
             ),
         )
         aks_pod_uid = aks_pod_obj.get("metadata", {}).get("uid", "")
@@ -4642,17 +4807,19 @@ def _run_live_stage2_probe_namespace(
                 kata_rc_after, kata_runtime_class
             )
 
+        aks_witness_pod_ip = aks_ready.get("status", {}).get("podIP", "") if isinstance(aks_ready.get("status"), dict) else ""
+        if parse_ipv4_address(aks_witness_pod_ip) is None:
+            aks_witness_pod_ip = ""
+        plaintext_pod_ip = plaintext_ready.get("status", {}).get("podIP", "") if isinstance(plaintext_ready.get("status"), dict) else ""
+        if parse_ipv4_address(plaintext_pod_ip) is None:
+            plaintext_pod_ip = ""
+
         probe_out = runner.probe_exec_json(
             target,
             probe_ns,
             "flex-probe",
             _stage2_flex_probe_script(aks_plain_ip, strict_service_host, kata_ip),
         )
-        envoy_stats_script = _stage2_envoy_strict_rejection_stats_script()
-        try:
-            envoy_before = runner.probe_exec_json(target, probe_ns, "aks-witness", envoy_stats_script)
-        except FlexCiliumError:
-            envoy_before = {"statsAvailable": False, "counters": {}}
         plaintext_out = runner.probe_exec_json(
             target,
             probe_ns,
@@ -4675,11 +4842,48 @@ def _run_live_stage2_probe_namespace(
                 meta_port=meta_port,
             ),
         )
-        try:
-            envoy_after = runner.probe_exec_json(target, probe_ns, "aks-witness", envoy_stats_script)
-        except FlexCiliumError:
-            envoy_after = {"statsAvailable": False, "counters": {}}
-        mtls_endpoint_confirmation = _compute_mtls_endpoint_confirmation(envoy_before, envoy_after)
+        plaintext_obs_preview = _normalize_mtls_plaintext_obs(plaintext_out.get("plaintextMtls"))
+        expected_remote_addr = (
+            f"{plaintext_obs_preview['sourceIP']}:{plaintext_obs_preview['sourcePort']}"
+            if plaintext_obs_preview is not None
+            and plaintext_obs_preview.get("sourceIP")
+            and plaintext_obs_preview.get("sourcePort") is not None
+            else ""
+        )
+        expected_local_addrs = tuple(
+            f"{ip}:8080" for ip in (aks_witness_pod_ip, aks_witness_svc_ip) if ip
+        )
+        mtls_endpoint_confirmation = {
+            "enforcingPod": "aks-witness",
+            "enforcingContainer": "istio-proxy",
+            "logsAvailable": False,
+            "matched": False,
+            "confirmed": False,
+            "reason": "enforcing-endpoint-logs-not-collected",
+        }
+        if _pod_has_ready_sidecar(aks_ready) and expected_remote_addr and expected_local_addrs:
+            log_attempts = 5 if poll_interval > 0 else 1
+            for log_attempt in range(log_attempts):
+                try:
+                    proxy_logs = runner.probe_logs_text(target, probe_ns, "aks-witness", "istio-proxy")
+                    mtls_endpoint_confirmation = _match_mtls_rejection_in_envoy_logs(
+                        proxy_logs,
+                        expected_remote_addr=expected_remote_addr,
+                        expected_local_addrs=expected_local_addrs,
+                        logs_available=True,
+                    )
+                except FlexCiliumError:
+                    mtls_endpoint_confirmation = _match_mtls_rejection_in_envoy_logs(
+                        "",
+                        expected_remote_addr=expected_remote_addr,
+                        expected_local_addrs=expected_local_addrs,
+                        logs_available=False,
+                    )
+                    break
+                if mtls_endpoint_confirmation["confirmed"] is True:
+                    break
+                if log_attempt + 1 < log_attempts and poll_interval > 0:
+                    time.sleep(min(poll_interval, 1.0))
         governed_out = runner.probe_exec_json(
             target,
             probe_ns,
@@ -4869,17 +5073,23 @@ def _run_live_stage2_probe_namespace(
             },
         }
 
-        # sidecar-strict-mtls-clusterip: require verified mesh HTTP 200 AND confirmed enforcing-endpoint
-        # rejection of plaintext (DNS failure, pre-connect error, HTTP errors, and unconfirmed closes stay not-run).
+        # sidecar-strict-mtls-clusterip: require verified mesh HTTP 200 AND per-request enforcing-endpoint
+        # access-log confirmation tying STRICT rejection to this exact plaintext TCP 4-tuple.
         aks_sidecar = _pod_has_ready_sidecar(aks_ready)
         flex_sidecar = _pod_has_ready_sidecar(flex_ready)
         plaintext_no_sidecar = not _pod_has_ready_sidecar(plaintext_ready)
         mesh_obs = _normalize_http_obs(probe_out.get("serviceClusterIP"))
         mesh_reachable = _http_responded(mesh_obs, require_status=200)
         plaintext_obs = _normalize_mtls_plaintext_obs(plaintext_out.get("plaintextMtls"))
-        plaintext_closed_no_http = _mtls_plaintext_closed_without_http(plaintext_obs, expected_ip=aks_witness_svc_ip)
+        plaintext_closed_no_http = _mtls_plaintext_closed_without_http(
+            plaintext_obs, expected_ip=aks_witness_svc_ip, expected_source_ip=plaintext_pod_ip
+        )
         plaintext_rejected = _mtls_rejection_confirmed(
-            plaintext_obs, mtls_endpoint_confirmation, expected_ip=aks_witness_svc_ip
+            plaintext_obs,
+            mtls_endpoint_confirmation,
+            expected_ip=aks_witness_svc_ip,
+            expected_source_ip=plaintext_pod_ip,
+            expected_local_addrs=expected_local_addrs,
         )
         plaintext_leaked_200 = (
             plaintext_obs is not None
@@ -4893,6 +5103,8 @@ def _run_live_stage2_probe_namespace(
             "flexSidecarReady": bool(flex_sidecar),
             "plaintextSidecarAbsent": bool(plaintext_no_sidecar),
             "serviceClusterIP": aks_witness_svc_ip,
+            "servicePodIP": aks_witness_pod_ip,
+            "plaintextPodIP": plaintext_pod_ip,
             "meshControl": mesh_obs,
             "plaintextControl": plaintext_obs,
             "endpointConfirmation": mtls_endpoint_confirmation,
@@ -4903,7 +5115,7 @@ def _run_live_stage2_probe_namespace(
             mtls_status, mtls_reason = "failed", "istio-proxy-sidecar-not-injected-or-unready"
         elif not plaintext_no_sidecar:
             mtls_status, mtls_reason = "failed", "plaintext-control-pod-unexpectedly-injected"
-        elif not aks_witness_svc_ip:
+        elif not aks_witness_svc_ip or not aks_witness_pod_ip or not plaintext_pod_ip:
             mtls_status, mtls_reason = "not-run", "strict-mtls-service-cluster-ip-unavailable"
         elif not mesh_reachable:
             mtls_status, mtls_reason = "failed", "mesh-clusterip-service-unreachable"
@@ -5802,6 +6014,8 @@ def _check_mandatory_case_consistency(
         min_rev = parse_istio_revision(PINNED_VERSION_MATRIX["managedIstioMinRevision"])
         obs_rev = m_obs.get("istioRevision", "")
         svc_ip = m_obs.get("serviceClusterIP", "")
+        svc_pod_ip = m_obs.get("servicePodIP", "")
+        plain_pod_ip = m_obs.get("plaintextPodIP", "")
         if (
             not isinstance(obs_rev, str)
             or (parse_istio_revision(obs_rev) or (-1, -1)) < min_rev
@@ -5810,6 +6024,8 @@ def _check_mandatory_case_consistency(
             or m_obs.get("flexSidecarReady") is not True
             or m_obs.get("plaintextSidecarAbsent") is not True
             or parse_ipv4_address(svc_ip) is None
+            or parse_ipv4_address(svc_pod_ip) is None
+            or parse_ipv4_address(plain_pod_ip) is None
         ):
             return ("not-run", "strict-mtls-mesh-preconditions-unverified")
         mesh_ctrl = _normalize_http_obs(m_obs.get("meshControl"))
@@ -5819,9 +6035,15 @@ def _check_mandatory_case_consistency(
             return ("not-run", "strict-mtls-mesh-control-unverified")
         if plain_ctrl is not None and plain_ctrl["httpResponded"] is True and plain_ctrl.get("status") == 200:
             return ("failed", "strict-mtls-did-not-reject-plaintext")
-        if not _mtls_plaintext_closed_without_http(plain_ctrl, expected_ip=svc_ip):
+        if not _mtls_plaintext_closed_without_http(plain_ctrl, expected_ip=svc_ip, expected_source_ip=plain_pod_ip):
             return ("not-run", "strict-mtls-plaintext-rejection-unverified-or-inconclusive")
-        if not _mtls_endpoint_confirmed(endpoint_conf):
+        expected_remote = f"{plain_ctrl['sourceIP']}:{plain_ctrl['sourcePort']}"
+        expected_locals = (f"{svc_pod_ip}:8080", f"{svc_ip}:8080")
+        if not _mtls_endpoint_confirmed(
+            endpoint_conf,
+            expected_remote_addr=expected_remote,
+            expected_local_addrs=expected_locals,
+        ):
             return ("not-run", "strict-mtls-plaintext-close-unconfirmed-by-enforcing-endpoint")
     elif case_id == "adx-mon-flex-mounts":
         mounts = case_out.get("collectorMounts")
@@ -6889,7 +7111,7 @@ def _validate_ports(ports):
             raise FlexCiliumError("unsupported-destination-port-protocol")
 
 
-def _validate_topology(topology):
+def _validate_topology(topology, *, allow_pod_selectors=True):
     if not isinstance(topology, dict):
         raise FlexCiliumError("missing-platform-topology")
     if not set(topology).issubset(ALLOWED_TOPOLOGY_KEYS):
@@ -6920,6 +7142,7 @@ def _validate_topology(topology):
         _validate_peer(
             peer,
             require_ips=True,
+            forbid_selector=not allow_pod_selectors,
             service_cidrs=cidr_maps["serviceCIDRs"],
             pod_cidrs=cidr_maps["podCIDRs"],
         )
@@ -6943,6 +7166,7 @@ def _validate_topology(topology):
         _validate_peer(
             dest.get("peer"),
             require_ips=True,
+            forbid_selector=not allow_pod_selectors,
             require_gateway_label=True,
             service_cidrs=cidr_maps["serviceCIDRs"],
             pod_cidrs=cidr_maps["podCIDRs"],
@@ -6961,7 +7185,7 @@ def _validate_topology(topology):
             raise FlexCiliumError("invalid-ingress-destination")
         peer = dest.get("peer")
         has_selector = isinstance(peer, dict) and bool(peer.get("podSelector"))
-        _validate_peer(peer, forbid_ips=has_selector)
+        _validate_peer(peer, forbid_ips=has_selector, forbid_selector=not allow_pod_selectors)
         _validate_ports(dest.get("ports"))
         trusted_cidrs = dest.get("trustedProxyCIDRs", [])
         if has_selector:
@@ -7416,16 +7640,29 @@ def _validate_registration_and_platform(
         if bool_key in caps and type(caps[bool_key]) is not bool:
             raise FlexCiliumError(f"capability-must-be-bool:{bool_key}")
 
+    profile = caps.get("profile", "")
+    if not isinstance(profile, str) or profile not in ("", "native-single-start"):
+        raise FlexCiliumError("unsupported-registration-profile")
+
     if sandbox_type == "container":
-        if caps.get("profile") != "native-single-start":
+        if profile != "native-single-start":
             raise FlexCiliumError("container-requires-native-single-start-profile")
         if caps.get("perContainerResourceLimits") is not True:
             raise FlexCiliumError("container-requires-perContainerResourceLimits")
-    if caps.get("profile") == "native-single-start":
+    elif profile == "native-single-start":
+        if sandbox_type != "kata":
+            raise FlexCiliumError("native-single-start-requires-kata-or-container")
+        if caps.get("perContainerResourceLimits") is True or caps.get("requirePerContainerResourceLimits") is True:
+            raise FlexCiliumError("native-kata-forbids-perContainerResourceLimits")
+
+    if profile == "native-single-start":
         if caps.get("hostResourceLimits") is not True:
             raise FlexCiliumError("native-single-start-requires-hostResourceLimits")
-        if caps.get("enforcementObservation") is not False or caps.get("restrictiveFailure") is not False:
+        if caps.get("enforcementObservation") is True or caps.get("restrictiveFailure") is True:
             raise FlexCiliumError("native-single-start-forbids-enforcementObservation-and-restrictiveFailure")
+    else:
+        if caps.get("skillsStorage") is False:
+            raise FlexCiliumError("qualified-profile-forbids-skillsStorage-false")
 
     if caps.get("requirePerContainerResourceLimits") is True and caps.get("perContainerResourceLimits") is not True:
         raise FlexCiliumError("requirePerContainerResourceLimits-needs-perContainerResourceLimits")
@@ -7436,10 +7673,14 @@ def _validate_registration_and_platform(
         raise FlexCiliumError("registration-revision-required")
 
     home_modes = caps.get("homeAccessModes")
-    if not isinstance(home_modes, list) or len(home_modes) == 0:
-        raise FlexCiliumError("registration-homeAccessModes-required")
-    if len(set(home_modes)) != len(home_modes) or not set(home_modes).issubset({"ReadWriteOncePod", "ReadWriteOnce"}):
-        raise FlexCiliumError("invalid-registration-homeAccessModes")
+    if profile == "native-single-start":
+        if not isinstance(home_modes, list) or len(home_modes) == 0:
+            raise FlexCiliumError("registration-homeAccessModes-required")
+        if len(set(home_modes)) != len(home_modes) or not set(home_modes).issubset({"ReadWriteOncePod", "ReadWriteOnce"}):
+            raise FlexCiliumError("invalid-registration-homeAccessModes")
+    elif home_modes is not None:
+        if not isinstance(home_modes, list) or not set(home_modes).issubset({"ReadWriteOncePod", "ReadWriteOnce"}):
+            raise FlexCiliumError("invalid-registration-homeAccessModes")
 
     ip_families = caps.get("ipFamilies")
     if not isinstance(ip_families, list) or len(ip_families) == 0 or not set(ip_families).issubset({"IPv4", "IPv6"}):
@@ -7453,24 +7694,29 @@ def _validate_registration_and_platform(
     ):
         raise FlexCiliumError("registration-protocols-must-include-TCP-and-UDP")
 
-    for mandatory_net in ("guestExternalNetwork", "denyPrecedence", "nodeTraffic", "dnsIPRestrictions"):
-        if caps.get(mandatory_net) is not True:
-            raise FlexCiliumError(f"mandatory-capability-missing:{mandatory_net}")
+    if profile == "native-single-start":
+        for mandatory_net in ("guestExternalNetwork", "denyPrecedence", "nodeTraffic", "dnsIPRestrictions"):
+            if caps.get(mandatory_net) is not True:
+                raise FlexCiliumError(f"mandatory-capability-missing:{mandatory_net}")
 
     if not isinstance(platform, dict) or not set(platform).issubset(ALLOWED_PLATFORM_KEYS):
         raise FlexCiliumError("unknown-or-invalid-platform-fields")
     adapter = platform.get("adapter")
     if not isinstance(adapter, dict) or set(adapter) != {"name", "revision", "qualified", "available"}:
         raise FlexCiliumError("invalid-platform-adapter")
-    if caps.get("profile") == "native-single-start":
-        if (
-            adapter.get("name") != "cilium"
-            or adapter.get("qualified") is not False
-            or adapter.get("available") is not True
-            or not trimmed_nonempty(adapter.get("revision"), 128)
-        ):
+    if type(adapter.get("qualified")) is not bool or type(adapter.get("available")) is not bool:
+        raise FlexCiliumError("invalid-platform-adapter")
+    if not trimmed_nonempty(adapter.get("revision"), 128):
+        raise FlexCiliumError("platform-adapter-revision-required")
+    if profile == "native-single-start":
+        if adapter.get("name") != "cilium" or adapter.get("qualified") is not False:
             raise FlexCiliumError("native-single-start-requires-cilium-unqualified-available-adapter")
-    _validate_topology(platform.get("topology"))
+    else:
+        if adapter.get("name") != "azure-cni-overlay-cilium" or adapter.get("qualified") is not True:
+            raise FlexCiliumError("qualified-profile-requires-azure-cni-overlay-cilium-qualified-adapter")
+    if adapter.get("available") is not True:
+        raise FlexCiliumError("platform-adapter-must-be-available")
+    _validate_topology(platform.get("topology"), allow_pod_selectors=(profile == "native-single-start"))
     if caps.get("authenticatedIngress") is True:
         ingress_dests = (platform.get("topology") or {}).get("ingress")
         has_usable_ingress = (
@@ -7487,14 +7733,14 @@ def _validate_registration_and_platform(
             raise FlexCiliumError("authenticated-ingress-requires-registered-ingress-destination")
 
     if caps.get("blockedFQDNs") is True:
-        if "egressSNI" not in platform:
+        if profile != "native-single-start" or "egressSNI" not in platform:
             raise FlexCiliumError("blockedFQDNs-requires-egressSNI-registration")
         _validate_egress_sni(platform["egressSNI"])
     elif "egressSNI" in platform:
         raise FlexCiliumError("egressSNI-requires-blockedFQDNs-true")
 
     if caps.get("mutualTLS") is True:
-        if "ingressMTLS" not in platform:
+        if profile != "native-single-start" or "ingressMTLS" not in platform:
             raise FlexCiliumError("mutualTLS-requires-ingressMTLS-registration")
         _validate_ingress_mtls(platform["ingressMTLS"])
     elif "ingressMTLS" in platform:
@@ -7956,7 +8202,7 @@ def generate_registration_draft(
                 f"live-cluster-dns-backend-ports-non-53:udp={live_udp},tcp={live_tcp}:fresh-evidence-required"
             )
 
-    def _verify_topology_dns_coverage(scope_label, topology_obj):
+    def _verify_topology_dns_coverage(scope_label, topology_obj, *, require_selector=True):
         if not isinstance(topology_obj, dict):
             return
         dns_peers = topology_obj.get("dns")
@@ -7965,7 +8211,13 @@ def generate_registration_draft(
         for peer in dns_peers:
             if not isinstance(peer, dict):
                 raise FlexCiliumError("invalid-topology-peer")
-            if _canonical_dns_peer(peer) != verified_dns_canonical:
+            cand = _canonical_dns_peer(peer)
+            matched_peer = (
+                cand == verified_dns_canonical
+                if require_selector
+                else (cand[:4] == verified_dns_canonical[:4] and cand[4] == ())
+            )
+            if not matched_peer:
                 peer_name = str(peer.get("name") or "<unnamed>")
                 raise FlexCiliumError(f"unverified-topology-dns-peer:{scope_label}:{peer_name}")
         if len(dns_peers) != 1:
@@ -7998,7 +8250,13 @@ def generate_registration_draft(
         raise FlexCiliumError("invalid-base-registrations-or-platforms")
     for plat_kind, plat_obj in sorted(base_platforms.items()):
         if isinstance(plat_obj, dict) and isinstance(plat_obj.get("topology"), dict):
-            _verify_topology_dns_coverage(f"platform:{plat_kind}", plat_obj.get("topology"))
+            reg_obj = base_registrations.get(plat_kind)
+            reg_caps = reg_obj.get("Capabilities") if isinstance(reg_obj, dict) and isinstance(reg_obj.get("Capabilities"), dict) else {}
+            _verify_topology_dns_coverage(
+                f"platform:{plat_kind}",
+                plat_obj.get("topology"),
+                require_selector=(reg_caps.get("profile", "") == "native-single-start"),
+            )
 
     referenced_rcs = set()
     referenced_scs = set()
