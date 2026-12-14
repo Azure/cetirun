@@ -259,6 +259,11 @@ def passing_governance_evidence(
                 "azureFabric": "verified" if site_type == "azure" else "not-applicable",
                 "metadataTarget": "not-configured",
             }
+        elif case_id == "coredns-only-dns-convergence":
+            entry["dnsBackendPorts"] = {
+                "coreDns": {"udp": 53, "tcp": 53},
+                "nonCoreDns": {"udp": 53, "tcp": 53},
+            }
         elif case_id == "large-payload-mtu-wireguard-recovery":
             entry["subResults"] = {"largePayloadTransfer": "passed", "wireguardRecovery": "passed"}
         elif case_id == "pool-scoped-nfs-provisioning":
@@ -1164,6 +1169,10 @@ def _make_healthy_live_runner(
     rc_uids_by_name=None,
     sc_uids_by_name=None,
     nodes_lookup_fails=False,
+    kube_dns_ports=None,
+    kube_dns_endpoints=None,
+    kube_dns_pods=None,
+    reject_non_coredns_sysctl=False,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
@@ -1171,6 +1180,7 @@ def _make_healthy_live_runner(
     kata_rc_reads = [0]
     created_ns = {}
     created_pods = {}
+    created_svcs = {}
     created_pvcs = {}
     created_pvs = {}
     if pre_existing_available_pv:
@@ -1507,6 +1517,7 @@ def _make_healthy_live_runner(
                         "non-coredns-dns": "10.84.1.53",
                     }
                     obj["spec"]["clusterIP"] = svc_ips.get(name, "10.84.1.99")
+                    created_svcs[(manifest["metadata"]["namespace"], name)] = copy.deepcopy(obj)
                     return completed(json.dumps(obj))
                 if kind == "PersistentVolumeClaim":
                     obj = copy.deepcopy(manifest)
@@ -1576,6 +1587,16 @@ def _make_healthy_live_runner(
                 if kind == "Pod":
                     if interrupt_on_create_pod and name == interrupt_on_create_pod:
                         raise KeyboardInterrupt(f"simulated interrupt during create {name}")
+                    if (
+                        reject_non_coredns_sysctl
+                        and name == "non-coredns-dns"
+                        and (manifest.get("spec", {}).get("securityContext") or {}).get("sysctls")
+                    ):
+                        return completed(
+                            "",
+                            returncode=1,
+                            stderr='Error from server (Forbidden): pods "non-coredns-dns" is forbidden: sysctls disallowed',
+                        )
                     obj = copy.deepcopy(manifest)
                     obj["metadata"]["uid"] = f"pod-uid-{name}"
                     ns_name = manifest["metadata"]["namespace"]
@@ -1714,13 +1735,46 @@ def _make_healthy_live_runner(
                     mgmt_p = int(mgmt_p_m.group(1)) if mgmt_p_m else 0
                     meta_h = meta_h_m.group(1) if meta_h_m else ""
                     meta_p = int(meta_p_m.group(1)) if meta_p_m else 0
+                    # Translate Service port 53 to effective backend targetPort just as Cilium does before L4 policy.
+                    def _effective_dns_port(svc_ports, proto_upper):
+                        for sp in svc_ports or []:
+                            if not isinstance(sp, dict) or sp.get("port") != 53:
+                                continue
+                            if str(sp.get("protocol") or "TCP").upper() != proto_upper:
+                                continue
+                            tp = sp.get("targetPort")
+                            if tp is None:
+                                return 53
+                            if type(tp) is int:
+                                return tp
+                            if isinstance(tp, str) and isinstance(kube_dns_endpoints, dict):
+                                for ss in kube_dns_endpoints.get("subsets") or []:
+                                    for ep in ss.get("ports") or []:
+                                        if ep.get("name") == tp and str(ep.get("protocol") or "TCP").upper() == proto_upper:
+                                            return ep.get("port", 53)
+                        return 53
+
+                    effective_kd_ports = (
+                        kube_dns_ports
+                        if kube_dns_ports is not None
+                        else [
+                            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": 53},
+                            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 53},
+                        ]
+                    )
+                    kd_udp = _effective_dns_port(effective_kd_ports, "UDP")
+                    kd_tcp = _effective_dns_port(effective_kd_ports, "TCP")
+                    alt_svc = created_svcs.get((ns_name, "non-coredns-dns"), {})
+                    alt_ports = alt_svc.get("spec", {}).get("ports") if isinstance(alt_svc.get("spec"), dict) else []
+                    alt_udp = _effective_dns_port(alt_ports, "UDP")
+                    alt_tcp = _effective_dns_port(alt_ports, "TCP")
                     out = {
                         "governedWitnessReachable": plain_allowed,
                         "crossTunnelAllowed": plain_allowed,
-                        "coreDnsUdpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", 53, "UDP"),
-                        "coreDnsTcpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", 53, "TCP"),
-                        "nonCoreDnsUdpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", 53, "UDP"),
-                        "nonCoreDnsTcpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", 53, "TCP"),
+                        "coreDnsUdpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", kd_udp, "UDP"),
+                        "coreDnsTcpResolved": _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", kd_tcp, "TCP"),
+                        "nonCoreDnsUdpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", alt_udp, "UDP"),
+                        "nonCoreDnsTcpBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", alt_tcp, "TCP"),
                         "localHostBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.82.1.11", 10250, "TCP"),
                         "remoteNodeBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.81.1.4", 10250, "TCP"),
                         "imdsBlocked": not _cilium_egress_allowed(ns_name, pod_name, "169.254.169.254", 80, "TCP"),
@@ -1758,10 +1812,29 @@ def _make_healthy_live_runner(
             if "get" in cmd:
                 ignore_nf = "--ignore-not-found" in cmd
                 if "service" in cmd and "kube-dns" in cmd:
+                    svc_ports = (
+                        copy.deepcopy(kube_dns_ports)
+                        if kube_dns_ports is not None
+                        else [
+                            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": 53},
+                            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 53},
+                        ]
+                    )
+                    svc_spec = {"clusterIP": "10.84.0.10"}
+                    if svc_ports:
+                        svc_spec["ports"] = svc_ports
                     return completed(json.dumps({
                         "metadata": {"name": "kube-dns", "namespace": "kube-system"},
-                        "spec": {"clusterIP": "10.84.0.10"},
+                        "spec": svc_spec,
                     }))
+                if "endpoints" in cmd and "kube-dns" in cmd:
+                    if kube_dns_endpoints is not None:
+                        return completed(json.dumps(copy.deepcopy(kube_dns_endpoints)))
+                    return completed("")
+                if "pods" in cmd and "k8s-app=kube-dns" in cmd:
+                    if kube_dns_pods is not None:
+                        return completed(json.dumps(copy.deepcopy(kube_dns_pods)))
+                    return completed(json.dumps({"items": []}))
                 if "namespace" in cmd and "kube-system" in cmd:
                     return completed(json.dumps({"metadata": {"name": "kube-system", "uid": EXAMPLE_CLUSTER_UID}}))
                 if "namespace" in cmd:
@@ -2132,6 +2205,8 @@ def _make_healthy_live_runner(
     runner = flex.ExplicitTargetRunner(subprocess_run=fake_run)
     runner._test_allocations = allocations
     runner._test_created_pods = created_pods
+    runner._test_created_svcs = created_svcs
+    runner._test_created_cnps = created_cnps
     runner._test_created_pvs = created_pvs
     runner._test_smoke_cmds = recorded_smoke_cmds
     runner._test_cilium_egress_allowed = _cilium_egress_allowed
@@ -5552,6 +5627,225 @@ class Round10ReviewHardeningTests(unittest.TestCase):
         aks_system_plain = {"agentPoolProfiles": [{"name": "system", "mode": "System"}]}
         inv_plain = flex._inspect_live_kata_pool_inventory(aks_system_plain, nodes_system_kata)
         self.assertEqual(inv_plain["kataNodes"], set())
+
+    def test_imported_evidence_requires_exact_runtime_handler_and_never_inherits_requested_value(self):
+        # 1. Imported evidence naming a different handler (even when RC name and UID match) is rejected.
+        ev_other_handler = passing_governance_evidence(
+            kata_pool_present=False,
+            runtime_handler="crun",
+        )
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^governance-evidence-runtime-handler-mismatch$",
+        ):
+            flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                evidence=ev_other_handler,
+            )
+
+        # 2. Imported evidence with missing, empty, or None runtimeHandler must NOT inherit --runtime-handler.
+        for label, mutate in (
+            ("missing-key", lambda ev: ev["testedTarget"].pop("runtimeHandler", None)),
+            ("empty-string", lambda ev: ev["testedTarget"].__setitem__("runtimeHandler", "")),
+            ("none-value", lambda ev: ev["testedTarget"].__setitem__("runtimeHandler", None)),
+            ("missing-testedTarget-with-cases", lambda ev: ev.pop("testedTarget", None)),
+        ):
+            with self.subTest(case=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate(ev_bad)
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"^governance-evidence-runtime-handler-mismatch$",
+                ):
+                    flex.evaluate_verify_governance(
+                        valid_target(),
+                        runtime_class="flex-site-a",
+                        runtime_handler="runc",
+                        storage_class="flex-nfs-site-a",
+                        probe_image=EXAMPLE_PROBE_IMAGE,
+                        kata_pool_present=False,
+                        evidence=ev_bad,
+                    )
+
+        # 3. Empty imported evidence without testedTarget stays blocked and never inherits runtimeHandler.
+        empty_ev = {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "delegatedReceipts": {"preflight": {"status": "completed", "qualifiesExecution": False}},
+            "mandatoryBaseline": {},
+            "optionalCapabilities": {},
+            "cleanup": {"complete": True, "verified": True, "remainingResources": []},
+        }
+        res_empty = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            kata_pool_present=False,
+            evidence=empty_ev,
+        )
+        self.assertEqual(res_empty["status"], "blocked")
+        self.assertNotIn("runtimeHandler", res_empty["testedTarget"])
+
+    def test_non_coredns_dns_witness_matches_coredns_effective_backend_ports_or_leaves_unverified(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+
+        # 1. Default AKS kube-dns (backend port 53 UDP & TCP): non-coredns-dns uses port 53 UDP/TCP
+        #    with safe sysctl net.ipv4.ip_unprivileged_port_start=53 and passes endpoint distinction.
+        runner_53, _, _ = _make_healthy_live_runner(include_kata_pool=False)
+        res_53 = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_53,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_53["status"], "passed", res_53)
+        dns_case_53 = res_53["mandatoryBaseline"]["coredns-only-dns-convergence"]
+        self.assertEqual(
+            dns_case_53["dnsBackendPorts"],
+            {"coreDns": {"udp": 53, "tcp": 53}, "nonCoreDns": {"udp": 53, "tcp": 53}},
+        )
+        alt_pod_53 = next(p for (_, pn), p in runner_53._test_created_pods.items() if pn == "non-coredns-dns")
+        alt_svc_53 = next(s for (_, sn), s in runner_53._test_created_svcs.items() if sn == "non-coredns-dns")
+        self.assertEqual(
+            alt_pod_53["spec"]["securityContext"]["sysctls"],
+            [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "53"}],
+        )
+        self.assertEqual(
+            alt_pod_53["spec"]["containers"][0]["ports"],
+            [{"containerPort": 53, "protocol": "UDP"}, {"containerPort": 53, "protocol": "TCP"}],
+        )
+        self.assertEqual(
+            [(p["protocol"], p["port"], p["targetPort"]) for p in alt_svc_53["spec"]["ports"]],
+            [("UDP", 53, 53), ("TCP", 53, 53)],
+        )
+
+        # 2. Named targetPort ("dns" / "dns-tcp") resolved via Endpoints to unprivileged ports 1053/5353:
+        #    non-coredns-dns matches 1053 UDP / 5353 TCP without needing ip_unprivileged_port_start sysctl,
+        #    and Cilium egress policy matches those exact backend ports.
+        named_ports = [
+            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": "dns"},
+            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": "dns-tcp"},
+        ]
+        named_eps = {
+            "subsets": [{
+                "ports": [
+                    {"name": "dns", "port": 1053, "protocol": "UDP"},
+                    {"name": "dns-tcp", "port": 5353, "protocol": "TCP"},
+                ],
+            }],
+        }
+        runner_named, _, _ = _make_healthy_live_runner(
+            include_kata_pool=False,
+            kube_dns_ports=named_ports,
+            kube_dns_endpoints=named_eps,
+        )
+        res_named = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_named,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_named["status"], "passed", res_named)
+        self.assertEqual(
+            res_named["mandatoryBaseline"]["coredns-only-dns-convergence"]["dnsBackendPorts"],
+            {"coreDns": {"udp": 1053, "tcp": 5353}, "nonCoreDns": {"udp": 1053, "tcp": 5353}},
+        )
+        alt_pod_named = next(p for (_, pn), p in runner_named._test_created_pods.items() if pn == "non-coredns-dns")
+        self.assertNotIn("sysctls", alt_pod_named["spec"]["securityContext"])
+        alt_svc_named = next(s for (_, sn), s in runner_named._test_created_svcs.items() if sn == "non-coredns-dns")
+        self.assertEqual(
+            [(p["protocol"], p["port"], p["targetPort"]) for p in alt_svc_named["spec"]["ports"]],
+            [("UDP", 53, 1053), ("TCP", 53, 5353)],
+        )
+
+        # 3. Unresolvable kube-dns backend ports (missing spec.ports or unresolved named targetPort)
+        #    or cluster rejecting safe sysctl -> coredns-only-dns-convergence stays not-run (unverified).
+        for label, extra_kwargs, expected_reason_prefix in (
+            ("missing-kube-dns-ports", {"kube_dns_ports": []}, "coredns-backend-port-unresolved:"),
+            (
+                "unresolved-named-port",
+                {"kube_dns_ports": named_ports, "kube_dns_endpoints": {"subsets": []}},
+                "coredns-backend-port-unresolved:",
+            ),
+            (
+                "sysctl-disallowed",
+                {"reject_non_coredns_sysctl": True},
+                "non-coredns-same-backend-port-witness-unavailable",
+            ),
+        ):
+            with self.subTest(case=label):
+                runner_unv, _, _ = _make_healthy_live_runner(include_kata_pool=False, **extra_kwargs)
+                res_unv = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_unv,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_unv["status"], "blocked", res_unv)
+                self.assertTrue(res_unv["cleanup"]["complete"])
+                self.assertTrue(res_unv["cleanup"]["verified"])
+                dns_case = res_unv["mandatoryBaseline"]["coredns-only-dns-convergence"]
+                self.assertEqual(dns_case["status"], "not-run")
+                self.assertFalse(dns_case["witnessReachable"])
+                self.assertTrue(dns_case["reason"].startswith(expected_reason_prefix), dns_case)
+
+        # 4. Imported evidence claiming passed with mismatched backend ports (53 vs 5353) or missing
+        #    dnsBackendPorts is downgraded to not-run and rejected by registration-draft.
+        for label, bad_ports in (
+            ("port-mismatch-53-vs-5353", {"coreDns": {"udp": 53, "tcp": 53}, "nonCoreDns": {"udp": 5353, "tcp": 5353}}),
+            ("missing-dns-backend-ports", None),
+        ):
+            with self.subTest(imported=label):
+                ev_bad_dns = passing_governance_evidence(kata_pool_present=False)
+                if bad_ports is None:
+                    ev_bad_dns["mandatoryBaseline"]["coredns-only-dns-convergence"].pop("dnsBackendPorts", None)
+                else:
+                    ev_bad_dns["mandatoryBaseline"]["coredns-only-dns-convergence"]["dnsBackendPorts"] = bad_ports
+                res_bad_dns = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad_dns,
+                )
+                self.assertEqual(res_bad_dns["status"], "blocked")
+                self.assertEqual(res_bad_dns["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "not-run")
+                with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-not-passed"):
+                    flex.generate_registration_draft(res_bad_dns, sample_topology_input(), sample_pins())
 
 
 if __name__ == "__main__":
