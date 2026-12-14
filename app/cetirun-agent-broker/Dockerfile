@@ -9,7 +9,7 @@ COPY app/cetirun-agent-broker/ ./app/cetirun-agent-broker/
 WORKDIR /src/app/cetirun-agent-broker
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /agent-broker .
 
-FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:84b96d08965f8a5ecd638076e9dc2e3e11ba306b980a6ab8882dd8110b08170a
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0@sha256:785a3d183fc52f45827cd2fcccdb629362a3df9126f45db637942e59130fef7b
 COPY --from=builder /agent-broker /agent-broker
 USER 65532:65532
 EXPOSE 8080
