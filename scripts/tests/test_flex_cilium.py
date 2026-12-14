@@ -334,6 +334,39 @@ def passing_governance_evidence(
                 "readyProxyPods": ["cetirun/copilot-proxy-0"],
                 "aksNodes": ["aks-system-0"],
             }
+        elif case_id == "sidecar-strict-mtls-clusterip":
+            entry["mtlsObservations"] = {
+                "istioRevision": "asm-1-31",
+                "peerAuthenticationStrict": True,
+                "aksSidecarReady": True,
+                "flexSidecarReady": True,
+                "plaintextSidecarAbsent": True,
+                "serviceClusterIP": "10.84.1.10",
+                "meshControl": {
+                    "transportReachable": True,
+                    "httpResponded": True,
+                    "status": 200,
+                    "outcome": "http-response",
+                },
+                "plaintextControl": {
+                    "dnsResolved": True,
+                    "resolvedIP": "10.84.1.10",
+                    "transportConnected": True,
+                    "httpResponded": False,
+                    "meshRejected": True,
+                    "outcome": "connection-reset-after-plaintext",
+                },
+            }
+        elif case_id == "adx-mon-flex-mounts":
+            entry["collectorMounts"] = {
+                "flex-site-a-01": {
+                    "pod": "cetirun-observability/cetirun-adx-mon-collector-flex-0",
+                    "container": "collector",
+                    "volumeName": "log",
+                    "hostPath": "/var/log",
+                    "mountPath": "/var/log",
+                },
+            }
         elif case_id == "kata-pod-connectivity":
             entry["subResults"] = {"flexToKata": "passed", "kataDns": "passed", "kataService": "passed"}
             entry["comparisonRuntimeClass"] = {
@@ -1239,6 +1272,7 @@ def _make_healthy_live_runner(
     kube_dns_pods=None,
     reject_non_coredns_sysctl=False,
     copilot_proxy_pods=None,
+    collector_pods=None,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
@@ -1762,8 +1796,32 @@ def _make_healthy_live_runner(
                             else {"transportReachable": False, "httpResponded": False, "outcome": "timeout"}
                         )
 
+                    strict_ip_m = re.search(r"strict_svc_ip='([^']*)'", script_src)
+                    strict_ip = strict_ip_m.group(1) if strict_ip_m and strict_ip_m.group(1) else "10.84.1.10"
+                    mtls_rej_ok = bool(plaintext_rejected and is_strict)
+                    plaintext_mtls_obs = (
+                        {
+                            "dnsResolved": True,
+                            "resolvedIP": strict_ip,
+                            "transportConnected": True,
+                            "httpResponded": False,
+                            "meshRejected": True,
+                            "outcome": "connection-reset-after-plaintext",
+                        }
+                        if mtls_rej_ok
+                        else {
+                            "dnsResolved": True,
+                            "resolvedIP": strict_ip,
+                            "transportConnected": True,
+                            "httpResponded": True,
+                            "meshRejected": False,
+                            "status": 200,
+                            "outcome": "http-response",
+                        }
+                    )
                     out = {
-                        "plaintextRejected": bool(plaintext_rejected and is_strict),
+                        "plaintextMtls": plaintext_mtls_obs,
+                        "plaintextRejected": mtls_rej_ok,
                         "crossTunnelDenied": _fake_http(not denied_ok),
                         "crossTunnelDeniedBlocked": denied_ok,
                         "nonCoreDnsUdp": {"transportReachable": True, "validAnswer": True, "outcome": "valid-answer"},
@@ -2032,6 +2090,12 @@ def _make_healthy_live_runner(
                     return completed(json.dumps(out))
                 out = {
                     "nfsMountRW": True,
+                    "serviceClusterIP": {
+                        "transportReachable": True,
+                        "httpResponded": True,
+                        "status": 200,
+                        "outcome": "http-response",
+                    },
                     "serviceClusterIPReachable": True,
                     "largePayloadOK": True,
                     "kataReachable": True,
@@ -2377,19 +2441,32 @@ def _make_healthy_live_runner(
                 if "pods" in cmd and "-l" in cmd:
                     selector = cmd[cmd.index("-l") + 1]
                     if selector == "app.kubernetes.io/name=cetirun-adx-mon-collector" and collector_label == "cetirun-adx-mon-collector":
-                        return completed(json.dumps({
-                            "items": [{
+                        c_items = (
+                            copy.deepcopy(collector_pods)
+                            if collector_pods is not None
+                            else [{
                                 "metadata": {
                                     "name": "cetirun-adx-mon-collector-flex-0",
+                                    "namespace": "cetirun-observability",
                                     "labels": {"app.kubernetes.io/name": "cetirun-adx-mon-collector"},
                                 },
                                 "spec": {
                                     "nodeName": "flex-site-a-01",
-                                    "volumes": [{"name": "varlog", "hostPath": {"path": "/var/log"}}],
+                                    "containers": [{
+                                        "name": "collector",
+                                        "image": "mcr.microsoft.com/azuredataexplorer/adx-mon/collector:example",
+                                        "volumeMounts": [{"name": "log", "mountPath": "/var/log", "readOnly": True}],
+                                    }],
+                                    "volumes": [{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
                                 },
-                                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
-                            }],
-                        }))
+                                "status": {
+                                    "phase": "Running",
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "collector", "ready": True}],
+                                },
+                            }]
+                        )
+                        return completed(json.dumps({"items": c_items}))
                     return completed(json.dumps({"items": []}))
                 if "pvc" in cmd:
                     if pvc_lookup_fails:
@@ -6981,6 +7058,607 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             code_ok, out_ok = invoke_cli(cli_argv, runner=runner_match)
             self.assertEqual(code_ok, 0, out_ok)
             self.assertEqual(out_ok["version"], "v2")
+
+    def test_live_registration_draft_resolves_dns_backend_ports_including_named_target_ports(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+        runner_init, _, _ = _make_healthy_live_runner(include_kata_pool=False)
+        verified_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_init,
+            poll_interval=0.0,
+        )
+        self.assertEqual(verified_report["status"], "passed", verified_report)
+
+        named_ports = [
+            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": "coredns-udp"},
+            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": "coredns-tcp"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rep_path = Path(tmpdir) / "report.json"
+            topo_path = Path(tmpdir) / "topo.json"
+            rep_path.write_text(json.dumps(verified_report), encoding="utf-8")
+            topo_path.write_text(json.dumps(sample_topology_input()), encoding="utf-8")
+            cli_argv = [
+                "registration-draft",
+                "--report", str(rep_path),
+                "--topology-file", str(topo_path),
+                "--subscription", EXAMPLE_SUBSCRIPTION,
+                "--cluster-id", EXAMPLE_CLUSTER_ID,
+                "--kubeconfig", EXAMPLE_KUBECONFIG,
+                "--context", EXAMPLE_CONTEXT,
+                "--cluster-uid", EXAMPLE_CLUSTER_UID,
+            ]
+
+            # 1. Same UID, ClusterIP, and selector, but backend port rolled out off 53 (integer or named) -> rejected!
+            for label, extra_kw, expected_err_re in (
+                (
+                    "integer-udp-1053",
+                    {
+                        "kube_dns_ports": [
+                            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": 1053},
+                            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 53},
+                        ],
+                    },
+                    r"live-cluster-dns-backend-ports-non-53:udp=1053,tcp=53:fresh-evidence-required",
+                ),
+                (
+                    "integer-tcp-5353",
+                    {
+                        "kube_dns_ports": [
+                            {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": 53},
+                            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 5353},
+                        ],
+                    },
+                    r"live-cluster-dns-backend-ports-non-53:udp=53,tcp=5353:fresh-evidence-required",
+                ),
+                (
+                    "named-targetport-endpoints-rolled-to-5353",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {
+                            "subsets": [{
+                                "addresses": [{"ip": "10.83.0.5"}],
+                                "ports": [
+                                    {"name": "dns", "port": 53, "protocol": "UDP"},
+                                    {"name": "dns-tcp", "port": 5353, "protocol": "TCP"},
+                                ],
+                            }],
+                        },
+                    },
+                    r"live-cluster-dns-backend-ports-non-53:udp=53,tcp=5353:fresh-evidence-required",
+                ),
+                (
+                    "named-targetport-pod-fallback-rolled-to-1053",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {
+                            "items": [{
+                                "metadata": {"name": "coredns-0", "uid": "cdns-0", "labels": {"k8s-app": "kube-dns"}},
+                                "spec": {
+                                    "containers": [{
+                                        "name": "coredns",
+                                        "ports": [
+                                            {"name": "coredns-udp", "containerPort": 1053, "protocol": "UDP"},
+                                            {"name": "coredns-tcp", "containerPort": 53, "protocol": "TCP"},
+                                        ],
+                                    }],
+                                },
+                                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+                            }],
+                        },
+                    },
+                    r"live-cluster-dns-backend-ports-non-53:udp=1053,tcp=53:fresh-evidence-required",
+                ),
+                (
+                    "named-targetport-unresolved",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {"items": []},
+                    },
+                    r"live-cluster-dns-backend-ports-unresolved:coredns-named-target-port-unresolved:",
+                ),
+                (
+                    "missing-service-port-53",
+                    {"kube_dns_ports": []},
+                    r"live-cluster-dns-backend-ports-unresolved:coredns-service-port-53-missing",
+                ),
+            ):
+                with self.subTest(handoff_dns_drift=label):
+                    runner_bad, _, _ = _make_healthy_live_runner(include_kata_pool=False, **extra_kw)
+                    code, out = invoke_cli(cli_argv, runner=runner_bad)
+                    self.assertEqual(code, 1, out)
+                    self.assertRegex(out["error"], expected_err_re)
+
+            # 2. Named targetPorts resolving to 53 on BOTH UDP and TCP (via Endpoints or Ready Pod fallback) -> succeeds!
+            for label, extra_kw in (
+                (
+                    "named-endpoints-53",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {
+                            "subsets": [{
+                                "addresses": [{"ip": "10.83.0.5"}],
+                                "ports": [
+                                    {"name": "dns", "port": 53, "protocol": "UDP"},
+                                    {"name": "dns-tcp", "port": 53, "protocol": "TCP"},
+                                ],
+                            }],
+                        },
+                    },
+                ),
+                (
+                    "named-pod-fallback-53",
+                    {
+                        "kube_dns_ports": named_ports,
+                        "kube_dns_endpoints": {"subsets": []},
+                        "kube_dns_pods": {
+                            "items": [{
+                                "metadata": {"name": "coredns-0", "uid": "cdns-0", "labels": {"k8s-app": "kube-dns"}},
+                                "spec": {
+                                    "containers": [{
+                                        "name": "coredns",
+                                        "ports": [
+                                            {"name": "coredns-udp", "containerPort": 53, "protocol": "UDP"},
+                                            {"name": "coredns-tcp", "containerPort": 53, "protocol": "TCP"},
+                                        ],
+                                    }],
+                                },
+                                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+                            }],
+                        },
+                    },
+                ),
+            ):
+                with self.subTest(handoff_dns_ok=label):
+                    runner_ok, _, _ = _make_healthy_live_runner(include_kata_pool=False, **extra_kw)
+                    code, out = invoke_cli(cli_argv, runner=runner_ok)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(out["version"], "v2")
+
+    def test_strict_mtls_plaintext_probe_rejects_dns_failure_and_http_errors_across_live_import_and_draft(self):
+        import http.client as http_client_mod
+        import socket as sock_mod
+        import struct as struct_mod
+        import threading as threading_mod
+        import urllib.parse as urllib_parse_mod
+
+        # 1. Execute the REAL generated mtls_plaintext_probe against loopback sockets and DNS failure.
+        ns = {
+            "http": __import__("http.client"),
+            "socket": sock_mod,
+            "struct": struct_mod,
+            "urllib": __import__("urllib.parse"),
+        }
+        ns["http"].client = http_client_mod
+        ns["urllib"].parse = urllib_parse_mod
+        exec(flex._stage2_dns_query_helpers_src(), ns)
+        mtls_plaintext_probe = ns["mtls_plaintext_probe"]
+
+        # 1a. Unresolvable hostname -> dns-lookup-failed, NOT meshRejected.
+        dns_fail = mtls_plaintext_probe("nonexistent.invalid", 8080, "/health", timeout=1)
+        self.assertIs(dns_fail["dnsResolved"], False)
+        self.assertIs(dns_fail["transportConnected"], False)
+        self.assertIs(dns_fail["meshRejected"], False)
+        self.assertEqual(dns_fail["outcome"], "dns-lookup-failed")
+
+        # 1b. DNS resolves to a different IP than Service ClusterIP -> dns-ip-mismatch, NOT meshRejected.
+        ip_mismatch = mtls_plaintext_probe("127.0.0.1", 8080, "/health", timeout=1, expected_ip="10.84.1.10")
+        self.assertIs(ip_mismatch["dnsResolved"], True)
+        self.assertIs(ip_mismatch["transportConnected"], False)
+        self.assertIs(ip_mismatch["meshRejected"], False)
+        self.assertEqual(ip_mismatch["outcome"], "dns-ip-mismatch")
+
+        # 1c. Refused TCP port -> connection-refused, NOT meshRejected.
+        closed_sock = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+        closed_sock.close()
+        refused = mtls_plaintext_probe("127.0.0.1", closed_port, "/health", timeout=1, expected_ip="127.0.0.1")
+        self.assertIs(refused["dnsResolved"], True)
+        self.assertIs(refused["transportConnected"], False)
+        self.assertIs(refused["meshRejected"], False)
+        self.assertEqual(refused["outcome"], "connection-refused")
+
+        def _run_loopback_mtls_server(handler_fn, *, timeout=2):
+            srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(4)
+            stop_ev = threading_mod.Event()
+
+            def _worker():
+                conn, _ = srv.accept()
+                try:
+                    handler_fn(conn, stop_ev)
+                finally:
+                    conn.close()
+
+            t = threading_mod.Thread(target=_worker, daemon=True)
+            t.start()
+            try:
+                return mtls_plaintext_probe("127.0.0.1", port, "/health", timeout=timeout, expected_ip="127.0.0.1")
+            finally:
+                stop_ev.set()
+                t.join(timeout=2)
+                srv.close()
+
+        # 1d. Service returns HTTP 503 or 404 -> http-response, meshRejected=False!
+        for code in (503, 404, 200):
+            res_http = _run_loopback_mtls_server(
+                lambda c, _ev, sc=code: (c.recv(1024), c.sendall(f"HTTP/1.1 {sc} ERR\r\nContent-Length: 0\r\n\r\n".encode()))
+            )
+            self.assertIs(res_http["dnsResolved"], True)
+            self.assertIs(res_http["transportConnected"], True)
+            self.assertIs(res_http["httpResponded"], True)
+            self.assertIs(res_http["meshRejected"], False)
+            self.assertEqual(res_http["status"], code)
+            self.assertEqual(res_http["outcome"], "http-response")
+
+        # 1e. Server accepts TCP and stalls without responding -> response-timeout, meshRejected=False!
+        res_stall = _run_loopback_mtls_server(lambda c, ev: (c.recv(1024), ev.wait(timeout=2)), timeout=0.15)
+        self.assertIs(res_stall["transportConnected"], True)
+        self.assertIs(res_stall["httpResponded"], False)
+        self.assertIs(res_stall["meshRejected"], False)
+        self.assertEqual(res_stall["outcome"], "response-timeout")
+
+        # 1f. Sidecar reads plaintext and closes connection with zero bytes (Envoy STRICT filter-chain close) -> meshRejected=True!
+        res_close = _run_loopback_mtls_server(lambda c, _ev: c.recv(1024))
+        self.assertIs(res_close["dnsResolved"], True)
+        self.assertIs(res_close["transportConnected"], True)
+        self.assertIs(res_close["httpResponded"], False)
+        self.assertIs(res_close["meshRejected"], True)
+        self.assertEqual(res_close["outcome"], "closed-after-plaintext")
+
+        # 1g. Sidecar returns TLS fatal alert record (0x15 0x03 ...) -> meshRejected=True, outcome=tls-alert!
+        res_alert = _run_loopback_mtls_server(lambda c, _ev: (c.recv(1024), c.sendall(b"\x15\x03\x03\x00\x02\x02\x28")))
+        self.assertIs(res_alert["transportConnected"], True)
+        self.assertIs(res_alert["httpResponded"], False)
+        self.assertIs(res_alert["meshRejected"], True)
+        self.assertEqual(res_alert["outcome"], "tls-alert")
+
+        # 2. Live verify-governance keeps DNS failures, pre-connect errors, and HTTP error responses unverified (not-run),
+        #    while failing on HTTP 200.
+        recovery_ev, isolation_ev = self._live_supplements()
+        for label, plaintext_obs, expected_status, expected_reason in (
+            (
+                "dns-lookup-failed",
+                {"dnsResolved": False, "resolvedIP": "", "transportConnected": False, "httpResponded": False, "meshRejected": False, "outcome": "dns-lookup-failed"},
+                "not-run",
+                "strict-mtls-plaintext-dns-lookup-failed",
+            ),
+            (
+                "dns-ip-mismatch",
+                {"dnsResolved": True, "resolvedIP": "10.84.9.99", "transportConnected": False, "httpResponded": False, "meshRejected": False, "outcome": "dns-ip-mismatch"},
+                "not-run",
+                "strict-mtls-plaintext-dns-ip-mismatch",
+            ),
+            (
+                "connection-refused",
+                {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": False, "httpResponded": False, "meshRejected": False, "outcome": "connection-refused"},
+                "not-run",
+                "strict-mtls-plaintext-connect-unverified",
+            ),
+            (
+                "http-503-error",
+                {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": True, "meshRejected": False, "status": 503, "outcome": "http-response"},
+                "not-run",
+                "strict-mtls-plaintext-http-error-unverified",
+            ),
+            (
+                "http-404-error",
+                {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": True, "meshRejected": False, "status": 404, "outcome": "http-response"},
+                "not-run",
+                "strict-mtls-plaintext-http-error-unverified",
+            ),
+            (
+                "response-timeout",
+                {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": False, "meshRejected": False, "outcome": "response-timeout"},
+                "not-run",
+                "strict-mtls-plaintext-rejection-inconclusive",
+            ),
+            (
+                "http-200-leak",
+                {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": True, "meshRejected": False, "status": 200, "outcome": "http-response"},
+                "failed",
+                "strict-mtls-did-not-reject-plaintext",
+            ),
+        ):
+            with self.subTest(live_mtls=label):
+                runner_m, _, _ = _make_healthy_live_runner(
+                    include_kata_pool=False,
+                    control_overrides={"plaintextMtls": plaintext_obs},
+                )
+                res_m = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_m,
+                    poll_interval=0.0,
+                )
+                self.assertNotEqual(res_m["status"], "passed", res_m)
+                mtls_case = res_m["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]
+                self.assertEqual(mtls_case["status"], expected_status, mtls_case)
+                self.assertEqual(mtls_case["reason"], expected_reason, mtls_case)
+
+        # 3. Imported evidence & forged registration-draft reports require actual mesh rejection evidence.
+        base_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=passing_governance_evidence(kata_pool_present=False),
+        )
+        mtls_mutations = (
+            ("missing-mtls-observations", lambda c: c.pop("mtlsObservations", None), "not-run"),
+            (
+                "imported-dns-failure",
+                lambda c: c["mtlsObservations"].__setitem__(
+                    "plaintextControl",
+                    {"dnsResolved": False, "resolvedIP": "", "transportConnected": False, "httpResponded": False, "meshRejected": False, "outcome": "dns-lookup-failed"},
+                ),
+                "not-run",
+            ),
+            (
+                "imported-http-503",
+                lambda c: c["mtlsObservations"].__setitem__(
+                    "plaintextControl",
+                    {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": True, "meshRejected": False, "status": 503, "outcome": "http-response"},
+                ),
+                "not-run",
+            ),
+            (
+                "imported-http-200",
+                lambda c: c["mtlsObservations"].__setitem__(
+                    "plaintextControl",
+                    {"dnsResolved": True, "resolvedIP": "10.84.1.10", "transportConnected": True, "httpResponded": True, "meshRejected": False, "status": 200, "outcome": "http-response"},
+                ),
+                "failed",
+            ),
+            (
+                "imported-resolved-ip-mismatch",
+                lambda c: c["mtlsObservations"]["plaintextControl"].__setitem__("resolvedIP", "10.84.9.99"),
+                "not-run",
+            ),
+        )
+        for label, mutate_fn, expected_imp_status in mtls_mutations:
+            with self.subTest(imported_mtls=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate_fn(ev_bad["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"])
+                res_imp = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad,
+                )
+                self.assertEqual(res_imp["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["status"], expected_imp_status)
+                forged = copy.deepcopy(base_report)
+                mutate_fn(forged["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"])
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"mandatory-baseline-case-contradicts-results:sidecar-strict-mtls-clusterip:",
+                ):
+                    flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
+
+    def test_adx_mon_flex_mounts_matches_collector_container_volume_name_and_host_log_dir(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+
+        def _make_collector_pod(*, containers, volumes, container_statuses=None, ready="True"):
+            return {
+                "metadata": {
+                    "name": "cetirun-adx-mon-collector-flex-0",
+                    "namespace": "cetirun-observability",
+                    "labels": {"app.kubernetes.io/name": "cetirun-adx-mon-collector"},
+                },
+                "spec": {
+                    "nodeName": "flex-site-a-01",
+                    "containers": containers,
+                    "volumes": volumes,
+                },
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{"type": "Ready", "status": ready}],
+                    "containerStatuses": (
+                        container_statuses
+                        if container_statuses is not None
+                        else [{"name": "collector", "ready": True}]
+                    ),
+                },
+            }
+
+        bad_collector_specs = (
+            (
+                "declared-volume-unmounted",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": []}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
+                ),
+            ),
+            (
+                "mounted-only-in-non-collector-sidecar",
+                _make_collector_pod(
+                    containers=[
+                        {"name": "collector", "volumeMounts": []},
+                        {"name": "sidecar", "volumeMounts": [{"name": "log", "mountPath": "/var/log"}]},
+                    ],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
+                    container_statuses=[{"name": "collector", "ready": True}, {"name": "sidecar", "ready": True}],
+                ),
+            ),
+            (
+                "volume-name-mismatch-emptydir-mounted",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "scratch", "mountPath": "/var/log"}]}],
+                    volumes=[
+                        {"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}},
+                        {"name": "scratch", "emptyDir": {}},
+                    ],
+                ),
+            ),
+            (
+                "wrong-hostpath-prefix",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log-other", "type": "Directory"}}],
+                ),
+            ),
+            (
+                "wrong-hostpath-subdir",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log/audit", "type": "Directory"}}],
+                ),
+            ),
+            (
+                "wrong-container-mount-path",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/mnt/logs"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
+                ),
+            ),
+            (
+                "subpath-hides-pod-logs",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log", "subPath": "journal"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
+                ),
+            ),
+            (
+                "hostpath-file-type",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "File"}}],
+                ),
+            ),
+            (
+                "collector-container-not-ready",
+                _make_collector_pod(
+                    containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log"}]}],
+                    volumes=[{"name": "log", "hostPath": {"path": "/var/log", "type": "Directory"}}],
+                    container_statuses=[{"name": "collector", "ready": False}],
+                ),
+            ),
+        )
+        for label, bad_pod in bad_collector_specs:
+            with self.subTest(bad_collector=label):
+                runner_bad, _, _ = _make_healthy_live_runner(include_kata_pool=False, collector_pods=[bad_pod])
+                res_bad = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_bad,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_bad["status"], "failed", res_bad)
+                adx_case = res_bad["mandatoryBaseline"]["adx-mon-flex-mounts"]
+                self.assertEqual(adx_case["status"], "failed", adx_case)
+                self.assertIn("adx-mon-collector-missing-or-unready-on-flex:flex-site-a-01", adx_case["reason"])
+
+        # Valid collector Pod with trailing slash normalization passes and records collectorMounts.
+        valid_pod = _make_collector_pod(
+            containers=[{"name": "collector", "volumeMounts": [{"name": "log", "mountPath": "/var/log/", "readOnly": True}]}],
+            volumes=[{"name": "log", "hostPath": {"path": "/var/log/", "type": "Directory"}}],
+        )
+        runner_ok, _, _ = _make_healthy_live_runner(include_kata_pool=False, collector_pods=[valid_pod])
+        res_ok = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_ok,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_ok["status"], "passed", res_ok)
+        self.assertEqual(
+            res_ok["mandatoryBaseline"]["adx-mon-flex-mounts"]["collectorMounts"],
+            {
+                "flex-site-a-01": {
+                    "pod": "cetirun-observability/cetirun-adx-mon-collector-flex-0",
+                    "container": "collector",
+                    "volumeName": "log",
+                    "hostPath": "/var/log",
+                    "mountPath": "/var/log",
+                },
+            },
+        )
+
+        # Imported evidence & forged registration-draft reports reject missing or invalid collectorMounts.
+        base_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=passing_governance_evidence(kata_pool_present=False),
+        )
+        for label, mutate_fn in (
+            ("missing-collector-mounts", lambda c: c.pop("collectorMounts", None)),
+            ("wrong-container", lambda c: c["collectorMounts"]["flex-site-a-01"].__setitem__("container", "sidecar")),
+            ("wrong-hostpath", lambda c: c["collectorMounts"]["flex-site-a-01"].__setitem__("hostPath", "/var/log-other")),
+            ("wrong-mountpath", lambda c: c["collectorMounts"]["flex-site-a-01"].__setitem__("mountPath", "/mnt/log")),
+        ):
+            with self.subTest(imported_collector=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate_fn(ev_bad["mandatoryBaseline"]["adx-mon-flex-mounts"])
+                res_imp = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad,
+                )
+                self.assertEqual(res_imp["status"], "blocked")
+                self.assertEqual(res_imp["mandatoryBaseline"]["adx-mon-flex-mounts"]["status"], "not-run")
+                forged = copy.deepcopy(base_report)
+                mutate_fn(forged["mandatoryBaseline"]["adx-mon-flex-mounts"])
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"mandatory-baseline-case-contradicts-results:adx-mon-flex-mounts:",
+                ):
+                    flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import signal
 import subprocess
@@ -55,6 +56,13 @@ AKS_SYSTEM_NODE_SELECTOR = {
 }
 AKS_SYSTEM_TOLERATIONS = [{"key": "CriticalAddonsOnly", "operator": "Exists"}]
 HOME_POD_UID_GID = 1024
+ADX_MON_COLLECTOR_CONTAINER_NAME = "collector"
+ADX_MON_COLLECTOR_LOG_DIR = "/var/log"
+MTLS_PLAINTEXT_REJECTION_OUTCOMES = (
+    "connection-reset-after-plaintext",
+    "closed-after-plaintext",
+    "tls-alert",
+)
 SUPPORTED_NFS_SUBDIR_TOKENS = frozenset({
     "${pv.metadata.name}",
     "${pvc.metadata.namespace}",
@@ -2393,6 +2401,90 @@ def _is_flex_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     )
 
 
+def _inspect_collector_log_mount(pod):
+    """Verify a Ready cetirun-adx-mon-collector Pod mounts host /var/log in its collector container."""
+    if not isinstance(pod, dict):
+        return None
+    meta = pod.get("metadata", {}) if isinstance(pod.get("metadata"), dict) else {}
+    if meta.get("deletionTimestamp"):
+        return None
+    labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+    if labels.get("app.kubernetes.io/name") != "cetirun-adx-mon-collector":
+        return None
+    spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
+    status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
+    if status.get("phase") in ("Failed", "Succeeded"):
+        return None
+    conds = status.get("conditions", []) if isinstance(status.get("conditions"), list) else []
+    if not any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+        return None
+    c_statuses = status.get("containerStatuses", []) if isinstance(status.get("containerStatuses"), list) else []
+    if not any(
+        isinstance(cs, dict) and cs.get("name") == ADX_MON_COLLECTOR_CONTAINER_NAME and cs.get("ready") is True
+        for cs in c_statuses
+    ):
+        return None
+    containers = spec.get("containers", []) if isinstance(spec.get("containers"), list) else []
+    collector_cont = next(
+        (c for c in containers if isinstance(c, dict) and c.get("name") == ADX_MON_COLLECTOR_CONTAINER_NAME),
+        None,
+    )
+    if collector_cont is None:
+        return None
+
+    volumes = spec.get("volumes", []) if isinstance(spec.get("volumes"), list) else []
+    log_host_volumes = {}
+    for vol in volumes:
+        if not isinstance(vol, dict):
+            continue
+        vol_name = vol.get("name")
+        hp = vol.get("hostPath")
+        if not isinstance(vol_name, str) or not vol_name or not isinstance(hp, dict):
+            continue
+        hp_path = hp.get("path")
+        hp_type = hp.get("type", "")
+        if (
+            not isinstance(hp_path, str)
+            or not hp_path.startswith("/")
+            or posixpath.normpath(hp_path) != ADX_MON_COLLECTOR_LOG_DIR
+        ):
+            continue
+        if hp_type not in ("", "Directory", "DirectoryOrCreate"):
+            continue
+        log_host_volumes[vol_name] = posixpath.normpath(hp_path)
+
+    if not log_host_volumes:
+        return None
+
+    mounts = collector_cont.get("volumeMounts", []) if isinstance(collector_cont.get("volumeMounts"), list) else []
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        m_name = mount.get("name")
+        m_path = mount.get("mountPath")
+        if m_name not in log_host_volumes:
+            continue
+        if (
+            not isinstance(m_path, str)
+            or not m_path.startswith("/")
+            or posixpath.normpath(m_path) != ADX_MON_COLLECTOR_LOG_DIR
+        ):
+            continue
+        if mount.get("subPath") or mount.get("subPathExpr"):
+            continue
+        pname = meta.get("name", "<unnamed>")
+        pns = meta.get("namespace", "")
+        pod_id = f"{pns}/{pname}" if isinstance(pns, str) and pns else pname
+        return {
+            "pod": pod_id,
+            "container": ADX_MON_COLLECTOR_CONTAINER_NAME,
+            "volumeName": m_name,
+            "hostPath": log_host_volumes[m_name],
+            "mountPath": posixpath.normpath(m_path),
+        }
+    return None
+
+
 def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, nodes_doc=None):
     """Run read-only Stage 2 placement and ADX-Mon Flex mount baseline checks."""
     results = {}
@@ -2503,7 +2595,7 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
             },
         }
 
-    # adx-mon-flex-mounts
+    # adx-mon-flex-mounts: require Ready collector container mounting the matching /var/log hostPath volume.
     collector_pods_doc = (
         runner.kubectl_get_absent_ok(
             target,
@@ -2512,40 +2604,30 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
         or {}
     )
     collector_pods = [p for p in collector_pods_doc.get("items", []) if isinstance(p, dict)]
-    ready_flex_collectors = set()
+    ready_flex_collectors = {}
     for pod in collector_pods:
-        meta = pod.get("metadata", {}) if isinstance(pod.get("metadata"), dict) else {}
-        labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
-        if labels.get("app.kubernetes.io/name") != "cetirun-adx-mon-collector":
-            continue
         spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
         node_name = spec.get("nodeName", "")
         if node_name not in flex_nodes:
             continue
-        conds = pod.get("status", {}).get("conditions", []) if isinstance(pod.get("status"), dict) else []
-        is_ready = any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
-        volumes = spec.get("volumes", []) if isinstance(spec.get("volumes"), list) else []
-        has_log_mount = any(
-            isinstance(v, dict)
-            and isinstance(v.get("hostPath"), dict)
-            and str(v["hostPath"].get("path", "")).startswith("/var/log")
-            for v in volumes
-        )
-        if is_ready and has_log_mount:
-            ready_flex_collectors.add(node_name)
+        mount_rec = _inspect_collector_log_mount(pod)
+        if mount_rec is not None and node_name not in ready_flex_collectors:
+            ready_flex_collectors[node_name] = mount_rec
 
     if not flex_nodes:
         results["adx-mon-flex-mounts"] = {
             "status": "blocked",
             "witnessReachable": False,
             "reason": "no-flex-nodes-observed",
+            "delegatedTo": "flex-cilium-live-cluster-check",
         }
-    elif ready_flex_collectors != flex_nodes:
-        missing = sorted(flex_nodes - ready_flex_collectors)
+    elif set(ready_flex_collectors) != flex_nodes:
+        missing = sorted(flex_nodes - set(ready_flex_collectors))
         results["adx-mon-flex-mounts"] = {
             "status": "failed",
             "witnessReachable": False,
             "reason": "adx-mon-collector-missing-or-unready-on-flex:" + ",".join(missing),
+            "delegatedTo": "flex-cilium-live-cluster-check",
         }
     else:
         results["adx-mon-flex-mounts"] = {
@@ -2553,6 +2635,7 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
             "witnessReachable": True,
             "reason": "adx-mon-flex-collector-mounts-verified",
             "delegatedTo": "flex-cilium-live-cluster-check",
+            "collectorMounts": {n: ready_flex_collectors[n] for n in sorted(ready_flex_collectors)},
         }
 
     return results, aks_nodes, flex_nodes
@@ -2885,11 +2968,66 @@ def _http_blocked(obs):
     )
 
 
+def _normalize_mtls_plaintext_obs(raw):
+    if not isinstance(raw, dict):
+        return None
+    dns_ok = raw.get("dnsResolved")
+    resolved_ip = raw.get("resolvedIP")
+    conn_ok = raw.get("transportConnected")
+    http_ok = raw.get("httpResponded")
+    mesh_rej = raw.get("meshRejected")
+    outcome = raw.get("outcome")
+    if (
+        type(dns_ok) is not bool
+        or not isinstance(resolved_ip, str)
+        or type(conn_ok) is not bool
+        or type(http_ok) is not bool
+        or type(mesh_rej) is not bool
+        or not isinstance(outcome, str)
+        or not outcome
+    ):
+        return None
+    if resolved_ip and parse_ipv4_address(resolved_ip) is None:
+        return None
+    rec = {
+        "dnsResolved": dns_ok,
+        "resolvedIP": resolved_ip,
+        "transportConnected": conn_ok,
+        "httpResponded": http_ok,
+        "meshRejected": mesh_rej,
+        "outcome": outcome,
+    }
+    st = raw.get("status")
+    if type(st) is int:
+        rec["status"] = st
+    return rec
+
+
+def _mtls_plaintext_rejected(obs, *, expected_ip=""):
+    if obs is None:
+        return False
+    if (
+        obs["dnsResolved"] is not True
+        or not obs["resolvedIP"]
+        or parse_ipv4_address(obs["resolvedIP"]) is None
+        or obs["transportConnected"] is not True
+        or obs["httpResponded"] is not False
+        or obs["meshRejected"] is not True
+        or obs["outcome"] not in MTLS_PLAINTEXT_REJECTION_OUTCOMES
+    ):
+        return False
+    if expected_ip and obs["resolvedIP"] != expected_ip:
+        return False
+    return True
+
+
 def _extract_verified_dns_peer(kube_dns_svc):
     """Extract the selector-bound DNS peer identity from a live Service object."""
     if not isinstance(kube_dns_svc, dict) or not kube_dns_svc:
         return None, "kube-dns-service-unavailable"
     meta = kube_dns_svc.get("metadata") if isinstance(kube_dns_svc.get("metadata"), dict) else {}
+    if meta.get("deletionTimestamp"):
+        return None, "kube-dns-service-terminating"
     spec = kube_dns_svc.get("spec") if isinstance(kube_dns_svc.get("spec"), dict) else {}
     name = meta.get("name", "")
     ns = meta.get("namespace", "")
@@ -3232,7 +3370,7 @@ def _stage2_non_coredns_dns_server_script(udp_port, tcp_port):
 
 def _stage2_flex_probe_script(aks_plain_ip, strict_service_host, kata_ip):
     return (
-        "import hashlib,json,os,urllib.request\n"
+        "import hashlib,json,os,urllib.error,urllib.request\n"
         f"aks_plain_ip={aks_plain_ip!r}; strict_svc={strict_service_host!r}; kata_ip={kata_ip!r}\n"
         "def get(url,timeout=5):\n"
         " with urllib.request.urlopen(url,timeout=timeout) as r: return r.status,r.read(),r.headers\n"
@@ -3243,8 +3381,15 @@ def _stage2_flex_probe_script(aks_plain_ip, strict_service_host, kata_ip):
         " out['nfsMountRW']=ok\n"
         "except Exception: out['nfsMountRW']=False\n"
         "try:\n"
-        " st,_,_=get(f'http://{strict_svc}:8080/health'); out['serviceClusterIPReachable']=(st==200)\n"
-        "except Exception: out['serviceClusterIPReachable']=False\n"
+        " st,_,_=get(f'http://{strict_svc}:8080/health')\n"
+        " out['serviceClusterIP']={'transportReachable':True,'httpResponded':True,'status':int(st),'outcome':'http-response'}\n"
+        " out['serviceClusterIPReachable']=(st==200)\n"
+        "except urllib.error.HTTPError as e:\n"
+        " out['serviceClusterIP']={'transportReachable':True,'httpResponded':True,'status':int(e.code),'outcome':'http-response'}\n"
+        " out['serviceClusterIPReachable']=False\n"
+        "except Exception as exc:\n"
+        " out['serviceClusterIP']={'transportReachable':False,'httpResponded':False,'outcome':'error:'+type(exc).__name__}\n"
+        " out['serviceClusterIPReachable']=False\n"
         "try:\n"
         " st,data,hdrs=get(f'http://{aks_plain_ip}:8080/payload',timeout=15)\n"
         " out['largePayloadOK']=(st==200 and len(data)>=131072 and hashlib.sha256(data).hexdigest()==hdrs.get('X-Payload-SHA256'))\n"
@@ -3364,6 +3509,62 @@ def _stage2_dns_query_helpers_src():
         "  if connected: return {'transportReachable':True,'httpResponded':False,'outcome':'response-error:'+type(exc).__name__}\n"
         "  return {'transportReachable':None,'httpResponded':False,'outcome':'inconclusive:'+type(exc).__name__}\n"
         " finally: conn.close()\n"
+        "def mtls_plaintext_probe(host,port=8080,path='/health',timeout=5,expected_ip=''):\n"
+        " try:\n"
+        "  addrs=socket.getaddrinfo(host,port,socket.AF_INET,socket.SOCK_STREAM)\n"
+        " except Exception:\n"
+        "  return {'dnsResolved':False,'resolvedIP':'','transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'dns-lookup-failed'}\n"
+        " ips=[]\n"
+        " for a in addrs:\n"
+        "  ip=a[4][0]\n"
+        "  if ip not in ips: ips.append(ip)\n"
+        " if not ips:\n"
+        "  return {'dnsResolved':False,'resolvedIP':'','transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'dns-lookup-failed'}\n"
+        " resolved_ip=expected_ip if (expected_ip and expected_ip in ips) else ips[0]\n"
+        " if expected_ip and resolved_ip!=expected_ip:\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'dns-ip-mismatch'}\n"
+        " s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.settimeout(timeout)\n"
+        " connected=False; buf=bytearray()\n"
+        " try:\n"
+        "  s.connect((resolved_ip,port)); connected=True\n"
+        "  req=f'GET {path} HTTP/1.1\\r\\nHost: {host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'.encode('ascii')\n"
+        "  s.sendall(req)\n"
+        "  while len(buf)<1024:\n"
+        "   part=s.recv(1024-len(buf))\n"
+        "   if not part: break\n"
+        "   buf.extend(part)\n"
+        "   if (len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03) or b'\\r\\n' in buf or b'\\n' in buf: break\n"
+        " except (socket.timeout,TimeoutError):\n"
+        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'response-timeout'}\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-timeout'}\n"
+        " except PermissionError:\n"
+        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'recv-error:PermissionError'}\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'policy-rejected'}\n"
+        " except ConnectionRefusedError:\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connection-refused'}\n"
+        " except (ConnectionResetError,BrokenPipeError):\n"
+        "  if connected and len(buf)==0:\n"
+        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'connection-reset-after-plaintext'}\n"
+        "  if connected and (buf.startswith(b'HTTP/') or (len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03)): pass\n"
+        "  elif connected:\n"
+        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'unexpected-reply'}\n"
+        "  else:\n"
+        "   return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-reset'}\n"
+        " except Exception as exc:\n"
+        "  if connected: return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'recv-error:'+type(exc).__name__}\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':False,'httpResponded':False,'meshRejected':False,'outcome':'connect-error:'+type(exc).__name__}\n"
+        " finally: s.close()\n"
+        " if len(buf)==0:\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'closed-after-plaintext'}\n"
+        " if len(buf)>=2 and buf[0]==0x15 and buf[1]==0x03:\n"
+        "  return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':True,'outcome':'tls-alert'}\n"
+        " if buf.startswith(b'HTTP/'):\n"
+        "  parts=bytes(buf).split(b'\\n',1)[0].strip().split(b' ',2)\n"
+        "  st=int(parts[1]) if len(parts)>=2 and parts[1].isdigit() and len(parts[1])==3 else None\n"
+        "  rec={'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':True,'meshRejected':False,'outcome':'http-response'}\n"
+        "  if st is not None: rec['status']=st\n"
+        "  return rec\n"
+        " return {'dnsResolved':True,'resolvedIP':resolved_ip,'transportConnected':True,'httpResponded':False,'meshRejected':False,'outcome':'unexpected-reply'}\n"
     )
 
 
@@ -3376,6 +3577,7 @@ def _stage2_plaintext_control_script(
     mgmt_host,
     mgmt_port,
     *,
+    strict_service_ip="",
     cidr_restricted_host="",
     cidr_restricted_port=0,
     cidr_outside_host="",
@@ -3387,18 +3589,16 @@ def _stage2_plaintext_control_script(
     return (
         "import http.client,json,socket,struct,urllib.error,urllib.parse,urllib.request\n"
         + _stage2_dns_query_helpers_src()
-        + f"strict_svc={strict_service_host!r}; aks_plain_ip={aks_plain_ip!r}; "
+        + f"strict_svc={strict_service_host!r}; strict_svc_ip={strict_service_ip!r}; aks_plain_ip={aks_plain_ip!r}; "
         f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port or 0)!r}; "
         f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port or 0)!r}; "
         f"non_coredns_ip={non_coredns_ip!r}; flex_host_ip={flex_host_ip!r}; aks_host_ip={aks_host_ip!r}; "
         f"mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}; site_type={site_type!r}; "
         f"meta_host={meta_host!r}; meta_port={int(meta_port or 0)!r}\n"
         "out={}\n"
-        "try:\n"
-        " with urllib.request.urlopen(f'http://{strict_svc}:8080/health',timeout=5) as r:\n"
-        "  out['plaintextRejected']=(r.status!=200)\n"
-        "except Exception:\n"
-        " out['plaintextRejected']=True\n"
+        "mtls_p=mtls_plaintext_probe(strict_svc,8080,'/health',timeout=5,expected_ip=strict_svc_ip)\n"
+        "out['plaintextMtls']=mtls_p\n"
+        "out['plaintextRejected']=bool(mtls_p['dnsResolved'] is True and mtls_p['transportConnected'] is True and mtls_p['httpResponded'] is False and mtls_p['meshRejected'] is True and mtls_p['outcome'] in ('connection-reset-after-plaintext','closed-after-plaintext','tls-alert'))\n"
         "ct_d=http_probe(f'http://{aks_plain_ip}:8080/health',timeout=3)\n"
         "out['crossTunnelDenied']=ct_d\n"
         "out['crossTunnelDeniedBlocked']=bool(ct_d['transportReachable'] is False and ct_d['httpResponded'] is False and ct_d['outcome'] in ('timeout','policy-rejected'))\n"
@@ -3892,7 +4092,7 @@ def _run_live_stage2_probe_namespace(
         )
         aks_pod_uid = aks_pod_obj.get("metadata", {}).get("uid", "")
 
-        runner.probe_create_json(target, {
+        aks_witness_svc = runner.probe_create_json(target, {
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": "aks-witness", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
@@ -3901,6 +4101,13 @@ def _run_live_stage2_probe_namespace(
                 "ports": [{"name": "http", "port": 8080, "targetPort": 8080, "protocol": "TCP"}],
             },
         })
+        aks_witness_svc_ip = (
+            aks_witness_svc.get("spec", {}).get("clusterIP", "")
+            if isinstance(aks_witness_svc.get("spec"), dict)
+            else ""
+        )
+        if parse_ipv4_address(aks_witness_svc_ip) is None:
+            aks_witness_svc_ip = ""
 
         # Separate non-sidecar plaintext-compatible positive witness Pod + Service on AKS system pool
         # for sidecar-free egress-governed-probe, cross-tunnel fromEndpoints, large-payload, CIDR allow, and Kata checks.
@@ -4291,6 +4498,7 @@ def _run_live_stage2_probe_namespace(
                 aks_host_ip,
                 mgmt_host,
                 mgmt_port,
+                strict_service_ip=aks_witness_svc_ip,
                 cidr_restricted_host=cidr_restricted_host,
                 cidr_restricted_port=cidr_restricted_port,
                 cidr_outside_host=cidr_outside_host,
@@ -4489,37 +4697,60 @@ def _run_live_stage2_probe_namespace(
             },
         }
 
-        # sidecar-strict-mtls-clusterip
+        # sidecar-strict-mtls-clusterip: require verified mesh HTTP 200 AND confirmed post-connect
+        # mesh rejection of plaintext (DNS failure, pre-connect error, or HTTP error responses stay not-run).
         aks_sidecar = _pod_has_ready_sidecar(aks_ready)
         flex_sidecar = _pod_has_ready_sidecar(flex_ready)
         plaintext_no_sidecar = not _pod_has_ready_sidecar(plaintext_ready)
-        mesh_reachable = probe_out.get("serviceClusterIPReachable") is True
-        plaintext_rejected = plaintext_out.get("plaintextRejected") is True
-        mtls_ok = (
-            istio_rev_valid
-            and peer_auth_created
-            and aks_sidecar
-            and flex_sidecar
-            and plaintext_no_sidecar
-            and mesh_reachable
-            and plaintext_rejected
+        mesh_obs = _normalize_http_obs(probe_out.get("serviceClusterIP"))
+        mesh_reachable = _http_responded(mesh_obs, require_status=200)
+        plaintext_obs = _normalize_mtls_plaintext_obs(plaintext_out.get("plaintextMtls"))
+        plaintext_rejected = _mtls_plaintext_rejected(plaintext_obs, expected_ip=aks_witness_svc_ip)
+        plaintext_leaked_200 = (
+            plaintext_obs is not None
+            and plaintext_obs["httpResponded"] is True
+            and plaintext_obs.get("status") == 200
         )
-        mtls_reason = "sidecar-strict-mtls-clusterip-verified"
+        mtls_observations = {
+            "istioRevision": resolved_istio_rev if istio_rev_valid else "",
+            "peerAuthenticationStrict": bool(peer_auth_created),
+            "aksSidecarReady": bool(aks_sidecar),
+            "flexSidecarReady": bool(flex_sidecar),
+            "plaintextSidecarAbsent": bool(plaintext_no_sidecar),
+            "serviceClusterIP": aks_witness_svc_ip,
+            "meshControl": mesh_obs,
+            "plaintextControl": plaintext_obs,
+        }
         if not istio_rev_valid or not peer_auth_created:
-            mtls_reason = "istio-revision-or-strict-peer-authentication-missing"
+            mtls_status, mtls_reason = "failed", "istio-revision-or-strict-peer-authentication-missing"
         elif not (aks_sidecar and flex_sidecar):
-            mtls_reason = "istio-proxy-sidecar-not-injected-or-unready"
+            mtls_status, mtls_reason = "failed", "istio-proxy-sidecar-not-injected-or-unready"
         elif not plaintext_no_sidecar:
-            mtls_reason = "plaintext-control-pod-unexpectedly-injected"
+            mtls_status, mtls_reason = "failed", "plaintext-control-pod-unexpectedly-injected"
+        elif not aks_witness_svc_ip:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-service-cluster-ip-unavailable"
         elif not mesh_reachable:
-            mtls_reason = "mesh-clusterip-service-unreachable"
-        elif not plaintext_rejected:
-            mtls_reason = "strict-mtls-did-not-reject-plaintext"
+            mtls_status, mtls_reason = "failed", "mesh-clusterip-service-unreachable"
+        elif plaintext_leaked_200:
+            mtls_status, mtls_reason = "failed", "strict-mtls-did-not-reject-plaintext"
+        elif plaintext_rejected:
+            mtls_status, mtls_reason = "passed", "sidecar-strict-mtls-clusterip-verified"
+        elif plaintext_obs is not None and plaintext_obs["httpResponded"] is True:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-http-error-unverified"
+        elif plaintext_obs is not None and plaintext_obs["dnsResolved"] is False:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-dns-lookup-failed"
+        elif plaintext_obs is not None and plaintext_obs.get("outcome") == "dns-ip-mismatch":
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-dns-ip-mismatch"
+        elif plaintext_obs is not None and plaintext_obs["transportConnected"] is False:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-connect-unverified"
+        else:
+            mtls_status, mtls_reason = "not-run", "strict-mtls-plaintext-rejection-inconclusive"
         cases["sidecar-strict-mtls-clusterip"] = {
-            "status": "passed" if mtls_ok else "failed",
+            "status": mtls_status,
             "witnessReachable": bool(mesh_reachable and aks_sidecar and flex_sidecar),
             "reason": mtls_reason,
             "delegatedTo": "flex-cilium-stage2-probe",
+            "mtlsObservations": mtls_observations,
         }
 
         # large-payload-mtu-wireguard-recovery
@@ -5386,6 +5617,57 @@ def _check_mandatory_case_consistency(
             or len(set(aks_nodes)) != len(aks_nodes)
         ):
             return ("not-run", "copilot-proxy-ready-aks-pod-unobserved")
+    elif case_id == "sidecar-strict-mtls-clusterip":
+        m_obs = case_out.get("mtlsObservations")
+        if not isinstance(m_obs, dict):
+            return ("not-run", "strict-mtls-observations-unverified")
+        min_rev = parse_istio_revision(PINNED_VERSION_MATRIX["managedIstioMinRevision"])
+        obs_rev = m_obs.get("istioRevision", "")
+        svc_ip = m_obs.get("serviceClusterIP", "")
+        if (
+            not isinstance(obs_rev, str)
+            or (parse_istio_revision(obs_rev) or (-1, -1)) < min_rev
+            or m_obs.get("peerAuthenticationStrict") is not True
+            or m_obs.get("aksSidecarReady") is not True
+            or m_obs.get("flexSidecarReady") is not True
+            or m_obs.get("plaintextSidecarAbsent") is not True
+            or parse_ipv4_address(svc_ip) is None
+        ):
+            return ("not-run", "strict-mtls-mesh-preconditions-unverified")
+        mesh_ctrl = _normalize_http_obs(m_obs.get("meshControl"))
+        plain_ctrl = _normalize_mtls_plaintext_obs(m_obs.get("plaintextControl"))
+        if not _http_responded(mesh_ctrl, require_status=200):
+            return ("not-run", "strict-mtls-mesh-control-unverified")
+        if plain_ctrl is not None and plain_ctrl["httpResponded"] is True and plain_ctrl.get("status") == 200:
+            return ("failed", "strict-mtls-did-not-reject-plaintext")
+        if not _mtls_plaintext_rejected(plain_ctrl, expected_ip=svc_ip):
+            return ("not-run", "strict-mtls-plaintext-rejection-unverified-or-inconclusive")
+    elif case_id == "adx-mon-flex-mounts":
+        mounts = case_out.get("collectorMounts")
+        if not isinstance(mounts, dict) or len(mounts) == 0:
+            return ("not-run", "adx-mon-collector-mounts-unrecorded")
+        for node_name, rec in mounts.items():
+            if not isinstance(node_name, str) or not node_name.strip() or not isinstance(rec, dict):
+                return ("not-run", "adx-mon-collector-mounts-invalid")
+            pod_ref = rec.get("pod")
+            cont_name = rec.get("container")
+            vol_name = rec.get("volumeName")
+            hp = rec.get("hostPath")
+            mp = rec.get("mountPath")
+            if (
+                not isinstance(pod_ref, str)
+                or not pod_ref.strip()
+                or cont_name != ADX_MON_COLLECTOR_CONTAINER_NAME
+                or not isinstance(vol_name, str)
+                or not vol_name.strip()
+                or not isinstance(hp, str)
+                or not hp.startswith("/")
+                or posixpath.normpath(hp) != ADX_MON_COLLECTOR_LOG_DIR
+                or not isinstance(mp, str)
+                or not mp.startswith("/")
+                or posixpath.normpath(mp) != ADX_MON_COLLECTOR_LOG_DIR
+            ):
+                return ("not-run", "adx-mon-collector-mounts-invalid")
     elif case_id == "kata-pod-connectivity":
         sub = case_out.get("subResults", {})
         place = case_out.get("placement", {})
@@ -6237,6 +6519,8 @@ def evaluate_verify_governance(
             "dnsBackendPorts",
             "dnsObservations",
             "transportObservations",
+            "mtlsObservations",
+            "collectorMounts",
         ):
             if isinstance(raw_case.get(opt_field), (str, dict)):
                 case_out[opt_field] = copy.deepcopy(raw_case[opt_field])
@@ -7319,6 +7603,20 @@ def generate_registration_draft(
             raise FlexCiliumError(f"live-cluster-dns-peer-unavailable:{dns_reason}")
         if _canonical_dns_peer(live_peer) != verified_dns_canonical:
             raise FlexCiliumError("live-cluster-dns-peer-mismatch:fresh-evidence-required")
+        live_ports = live_dns_check.get("backendPorts") if isinstance(live_dns_check, dict) else None
+        live_udp = live_ports.get("udp") if isinstance(live_ports, dict) else None
+        live_tcp = live_ports.get("tcp") if isinstance(live_ports, dict) else None
+        if type(live_udp) is not int or type(live_tcp) is not int:
+            port_reason = (
+                str(live_dns_check.get("backendPortReason") or "unresolved")
+                if isinstance(live_dns_check, dict)
+                else "unresolved"
+            )
+            raise FlexCiliumError(f"live-cluster-dns-backend-ports-unresolved:{port_reason}")
+        if live_udp != 53 or live_tcp != 53:
+            raise FlexCiliumError(
+                f"live-cluster-dns-backend-ports-non-53:udp={live_udp},tcp={live_tcp}:fresh-evidence-required"
+            )
 
     def _verify_topology_dns_coverage(scope_label, topology_obj):
         if not isinstance(topology_obj, dict):
@@ -8333,8 +8631,22 @@ def main(argv=None, *, runner=None):
                     )
                     live_dns_peer, live_dns_reason = _extract_verified_dns_peer(live_dns_svc)
                 except FlexCiliumError as dns_err:
+                    live_dns_svc = None
                     live_dns_peer, live_dns_reason = None, dns_err.reason
-                live_dns_check = {"peer": live_dns_peer, "reason": live_dns_reason}
+                live_dns_udp_port, live_dns_tcp_port, live_dns_port_reason = (None, None, live_dns_reason)
+                if live_dns_peer is not None:
+                    try:
+                        live_dns_udp_port, live_dns_tcp_port, live_dns_port_reason = _resolve_kube_dns_backend_ports(
+                            target, active_runner, live_dns_svc
+                        )
+                    except FlexCiliumError as dns_port_err:
+                        live_dns_udp_port, live_dns_tcp_port, live_dns_port_reason = None, None, dns_port_err.reason
+                live_dns_check = {
+                    "peer": live_dns_peer,
+                    "reason": live_dns_reason,
+                    "backendPorts": {"udp": live_dns_udp_port, "tcp": live_dns_tcp_port},
+                    "backendPortReason": live_dns_port_reason,
+                }
                 pins = {
                     "runtimeClasses": {k: v for k, v in all_live_pins["runtimeClasses"].items() if k in rc_names},
                     "storageClasses": all_live_pins["storageClasses"],
