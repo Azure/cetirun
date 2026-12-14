@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:efdb73944b69281a7a3befca0b33fb461bea661b9258c5152e35fae37f2a8bb9 AS builder
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:6a55dabb99c5a10028bb56f71fcb3e3d02f17117698351c85f66889d2306230e AS builder
 WORKDIR /src
 COPY app/internal/ ./app/internal/
 COPY app/cetirun-operator/go.mod ./app/cetirun-operator/go.mod
