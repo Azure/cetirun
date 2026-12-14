@@ -2776,9 +2776,9 @@ def _ensure_non_endpoint_cidr_witnesses(cidr_hosts, aks, nodes_doc, cilium_cm, k
 def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
     """Resolve the effective UDP and TCP backend targetPorts behind kube-system/kube-dns:53.
 
-    Cilium evaluates L4 egress policy against the translated backend port after Service DNAT.
-    Resolving CoreDNS's actual UDP and TCP backend ports allows the alternate DNS witness to
-    use the exact same backend ports so denials prove endpoint isolation rather than port mismatch.
+    Matches Kubernetes Service->Endpoints semantics: Endpoints port names come from the
+    Service port `name` (not `targetPort`), and any Pod fallback is restricted strictly to
+    Pods actually serving this Service (via ready Endpoints targetRefs and/or Service selector).
     """
     spec = kube_dns_svc.get("spec") if isinstance(kube_dns_svc, dict) else None
     raw_ports = spec.get("ports") if isinstance(spec, dict) else None
@@ -2794,16 +2794,27 @@ def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
             continue
         if proto in by_proto:
             return None, None, f"coredns-service-duplicate-port-53:{proto.lower()}"
-        by_proto[proto] = entry.get("targetPort")
+        raw_name = entry.get("name")
+        svc_port_name = raw_name.strip() if isinstance(raw_name, str) else ""
+        by_proto[proto] = {
+            "servicePortName": svc_port_name,
+            "targetPort": entry.get("targetPort"),
+        }
 
     if "UDP" not in by_proto or "TCP" not in by_proto:
         return None, None, "coredns-service-port-53-missing"
 
+    svc_selector = spec.get("selector") if isinstance(spec.get("selector"), dict) else {}
+    valid_selector = (
+        len(svc_selector) > 0
+        and all(isinstance(k, str) and k and isinstance(v, str) for k, v in svc_selector.items())
+    )
+
     endpoints_doc = None
     pods_doc = None
 
-    def _resolve_named_port(port_name, proto):
-        nonlocal endpoints_doc, pods_doc
+    def _get_endpoints_doc():
+        nonlocal endpoints_doc
         if endpoints_doc is None:
             endpoints_doc = (
                 runner.kubectl_get_absent_ok(
@@ -2811,36 +2822,125 @@ def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
                 )
                 or {}
             )
-        ep_ports = set()
-        subsets = endpoints_doc.get("subsets") if isinstance(endpoints_doc, dict) else None
-        if isinstance(subsets, list):
-            for subset in subsets:
-                if not isinstance(subset, dict) or not isinstance(subset.get("ports"), list):
+        return endpoints_doc
+
+    def _active_endpoint_subsets(doc):
+        subsets = doc.get("subsets") if isinstance(doc, dict) else None
+        if not isinstance(subsets, list):
+            return []
+        active = []
+        for subset in subsets:
+            if not isinstance(subset, dict):
+                continue
+            addrs = subset.get("addresses")
+            not_ready = subset.get("notReadyAddresses")
+            if addrs is not None:
+                if not isinstance(addrs, list) or len(addrs) == 0:
                     continue
-                for p in subset["ports"]:
-                    if not isinstance(p, dict):
-                        continue
-                    p_proto = str(p.get("protocol") or "TCP").upper()
-                    p_num = p.get("port")
-                    if p.get("name") == port_name and p_proto == proto and type(p_num) is int and 1 <= p_num <= 65535:
-                        ep_ports.add(p_num)
+            elif isinstance(not_ready, list) and len(not_ready) > 0:
+                continue
+            active.append(subset)
+        return active
+
+    def _serving_pod_refs_from_endpoints(doc):
+        refs = {}
+        for subset in _active_endpoint_subsets(doc):
+            addrs = subset.get("addresses")
+            if not isinstance(addrs, list):
+                continue
+            for addr in addrs:
+                if not isinstance(addr, dict):
+                    continue
+                tref = addr.get("targetRef")
+                if not isinstance(tref, dict) or tref.get("kind") != "Pod":
+                    continue
+                ns = tref.get("namespace") or "kube-system"
+                pname = tref.get("name")
+                if ns == "kube-system" and isinstance(pname, str) and pname:
+                    refs[pname] = str(tref.get("uid") or "")
+        return refs
+
+    def _pod_serves_service(pod, ep_refs):
+        if not isinstance(pod, dict):
+            return False
+        meta = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
+        if meta.get("deletionTimestamp"):
+            return False
+        pname = meta.get("name", "")
+        if not isinstance(pname, str) or not pname:
+            return False
+        if ep_refs:
+            if pname not in ep_refs:
+                return False
+            ref_uid = ep_refs[pname]
+            pod_uid = meta.get("uid", "")
+            if ref_uid and pod_uid and pod_uid != ref_uid:
+                return False
+        if valid_selector:
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            if any(labels.get(k) != v for k, v in svc_selector.items()):
+                return False
+        elif not ep_refs:
+            return False
+        status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
+        if status.get("phase") in ("Failed", "Succeeded"):
+            return False
+        conds = status.get("conditions")
+        if isinstance(conds, list) and len(conds) > 0:
+            if not any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+                return False
+        return True
+
+    def _resolve_named_port(svc_port_name, target_port_name, proto):
+        nonlocal pods_doc
+        ep_doc = _get_endpoints_doc()
+        ep_ports = set()
+        for subset in _active_endpoint_subsets(ep_doc):
+            ports_list = subset.get("ports")
+            if not isinstance(ports_list, list):
+                continue
+            for p in ports_list:
+                if not isinstance(p, dict):
+                    continue
+                p_proto = str(p.get("protocol") or "TCP").upper()
+                p_name = p.get("name").strip() if isinstance(p.get("name"), str) else ""
+                p_num = p.get("port")
+                # Kubernetes names each EndpointPort after the Service port `name` (not `targetPort`).
+                if p_name == svc_port_name and p_proto == proto and type(p_num) is int and 1 <= p_num <= 65535:
+                    ep_ports.add(p_num)
         if len(ep_ports) == 1:
             return next(iter(ep_ports)), ""
         if len(ep_ports) > 1:
             return None, f"coredns-backend-port-ambiguous:{proto.lower()}"
 
+        # Fallback: inspect ONLY Pods actually serving this Service (ready Endpoint targetRefs
+        # and/or Service spec.selector) so unselected standby Pods cannot cause false ambiguity.
+        ep_refs = _serving_pod_refs_from_endpoints(ep_doc)
+        if not ep_refs and not valid_selector:
+            return None, f"coredns-named-target-port-unresolved:{proto.lower()}:{target_port_name}"
         if pods_doc is None:
-            pods_doc = (
-                runner.kubectl_get_absent_ok(
-                    target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-dns", "-o", "json"]
+            if valid_selector:
+                sel_expr = ",".join(f"{k}={v}" for k, v in sorted(svc_selector.items()))
+                pods_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "pods", "-n", "kube-system", "-l", sel_expr, "-o", "json"]
+                    )
+                    or {}
                 )
-                or {}
-            )
+            else:
+                pod_items = []
+                for pname in sorted(ep_refs):
+                    p_obj = runner.kubectl_get_absent_ok(
+                        target, ["get", "pod", pname, "-n", "kube-system", "-o", "json"]
+                    )
+                    if isinstance(p_obj, dict):
+                        pod_items.append(p_obj)
+                pods_doc = {"items": pod_items}
         pod_ports = set()
         items = pods_doc.get("items") if isinstance(pods_doc, dict) else None
         if isinstance(items, list):
             for pod in items:
-                if not isinstance(pod, dict):
+                if not _pod_serves_service(pod, ep_refs):
                     continue
                 p_spec = pod.get("spec") if isinstance(pod.get("spec"), dict) else {}
                 for cont in p_spec.get("containers") or []:
@@ -2851,17 +2951,18 @@ def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
                             continue
                         p_proto = str(p.get("protocol") or "TCP").upper()
                         p_num = p.get("containerPort")
-                        if p.get("name") == port_name and p_proto == proto and type(p_num) is int and 1 <= p_num <= 65535:
+                        if p.get("name") == target_port_name and p_proto == proto and type(p_num) is int and 1 <= p_num <= 65535:
                             pod_ports.add(p_num)
         if len(pod_ports) == 1:
             return next(iter(pod_ports)), ""
         if len(pod_ports) > 1:
             return None, f"coredns-backend-port-ambiguous:{proto.lower()}"
-        return None, f"coredns-named-target-port-unresolved:{proto.lower()}:{port_name}"
+        return None, f"coredns-named-target-port-unresolved:{proto.lower()}:{target_port_name}"
 
     resolved = {}
     for proto in ("UDP", "TCP"):
-        raw_tp = by_proto[proto]
+        info = by_proto[proto]
+        raw_tp = info["targetPort"]
         if raw_tp is None:
             resolved[proto] = 53
         elif type(raw_tp) is int and 1 <= raw_tp <= 65535:
@@ -2871,7 +2972,7 @@ def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
             if stripped.isdigit() and 1 <= int(stripped) <= 65535:
                 resolved[proto] = int(stripped)
             else:
-                port_num, err = _resolve_named_port(stripped, proto)
+                port_num, err = _resolve_named_port(info["servicePortName"], stripped, proto)
                 if port_num is None:
                     return None, None, err
                 resolved[proto] = port_num
@@ -2962,22 +3063,49 @@ def _stage2_dns_query_helpers_src():
         "def _dns_packet(name):\n"
         " q=b''.join(bytes([len(p)])+p.encode('ascii') for p in name.strip('.').split('.'))+b'\\x00'\n"
         " return struct.pack('!HHHHHH',0x1234,0x0100,1,0,0,0)+q+struct.pack('!HH',1,1)\n"
-        "def dns_udp(server,name,timeout=3):\n"
+        "def _recv_exact(sock,count):\n"
+        " buf=bytearray()\n"
+        " while len(buf)<count:\n"
+        "  chunk=sock.recv(count-len(buf))\n"
+        "  if not chunk: break\n"
+        "  buf.extend(chunk)\n"
+        " return bytes(buf)\n"
+        "def _valid_dns_answer(resp):\n"
+        " return len(resp)>=12 and resp[:2]==b'\\x12\\x34' and (resp[3]&0x0F)==0 and struct.unpack('!H',resp[6:8])[0]>=1\n"
+        "def dns_udp_probe(server,name,timeout=3,port=53):\n"
         " pkt=_dns_packet(name); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(timeout)\n"
         " try:\n"
-        "  s.sendto(pkt,(server,53)); resp,_=s.recvfrom(4096)\n"
-        "  return len(resp)>=12 and resp[:2]==b'\\x12\\x34' and (resp[3]&0x0F)==0 and struct.unpack('!H',resp[6:8])[0]>=1\n"
-        " except Exception: return False\n"
+        "  s.sendto(pkt,(server,port)); resp,_=s.recvfrom(4096)\n"
+        "  valid=_valid_dns_answer(resp)\n"
+        "  return {'transportReachable':True,'validAnswer':bool(valid),'outcome':'valid-answer' if valid else 'dns-error-or-invalid-reply'}\n"
+        " except (socket.timeout,TimeoutError):\n"
+        "  return {'transportReachable':False,'validAnswer':False,'outcome':'timeout'}\n"
+        " except PermissionError:\n"
+        "  return {'transportReachable':False,'validAnswer':False,'outcome':'policy-rejected'}\n"
+        " except Exception as exc:\n"
+        "  return {'transportReachable':None,'validAnswer':False,'outcome':'inconclusive:'+type(exc).__name__}\n"
         " finally: s.close()\n"
-        "def dns_tcp(server,name,timeout=3):\n"
+        "def dns_tcp_probe(server,name,timeout=3,port=53):\n"
         " pkt=_dns_packet(name); s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.settimeout(timeout)\n"
+        " connected=False\n"
         " try:\n"
-        "  s.connect((server,53)); s.sendall(struct.pack('!H',len(pkt))+pkt)\n"
-        "  raw_len=s.recv(2)\n"
-        "  if len(raw_len)<2: return False\n"
-        "  n=struct.unpack('!H',raw_len)[0]; resp=s.recv(n)\n"
-        "  return len(resp)>=12 and resp[:2]==b'\\x12\\x34' and (resp[3]&0x0F)==0 and struct.unpack('!H',resp[6:8])[0]>=1\n"
-        " except Exception: return False\n"
+        "  s.connect((server,port)); connected=True\n"
+        "  s.sendall(struct.pack('!H',len(pkt))+pkt)\n"
+        "  raw_len=_recv_exact(s,2)\n"
+        "  if len(raw_len)<2: return {'transportReachable':True,'validAnswer':False,'outcome':'short-reply'}\n"
+        "  n=struct.unpack('!H',raw_len)[0]; resp=_recv_exact(s,n)\n"
+        "  if len(resp)<n: return {'transportReachable':True,'validAnswer':False,'outcome':'short-reply'}\n"
+        "  valid=_valid_dns_answer(resp)\n"
+        "  return {'transportReachable':True,'validAnswer':bool(valid),'outcome':'valid-answer' if valid else 'dns-error-or-invalid-reply'}\n"
+        " except (socket.timeout,TimeoutError):\n"
+        "  if connected: return {'transportReachable':True,'validAnswer':False,'outcome':'reply-timeout'}\n"
+        "  return {'transportReachable':False,'validAnswer':False,'outcome':'timeout'}\n"
+        " except PermissionError:\n"
+        "  if connected: return {'transportReachable':True,'validAnswer':False,'outcome':'reply-error'}\n"
+        "  return {'transportReachable':False,'validAnswer':False,'outcome':'policy-rejected'}\n"
+        " except Exception as exc:\n"
+        "  if connected: return {'transportReachable':True,'validAnswer':False,'outcome':'reply-error:'+type(exc).__name__}\n"
+        "  return {'transportReachable':None,'validAnswer':False,'outcome':'inconclusive:'+type(exc).__name__}\n"
         " finally: s.close()\n"
         "def tcp_open(host,port,timeout=3):\n"
         " try:\n"
@@ -3033,8 +3161,10 @@ def _stage2_plaintext_control_script(
         "if cidr_outside_host and cidr_outside_port:\n"
         " out['cidrOutsideWitnessReachable']=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
         "if non_coredns_ip:\n"
-        " out['nonCoreDnsUdpReachable']=dns_udp(non_coredns_ip,strict_svc)\n"
-        " out['nonCoreDnsTcpReachable']=dns_tcp(non_coredns_ip,strict_svc)\n"
+        " u=dns_udp_probe(non_coredns_ip,strict_svc); t=dns_tcp_probe(non_coredns_ip,strict_svc)\n"
+        " out['nonCoreDnsUdp']=u; out['nonCoreDnsTcp']=t\n"
+        " out['nonCoreDnsUdpReachable']=bool(u['transportReachable'] is True and u['validAnswer'] is True)\n"
+        " out['nonCoreDnsTcpReachable']=bool(t['transportReachable'] is True and t['validAnswer'] is True)\n"
         "if flex_host_ip:\n"
         " out['localHostWitnessReachable']=tcp_open(flex_host_ip,10250)\n"
         "if aks_host_ip:\n"
@@ -3089,11 +3219,15 @@ def _stage2_governed_egress_probe_script(
         "if cidr_restricted_host and cidr_restricted_port:\n"
         " out['cidrRestrictedBlocked']=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
         "if kube_dns_ip:\n"
-        " out['coreDnsUdpResolved']=dns_udp(kube_dns_ip,svc_host)\n"
-        " out['coreDnsTcpResolved']=dns_tcp(kube_dns_ip,svc_host)\n"
+        " cu=dns_udp_probe(kube_dns_ip,svc_host); ct=dns_tcp_probe(kube_dns_ip,svc_host)\n"
+        " out['coreDnsUdp']=cu; out['coreDnsTcp']=ct\n"
+        " out['coreDnsUdpResolved']=bool(cu['transportReachable'] is True and cu['validAnswer'] is True)\n"
+        " out['coreDnsTcpResolved']=bool(ct['transportReachable'] is True and ct['validAnswer'] is True)\n"
         "if non_coredns_ip:\n"
-        " out['nonCoreDnsUdpBlocked']=not dns_udp(non_coredns_ip,svc_host)\n"
-        " out['nonCoreDnsTcpBlocked']=not dns_tcp(non_coredns_ip,svc_host)\n"
+        " au=dns_udp_probe(non_coredns_ip,svc_host); at=dns_tcp_probe(non_coredns_ip,svc_host)\n"
+        " out['nonCoreDnsUdp']=au; out['nonCoreDnsTcp']=at\n"
+        " out['nonCoreDnsUdpBlocked']=bool(au['transportReachable'] is False and au['validAnswer'] is False)\n"
+        " out['nonCoreDnsTcpBlocked']=bool(at['transportReachable'] is False and at['validAnswer'] is False)\n"
         "if flex_host_ip:\n"
         " out['localHostBlocked']=not tcp_open(flex_host_ip,10250)\n"
         "if aks_host_ip:\n"
@@ -3515,20 +3649,17 @@ def _run_live_stage2_probe_namespace(
             },
         })
 
-        # Non-CoreDNS UDP+TCP DNS witness on AKS system pool using the exact same effective backend
-        # ports as kube-system/kube-dns so Cilium L4 egress policy cannot deny it on port difference alone.
+        # Non-CoreDNS UDP+TCP DNS witness on AKS system pool.
+        # CetiRun's Sandbox policy compiler grants DNS peers ONLY UDP/TCP port 53, so require
+        # kube-system/kube-dns to serve backend port 53 on both UDP and TCP and bind the
+        # alternate DNS witness to port 53 on both protocols; leave non-53 backends unverified.
         non_coredns_pod_uid = ""
         non_coredns_ip = ""
         non_coredns_udp_port = None
         non_coredns_tcp_port = None
         non_coredns_unavailable_reason = ""
-        if kube_dns_ip and coredns_udp_port is not None and coredns_tcp_port is not None:
-            min_dns_port = min(coredns_udp_port, coredns_tcp_port)
-            dns_sysctls = (
-                [{"name": "net.ipv4.ip_unprivileged_port_start", "value": str(min_dns_port)}]
-                if min_dns_port < 1024
-                else None
-            )
+        if kube_dns_ip and coredns_udp_port == 53 and coredns_tcp_port == 53:
+            dns_sysctls = [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "53"}]
             try:
                 non_coredns_pod_obj = runner.probe_create_json(
                     target,
@@ -3538,12 +3669,12 @@ def _run_live_stage2_probe_namespace(
                         "non-coredns-dns",
                         "non-coredns-dns",
                         probe_image,
-                        ["python3", "-c", _stage2_non_coredns_dns_server_script(coredns_udp_port, coredns_tcp_port)],
+                        ["python3", "-c", _stage2_non_coredns_dns_server_script(53, 53)],
                         aks_system_pool=True,
                         inject_sidecar=False,
                         ports=[
-                            {"containerPort": coredns_udp_port, "protocol": "UDP"},
-                            {"containerPort": coredns_tcp_port, "protocol": "TCP"},
+                            {"containerPort": 53, "protocol": "UDP"},
+                            {"containerPort": 53, "protocol": "TCP"},
                         ],
                         sysctls=dns_sysctls,
                     ),
@@ -3556,8 +3687,8 @@ def _run_live_stage2_probe_namespace(
                     "spec": {
                         "selector": {STAGE2_RUN_LABEL: run, "role": "non-coredns-dns"},
                         "ports": [
-                            {"name": "dns-udp", "port": 53, "targetPort": coredns_udp_port, "protocol": "UDP"},
-                            {"name": "dns-tcp", "port": 53, "targetPort": coredns_tcp_port, "protocol": "TCP"},
+                            {"name": "dns-udp", "port": 53, "targetPort": 53, "protocol": "UDP"},
+                            {"name": "dns-tcp", "port": 53, "targetPort": 53, "protocol": "TCP"},
                         ],
                     },
                 })
@@ -3580,13 +3711,17 @@ def _run_live_stage2_probe_namespace(
                             non_coredns_udp_port = sp_tp
                         elif sp_proto == "TCP" and type(sp_tp) is int:
                             non_coredns_tcp_port = sp_tp
-                    if non_coredns_udp_port != coredns_udp_port or non_coredns_tcp_port != coredns_tcp_port:
+                    if non_coredns_udp_port != 53 or non_coredns_tcp_port != 53:
                         non_coredns_ip = ""
                         non_coredns_unavailable_reason = "non-coredns-backend-port-mismatch"
             except FlexCiliumError:
                 non_coredns_pod_uid = ""
                 non_coredns_ip = ""
                 non_coredns_unavailable_reason = "non-coredns-same-backend-port-witness-unavailable"
+        elif kube_dns_ip and coredns_udp_port is not None and coredns_tcp_port is not None:
+            non_coredns_unavailable_reason = (
+                f"coredns-non-53-backend-port-unsupported-by-workload-policy:udp={coredns_udp_port},tcp={coredns_tcp_port}"
+            )
         else:
             non_coredns_unavailable_reason = (
                 f"coredns-backend-port-unresolved:{coredns_port_reason}"
@@ -3768,8 +3903,7 @@ def _run_live_stage2_probe_namespace(
         #   egress.toCIDR so outside is default-denied in Phase 1. Phase 2 then adds an overlapping
         #   allow-all NetworkPolicy; observing outside flip from blocked (Phase 1) to allowed (Phase 2)
         #   proves the overlapping policy actually took effect in the datapath while restricted stays denied.
-        policy_dns_udp_port = coredns_udp_port if coredns_udp_port is not None else 53
-        policy_dns_tcp_port = coredns_tcp_port if coredns_tcp_port is not None else 53
+        # Match CetiRun's real Sandbox policy compiler: DNS peers are granted ONLY port 53 UDP/TCP.
         egress_rules = [
             {
                 "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-plain-witness"}}],
@@ -3783,8 +3917,8 @@ def _run_live_stage2_probe_namespace(
                     },
                 }],
                 "toPorts": [{"ports": [
-                    {"port": str(policy_dns_udp_port), "protocol": "UDP"},
-                    {"port": str(policy_dns_tcp_port), "protocol": "TCP"},
+                    {"port": "53", "protocol": "UDP"},
+                    {"port": "53", "protocol": "TCP"},
                 ]}],
             },
         ]
@@ -4221,34 +4355,74 @@ def _run_live_stage2_probe_namespace(
         if (
             not kube_dns_ip
             or not non_coredns_ip
-            or coredns_udp_port is None
-            or coredns_tcp_port is None
-            or non_coredns_udp_port != coredns_udp_port
-            or non_coredns_tcp_port != coredns_tcp_port
+            or coredns_udp_port != 53
+            or coredns_tcp_port != 53
+            or non_coredns_udp_port != 53
+            or non_coredns_tcp_port != 53
         ):
+            extra_ports = (
+                {"dnsBackendPorts": {"coreDns": {"udp": coredns_udp_port, "tcp": coredns_tcp_port}}}
+                if coredns_udp_port is not None and coredns_tcp_port is not None
+                else {}
+            )
             cases["coredns-only-dns-convergence"] = {
                 "status": "not-run",
                 "witnessReachable": False,
                 "reason": non_coredns_unavailable_reason or "dns-witness-cluster-ip-unavailable",
                 "delegatedTo": "flex-cilium-stage2-probe",
+                **extra_ports,
             }
         else:
             dns_backend_ports = {
                 "coreDns": {"udp": coredns_udp_port, "tcp": coredns_tcp_port},
                 "nonCoreDns": {"udp": non_coredns_udp_port, "tcp": non_coredns_tcp_port},
             }
-            non_coredns_witness_ok = (
-                plaintext_out.get("nonCoreDnsUdpReachable") is True
-                and plaintext_out.get("nonCoreDnsTcpReachable") is True
+
+            def _dns_obs(container, key):
+                val = container.get(key)
+                if not isinstance(val, dict):
+                    return None
+                tr = val.get("transportReachable")
+                va = val.get("validAnswer")
+                if (tr is not None and type(tr) is not bool) or type(va) is not bool:
+                    return None
+                out_rec = {"transportReachable": tr, "validAnswer": va}
+                if isinstance(val.get("outcome"), str) and val["outcome"]:
+                    out_rec["outcome"] = val["outcome"]
+                return out_rec
+
+            w_udp = _dns_obs(plaintext_out, "nonCoreDnsUdp")
+            w_tcp = _dns_obs(plaintext_out, "nonCoreDnsTcp")
+            c_udp = _dns_obs(governed_out, "coreDnsUdp")
+            c_tcp = _dns_obs(governed_out, "coreDnsTcp")
+            a_udp = _dns_obs(governed_out, "nonCoreDnsUdp")
+            a_tcp = _dns_obs(governed_out, "nonCoreDnsTcp")
+            dns_observations = {
+                "witness": {"udp": w_udp, "tcp": w_tcp},
+                "coreDns": {"udp": c_udp, "tcp": c_tcp},
+                "nonCoreDns": {"udp": a_udp, "tcp": a_tcp},
+            }
+
+            def _valid_answer(obs):
+                return obs is not None and obs["transportReachable"] is True and obs["validAnswer"] is True
+
+            def _transport_blocked(obs):
+                return (
+                    obs is not None
+                    and obs["transportReachable"] is False
+                    and obs["validAnswer"] is False
+                    and obs.get("outcome", "timeout") in ("timeout", "policy-rejected")
+                )
+
+            non_coredns_witness_ok = _valid_answer(w_udp) and _valid_answer(w_tcp)
+            coredns_resolved = _valid_answer(c_udp) and _valid_answer(c_tcp)
+            coredns_unreachable = (
+                (c_udp is not None and c_udp["transportReachable"] is False)
+                or (c_tcp is not None and c_tcp["transportReachable"] is False)
             )
-            coredns_resolved = (
-                governed_out.get("coreDnsUdpResolved") is True
-                and governed_out.get("coreDnsTcpResolved") is True
-            )
-            non_coredns_blocked = (
-                governed_out.get("nonCoreDnsUdpBlocked") is True
-                and governed_out.get("nonCoreDnsTcpBlocked") is True
-            )
+            non_coredns_blocked = _transport_blocked(a_udp) and _transport_blocked(a_tcp)
+            non_coredns_answered = _valid_answer(a_udp) or _valid_answer(a_tcp)
+
             if not (governed_witness and non_coredns_witness_ok):
                 cases["coredns-only-dns-convergence"] = {
                     "status": "blocked",
@@ -4256,6 +4430,7 @@ def _run_live_stage2_probe_namespace(
                     "reason": "non-coredns-dns-or-governed-witness-unreachable",
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "dnsBackendPorts": dns_backend_ports,
+                    "dnsObservations": dns_observations,
                 }
             elif coredns_resolved and non_coredns_blocked:
                 cases["coredns-only-dns-convergence"] = {
@@ -4264,15 +4439,39 @@ def _run_live_stage2_probe_namespace(
                     "reason": "coredns-only-dns-positive-and-negative-controls-verified",
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "dnsBackendPorts": dns_backend_ports,
+                    "dnsObservations": dns_observations,
                 }
-            else:
-                reason = "coredns-resolution-failed" if not coredns_resolved else "non-coredns-dns-not-blocked"
+            elif non_coredns_answered:
                 cases["coredns-only-dns-convergence"] = {
                     "status": "failed",
                     "witnessReachable": True,
-                    "reason": reason,
+                    "reason": "non-coredns-dns-not-blocked",
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "dnsBackendPorts": dns_backend_ports,
+                    "dnsObservations": dns_observations,
+                }
+            elif coredns_unreachable:
+                cases["coredns-only-dns-convergence"] = {
+                    "status": "failed",
+                    "witnessReachable": True,
+                    "reason": "coredns-resolution-failed",
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "dnsBackendPorts": dns_backend_ports,
+                    "dnsObservations": dns_observations,
+                }
+            else:
+                inc_reason = (
+                    "non-coredns-dns-observation-inconclusive"
+                    if not non_coredns_blocked
+                    else "coredns-dns-observation-inconclusive"
+                )
+                cases["coredns-only-dns-convergence"] = {
+                    "status": "not-run",
+                    "witnessReachable": True,
+                    "reason": inc_reason,
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "dnsBackendPorts": dns_backend_ports,
+                    "dnsObservations": dns_observations,
                 }
 
         # node-host-metadata-management-denials: apply controls applicable to the selected site
@@ -4700,12 +4899,33 @@ def _check_mandatory_case_consistency(
             or type(core_p.get("tcp")) is not int
             or type(alt_p.get("udp")) is not int
             or type(alt_p.get("tcp")) is not int
-            or not (1 <= core_p["udp"] <= 65535)
-            or not (1 <= core_p["tcp"] <= 65535)
-            or core_p["udp"] != alt_p["udp"]
-            or core_p["tcp"] != alt_p["tcp"]
+            or core_p["udp"] != 53
+            or core_p["tcp"] != 53
+            or alt_p["udp"] != 53
+            or alt_p["tcp"] != 53
         ):
-            return ("not-run", "dns-backend-ports-unverified-or-mismatched")
+            return ("not-run", "dns-backend-ports-must-be-53-for-workload-policy")
+        dns_obs = case_out.get("dnsObservations")
+        if not isinstance(dns_obs, dict):
+            return ("not-run", "dns-observations-unverified")
+        for group, req_tr, req_va in (
+            ("witness", True, True),
+            ("coreDns", True, True),
+            ("nonCoreDns", False, False),
+        ):
+            g_map = dns_obs.get(group)
+            if not isinstance(g_map, dict):
+                return ("not-run", "dns-observations-unverified")
+            for proto in ("udp", "tcp"):
+                entry = g_map.get(proto)
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("transportReachable") is not req_tr
+                    or entry.get("validAnswer") is not req_va
+                ):
+                    return ("not-run", "dns-observations-unverified-or-inconclusive")
+                if group == "nonCoreDns" and entry.get("outcome") not in ("timeout", "policy-rejected"):
+                    return ("not-run", "dns-observations-unverified-or-inconclusive")
     elif case_id == "large-payload-mtu-wireguard-recovery":
         sub = case_out.get("subResults", {})
         if sub.get("largePayloadTransfer") != "passed" or sub.get("wireguardRecovery") != "passed":
@@ -5556,6 +5776,7 @@ def evaluate_verify_governance(
             "siteControls",
             "comparisonRuntimeClass",
             "dnsBackendPorts",
+            "dnsObservations",
         ):
             if isinstance(raw_case.get(opt_field), (str, dict)):
                 case_out[opt_field] = copy.deepcopy(raw_case[opt_field])
