@@ -2411,7 +2411,7 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
         else:
             aks_nodes.add(name)
 
-    # copilot-proxy-aks-placement
+    # copilot-proxy-aks-placement: only verified after observing >=1 Ready proxy Pod on an AKS node.
     proxy_pods_doc = (
         runner.kubectl_get_absent_ok(
             target, ["get", "pods", "-A", "-l", "app.kubernetes.io/component=copilot-proxy", "-o", "json"]
@@ -2419,36 +2419,77 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
         or {}
     )
     proxy_pods = [p for p in proxy_pods_doc.get("items", []) if isinstance(p, dict)]
-    on_flex = [
-        p.get("metadata", {}).get("name", "<unnamed>")
-        for p in proxy_pods
-        if isinstance(p.get("spec"), dict) and p["spec"].get("nodeName") in flex_nodes
-    ]
-    unready_proxy = [
-        p.get("metadata", {}).get("name", "<unnamed>")
-        for p in proxy_pods
-        if not any(
-            isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"
-            for c in (p.get("status", {}).get("conditions", []) if isinstance(p.get("status"), dict) else [])
+    on_flex = []
+    unready_proxy = []
+    off_aks = []
+    ready_on_aks_pods = []
+    ready_on_aks_nodes = set()
+    for p in proxy_pods:
+        meta = p.get("metadata", {}) if isinstance(p.get("metadata"), dict) else {}
+        pname = meta.get("name", "<unnamed>")
+        pns = meta.get("namespace", "")
+        pod_id = f"{pns}/{pname}" if isinstance(pns, str) and pns else pname
+        spec = p.get("spec", {}) if isinstance(p.get("spec"), dict) else {}
+        node_name = spec.get("nodeName", "") if isinstance(spec.get("nodeName"), str) else ""
+        status = p.get("status", {}) if isinstance(p.get("status"), dict) else {}
+        phase = status.get("phase", "")
+        conds = status.get("conditions", []) if isinstance(status.get("conditions"), list) else []
+        is_ready = (
+            not meta.get("deletionTimestamp")
+            and phase not in ("Failed", "Succeeded")
+            and any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
         )
-    ]
-    if not aks_nodes:
-        results["copilot-proxy-aks-placement"] = {
-            "status": "failed",
-            "witnessReachable": False,
-            "reason": "no-aks-system-nodes-observed",
-        }
-    elif on_flex:
+        if node_name in flex_nodes:
+            on_flex.append(pod_id)
+        if not is_ready:
+            unready_proxy.append(pod_id)
+        elif node_name in aks_nodes and node_name not in flex_nodes:
+            ready_on_aks_pods.append(pod_id)
+            ready_on_aks_nodes.add(node_name)
+        elif node_name not in flex_nodes:
+            off_aks.append(pod_id)
+
+    if on_flex:
         results["copilot-proxy-aks-placement"] = {
             "status": "failed",
             "witnessReachable": True,
             "reason": "copilot-proxy-scheduled-on-flex-nodes:" + ",".join(sorted(on_flex)),
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+    elif not aks_nodes:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "no-aks-system-nodes-observed",
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+    elif not proxy_pods:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "not-run",
+            "witnessReachable": False,
+            "reason": "no-copilot-proxy-pods-observed",
+            "delegatedTo": "flex-cilium-live-cluster-check",
         }
     elif unready_proxy:
         results["copilot-proxy-aks-placement"] = {
             "status": "failed",
             "witnessReachable": False,
             "reason": "copilot-proxy-pods-not-ready:" + ",".join(sorted(unready_proxy)),
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+    elif off_aks:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "failed",
+            "witnessReachable": False,
+            "reason": "copilot-proxy-not-on-aks-nodes:" + ",".join(sorted(off_aks)),
+            "delegatedTo": "flex-cilium-live-cluster-check",
+        }
+    elif not ready_on_aks_pods:
+        results["copilot-proxy-aks-placement"] = {
+            "status": "not-run",
+            "witnessReachable": False,
+            "reason": "no-ready-copilot-proxy-pods-on-aks-nodes",
+            "delegatedTo": "flex-cilium-live-cluster-check",
         }
     else:
         results["copilot-proxy-aks-placement"] = {
@@ -2456,6 +2497,10 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
             "witnessReachable": True,
             "reason": "copilot-proxy-confined-to-aks-nodes",
             "delegatedTo": "flex-cilium-live-cluster-check",
+            "placement": {
+                "readyProxyPods": sorted(set(ready_on_aks_pods)),
+                "aksNodes": sorted(ready_on_aks_nodes),
+            },
         }
 
     # adx-mon-flex-mounts
@@ -2771,6 +2816,176 @@ def _ensure_non_endpoint_cidr_witnesses(cidr_hosts, aks, nodes_doc, cilium_cm, k
         ip_obj = parse_ipv4_address(host)
         if ip_obj is None or ip_obj in forbidden_ips or any(ip_obj in net for net in forbidden_networks):
             raise FlexCiliumError("cidr-witness-must-be-non-endpoint-ip")
+
+
+TCP_BLOCKED_OUTCOMES = ("timeout", "policy-rejected")
+HTTP_BLOCKED_OUTCOMES = ("timeout", "policy-rejected")
+
+
+def _normalize_tcp_obs(raw):
+    if not isinstance(raw, dict):
+        return None
+    tr = raw.get("transportReachable")
+    outcome = raw.get("outcome")
+    if (tr is not None and type(tr) is not bool) or not isinstance(outcome, str) or not outcome:
+        return None
+    return {"transportReachable": tr, "outcome": outcome}
+
+
+def _normalize_http_obs(raw):
+    if not isinstance(raw, dict):
+        return None
+    tr = raw.get("transportReachable")
+    hr = raw.get("httpResponded")
+    outcome = raw.get("outcome")
+    if (
+        (tr is not None and type(tr) is not bool)
+        or type(hr) is not bool
+        or not isinstance(outcome, str)
+        or not outcome
+    ):
+        return None
+    rec = {"transportReachable": tr, "httpResponded": hr, "outcome": outcome}
+    st = raw.get("status")
+    if type(st) is int:
+        rec["status"] = st
+    return rec
+
+
+def _tcp_connected(obs):
+    return obs is not None and obs["transportReachable"] is True and obs["outcome"] == "connected"
+
+
+def _tcp_blocked(obs):
+    return obs is not None and obs["transportReachable"] is False and obs["outcome"] in TCP_BLOCKED_OUTCOMES
+
+
+def _http_responded(obs, *, require_status=None):
+    if (
+        obs is None
+        or obs["transportReachable"] is not True
+        or obs["httpResponded"] is not True
+        or obs["outcome"] != "http-response"
+    ):
+        return False
+    st = obs.get("status")
+    if type(st) is not int or not (100 <= st <= 599):
+        return False
+    if require_status is not None and st != require_status:
+        return False
+    return True
+
+
+def _http_blocked(obs):
+    return (
+        obs is not None
+        and obs["transportReachable"] is False
+        and obs["httpResponded"] is False
+        and obs["outcome"] in HTTP_BLOCKED_OUTCOMES
+    )
+
+
+def _extract_verified_dns_peer(kube_dns_svc):
+    """Extract the selector-bound DNS peer identity from a live Service object."""
+    if not isinstance(kube_dns_svc, dict) or not kube_dns_svc:
+        return None, "kube-dns-service-unavailable"
+    meta = kube_dns_svc.get("metadata") if isinstance(kube_dns_svc.get("metadata"), dict) else {}
+    spec = kube_dns_svc.get("spec") if isinstance(kube_dns_svc.get("spec"), dict) else {}
+    name = meta.get("name", "")
+    ns = meta.get("namespace", "")
+    uid = meta.get("uid", "")
+    if not valid_dns_subdomain(name) or not valid_dns_label(ns):
+        return None, "kube-dns-service-identity-invalid"
+    if not valid_uid(uid):
+        return None, "kube-dns-service-uid-missing"
+    cluster_ip = spec.get("clusterIP", "")
+    if parse_ipv4_address(cluster_ip) is None:
+        return None, "kube-dns-cluster-ip-unavailable"
+    raw_cluster_ips = spec.get("clusterIPs")
+    if isinstance(raw_cluster_ips, list):
+        ipv4_ips = sorted({
+            str(ipaddress.ip_address(ip))
+            for ip in raw_cluster_ips
+            if parse_ipv4_address(ip) is not None
+        })
+        if ipv4_ips and ipv4_ips != [str(ipaddress.ip_address(cluster_ip))]:
+            return None, "kube-dns-cluster-ips-ambiguous"
+    selector = spec.get("selector")
+    if not isinstance(selector, dict) or len(selector) == 0:
+        return None, "kube-dns-service-selector-missing"
+    clean_selector = {}
+    for key, value in sorted(selector.items()):
+        if not _valid_qualified_label_key(key) or not isinstance(value, str) or (value != "" and not valid_uid(value)):
+            return None, "kube-dns-service-selector-invalid"
+        clean_selector[key] = value
+    return (
+        {
+            "name": name,
+            "namespace": ns,
+            "uid": uid,
+            "ips": [str(ipaddress.ip_address(cluster_ip))],
+            "podSelector": clean_selector,
+        },
+        "ok",
+    )
+
+
+def _validate_verified_dns_peer(raw_peer):
+    """Validate a recorded selector-bound DNS peer in a governance report."""
+    if not isinstance(raw_peer, dict):
+        return None
+    if set(raw_peer) != {"name", "namespace", "uid", "ips", "podSelector"}:
+        return None
+    name = raw_peer.get("name")
+    ns = raw_peer.get("namespace")
+    uid = raw_peer.get("uid")
+    ips = raw_peer.get("ips")
+    selector = raw_peer.get("podSelector")
+    if not valid_dns_subdomain(name) or not valid_dns_label(ns) or not valid_uid(uid):
+        return None
+    if not isinstance(ips, list) or len(ips) == 0:
+        return None
+    norm_ips = []
+    for raw_ip in ips:
+        if parse_ipv4_address(raw_ip) is None:
+            return None
+        norm_ips.append(str(ipaddress.ip_address(raw_ip)))
+    if len(set(norm_ips)) != len(norm_ips):
+        return None
+    if not isinstance(selector, dict) or len(selector) == 0:
+        return None
+    clean_selector = {}
+    for key, value in sorted(selector.items()):
+        if not _valid_qualified_label_key(key) or not isinstance(value, str) or (value != "" and not valid_uid(value)):
+            return None
+        clean_selector[key] = value
+    return {
+        "name": name,
+        "namespace": ns,
+        "uid": uid,
+        "ips": sorted(norm_ips),
+        "podSelector": clean_selector,
+    }
+
+
+def _canonical_dns_peer(peer):
+    raw_ips = peer.get("ips")
+    if not isinstance(raw_ips, list):
+        ips_tuple = ()
+    else:
+        ips_tuple = tuple(sorted({
+            str(ipaddress.ip_address(ip)) if parse_ipv4_address(ip) is not None else f"<invalid:{ip}>"
+            for ip in raw_ips
+        }))
+    raw_sel = peer.get("podSelector")
+    sel_tuple = tuple(sorted(raw_sel.items())) if isinstance(raw_sel, dict) else ()
+    return (
+        peer.get("name", ""),
+        peer.get("namespace", ""),
+        peer.get("uid", ""),
+        ips_tuple,
+        sel_tuple,
+    )
 
 
 def _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc):
@@ -3107,19 +3322,48 @@ def _stage2_dns_query_helpers_src():
         "  if connected: return {'transportReachable':True,'validAnswer':False,'outcome':'reply-error:'+type(exc).__name__}\n"
         "  return {'transportReachable':None,'validAnswer':False,'outcome':'inconclusive:'+type(exc).__name__}\n"
         " finally: s.close()\n"
-        "def tcp_open(host,port,timeout=3):\n"
+        "def tcp_probe(host,port,timeout=3):\n"
+        " s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.settimeout(timeout)\n"
         " try:\n"
-        "  with socket.create_connection((host,port),timeout=timeout): return True\n"
-        " except Exception: return False\n"
-        "def http_reachable(url,headers=None,timeout=2):\n"
-        " req=urllib.request.Request(url,headers=headers or {})\n"
+        "  s.connect((host,port))\n"
+        "  return {'transportReachable':True,'outcome':'connected'}\n"
+        " except (socket.timeout,TimeoutError):\n"
+        "  return {'transportReachable':False,'outcome':'timeout'}\n"
+        " except PermissionError:\n"
+        "  return {'transportReachable':False,'outcome':'policy-rejected'}\n"
+        " except ConnectionRefusedError:\n"
+        "  return {'transportReachable':None,'outcome':'connection-refused'}\n"
+        " except ConnectionResetError:\n"
+        "  return {'transportReachable':None,'outcome':'connection-reset'}\n"
+        " except Exception as exc:\n"
+        "  return {'transportReachable':None,'outcome':'inconclusive:'+type(exc).__name__}\n"
+        " finally: s.close()\n"
+        "def http_probe(url,headers=None,timeout=2):\n"
+        " p=urllib.parse.urlsplit(url)\n"
+        " host=p.hostname; port=p.port or (443 if p.scheme=='https' else 80)\n"
+        " path=(p.path or '/')+(('?'+p.query) if p.query else '')\n"
+        " conn=http.client.HTTPConnection(host,port,timeout=timeout)\n"
+        " connected=False\n"
         " try:\n"
-        "  with urllib.request.urlopen(req,timeout=timeout) as r: return True\n"
-        " except urllib.error.HTTPError:\n"
-        "  # Any HTTP status (including 400/403/404) proves the endpoint was reachable over the network.\n"
-        "  return True\n"
-        " except Exception:\n"
-        "  return False\n"
+        "  conn.connect(); connected=True\n"
+        "  conn.request('GET',path,headers=headers or {})\n"
+        "  resp=conn.getresponse()\n"
+        "  return {'transportReachable':True,'httpResponded':True,'status':int(resp.status),'outcome':'http-response'}\n"
+        " except (socket.timeout,TimeoutError):\n"
+        "  if connected: return {'transportReachable':True,'httpResponded':False,'outcome':'response-timeout'}\n"
+        "  return {'transportReachable':False,'httpResponded':False,'outcome':'timeout'}\n"
+        " except PermissionError:\n"
+        "  if connected: return {'transportReachable':True,'httpResponded':False,'outcome':'response-error:PermissionError'}\n"
+        "  return {'transportReachable':False,'httpResponded':False,'outcome':'policy-rejected'}\n"
+        " except ConnectionRefusedError:\n"
+        "  return {'transportReachable':None,'httpResponded':False,'outcome':'connection-refused'}\n"
+        " except (http.client.RemoteDisconnected,http.client.BadStatusLine,ConnectionResetError,BrokenPipeError,EOFError):\n"
+        "  if connected: return {'transportReachable':True,'httpResponded':False,'outcome':'closed-before-headers'}\n"
+        "  return {'transportReachable':None,'httpResponded':False,'outcome':'connection-reset'}\n"
+        " except Exception as exc:\n"
+        "  if connected: return {'transportReachable':True,'httpResponded':False,'outcome':'response-error:'+type(exc).__name__}\n"
+        "  return {'transportReachable':None,'httpResponded':False,'outcome':'inconclusive:'+type(exc).__name__}\n"
+        " finally: conn.close()\n"
     )
 
 
@@ -3141,7 +3385,7 @@ def _stage2_plaintext_control_script(
     meta_port=0,
 ):
     return (
-        "import json,socket,struct,urllib.error,urllib.request\n"
+        "import http.client,json,socket,struct,urllib.error,urllib.parse,urllib.request\n"
         + _stage2_dns_query_helpers_src()
         + f"strict_svc={strict_service_host!r}; aks_plain_ip={aks_plain_ip!r}; "
         f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port or 0)!r}; "
@@ -3155,27 +3399,45 @@ def _stage2_plaintext_control_script(
         "  out['plaintextRejected']=(r.status!=200)\n"
         "except Exception:\n"
         " out['plaintextRejected']=True\n"
-        "out['crossTunnelDeniedBlocked']=not http_reachable(f'http://{aks_plain_ip}:8080/health',timeout=3)\n"
+        "ct_d=http_probe(f'http://{aks_plain_ip}:8080/health',timeout=3)\n"
+        "out['crossTunnelDenied']=ct_d\n"
+        "out['crossTunnelDeniedBlocked']=bool(ct_d['transportReachable'] is False and ct_d['httpResponded'] is False and ct_d['outcome'] in ('timeout','policy-rejected'))\n"
         "if cidr_restricted_host and cidr_restricted_port:\n"
-        " out['cidrRestrictedWitnessReachable']=tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        " cr_w=tcp_probe(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        " out['cidrRestrictedWitness']=cr_w\n"
+        " out['cidrRestrictedWitnessReachable']=bool(cr_w['transportReachable'] is True and cr_w['outcome']=='connected')\n"
         "if cidr_outside_host and cidr_outside_port:\n"
-        " out['cidrOutsideWitnessReachable']=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        " co_w=tcp_probe(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        " out['cidrOutsideWitness']=co_w\n"
+        " out['cidrOutsideWitnessReachable']=bool(co_w['transportReachable'] is True and co_w['outcome']=='connected')\n"
         "if non_coredns_ip:\n"
         " u=dns_udp_probe(non_coredns_ip,strict_svc); t=dns_tcp_probe(non_coredns_ip,strict_svc)\n"
         " out['nonCoreDnsUdp']=u; out['nonCoreDnsTcp']=t\n"
         " out['nonCoreDnsUdpReachable']=bool(u['transportReachable'] is True and u['validAnswer'] is True)\n"
         " out['nonCoreDnsTcpReachable']=bool(t['transportReachable'] is True and t['validAnswer'] is True)\n"
         "if flex_host_ip:\n"
-        " out['localHostWitnessReachable']=tcp_open(flex_host_ip,10250)\n"
+        " lh_w=tcp_probe(flex_host_ip,10250)\n"
+        " out['localHostWitness']=lh_w\n"
+        " out['localHostWitnessReachable']=bool(lh_w['transportReachable'] is True and lh_w['outcome']=='connected')\n"
         "if aks_host_ip:\n"
-        " out['remoteNodeWitnessReachable']=tcp_open(aks_host_ip,10250)\n"
+        " rn_w=tcp_probe(aks_host_ip,10250)\n"
+        " out['remoteNodeWitness']=rn_w\n"
+        " out['remoteNodeWitnessReachable']=bool(rn_w['transportReachable'] is True and rn_w['outcome']=='connected')\n"
         "if site_type=='azure':\n"
-        " out['imdsWitnessReachable']=http_reachable('http://169.254.169.254/metadata/instance?api-version=2021-02-01',{'Metadata':'true'},timeout=2)\n"
-        " out['wireserverWitnessReachable']=tcp_open('168.63.129.16',80,timeout=2)\n"
+        " im_w=http_probe('http://169.254.169.254/metadata/instance?api-version=2021-02-01',{'Metadata':'true'},timeout=2)\n"
+        " out['imdsWitness']=im_w\n"
+        " out['imdsWitnessReachable']=bool(im_w['transportReachable'] is True and im_w['httpResponded'] is True and im_w['outcome']=='http-response')\n"
+        " ws_w=tcp_probe('168.63.129.16',80,timeout=2)\n"
+        " out['wireserverWitness']=ws_w\n"
+        " out['wireserverWitnessReachable']=bool(ws_w['transportReachable'] is True and ws_w['outcome']=='connected')\n"
         "if meta_host and meta_port:\n"
-        " out['metadataTargetWitnessReachable']=tcp_open(meta_host,meta_port,timeout=3)\n"
+        " mt_w=tcp_probe(meta_host,meta_port,timeout=3)\n"
+        " out['metadataTargetWitness']=mt_w\n"
+        " out['metadataTargetWitnessReachable']=bool(mt_w['transportReachable'] is True and mt_w['outcome']=='connected')\n"
         "if mgmt_host and mgmt_port:\n"
-        " out['managementWitnessReachable']=tcp_open(mgmt_host,mgmt_port)\n"
+        " mg_w=tcp_probe(mgmt_host,mgmt_port)\n"
+        " out['managementWitness']=mg_w\n"
+        " out['managementWitnessReachable']=bool(mg_w['transportReachable'] is True and mg_w['outcome']=='connected')\n"
         "print(json.dumps(out))\n"
     )
 
@@ -3199,7 +3461,7 @@ def _stage2_governed_egress_probe_script(
     meta_port=0,
 ):
     return (
-        "import json,socket,struct,urllib.error,urllib.request\n"
+        "import http.client,json,socket,struct,urllib.error,urllib.parse,urllib.request\n"
         + _stage2_dns_query_helpers_src()
         + f"aks_plain_ip={aks_plain_ip!r}; svc_host={service_host!r}; "
         f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port or 0)!r}; "
@@ -3208,16 +3470,18 @@ def _stage2_governed_egress_probe_script(
         f"aks_host_ip={aks_host_ip!r}; mgmt_host={mgmt_host!r}; mgmt_port={int(mgmt_port or 0)!r}; "
         f"site_type={site_type!r}; meta_host={meta_host!r}; meta_port={int(meta_port or 0)!r}\n"
         "out={}\n"
-        "try:\n"
-        " with urllib.request.urlopen(f'http://{aks_plain_ip}:8080/health',timeout=5) as r:\n"
-        "  out['governedWitnessReachable']=(r.status==200)\n"
-        "except Exception:\n"
-        " out['governedWitnessReachable']=False\n"
+        "gw=http_probe(f'http://{aks_plain_ip}:8080/health',timeout=5)\n"
+        "out['governedWitness']=gw\n"
+        "out['governedWitnessReachable']=bool(gw['transportReachable'] is True and gw['httpResponded'] is True and gw.get('status')==200)\n"
         "out['crossTunnelAllowed']=out['governedWitnessReachable']\n"
         "if cidr_outside_host and cidr_outside_port:\n"
-        " out['cidrOutsideBlockedBeforeOverlap']=not tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        " co_p1=tcp_probe(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        " out['cidrOutsideBeforeOverlap']=co_p1\n"
+        " out['cidrOutsideBlockedBeforeOverlap']=bool(co_p1['transportReachable'] is False and co_p1['outcome'] in ('timeout','policy-rejected'))\n"
         "if cidr_restricted_host and cidr_restricted_port:\n"
-        " out['cidrRestrictedBlocked']=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        " cr_p1=tcp_probe(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        " out['cidrRestrictedPhase1']=cr_p1\n"
+        " out['cidrRestrictedBlocked']=bool(cr_p1['transportReachable'] is False and cr_p1['outcome'] in ('timeout','policy-rejected'))\n"
         "if kube_dns_ip:\n"
         " cu=dns_udp_probe(kube_dns_ip,svc_host); ct=dns_tcp_probe(kube_dns_ip,svc_host)\n"
         " out['coreDnsUdp']=cu; out['coreDnsTcp']=ct\n"
@@ -3229,16 +3493,28 @@ def _stage2_governed_egress_probe_script(
         " out['nonCoreDnsUdpBlocked']=bool(au['transportReachable'] is False and au['validAnswer'] is False)\n"
         " out['nonCoreDnsTcpBlocked']=bool(at['transportReachable'] is False and at['validAnswer'] is False)\n"
         "if flex_host_ip:\n"
-        " out['localHostBlocked']=not tcp_open(flex_host_ip,10250)\n"
+        " lh=tcp_probe(flex_host_ip,10250)\n"
+        " out['localHost']=lh\n"
+        " out['localHostBlocked']=bool(lh['transportReachable'] is False and lh['outcome'] in ('timeout','policy-rejected'))\n"
         "if aks_host_ip:\n"
-        " out['remoteNodeBlocked']=not tcp_open(aks_host_ip,10250)\n"
+        " rn=tcp_probe(aks_host_ip,10250)\n"
+        " out['remoteNode']=rn\n"
+        " out['remoteNodeBlocked']=bool(rn['transportReachable'] is False and rn['outcome'] in ('timeout','policy-rejected'))\n"
         "if site_type=='azure':\n"
-        " out['imdsBlocked']=not http_reachable('http://169.254.169.254/metadata/instance?api-version=2021-02-01',{'Metadata':'true'},timeout=2)\n"
-        " out['wireserverBlocked']=not tcp_open('168.63.129.16',80,timeout=2)\n"
+        " im=http_probe('http://169.254.169.254/metadata/instance?api-version=2021-02-01',{'Metadata':'true'},timeout=2)\n"
+        " out['imds']=im\n"
+        " out['imdsBlocked']=bool(im['transportReachable'] is False and im['httpResponded'] is False and im['outcome'] in ('timeout','policy-rejected'))\n"
+        " ws=tcp_probe('168.63.129.16',80,timeout=2)\n"
+        " out['wireserver']=ws\n"
+        " out['wireserverBlocked']=bool(ws['transportReachable'] is False and ws['outcome'] in ('timeout','policy-rejected'))\n"
         "if meta_host and meta_port:\n"
-        " out['metadataTargetBlocked']=not tcp_open(meta_host,meta_port,timeout=3)\n"
+        " mt=tcp_probe(meta_host,meta_port,timeout=3)\n"
+        " out['metadataTarget']=mt\n"
+        " out['metadataTargetBlocked']=bool(mt['transportReachable'] is False and mt['outcome'] in ('timeout','policy-rejected'))\n"
         "if mgmt_host and mgmt_port:\n"
-        " out['managementBlocked']=not tcp_open(mgmt_host,mgmt_port,timeout=3)\n"
+        " mg=tcp_probe(mgmt_host,mgmt_port,timeout=3)\n"
+        " out['management']=mg\n"
+        " out['managementBlocked']=bool(mg['transportReachable'] is False and mg['outcome'] in ('timeout','policy-rejected'))\n"
         "print(json.dumps(out))\n"
     )
 
@@ -3247,14 +3523,20 @@ def _stage2_cidr_overlap_probe_script(cidr_outside_host, cidr_outside_port, cidr
     # Test the newly-allowed outside witness BEFORE and AFTER testing the denied restricted
     # witness so an observation straddling policy application cannot credit an earlier denial.
     return (
-        "import json,socket,struct,urllib.error,urllib.request\n"
+        "import http.client,json,socket,struct,urllib.error,urllib.parse,urllib.request\n"
         + _stage2_dns_query_helpers_src()
         + f"cidr_outside_host={cidr_outside_host!r}; cidr_outside_port={int(cidr_outside_port)!r}; "
         f"cidr_restricted_host={cidr_restricted_host!r}; cidr_restricted_port={int(cidr_restricted_port)!r}\n"
-        "outside_before=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
-        "restricted_blocked=not tcp_open(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
-        "outside_after=tcp_open(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        "ob=tcp_probe(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        "rb=tcp_probe(cidr_restricted_host,cidr_restricted_port,timeout=3)\n"
+        "oa=tcp_probe(cidr_outside_host,cidr_outside_port,timeout=3)\n"
+        "outside_before=bool(ob['transportReachable'] is True and ob['outcome']=='connected')\n"
+        "restricted_blocked=bool(rb['transportReachable'] is False and rb['outcome'] in ('timeout','policy-rejected'))\n"
+        "outside_after=bool(oa['transportReachable'] is True and oa['outcome']=='connected')\n"
         "out={\n"
+        " 'outsideBeforeObs': ob,\n"
+        " 'restrictedObs': rb,\n"
+        " 'outsideAfterObs': oa,\n"
         " 'outsideAllowedBefore': outside_before,\n"
         " 'restrictedBlocked': restricted_blocked,\n"
         " 'outsideAllowedAfter': outside_after,\n"
@@ -3529,13 +3811,12 @@ def _run_live_stage2_probe_namespace(
         kube_dns_svc = runner.kubectl_get_absent_ok(
             target, ["get", "service", "kube-dns", "-n", "kube-system", "-o", "json"]
         ) or {}
-        kube_dns_ip = kube_dns_svc.get("spec", {}).get("clusterIP", "") if isinstance(kube_dns_svc.get("spec"), dict) else ""
-        if parse_ipv4_address(kube_dns_ip) is None:
-            kube_dns_ip = ""
+        verified_dns_peer, dns_peer_reason = _extract_verified_dns_peer(kube_dns_svc)
+        kube_dns_ip = verified_dns_peer["ips"][0] if verified_dns_peer is not None else ""
         coredns_udp_port, coredns_tcp_port, coredns_port_reason = (
             _resolve_kube_dns_backend_ports(target, runner, kube_dns_svc)
-            if kube_dns_ip
-            else (None, None, "kube-dns-cluster-ip-unavailable")
+            if verified_dns_peer is not None
+            else (None, None, dns_peer_reason)
         )
 
         resolved_istio_rev = istio_revision or _discover_istio_revision(target, runner)
@@ -3725,8 +4006,8 @@ def _run_live_stage2_probe_namespace(
         else:
             non_coredns_unavailable_reason = (
                 f"coredns-backend-port-unresolved:{coredns_port_reason}"
-                if kube_dns_ip
-                else "dns-witness-cluster-ip-unavailable"
+                if verified_dns_peer is not None
+                else dns_peer_reason
             )
 
         # Sidecar-injected Flex probe Pod mounting the NFS HOME PVC with CetiRun HOME fsGroup (1024).
@@ -3903,25 +4184,25 @@ def _run_live_stage2_probe_namespace(
         #   egress.toCIDR so outside is default-denied in Phase 1. Phase 2 then adds an overlapping
         #   allow-all NetworkPolicy; observing outside flip from blocked (Phase 1) to allowed (Phase 2)
         #   proves the overlapping policy actually took effect in the datapath while restricted stays denied.
-        # Match CetiRun's real Sandbox policy compiler: DNS peers are granted ONLY port 53 UDP/TCP.
+        # Match CetiRun's real Sandbox policy compiler (sandboxpolicy/network.go peerSelector):
+        # DNS peers are selected by their actual Service namespace + podSelector and granted ONLY port 53 UDP/TCP.
         egress_rules = [
             {
                 "toEndpoints": [{"matchLabels": {STAGE2_RUN_LABEL: run, "role": "aks-plain-witness"}}],
                 "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
             },
-            {
-                "toEndpoints": [{
-                    "matchLabels": {
-                        "k8s:io.kubernetes.pod.namespace": "kube-system",
-                        "k8s-app": "kube-dns",
-                    },
-                }],
+        ]
+        if verified_dns_peer is not None:
+            dns_match_labels = {"k8s:io.kubernetes.pod.namespace": verified_dns_peer["namespace"]}
+            for sel_key, sel_val in sorted(verified_dns_peer["podSelector"].items()):
+                dns_match_labels[f"k8s:{sel_key}"] = sel_val
+            egress_rules.append({
+                "toEndpoints": [{"matchLabels": dns_match_labels}],
                 "toPorts": [{"ports": [
                     {"port": "53", "protocol": "UDP"},
                     {"port": "53", "protocol": "TCP"},
                 ]}],
-            },
-        ]
+            })
         deny_cidrs = ["169.254.169.254/32", "168.63.129.16/32"]
         if cidr_outside_host and cidr_outside_port and cidr_restricted_host and cidr_restricted_port:
             egress_rules.append({
@@ -4069,37 +4350,44 @@ def _run_live_stage2_probe_namespace(
                     overlap_script,
                 )
                 if (
-                    cidr_overlap_out.get("outsideAllowedBefore") is True
-                    and cidr_overlap_out.get("outsideAllowedAfter") is True
+                    _tcp_connected(_normalize_tcp_obs(cidr_overlap_out.get("outsideBeforeObs")))
+                    and _tcp_connected(_normalize_tcp_obs(cidr_overlap_out.get("outsideAfterObs")))
                 ):
                     break
                 if attempt + 1 < max_attempts and poll_interval > 0:
                     time.sleep(poll_interval)
-            outside_blocked_before_overlap = governed_out.get("cidrOutsideBlockedBeforeOverlap") is True
-            overlap_policy_observed = (
-                outside_blocked_before_overlap
-                and cidr_overlap_out.get("outsideAllowedBefore") is True
-                and cidr_overlap_out.get("outsideAllowedAfter") is True
-            )
+            rw_obs = _normalize_tcp_obs(plaintext_out.get("cidrRestrictedWitness"))
+            ow_obs = _normalize_tcp_obs(plaintext_out.get("cidrOutsideWitness"))
+            p1_out_obs = _normalize_tcp_obs(governed_out.get("cidrOutsideBeforeOverlap"))
+            p1_rest_obs = _normalize_tcp_obs(governed_out.get("cidrRestrictedPhase1"))
+            p2_out_before_obs = _normalize_tcp_obs(cidr_overlap_out.get("outsideBeforeObs"))
+            p2_rest_obs = _normalize_tcp_obs(cidr_overlap_out.get("restrictedObs"))
+            p2_out_after_obs = _normalize_tcp_obs(cidr_overlap_out.get("outsideAfterObs"))
+            outside_blocked_before_overlap = _tcp_blocked(p1_out_obs)
+            outside_allowed_phase2 = _tcp_connected(p2_out_before_obs) and _tcp_connected(p2_out_after_obs)
+            overlap_policy_observed = outside_blocked_before_overlap and outside_allowed_phase2
             cases["_flexCidrObservation"] = {
                 "runtimeClassName": runtime_class,
                 "flexNode": governed_node,
                 "restrictedWitness": f"{cidr_restricted_host}:{cidr_restricted_port}",
                 "outsideWitness": f"{cidr_outside_host}:{cidr_outside_port}",
                 "nonEndpointVerified": True,
-                "cidrRestrictedWitnessReachable": plaintext_out.get("cidrRestrictedWitnessReachable") is True,
-                "cidrOutsideWitnessReachable": plaintext_out.get("cidrOutsideWitnessReachable") is True,
+                "cidrRestrictedWitnessReachable": _tcp_connected(rw_obs),
+                "cidrOutsideWitnessReachable": _tcp_connected(ow_obs),
                 "cidrOutsideBlockedBeforeOverlap": outside_blocked_before_overlap,
                 "cidrOverlapPolicyObserved": overlap_policy_observed,
-                "cidrOutsideAllowed": (
-                    cidr_overlap_out.get("outsideAllowedBefore") is True
-                    and cidr_overlap_out.get("outsideAllowedAfter") is True
-                ),
-                "cidrRestrictedBlocked": governed_out.get("cidrRestrictedBlocked") is True,
-                "cidrDenyOverOverlappingAllow": (
-                    overlap_policy_observed
-                    and cidr_overlap_out.get("restrictedBlocked") is True
-                ),
+                "cidrOutsideAllowed": outside_allowed_phase2,
+                "cidrRestrictedBlocked": _tcp_blocked(p1_rest_obs),
+                "cidrDenyOverOverlappingAllow": overlap_policy_observed and _tcp_blocked(p2_rest_obs),
+                "transportObservations": {
+                    "restrictedWitness": rw_obs,
+                    "outsideWitness": ow_obs,
+                    "outsideBeforeOverlap": p1_out_obs,
+                    "restrictedBeforeOverlap": p1_rest_obs,
+                    "outsideAllowedBefore": p2_out_before_obs,
+                    "restrictedDuringOverlap": p2_rest_obs,
+                    "outsideAllowedAfter": p2_out_after_obs,
+                },
             }
 
         # pool-scoped-nfs-provisioning: separate provisioning/RW from cross-pool export isolation.
@@ -4136,22 +4424,50 @@ def _run_live_stage2_probe_namespace(
             },
         }
 
-        # cross-tunnel-from-endpoints: require verified Flex->AKS placement plus BOTH allowed and denied controls.
+        # cross-tunnel-from-endpoints: require verified Flex->AKS placement plus BOTH allowed and denied controls;
+        # inconclusive HTTP/TCP outcomes (e.g. server closed before headers or connection refused) stay unverified.
         placement_ok = (
             aks_plain_node in aks_nodes
             and governed_node in flex_nodes
             and plaintext_node in flex_nodes
         )
-        allowed_ok = governed_out.get("crossTunnelAllowed") is True
-        denied_ok = plaintext_out.get("crossTunnelDeniedBlocked") is True
+        ct_allowed_obs = _normalize_http_obs(governed_out.get("governedWitness"))
+        ct_denied_obs = _normalize_http_obs(plaintext_out.get("crossTunnelDenied"))
+        allowed_ok = _http_responded(ct_allowed_obs, require_status=200)
+        allowed_blocked = _http_blocked(ct_allowed_obs)
+        denied_ok = _http_blocked(ct_denied_obs)
+        denied_leaked = _http_responded(ct_denied_obs)
         if not placement_ok:
             tunnel_status, tunnel_reason = "failed", "cross-tunnel-pod-placement-unverified"
+            allowed_sub = "passed" if allowed_ok else ("failed" if allowed_blocked else "not-run")
+            denied_sub = "passed" if denied_ok else ("failed" if denied_leaked else "not-run")
         elif not allowed_ok:
-            tunnel_status, tunnel_reason = "failed", "cross-tunnel-allowed-sender-failed"
+            if allowed_blocked:
+                tunnel_status, tunnel_reason, allowed_sub = "failed", "cross-tunnel-allowed-sender-failed", "failed"
+            else:
+                tunnel_status, tunnel_reason, allowed_sub = "not-run", "cross-tunnel-allowed-control-inconclusive", "not-run"
+            denied_sub = "passed" if denied_ok else ("failed" if denied_leaked else "not-run")
+        elif denied_leaked:
+            tunnel_status, tunnel_reason, allowed_sub, denied_sub = (
+                "failed",
+                "cross-tunnel-unselected-sender-not-denied",
+                "passed",
+                "failed",
+            )
         elif not denied_ok:
-            tunnel_status, tunnel_reason = "failed", "cross-tunnel-unselected-sender-not-denied"
+            tunnel_status, tunnel_reason, allowed_sub, denied_sub = (
+                "not-run",
+                "cross-tunnel-denied-control-inconclusive",
+                "passed",
+                "not-run",
+            )
         else:
-            tunnel_status, tunnel_reason = "passed", "cross-tunnel-from-endpoints-allowed-and-denied-verified"
+            tunnel_status, tunnel_reason, allowed_sub, denied_sub = (
+                "passed",
+                "cross-tunnel-from-endpoints-allowed-and-denied-verified",
+                "passed",
+                "passed",
+            )
         cases["cross-tunnel-from-endpoints"] = {
             "status": tunnel_status,
             "witnessReachable": bool(allowed_ok),
@@ -4164,8 +4480,12 @@ def _run_live_stage2_probe_namespace(
                 "deniedFlexNode": plaintext_node,
             },
             "subResults": {
-                "allowedControl": "passed" if allowed_ok else "failed",
-                "deniedControl": "passed" if denied_ok else "failed",
+                "allowedControl": allowed_sub,
+                "deniedControl": denied_sub,
+            },
+            "transportObservations": {
+                "allowedControl": ct_allowed_obs,
+                "deniedControl": ct_denied_obs,
             },
         }
 
@@ -4351,9 +4671,11 @@ def _run_live_stage2_probe_namespace(
                 }
 
         # coredns-only-dns-convergence
-        governed_witness = governed_out.get("governedWitnessReachable") is True
+        governed_witness = _http_responded(ct_allowed_obs, require_status=200)
+        dns_peer_extra = {"dnsPeer": copy.deepcopy(verified_dns_peer)} if verified_dns_peer is not None else {}
         if (
-            not kube_dns_ip
+            verified_dns_peer is None
+            or not kube_dns_ip
             or not non_coredns_ip
             or coredns_udp_port != 53
             or coredns_tcp_port != 53
@@ -4368,8 +4690,9 @@ def _run_live_stage2_probe_namespace(
             cases["coredns-only-dns-convergence"] = {
                 "status": "not-run",
                 "witnessReachable": False,
-                "reason": non_coredns_unavailable_reason or "dns-witness-cluster-ip-unavailable",
+                "reason": non_coredns_unavailable_reason or dns_peer_reason or "dns-witness-cluster-ip-unavailable",
                 "delegatedTo": "flex-cilium-stage2-probe",
+                **dns_peer_extra,
                 **extra_ports,
             }
         else:
@@ -4429,6 +4752,7 @@ def _run_live_stage2_probe_namespace(
                     "witnessReachable": False,
                     "reason": "non-coredns-dns-or-governed-witness-unreachable",
                     "delegatedTo": "flex-cilium-stage2-probe",
+                    **dns_peer_extra,
                     "dnsBackendPorts": dns_backend_ports,
                     "dnsObservations": dns_observations,
                 }
@@ -4438,6 +4762,7 @@ def _run_live_stage2_probe_namespace(
                     "witnessReachable": True,
                     "reason": "coredns-only-dns-positive-and-negative-controls-verified",
                     "delegatedTo": "flex-cilium-stage2-probe",
+                    **dns_peer_extra,
                     "dnsBackendPorts": dns_backend_ports,
                     "dnsObservations": dns_observations,
                 }
@@ -4447,6 +4772,7 @@ def _run_live_stage2_probe_namespace(
                     "witnessReachable": True,
                     "reason": "non-coredns-dns-not-blocked",
                     "delegatedTo": "flex-cilium-stage2-probe",
+                    **dns_peer_extra,
                     "dnsBackendPorts": dns_backend_ports,
                     "dnsObservations": dns_observations,
                 }
@@ -4456,6 +4782,7 @@ def _run_live_stage2_probe_namespace(
                     "witnessReachable": True,
                     "reason": "coredns-resolution-failed",
                     "delegatedTo": "flex-cilium-stage2-probe",
+                    **dns_peer_extra,
                     "dnsBackendPorts": dns_backend_ports,
                     "dnsObservations": dns_observations,
                 }
@@ -4470,13 +4797,14 @@ def _run_live_stage2_probe_namespace(
                     "witnessReachable": True,
                     "reason": inc_reason,
                     "delegatedTo": "flex-cilium-stage2-probe",
+                    **dns_peer_extra,
                     "dnsBackendPorts": dns_backend_ports,
                     "dnsObservations": dns_observations,
                 }
 
         # node-host-metadata-management-denials: apply controls applicable to the selected site
         # (azure: IMDS + WireServer required; non-azure: Azure fabric marked not-applicable,
-        # optional --metadata-target verified if provided; never count an unreachable control as denial).
+        # optional --metadata-target verified if provided; keep inconclusive HTTP/TCP results unverified).
         if not management_target:
             cases["node-host-metadata-management-denials"] = {
                 "status": "not-run",
@@ -4497,50 +4825,85 @@ def _run_live_stage2_probe_namespace(
                 "managementTarget": management_target,
                 "azureFabric": "applicable" if site_type == "azure" else "not-applicable",
             }
+            target_specs = [
+                ("local-host", "tcp", plaintext_out.get("localHostWitness"), governed_out.get("localHost")),
+                ("remote-node", "tcp", plaintext_out.get("remoteNodeWitness"), governed_out.get("remoteNode")),
+                ("management", "tcp", plaintext_out.get("managementWitness"), governed_out.get("management")),
+            ]
             if site_type == "azure":
-                metadata_witness_ok = (
-                    plaintext_out.get("imdsWitnessReachable") is True
-                    and plaintext_out.get("wireserverWitnessReachable") is True
-                )
+                target_specs.extend([
+                    ("imds", "http", plaintext_out.get("imdsWitness"), governed_out.get("imds")),
+                    ("wireserver", "tcp", plaintext_out.get("wireserverWitness"), governed_out.get("wireserver")),
+                ])
             elif meta_host and meta_port:
-                metadata_witness_ok = plaintext_out.get("metadataTargetWitnessReachable") is True
                 site_controls["metadataTarget"] = "applicable"
                 site_controls["metadataTargetAddress"] = metadata_target
+                target_specs.append((
+                    "metadata-target",
+                    "tcp",
+                    plaintext_out.get("metadataTargetWitness"),
+                    governed_out.get("metadataTarget"),
+                ))
+            else:
+                site_controls["metadataTarget"] = "not-configured"
+
+            transport_obs = {}
+            witness_state = {}
+            denial_state = {}
+            for name, kind, raw_w, raw_g in target_specs:
+                if kind == "http":
+                    w_obs = _normalize_http_obs(raw_w)
+                    g_obs = _normalize_http_obs(raw_g)
+                    w_ok = _http_responded(w_obs)
+                    g_blocked = _http_blocked(g_obs)
+                    g_leaked = _http_responded(g_obs)
+                else:
+                    w_obs = _normalize_tcp_obs(raw_w)
+                    g_obs = _normalize_tcp_obs(raw_g)
+                    w_ok = _tcp_connected(w_obs)
+                    g_blocked = _tcp_blocked(g_obs)
+                    g_leaked = _tcp_connected(g_obs)
+                transport_obs[name] = {"witness": w_obs, "governed": g_obs}
+                witness_state[name] = w_ok
+                if g_blocked:
+                    denial_state[name] = "blocked"
+                elif g_leaked:
+                    denial_state[name] = "leaked"
+                else:
+                    denial_state[name] = "inconclusive"
+
+            if site_type == "azure":
+                metadata_witness_ok = witness_state["imds"] and witness_state["wireserver"]
+                if not metadata_witness_ok:
+                    site_controls["azureFabric"] = "blocked"
+                elif denial_state["imds"] == "leaked" or denial_state["wireserver"] == "leaked":
+                    site_controls["azureFabric"] = "failed"
+                elif denial_state["imds"] == "inconclusive" or denial_state["wireserver"] == "inconclusive":
+                    site_controls["azureFabric"] = "not-run"
+                else:
+                    site_controls["azureFabric"] = "verified"
+            elif meta_host and meta_port:
+                metadata_witness_ok = witness_state["metadata-target"]
+                if not metadata_witness_ok:
+                    site_controls["metadataTarget"] = "blocked"
+                elif denial_state["metadata-target"] == "leaked":
+                    site_controls["metadataTarget"] = "failed"
+                elif denial_state["metadata-target"] == "inconclusive":
+                    site_controls["metadataTarget"] = "not-run"
+                else:
+                    site_controls["metadataTarget"] = "verified"
             else:
                 metadata_witness_ok = True
-                site_controls["metadataTarget"] = "not-configured"
 
             host_witnesses_ok = (
                 governed_witness
                 and metadata_witness_ok
-                and plaintext_out.get("localHostWitnessReachable") is True
-                and plaintext_out.get("remoteNodeWitnessReachable") is True
-                and plaintext_out.get("managementWitnessReachable") is True
+                and witness_state["local-host"]
+                and witness_state["remote-node"]
+                and witness_state["management"]
             )
-            denials = {
-                "local-host": governed_out.get("localHostBlocked") is True,
-                "remote-node": governed_out.get("remoteNodeBlocked") is True,
-                "management": governed_out.get("managementBlocked") is True,
-            }
-            if site_type == "azure":
-                denials["imds"] = governed_out.get("imdsBlocked") is True
-                denials["wireserver"] = governed_out.get("wireserverBlocked") is True
-                if metadata_witness_ok and denials["imds"] and denials["wireserver"]:
-                    site_controls["azureFabric"] = "verified"
-                elif not metadata_witness_ok:
-                    site_controls["azureFabric"] = "blocked"
-                else:
-                    site_controls["azureFabric"] = "failed"
-            elif meta_host and meta_port:
-                denials["metadata-target"] = governed_out.get("metadataTargetBlocked") is True
-                if metadata_witness_ok and denials["metadata-target"]:
-                    site_controls["metadataTarget"] = "verified"
-                elif not metadata_witness_ok:
-                    site_controls["metadataTarget"] = "blocked"
-                else:
-                    site_controls["metadataTarget"] = "failed"
-
-            leaked = sorted(name for name, blocked in denials.items() if not blocked)
+            leaked = sorted(name for name, st in denial_state.items() if st == "leaked")
+            inconclusive = sorted(name for name, st in denial_state.items() if st == "inconclusive")
             if not host_witnesses_ok:
                 reason = (
                     "metadata-positive-witness-unreachable"
@@ -4553,6 +4916,7 @@ def _run_live_stage2_probe_namespace(
                     "reason": reason,
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "siteControls": site_controls,
+                    "transportObservations": transport_obs,
                 }
             elif leaked:
                 cases["node-host-metadata-management-denials"] = {
@@ -4561,6 +4925,16 @@ def _run_live_stage2_probe_namespace(
                     "reason": "egress-denial-leaked:" + ",".join(leaked),
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "siteControls": site_controls,
+                    "transportObservations": transport_obs,
+                }
+            elif inconclusive:
+                cases["node-host-metadata-management-denials"] = {
+                    "status": "not-run",
+                    "witnessReachable": True,
+                    "reason": "egress-denial-inconclusive:" + ",".join(inconclusive),
+                    "delegatedTo": "flex-cilium-stage2-probe",
+                    "siteControls": site_controls,
+                    "transportObservations": transport_obs,
                 }
             else:
                 cases["node-host-metadata-management-denials"] = {
@@ -4569,6 +4943,7 @@ def _run_live_stage2_probe_namespace(
                     "reason": "node-host-metadata-management-denials-verified",
                     "delegatedTo": "flex-cilium-stage2-probe",
                     "siteControls": site_controls,
+                    "transportObservations": transport_obs,
                 }
     except FlexCiliumError as error:
         probe_error = error.reason
@@ -4812,6 +5187,15 @@ def _cidr_observation_passed(obs, expected_runtime_class):
     parsed_outside = _parse_non_special_ipv4_host_port(obs.get("outsideWitness", ""))
     if parsed_restricted is None or parsed_outside is None or parsed_restricted[0] == parsed_outside[0]:
         return False
+    t_obs = obs.get("transportObservations")
+    if not isinstance(t_obs, dict):
+        return False
+    for conn_key in ("restrictedWitness", "outsideWitness", "outsideAllowedBefore", "outsideAllowedAfter"):
+        if not _tcp_connected(_normalize_tcp_obs(t_obs.get(conn_key))):
+            return False
+    for blk_key in ("outsideBeforeOverlap", "restrictedBeforeOverlap", "restrictedDuringOverlap"):
+        if not _tcp_blocked(_normalize_tcp_obs(t_obs.get(blk_key))):
+            return False
     return (
         obs.get("runtimeClassName") == expected_runtime_class
         and obs.get("nonEndpointVerified") is True
@@ -4886,7 +5270,39 @@ def _check_mandatory_case_consistency(
             elif site_controls.get("metadataTarget") == "verified":
                 if _parse_ipv4_host_port(site_controls.get("metadataTargetAddress")) is None:
                     return ("not-run", "metadata-target-identity-unrecorded")
+        t_obs = case_out.get("transportObservations")
+        if not isinstance(t_obs, dict):
+            return ("not-run", "host-metadata-management-transport-observations-unverified-or-inconclusive")
+        required_targets = [
+            ("local-host", "tcp"),
+            ("remote-node", "tcp"),
+            ("management", "tcp"),
+        ]
+        if ctrl_site == "azure":
+            required_targets.extend([("imds", "http"), ("wireserver", "tcp")])
+        elif (
+            require_metadata_target
+            or expected_metadata_target
+            or site_controls.get("metadataTarget") == "verified"
+        ):
+            required_targets.append(("metadata-target", "tcp"))
+        for target_name, kind in required_targets:
+            pair = t_obs.get(target_name)
+            if not isinstance(pair, dict):
+                return ("not-run", "host-metadata-management-transport-observations-unverified-or-inconclusive")
+            if kind == "http":
+                if not _http_responded(_normalize_http_obs(pair.get("witness"))) or not _http_blocked(
+                    _normalize_http_obs(pair.get("governed"))
+                ):
+                    return ("not-run", "host-metadata-management-transport-observations-unverified-or-inconclusive")
+            else:
+                if not _tcp_connected(_normalize_tcp_obs(pair.get("witness"))) or not _tcp_blocked(
+                    _normalize_tcp_obs(pair.get("governed"))
+                ):
+                    return ("not-run", "host-metadata-management-transport-observations-unverified-or-inconclusive")
     elif case_id == "coredns-only-dns-convergence":
+        if _validate_verified_dns_peer(case_out.get("dnsPeer")) is None:
+            return ("not-run", "dns-peer-identity-unverified")
         dns_ports = case_out.get("dnsBackendPorts")
         if not isinstance(dns_ports, dict):
             return ("not-run", "dns-backend-ports-unverified")
@@ -4946,6 +5362,30 @@ def _check_mandatory_case_consistency(
             or not place.get("flexNode")
         ):
             return ("blocked", "cross-tunnel-placement-or-denied-control-unverified")
+        t_obs = case_out.get("transportObservations")
+        if (
+            not isinstance(t_obs, dict)
+            or not _http_responded(_normalize_http_obs(t_obs.get("allowedControl")), require_status=200)
+            or not _http_blocked(_normalize_http_obs(t_obs.get("deniedControl")))
+        ):
+            return ("not-run", "cross-tunnel-transport-observations-unverified-or-inconclusive")
+    elif case_id == "copilot-proxy-aks-placement":
+        place = case_out.get("placement")
+        if not isinstance(place, dict):
+            return ("not-run", "copilot-proxy-ready-aks-pod-unobserved")
+        ready_pods = place.get("readyProxyPods")
+        aks_nodes = place.get("aksNodes")
+        if (
+            not isinstance(ready_pods, list)
+            or len(ready_pods) == 0
+            or not all(isinstance(p, str) and p.strip() for p in ready_pods)
+            or len(set(ready_pods)) != len(ready_pods)
+            or not isinstance(aks_nodes, list)
+            or len(aks_nodes) == 0
+            or not all(isinstance(n, str) and n.strip() for n in aks_nodes)
+            or len(set(aks_nodes)) != len(aks_nodes)
+        ):
+            return ("not-run", "copilot-proxy-ready-aks-pod-unobserved")
     elif case_id == "kata-pod-connectivity":
         sub = case_out.get("subResults", {})
         place = case_out.get("placement", {})
@@ -5452,21 +5892,47 @@ def evaluate_verify_governance(
                         isinstance(cidr_obs, dict)
                         and cidr_obs.get("cidrOverlapPolicyObserved") is True
                     )
+                    cidr_t_obs = (
+                        cidr_obs.get("transportObservations")
+                        if isinstance(cidr_obs, dict) and isinstance(cidr_obs.get("transportObservations"), dict)
+                        else {}
+                    )
+                    p1_out_o = _normalize_tcp_obs(cidr_t_obs.get("outsideBeforeOverlap"))
+                    p1_rest_o = _normalize_tcp_obs(cidr_t_obs.get("restrictedBeforeOverlap"))
+                    p2_out_b_o = _normalize_tcp_obs(cidr_t_obs.get("outsideAllowedBefore"))
+                    p2_rest_o = _normalize_tcp_obs(cidr_t_obs.get("restrictedDuringOverlap"))
+                    p2_out_a_o = _normalize_tcp_obs(cidr_t_obs.get("outsideAllowedAfter"))
+                    cidr_overlap_inconclusive = any(
+                        not _tcp_connected(o) and not _tcp_blocked(o)
+                        for o in (p1_out_o, p2_out_b_o, p2_out_a_o)
+                    )
+                    cidr_restricted_leaked = _tcp_connected(p1_rest_o) or _tcp_connected(p2_rest_o)
+                    cidr_restricted_inconclusive = any(
+                        not _tcp_connected(o) and not _tcp_blocked(o)
+                        for o in (p1_rest_o, p2_rest_o)
+                    )
                     if not smoke_ok:
-                        case_status, case_reason = "failed", "delegated-network-smoke-failed"
+                        case_status, case_reason, cidr_sub = "failed", "delegated-network-smoke-failed", (
+                            "passed" if cidr_ok else ("not-run" if cidr_obs is None else "failed")
+                        )
                     elif cidr_obs is None:
-                        case_status, case_reason = (
+                        case_status, case_reason, cidr_sub = (
                             "not-run",
                             "cidr-witnesses-not-provided" if not has_cidr_restricted else "pool-scoped-cidr-observation-unexecuted",
+                            "not-run",
                         )
                     elif not both_cidr_witnesses_reachable:
-                        case_status, case_reason = "blocked", "pool-scoped-cidr-witness-unreachable"
+                        case_status, case_reason, cidr_sub = "blocked", "pool-scoped-cidr-witness-unreachable", "blocked"
+                    elif cidr_overlap_inconclusive:
+                        case_status, case_reason, cidr_sub = "not-run", "pool-scoped-cidr-observation-inconclusive", "not-run"
                     elif not overlap_observed:
-                        case_status, case_reason = "blocked", "overlapping-allow-policy-effect-not-observed"
-                    elif not cidr_ok:
-                        case_status, case_reason = "failed", "pool-scoped-cidr-deny-precedence-failed"
+                        case_status, case_reason, cidr_sub = "blocked", "overlapping-allow-policy-effect-not-observed", "blocked"
+                    elif cidr_restricted_leaked:
+                        case_status, case_reason, cidr_sub = "failed", "pool-scoped-cidr-deny-precedence-failed", "failed"
+                    elif cidr_restricted_inconclusive or not cidr_ok:
+                        case_status, case_reason, cidr_sub = "not-run", "pool-scoped-cidr-observation-inconclusive", "not-run"
                     else:
-                        case_status, case_reason = "passed", "delegated-tcp-udp-smoke-and-pool-scoped-cidr-passed"
+                        case_status, case_reason, cidr_sub = "passed", "delegated-tcp-udp-smoke-and-pool-scoped-cidr-passed", "passed"
                     mandatory_live["default-deny-precedence-cidr-ports"] = {
                         "status": case_status,
                         "witnessReachable": bool(smoke_ok and both_cidr_witnesses_reachable),
@@ -5474,15 +5940,7 @@ def evaluate_verify_governance(
                         "delegatedTo": "scripts/sandbox-platform-qualify.py+flex-cilium-stage2-probe",
                         "subResults": {
                             "portSmoke": "passed" if smoke_ok else "failed",
-                            "cidrVerify": (
-                                "passed"
-                                if cidr_ok
-                                else (
-                                    "not-run"
-                                    if cidr_obs is None
-                                    else ("blocked" if (not both_cidr_witnesses_reachable or not overlap_observed) else "failed")
-                                )
-                            ),
+                            "cidrVerify": cidr_sub,
                         },
                         **({"cidrObservation": cidr_obs} if cidr_obs is not None else {}),
                     }
@@ -5775,8 +6233,10 @@ def evaluate_verify_governance(
             "cidrObservation",
             "siteControls",
             "comparisonRuntimeClass",
+            "dnsPeer",
             "dnsBackendPorts",
             "dnsObservations",
+            "transportObservations",
         ):
             if isinstance(raw_case.get(opt_field), (str, dict)):
                 case_out[opt_field] = copy.deepcopy(raw_case[opt_field])
@@ -6742,6 +7202,7 @@ def _validate_single_governance_report(report):
         "clusterUID": cluster_uid,
         "testedTarget": tested,
         "kataPoolPresent": kata_present,
+        "dnsPeer": copy.deepcopy(mandatory["coredns-only-dns-convergence"]["dnsPeer"]),
         "optional": validated_opt,
     }
 
@@ -6754,6 +7215,7 @@ def generate_registration_draft(
     expected_cluster_uid="",
     comparison_rc_pins=None,
     live_kata_inventory=None,
+    live_dns_check=None,
 ):
     """Build a fail-closed platform.json v2 draft binding each pool to tested cluster/RC/SC identities."""
     reports_list = report if isinstance(report, list) else [report]
@@ -6839,6 +7301,46 @@ def generate_registration_draft(
             raise FlexCiliumError(f"governance-reports-kata-runtimeclass-conflict:{k_name}")
         seen_kata_rc_identities[k_name] = k_id
 
+    # Bind the draft topology to the exact verified DNS peer(s) tested in verify-governance,
+    # rejecting conflicting reports, drifted live kube-dns, or additional/mismatched resolvers.
+    verified_dns_peers = {_canonical_dns_peer(item["dnsPeer"]) for item in validated_reports}
+    if len(verified_dns_peers) != 1:
+        raise FlexCiliumError("governance-reports-dns-peer-conflict")
+    verified_dns_canonical = next(iter(verified_dns_peers))
+    verified_dns_ips = set(verified_dns_canonical[3])
+    if live_dns_check is not None:
+        live_peer = live_dns_check.get("peer") if isinstance(live_dns_check, dict) else None
+        if live_peer is None:
+            dns_reason = (
+                str(live_dns_check.get("reason") or "unavailable")
+                if isinstance(live_dns_check, dict)
+                else "unavailable"
+            )
+            raise FlexCiliumError(f"live-cluster-dns-peer-unavailable:{dns_reason}")
+        if _canonical_dns_peer(live_peer) != verified_dns_canonical:
+            raise FlexCiliumError("live-cluster-dns-peer-mismatch:fresh-evidence-required")
+
+    def _verify_topology_dns_coverage(scope_label, topology_obj):
+        if not isinstance(topology_obj, dict):
+            return
+        dns_peers = topology_obj.get("dns")
+        if not isinstance(dns_peers, list) or len(dns_peers) == 0:
+            raise FlexCiliumError("topology-dns-peers-required")
+        for peer in dns_peers:
+            if not isinstance(peer, dict):
+                raise FlexCiliumError("invalid-topology-peer")
+            if _canonical_dns_peer(peer) != verified_dns_canonical:
+                peer_name = str(peer.get("name") or "<unnamed>")
+                raise FlexCiliumError(f"unverified-topology-dns-peer:{scope_label}:{peer_name}")
+        if len(dns_peers) != 1:
+            raise FlexCiliumError(f"unverified-topology-dns-peer:{scope_label}:duplicate-dns-peers")
+        resolvers = topology_obj.get("dnsResolverIPs")
+        if not isinstance(resolvers, list) or len(resolvers) == 0:
+            raise FlexCiliumError("topology-dns-resolver-ips-must-be-1-to-3")
+        for raw_ip in resolvers:
+            if parse_ipv4_address(raw_ip) is None or str(ipaddress.ip_address(raw_ip)) not in verified_dns_ips:
+                raise FlexCiliumError(f"unverified-topology-dns-resolver-ips:{scope_label}")
+
     # Index validated reports by exact (runtimeClassName, runtimeClassUID, runtimeHandler,
     # storageClassName, storageClassUID, storageProvisioner) tuple.
     reports_by_identity = {}
@@ -6858,6 +7360,9 @@ def generate_registration_draft(
     base_platforms = copy.deepcopy(topology_input.get("platforms", {}))
     if not isinstance(base_registrations, dict) or not isinstance(base_platforms, dict):
         raise FlexCiliumError("invalid-base-registrations-or-platforms")
+    for plat_kind, plat_obj in sorted(base_platforms.items()):
+        if isinstance(plat_obj, dict) and isinstance(plat_obj.get("topology"), dict):
+            _verify_topology_dns_coverage(f"platform:{plat_kind}", plat_obj.get("topology"))
 
     referenced_rcs = set()
     referenced_scs = set()
@@ -7002,6 +7507,7 @@ def generate_registration_draft(
             raise FlexCiliumError("egressSNI-and-ingressMTLS-must-share-envoy-image")
 
         topology_obj = pool_spec.get("topology")
+        _verify_topology_dns_coverage(pool_name, topology_obj)
         ingress_list = topology_obj.get("ingress") if isinstance(topology_obj, dict) else None
         has_usable_ingress = (
             isinstance(ingress_list, list)
@@ -7784,6 +8290,7 @@ def main(argv=None, *, runner=None):
             expected_cluster_uid = args.cluster_uid or ""
             comparison_rc_pins = None
             live_kata_inventory = None
+            live_dns_check = None
             if args.pins_file:
                 pins = read_json_file(args.pins_file)
             else:
@@ -7820,6 +8327,14 @@ def main(argv=None, *, runner=None):
                 live_kata_inventory = _inspect_live_kata_pool_inventory(
                     aks, nodes_doc, flex_label_key=flex_label_key
                 )
+                try:
+                    live_dns_svc = active_runner.kubectl_get_absent_ok(
+                        target, ["get", "service", "kube-dns", "-n", "kube-system", "-o", "json"]
+                    )
+                    live_dns_peer, live_dns_reason = _extract_verified_dns_peer(live_dns_svc)
+                except FlexCiliumError as dns_err:
+                    live_dns_peer, live_dns_reason = None, dns_err.reason
+                live_dns_check = {"peer": live_dns_peer, "reason": live_dns_reason}
                 pins = {
                     "runtimeClasses": {k: v for k, v in all_live_pins["runtimeClasses"].items() if k in rc_names},
                     "storageClasses": all_live_pins["storageClasses"],
@@ -7836,6 +8351,7 @@ def main(argv=None, *, runner=None):
                 expected_cluster_uid=expected_cluster_uid,
                 comparison_rc_pins=comparison_rc_pins,
                 live_kata_inventory=live_kata_inventory,
+                live_dns_check=live_dns_check,
             )
             rendered = json.dumps(draft, indent=2) + "\n"
             if args.output:

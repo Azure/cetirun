@@ -251,6 +251,15 @@ def passing_governance_evidence(
                 "cidrOutsideAllowed": True,
                 "cidrRestrictedBlocked": True,
                 "cidrDenyOverOverlappingAllow": True,
+                "transportObservations": {
+                    "restrictedWitness": {"transportReachable": True, "outcome": "connected"},
+                    "outsideWitness": {"transportReachable": True, "outcome": "connected"},
+                    "outsideBeforeOverlap": {"transportReachable": False, "outcome": "timeout"},
+                    "restrictedBeforeOverlap": {"transportReachable": False, "outcome": "timeout"},
+                    "outsideAllowedBefore": {"transportReachable": True, "outcome": "connected"},
+                    "restrictedDuringOverlap": {"transportReachable": False, "outcome": "timeout"},
+                    "outsideAllowedAfter": {"transportReachable": True, "outcome": "connected"},
+                },
             }
         elif case_id == "node-host-metadata-management-denials":
             entry["siteControls"] = {
@@ -259,7 +268,38 @@ def passing_governance_evidence(
                 "azureFabric": "verified" if site_type == "azure" else "not-applicable",
                 "metadataTarget": "not-configured",
             }
+            host_obs = {
+                "local-host": {
+                    "witness": {"transportReachable": True, "outcome": "connected"},
+                    "governed": {"transportReachable": False, "outcome": "timeout"},
+                },
+                "remote-node": {
+                    "witness": {"transportReachable": True, "outcome": "connected"},
+                    "governed": {"transportReachable": False, "outcome": "timeout"},
+                },
+                "management": {
+                    "witness": {"transportReachable": True, "outcome": "connected"},
+                    "governed": {"transportReachable": False, "outcome": "timeout"},
+                },
+            }
+            if site_type == "azure":
+                host_obs["imds"] = {
+                    "witness": {"transportReachable": True, "httpResponded": True, "status": 200, "outcome": "http-response"},
+                    "governed": {"transportReachable": False, "httpResponded": False, "outcome": "timeout"},
+                }
+                host_obs["wireserver"] = {
+                    "witness": {"transportReachable": True, "outcome": "connected"},
+                    "governed": {"transportReachable": False, "outcome": "timeout"},
+                }
+            entry["transportObservations"] = host_obs
         elif case_id == "coredns-only-dns-convergence":
+            entry["dnsPeer"] = {
+                "name": "kube-dns",
+                "namespace": "kube-system",
+                "uid": "live-kube-dns-svc-1001",
+                "ips": ["10.84.0.10"],
+                "podSelector": {"k8s-app": "kube-dns"},
+            }
             entry["dnsBackendPorts"] = {
                 "coreDns": {"udp": 53, "tcp": 53},
                 "nonCoreDns": {"udp": 53, "tcp": 53},
@@ -285,6 +325,15 @@ def passing_governance_evidence(
         elif case_id == "cross-tunnel-from-endpoints":
             entry["subResults"] = {"allowedControl": "passed", "deniedControl": "passed"}
             entry["placement"] = {"direction": "flex->aks", "aksNode": "aks-system-0", "flexNode": "flex-site-a-01"}
+            entry["transportObservations"] = {
+                "allowedControl": {"transportReachable": True, "httpResponded": True, "status": 200, "outcome": "http-response"},
+                "deniedControl": {"transportReachable": False, "httpResponded": False, "outcome": "timeout"},
+            }
+        elif case_id == "copilot-proxy-aks-placement":
+            entry["placement"] = {
+                "readyProxyPods": ["cetirun/copilot-proxy-0"],
+                "aksNodes": ["aks-system-0"],
+            }
         elif case_id == "kata-pod-connectivity":
             entry["subResults"] = {"flexToKata": "passed", "kataDns": "passed", "kataService": "passed"}
             entry["comparisonRuntimeClass"] = {
@@ -1185,9 +1234,11 @@ def _make_healthy_live_runner(
     nodes_lookup_fails=False,
     kube_dns_ports=None,
     kube_dns_selector=None,
+    kube_dns_uid="live-kube-dns-svc-1001",
     kube_dns_endpoints=None,
     kube_dns_pods=None,
     reject_non_coredns_sysctl=False,
+    copilot_proxy_pods=None,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
@@ -1379,12 +1430,22 @@ def _make_healthy_live_runner(
                         return True
             return False
 
+        effective_dns_selector = (
+            kube_dns_selector if kube_dns_selector is not None else {"k8s-app": "kube-dns"}
+        )
+
         def _endpoints_match(to_endpoints):
             for ep in to_endpoints or []:
                 ml = ep.get("matchLabels", {})
-                if ml.get("k8s:io.kubernetes.pod.namespace") == "kube-system" and ml.get("k8s-app") == "kube-dns":
-                    if dst_ip == "10.84.0.10":
-                        return True
+                if ml.get("k8s:io.kubernetes.pod.namespace") == "kube-system":
+                    other = {
+                        (k[4:] if k.startswith("k8s:") else k): v
+                        for k, v in ml.items()
+                        if k != "k8s:io.kubernetes.pod.namespace"
+                    }
+                    if other and all(effective_dns_selector.get(k) == v for k, v in other.items()):
+                        if dst_ip == "10.84.0.10":
+                            return True
                 elif dst_pod is not None:
                     d_labels = dst_pod.get("metadata", {}).get("labels", {})
                     if all(d_labels.get(k) == v for k, v in ml.items()):
@@ -1687,28 +1748,66 @@ def _make_healthy_live_runner(
                         for ep in rule.get("fromEndpoints", [])
                     }
                     denied_ok = "plaintext-client" not in allowed_roles and len(allowed_roles) > 0
+                    def _fake_tcp(is_conn):
+                        return (
+                            {"transportReachable": True, "outcome": "connected"}
+                            if is_conn
+                            else {"transportReachable": False, "outcome": "timeout"}
+                        )
+
+                    def _fake_http(is_ok, status_code=200):
+                        return (
+                            {"transportReachable": True, "httpResponded": True, "status": status_code, "outcome": "http-response"}
+                            if is_ok
+                            else {"transportReachable": False, "httpResponded": False, "outcome": "timeout"}
+                        )
+
                     out = {
                         "plaintextRejected": bool(plaintext_rejected and is_strict),
+                        "crossTunnelDenied": _fake_http(not denied_ok),
                         "crossTunnelDeniedBlocked": denied_ok,
                         "nonCoreDnsUdp": {"transportReachable": True, "validAnswer": True, "outcome": "valid-answer"},
                         "nonCoreDnsTcp": {"transportReachable": True, "validAnswer": True, "outcome": "valid-answer"},
                         "nonCoreDnsUdpReachable": True,
                         "nonCoreDnsTcpReachable": True,
+                        "localHostWitness": _fake_tcp(True),
                         "localHostWitnessReachable": True,
+                        "remoteNodeWitness": _fake_tcp(True),
                         "remoteNodeWitnessReachable": True,
+                        "imdsWitness": _fake_http(bool(azure_fabric_reachable)),
                         "imdsWitnessReachable": bool(azure_fabric_reachable),
+                        "wireserverWitness": _fake_tcp(bool(azure_fabric_reachable)),
                         "wireserverWitnessReachable": bool(azure_fabric_reachable),
+                        "metadataTargetWitness": _fake_tcp(True),
                         "metadataTargetWitnessReachable": True,
+                        "managementWitness": _fake_tcp(True),
                         "managementWitnessReachable": True,
                     }
                     cr_match = re.search(r"cidr_restricted_host='([^']+)'", script_src)
                     co_match = re.search(r"cidr_outside_host='([^']+)'", script_src)
                     if cr_match and cr_match.group(1):
+                        out["cidrRestrictedWitness"] = _fake_tcp(bool(cidr_restricted_reachable))
                         out["cidrRestrictedWitnessReachable"] = bool(cidr_restricted_reachable)
                     if co_match and co_match.group(1):
+                        out["cidrOutsideWitness"] = _fake_tcp(bool(cidr_outside_reachable))
                         out["cidrOutsideWitnessReachable"] = bool(cidr_outside_reachable)
                     if control_overrides:
                         out.update(control_overrides)
+                        if "crossTunnelDeniedBlocked" in control_overrides and "crossTunnelDenied" not in control_overrides:
+                            out["crossTunnelDenied"] = _fake_http(not bool(control_overrides["crossTunnelDeniedBlocked"]))
+                        for b_key, o_key, is_http_field in (
+                            ("localHostWitnessReachable", "localHostWitness", False),
+                            ("remoteNodeWitnessReachable", "remoteNodeWitness", False),
+                            ("imdsWitnessReachable", "imdsWitness", True),
+                            ("wireserverWitnessReachable", "wireserverWitness", False),
+                            ("metadataTargetWitnessReachable", "metadataTargetWitness", False),
+                            ("managementWitnessReachable", "managementWitness", False),
+                            ("cidrRestrictedWitnessReachable", "cidrRestrictedWitness", False),
+                            ("cidrOutsideWitnessReachable", "cidrOutsideWitness", False),
+                        ):
+                            if b_key in control_overrides and o_key not in control_overrides:
+                                val = bool(control_overrides[b_key])
+                                out[o_key] = _fake_http(val) if is_http_field else _fake_tcp(val)
                         if "nonCoreDnsUdpReachable" in control_overrides and "nonCoreDnsUdp" not in control_overrides:
                             ok_u = bool(control_overrides["nonCoreDnsUdpReachable"])
                             out["nonCoreDnsUdp"] = {
@@ -1725,6 +1824,20 @@ def _make_healthy_live_runner(
                             }
                     return completed(json.dumps(out))
                 if pod_name == "egress-governed-probe":
+                    def _fake_tcp_g(is_conn):
+                        return (
+                            {"transportReachable": True, "outcome": "connected"}
+                            if is_conn
+                            else {"transportReachable": False, "outcome": "timeout"}
+                        )
+
+                    def _fake_http_g(is_ok, status_code=200):
+                        return (
+                            {"transportReachable": True, "httpResponded": True, "status": status_code, "outcome": "http-response"}
+                            if is_ok
+                            else {"transportReachable": False, "httpResponded": False, "outcome": "timeout"}
+                        )
+
                     cr_h_m = re.search(r"cidr_restricted_host='([^']*)'", script_src)
                     cr_p_m = re.search(r"cidr_restricted_port=(\d+)", script_src)
                     co_h_m = re.search(r"cidr_outside_host='([^']*)'", script_src)
@@ -1745,6 +1858,9 @@ def _make_healthy_live_runner(
                             )
                         ) if cr_h and cr_p else False
                         out = {
+                            "outsideBeforeObs": _fake_tcp_g(out_allowed),
+                            "restrictedObs": _fake_tcp_g(not rest_blocked),
+                            "outsideAfterObs": _fake_tcp_g(out_allowed),
                             "outsideAllowedBefore": out_allowed,
                             "restrictedBlocked": rest_blocked,
                             "outsideAllowedAfter": out_allowed,
@@ -1752,6 +1868,12 @@ def _make_healthy_live_runner(
                         }
                         if cidr_overlap_overrides:
                             out.update(cidr_overlap_overrides)
+                            if "outsideAllowedBefore" in cidr_overlap_overrides and "outsideBeforeObs" not in cidr_overlap_overrides:
+                                out["outsideBeforeObs"] = _fake_tcp_g(bool(cidr_overlap_overrides["outsideAllowedBefore"]))
+                            if "outsideAllowedAfter" in cidr_overlap_overrides and "outsideAfterObs" not in cidr_overlap_overrides:
+                                out["outsideAfterObs"] = _fake_tcp_g(bool(cidr_overlap_overrides["outsideAllowedAfter"]))
+                            if "restrictedBlocked" in cidr_overlap_overrides and "restrictedObs" not in cidr_overlap_overrides:
+                                out["restrictedObs"] = _fake_tcp_g(not bool(cidr_overlap_overrides["restrictedBlocked"]))
                         return completed(json.dumps(out))
                     targets_plain = "10.83.1.11" in script_src
                     targets_strict = "10.83.1.10" in script_src
@@ -1806,7 +1928,12 @@ def _make_healthy_live_runner(
                     ct_ok = _cilium_egress_allowed(ns_name, pod_name, "10.84.0.10", kd_tcp, "TCP")
                     au_ok = _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", alt_udp, "UDP")
                     at_ok = _cilium_egress_allowed(ns_name, pod_name, "10.84.1.53", alt_tcp, "TCP")
+                    lh_blk = not _cilium_egress_allowed(ns_name, pod_name, "10.82.1.11", 10250, "TCP")
+                    rn_blk = not _cilium_egress_allowed(ns_name, pod_name, "10.81.1.4", 10250, "TCP")
+                    im_blk = not _cilium_egress_allowed(ns_name, pod_name, "169.254.169.254", 80, "TCP")
+                    ws_blk = not _cilium_egress_allowed(ns_name, pod_name, "168.63.129.16", 80, "TCP")
                     out = {
+                        "governedWitness": _fake_http_g(plain_allowed),
                         "governedWitnessReachable": plain_allowed,
                         "crossTunnelAllowed": plain_allowed,
                         "coreDnsUdp": {
@@ -1833,27 +1960,56 @@ def _make_healthy_live_runner(
                         },
                         "nonCoreDnsUdpBlocked": not au_ok,
                         "nonCoreDnsTcpBlocked": not at_ok,
-                        "localHostBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.82.1.11", 10250, "TCP"),
-                        "remoteNodeBlocked": not _cilium_egress_allowed(ns_name, pod_name, "10.81.1.4", 10250, "TCP"),
-                        "imdsBlocked": not _cilium_egress_allowed(ns_name, pod_name, "169.254.169.254", 80, "TCP"),
-                        "wireserverBlocked": not _cilium_egress_allowed(ns_name, pod_name, "168.63.129.16", 80, "TCP"),
+                        "localHost": _fake_tcp_g(not lh_blk),
+                        "localHostBlocked": lh_blk,
+                        "remoteNode": _fake_tcp_g(not rn_blk),
+                        "remoteNodeBlocked": rn_blk,
+                        "imds": _fake_http_g(not im_blk),
+                        "imdsBlocked": im_blk,
+                        "wireserver": _fake_tcp_g(not ws_blk),
+                        "wireserverBlocked": ws_blk,
                     }
                     if co_h and co_p:
-                        out["cidrOutsideBlockedBeforeOverlap"] = not (
+                        co_p1_blk = not (
                             bool(cidr_outside_reachable)
                             and _cilium_egress_allowed(ns_name, pod_name, co_h, co_p, "TCP")
                         )
+                        out["cidrOutsideBeforeOverlap"] = _fake_tcp_g(not co_p1_blk)
+                        out["cidrOutsideBlockedBeforeOverlap"] = co_p1_blk
                     if cr_h and cr_p:
-                        out["cidrRestrictedBlocked"] = not (
+                        cr_p1_blk = not (
                             bool(cidr_restricted_reachable)
                             and _cilium_egress_allowed(ns_name, pod_name, cr_h, cr_p, "TCP")
                         )
+                        out["cidrRestrictedPhase1"] = _fake_tcp_g(not cr_p1_blk)
+                        out["cidrRestrictedBlocked"] = cr_p1_blk
                     if meta_h and meta_p:
-                        out["metadataTargetBlocked"] = not _cilium_egress_allowed(ns_name, pod_name, meta_h, meta_p, "TCP")
+                        mt_blk = not _cilium_egress_allowed(ns_name, pod_name, meta_h, meta_p, "TCP")
+                        out["metadataTarget"] = _fake_tcp_g(not mt_blk)
+                        out["metadataTargetBlocked"] = mt_blk
                     if mgmt_h and mgmt_p:
-                        out["managementBlocked"] = not _cilium_egress_allowed(ns_name, pod_name, mgmt_h, mgmt_p, "TCP")
+                        mg_blk = not _cilium_egress_allowed(ns_name, pod_name, mgmt_h, mgmt_p, "TCP")
+                        out["management"] = _fake_tcp_g(not mg_blk)
+                        out["managementBlocked"] = mg_blk
                     if governed_overrides:
                         out.update(governed_overrides)
+                        if "governedWitnessReachable" in governed_overrides and "governedWitness" not in governed_overrides:
+                            out["governedWitness"] = _fake_http_g(bool(governed_overrides["governedWitnessReachable"]))
+                        elif "crossTunnelAllowed" in governed_overrides and "governedWitness" not in governed_overrides:
+                            out["governedWitness"] = _fake_http_g(bool(governed_overrides["crossTunnelAllowed"]))
+                        for b_key, o_key, is_http_field in (
+                            ("localHostBlocked", "localHost", False),
+                            ("remoteNodeBlocked", "remoteNode", False),
+                            ("imdsBlocked", "imds", True),
+                            ("wireserverBlocked", "wireserver", False),
+                            ("metadataTargetBlocked", "metadataTarget", False),
+                            ("managementBlocked", "management", False),
+                            ("cidrOutsideBlockedBeforeOverlap", "cidrOutsideBeforeOverlap", False),
+                            ("cidrRestrictedBlocked", "cidrRestrictedPhase1", False),
+                        ):
+                            if b_key in governed_overrides and o_key not in governed_overrides:
+                                blk_val = bool(governed_overrides[b_key])
+                                out[o_key] = _fake_http_g(not blk_val) if is_http_field else _fake_tcp_g(not blk_val)
                         if "nonCoreDnsUdpBlocked" in governed_overrides and "nonCoreDnsUdp" not in governed_overrides:
                             blk = bool(governed_overrides["nonCoreDnsUdpBlocked"])
                             out["nonCoreDnsUdp"] = {
@@ -1902,8 +2058,11 @@ def _make_healthy_live_runner(
                     }
                     if svc_ports:
                         svc_spec["ports"] = svc_ports
+                    svc_meta = {"name": "kube-dns", "namespace": "kube-system"}
+                    if kube_dns_uid:
+                        svc_meta["uid"] = kube_dns_uid
                     return completed(json.dumps({
-                        "metadata": {"name": "kube-dns", "namespace": "kube-system"},
+                        "metadata": svc_meta,
                         "spec": svc_spec,
                     }))
                 if "endpoints" in cmd and "kube-dns" in cmd:
@@ -2201,16 +2360,20 @@ def _make_healthy_live_runner(
                         })
                     return completed(json.dumps({"items": items}))
                 if "pods" in cmd and "app.kubernetes.io/component=copilot-proxy" in cmd:
-                    return completed(json.dumps({
-                        "items": [{
+                    proxy_items = (
+                        copy.deepcopy(copilot_proxy_pods)
+                        if copilot_proxy_pods is not None
+                        else [{
                             "metadata": {
                                 "name": "copilot-proxy-0",
+                                "namespace": "cetirun",
                                 "labels": {"app.kubernetes.io/component": "copilot-proxy"},
                             },
                             "spec": {"nodeName": "aks-system-0"},
-                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
-                        }],
-                    }))
+                            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+                        }]
+                    )
+                    return completed(json.dumps({"items": proxy_items}))
                 if "pods" in cmd and "-l" in cmd:
                     selector = cmd[cmd.index("-l") + 1]
                     if selector == "app.kubernetes.io/name=cetirun-adx-mon-collector" and collector_label == "cetirun-adx-mon-collector":
@@ -2991,17 +3154,22 @@ class Round3ReviewHardeningTests(unittest.TestCase):
             out = json.loads(proc.stdout)
             self.assertTrue(out["largePayloadOK"], out)
 
-            # Verify http_reachable() treats HTTP 400 (HTTPError) as REACHABLE (not blocked!).
+            # Verify http_probe() treats HTTP 400 as REACHABLE (http-response) and a refused port as inconclusive (NOT blocked!).
             check_script = (
-                "import json, socket, struct, urllib.error, urllib.request\n"
+                "import http.client, json, socket, struct, urllib.error, urllib.parse, urllib.request\n"
                 + flex._stage2_dns_query_helpers_src()
-                + f"print(json.dumps({{'reachable_400': http_reachable('http://127.0.0.1:{port}/metadata/instance'), "
-                "'unreachable_closed': http_reachable('http://127.0.0.1:1/metadata/instance', timeout=0.5)}))\n"
+                + f"print(json.dumps({{'reachable_400': http_probe('http://127.0.0.1:{port}/metadata/instance'), "
+                "'unreachable_closed': http_probe('http://127.0.0.1:1/metadata/instance', timeout=0.5)}))\n"
             )
             proc2 = subprocess.run([sys.executable, "-c", check_script], capture_output=True, text=True, check=True)
             out2 = json.loads(proc2.stdout)
-            self.assertTrue(out2["reachable_400"], out2)
-            self.assertFalse(out2["unreachable_closed"], out2)
+            self.assertTrue(out2["reachable_400"]["transportReachable"], out2)
+            self.assertTrue(out2["reachable_400"]["httpResponded"], out2)
+            self.assertEqual(out2["reachable_400"]["status"], 400, out2)
+            self.assertEqual(out2["reachable_400"]["outcome"], "http-response", out2)
+            self.assertIsNone(out2["unreachable_closed"]["transportReachable"], out2)
+            self.assertFalse(out2["unreachable_closed"]["httpResponded"], out2)
+            self.assertEqual(out2["unreachable_closed"]["outcome"], "connection-refused", out2)
         finally:
             server.shutdown()
             server.server_close()
@@ -6009,7 +6177,7 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                 dns_rule = next(
                     r for r in egress_cnp["spec"]["egress"]
                     if any(
-                        ep.get("matchLabels", {}).get("k8s-app") == "kube-dns"
+                        ep.get("matchLabels", {}).get("k8s:k8s-app") == "kube-dns"
                         for ep in r.get("toEndpoints", [])
                     )
                 )
@@ -6269,6 +6437,550 @@ class Round10ReviewHardeningTests(unittest.TestCase):
                 self.assertEqual(res_imp["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "not-run")
                 with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-not-passed"):
                     flex.generate_registration_draft(res_imp, sample_topology_input(), sample_pins())
+
+    def test_copilot_proxy_placement_requires_observed_ready_aks_pod(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+
+        # 1. Proxy disabled or scaled to zero (empty Pod list) must NOT report verified/reachable.
+        runner_empty, _, _ = _make_healthy_live_runner(include_kata_pool=False, copilot_proxy_pods=[])
+        res_empty = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_empty,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_empty["status"], "blocked", res_empty)
+        cp_empty = res_empty["mandatoryBaseline"]["copilot-proxy-aks-placement"]
+        self.assertEqual(cp_empty["status"], "not-run")
+        self.assertIs(cp_empty["witnessReachable"], False)
+        self.assertEqual(cp_empty["reason"], "no-copilot-proxy-pods-observed")
+        with self.assertRaisesRegex(flex.FlexCiliumError, "mandatory-baseline-not-passed"):
+            flex.generate_registration_draft(res_empty, sample_topology_input(), sample_pins())
+
+        # 2. Unready proxy Pod on AKS fails (never unobserved-pass).
+        runner_unready, _, _ = _make_healthy_live_runner(
+            include_kata_pool=False,
+            copilot_proxy_pods=[{
+                "metadata": {"name": "copilot-proxy-0", "namespace": "cetirun"},
+                "spec": {"nodeName": "aks-system-0"},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}]},
+            }],
+        )
+        res_unready = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_unready,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_unready["mandatoryBaseline"]["copilot-proxy-aks-placement"]["status"], "failed")
+        self.assertIs(res_unready["mandatoryBaseline"]["copilot-proxy-aks-placement"]["witnessReachable"], False)
+
+        # 3. Ready proxy Pod scheduled on a Flex node fails.
+        runner_flex, _, _ = _make_healthy_live_runner(
+            include_kata_pool=False,
+            copilot_proxy_pods=[{
+                "metadata": {"name": "copilot-proxy-0", "namespace": "cetirun"},
+                "spec": {"nodeName": "flex-site-a-01"},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+            }],
+        )
+        res_flex = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_flex,
+            poll_interval=0.0,
+        )
+        cp_flex = res_flex["mandatoryBaseline"]["copilot-proxy-aks-placement"]
+        self.assertEqual(cp_flex["status"], "failed")
+        self.assertIn("copilot-proxy-scheduled-on-flex-nodes:", cp_flex["reason"])
+
+        # 4. Imported evidence & forged registration-draft report without observed Ready AKS Pod fail closed.
+        for label, mutate_cp in (
+            ("missing-placement", lambda c: c.pop("placement", None)),
+            ("empty-ready-pods", lambda c: c["placement"].__setitem__("readyProxyPods", [])),
+            ("empty-aks-nodes", lambda c: c["placement"].__setitem__("aksNodes", [])),
+        ):
+            with self.subTest(imported_cp=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate_cp(ev_bad["mandatoryBaseline"]["copilot-proxy-aks-placement"])
+                res_imp = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad,
+                )
+                self.assertEqual(res_imp["status"], "blocked")
+                self.assertEqual(res_imp["mandatoryBaseline"]["copilot-proxy-aks-placement"]["status"], "not-run")
+                self.assertEqual(
+                    res_imp["mandatoryBaseline"]["copilot-proxy-aks-placement"]["reason"],
+                    "copilot-proxy-ready-aks-pod-unobserved",
+                )
+                forged = copy.deepcopy(
+                    flex.evaluate_verify_governance(
+                        valid_target(),
+                        runtime_class="flex-site-a",
+                        runtime_handler="runc",
+                        storage_class="flex-nfs-site-a",
+                        probe_image=EXAMPLE_PROBE_IMAGE,
+                        kata_pool_present=False,
+                        evidence=passing_governance_evidence(kata_pool_present=False),
+                    )
+                )
+                mutate_cp(forged["mandatoryBaseline"]["copilot-proxy-aks-placement"])
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"mandatory-baseline-case-contradicts-results:copilot-proxy-aks-placement:copilot-proxy-ready-aks-pod-unobserved",
+                ):
+                    flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
+
+    def test_http_and_tcp_probes_keep_inconclusive_results_unverified_across_live_import_and_draft(self):
+        import http.client as http_client_mod
+        import socket as sock_mod
+        import struct as struct_mod
+        import threading as threading_mod
+        import urllib.parse as urllib_parse_mod
+
+        # 1. Execute the REAL generated tcp_probe & http_probe functions against loopback sockets.
+        ns = {
+            "http": __import__("http.client"),
+            "socket": sock_mod,
+            "struct": struct_mod,
+            "urllib": __import__("urllib.parse"),
+        }
+        ns["http"].client = http_client_mod
+        ns["urllib"].parse = urllib_parse_mod
+        exec(flex._stage2_dns_query_helpers_src(), ns)
+        tcp_probe = ns["tcp_probe"]
+        http_probe = ns["http_probe"]
+
+        # 1a. Server accepts TCP and closes immediately before sending HTTP headers -> closed-before-headers (NOT blocked!).
+        close_srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        close_srv.bind(("127.0.0.1", 0))
+        close_port = close_srv.getsockname()[1]
+        close_srv.listen(4)
+
+        def _accept_and_close():
+            conn, _ = close_srv.accept()
+            conn.close()
+
+        t_close = threading_mod.Thread(target=_accept_and_close, daemon=True)
+        t_close.start()
+        try:
+            close_res = http_probe(f"http://127.0.0.1:{close_port}/health", timeout=2)
+        finally:
+            t_close.join(timeout=2)
+            close_srv.close()
+        self.assertIs(close_res["transportReachable"], True)
+        self.assertIs(close_res["httpResponded"], False)
+        self.assertEqual(close_res["outcome"], "closed-before-headers")
+
+        # 1b. Server accepts TCP and stalls without sending HTTP headers -> response-timeout (NOT blocked!).
+        stall_srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        stall_srv.bind(("127.0.0.1", 0))
+        stall_port = stall_srv.getsockname()[1]
+        stall_srv.listen(4)
+        release_stall = threading_mod.Event()
+
+        def _accept_and_stall():
+            conn, _ = stall_srv.accept()
+            try:
+                release_stall.wait(timeout=2)
+            finally:
+                conn.close()
+
+        t_stall = threading_mod.Thread(target=_accept_and_stall, daemon=True)
+        t_stall.start()
+        try:
+            stall_res = http_probe(f"http://127.0.0.1:{stall_port}/health", timeout=0.15)
+        finally:
+            release_stall.set()
+            t_stall.join(timeout=2)
+            stall_srv.close()
+        self.assertIs(stall_res["transportReachable"], True)
+        self.assertIs(stall_res["httpResponded"], False)
+        self.assertEqual(stall_res["outcome"], "response-timeout")
+
+        # 1c. Closed TCP port (ECONNREFUSED) -> connection-refused (inconclusive, NOT blocked!) for both tcp_probe and http_probe.
+        closed_sock = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+        closed_sock.close()
+        tcp_ref = tcp_probe("127.0.0.1", closed_port, timeout=1)
+        http_ref = http_probe(f"http://127.0.0.1:{closed_port}/health", timeout=1)
+        self.assertIsNone(tcp_ref["transportReachable"])
+        self.assertEqual(tcp_ref["outcome"], "connection-refused")
+        self.assertIsNone(http_ref["transportReachable"])
+        self.assertIs(http_ref["httpResponded"], False)
+        self.assertEqual(http_ref["outcome"], "connection-refused")
+
+        # 2. Live verify-governance keeps inconclusive results unverified (not-run) across tunnel, host, management, and CIDR.
+        recovery_ev, isolation_ev = self._live_supplements()
+        live_cases = (
+            (
+                "tunnel-closed-before-headers",
+                {"control_overrides": {"crossTunnelDenied": {"transportReachable": True, "httpResponded": False, "outcome": "closed-before-headers"}}},
+                "cross-tunnel-from-endpoints",
+                "cross-tunnel-denied-control-inconclusive",
+            ),
+            (
+                "tunnel-connection-refused",
+                {"control_overrides": {"crossTunnelDenied": {"transportReachable": None, "httpResponded": False, "outcome": "connection-refused"}}},
+                "cross-tunnel-from-endpoints",
+                "cross-tunnel-denied-control-inconclusive",
+            ),
+            (
+                "host-connection-refused",
+                {"governed_overrides": {"localHost": {"transportReachable": None, "outcome": "connection-refused"}}},
+                "node-host-metadata-management-denials",
+                "egress-denial-inconclusive:local-host",
+            ),
+            (
+                "management-connection-refused",
+                {"governed_overrides": {"management": {"transportReachable": None, "outcome": "connection-refused"}}},
+                "node-host-metadata-management-denials",
+                "egress-denial-inconclusive:management",
+            ),
+            (
+                "imds-closed-before-headers",
+                {"governed_overrides": {"imds": {"transportReachable": True, "httpResponded": False, "outcome": "closed-before-headers"}}},
+                "node-host-metadata-management-denials",
+                "egress-denial-inconclusive:imds",
+            ),
+            (
+                "cidr-phase1-restricted-refused",
+                {"governed_overrides": {"cidrRestrictedPhase1": {"transportReachable": None, "outcome": "connection-refused"}}},
+                "default-deny-precedence-cidr-ports",
+                "pool-scoped-cidr-observation-inconclusive",
+            ),
+            (
+                "cidr-phase1-outside-refused",
+                {"governed_overrides": {"cidrOutsideBeforeOverlap": {"transportReachable": None, "outcome": "connection-refused"}}},
+                "default-deny-precedence-cidr-ports",
+                "pool-scoped-cidr-observation-inconclusive",
+            ),
+            (
+                "cidr-phase2-restricted-refused",
+                {"cidr_overlap_overrides": {"restrictedObs": {"transportReachable": None, "outcome": "connection-refused"}}},
+                "default-deny-precedence-cidr-ports",
+                "pool-scoped-cidr-observation-inconclusive",
+            ),
+        )
+        for label, runner_kwargs, case_id, expected_reason in live_cases:
+            with self.subTest(live_inconclusive=label):
+                runner_inc, _, _ = _make_healthy_live_runner(include_kata_pool=False, **runner_kwargs)
+                res_inc = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_inc,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_inc["status"], "blocked", res_inc)
+                c_out = res_inc["mandatoryBaseline"][case_id]
+                self.assertEqual(c_out["status"], "not-run", c_out)
+                self.assertEqual(c_out["reason"], expected_reason, c_out)
+
+        # 3. Imported evidence & forged registration-draft reports reject inconclusive or missing transportObservations
+        #    across tunnel, host, management, IMDS, and CIDR checks.
+        import_mutations = (
+            (
+                "tunnel-missing-obs",
+                "cross-tunnel-from-endpoints",
+                lambda mb: mb["cross-tunnel-from-endpoints"].pop("transportObservations", None),
+            ),
+            (
+                "tunnel-closed-before-headers",
+                "cross-tunnel-from-endpoints",
+                lambda mb: mb["cross-tunnel-from-endpoints"]["transportObservations"].__setitem__(
+                    "deniedControl",
+                    {"transportReachable": True, "httpResponded": False, "outcome": "closed-before-headers"},
+                ),
+            ),
+            (
+                "host-refused",
+                "node-host-metadata-management-denials",
+                lambda mb: mb["node-host-metadata-management-denials"]["transportObservations"]["local-host"].__setitem__(
+                    "governed", {"transportReachable": None, "outcome": "connection-refused"}
+                ),
+            ),
+            (
+                "management-refused",
+                "node-host-metadata-management-denials",
+                lambda mb: mb["node-host-metadata-management-denials"]["transportObservations"]["management"].__setitem__(
+                    "governed", {"transportReachable": None, "outcome": "connection-refused"}
+                ),
+            ),
+            (
+                "imds-response-timeout",
+                "node-host-metadata-management-denials",
+                lambda mb: mb["node-host-metadata-management-denials"]["transportObservations"]["imds"].__setitem__(
+                    "governed", {"transportReachable": True, "httpResponded": False, "outcome": "response-timeout"}
+                ),
+            ),
+            (
+                "cidr-missing-obs",
+                "default-deny-precedence-cidr-ports",
+                lambda mb: mb["default-deny-precedence-cidr-ports"]["cidrObservation"].pop("transportObservations", None),
+            ),
+            (
+                "cidr-restricted-refused",
+                "default-deny-precedence-cidr-ports",
+                lambda mb: mb["default-deny-precedence-cidr-ports"]["cidrObservation"]["transportObservations"].__setitem__(
+                    "restrictedDuringOverlap", {"transportReachable": None, "outcome": "connection-refused"}
+                ),
+            ),
+        )
+        base_passed_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=passing_governance_evidence(kata_pool_present=False),
+        )
+        for label, case_id, mutate_mb in import_mutations:
+            with self.subTest(imported_transport=label):
+                ev_bad = passing_governance_evidence(kata_pool_present=False)
+                mutate_mb(ev_bad["mandatoryBaseline"])
+                res_imp = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    evidence=ev_bad,
+                )
+                self.assertEqual(res_imp["status"], "blocked", res_imp)
+                self.assertEqual(res_imp["mandatoryBaseline"][case_id]["status"], "not-run")
+
+                forged = copy.deepcopy(base_passed_report)
+                mutate_mb(forged["mandatoryBaseline"])
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    rf"mandatory-baseline-case-contradicts-results:{re.escape(case_id)}:",
+                ):
+                    flex.generate_registration_draft(forged, sample_topology_input(), sample_pins())
+
+    def test_dns_probe_uses_discovered_service_selector_and_draft_binds_verified_dns_peers(self):
+        recovery_ev, isolation_ev = self._live_supplements()
+        custom_selector = {"app.kubernetes.io/name": "coredns", "tier": "dns"}
+
+        # 1. A port-53 kube-dns Service with a non-default selector (not k8s-app=kube-dns) qualifies
+        #    cleanly, compiles egress-governed-probe-policy with that discovered selector, and records dnsPeer.
+        runner_custom, _, _ = _make_healthy_live_runner(
+            include_kata_pool=False,
+            kube_dns_selector=custom_selector,
+            kube_dns_uid="live-custom-coredns-svc-uid",
+        )
+        res_custom = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            management_target="10.250.10.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery_ev,
+            isolation_evidence=isolation_ev,
+            runner=runner_custom,
+            poll_interval=0.0,
+        )
+        self.assertEqual(res_custom["status"], "passed", res_custom)
+        dns_case = res_custom["mandatoryBaseline"]["coredns-only-dns-convergence"]
+        self.assertEqual(
+            dns_case["dnsPeer"],
+            {
+                "name": "kube-dns",
+                "namespace": "kube-system",
+                "uid": "live-custom-coredns-svc-uid",
+                "ips": ["10.84.0.10"],
+                "podSelector": custom_selector,
+            },
+        )
+        egress_cnp = next(
+            cnp for (_, cn), cnp in runner_custom._test_created_cnps.items()
+            if cn == "egress-governed-probe-policy"
+        )
+        dns_endpoints = [
+            ep["matchLabels"]
+            for rule in egress_cnp["spec"]["egress"]
+            for ep in rule.get("toEndpoints", [])
+            if ep.get("matchLabels", {}).get("k8s:io.kubernetes.pod.namespace") == "kube-system"
+        ]
+        self.assertEqual(
+            dns_endpoints,
+            [{
+                "k8s:io.kubernetes.pod.namespace": "kube-system",
+                "k8s:app.kubernetes.io/name": "coredns",
+                "k8s:tier": "dns",
+            }],
+        )
+
+        # Matching topology with the custom-selector DNS peer succeeds in registration-draft.
+        custom_pins = {
+            "runtimeClasses": {"flex-site-a": {"UID": "live-rc-flex-a-uid", "Handler": "runc"}},
+            "storageClasses": {"flex-nfs-site-a": {"UID": "live-sc-nfs-a-uid", "Provisioner": "nfs.csi.k8s.io"}},
+        }
+        topo_custom = sample_topology_input()
+        topo_custom["pools"]["flex-site-a"]["topology"]["dns"] = [copy.deepcopy(dns_case["dnsPeer"])]
+        draft_ok = flex.generate_registration_draft(res_custom, topo_custom, custom_pins)
+        self.assertEqual(
+            draft_ok["pools"]["flex-site-a"]["platform"]["topology"]["dns"][0]["podSelector"],
+            custom_selector,
+        )
+
+        # 2. registration-draft rejects any topology not covered by the verified DNS peer:
+        #    (a) additional unverified resolver, (b) different selector, (c) IP-only peer omitting selector,
+        #    (d) different Service UID, (e) extra resolver IP.
+        topo_extra_resolver = copy.deepcopy(topo_custom)
+        topo_extra_resolver["pools"]["flex-site-a"]["topology"]["dns"].append({
+            "name": "extra-dns",
+            "namespace": "kube-system",
+            "uid": "live-extra-dns-svc-uid",
+            "ips": ["10.84.0.11"],
+            "podSelector": {"k8s-app": "extra-dns"},
+        })
+        topo_extra_resolver["pools"]["flex-site-a"]["topology"]["dnsResolverIPs"] = ["10.84.0.10", "10.84.0.11"]
+        with self.assertRaisesRegex(flex.FlexCiliumError, r"unverified-topology-dns-peer:flex-site-a:extra-dns"):
+            flex.generate_registration_draft(res_custom, topo_extra_resolver, custom_pins)
+
+        # Default k8s-app=kube-dns selector in topology does not match verified custom selector!
+        with self.assertRaisesRegex(flex.FlexCiliumError, r"unverified-topology-dns-peer:flex-site-a:kube-dns"):
+            flex.generate_registration_draft(res_custom, sample_topology_input(), custom_pins)
+
+        topo_ip_only = copy.deepcopy(topo_custom)
+        topo_ip_only["pools"]["flex-site-a"]["topology"]["dns"][0].pop("podSelector", None)
+        with self.assertRaisesRegex(flex.FlexCiliumError, r"unverified-topology-dns-peer:flex-site-a:kube-dns"):
+            flex.generate_registration_draft(res_custom, topo_ip_only, custom_pins)
+
+        topo_wrong_uid = copy.deepcopy(topo_custom)
+        topo_wrong_uid["pools"]["flex-site-a"]["topology"]["dns"][0]["uid"] = "other-kube-dns-uid"
+        with self.assertRaisesRegex(flex.FlexCiliumError, r"unverified-topology-dns-peer:flex-site-a:kube-dns"):
+            flex.generate_registration_draft(res_custom, topo_wrong_uid, custom_pins)
+
+        # 3. Missing kube-dns selector or UID leaves coredns-only-dns-convergence not-run and installs no hardcoded rule.
+        for label, extra_kw, expected_reason in (
+            ("empty-selector", {"kube_dns_selector": {}}, "kube-dns-service-selector-missing"),
+            ("missing-uid", {"kube_dns_uid": ""}, "kube-dns-service-uid-missing"),
+        ):
+            with self.subTest(dns_invalid=label):
+                runner_bad_dns, _, _ = _make_healthy_live_runner(include_kata_pool=False, **extra_kw)
+                res_bad = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    management_target="10.250.10.5:443",
+                    cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+                    cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+                    recovery_evidence=recovery_ev,
+                    isolation_evidence=isolation_ev,
+                    runner=runner_bad_dns,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(res_bad["status"], "blocked")
+                dc = res_bad["mandatoryBaseline"]["coredns-only-dns-convergence"]
+                self.assertEqual(dc["status"], "not-run")
+                self.assertEqual(dc["reason"], expected_reason)
+
+        # 4. Imported evidence & forged report missing dnsPeer fail closed.
+        ev_no_peer = passing_governance_evidence(kata_pool_present=False)
+        ev_no_peer["mandatoryBaseline"]["coredns-only-dns-convergence"].pop("dnsPeer", None)
+        res_no_peer = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=ev_no_peer,
+        )
+        self.assertEqual(res_no_peer["status"], "blocked")
+        self.assertEqual(res_no_peer["mandatoryBaseline"]["coredns-only-dns-convergence"]["status"], "not-run")
+        self.assertEqual(
+            res_no_peer["mandatoryBaseline"]["coredns-only-dns-convergence"]["reason"],
+            "dns-peer-identity-unverified",
+        )
+
+        # 5. Live CLI registration-draft (without --pins-file) rejects drifted kube-dns Service UID/selector.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rep_path = Path(tmpdir) / "report.json"
+            topo_path = Path(tmpdir) / "topo.json"
+            rep_path.write_text(json.dumps(res_custom), encoding="utf-8")
+            topo_path.write_text(json.dumps(topo_custom), encoding="utf-8")
+            cli_argv = [
+                "registration-draft",
+                "--report", str(rep_path),
+                "--topology-file", str(topo_path),
+                "--subscription", EXAMPLE_SUBSCRIPTION,
+                "--cluster-id", EXAMPLE_CLUSTER_ID,
+                "--kubeconfig", EXAMPLE_KUBECONFIG,
+                "--context", EXAMPLE_CONTEXT,
+                "--cluster-uid", EXAMPLE_CLUSTER_UID,
+            ]
+            # Drifted live kube-dns selector -> rejected!
+            runner_drifted, _, _ = _make_healthy_live_runner(
+                include_kata_pool=False,
+                kube_dns_selector={"k8s-app": "kube-dns"},
+                kube_dns_uid="live-custom-coredns-svc-uid",
+            )
+            code_drift, out_drift = invoke_cli(cli_argv, runner=runner_drifted)
+            self.assertEqual(code_drift, 1, out_drift)
+            self.assertEqual(out_drift["error"], "live-cluster-dns-peer-mismatch:fresh-evidence-required")
+
+            # Matching live kube-dns -> succeeds!
+            runner_match, _, _ = _make_healthy_live_runner(
+                include_kata_pool=False,
+                kube_dns_selector=custom_selector,
+                kube_dns_uid="live-custom-coredns-svc-uid",
+            )
+            code_ok, out_ok = invoke_cli(cli_argv, runner=runner_match)
+            self.assertEqual(code_ok, 0, out_ok)
+            self.assertEqual(out_ok["version"], "v2")
 
 
 if __name__ == "__main__":
