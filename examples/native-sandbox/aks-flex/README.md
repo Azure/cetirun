@@ -218,11 +218,14 @@ outside this repository.
   all Sandbox admission replicas, and the Portal to v2-capable releases before
   applying a `version: "v2"` `platform.json` ConfigMap or `Sandbox.spec.pool`
   manifests ([`sandbox-and-team.yaml`](sandbox-and-team.yaml)).
-- **Kata-less clusters and CetiAdmin:** By default, CetiAdmin stays on an AKS
-  Kata pool (`kata-vm-isolation`). On clusters without a Kata pool, set
-  `cetiadmin.enabled: false` **before the first `make deploy`** — disabling
-  CetiAdmin later leaves retained resources behind. Kata-less clusters run
-  Sandbox Agents only.
+- **Kata-less clusters, CetiAdmin, and Portal:** By default, CetiAdmin stays on
+  an AKS Kata pool (`kata-vm-isolation`) and the Portal permits standard
+  (non-Sandbox) Agent creation whose Pods also request `kata-vm-isolation`. On
+  clusters without a Kata pool, set both `cetiadmin.enabled: false` (under
+  `cetirun-operator`, **before the first `make deploy`** — disabling CetiAdmin
+  later leaves retained resources behind) and
+  `cetirun-portal.features.standardRuntimeEnabled: false` so Portal Agent
+  creation is limited to Teams configured with a Sandbox.
 - **Observability:** The `cetirun-observability` chart defaults already keep the
   five verified Cilium metrics (`#763`), so the `adx-mon/scrape: "true"`
   annotations in [`cilium-values.yaml`](cilium-values.yaml) are sufficient — do

@@ -1158,6 +1158,9 @@ def _make_healthy_live_runner(
     kata_rc_tolerations=None,
     kata_rc_after_handler=None,
     kata_rc_after_uid=None,
+    rc_uids_by_name=None,
+    sc_uids_by_name=None,
+    nodes_lookup_fails=False,
 ):
     """Build a scheduling- and Cilium-identity-aware synthetic ExplicitTargetRunner."""
     effective_include_kata_arm_pool = include_kata_pool if include_kata_arm_pool is None else include_kata_arm_pool
@@ -1797,6 +1800,8 @@ def _make_healthy_live_runner(
                         cm_data["encryption-strict-egress-cidr"] = strict_egress_cidr
                     return completed(json.dumps({"data": cm_data}))
                 if "nodes" in cmd:
+                    if nodes_lookup_fails:
+                        return completed("", returncode=1, stderr="Error from server (Forbidden): nodes is forbidden")
                     return completed(json.dumps({"items": _cluster_nodes()}))
                 if "csidrivers" in cmd:
                     return completed(json.dumps({"items": [{"metadata": {"name": "nfs.csi.k8s.io"}}]}))
@@ -1873,14 +1878,24 @@ def _make_healthy_live_runner(
                             "handler": effective_handler,
                             "scheduling": copy.deepcopy(rc_scheduling_map[kata_rc_name]),
                         }))
+                    resolved_rc_uid = (
+                        rc_uids_by_name[rc_name]
+                        if isinstance(rc_uids_by_name, dict) and rc_name in rc_uids_by_name
+                        else rc_uid
+                    )
                     return completed(json.dumps({
-                        "metadata": {"name": rc_name, "uid": rc_uid},
+                        "metadata": {"name": rc_name, "uid": resolved_rc_uid},
                         "handler": "runc",
                     }))
                 if "storageclass" in cmd:
                     sc_name = cmd[cmd.index("storageclass") + 1]
+                    resolved_sc_uid = (
+                        sc_uids_by_name[sc_name]
+                        if isinstance(sc_uids_by_name, dict) and sc_name in sc_uids_by_name
+                        else sc_uid
+                    )
                     sc_doc = {
-                        "metadata": {"name": sc_name, "uid": sc_uid},
+                        "metadata": {"name": sc_name, "uid": resolved_sc_uid},
                         "provisioner": sc_provisioner,
                         "reclaimPolicy": sc_reclaim_policy,
                     }
@@ -5266,6 +5281,166 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             [rep_a_before_kata, rep_b_before_kata], topo_two, pins_two
         )
         self.assertEqual(sorted(draft_both_kataless["pools"]), ["pool-east", "pool-west"])
+
+    def test_live_registration_draft_checks_current_kata_applicability_before_accepting_omitted_comparison(self):
+        def _make_kataless_report(rc, rc_uid, sc, sc_uid):
+            ev = passing_governance_evidence(
+                kata_pool_present=False,
+                runtime_class=rc,
+                runtime_class_uid=rc_uid,
+                storage_class=sc,
+                storage_class_uid=sc_uid,
+            )
+            return flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class=rc,
+                runtime_handler="runc",
+                storage_class=sc,
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                evidence=ev,
+            )
+
+        base_pool_spec = sample_topology_input()["pools"]["flex-site-a"]
+        topo_two = {
+            "clusterUID": EXAMPLE_CLUSTER_UID,
+            "registrations": {},
+            "platforms": {},
+            "pools": {
+                "pool-east": {
+                    **copy.deepcopy(base_pool_spec),
+                    "runtimeClassName": "flex-site-a",
+                    "allowedHomeStorageClasses": ["flex-nfs-site-a"],
+                },
+                "pool-west": {
+                    **copy.deepcopy(base_pool_spec),
+                    "runtimeClassName": "flex-site-b",
+                    "allowedHomeStorageClasses": ["flex-nfs-site-b"],
+                },
+            },
+        }
+        rep_a = _make_kataless_report("flex-site-a", "live-rc-a-uid", "flex-nfs-site-a", "live-sc-a-uid")
+        rep_b = _make_kataless_report("flex-site-b", "live-rc-b-uid", "flex-nfs-site-b", "live-sc-b-uid")
+        rc_uids = {"flex-site-a": "live-rc-a-uid", "flex-site-b": "live-rc-b-uid"}
+        sc_uids = {"flex-nfs-site-a": "live-sc-a-uid", "flex-nfs-site-b": "live-sc-b-uid"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rep_a_path = Path(tmpdir) / "report-east.json"
+            rep_b_path = Path(tmpdir) / "report-west.json"
+            topo_path = Path(tmpdir) / "topo.json"
+            rep_a_path.write_text(json.dumps(rep_a), encoding="utf-8")
+            rep_b_path.write_text(json.dumps(rep_b), encoding="utf-8")
+            topo_path.write_text(json.dumps(topo_two), encoding="utf-8")
+
+            argv = [
+                "registration-draft",
+                *target_argv(),
+                "--report",
+                str(rep_a_path),
+                "--report",
+                str(rep_b_path),
+                "--topology-file",
+                str(topo_path),
+            ]
+
+            # 1. Kata pool added after all Flex sites were verified (full Kata pool, 0-node ARM Kata pool,
+            #    or Kata-labeled AKS node) -> live draft rejects omitted comparisons and names all affected sites.
+            for label, runner_kwargs in (
+                ("full-kata-pool-added", {"include_kata_pool": True}),
+                ("arm-kata-pool-zero-nodes", {"include_kata_arm_pool": True, "include_kata_node": False}),
+                ("kata-labeled-node-only", {"include_kata_arm_pool": False, "include_kata_node": True}),
+            ):
+                with self.subTest(case=label):
+                    runner_kata, _, _ = _make_healthy_live_runner(
+                        rc_uids_by_name=rc_uids,
+                        sc_uids_by_name=sc_uids,
+                        **runner_kwargs,
+                    )
+                    code, doc = invoke_cli(argv, runner=runner_kata)
+                    self.assertEqual(code, 1, doc)
+                    self.assertEqual(
+                        doc["error"],
+                        "live-cluster-kata-pool-present:fresh-evidence-required:pool-east,pool-west",
+                    )
+
+            # 2. Live Kata pool or node inventory unavailable -> fails closed and requests fresh evidence.
+            for label, runner_kwargs, expected_reason in (
+                (
+                    "missing-agent-pool-profiles",
+                    {"include_kata_pool": False, "omit_agent_pool_profiles": True},
+                    "aks-agent-pool-inventory-unavailable",
+                ),
+                (
+                    "empty-agent-pool-profiles",
+                    {"include_kata_pool": False, "agent_pool_profiles_override": []},
+                    "aks-agent-pool-inventory-unavailable",
+                ),
+                (
+                    "nodes-lookup-fails",
+                    {"include_kata_pool": False, "nodes_lookup_fails": True},
+                    "node-inventory-unavailable",
+                ),
+            ):
+                with self.subTest(case=label):
+                    runner_unavail, _, _ = _make_healthy_live_runner(
+                        rc_uids_by_name=rc_uids,
+                        sc_uids_by_name=sc_uids,
+                        **runner_kwargs,
+                    )
+                    code, doc = invoke_cli(argv, runner=runner_unavail)
+                    self.assertEqual(code, 1, doc)
+                    self.assertEqual(
+                        doc["error"],
+                        f"live-cluster-kata-pool-inventory-unavailable:{expected_reason}:fresh-evidence-required:pool-east,pool-west",
+                    )
+
+            # 3. Genuinely Kata-less live cluster -> omitted comparison accepted and valid v2 draft generated.
+            runner_kataless, _, _ = _make_healthy_live_runner(
+                include_kata_pool=False,
+                rc_uids_by_name=rc_uids,
+                sc_uids_by_name=sc_uids,
+            )
+            code, draft = invoke_cli(argv, runner=runner_kataless)
+            self.assertEqual(code, 0, draft)
+            self.assertEqual(draft["version"], "v2")
+            self.assertEqual(sorted(draft["pools"]), ["pool-east", "pool-west"])
+            self.assertFalse(draft["pools"]["pool-east"]["registration"]["Available"])
+            self.assertFalse(draft["pools"]["pool-west"]["registration"]["Available"])
+
+        # 4. Offline pins file indicating Kata applicability also rejects omitted comparisons naming affected sites.
+        pins_with_kata_flag = {
+            "kataPoolPresent": True,
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-a-uid", "Handler": "runc"},
+                "flex-site-b": {"UID": "live-rc-b-uid", "Handler": "runc"},
+            },
+            "storageClasses": {
+                "flex-nfs-site-a": {"UID": "live-sc-a-uid", "Provisioner": "nfs.csi.k8s.io"},
+                "flex-nfs-site-b": {"UID": "live-sc-b-uid", "Provisioner": "nfs.csi.k8s.io"},
+            },
+        }
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^pins-indicate-kata-pool-present:fresh-evidence-required:pool-east,pool-west$",
+        ):
+            flex.generate_registration_draft([rep_a, rep_b], topo_two, pins_with_kata_flag)
+
+        pins_with_kata_rc = {
+            "runtimeClasses": {
+                "flex-site-a": {"UID": "live-rc-a-uid", "Handler": "runc"},
+                "flex-site-b": {"UID": "live-rc-b-uid", "Handler": "runc"},
+                "kata-vm-isolation": {"UID": "live-rc-kata-uid", "Handler": "kata"},
+            },
+            "storageClasses": {
+                "flex-nfs-site-a": {"UID": "live-sc-a-uid", "Provisioner": "nfs.csi.k8s.io"},
+                "flex-nfs-site-b": {"UID": "live-sc-b-uid", "Provisioner": "nfs.csi.k8s.io"},
+            },
+        }
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^pins-indicate-kata-runtimeclass:fresh-evidence-required:pool-east,pool-west$",
+        ):
+            flex.generate_registration_draft([rep_a, rep_b], topo_two, pins_with_kata_rc)
 
 
 if __name__ == "__main__":

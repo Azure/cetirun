@@ -6144,9 +6144,9 @@ def collect_pin_targets(topology_input):
     return sorted(rc_names), sorted(sc_names)
 
 
-def fetch_live_pins(target, runtime_class_names, storage_class_names, runner):
-    """Read live RuntimeClass and StorageClass pins from Kubernetes (read-only)."""
-    _verify_live_cluster_identity(target, runner)
+def _fetch_live_pins_with_aks(target, runtime_class_names, storage_class_names, runner):
+    """Read live RuntimeClass/StorageClass pins and verified ARM AKS metadata (read-only)."""
+    _, aks = _verify_live_cluster_identity(target, runner)
 
     runtime_pins = {}
     for name in sorted(set(runtime_class_names)):
@@ -6168,7 +6168,36 @@ def fetch_live_pins(target, runtime_class_names, storage_class_names, runner):
             "Provisioner": obj.get("provisioner", ""),
         }
 
-    return {"runtimeClasses": runtime_pins, "storageClasses": storage_pins}
+    return {"runtimeClasses": runtime_pins, "storageClasses": storage_pins}, aks
+
+
+def fetch_live_pins(target, runtime_class_names, storage_class_names, runner):
+    """Read live RuntimeClass and StorageClass pins from Kubernetes (read-only)."""
+    pins, _ = _fetch_live_pins_with_aks(target, runtime_class_names, storage_class_names, runner)
+    return pins
+
+
+def _identify_stale_kata_targets(validated_reports, raw_pools):
+    """Return sorted pool names (or runtimeClass/storageClass fallback) for reports that omitted Kata comparison."""
+    stale_targets = set()
+    for item in validated_reports:
+        if item["kataPoolPresent"] is not False:
+            continue
+        t = item["testedTarget"]
+        matched_pool_names = []
+        for pool_name, pool_spec in sorted(raw_pools.items()):
+            if not isinstance(pool_spec, dict):
+                continue
+            if pool_spec.get("runtimeClassName") != t["runtimeClassName"]:
+                continue
+            allowed_scs = pool_spec.get("allowedHomeStorageClasses")
+            if not isinstance(allowed_scs, list) or len(allowed_scs) == 0 or t["storageClassName"] in allowed_scs:
+                matched_pool_names.append(pool_name)
+        if matched_pool_names:
+            stale_targets.update(matched_pool_names)
+        else:
+            stale_targets.add(f"{t['runtimeClassName']}/{t['storageClassName']}")
+    return sorted(stale_targets)
 
 
 def _validate_single_governance_report(report):
@@ -6289,6 +6318,7 @@ def generate_registration_draft(
     *,
     expected_cluster_uid="",
     comparison_rc_pins=None,
+    live_kata_inventory=None,
 ):
     """Build a fail-closed platform.json v2 draft binding each pool to tested cluster/RC/SC identities."""
     reports_list = report if isinstance(report, list) else [report]
@@ -6324,29 +6354,42 @@ def generate_registration_draft(
     # before a Kata pool was added and pool B verified afterward on the same cluster) and identify
     # the pool(s) that require fresh governance evidence.
     report_kata_flags = {item["kataPoolPresent"] for item in validated_reports}
+    stale_kata_targets = _identify_stale_kata_targets(validated_reports, raw_pools)
     if len(report_kata_flags) > 1:
-        stale_targets = set()
-        for item in validated_reports:
-            if item["kataPoolPresent"] is not False:
-                continue
-            t = item["testedTarget"]
-            matched_pool_names = []
-            for pool_name, pool_spec in sorted(raw_pools.items()):
-                if not isinstance(pool_spec, dict):
-                    continue
-                if pool_spec.get("runtimeClassName") != t["runtimeClassName"]:
-                    continue
-                allowed_scs = pool_spec.get("allowedHomeStorageClasses")
-                if not isinstance(allowed_scs, list) or len(allowed_scs) == 0 or t["storageClassName"] in allowed_scs:
-                    matched_pool_names.append(pool_name)
-            if matched_pool_names:
-                stale_targets.update(matched_pool_names)
-            else:
-                stale_targets.add(f"{t['runtimeClassName']}/{t['storageClassName']}")
         raise FlexCiliumError(
             "governance-reports-kata-pool-conflict:fresh-evidence-required:"
-            + ",".join(sorted(stale_targets))
+            + ",".join(stale_kata_targets)
         )
+
+    # Before accepting omitted Kata comparisons, check current Kata applicability from live cluster
+    # inventory (or pins metadata when provided offline) and name the affected pools needing fresh evidence.
+    if False in report_kata_flags:
+        if live_kata_inventory is not None:
+            if not isinstance(live_kata_inventory, dict):
+                raise FlexCiliumError(
+                    "live-cluster-kata-pool-inventory-unavailable:invalid:fresh-evidence-required:"
+                    + ",".join(stale_kata_targets)
+                )
+            if live_kata_inventory.get("kataPoolDetected") is True:
+                raise FlexCiliumError(
+                    "live-cluster-kata-pool-present:fresh-evidence-required:"
+                    + ",".join(stale_kata_targets)
+                )
+            if live_kata_inventory.get("inventoryAvailable") is not True:
+                inv_reason = str(live_kata_inventory.get("reason") or "inventory-unavailable")
+                raise FlexCiliumError(
+                    f"live-cluster-kata-pool-inventory-unavailable:{inv_reason}:fresh-evidence-required:"
+                    + ",".join(stale_kata_targets)
+                )
+        if "kataPoolPresent" in pins:
+            pins_kata = pins.get("kataPoolPresent")
+            if type(pins_kata) is not bool:
+                raise FlexCiliumError("invalid-pins-kataPoolPresent")
+            if pins_kata is True:
+                raise FlexCiliumError(
+                    "pins-indicate-kata-pool-present:fresh-evidence-required:"
+                    + ",".join(stale_kata_targets)
+                )
 
     # Reject conflicting comparison Kata RuntimeClass UID/handler for the same class name across reports.
     seen_kata_rc_identities = {}
@@ -6391,6 +6434,16 @@ def generate_registration_draft(
                 referenced_rcs.add(rc)
                 if reg_kind == "kata":
                     base_kata_rc = rc
+
+    if (
+        False in report_kata_flags
+        and not base_kata_rc
+        and any(isinstance(p, dict) and _is_kata_runtime_handler(p.get("Handler")) for p in raw_rc_pins.values())
+    ):
+        raise FlexCiliumError(
+            "pins-indicate-kata-runtimeclass:fresh-evidence-required:"
+            + ",".join(stale_kata_targets)
+        )
 
     extra_comp_rc_pins = comparison_rc_pins if isinstance(comparison_rc_pins, dict) else {}
 
@@ -7190,6 +7243,7 @@ def build_parser():
     draft_p.add_argument("--report", action="append", required=True, help="Verified Stage 2 verify-governance JSON report (repeat once per tested pool/storage pair)")
     draft_p.add_argument("--topology-file", required=True, help="Explicit pool topology and metadata JSON file")
     draft_p.add_argument("--pins-file", help="Explicit RuntimeClass/StorageClass pins JSON file")
+    draft_p.add_argument("--flex-label-key", default=DEFAULT_FLEX_ELIGIBILITY_LABEL, help="Configured node-restriction.kubernetes.io/* Flex eligibility label key")
     draft_p.add_argument("--output", help="Optional output file path for platform.json v2 draft")
     _add_target_arguments(draft_p, required=False)
 
@@ -7292,9 +7346,11 @@ def main(argv=None, *, runner=None):
             topology_input = read_json_file(args.topology_file)
             expected_cluster_uid = args.cluster_uid or ""
             comparison_rc_pins = None
+            live_kata_inventory = None
             if args.pins_file:
                 pins = read_json_file(args.pins_file)
             else:
+                flex_label_key = _validate_flex_label_key(args.flex_label_key)
                 target = validate_target_args(
                     args.subscription,
                     args.cluster_id,
@@ -7314,11 +7370,18 @@ def main(argv=None, *, runner=None):
                     and valid_dns_subdomain(r["testedTarget"].get("kataRuntimeClassName"))
                     and r["testedTarget"]["kataRuntimeClassName"] not in rc_names
                 })
-                all_live_pins = fetch_live_pins(
+                all_live_pins, aks = _fetch_live_pins_with_aks(
                     target,
                     sorted(set(rc_names) | set(extra_kata_rcs)),
                     sc_names,
                     active_runner,
+                )
+                try:
+                    nodes_doc = active_runner.kubectl_get_absent_ok(target, ["get", "nodes", "-o", "json"])
+                except FlexCiliumError:
+                    nodes_doc = None
+                live_kata_inventory = _inspect_live_kata_pool_inventory(
+                    aks, nodes_doc, flex_label_key=flex_label_key
                 )
                 pins = {
                     "runtimeClasses": {k: v for k, v in all_live_pins["runtimeClasses"].items() if k in rc_names},
@@ -7335,6 +7398,7 @@ def main(argv=None, *, runner=None):
                 pins,
                 expected_cluster_uid=expected_cluster_uid,
                 comparison_rc_pins=comparison_rc_pins,
+                live_kata_inventory=live_kata_inventory,
             )
             rendered = json.dumps(draft, indent=2) + "\n"
             if args.output:
