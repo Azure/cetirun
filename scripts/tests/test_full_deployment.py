@@ -55,6 +55,9 @@ class SyntheticCluster(DEPLOY.Deployment):
         self.release_extras, self.unserved, self.unserved_kinds = {}, set(), set()
         self.mesh = {"metadata": {"name": config["istio"]["meshConfigMap"], "uid": "mesh-uid", "resourceVersion": "1"},
                      "data": {"mesh": yaml.safe_dump({"extensionProviders": [DEPLOY.MESH._oauth2_proxy_provider(self.oauth_service())], "trustDomain": "example.local"})}}
+        injector_name = f"istio-sidecar-injector-{config['istio']['revision']}" if config["istio"].get("revision") else "istio-sidecar-injector"
+        self.sidecar_injector = {"metadata": {"name": injector_name, "uid": "injector-uid", "resourceVersion": "1"},
+                                 "data": {"values": json.dumps({"pilot": {"cni": {"enabled": False}}, "revision": config["istio"].get("revision", "")})}}
         # Deployments of the managed Istio that exists before the deployment.
         self.istio_deployments = {(config["istio"]["controlPlaneNamespace"], config["istio"]["controlPlaneDeployment"]),
                                   (config["istio"]["ingressNamespace"], config["istio"]["ingressDeployment"])}
@@ -263,6 +266,12 @@ class SyntheticCluster(DEPLOY.Deployment):
                 return json.dumps({"name": name, "uid": "external-prerequisite"})
             if kind == "configmap" and name == self.config["istio"]["meshConfigMap"]:
                 return json.dumps(self.mesh) if self.mesh else ""
+            injector_name = f"istio-sidecar-injector-{self.config['istio']['revision']}" if self.config["istio"].get("revision") else "istio-sidecar-injector"
+            if kind == "configmap" and namespace == self.config["istio"]["controlPlaneNamespace"] and name == injector_name:
+                override = self.objects.get((kind, namespace, name))
+                if override is not None:
+                    return json.dumps(override)
+                return json.dumps(self.sidecar_injector) if self.sidecar_injector else ""
             if any(str(arg).startswith("go-template=") for arg in args):
                 return "\n".join(sorted(self.keys.get((namespace, name), set())))
             if any(str(arg).startswith("jsonpath={.data.") for arg in args):
