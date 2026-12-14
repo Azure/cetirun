@@ -69,7 +69,7 @@ def healthy_snapshot(*, profile="A", path_mtu=1500):
     connectivity = {
         "directPrivateL3": profile == "A",
         "boundaryTunnel": profile == "B",
-        "natOnlyWithoutVPN": profile == "C",
+        "natOnlyWithoutVPN": profile == "nat-only",
     }
     return {
         "target": {
@@ -522,12 +522,15 @@ class ProbeEnvironmentTests(unittest.TestCase):
         mtu_check = next(c for c in result["checks"] if c["check"] == "path-mtu")
         self.assertFalse(mtu_check["details"]["manualSubtractionApplied"])
 
-    def test_probe_environment_profile_c_is_flagged_v1_1_unsupported(self):
-        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(profile="C", path_mtu=1400))
+    def test_probe_environment_nat_only_without_tunnel_is_flagged_unsupported(self):
+        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(profile="nat-only", path_mtu=1400))
         self.assertEqual(result["status"], "blocked")
-        self.assertEqual(result["recommendedProfile"], "Profile C")
-        self.assertEqual(result["recommendedCiliumMTU"], 1350)
+        self.assertIsNone(result["recommendedProfile"])
+        self.assertIsNone(result["recommendedCiliumMTU"])
         self.assertFalse(result["supportedInV1"])
+        mtu_check = next(c for c in result["checks"] if c["check"] == "path-mtu")
+        self.assertEqual(mtu_check["status"], "unsupported")
+        self.assertEqual(mtu_check["reason"], "nat-only-without-direct-l3-or-boundary-tunnel-unsupported")
 
     def test_probe_environment_cluster_uid_mismatch_fails_closed_immediately(self):
         snap = healthy_snapshot()
@@ -5441,6 +5444,114 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             r"^pins-indicate-kata-runtimeclass:fresh-evidence-required:pool-east,pool-west$",
         ):
             flex.generate_registration_draft([rep_a, rep_b], topo_two, pins_with_kata_rc)
+
+    def test_imported_evidence_and_registration_draft_require_nfs_csi_storage_provisioner(self):
+        # 1. Imported evidence naming a non-NFS CSI driver is rejected during verify-governance.
+        for bad_driver in ("disk.csi.azure.com", "file.csi.azure.com", ""):
+            with self.subTest(bad_driver=bad_driver):
+                ev_other = passing_governance_evidence(
+                    kata_pool_present=False,
+                    storage_provisioner=bad_driver,
+                )
+                with self.assertRaisesRegex(
+                    flex.FlexCiliumError,
+                    r"^governance-evidence-storage-provisioner-must-be-nfs-csi$",
+                ):
+                    flex.evaluate_verify_governance(
+                        valid_target(),
+                        runtime_class="flex-site-a",
+                        runtime_handler="runc",
+                        storage_class="flex-nfs-site-a",
+                        probe_image=EXAMPLE_PROBE_IMAGE,
+                        kata_pool_present=False,
+                        evidence=ev_other,
+                    )
+
+        # 2. Imported evidence omitting storageProvisioner cannot pass pool-scoped-nfs-provisioning.
+        ev_missing_prov = passing_governance_evidence(kata_pool_present=False)
+        del ev_missing_prov["testedTarget"]["storageProvisioner"]
+        res_missing = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=ev_missing_prov,
+        )
+        self.assertEqual(res_missing["status"], "failed", res_missing)
+        self.assertEqual(res_missing["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["status"], "failed")
+        self.assertEqual(
+            res_missing["mandatoryBaseline"]["pool-scoped-nfs-provisioning"]["reason"],
+            "storageclass-provisioner-must-be-nfs-csi",
+        )
+
+        # 3. registration-draft rejects a governance report backed by another CSI driver even when
+        #    the StorageClass pin agrees on that other driver.
+        valid_ev = passing_governance_evidence(kata_pool_present=False)
+        good_report = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=valid_ev,
+        )
+        self.assertEqual(good_report["status"], "passed")
+
+        tampered_report = copy.deepcopy(good_report)
+        tampered_report["testedTarget"]["storageProvisioner"] = "disk.csi.azure.com"
+        non_nfs_pins = sample_pins()
+        non_nfs_pins["storageClasses"]["flex-nfs-site-a"]["Provisioner"] = "disk.csi.azure.com"
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^report-storage-provisioner-must-be-nfs-csi:disk\.csi\.azure\.com$",
+        ):
+            flex.generate_registration_draft(tampered_report, sample_topology_input(), non_nfs_pins)
+
+        # 4. registration-draft also rejects a valid report paired with a non-NFS StorageClass pin.
+        with self.assertRaisesRegex(
+            flex.FlexCiliumError,
+            r"^pool-storage-provisioner-must-be-nfs-csi:flex-site-a:flex-nfs-site-a$",
+        ):
+            flex.generate_registration_draft(good_report, sample_topology_input(), non_nfs_pins)
+
+    def test_system_mode_kata_pool_is_recognized_as_verified_kata_pool(self):
+        aks_system_kata = {
+            "agentPoolProfiles": [
+                {"name": "system", "mode": "System", "workloadRuntime": "KataVmIsolation"},
+            ],
+        }
+        nodes_system_kata = {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "aks-system-kata-0",
+                        "labels": {
+                            "kubernetes.io/os": "linux",
+                            "kubernetes.azure.com/mode": "system",
+                            "kubernetes.azure.com/agentpool": "system",
+                            "kubernetes.azure.com/kata-mshv-vm-isolation": "true",
+                        },
+                    },
+                    "spec": {
+                        "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0",
+                    },
+                },
+            ],
+        }
+        inv = flex._inspect_live_kata_pool_inventory(aks_system_kata, nodes_system_kata)
+        self.assertTrue(inv["inventoryAvailable"])
+        self.assertTrue(inv["kataPoolDetected"])
+        self.assertEqual(inv["kataPools"], ["system"])
+        self.assertEqual(inv["kataNodes"], {"aks-system-kata-0"})
+        self.assertEqual(inv["kataNodePools"], {"aks-system-kata-0": "system"})
+
+        # A non-Kata system node (pool without KataVmIsolation) is still NOT accepted as a Kata node.
+        aks_system_plain = {"agentPoolProfiles": [{"name": "system", "mode": "System"}]}
+        inv_plain = flex._inspect_live_kata_pool_inventory(aks_system_plain, nodes_system_kata)
+        self.assertEqual(inv_plain["kataNodes"], set())
 
 
 if __name__ == "__main__":

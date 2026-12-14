@@ -1754,11 +1754,11 @@ def recommend_profile_and_mtu(connectivity, path_mtu):
             {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": path_mtu, "manualSubtractionApplied": False},
         )
 
-    return "Profile C", 1350, False, _check_entry(
+    return None, None, False, _check_entry(
         "path-mtu",
         "unsupported",
-        "profile-c-scheduled-for-v1-1",
-        {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": 1350, "supportedInV1": False},
+        "nat-only-without-direct-l3-or-boundary-tunnel-unsupported",
+        {"measuredPathMTU": path_mtu, "supportedInV1": False},
     )
 
 
@@ -2314,14 +2314,12 @@ def _inspect_live_kata_pool_inventory(aks, nodes_doc, *, flex_label_key=DEFAULT_
                 continue
             labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
             node_pool = str(labels.get("kubernetes.azure.com/agentpool") or "").strip()
-            node_mode = str(labels.get("kubernetes.azure.com/mode") or "").strip().lower()
             has_kata_label = str(labels.get(KATA_NODE_ISOLATION_LABEL, "")).strip().lower() == "true"
             if has_kata_label:
                 kata_labeled_nodes.add(name)
             if (
                 arm_available
                 and kata_pools
-                and node_mode != "system"
                 and has_kata_label
                 and node_pool in kata_pools
             ):
@@ -4454,6 +4452,7 @@ def _check_mandatory_case_consistency(
     case_out,
     *,
     expected_runtime_class,
+    expected_storage_provisioner="",
     expected_site_type=None,
     require_metadata_target=False,
     expected_management_target="",
@@ -4514,6 +4513,8 @@ def _check_mandatory_case_consistency(
         if sub.get("largePayloadTransfer") != "passed" or sub.get("wireguardRecovery") != "passed":
             return ("not-run", "wireguard-recovery-subresult-unverified")
     elif case_id == "pool-scoped-nfs-provisioning":
+        if expected_storage_provisioner != "nfs.csi.k8s.io":
+            return ("failed", "storageclass-provisioner-must-be-nfs-csi")
         sub = case_out.get("subResults", {})
         if sub.get("provisioning") != "passed" or sub.get("crossPoolIsolation") != "passed":
             return ("not-run", "nfs-cross-pool-isolation-subresult-unverified")
@@ -5166,6 +5167,8 @@ def evaluate_verify_governance(
                 raise FlexCiliumError("governance-evidence-cluster-uid-mismatch")
             if tested_target.get("runtimeClassName") != runtime_class or tested_target.get("storageClassName") != storage_class:
                 raise FlexCiliumError("governance-evidence-target-mismatch")
+            if "storageProvisioner" in ev_tested and ev_tested.get("storageProvisioner") != "nfs.csi.k8s.io":
+                raise FlexCiliumError("governance-evidence-storage-provisioner-must-be-nfs-csi")
             if not effective_kata_pool_present:
                 if any(
                     k in ev_tested for k in ("kataRuntimeClassName", "kataRuntimeClassUID", "kataRuntimeHandler")
@@ -5363,6 +5366,7 @@ def evaluate_verify_governance(
             case_id,
             case_out,
             expected_runtime_class=runtime_class,
+            expected_storage_provisioner=tested_target.get("storageProvisioner", ""),
             expected_site_type=site_type,
             require_metadata_target=bool(metadata_target),
             expected_management_target=management_target,
@@ -6228,6 +6232,8 @@ def _validate_single_governance_report(report):
             raise FlexCiliumError(f"report-tested-target-missing:{req_field}")
     if tested["clusterUID"] != cluster_uid:
         raise FlexCiliumError("report-tested-target-cluster-uid-mismatch")
+    if tested["storageProvisioner"] != "nfs.csi.k8s.io":
+        raise FlexCiliumError(f"report-storage-provisioner-must-be-nfs-csi:{tested['storageProvisioner']}")
 
     kata_present = report.get("kataPoolPresent", True)
     if type(kata_present) is not bool:
@@ -6288,6 +6294,7 @@ def _validate_single_governance_report(report):
             case_id,
             case,
             expected_runtime_class=tested["runtimeClassName"],
+            expected_storage_provisioner=tested["storageProvisioner"],
             expected_site_type=report_site_type,
             expected_kata_runtime_class=tested.get("kataRuntimeClassName", "") if kata_present else "",
             expected_kata_runtime_class_uid=tested.get("kataRuntimeClassUID", "") if kata_present else "",
@@ -6507,6 +6514,8 @@ def generate_registration_draft(
             sc_pin = raw_sc_pins.get(sc_name)
             if not isinstance(sc_pin, dict):
                 raise FlexCiliumError(f"missing-storageclass-pin:{sc_name}")
+            if sc_pin.get("Provisioner") != "nfs.csi.k8s.io":
+                raise FlexCiliumError(f"pool-storage-provisioner-must-be-nfs-csi:{pool_name}:{sc_name}")
             identity_key = (
                 rc_name,
                 rc_pin.get("UID"),
