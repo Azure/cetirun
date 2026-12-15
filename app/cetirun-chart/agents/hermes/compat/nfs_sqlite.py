@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 import os
 from pathlib import Path
 import re
@@ -288,7 +292,14 @@ def _nfs_delete_applies_to_path(path: Path) -> bool:
     if os.environ.get("CETIRUN_HERMES_NFS_HOME") == "true":
         if is_path_on_governed_home(path):
             return True
-        return _inspect_path_nfs_mount(path) == "nfs"
+        mount_kind = _inspect_path_nfs_mount(path)
+        if mount_kind == "nfs":
+            return True
+        if mount_kind == "non-nfs":
+            return False
+        raise RetainedWALError(
+            wal_recovery_message(None, path, "cannot verify filesystem mount type for database path")
+        )
 
     mount_kind = _inspect_path_nfs_mount(path)
     if mount_kind == "nfs":
@@ -300,7 +311,13 @@ def _nfs_delete_applies_to_path(path: Path) -> bool:
             return False
         raise
     if managed_mode == "delete":
-        return is_path_on_governed_home(path)
+        if is_path_on_governed_home(path):
+            return True
+        if mount_kind == "non-nfs":
+            return False
+        raise RetainedWALError(
+            wal_recovery_message(None, path, "cannot verify filesystem mount type for database path")
+        )
     return False
 
 
@@ -745,9 +762,32 @@ def _inspect_or_convert_live_store(
         # Convert in-place on this same SQLite-managed connection so SQLite deletes -wal/-shm cleanly.
         # Once WAL or WAL sidecars are observed, every conversion failure must abort fail-closed.
         try:
-            conn.execute("BEGIN EXCLUSIVE")
-            conn.execute("COMMIT")
-            _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+            if mode == "wal":
+                conn.execute("BEGIN EXCLUSIVE")
+                conn.execute("COMMIT")
+                _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+            else:
+                # Database is already non-WAL (typically DELETE) with leftover sidecars such as a
+                # stale regular -shm left after an interrupted cleanup. Acquire an exclusive
+                # database lock, recheck journal_mode, and unlink a stale -shm only while holding
+                # the exclusive lock and confirming no active reader holds shared-memory locks.
+                conn.execute("BEGIN EXCLUSIVE")
+                try:
+                    recheck = conn.execute("PRAGMA journal_mode").fetchone()
+                    recheck_mode = str(recheck[0]).strip().lower() if recheck and recheck[0] is not None else ""
+                    if recheck_mode == "wal":
+                        conn.execute("COMMIT")
+                        _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+                    elif recheck_mode == "delete":
+                        _unlink_stale_shm_under_exclusive_lock(display_root, target)
+                    else:
+                        conn.execute("COMMIT")
+                        _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+                        conn.execute("BEGIN EXCLUSIVE")
+                        _unlink_stale_shm_under_exclusive_lock(display_root, target)
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
         except RetainedWALError:
             raise
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -761,12 +801,18 @@ def _inspect_or_convert_live_store(
 
 
 def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path) -> None:
-    """Remove a stale regular -shm file after EXCLUSIVE WAL->DELETE conversion.
+    """Remove a stale regular -shm file while the caller holds an exclusive database lock.
 
     Under PRAGMA locking_mode=EXCLUSIVE, SQLite uses a heap WAL index (WAL-without-shm):
     it checkpoints and unlinks -wal and rewrites the DB header to DELETE without opening
     or unlinking any pre-existing -shm file left behind by a crash or read-only opener.
-    Caller must hold the exclusive OS lock on path and have already verified DELETE mode.
+    Live on-demand opens (plugin DBs and workspace Kanban boards) also call this helper
+    under BEGIN EXCLUSIVE when a DELETE-mode database still has a stale regular -shm
+    sidecar with no -wal.
+
+    Caller must hold an exclusive OS lock on path and have already verified DELETE mode.
+    On POSIX platforms this helper also acquires a non-blocking exclusive fcntl lock on
+    -shm before unlinking so shared memory still pinned by an active reader is never removed.
     """
     wal_path = path.with_name(path.name + "-wal")
     if lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}") is not None:
@@ -779,6 +825,48 @@ def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path
         raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink"))
     if not stat.S_ISREG(shm_entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+    db_entry = lstat_path(display_root, path, context="cannot inspect database path")
+    if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
+    if fcntl is not None:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            shm_fd = os.open(os.fspath(shm_path), flags)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"cannot open stale {shm_path.name}: {type(exc).__name__}")
+            ) from exc
+        try:
+            fd_stat = os.fstat(shm_fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+            if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
+            try:
+                fcntl.lockf(shm_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    raise RetainedWALError(
+                        wal_recovery_message(display_root, path, f"{shm_path.name} is in use by an active reader")
+                    ) from exc
+                raise RetainedWALError(
+                    wal_recovery_message(display_root, path, f"cannot lock stale {shm_path.name}: {type(exc).__name__}")
+                ) from exc
+            try:
+                shm_path.unlink()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise RetainedWALError(
+                    wal_recovery_message(display_root, path, f"cannot remove stale {shm_path.name}: {type(exc).__name__}")
+                ) from exc
+        finally:
+            os.close(shm_fd)
+        return
     try:
         shm_path.unlink()
     except FileNotFoundError:
