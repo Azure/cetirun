@@ -40,6 +40,11 @@ updates:
       interval: "weekly"
     allow:
       - dependency-type: "all"
+    ignore:
+      # cel-go v0.32.0 and later declare the module path cel.dev/cel-go, so they
+      # cannot update github.com/google/cel-go. Keep the version that
+      # k8s.io/apiserver requires; it moves with the Kubernetes modules.
+      - dependency-name: "github.com/google/cel-go"
     groups:
       go-modules:
         patterns:
