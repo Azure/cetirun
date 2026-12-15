@@ -53,7 +53,9 @@ delete the files of the change check, `monitor-digest.json` and
    `--previous` logs when a failure needs them.
 3. Check PVC binding, storage Events, Service endpoints, EndpointSlices, and
    the generated routes. Measure disk use with `df` only where ordinary-target
-   exec is authorized. PVC capacity is not a disk-use measurement. Check exec
+   exec is authorized. PVC capacity is not a disk-use measurement. With an
+   `nfs.csi.k8s.io` HOME, `df` shows the whole NFS export, which other Agents
+   can share: report the export and its StorageClass, not a full HOME. Check exec
    with `kubectl --context cetiadmin auth can-i create pods --subresource=exec -n <namespace>`;
    the form `create pods/exec` asks about a Pod named `exec` and always says
    no. Check again on each run; a recorded permission gap can be out of date.

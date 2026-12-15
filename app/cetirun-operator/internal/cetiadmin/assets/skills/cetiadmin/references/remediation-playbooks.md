@@ -6,6 +6,40 @@ namespace UID, runtime, release, and resource binding. Apply
 Forbidden, conflict, changed identity, and unknown write outcomes stop automatic
 retries. Record evidence without complete Secrets, user logs, or credentials.
 
+## Agents on Flex pools or NFS HOME
+
+The storage and network steps of these playbooks assume AKS nodes and Azure
+Disk HOME volumes. Before you run such a step, read the Sandbox of the Agent
+and the StorageClass of its HOME PVC:
+
+```sh
+kubectl --context cetiadmin get agents.cetirun.microsoft.com "$CETIADMIN_TARGET_NAME" -o jsonpath='sandboxUID={.status.sandbox.sandboxUID} sandboxRef={.spec.sandboxRef} team={.spec.team}{"\n"}'
+kubectl --context cetiadmin get sandboxes.cetirun.microsoft.com -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,TYPE:.spec.type,POOL:.spec.pool
+kubectl --context cetiadmin -n "$CETIADMIN_TARGET_NAMESPACE" get pvc -o custom-columns=NAME:.metadata.name,STORAGECLASS:.spec.storageClassName
+kubectl --context cetiadmin get storageclasses -o custom-columns=NAME:.metadata.name,PROVISIONER:.provisioner,SERVER:.parameters.server,SHARE:.parameters.share
+```
+
+The Sandbox of the Agent has the UID in `status.sandbox.sandboxUID`. Before the
+Operator records it, use `spec.sandboxRef`, or the `spec.defaultSandboxRef` of
+the Agent's Team. An ordinary Agent has no Sandbox. Use the PVC that the
+running Pod mounts as HOME: `home` for a Sandbox Agent, and usually
+`data-cetirun-<instance>-0` for an ordinary Agent.
+
+- When the Sandbox sets `spec.pool`, the Agent runs in a named pool, for
+  example on AKS Flex nodes outside the AKS node pools. The administrator of
+  the pool operates its nodes, network, and storage.
+- When the StorageClass of the HOME PVC has the provisioner `nfs.csi.k8s.io`,
+  HOME is a directory of an NFS export. `df` and the kubelet volume metrics
+  show the whole export, which other Agents can share. The size of the PVC
+  does not limit HOME, and a larger PVC adds no space.
+
+For such an Agent, diagnose and report the symptom with its evidence, then
+escalate to the administrator. Name the pool and the StorageClass, and for NFS
+its server and share. Do not grow the PVC or raise `persistence.size`. A DNS,
+route, or AI Gateway failure of an Agent in a named pool can come from the
+network between the pool and AKS: report the pool with it. Do not change the
+nodes, network, or storage of the pool.
+
 ## CrashLoopBackOff
 
 Detect `status.containerStatuses[].state.waiting.reason=CrashLoopBackOff` in
@@ -336,6 +370,11 @@ user's HOME. Read `df` for the mounted filesystem, then a bounded `du` listing
 to identify where space is used. The usual `/home/vibe` is not universal.
 Never infer fullness from PVC capacity.
 
+With an `nfs.csi.k8s.io` HOME, `df` shows the use of the whole NFS export, not
+of this HOME. Report it with the bounded `du` total of HOME, and escalate as
+[Agents on Flex pools or NFS HOME](#agents-on-flex-pools-or-nfs-home)
+describes. The expansion steps below do not apply.
+
 Autonomous cleanup is limited to exact, verified disposable temporary files
 or logs in an approved temporary directory. Inspect paths, owners, use, and
 size before removal; retain recovery copies when needed. Do not delete a HOME
@@ -383,6 +422,12 @@ Report provisioning errors, exhausted capacity, scheduling constraints,
 unavailable nodes, or missing read permissions. Do not alter StorageClass,
 PV, node scheduling, volume ownership, or storage infrastructure. Escalate an
 unresolved storage/capacity cause to the administrator.
+
+For an Agent in a named pool, the nodes and taints of the pool decide where its
+Pod can run. For an `nfs.csi.k8s.io` PVC, the NFS CSI controller creates the
+directory of the PVC on the NFS server, for a Flex pool across the network
+between AKS and the pool. Escalate with the PVC and Pod Events, as
+[Agents on Flex pools or NFS HOME](#agents-on-flex-pools-or-nfs-home) describes.
 
 ## Native authentication expired, missing, or inconsistent
 
@@ -500,6 +545,7 @@ the AI Gateway team of the Agent can be spent.
 
 | Failure | Autonomous scope | Escalation |
 | --- | --- | --- |
+| Agent in a named pool or with NFS HOME | Read its Sandbox, HOME PVC, and StorageClass; diagnose and report | PVC growth and every node, network, or storage repair of the pool |
 | CrashLoopBackOff | Diagnose; one eligible ordinary-target restart | Persistent failure, config decision, unknown source, protected target |
 | OOMKilled | Diagnose; eligible restart | More than 3 in 1 hour or any limit change |
 | ImagePullBackOff | Read image and Events | Image or registry repair |
