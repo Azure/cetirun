@@ -367,6 +367,52 @@ root. Pool exports therefore require `no_root_squash`:
   node-readiness signal with `GatewayPool.status` membership checks via
   `kubectl get gatewaypools` or `scripts/flex-cilium.py status`).
 
+## Verification workflow (`scripts/flex-cilium.py`)
+
+`probe-environment` and `status` are strictly read-only, whereas
+`verify-governance` creates temporary probe namespaces, PVCs, Pods, Services,
+and policy objects (requiring cluster write permissions) before cleaning them up:
+
+1. **Stage 1 read-only preflight (`probe-environment`) and ongoing drift status (`status`):**
+
+   ```bash
+   python3 -B scripts/flex-cilium.py probe-environment \
+     --subscription "$SUBSCRIPTION_ID" \
+     --cluster-id "$CLUSTER_RESOURCE_ID" \
+     --kubeconfig "$TARGET_KUBECONFIG" \
+     --context "$TARGET_CONTEXT" \
+     --cluster-uid "$CLUSTER_UID" \
+     --measurements-file "$MEASUREMENTS_JSON"
+
+   python3 -B scripts/flex-cilium.py status \
+     --subscription "$SUBSCRIPTION_ID" \
+     --cluster-id "$CLUSTER_RESOURCE_ID" \
+     --kubeconfig "$TARGET_KUBECONFIG" \
+     --context "$TARGET_CONTEXT" \
+     --cluster-uid "$CLUSTER_UID" \
+     --measurements-file "$MEASUREMENTS_JSON"
+   ```
+
+2. **Stage 2 active governance verification (`verify-governance`) and `registration-draft`:**
+   `--recovery-evidence` checks cross-tunnel interruption recovery for the large
+   payload probe; verify active/standby `GatewayPool` failover and independent
+   Unbounded-Net / Cilium component restarts as separate operational
+   prerequisites before promoting a pool (`Available: true`, `qualified: true`).
+
+   ```bash
+   python3 -B scripts/flex-cilium.py verify-governance \
+     --subscription "$SUBSCRIPTION_ID" \
+     --cluster-id "$CLUSTER_RESOURCE_ID" \
+     --kubeconfig "$TARGET_KUBECONFIG" \
+     --context "$TARGET_CONTEXT" \
+     --cluster-uid "$CLUSTER_UID" \
+     --runtime-class flex-site-a \
+     --storage-class flex-nfs-site-a \
+     --probe-image "$DIGEST_PINNED_PROBE_IMAGE" \
+     --recovery-evidence "$RECOVERY_EVIDENCE_JSON" \
+     --isolation-evidence "$ISOLATION_EVIDENCE_JSON"
+   ```
+
 ## Rolling upgrade order (`platform.json` v1 -> v2) and Kata-less clusters
 
 - **Upgrade readers before writing v2:** Upgrade Operator, all Sandbox admission
