@@ -13,8 +13,8 @@ a commitment to release dates. For the features that CetiRun has, read the
   in addition to AKS.
 - **Shared agent pools:** an Agent mode with many interchangeable replicas for
   headless, queue-driven work. The replicas use throwaway home storage instead
-  of a private volume and have no inbound route. They share one AI Gateway key
-  that records the usage of each task.
+  of a private volume and have no inbound route. They share one AI Gateway key,
+  whose spend and budget cover the whole pool, not each task.
 - **Approved operations:** a Portal step in which a platform administrator
   approves each change that [CetiAdmin](../../operations/cetiadmin/), the
   operations Agent of the platform, proposes.
