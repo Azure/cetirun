@@ -16,6 +16,14 @@
 #    to the flex-gw-* LAN IP while preserving privileged source ports (< 1024).
 # 4. csi-driver-nfs v4.11.0 creates subdirectories as root and kubelet applies
 #    fsGroup (1024) via chown as root, requiring no_root_squash on each export.
+#    Note: Ubuntu 24.04 nfs-kernel-server defaults to manage-gids=y, so custom
+#    diagnostic Pods mounting an export should set securityContext.runAsGroup: 1024
+#    alongside runAsUser: 1024 and fsGroup: 1024 (matching CetiRun Agent containers).
+# 5. Do not exempt the NFS server IP via Unbounded nonMasqueradeCIDRs (controller
+#    traffic must arrive masqueraded to the flex-gw-* LAN IP with a reserved port
+#    < 1024, without mountOptions 'noresvport'). On Unbounded v0.27.0 + Cilium 1.20.5,
+#    ensure flex-gw-* carries the return-path policy route (<NFS_IP>/32 -> <AKS_POD_CIDR>
+#    via unbounded0) documented in README.md.
 
 # --- Site A NFS server (10.82.1.6): pool flex-site-a ---
 # Worker node(s): 10.82.1.11/32

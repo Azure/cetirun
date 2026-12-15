@@ -2024,8 +2024,17 @@ def _make_healthy_live_runner(
     site_tunnel_protocol="WireGuard",
     node_pod_cidr_override=None,
     site_local_cidrs_override=None,
+    site_non_masquerade_cidrs=None,
     flex_gw_routed_cidrs_override=None,
     flex_gw_extra_labels=None,
+    flex_gw_ready=True,
+    flex_gw_node_selector_override=None,
+    flex_rc_node_selector_override=None,
+    peering_tunnel_protocol="WireGuard",
+    direct_ext_assignment_on_flex_site=False,
+    sc_mount_options=None,
+    extra_storage_classes=None,
+    extra_nfs_controller_pods=None,
     csi_controller_node_override=None,
     rc_tolerations=None,
     azure_fabric_reachable=True,
@@ -2192,7 +2201,7 @@ def _make_healthy_live_runner(
                     "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
                 },
                 "status": {
-                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "conditions": [{"type": "Ready", "status": "True" if flex_gw_ready else "False"}],
                     "nodeInfo": {"kernelVersion": "7.0.0-1020-azure"},
                     "addresses": [{"type": "InternalIP", "address": "10.82.1.4"}],
                 },
@@ -2245,9 +2254,28 @@ def _make_healthy_live_runner(
             nodes.extend(extra_flex_nodes)
         return nodes
 
+    def _effective_sc_params():
+        merged = {
+            "server": "10.82.1.6",
+            "share": "/srv/nfs/site-a",
+            "subDir": "${pv.metadata.name}",
+            "onDelete": "delete",
+        }
+        if isinstance(sc_parameters, dict):
+            for pk, pv_val in sc_parameters.items():
+                if pv_val is None:
+                    merged.pop(pk, None)
+                else:
+                    merged[pk] = copy.deepcopy(pv_val)
+        return merged
+
     rc_scheduling_map = {
         "flex-site-a": {
-            "nodeSelector": {"node-restriction.kubernetes.io/cetirun-pool": "flex-site-a"},
+            "nodeSelector": (
+                copy.deepcopy(flex_rc_node_selector_override)
+                if flex_rc_node_selector_override is not None
+                else {"node-restriction.kubernetes.io/cetirun-pool": "flex-site-a"}
+            ),
             "tolerations": (
                 rc_tolerations
                 if rc_tolerations is not None
@@ -3122,6 +3150,21 @@ def _make_healthy_live_runner(
                 get_resource = cmd[cmd.index("get") + 1] if ("get" in cmd and cmd.index("get") + 1 < len(cmd)) else ""
                 if get_resource == "sites.unbounded-cloud.io":
                     site_proto_field = {"tunnelProtocol": site_tunnel_protocol} if site_tunnel_protocol is not None else {}
+                    flex_site_spec = {
+                        "manageCniPlugin": False,
+                        **site_proto_field,
+                        "nodeCidrs": ["10.82.1.0/24"],
+                        "podCidrAssignments": [{"cidrBlocks": ["10.83.128.0/18"], "assignmentEnabled": True}],
+                        "localCidrs": (
+                            list(site_local_cidrs_override)
+                            if site_local_cidrs_override is not None
+                            else ["10.82.1.6/32"]
+                        ),
+                    }
+                    if site_non_masquerade_cidrs is not None:
+                        flex_site_spec["nonMasqueradeCIDRs"] = list(site_non_masquerade_cidrs)
+                    if flex_site_healthcheck_enabled is not None:
+                        flex_site_spec["healthCheckSettings"] = {"enabled": flex_site_healthcheck_enabled}
                     return completed(json.dumps({
                         "items": [
                             {
@@ -3135,22 +3178,7 @@ def _make_healthy_live_runner(
                             },
                             {
                                 "metadata": {"name": "flex-site-a"},
-                                "spec": {
-                                    "manageCniPlugin": False,
-                                    **site_proto_field,
-                                    **(
-                                        {"healthCheckSettings": {"enabled": flex_site_healthcheck_enabled}}
-                                        if flex_site_healthcheck_enabled is not None
-                                        else {}
-                                    ),
-                                    "nodeCidrs": ["10.82.1.0/24"],
-                                    "podCidrAssignments": [{"cidrBlocks": ["10.83.128.0/18"], "assignmentEnabled": True}],
-                                    "localCidrs": (
-                                        list(site_local_cidrs_override)
-                                        if site_local_cidrs_override is not None
-                                        else ["10.82.1.6/32"]
-                                    ),
-                                },
+                                "spec": flex_site_spec,
                             },
                         ],
                     }))
@@ -3194,7 +3222,11 @@ def _make_healthy_live_runner(
                                 "metadata": {"name": "flex-gw-site-a"},
                                 "spec": {
                                     "type": "Internal",
-                                    "nodeSelector": {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-a"},
+                                    "nodeSelector": (
+                                        copy.deepcopy(flex_gw_node_selector_override)
+                                        if flex_gw_node_selector_override is not None
+                                        else {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-a"}
+                                    ),
                                     "tunnelProtocol": "WireGuard",
                                     "routedCidrs": (
                                         list(flex_gw_routed_cidrs_override)
@@ -3208,28 +3240,37 @@ def _make_healthy_live_runner(
                         ],
                     }))
                 if get_resource == "sitegatewaypoolassignments.net.unbounded-cloud.io":
-                    return completed(json.dumps({
-                        "items": [
-                            {
-                                "metadata": {"name": "cluster-extgw1"},
-                                "spec": {
-                                    **({} if omit_assignment_enabled else {"enabled": True}),
-                                    "sites": ["cluster"],
-                                    "gatewayPools": ["extgw1"],
-                                    "tunnelProtocol": "WireGuard",
-                                },
+                    assign_items = [
+                        {
+                            "metadata": {"name": "cluster-extgw1"},
+                            "spec": {
+                                **({} if omit_assignment_enabled else {"enabled": True}),
+                                "sites": ["cluster"],
+                                "gatewayPools": ["extgw1"],
+                                "tunnelProtocol": "WireGuard",
                             },
-                            {
-                                "metadata": {"name": "flex-site-a-flex-gw"},
-                                "spec": {
-                                    **({} if omit_assignment_enabled else {"enabled": True}),
-                                    "sites": ["flex-site-a"],
-                                    "gatewayPools": ["flex-gw-site-a"],
-                                    "tunnelProtocol": "WireGuard",
-                                },
+                        },
+                        {
+                            "metadata": {"name": "flex-site-a-flex-gw"},
+                            "spec": {
+                                **({} if omit_assignment_enabled else {"enabled": True}),
+                                "sites": ["flex-site-a"],
+                                "gatewayPools": ["flex-gw-site-a"],
+                                "tunnelProtocol": "WireGuard",
                             },
-                        ],
-                    }))
+                        },
+                    ]
+                    if direct_ext_assignment_on_flex_site:
+                        assign_items.append({
+                            "metadata": {"name": "flex-site-a-direct-extgw1"},
+                            "spec": {
+                                **({} if omit_assignment_enabled else {"enabled": True}),
+                                "sites": ["flex-site-a"],
+                                "gatewayPools": ["extgw1"],
+                                "tunnelProtocol": "WireGuard",
+                            },
+                        })
+                    return completed(json.dumps({"items": assign_items}))
                 if get_resource == "sitepeerings.net.unbounded-cloud.io":
                     return completed(json.dumps({"items": copy.deepcopy(site_peerings_items or [])}))
                 if get_resource == "gatewaypoolpeerings.net.unbounded-cloud.io":
@@ -3240,7 +3281,7 @@ def _make_healthy_live_runner(
                                 "spec": {
                                     "enabled": True,
                                     "gatewayPools": ["extgw1", "flex-gw-site-a"],
-                                    "tunnelProtocol": "WireGuard",
+                                    "tunnelProtocol": peering_tunnel_protocol,
                                     "healthCheckSettings": {"enabled": True},
                                 },
                             },
@@ -3390,7 +3431,7 @@ def _make_healthy_live_runner(
                                 "metadata": {"name": "flex-site-a", "uid": "live-rc-flex-a-uid"},
                                 "handler": "runc",
                                 "scheduling": {
-                                    "nodeSelector": {"node-restriction.kubernetes.io/cetirun-pool": "flex-site-a"},
+                                    "nodeSelector": copy.deepcopy(rc_scheduling_map["flex-site-a"]["nodeSelector"]),
                                     "tolerations": tols,
                                 },
                             },
@@ -3433,23 +3474,22 @@ def _make_healthy_live_runner(
                         "handler": "runc",
                     }))
                 if "storageclasses" in cmd:
+                    eff_mopts = (
+                        list(sc_mount_options)
+                        if sc_mount_options is not None
+                        else ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"]
+                    )
                     sc_item = {
                         "metadata": {"name": "flex-nfs-site-a", "uid": sc_uid},
                         "provisioner": sc_provisioner,
                         "reclaimPolicy": sc_reclaim_policy,
-                        "parameters": (
-                            copy.deepcopy(sc_parameters)
-                            if sc_parameters is not None
-                            else {
-                                "server": "10.82.1.6",
-                                "share": "/srv/nfs/site-a",
-                                "subDir": "${pv.metadata.name}",
-                                "onDelete": "delete",
-                            }
-                        ),
-                        "mountOptions": ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"],
+                        "parameters": _effective_sc_params(),
+                        "mountOptions": eff_mopts,
                     }
-                    return completed(json.dumps({"items": [sc_item]}))
+                    sc_items_all = [sc_item]
+                    if extra_storage_classes:
+                        sc_items_all.extend(copy.deepcopy(extra_storage_classes))
+                    return completed(json.dumps({"items": sc_items_all}))
                 if "storageclass" in cmd:
                     sc_name = cmd[cmd.index("storageclass") + 1]
                     resolved_sc_uid = (
@@ -3457,21 +3497,18 @@ def _make_healthy_live_runner(
                         if isinstance(sc_uids_by_name, dict) and sc_name in sc_uids_by_name
                         else sc_uid
                     )
+                    eff_mopts = (
+                        list(sc_mount_options)
+                        if sc_mount_options is not None
+                        else ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"]
+                    )
                     sc_doc = {
                         "metadata": {"name": sc_name, "uid": resolved_sc_uid},
                         "provisioner": sc_provisioner,
                         "reclaimPolicy": sc_reclaim_policy,
-                        "mountOptions": ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"],
+                        "mountOptions": eff_mopts,
+                        "parameters": _effective_sc_params(),
                     }
-                    if sc_parameters is not None:
-                        sc_doc["parameters"] = copy.deepcopy(sc_parameters)
-                    else:
-                        sc_doc["parameters"] = {
-                            "server": "10.82.1.6",
-                            "share": "/srv/nfs/site-a",
-                            "subDir": "${pv.metadata.name}",
-                            "onDelete": "delete",
-                        }
                     return completed(json.dumps(sc_doc))
                 if "pods" in cmd and "app=csi-nfs-controller" in cmd:
                     ctrl_items = []
@@ -3504,6 +3541,8 @@ def _make_healthy_live_runner(
                                 }],
                             },
                         })
+                    if extra_nfs_controller_pods:
+                        ctrl_items.extend(copy.deepcopy(extra_nfs_controller_pods))
                     return completed(json.dumps({"items": ctrl_items}))
                 if "pods" in cmd and "app=csi-nfs-node" in cmd:
                     items = [{
@@ -11151,6 +11190,264 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
                 self.assertEqual(gov_bad_ctrl["status"], "failed")
                 self.assertIn("csi-nfs-controller-must-run-on-aks-system-nodes", gov_bad_ctrl["delegatedReceiptFailures"])
                 self.assertEqual(runner_bad_ctrl._test_allocations, [])
+
+    def test_unknown_controller_ondelete_and_non_system_controller_replicas_rejected(self):
+        # 1. Disagreed controller replicas (delete + retain -> unknown) fail probe-environment and status with reason.
+        runner_inconsistent, _, _ = _make_healthy_live_runner(
+            nfs_controller_default_on_delete="delete",
+            extra_nfs_controller_pods=[
+                {
+                    "metadata": {"name": "csi-nfs-controller-1"},
+                    "spec": {
+                        "nodeName": "aks-system-0",
+                        "containers": [{
+                            "name": "nfs",
+                            "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                            "args": ["--default-ondelete-policy=retain"],
+                        }],
+                    },
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": [{
+                            "name": "nfs",
+                            "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                            "ready": True,
+                        }],
+                    },
+                }
+            ],
+        )
+        snap_inc = flex.collect_live_snapshot(
+            valid_target(), runner_inconsistent, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(snap_inc["csi"]["nfsControllerDefaultOnDelete"], "unknown")
+        probe_inc = flex.evaluate_probe_environment(valid_target(), snap_inc)
+        status_inc = flex.evaluate_status(valid_target(), snap_inc)
+        self.assertEqual(probe_inc["status"], "failed")
+        self.assertEqual(status_inc["status"], "drifted")
+        nfs_chk_inc = next(c for c in probe_inc["checks"] if c["check"] == "unbounded-nfs-storage")
+        self.assertIn("nfs-controller-default-ondelete-inconsistent", nfs_chk_inc["reason"])
+
+        # 2. One Ready system-node controller plus a second replica on aks-extgw1-0 fails before Stage 2 allocation.
+        runner_extgw_ctrl, timeouts_ext, _ = _make_healthy_live_runner(
+            extra_nfs_controller_pods=[
+                {
+                    "metadata": {"name": "csi-nfs-controller-extgw"},
+                    "spec": {
+                        "nodeName": "aks-extgw1-0",
+                        "containers": [{
+                            "name": "nfs",
+                            "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                            "args": ["--v=5"],
+                        }],
+                    },
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": [{
+                            "name": "nfs",
+                            "image": "registry.k8s.io/sig-storage/nfsplugin:v4.11.0",
+                            "ready": True,
+                        }],
+                    },
+                }
+            ]
+        )
+        gov_ext = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_extgw_ctrl,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_ext["status"], "failed")
+        self.assertEqual(runner_extgw_ctrl._test_allocations, [])
+        self.assertEqual([m for m, _ in timeouts_ext], ["preflight"])
+        self.assertIn("csi-nfs-controller-must-run-on-aks-system-nodes", gov_ext["delegatedReceiptFailures"])
+
+    def test_subdir_uniqueness_mount_options_server_share_and_duplicate_exports_validated(self):
+        # 1. Namespace-only subDir, omitted mountOptions, noresvport, empty/hostname server, and missing share all fail.
+        for label, kwargs, expected_substr in (
+            ("namespace-only-subdir", {"sc_parameters": {"subDir": "${pvc.metadata.namespace}"}}, "subdir"),
+            ("omitted-mount-options", {"sc_mount_options": []}, "mount-options-required"),
+            ("missing-hard-mount-option", {"sc_mount_options": ["nfsvers=4.1"]}, "nfs-hard-mount-option-required"),
+            ("noresvport-mount-option", {"sc_mount_options": ["nfsvers=4.1", "hard", "noresvport"]}, "noresvport"),
+            ("empty-server", {"sc_parameters": {"server": ""}}, "nfs-server-required"),
+            ("hostname-server", {"sc_parameters": {"server": "nfs.site-a.internal"}}, "ipv4-required"),
+            ("missing-share", {"sc_parameters": {"share": None}}, "nfs-share-required-or-invalid"),
+        ):
+            with self.subTest(case=label):
+                runner_bad, _, _ = _make_healthy_live_runner(**kwargs)
+                snap_bad = flex.collect_live_snapshot(
+                    valid_target(), runner_bad, measurements=_synthetic_live_measurements()
+                )
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_bad)["status"], "drifted")
+                gov_bad = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_bad,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_bad["status"], "failed")
+                self.assertEqual(runner_bad._test_allocations, [])
+                self.assertTrue(
+                    any(expected_substr in f for f in gov_bad["delegatedReceiptFailures"]),
+                    gov_bad["delegatedReceiptFailures"],
+                )
+
+        # 2. Two pools on the same NFS server: sharing the same export fails, distinct exports pass.
+        snap_two = healthy_snapshot()
+        snap_two["nodes"]["flex"].append({
+            "name": "flex-site-a-pool2-01",
+            "labels": {
+                "kubernetes.io/os": "linux",
+                "node-restriction.kubernetes.io/cetirun-pool": "flex-site-a-pool2",
+                "aks-flex-node.azure.com/version": "0.4.0",
+            },
+            "taints": [{"key": "cetirun.microsoft.com/flex", "value": "flex-site-a-pool2", "effect": "NoSchedule"}],
+            "providerID": "",
+            "podCIDR": "10.83.130.0/24",
+            "ready": True,
+            "internalIPs": ["10.82.1.12"],
+            "externalIPs": [],
+        })
+        snap_two["csi"]["nfsStorageClasses"].append({
+            "name": "flex-nfs-site-a-pool2",
+            "reclaimPolicy": "Delete",
+            "parameters": {
+                "server": "10.82.1.6",
+                "share": "/srv/nfs/site-a",  # collides with flex-nfs-site-a
+                "subDir": "${pv.metadata.name}",
+                "onDelete": "delete",
+            },
+            "mountOptions": ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"],
+        })
+        chk_dup = flex.check_unbounded_nfs_routing_and_storage(
+            snap_two["unbounded"], snap_two["nodes"], snap_two["csi"], networks=snap_two["networks"]
+        )
+        self.assertEqual(chk_dup["status"], "failed")
+        self.assertIn("duplicate-nfs-export-server-share", chk_dup["reason"])
+
+        snap_two["csi"]["nfsStorageClasses"][1]["parameters"]["share"] = "/srv/nfs/site-a-pool2"
+        chk_distinct = flex.check_unbounded_nfs_routing_and_storage(
+            snap_two["unbounded"], snap_two["nodes"], snap_two["csi"], networks=snap_two["networks"]
+        )
+        self.assertEqual(chk_distinct["status"], "passed", chk_distinct)
+
+    def test_per_pool_site_gateway_association_home_sc_inventory_and_non_masquerade_enforced(self):
+        # 1. Two healthy Sites: Pool A pointing to Site B's NFS server (10.82.2.6) must fail.
+        snap_cross = healthy_snapshot()
+        snap_cross["unbounded"]["sites"].append({
+            "name": "flex-site-b",
+            "manageCniPlugin": False,
+            "assignmentEnabled": True,
+            "nodeCidrs": ["10.82.2.0/24"],
+            "podCidrs": ["10.83.192.0/18"],
+            "localCidrs": ["10.82.2.6/32"],
+        })
+        snap_cross["unbounded"]["gatewayPools"].append({
+            "name": "flex-gw-site-b",
+            "type": "Internal",
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+            "nodeSelector": {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-b"},
+            "routedCidrs": ["10.82.2.6/32"],
+            "matchedNodes": ["flex-gw-b-01"],
+            "readyNodeCount": 1,
+            "readyPublicIPNodeCount": 0,
+        })
+        snap_cross["unbounded"]["siteGatewayPoolAssignments"].append({
+            "name": "flex-site-b-flex-gw",
+            "enabled": True,
+            "sites": ["flex-site-b"],
+            "gatewayPools": ["flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+        })
+        snap_cross["unbounded"]["gatewayPoolPeerings"].append({
+            "name": "extgw1-flex-gw-site-b",
+            "enabled": True,
+            "gatewayPools": ["extgw1", "flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+        })
+        snap_cross["csi"]["nfsStorageClasses"][0]["parameters"]["server"] = "10.82.2.6"
+        chk_cross = flex.check_unbounded_nfs_routing_and_storage(
+            snap_cross["unbounded"], snap_cross["nodes"], snap_cross["csi"], networks=snap_cross["networks"]
+        )
+        self.assertEqual(chk_cross["status"], "failed")
+        self.assertIn("storageclass-external-nfs-server-missing-routed-and-local-cidrs:flex-nfs-site-a:10.82.2.6", chk_cross["reason"])
+
+        # 2. Deleted or non-NFS HOME StorageClass fails status, while an unrelated Retain NFS class stays healthy.
+        snap_deleted = healthy_snapshot()
+        snap_deleted["csi"]["nfsStorageClasses"] = []
+        snap_deleted["csi"]["storageClasses"] = []
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_deleted)["status"], "drifted")
+
+        snap_wrong_prov = healthy_snapshot()
+        snap_wrong_prov["csi"]["nfsStorageClasses"] = []
+        snap_wrong_prov["csi"]["storageClasses"] = [
+            {"name": "flex-nfs-site-a", "provisioner": "disk.csi.azure.com", "reclaimPolicy": "Delete"}
+        ]
+        status_wp = flex.evaluate_status(valid_target(), snap_wrong_prov)
+        self.assertEqual(status_wp["status"], "drifted")
+        self.assertTrue(any("home-storageclass-invalid-provisioner" in f["reason"] for f in status_wp["findings"]))
+
+        snap_unrel = healthy_snapshot()
+        snap_unrel["csi"]["nfsStorageClasses"].append({
+            "name": "analytics-legacy-nfs",
+            "provisioner": "nfs.csi.k8s.io",
+            "reclaimPolicy": "Retain",
+            "parameters": {"server": "10.200.0.10", "share": "/exports/analytics"},
+            "mountOptions": [],
+        })
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_unrel)["status"], "healthy")
+
+        # 3. Stage 2 gate rejects nonMasqueradeCIDRs, non-WireGuard peering, custom RC gateway overlap,
+        #    unprotected Internal gateway selector, 0 Ready Internal gateways, and conflicting direct extgw1 assignment.
+        for label, kwargs, expected_substr in (
+            ("non-masquerade-exempts-nfs", {"site_non_masquerade_cidrs": ["10.82.1.0/24"]}, "nonMasqueradeCIDRs"),
+            ("non-wireguard-peering", {"peering_tunnel_protocol": "Geneve"}, "gatewaypoolpeering-wireguard"),
+            (
+                "gateway-matches-custom-rc-selector",
+                {
+                    "flex_gw_extra_labels": {"node-restriction.kubernetes.io/custom-flex-rc": "site-a"},
+                    "flex_rc_node_selector_override": {"node-restriction.kubernetes.io/custom-flex-rc": "site-a"},
+                },
+                "flex-gateway-node-shares-worker-pool-label-or-taint:flex-gw-a-01",
+            ),
+            (
+                "unprotected-internal-gw-selector",
+                {"flex_gw_node_selector_override": {"unbounded-cloud.io/gateway-pool": "flex-gw-site-a"}},
+                "internal-gateway-node-restriction-selector-required",
+            ),
+            ("zero-ready-internal-gw", {"flex_gw_ready": False}, "internal-gateway-no-ready-nodes"),
+            ("conflicting-direct-ext-assignment", {"direct_ext_assignment_on_flex_site": True}, "overlapping-site-gateway-pool-assignment"),
+        ):
+            with self.subTest(stage2_case=label):
+                runner_s2, _, _ = _make_healthy_live_runner(**kwargs)
+                gov_s2 = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_s2,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_s2["status"], "failed")
+                self.assertEqual(runner_s2._test_allocations, [])
+                self.assertTrue(
+                    any(expected_substr in f for f in gov_s2["delegatedReceiptFailures"]),
+                    gov_s2["delegatedReceiptFailures"],
+                )
 
 
 if __name__ == "__main__":

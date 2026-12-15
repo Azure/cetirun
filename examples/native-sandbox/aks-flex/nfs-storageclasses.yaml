@@ -8,13 +8,16 @@
 #   that pool's StorageClass so Agent HOME volumes stay isolated per pool/site.
 # - reclaimPolicy: Delete and parameters.onDelete: "delete" ensure dynamic HOME
 #   subdirectories are removed on PVC deletion (never use Retain or archive).
-# - subDir: "${pv.metadata.name}" uses a cluster-unique token supported by
-#   csi-driver-nfs v4.11.0 (${pv.metadata.name}, ${pvc.metadata.name},
-#   ${pvc.metadata.namespace}).
+# - subDir: "${pv.metadata.name}" uses a per-PV unique token supported by
+#   csi-driver-nfs v4.11.0 (${pv.metadata.name}, or ${pvc.metadata.namespace}
+#   combined with ${pvc.metadata.name}; never use a namespace-only or claim-only
+#   subDir, which collides across volumes).
 # - External Flex-LAN NFS servers (for example 10.82.1.6 and 10.82.2.6) must be
-#   listed in BOTH the dedicated Internal GatewayPool's spec.routedCidrs AND the
-#   matching Flex Site's spec.localCidrs (see unbounded-net.yaml).
-# - mountOptions use NFSv4.1 with hard,timeo=600,retrans=2 so control-plane
+#   IPv4 literals listed in BOTH that pool's dedicated Internal GatewayPool
+#   spec.routedCidrs AND the matching Flex Site's spec.localCidrs (never in
+#   nonMasqueradeCIDRs; see unbounded-net.yaml), with a distinct export share per pool.
+# - mountOptions require NFSv4.1 with hard,timeo=600,retrans=2 (and must not set
+#   noresvport, which conflicts with standard Linux 'secure' exports) so control-plane
 #   CreateVolume/DeleteVolume mounts recover cleanly across multi-gateway
 #   routedCidrs retries (tracked upstream in Azure/unbounded#1308).
 apiVersion: storage.k8s.io/v1

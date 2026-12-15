@@ -325,8 +325,14 @@ root. Pool exports therefore require `no_root_squash` (see
   `nfsvers=4.1,hard,timeo=600,retrans=2`) per Flex pool whose IP ACL allows
   **only** that pool's Flex worker node IPs **plus** that site's dedicated
   `flex-gw-*` LAN IPs (`UNBOUNDED-MASQUERADE` preserves privileged source ports
-  `< 1024`, so standard Linux `secure` exports work without `insecure`). Never
-  include another Flex pool's worker IPs.
+  `< 1024`, so standard Linux `secure` exports work without `insecure` as long
+  as `noresvport` is not set and the NFS IP is not in `nonMasqueradeCIDRs`; see
+  step 4 above for the `flex-gw-*` return-path policy route on Unbounded `v0.27.0`
+  + Cilium `1.20.5`). Never include another Flex pool's worker IPs or share one
+  export directory across pools.
+- Ubuntu 24.04 `nfs-kernel-server` defaults to `manage-gids=y`; custom test Pods
+  mounting an export should set `runAsGroup: 1024` alongside `runAsUser: 1024`
+  and `fsGroup: 1024` (matching CetiRun Agent containers).
 - `csi-driver-nfs` does not enforce `Sandbox.spec.storage.home.size` and reports
   whole-export capacity in `kubelet_volume_stats_*`.
 - Hermes renders `database.journal_mode: delete` on `nfs.csi.k8s.io` HOME
