@@ -1148,7 +1148,7 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertEqual(cilium_vals["podAnnotations"]["adx-mon/scrape"], "true")
         self.assertEqual(cilium_vals["operator"]["replicas"], 2)
         self.assertEqual(cilium_vals["operator"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
-        cilium_op_tols = {t["key"] for t in cilium_vals["operator"]["tolerations"]}
+        cilium_op_tols = {t["key"]: t for t in cilium_vals["operator"]["tolerations"]}
         for required_key in (
             "CriticalAddonsOnly",
             "node.kubernetes.io/not-ready",
@@ -1156,6 +1156,11 @@ class ExampleAssetsTests(unittest.TestCase):
             "node.cilium.io/agent-not-ready",
         ):
             self.assertIn(required_key, cilium_op_tols)
+        for no_schedule_key in (
+            "node.kubernetes.io/not-ready",
+            "node.kubernetes.io/unreachable",
+        ):
+            self.assertEqual(cilium_op_tols[no_schedule_key].get("effect"), "NoSchedule")
         self.assertNotIn("cetirun.microsoft.com/flex", cilium_op_tols)
 
         csi_vals = yaml.safe_load((EXAMPLES_DIR / "csi-driver-nfs-values.yaml").read_text(encoding="utf-8"))
