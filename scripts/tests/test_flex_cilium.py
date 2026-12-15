@@ -1120,6 +1120,8 @@ class ExampleAssetsTests(unittest.TestCase):
             self.assertFalse(pool["registration"]["Available"])
             self.assertFalse(pool["registration"]["Capabilities"]["skillsStorage"])
             self.assertFalse(pool["platform"]["adapter"]["qualified"])
+            ingress_ports = [p["port"] for p in pool["platform"]["topology"]["ingress"][0]["ports"]]
+            self.assertEqual(ingress_ports, [18789, 7681, 8642, 9120])
 
     def test_example_yaml_files_parse_and_match_v1_invariants(self):
         try:
@@ -1149,7 +1151,47 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertNotIn("operator", cilium_vals["ipam"])
         self.assertEqual(cilium_vals["routingMode"], "tunnel")
         self.assertEqual(cilium_vals["tunnelProtocol"], "vxlan")
-        self.assertEqual(cilium_vals["devices"], "{eth+,en+,bond+}")
+        self.assertIsInstance(cilium_vals["devices"], list)
+        self.assertEqual(cilium_vals["devices"], ["eth+", "en+", "bond+"])
+        # Cilium 1.20.5 templates/cilium-configmap.yaml joins slice .Values.devices with spaces
+        # and cell/config.go splits on whitespace/commas without stripping braces.
+        rendered_cm_devices = " ".join(cilium_vals["devices"])
+        decoded_devices = [tok for tok in re.split(r"[\s,]+", rendered_cm_devices) if tok]
+        self.assertEqual(decoded_devices, ["eth+", "en+", "bond+"])
+        self.assertTrue(all("{" not in tok and "}" not in tok for tok in decoded_devices))
+        if shutil.which("helm"):
+            with tempfile.TemporaryDirectory() as chart_dir:
+                chart_path = Path(chart_dir)
+                (chart_path / "templates").mkdir(parents=True, exist_ok=True)
+                (chart_path / "Chart.yaml").write_text(
+                    "apiVersion: v2\nname: cilium-cm-stub\nversion: 1.20.5\n",
+                    encoding="utf-8",
+                )
+                (chart_path / "templates" / "cilium-configmap.yaml").write_text(
+                    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cilium-config\ndata:\n"
+                    '  {{- if kindIs "slice" .Values.devices }}\n'
+                    '  devices: {{ join " " .Values.devices | quote }}\n'
+                    "  {{- else if .Values.devices }}\n"
+                    "  devices: {{ .Values.devices | quote }}\n"
+                    "  {{- end }}\n",
+                    encoding="utf-8",
+                )
+                helm_cm = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "cilium",
+                        str(chart_path),
+                        "-f",
+                        str(EXAMPLES_DIR / "cilium-values.yaml"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(helm_cm.returncode, 0, helm_cm.stderr)
+                cm_doc = yaml.safe_load(helm_cm.stdout)
+                self.assertEqual(cm_doc["data"]["devices"], "eth+ en+ bond+")
         self.assertIs(cilium_vals["kubeProxyReplacement"], False)
         self.assertIs(cilium_vals["socketLB"]["enabled"], False)
         self.assertIs(cilium_vals["encryption"]["enabled"], False)
@@ -1193,12 +1235,15 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertEqual(gw_pools["extgw1"]["spec"]["type"], "External")
         self.assertEqual(gw_pools["extgw1"]["spec"]["tunnelProtocol"], "WireGuard")
         self.assertIs(gw_pools["extgw1"]["spec"]["healthCheckSettings"]["enabled"], True)
+        self.assertTrue(all(a["spec"].get("tunnelProtocol") == "WireGuard" for a in assignments))
         for site_suffix in ("site-a", "site-b"):
             gw_name = f"flex-gw-{site_suffix}"
             site_name = f"flex-{site_suffix}"
             self.assertEqual(gw_pools[gw_name]["spec"]["type"], "Internal")
             self.assertEqual(gw_pools[gw_name]["spec"]["tunnelProtocol"], "WireGuard")
             self.assertIs(gw_pools[gw_name]["spec"]["healthCheckSettings"]["enabled"], True)
+            gw_sel = gw_pools[gw_name]["spec"]["nodeSelector"]
+            self.assertEqual(gw_sel, {"node-restriction.kubernetes.io/unbounded-gateway-pool": gw_name})
             routed = set(gw_pools[gw_name]["spec"]["routedCidrs"])
             self.assertTrue(routed)
             self.assertTrue(routed.issubset(set(sites[site_name]["spec"]["localCidrs"])))
@@ -1299,6 +1344,9 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertFalse(alert_docs[0]["metadata"]["name"].startswith("cetirun-"))
         query = alert_docs[0]["spec"]["query"]
         self.assertIn("_endTime - 12m", query)
+        self.assertIn("datatable(Cluster: string)[targetCluster]", query)
+        self.assertIn("join kind=leftouter", query)
+        self.assertIn("coalesce(ReadyGateways, 0)", query)
         keep_res = [re.compile(p) for p in chart_defaults["metrics"]["keep"]]
         drop_res = [re.compile(p) for p in chart_defaults["metrics"]["drop"]]
         referenced_tables = set(re.findall(r"\b((?:Cilium|Kube)[A-Z]\w*)\b", query))
@@ -1319,6 +1367,9 @@ class ExampleAssetsTests(unittest.TestCase):
             "autoUpgradeProfile.upgradeChannel: none",
             "Azure/unbounded/issues/1308",
             "localCidrs",
+            "node-restriction.kubernetes.io/unbounded-gateway-pool",
+            "--minify --flatten",
+            "externalTrafficPolicy: Local",
             "observability-values-overlay.yaml",
             "observability-alert-rule.yaml",
         ):

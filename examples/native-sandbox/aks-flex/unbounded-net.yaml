@@ -9,11 +9,13 @@
 # Prerequisites:
 # - AKS cluster created with networkPlugin: none and autoUpgradeChannel: none
 #   (synchronized with installed Unbounded release bootstrap artifacts).
-# - At least 2 public-IP AKS gateway nodes labeled net.unbounded-cloud.io/gateway=aks-public
-#   with inbound WireGuard UDP 51820-51899 allowed.
-# - Dedicated Flex gateway node(s) per Flex site outside all Agent worker pools
-#   (Unbounded taints GatewayPool nodes with net.unbounded-cloud.io/gateway-node=true:NoSchedule;
-#   do NOT apply node-restriction.kubernetes.io/cetirun-pool to Flex gateway nodes).
+# - At least 2 public-IP AKS gateway nodes in a dedicated User pool labeled
+#   net.unbounded-cloud.io/gateway=aks-public with inbound WireGuard UDP 51820-51899 allowed.
+# - Dedicated Flex gateway node(s) per Flex site outside all Agent worker pools:
+#   register them with net.unbounded-cloud.io/gateway-node=true:NoSchedule, verify
+#   the taint, then label as cluster administrator with
+#   node-restriction.kubernetes.io/unbounded-gateway-pool=flex-gw-site-a (never
+#   apply node-restriction.kubernetes.io/cetirun-pool to Flex gateway nodes).
 # - Replace all example CIDRs and NFS server /32 addresses with your disjoint site values.
 apiVersion: unbounded-cloud.io/v1alpha3
 kind: Site
@@ -87,7 +89,7 @@ spec:
     tokenRefresher:
       enabled: false
 ---
-# External WireGuard GatewayPool on >= 2 public-IP AKS gateway nodes.
+# External WireGuard GatewayPool on >= 2 public-IP AKS User-pool gateway nodes.
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPool
 metadata:
@@ -100,7 +102,8 @@ spec:
   healthCheckSettings:
     enabled: true
 ---
-# Dedicated Internal GatewayPool on Flex Site A (outside worker pools) for external Flex-LAN NFS routing.
+# Dedicated Internal GatewayPool on Flex Site A (outside worker pools) using a
+# NodeRestriction-protected selector so Flex worker kubelets cannot self-label into it.
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPool
 metadata:
@@ -108,7 +111,7 @@ metadata:
 spec:
   type: Internal
   nodeSelector:
-    unbounded-cloud.io/gateway-pool: "flex-gw-site-a"
+    node-restriction.kubernetes.io/unbounded-gateway-pool: "flex-gw-site-a"
   tunnelProtocol: WireGuard
   routedCidrs:
     - "10.82.1.6/32"
@@ -122,7 +125,7 @@ metadata:
 spec:
   type: Internal
   nodeSelector:
-    unbounded-cloud.io/gateway-pool: "flex-gw-site-b"
+    node-restriction.kubernetes.io/unbounded-gateway-pool: "flex-gw-site-b"
   tunnelProtocol: WireGuard
   routedCidrs:
     - "10.82.2.6/32"
@@ -141,9 +144,10 @@ spec:
     - cluster
   gatewayPools:
     - extgw1
+  tunnelProtocol: WireGuard
 ---
 # Replaces direct flex-site-a -> extgw1 assignment when flex-gw-site-a is active.
-# Never keep both a direct External assignment and an Internal GatewayPoolPeering for the same Flex site.
+# Pin tunnelProtocol: WireGuard explicitly so Internal assignments never fall back to Auto (GENEVE).
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: SiteGatewayPoolAssignment
 metadata:
@@ -156,6 +160,7 @@ spec:
     - flex-site-a
   gatewayPools:
     - flex-gw-site-a
+  tunnelProtocol: WireGuard
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: SiteGatewayPoolAssignment
@@ -169,6 +174,7 @@ spec:
     - flex-site-b
   gatewayPools:
     - flex-gw-site-b
+  tunnelProtocol: WireGuard
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPoolPeering

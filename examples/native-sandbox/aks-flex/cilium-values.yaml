@@ -14,10 +14,14 @@ ipam:
 routingMode: tunnel
 tunnelProtocol: vxlan
 
-# CRITICAL: restrict Cilium BPF attachment to physical/VM NICs only.
-# Leaving devices unset attaches tcx/ingress to unbounded0 and wg*, displacing
-# unbounded_encap and dropping cross-site traffic.
-devices: "{eth+,en+,bond+}"
+# CRITICAL: restrict Cilium BPF attachment to physical/VM NICs only (YAML list).
+# Do NOT wrap in --set braces ("{eth+,en+,bond+}") inside a YAML values file,
+# and NEVER leave devices unset (which attaches tcx/ingress to unbounded0/wg*
+# and displaces unbounded_encap).
+devices:
+  - "eth+"
+  - "en+"
+  - "bond+"
 
 # Unbounded-Net owns cross-site WireGuard encryption; AKS kube-proxy (on AKS)
 # and unbounded-net-kube-proxy (on Flex) own Service forwarding.

@@ -67,9 +67,12 @@ spec:
             or (Condition == "NetworkUnavailable" and Status == "true" and Value > 0)
         | project Cluster, Scope = strcat("node/", Node, "/", Condition),
             Reason = strcat("Node ", Node, " condition ", Condition, " is ", Status);
-    let degradedGatewayPool = nodeConditions
+    let readyGatewaysByCluster = nodeConditions
         | where Node startswith gatewayNodePrefix and Condition == "Ready" and Status == "true"
-        | summarize ReadyGateways = countif(Value > 0) by Cluster
+        | summarize ReadyGateways = countif(Value > 0) by Cluster;
+    let degradedGatewayPool = datatable(Cluster: string)[targetCluster]
+        | join kind=leftouter readyGatewaysByCluster on Cluster
+        | extend ReadyGateways = coalesce(ReadyGateways, 0)
         | where ReadyGateways < 2
         | project Cluster, Scope = "gatewaypool/extgw1",
             Reason = strcat("Unbounded GatewayPool prefix ", gatewayNodePrefix, " has only ", ReadyGateways, " Ready gateway nodes (< 2 HA minimum)");

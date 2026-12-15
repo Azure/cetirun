@@ -101,7 +101,19 @@
               },
               "ports": [
                 {
-                  "port": 8080,
+                  "port": 18789,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 7681,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 8642,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 9120,
                   "protocol": "TCP"
                 }
               ],
@@ -234,7 +246,19 @@
               },
               "ports": [
                 {
-                  "port": 8080,
+                  "port": 18789,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 7681,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 8642,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 9120,
                   "protocol": "TCP"
                 }
               ],
