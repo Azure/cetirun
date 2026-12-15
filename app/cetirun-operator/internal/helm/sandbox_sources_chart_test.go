@@ -404,3 +404,44 @@ func TestSkillMarketplaceChartRejectsInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestOperatorChartRendersImagePullSecrets(t *testing.T) {
+	renderDeployments := func(pullSecrets []any) map[string]appsv1.Deployment {
+		t.Helper()
+		values := skillMarketplaceChartValues(t)
+		values["skillMarketplace"] = enabledSkillMarketplace()
+		if pullSecrets != nil {
+			values["imagePullSecrets"] = pullSecrets
+		}
+		objects, err := renderSandboxSourcesChart(t, values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deployments := make(map[string]appsv1.Deployment, 3)
+		for _, name := range []string{"cetirun-operator", "cetirun-skill-marketplace", "cetirun-sandbox-admission"} {
+			obj, ok := objects["Deployment/"+name]
+			if !ok {
+				t.Fatalf("missing Deployment/%s in rendered chart", name)
+			}
+			var deployment appsv1.Deployment
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			deployments[name] = deployment
+		}
+		return deployments
+	}
+
+	for name, deployment := range renderDeployments(nil) {
+		if len(deployment.Spec.Template.Spec.ImagePullSecrets) != 0 {
+			t.Fatalf("%s default imagePullSecrets = %v, want empty", name, deployment.Spec.Template.Spec.ImagePullSecrets)
+		}
+	}
+
+	want := []corev1.LocalObjectReference{{Name: "private-registry-pull"}}
+	for name, deployment := range renderDeployments([]any{map[string]any{"name": "private-registry-pull"}}) {
+		if !reflect.DeepEqual(deployment.Spec.Template.Spec.ImagePullSecrets, want) {
+			t.Fatalf("%s imagePullSecrets = %v, want %v", name, deployment.Spec.Template.Spec.ImagePullSecrets, want)
+		}
+	}
+}
