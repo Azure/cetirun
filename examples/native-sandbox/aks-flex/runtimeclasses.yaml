@@ -1,0 +1,39 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Multi-pool ordinary-container RuntimeClass examples for AKS Flex nodes.
+#
+# Use ONLY the Kubernetes NodeRestriction-protected prefix
+# (node-restriction.kubernetes.io/) for pool eligibility labels so a compromised
+# Flex kubelet cannot relabel itself into another pool, and pair it with
+# operator: Equal tolerations so one pool never matches another pool's taint.
+#
+# Apply the NodeRestriction label as a cluster administrator after host checks:
+#   kubectl label node <flex-node> node-restriction.kubernetes.io/cetirun-pool=flex-site-a
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: flex-site-a
+handler: runc
+scheduling:
+  nodeSelector:
+    node-restriction.kubernetes.io/cetirun-pool: flex-site-a
+  tolerations:
+    - key: cetirun.microsoft.com/flex
+      operator: Equal
+      value: flex-site-a
+      effect: NoSchedule
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: flex-site-b
+handler: runc
+scheduling:
+  nodeSelector:
+    node-restriction.kubernetes.io/cetirun-pool: flex-site-b
+  tolerations:
+    - key: cetirun.microsoft.com/flex
+      operator: Equal
+      value: flex-site-b
+      effect: NoSchedule
