@@ -15,12 +15,18 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 from urllib.parse import quote
 
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
+_WAL_INDEX_REGION_SIZE = 32768
+_WAL_INDEX_HEADER_SIZE = 48
+_WAL_INDEX_VERSION = 3007000
+_WAL_INDEX_HDR_STRUCT = struct.Struct("=IIIBBHIIIIIIII")
+_VALID_SQLITE_PAGE_SIZES = frozenset({512, 1024, 2048, 4096, 8192, 16384, 32768, 65536})
 # Exact SQLite stores opened by pinned Hermes (v0.22.7 / b200f5bc) per HOME or named profile.
 # Plugin stores (plugins/plugin_storage.py:plugin_db) and workspace Kanban boards
 # (HERMES_KANBAN_DB) are guarded directly by exact selected path before writable open.
@@ -665,6 +671,103 @@ def _checkpoint_and_switch_open_connection_to_delete(
         raise RetainedWALError(wal_recovery_message(display_root, path, f"journal_mode remained {actual}"))
 
 
+def _connect_live_sqlite(
+    target: str | Path,
+    *,
+    tracking_path: Path,
+    **kwargs,
+) -> sqlite3.Connection:
+    """Open a SQLite connection via Hermes's native sqlite_safe_read.connect_tracked
+    registry when running inside Hermes, so concurrent raw header probes
+    (read_header_bytes_preopen) and compatibility cleanup/readback stay mutually
+    exclusive on Linux."""
+    try:
+        from hermes_cli.sqlite_safe_read import connect_tracked
+    except ModuleNotFoundError as exc:
+        if exc.name in ("hermes_cli", "hermes_cli.sqlite_safe_read"):
+            return sqlite3.connect(str(target), **kwargs)
+        raise
+    return connect_tracked(target, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
+
+
+def _wal_index_checksum(data: bytes) -> tuple[int, int]:
+    """Compute SQLite's native-endian 64-bit WAL-index header checksum over 8-byte words."""
+    fmt = ">II" if sys.byteorder == "big" else "<II"
+    s0 = 0
+    s1 = 0
+    for offset in range(0, len(data), 8):
+        x0, x1 = struct.unpack_from(fmt, data, offset)
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _is_valid_wal_index_header(hdr: bytes, page_size: int) -> bool:
+    """Return True iff hdr is a valid 48-byte SQLite WalIndexHdr for page_size."""
+    if len(hdr) != _WAL_INDEX_HEADER_SIZE:
+        return False
+    (
+        i_version,
+        unused,
+        _i_change,
+        is_init,
+        big_end_cksum,
+        sz_page,
+        mx_frame,
+        n_page,
+        _fc0,
+        _fc1,
+        _salt0,
+        _salt1,
+        ck0,
+        ck1,
+    ) = _WAL_INDEX_HDR_STRUCT.unpack(hdr)
+    if i_version != _WAL_INDEX_VERSION or unused != 0 or is_init != 1 or big_end_cksum not in (0, 1):
+        return False
+    if page_size in _VALID_SQLITE_PAGE_SIZES:
+        expected_sz_page = 1 if page_size == 65536 else page_size
+        page_ok = sz_page == expected_sz_page or (sz_page == 0 and mx_frame == 0 and n_page == 0)
+    else:
+        page_ok = (sz_page == 0 and mx_frame == 0 and n_page == 0) or sz_page == 1 or sz_page in _VALID_SQLITE_PAGE_SIZES
+    if not page_ok:
+        return False
+    return _wal_index_checksum(hdr[:40]) == (ck0, ck1)
+
+
+def _verify_genuine_wal_index_shm(
+    display_root: Path | None,
+    path: Path,
+    shm_path: Path,
+    size: int,
+    header_bytes: bytes,
+    page_size: int,
+) -> None:
+    """Confirm shm_path is a genuine SQLite WAL-index (-shm) file before unlinking.
+
+    Refuses ambiguous regular files (including recognizable SQLite databases, arbitrary
+    user files, 0-byte files, and uninitialized zero buffers) fail-closed so unrelated
+    stores sharing a directory are never deleted.
+    """
+    if header_bytes[:16] == SQLITE_MAGIC:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is a SQLite database, not a WAL index")
+        )
+    if size < _WAL_INDEX_REGION_SIZE or size % _WAL_INDEX_REGION_SIZE != 0:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+        )
+    if len(header_bytes) < _WAL_INDEX_HEADER_SIZE * 2:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+        )
+    hdr1 = header_bytes[:_WAL_INDEX_HEADER_SIZE]
+    hdr2 = header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2]
+    if not (_is_valid_wal_index_header(hdr1, page_size) or _is_valid_wal_index_header(hdr2, page_size)):
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+        )
+
+
 def _verify_converted_delete_mode(
     display_root: Path | None,
     path: Path,
@@ -682,14 +785,14 @@ def _verify_converted_delete_mode(
     verify_conn: sqlite3.Connection | None = None
     try:
         verify_uri = f"file:{quote(str(path), safe='/')}?mode=ro"
-        verify_conn = sqlite3.connect(verify_uri, uri=True, timeout=0.0)
+        verify_conn = _connect_live_sqlite(verify_uri, tracking_path=path, uri=True, timeout=0.0)
         verify_row = verify_conn.execute("PRAGMA journal_mode").fetchone()
         actual = str(verify_row[0]).strip().lower() if verify_row and verify_row[0] is not None else ""
         if actual != "delete":
             raise RetainedWALError(wal_recovery_message(display_root, path, f"verified journal_mode is {actual or 'unknown'}"))
     except RetainedWALError:
         raise
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, RuntimeError) as exc:
         raise RetainedWALError(wal_recovery_message(display_root, path, f"post-conversion verification failed: {exc}")) from exc
     finally:
         if verify_conn is not None:
@@ -733,7 +836,7 @@ def _inspect_or_convert_live_store(
     try:
         rw_uri = f"file:{quote(str(target), safe='/')}?mode=rw"
         try:
-            conn = sqlite3.connect(rw_uri, uri=True, timeout=0.0, isolation_level=None)
+            conn = _connect_live_sqlite(rw_uri, tracking_path=target, uri=True, timeout=0.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout=0")
             row = conn.execute("PRAGMA journal_mode").fetchone()
         except sqlite3.OperationalError as exc:
@@ -750,7 +853,7 @@ def _inspect_or_convert_live_store(
                     wal_recovery_message(display_root, target, "orphan WAL sidecar files exist alongside invalid database file")
                 )
             return False
-        except (sqlite3.Error, OSError, ValueError) as exc:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
             raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
 
         mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
@@ -770,7 +873,7 @@ def _inspect_or_convert_live_store(
                 # Database is already non-WAL (typically DELETE) with leftover sidecars such as a
                 # stale regular -shm left after an interrupted cleanup. Acquire an exclusive
                 # database lock, recheck journal_mode, and unlink a stale -shm only while holding
-                # the exclusive lock and confirming no active reader holds shared-memory locks.
+                # the exclusive lock and confirming it is a genuine unlocked SQLite WAL index.
                 conn.execute("BEGIN EXCLUSIVE")
                 try:
                     recheck = conn.execute("PRAGMA journal_mode").fetchone()
@@ -779,18 +882,18 @@ def _inspect_or_convert_live_store(
                         conn.execute("COMMIT")
                         _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
                     elif recheck_mode == "delete":
-                        _unlink_stale_shm_under_exclusive_lock(display_root, target)
+                        _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
                     else:
                         conn.execute("COMMIT")
                         _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
                         conn.execute("BEGIN EXCLUSIVE")
-                        _unlink_stale_shm_under_exclusive_lock(display_root, target)
+                        _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
                 finally:
                     if conn.in_transaction:
                         conn.execute("COMMIT")
         except RetainedWALError:
             raise
-        except (sqlite3.Error, OSError, ValueError) as exc:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
             raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
     finally:
         if conn is not None:
@@ -800,8 +903,12 @@ def _inspect_or_convert_live_store(
     return True
 
 
-def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path) -> None:
-    """Remove a stale regular -shm file while the caller holds an exclusive database lock.
+def _unlink_stale_shm_under_exclusive_lock(
+    display_root: Path | None,
+    path: Path,
+    conn: sqlite3.Connection,
+) -> None:
+    """Remove a genuine stale SQLite WAL-index (-shm) file while holding an exclusive DB lock.
 
     Under PRAGMA locking_mode=EXCLUSIVE, SQLite uses a heap WAL index (WAL-without-shm):
     it checkpoints and unlinks -wal and rewrites the DB header to DELETE without opening
@@ -811,8 +918,9 @@ def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path
     sidecar with no -wal.
 
     Caller must hold an exclusive OS lock on path and have already verified DELETE mode.
-    On POSIX platforms this helper also acquires a non-blocking exclusive fcntl lock on
-    -shm before unlinking so shared memory still pinned by an active reader is never removed.
+    Refuses ambiguous files (including SQLite databases or arbitrary files placed at the
+    -shm path) and acquires a non-blocking exclusive fcntl lock on -shm before unlinking
+    so shared memory still pinned by an active reader is never removed.
     """
     wal_path = path.with_name(path.name + "-wal")
     if lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}") is not None:
@@ -828,24 +936,39 @@ def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path
     db_entry = lstat_path(display_root, path, context="cannot inspect database path")
     if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
         raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
-    if fcntl is not None:
-        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+        )
+
+    ps_row = conn.execute("PRAGMA page_size").fetchone()
+    page_size = int(ps_row[0]) if ps_row and ps_row[0] is not None else 0
+
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        shm_fd = os.open(os.fspath(shm_path), flags)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"cannot open stale {shm_path.name}: {type(exc).__name__}")
+        ) from exc
+    try:
+        fd_stat = os.fstat(shm_fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+        if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
         try:
-            shm_fd = os.open(os.fspath(shm_path), flags)
-        except FileNotFoundError:
-            return
+            header_bytes = os.pread(shm_fd, _WAL_INDEX_HEADER_SIZE * 2, 0) if hasattr(os, "pread") else os.read(shm_fd, _WAL_INDEX_HEADER_SIZE * 2)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"cannot open stale {shm_path.name}: {type(exc).__name__}")
+                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
             ) from exc
-        try:
-            fd_stat = os.fstat(shm_fd)
-            if not stat.S_ISREG(fd_stat.st_mode):
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
-            if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
+        _verify_genuine_wal_index_shm(display_root, path, shm_path, fd_stat.st_size, header_bytes, page_size)
+        if fcntl is not None:
             try:
                 fcntl.lockf(shm_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
@@ -856,32 +979,23 @@ def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path
                 raise RetainedWALError(
                     wal_recovery_message(display_root, path, f"cannot lock stale {shm_path.name}: {type(exc).__name__}")
                 ) from exc
-            try:
-                shm_path.unlink()
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise RetainedWALError(
-                    wal_recovery_message(display_root, path, f"cannot remove stale {shm_path.name}: {type(exc).__name__}")
-                ) from exc
-        finally:
-            os.close(shm_fd)
-        return
-    try:
-        shm_path.unlink()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"cannot remove stale {shm_path.name}: {type(exc).__name__}")
-        ) from exc
+        try:
+            shm_path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"cannot remove stale {shm_path.name}: {type(exc).__name__}")
+            ) from exc
+    finally:
+        os.close(shm_fd)
 
 
 def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> None:
     """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(path), timeout=0.0, isolation_level=None)
+        conn = _connect_live_sqlite(path, tracking_path=path, timeout=0.0, isolation_level=None)
         conn.execute("PRAGMA busy_timeout=0")
         lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
         if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
@@ -891,12 +1005,12 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         conn.execute("BEGIN EXCLUSIVE")
         conn.execute("COMMIT")
         _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
-        _unlink_stale_shm_under_exclusive_lock(display_root, path)
+        _unlink_stale_shm_under_exclusive_lock(display_root, path, conn)
         conn.execute("PRAGMA locking_mode=NORMAL")
         conn.execute("SELECT 1").fetchone()
     except RetainedWALError:
         raise
-    except (sqlite3.Error, OSError, ValueError) as exc:
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         raise RetainedWALError(wal_recovery_message(display_root, path, f"exclusive conversion failed: {exc}")) from exc
     finally:
         if conn is not None:

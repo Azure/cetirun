@@ -80,6 +80,37 @@ def _seed_wal_db(db_path: Path, label: str = "seed") -> None:
         conn.close()
 
 
+def _seed_real_stale_shm(db_path: Path, *, empty_wal: bool = False) -> Path:
+    """Create a genuine SQLite WAL-index (-shm) sidecar beside an existing db_path."""
+    ps_conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        page_size = int(ps_conn.execute("PRAGMA page_size").fetchone()[0])
+    finally:
+        ps_conn.close()
+    shm_dst = db_path.with_name(db_path.name + "-shm")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_db = Path(tmp_dir) / "seed.db"
+        writer = sqlite3.connect(str(tmp_db), isolation_level=None)
+        try:
+            writer.execute(f"PRAGMA page_size={page_size}")
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE t (v TEXT)")
+            if not empty_wal:
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("INSERT INTO t VALUES ('frame')")
+                shutil.copy2(tmp_db.with_name("seed.db-shm"), shm_dst)
+                return shm_dst
+        finally:
+            writer.close()
+        ro = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+        try:
+            ro.execute("PRAGMA journal_mode").fetchone()
+        finally:
+            ro.close()
+        shutil.copy2(tmp_db.with_name("seed.db-shm"), shm_dst)
+    return shm_dst
+
+
 def _other_process_can_exclusive_lock(db_path: Path) -> bool:
     probe = (
         "import sqlite3, sys\n"
@@ -252,7 +283,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                 conn.execute("INSERT INTO items VALUES ('already-delete')")
             finally:
                 conn.close()
-            stale_db.with_name("state.db-shm").write_bytes(b"\x00" * 32768)
+            _seed_real_stale_shm(stale_db)
             converted = self.helper.reconcile_databases(stale_dir, [stale_db])
             self.assertEqual(converted, [stale_db])
             _assert_delete_on_disk(self, stale_db)
@@ -320,7 +351,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
             root = Path(directory)
             home_dir, _, env = self._make_home_fixture(root)
             with mock.patch.dict(os.environ, env):
-                # 1. DELETE-mode store with no -wal and a stale regular -shm recovers under BEGIN EXCLUSIVE.
+                # 1. DELETE-mode store with no -wal and a genuine stale -shm recovers under BEGIN EXCLUSIVE.
                 with self.subTest(case="stale-shm-recovers"):
                     db = home_dir / "workspace/stale-live.db"
                     db.parent.mkdir(parents=True, exist_ok=True)
@@ -330,8 +361,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         conn.execute("INSERT INTO items VALUES ('kept')")
                     finally:
                         conn.close()
-                    shm = db.with_name("stale-live.db-shm")
-                    shm.write_bytes(b"\x00" * 32768)
+                    _seed_real_stale_shm(db)
                     self.assertTrue(self.helper.is_wal_store_for_nfs(db))
                     self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
                     _assert_delete_on_disk(self, db)
@@ -351,9 +381,8 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     finally:
                         conn.close()
                     wal_dir = db.with_name("orphan-wal-live.db-wal")
-                    shm = db.with_name("orphan-wal-live.db-shm")
                     wal_dir.mkdir()
-                    shm.write_bytes(b"\x00" * 32768)
+                    shm = _seed_real_stale_shm(db)
                     with self.assertRaises(self.helper.RetainedWALError):
                         self.helper.ensure_store_delete_for_nfs(db)
                     self.assertTrue(wal_dir.is_dir())
@@ -376,8 +405,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         conn.execute("INSERT INTO items VALUES ('row')")
                     finally:
                         conn.close()
-                    shm = db.with_name("active-reader-live.db-shm")
-                    shm.write_bytes(b"\x00" * 32768)
+                    shm = _seed_real_stale_shm(db)
                     reader = sqlite3.connect(str(db), isolation_level=None)
                     try:
                         reader.execute("BEGIN")
@@ -399,8 +427,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             conn.execute("CREATE TABLE items (label TEXT)")
                         finally:
                             conn.close()
-                        shm = db.with_name("shm-locked-live.db-shm")
-                        shm.write_bytes(b"\x00" * 32768)
+                        shm = _seed_real_stale_shm(db)
                         locker = subprocess.Popen(
                             [
                                 sys.executable,
@@ -449,6 +476,115 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         self.helper.ensure_store_delete_for_nfs(db)
                     self.assertTrue(shm.is_symlink())
                     self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_stale_shm_cleanup_preserves_ambiguous_files_and_sqlite_databases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+
+            def make_delete_db(name: str, *, page_size: int = 4096) -> Path:
+                p = ws / name
+                c = sqlite3.connect(str(p), isolation_level=None)
+                try:
+                    c.execute(f"PRAGMA page_size={page_size}")
+                    c.execute("CREATE TABLE items (label TEXT)")
+                    c.execute("INSERT INTO items VALUES (?)", (name,))
+                finally:
+                    c.close()
+                return p
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Another SQLite database at the -shm path (both <32KiB and exact 32KiB 8-page DB)
+                #    is refused fail-closed and its committed rows remain intact on both live & quiescent paths.
+                for label, pad_rows in (("small-sqlite-db", 1), ("32kib-sqlite-db", 40)):
+                    with self.subTest(case=label):
+                        db = make_delete_db(f"{label}.db")
+                        other_db = db.with_name(f"{label}.db-shm")
+                        oc = sqlite3.connect(str(other_db), isolation_level=None)
+                        try:
+                            oc.execute("CREATE TABLE secrets (k INTEGER PRIMARY KEY, v TEXT)")
+                            for i in range(pad_rows):
+                                oc.execute("INSERT INTO secrets VALUES (?, ?)", (i, "x" * 500))
+                        finally:
+                            oc.close()
+                        if label == "32kib-sqlite-db":
+                            # Grow to an exact 32768-byte multiple multi-page SQLite DB.
+                            oc = sqlite3.connect(str(other_db), isolation_level=None)
+                            try:
+                                idx = pad_rows
+                                while other_db.stat().st_size < 32768 or other_db.stat().st_size % 32768 != 0:
+                                    oc.execute("INSERT INTO secrets VALUES (?, ?)", (idx, "y" * 500))
+                                    idx += 1
+                            finally:
+                                oc.close()
+                            self.assertGreaterEqual(other_db.stat().st_size, 32768)
+                            self.assertEqual(other_db.stat().st_size % 32768, 0)
+                        for fn in (
+                            lambda p: self.helper.ensure_store_delete_for_nfs(p),
+                            lambda p: self.helper.convert_wal_database_to_delete(ws, p),
+                        ):
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "SQLite database|not a recognized SQLite WAL index"):
+                                fn(db)
+                        self.assertTrue(other_db.exists())
+                        check = sqlite3.connect(str(other_db))
+                        try:
+                            self.assertEqual(check.execute("SELECT v FROM secrets WHERE k = 0").fetchone(), ("x" * 500,))
+                        finally:
+                            check.close()
+
+                # 2. Ambiguous non-SQLite files (0-byte, non-32KiB text, 32KiB text, 32KiB all-zero,
+                #    corrupted WAL-index checksum, mismatched page_size WAL-index) are preserved untouched.
+                valid_8k_db = make_delete_db("ref-8k.db", page_size=8192)
+                shm_8k_bytes = _seed_real_stale_shm(valid_8k_db).read_bytes()
+                valid_8k_db.with_name("ref-8k.db-shm").unlink()
+
+                valid_4k_db = make_delete_db("ref-4k.db", page_size=4096)
+                bad_cksum_bytes = bytearray(_seed_real_stale_shm(valid_4k_db).read_bytes())
+                valid_4k_db.with_name("ref-4k.db-shm").unlink()
+                bad_cksum_bytes[40] ^= 0xFF
+                bad_cksum_bytes[88] ^= 0xFF
+
+                ambiguous_cases = (
+                    ("zero-byte", b""),
+                    ("short-text", b"user-important-notes\n"),
+                    ("32kib-text", b"A" * 32768),
+                    ("32kib-all-zero", b"\x00" * 32768),
+                    ("mismatched-page-size-shm", shm_8k_bytes),
+                    ("corrupt-checksum-shm", bytes(bad_cksum_bytes)),
+                )
+                for label, payload in ambiguous_cases:
+                    with self.subTest(case=label):
+                        db = make_delete_db(f"ambig-{label}.db")
+                        shm = db.with_name(f"ambig-{label}.db-shm")
+                        shm.write_bytes(payload)
+                        with self.assertRaisesRegex(self.helper.RetainedWALError, "not a recognized SQLite WAL index"):
+                            self.helper.ensure_store_delete_for_nfs(db)
+                        self.assertEqual(shm.read_bytes(), payload)
+
+                # 3. Genuine stale WAL-index variants recover cleanly: empty-WAL (mode=ro),
+                #    65536 page size (szPage=1), and torn write where hdr1 is zeroed while hdr2 is valid.
+                with self.subTest(case="genuine-empty-wal-shm"):
+                    db = make_delete_db("gen-empty.db")
+                    _seed_real_stale_shm(db, empty_wal=True)
+                    self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
+                    _assert_delete_on_disk(self, db)
+
+                with self.subTest(case="genuine-64k-page-size-shm"):
+                    db = make_delete_db("gen-64k.db", page_size=65536)
+                    _seed_real_stale_shm(db)
+                    self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
+                    _assert_delete_on_disk(self, db)
+
+                with self.subTest(case="genuine-hdr2-only-shm"):
+                    db = make_delete_db("gen-hdr2.db")
+                    shm = _seed_real_stale_shm(db)
+                    raw = bytearray(shm.read_bytes())
+                    raw[:48] = b"\x00" * 48
+                    shm.write_bytes(bytes(raw))
+                    self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
+                    _assert_delete_on_disk(self, db)
 
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2187,8 +2323,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                             pdb.close()
                         plugin_db_path = profile / "plugin-data/stale-shm-plugin/data.db"
                         _assert_delete_on_disk(self, plugin_db_path)
-                        plugin_shm = plugin_db_path.with_name("data.db-shm")
-                        plugin_shm.write_bytes(b"\x00" * 32768)
+                        plugin_shm = _seed_real_stale_shm(plugin_db_path)
 
                         # Active reader blocks cleanup and preserves -shm.
                         reader = sqlite3.connect(str(plugin_db_path), isolation_level=None)
@@ -2234,8 +2369,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         finally:
                             kdb.close()
                         _assert_delete_on_disk(self, board_path)
-                        board_shm = board_path.with_name("kanban.db-shm")
-                        board_shm.write_bytes(b"\x00" * 32768)
+                        board_shm = _seed_real_stale_shm(board_path)
 
                         # Active reader blocks cleanup and preserves -shm even on repeat open.
                         reader = sqlite3.connect(str(board_path), isolation_level=None)
@@ -2306,6 +2440,158 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         self.assertEqual([(r[0], r[1]) for r in rows], [("k-ext", "local-ok")])
                     finally:
                         kdb_local.close()
+
+    def test_plugin_db_preserves_sibling_sqlite_database_named_like_shm_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
+            plugin_storage_mod = modules["plugin_storage"]
+
+            profile = fx["make_wal_profile"]("plugin-sibling-db")
+            env = {
+                "HOME": str(fx["home"]),
+                "HERMES_HOME": str(profile),
+                "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                "CETIRUN_HERMES_NFS_HOME": "true",
+            }
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                    mock.patch.dict(os.environ, env):
+                self._reset_caches()
+                # Create two separate plugin databases in the same directory where the second
+                # happens to be named data.db-shm (an exact 32KiB+ SQLite DB with committed rows).
+                primary = plugin_storage_mod.plugin_db("multi-store", "data.db")
+                try:
+                    primary.execute("CREATE TABLE primary_t (v TEXT)")
+                    primary.execute("INSERT INTO primary_t VALUES ('p1')")
+                    primary.commit()
+                finally:
+                    primary.close()
+
+                sibling = plugin_storage_mod.plugin_db("multi-store", "data.db-shm")
+                try:
+                    sibling.execute("CREATE TABLE sibling_t (id INTEGER PRIMARY KEY, payload TEXT)")
+                    for idx in range(70):
+                        sibling.execute("INSERT INTO sibling_t VALUES (?, ?)", (idx, f"committed-{idx}-" + ("z" * 400)))
+                    sibling.commit()
+                finally:
+                    sibling.close()
+
+                sibling_path = profile / "plugin-data/multi-store/data.db-shm"
+                self.assertGreaterEqual(sibling_path.stat().st_size, 32768)
+
+                # Reopening data.db must refuse fail-closed and preserve sibling data.db-shm intact.
+                with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                    plugin_storage_mod.plugin_db("multi-store", "data.db")
+
+                self.assertTrue(sibling_path.exists())
+                check = sqlite3.connect(str(sibling_path))
+                try:
+                    self.assertEqual(check.execute("SELECT COUNT(*) FROM sibling_t").fetchone()[0], 70)
+                    self.assertTrue(
+                    check.execute("SELECT payload FROM sibling_t WHERE id = 0").fetchone()[0].startswith("committed-0-")
+                    )
+                finally:
+                    check.close()
+
+    def test_live_kanban_recovery_and_readback_use_sqlite_safe_read_tracking(self):
+        import hermes_cli.sqlite_safe_read as safe_read
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
+            kanban_connect_mod = modules["kanban_connect"]
+
+            profile = fx["make_wal_profile"]("kanban-tracked-recovery")
+            board_path = profile / "workspace/kanban.db"
+            env = {
+                "HOME": str(fx["home"]),
+                "HERMES_HOME": str(profile),
+                "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                "CETIRUN_HERMES_NFS_HOME": "true",
+                "HERMES_KANBAN_DB": str(board_path),
+            }
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                    mock.patch.dict(os.environ, env):
+                self._reset_caches()
+                kdb = kanban_connect_mod.connect()
+                try:
+                    kdb.execute(
+                    "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-trk', 'tracked', 'todo', 1700000032)"
+                    )
+                    kdb.commit()
+                finally:
+                    kdb.close()
+                _assert_delete_on_disk(self, board_path)
+                _seed_real_stale_shm(board_path)
+                self.assertFalse(safe_read.has_live_connection(board_path))
+
+                observed: dict[str, object] = {}
+                real_unlink = compat_mod._unlink_stale_shm_under_exclusive_lock
+                real_connect_live = compat_mod._connect_live_sqlite
+
+                def spy_unlink(display_root, path, conn):
+                    # During live cleanup under BEGIN EXCLUSIVE, the connection must be tracked in
+                    # sqlite_safe_read so concurrent raw header probes skip open()/close() and
+                    # cannot cancel our POSIX exclusive lock on Linux.
+                    observed["cleanup_tracked"] = safe_read.has_live_connection(path)
+                    observed["cleanup_preopen_refused"] = safe_read.read_header_bytes_preopen(path, length=64) is None
+                    kanban_connect_mod._validate_sqlite_header(path)
+                    observed["cleanup_lock_survived_header_probe"] = not _other_process_can_exclusive_lock(path)
+                    try:
+                        with safe_read.offline_file_access(path, what="test"):
+                            observed["cleanup_offline_blocked"] = False
+                    except safe_read.LiveConnectionError:
+                        observed["cleanup_offline_blocked"] = True
+                    return real_unlink(display_root, path, conn)
+
+                def spy_connect_live(target, *, tracking_path, **kwargs):
+                    conn = real_connect_live(target, tracking_path=tracking_path, **kwargs)
+                    if isinstance(target, str) and "mode=ro" in target:
+                        observed["readback_tracked"] = safe_read.has_live_connection(tracking_path)
+                        observed["readback_preopen_refused"] = (
+                            safe_read.read_header_bytes_preopen(tracking_path, length=64) is None
+                        )
+                    return conn
+
+                with mock.patch.object(compat_mod, "_unlink_stale_shm_under_exclusive_lock", side_effect=spy_unlink), \
+                        mock.patch.object(compat_mod, "_connect_live_sqlite", side_effect=spy_connect_live):
+                    recovered = kanban_connect_mod.connect()
+                    try:
+                        self.assertTrue(safe_read.has_live_connection(board_path))
+                        rows = recovered.execute("SELECT id, title FROM tasks").fetchall()
+                        self.assertEqual([(r[0], r[1]) for r in rows], [("k-trk", "tracked")])
+                    finally:
+                        recovered.close()
+
+                self.assertEqual(
+                    observed,
+                    {
+                        "cleanup_tracked": True,
+                        "cleanup_preopen_refused": True,
+                        "cleanup_lock_survived_header_probe": True,
+                        "cleanup_offline_blocked": True,
+                        "readback_tracked": True,
+                        "readback_preopen_refused": True,
+                    },
+                )
+                # After connect() closes, no leaked tracking entry remains and preopen reads work again.
+                self.assertFalse(safe_read.has_live_connection(board_path))
+                self.assertTrue(
+                    (safe_read.read_header_bytes_preopen(board_path, length=16) or b"").startswith(b"SQLite format 3\x00")
+                )
+                _assert_delete_on_disk(self, board_path)
 
 
 if __name__ == "__main__":
