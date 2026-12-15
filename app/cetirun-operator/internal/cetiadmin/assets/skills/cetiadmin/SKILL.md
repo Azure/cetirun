@@ -109,9 +109,11 @@ already approved scope and satisfy the linked playbook's preconditions:
   coordinated restart. This never rotates model or provider keys.
 - Cleanup of explicitly identified disposable temporary files.
 - Recovery of standard routes through the Operator's authoritative Agent intent.
-- Fault recovery of a stuck Helm release to a confirmed successful revision,
-  after the matching maintenance `Held` handoff. This handoff is an execution
-  precondition, not an additional human approval for the existing repair tier.
+- Fault recovery of a stuck Helm release through the matching maintenance
+  handoff: in `Held`, the repair helper marks the pending revision `failed`,
+  and the Operator restores the release when the handoff ends. This handoff is
+  an execution precondition, not an additional human approval for the existing
+  repair tier.
 
 Obtain administrator confirmation for batch creation, planned version upgrades,
 proactive non-fault rollback, resource limit changes, and PVC expansion. Explain
