@@ -1056,7 +1056,10 @@ def _verify_live_cluster_identity(target, runner):
     if observed_uid != target["clusterUID"]:
         raise FlexCiliumError("cluster-uid-mismatch")
 
-    aks = runner.az_json(target, ["aks", "show", "--ids", target["clusterId"]])
+    aks = runner.az_json(
+        target,
+        ["aks", "show", "--resource-group", target["resourceGroup"], "--name", target["clusterName"]],
+    )
     observed_id = str(aks.get("id", ""))
     if observed_id.lower() != target["clusterId"].lower():
         raise FlexCiliumError("cluster-resource-id-mismatch")
@@ -1401,6 +1404,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "agentPools": [
                 {
                     "name": pool.get("name", ""),
+                    **({"type": pool.get("type", "")} if isinstance(pool.get("type"), str) and pool.get("type") else {}),
                     "localDNSMode": _pool_local_dns_mode(pool),
                 }
                 for pool in agent_pools
@@ -1513,6 +1517,14 @@ def _merge_external_measurements(snapshot, measurements):
             for node_name, ver in meas_versions["aksFlexNodeByNode"].items():
                 if node_name in by_node and not by_node[node_name] and isinstance(ver, str):
                     by_node[node_name] = ver.lstrip("v")
+            observed_flex_vers = {v for v in by_node.values() if isinstance(v, str) and v}
+            if (
+                not snapshot["versions"].get("aksFlexNode")
+                and by_node
+                and all(isinstance(v, str) and bool(v) for v in by_node.values())
+                and len(observed_flex_vers) == 1
+            ):
+                snapshot["versions"]["aksFlexNode"] = next(iter(observed_flex_vers))
         elif isinstance(meas_versions.get("aksFlexNode"), str) and not snapshot["versions"].get("aksFlexNodeByNode"):
             snapshot["versions"]["aksFlexNode"] = meas_versions["aksFlexNode"].lstrip("v")
 
@@ -2029,25 +2041,37 @@ def evaluate_probe_environment(target, snapshot):
             {"bpfLbSockHostnsOnly": "true"},
         ))
 
-    # 7. AKS LocalDNS disabled on all AKS pools
+    # 7. AKS LocalDNS disabled on all AKS-managed pools (FlexNodes ARM pools have null localDnsProfile)
     pools = aks.get("agentPools")
     if not isinstance(pools, list) or len(pools) == 0:
         checks.append(_check_entry("aks-localdns-disabled", "blocked", "missing-aks-agent-pools"))
     else:
-        enabled_pools = [
-            pool.get("name", "<unnamed>")
+        aks_managed_pools = [
+            pool
             for pool in pools
-            if not isinstance(pool, dict) or str(pool.get("localDNSMode", "")).lower() != "disabled"
+            if not (
+                isinstance(pool, dict)
+                and str(pool.get("type", "")).lower() == "flexnodes"
+                and str(pool.get("localDNSMode", "")) == ""
+            )
         ]
-        if enabled_pools:
-            checks.append(_check_entry(
-                "aks-localdns-disabled",
-                "failed",
-                "aks-localdns-must-be-disabled",
-                {"nonCompliantPools": enabled_pools},
-            ))
+        if not aks_managed_pools:
+            checks.append(_check_entry("aks-localdns-disabled", "blocked", "missing-aks-agent-pools"))
         else:
-            checks.append(_check_entry("aks-localdns-disabled", "passed", "aks-localdns-disabled-all-pools"))
+            enabled_pools = [
+                pool.get("name", "<unnamed>")
+                for pool in aks_managed_pools
+                if not isinstance(pool, dict) or str(pool.get("localDNSMode", "")).lower() != "disabled"
+            ]
+            if enabled_pools:
+                checks.append(_check_entry(
+                    "aks-localdns-disabled",
+                    "failed",
+                    "aks-localdns-must-be-disabled",
+                    {"nonCompliantPools": enabled_pools},
+                ))
+            else:
+                checks.append(_check_entry("aks-localdns-disabled", "passed", "aks-localdns-disabled-all-pools"))
 
     # 8. AKS managed Istio InitContainers (reject CNIChaining)
     istio = aks.get("istio")
@@ -2373,6 +2397,17 @@ def build_native_network_verify_cmd(target, plan_path, result_paths):
 
 KATA_WORKLOAD_RUNTIMES = frozenset({"katavmisolation", "kataccisolation"})
 KATA_NODE_ISOLATION_LABEL = "kubernetes.azure.com/kata-mshv-vm-isolation"
+KATA_NODE_ISOLATION_LABELS = (
+    KATA_NODE_ISOLATION_LABEL,
+    "kubernetes.azure.com/kata-vm-isolation",
+    "kubernetes.azure.com/kata-vm-isolation-v2",
+)
+
+
+def _has_kata_isolation_label(labels):
+    if not isinstance(labels, dict):
+        return False
+    return any(str(labels.get(key, "")).strip().lower() == "true" for key in KATA_NODE_ISOLATION_LABELS)
 
 
 def mandatory_cases_for_cluster(kata_pool_present):
@@ -2431,7 +2466,7 @@ def _inspect_live_kata_pool_inventory(aks, nodes_doc, *, flex_label_key=DEFAULT_
             if (
                 wr in KATA_WORKLOAD_RUNTIMES
                 or wr.startswith("kata")
-                or str(nl.get(KATA_NODE_ISOLATION_LABEL, "")).strip().lower() == "true"
+                or _has_kata_isolation_label(nl)
             ):
                 kata_pools.add(pool["name"].strip())
 
@@ -2458,7 +2493,7 @@ def _inspect_live_kata_pool_inventory(aks, nodes_doc, *, flex_label_key=DEFAULT_
                 continue
             labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
             node_pool = str(labels.get("kubernetes.azure.com/agentpool") or "").strip()
-            has_kata_label = str(labels.get(KATA_NODE_ISOLATION_LABEL, "")).strip().lower() == "true"
+            has_kata_label = _has_kata_isolation_label(labels)
             if has_kata_label:
                 kata_labeled_nodes.add(name)
             if (
@@ -4145,14 +4180,32 @@ def _pod_has_ready_sidecar(pod, container_name="istio-proxy"):
     spec = pod.get("spec", {}) if isinstance(pod.get("spec"), dict) else {}
     status = pod.get("status", {}) if isinstance(pod.get("status"), dict) else {}
     containers = spec.get("containers", []) if isinstance(spec.get("containers"), list) else []
-    in_spec = any(isinstance(c, dict) and c.get("name") == container_name for c in containers)
-    if not in_spec:
-        return False
-    statuses = status.get("containerStatuses", []) if isinstance(status.get("containerStatuses"), list) else []
-    return any(
-        isinstance(cs, dict) and cs.get("name") == container_name and cs.get("ready") is True
-        for cs in statuses
-    )
+    if any(isinstance(c, dict) and c.get("name") == container_name for c in containers):
+        statuses = status.get("containerStatuses", []) if isinstance(status.get("containerStatuses"), list) else []
+        if any(
+            isinstance(cs, dict) and cs.get("name") == container_name and cs.get("ready") is True
+            for cs in statuses
+        ):
+            return True
+    # Istio asm-1-30+ on Kubernetes 1.37 injects istio-proxy as a native sidecar
+    # (spec.initContainers with restartPolicy: Always; status in initContainerStatuses).
+    init_containers = spec.get("initContainers", []) if isinstance(spec.get("initContainers"), list) else []
+    if any(
+        isinstance(c, dict) and c.get("name") == container_name and c.get("restartPolicy") == "Always"
+        for c in init_containers
+    ):
+        init_statuses = (
+            status.get("initContainerStatuses", []) if isinstance(status.get("initContainerStatuses"), list) else []
+        )
+        if any(
+            isinstance(cs, dict)
+            and cs.get("name") == container_name
+            and cs.get("ready") is True
+            and cs.get("started") is not False
+            for cs in init_statuses
+        ):
+            return True
+    return False
 
 
 def _discover_istio_revision(target, runner):
@@ -9032,7 +9085,8 @@ def evaluate_status(target, snapshot):
     # 6. CNI and Service ownership
     ownership_check = check_cni_service_ownership(snapshot.get("cniOwnership"))
     if ownership_check["status"] != "passed":
-        add_finding("ownership", "error", ownership_check["reason"], ownership_check.get("details"))
+        if not (not cilium_readiness_ok and ownership_check["reason"] == "cilium-not-ready-on-all-nodes"):
+            add_finding("ownership", "error", ownership_check["reason"], ownership_check.get("details"))
 
     # 7. AKS pool LocalDNS prerequisite (must remain Disabled on every pool)
     agent_pools = aks.get("agentPools")
@@ -9041,19 +9095,31 @@ def evaluate_status(target, snapshot):
     if not isinstance(agent_pools, list) or len(agent_pools) == 0:
         add_finding("aksPrerequisites", "error", "aks-agent-pools-missing")
     else:
-        for pool in agent_pools:
-            if not isinstance(pool, dict):
-                local_dns_non_disabled.append({"pool": "<invalid>", "mode": "unknown"})
-                continue
-            pool_name = str(pool.get("name") or "<unnamed>")
-            mode = str(pool.get("localDNSMode") or "")
-            local_dns_modes[pool_name] = mode or "unknown"
-            if mode.lower() != "disabled":
-                local_dns_non_disabled.append({"pool": pool_name, "mode": mode or "unknown"})
-        if local_dns_non_disabled:
-            add_finding("aksPrerequisites", "error", "aks-localdns-not-disabled", {
-                "pools": local_dns_non_disabled,
-            })
+        aks_managed_pools = [
+            pool
+            for pool in agent_pools
+            if not (
+                isinstance(pool, dict)
+                and str(pool.get("type", "")).lower() == "flexnodes"
+                and str(pool.get("localDNSMode") or "") == ""
+            )
+        ]
+        if not aks_managed_pools:
+            add_finding("aksPrerequisites", "error", "aks-agent-pools-missing")
+        else:
+            for pool in aks_managed_pools:
+                if not isinstance(pool, dict):
+                    local_dns_non_disabled.append({"pool": "<invalid>", "mode": "unknown"})
+                    continue
+                pool_name = str(pool.get("name") or "<unnamed>")
+                mode = str(pool.get("localDNSMode") or "")
+                local_dns_modes[pool_name] = mode or "unknown"
+                if mode.lower() != "disabled":
+                    local_dns_non_disabled.append({"pool": pool_name, "mode": mode or "unknown"})
+            if local_dns_non_disabled:
+                add_finding("aksPrerequisites", "error", "aks-localdns-not-disabled", {
+                    "pools": local_dns_non_disabled,
+                })
 
     has_error = any(item["severity"] == "error" for item in findings)
     has_drift = any(item["severity"] == "drift" for item in findings)
