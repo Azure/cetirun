@@ -193,6 +193,12 @@ example the target Pod and the fields that CetiAdmin can change. They do not
 check reads. CetiAdmin gets no write access to itself, to the platform
 components, to the credential stores, or to a retained migration source.
 
+The admission webhooks allow a PVC change only when it increases the storage
+request. They refuse the increase for an Agent in a named pool and for a claim
+of an NFS StorageClass (provisioner `nfs.csi.k8s.io`), because there a larger
+request does not add space. CetiAdmin escalates these requests to the
+administrator of the pool or of the storage.
+
 At least every 30 seconds, the operator checks the registration of these
 webhooks, and makes a server-side dry run to check that they answer. When a call
 fails before the webhooks answer, for example because the network drops it, the
