@@ -1237,6 +1237,9 @@ def _make_healthy_live_runner(
     nfs_ctrl_pod_version="4.11.0",
     nfs_node_flex_pod_version="4.11.0",
     cilium_flex_pod_version="1.20.5",
+    cilium_aks_pod_present=True,
+    cilium_aks_pod_ready=True,
+    aks_flex_node_version="0.4.0",
     pod_cidr="10.83.0.0/16",
     strict_egress_cidr="10.83.0.0/16",
     pv_volume_handle_override=None,
@@ -1355,7 +1358,7 @@ def _make_healthy_live_runner(
                     "labels": {
                         "kubernetes.io/os": "linux",
                         "node-restriction.kubernetes.io/cetirun-pool": "flex-site-a",
-                        "aks-flex-node.azure.com/version": "0.4.0",
+                        "aks-flex-node.azure.com/version": aks_flex_node_version,
                     },
                 },
                 "spec": {
@@ -2408,24 +2411,24 @@ def _make_healthy_live_runner(
                         })
                     return completed(json.dumps({"items": items}))
                 if "pods" in cmd and "k8s-app=cilium" in cmd:
-                    items = [
-                        {
+                    items = []
+                    if cilium_aks_pod_present:
+                        items.append({
                             "metadata": {"name": "cilium-aks-0"},
                             "spec": {"nodeName": "aks-system-0"},
                             "status": {
-                                "conditions": [{"type": "Ready", "status": "True"}],
-                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": True}],
+                                "conditions": [{"type": "Ready", "status": "True" if cilium_aks_pod_ready else "False"}],
+                                "containerStatuses": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.5", "ready": cilium_aks_pod_ready}],
                             },
+                        })
+                    items.append({
+                        "metadata": {"name": "cilium-flex-0"},
+                        "spec": {"nodeName": "flex-site-a-01"},
+                        "status": {
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                            "containerStatuses": [{"name": "cilium-agent", "image": f"quay.io/cilium/cilium:v{cilium_flex_pod_version}", "ready": True}],
                         },
-                        {
-                            "metadata": {"name": "cilium-flex-0"},
-                            "spec": {"nodeName": "flex-site-a-01"},
-                            "status": {
-                                "conditions": [{"type": "Ready", "status": "True"}],
-                                "containerStatuses": [{"name": "cilium-agent", "image": f"quay.io/cilium/cilium:v{cilium_flex_pod_version}", "ready": True}],
-                            },
-                        },
-                    ]
+                    })
                     if effective_include_kata_node:
                         items.append({
                             "metadata": {"name": "cilium-aks-kata-0"},
@@ -8406,6 +8409,208 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             with self.subTest(profile_adapter_case=label):
                 with self.assertRaisesRegex(flex.FlexCiliumError, expected_re):
                     flex.generate_registration_draft(report, bad_topo, pins)
+
+
+class PostMergeP2FollowupTests(unittest.TestCase):
+    """Regression coverage for the three P2 follow-up items tracked from PR #766."""
+
+    def _passing_report(self):
+        return flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            evidence=passing_governance_evidence(kata_pool_present=False),
+        )
+
+    def test_stage1_probe_environment_requires_ready_cilium_on_all_aks_and_flex_nodes(self):
+        measurements = _synthetic_live_measurements(path_mtu=1500)
+
+        # 1. Removing the AKS system node's Cilium Pod must fail probe-environment (exit 1), matching status.
+        for label, kwargs in (
+            ("missing-aks-cilium-pod", {"cilium_aks_pod_present": False}),
+            ("unready-aks-cilium-pod", {"cilium_aks_pod_ready": False}),
+            ("missing-aks-cilium-with-kube-proxy", {"cilium_aks_pod_present": False, "kpr_enabled": False, "kube_proxy_on_flex": True}),
+        ):
+            with self.subTest(live_case=label):
+                runner, _, _ = _make_healthy_live_runner(**kwargs)
+                with patch.object(flex, "read_json_file", return_value=measurements):
+                    code_probe, out_probe = invoke_cli(
+                        ["probe-environment", *target_argv(), "--measurements-file", "measurements.json"],
+                        runner=runner,
+                    )
+                    code_status, out_status = invoke_cli(
+                        ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                        runner=runner,
+                    )
+                self.assertEqual(code_probe, 1, out_probe)
+                self.assertEqual(out_probe["status"], "failed")
+                own_chk = next(c for c in out_probe["checks"] if c["check"] == "cni-service-ownership")
+                self.assertEqual(own_chk["status"], "failed", own_chk)
+                self.assertIn("cilium-not-ready-on-all-nodes", own_chk["reason"])
+                self.assertIn("aks-system-0", own_chk["details"]["missingCiliumNodes"])
+                self.assertEqual(code_status, 1, out_status)
+                self.assertTrue(
+                    any(f["reason"] == "cilium-not-ready-on-all-nodes" for f in out_status["findings"]),
+                    out_status["findings"],
+                )
+
+        # 2. Offline snapshot claiming ciliumReadyOnAllNodes=True cannot bypass missing/unready AKS Pod records.
+        snap_missing_aks = healthy_snapshot()
+        snap_missing_aks["cniOwnership"]["ciliumReadyOnAllNodes"] = True
+        snap_missing_aks["versions"]["ciliumRunningPods"].pop("cilium-aks-0")
+        res_missing = flex.evaluate_probe_environment(valid_target(), snap_missing_aks)
+        self.assertEqual(res_missing["status"], "failed")
+        chk_missing = next(c for c in res_missing["checks"] if c["check"] == "cni-service-ownership")
+        self.assertIn("cilium-not-ready-on-all-nodes", chk_missing["reason"])
+        self.assertIn("aks-system-0", chk_missing["details"]["missingCiliumNodes"])
+
+        # 3. Offline snapshot omitting ciliumRunningPods fails closed (blocked).
+        snap_no_pods = healthy_snapshot()
+        snap_no_pods["versions"].pop("ciliumRunningPods")
+        res_no_pods = flex.evaluate_probe_environment(valid_target(), snap_no_pods)
+        self.assertEqual(res_no_pods["status"], "blocked")
+        chk_no_pods = next(c for c in res_no_pods["checks"] if c["check"] == "cni-service-ownership")
+        self.assertEqual(chk_no_pods["status"], "blocked")
+        self.assertIn("missing-cilium-pod-readiness-evidence", chk_no_pods["reason"])
+
+    def test_registration_draft_rejects_go_reader_network_policy_conflicts_before_write(self):
+        report = self._passing_report()
+        pins = sample_pins()
+
+        def _mutated_topo(mutator):
+            topo = sample_topology_input()
+            mutator(topo["pools"]["flex-site-a"]["topology"])
+            return topo
+
+        conflict_cases = (
+            (
+                "gateway-ip-in-nodeCIDRs",
+                _mutated_topo(lambda t: t["nodeCIDRs"].append("10.84.0.50/32")),
+                r"topology-required-destination-overlaps-hard-denied",
+            ),
+            (
+                "gateway-ip-in-managementCIDRs",
+                _mutated_topo(lambda t: t["managementCIDRs"].append("10.84.0.0/24")),
+                r"topology-required-destination-overlaps-hard-denied",
+            ),
+            (
+                "gateway-ip-in-metadataCIDRs",
+                _mutated_topo(lambda t: t["metadataCIDRs"].append("10.84.0.50/32")),
+                r"topology-required-destination-overlaps-hard-denied",
+            ),
+            (
+                "gateway-ip-in-mandatory-wireserver-exclusion",
+                _mutated_topo(lambda t: (
+                    t["serviceCIDRs"].append("168.63.129.16/32"),
+                    t["gateway"][0]["peer"].update(ips=["168.63.129.16"]),
+                )),
+                r"topology-required-destination-overlaps-hard-denied",
+            ),
+            (
+                "dns-ip-in-nodeCIDRs",
+                _mutated_topo(lambda t: t["nodeCIDRs"].append("10.84.0.10/32")),
+                r"topology-required-destination-overlaps-hard-denied",
+            ),
+            (
+                "gateway-port-53-tcp",
+                _mutated_topo(lambda t: t["gateway"][0]["ports"].append({"port": 53, "protocol": "TCP"})),
+                r"topology-port-53-reserved-for-dns-peers",
+            ),
+            (
+                "gateway-port-53-udp",
+                _mutated_topo(lambda t: t["gateway"][0]["ports"].append({"port": 53, "protocol": "UDP"})),
+                r"topology-port-53-reserved-for-dns-peers",
+            ),
+            (
+                "gateway-port-53-default-tcp-protocol",
+                _mutated_topo(lambda t: t["gateway"][0].update(ports=[{"port": 53}])),
+                r"topology-port-53-reserved-for-dns-peers",
+            ),
+            (
+                "internal-cidrs-cover-entire-ipv4-space",
+                _mutated_topo(lambda t: t["nodeCIDRs"].append("0.0.0.0/0")),
+                r"topology-internal-cidrs-cover-entire-ipv4-space",
+            ),
+            (
+                "pod-selector-namespace-override-key",
+                _mutated_topo(lambda t: t["gateway"][0]["peer"]["podSelector"].update({"io.kubernetes.pod.namespace": "cetirun"})),
+                r"invalid-peer-pod-selector-entry",
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="flex-draft-conflicts-") as tmpdir:
+            report_path = os.path.join(tmpdir, "report.json")
+            pins_path = os.path.join(tmpdir, "pins.json")
+            with open(report_path, "w", encoding="utf-8") as fh:
+                json.dump(report, fh)
+            with open(pins_path, "w", encoding="utf-8") as fh:
+                json.dump(pins, fh)
+
+            for idx, (label, bad_topo, expected_re) in enumerate(conflict_cases):
+                with self.subTest(conflict=label):
+                    topo_path = os.path.join(tmpdir, f"topo-{idx}.json")
+                    out_path = os.path.join(tmpdir, f"draft-{idx}.json")
+                    with open(topo_path, "w", encoding="utf-8") as fh:
+                        json.dump(bad_topo, fh)
+                    code, out = invoke_cli([
+                        "registration-draft",
+                        "--report", report_path,
+                        "--topology-file", topo_path,
+                        "--pins-file", pins_path,
+                        "--output", out_path,
+                    ])
+                    self.assertEqual(code, 1, out)
+                    self.assertRegex(out["error"], expected_re)
+                    self.assertFalse(os.path.exists(out_path), f"conflicting draft must not be written for {label}")
+
+    def test_status_version_drift_preserves_prerelease_and_build_identity(self):
+        measurements = _synthetic_live_measurements(path_mtu=1500)
+
+        # 1. Live CLI mock: Cilium 1.20.5-rc.0 and NFS CSI 4.11.0-rc.0 on Flex workers MUST report drifted!
+        runner_rc, _, _ = _make_healthy_live_runner(
+            cilium_flex_pod_version="1.20.5-rc.0",
+            nfs_node_flex_pod_version="4.11.0-rc.0",
+            aks_flex_node_version="0.4.0-rc.0",
+        )
+        with patch.object(flex, "read_json_file", return_value=measurements):
+            code_rc, out_rc = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_rc,
+            )
+        self.assertEqual(code_rc, 1, out_rc)
+        self.assertEqual(out_rc["status"], "drifted")
+        findings_by_reason = {f["reason"]: f for f in out_rc["findings"]}
+        self.assertIn("cilium-version-drift", findings_by_reason)
+        self.assertTrue(
+            any(p["observed"] == "1.20.5-rc.0" for p in findings_by_reason["cilium-version-drift"]["details"]["driftedPods"]),
+            findings_by_reason["cilium-version-drift"],
+        )
+        self.assertIn("csi-driver-nfs-version-drift", findings_by_reason)
+        self.assertTrue(
+            any(p["observed"] == "4.11.0-rc.0" for p in findings_by_reason["csi-driver-nfs-version-drift"]["details"]["driftedPods"]),
+            findings_by_reason["csi-driver-nfs-version-drift"],
+        )
+        self.assertIn("aks-flex-node-version-drift", findings_by_reason)
+        self.assertTrue(
+            any(n["observed"] == "0.4.0-rc.0" for n in findings_by_reason["aks-flex-node-version-drift"]["details"]["nodes"]),
+            findings_by_reason["aks-flex-node-version-drift"],
+        )
+
+        # 2. Exact semver parser rejects prereleases, build metadata, leading zeros, and missing patch against GA pins.
+        self.assertEqual(flex.parse_exact_semver("v1.20.5"), flex.parse_exact_semver("1.20.5"))
+        for non_ga in ("1.20.5-rc.0", "v1.20.5-rc.0", "1.20.5-alpha.1", "1.20.5+custom.1", "1.20.05", "1.20"):
+            with self.subTest(version=non_ga):
+                self.assertNotEqual(flex.parse_exact_semver(non_ga), flex.parse_exact_semver("1.20.5"))
+                snap = healthy_snapshot()
+                snap["versions"]["ciliumRunningPods"]["cilium-flex-0"]["version"] = non_ga
+                res = flex.evaluate_status(valid_target(), snap)
+                self.assertEqual(res["status"], "drifted", res)
+                self.assertTrue(
+                    any(f["reason"] == "cilium-version-drift" for f in res["findings"]),
+                    res["findings"],
+                )
 
 
 if __name__ == "__main__":

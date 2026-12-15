@@ -213,6 +213,9 @@ ARM_CLUSTER_ID_RE = re.compile(
     re.IGNORECASE,
 )
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][A-Za-z0-9.-]+)?$")
+EXACT_SEMVER_RE = re.compile(
+    r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
 ISTIO_REV_RE = re.compile(r"^asm-(\d+)-(\d+)$")
 
 FABRICATED_PIN_TOKENS = frozenset({
@@ -470,6 +473,22 @@ def parse_semver(value):
     minor = int(match.group(2))
     patch = int(match.group(3)) if match.group(3) is not None else 0
     return (major, minor, patch)
+
+
+def parse_exact_semver(value):
+    """Parse major.minor.patch while preserving prerelease and build identity for exact pin comparisons."""
+    if not isinstance(value, str):
+        return None
+    match = EXACT_SEMVER_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+        match.group(4) or "",
+        match.group(5) or "",
+    )
 
 
 def parse_istio_revision(value):
@@ -1240,14 +1259,21 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     if "unbounded-net-kube-proxy" in ds_names:
         service_owners.append("unbounded-net-kube-proxy")
 
+    aks_node_names = {node["name"] for node in aks_nodes if node.get("name")}
+    expected_cilium_nodes = aks_node_names | flex_node_names
     cilium_pods = [pod for pod in cilium_pods_doc.get("items", []) if isinstance(pod, dict)]
-    ready_cilium_flex = {
+    ready_cilium_nodes = {
         pod["spec"].get("nodeName")
         for pod in cilium_pods
         if isinstance(pod.get("spec"), dict)
-        and pod["spec"].get("nodeName") in flex_node_names
+        and not (isinstance(pod.get("metadata"), dict) and pod["metadata"].get("deletionTimestamp"))
+        and str((pod.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+        and pod["spec"].get("nodeName") in expected_cilium_nodes
         and _pod_is_ready(pod)
     }
+    missing_cilium_nodes = sorted(expected_cilium_nodes - ready_cilium_nodes)
+    cilium_ready_on_all_nodes = bool(aks_node_names) and bool(flex_node_names) and len(missing_cilium_nodes) == 0
+    ready_cilium_flex = ready_cilium_nodes & flex_node_names
     flex_service_owner_present = False
     if flex_node_names:
         if service_owners == ["cilium-kube-proxy-replacement"]:
@@ -1418,6 +1444,8 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "serviceOwners": service_owners,
             "unboundedComponents": unbounded_components,
             "flexServiceOwnerPresent": flex_service_owner_present,
+            "ciliumReadyOnAllNodes": cilium_ready_on_all_nodes,
+            **({"missingCiliumNodes": missing_cilium_nodes} if missing_cilium_nodes else {}),
         },
         "csi": {
             "drivers": csi_names,
@@ -1582,7 +1610,13 @@ def check_cidr_overlaps(networks):
     return len(overlaps) == 0, overlaps, parsed
 
 
-def check_cni_service_ownership(cni_ownership):
+def check_cni_service_ownership(
+    cni_ownership,
+    *,
+    expected_aks_nodes=None,
+    expected_flex_nodes=None,
+    cilium_running_pods=None,
+):
     if not isinstance(cni_ownership, dict):
         return _check_entry("cni-service-ownership", "blocked", "missing-cni-ownership-observation")
     active_cnis = cni_ownership.get("activeCNIs")
@@ -1595,7 +1629,17 @@ def check_cni_service_ownership(cni_ownership):
     if not isinstance(unbounded, list):
         return _check_entry("cni-service-ownership", "blocked", "invalid-unbounded-components")
 
+    cilium_ready_flag = cni_ownership.get("ciliumReadyOnAllNodes")
+    if cilium_ready_flag is not None and type(cilium_ready_flag) is not bool:
+        return _check_entry("cni-service-ownership", "blocked", "incomplete-cni-ownership-observation")
+
     issues = []
+    blocked_issues = []
+    missing_cilium = sorted({
+        n for n in (cni_ownership.get("missingCiliumNodes") or [])
+        if isinstance(n, str) and n
+    })
+
     if len(active_cnis) == 0:
         issues.append("missing-cni-owner")
     elif len(active_cnis) > 1 or active_cnis[0] != "cilium":
@@ -1612,19 +1656,46 @@ def check_cni_service_ownership(cni_ownership):
         issues.append("multiple-service-forwarding-owners")
     if cni_ownership.get("flexServiceOwnerPresent") is not True:
         issues.append("missing-flex-service-forwarding-owner")
+    if cilium_ready_flag is False:
+        issues.append("cilium-not-ready-on-all-nodes")
 
+    if expected_aks_nodes is not None or expected_flex_nodes is not None:
+        aks_expected = sorted({n for n in (expected_aks_nodes or []) if isinstance(n, str) and n})
+        flex_expected = sorted({n for n in (expected_flex_nodes or []) if isinstance(n, str) and n})
+        expected_all = sorted(set(aks_expected) | set(flex_expected))
+        if not aks_expected:
+            blocked_issues.append("no-aks-nodes-observed")
+        if expected_all:
+            if cilium_running_pods is None:
+                blocked_issues.append("missing-cilium-pod-readiness-evidence")
+            elif not _validate_running_pod_map(cilium_running_pods):
+                issues.append("cilium-pod-readiness-evidence-invalid")
+            else:
+                ready_cilium_nodes = {
+                    info["node"]
+                    for info in cilium_running_pods.values()
+                    if info["ready"] is True
+                }
+                pod_missing = sorted(set(expected_all) - ready_cilium_nodes)
+                missing_cilium = sorted(set(missing_cilium) | set(pod_missing))
+                if missing_cilium and "cilium-not-ready-on-all-nodes" not in issues:
+                    issues.append("cilium-not-ready-on-all-nodes")
+
+    details = {
+        "activeCNIs": active_cnis,
+        "serviceOwners": service_owners,
+        "kubeProxyReplacement": kpr,
+        **({"missingCiliumNodes": missing_cilium} if missing_cilium else {}),
+    }
     if issues:
-        return _check_entry(
-            "cni-service-ownership",
-            "failed",
-            ";".join(issues),
-            {"activeCNIs": active_cnis, "serviceOwners": service_owners, "kubeProxyReplacement": kpr},
-        )
+        return _check_entry("cni-service-ownership", "failed", ";".join(issues), details)
+    if blocked_issues:
+        return _check_entry("cni-service-ownership", "blocked", ";".join(blocked_issues), details)
     return _check_entry(
         "cni-service-ownership",
         "passed",
         "single-cni-and-service-owner-verified",
-        {"activeCNIs": active_cnis, "serviceOwners": service_owners, "kubeProxyReplacement": kpr},
+        details,
     )
 
 
@@ -2177,8 +2248,22 @@ def evaluate_probe_environment(target, snapshot):
     else:
         checks.append(_check_entry("cidr-overlap", "passed", "zero-cidr-overlap-across-five-networks"))
 
-    # 16. Single CNI and Service owner
-    checks.append(check_cni_service_ownership(snapshot.get("cniOwnership")))
+    # 16. Single CNI, Service owner, and Ready Cilium coverage across all expected AKS and Flex nodes
+    aks_nodes = nodes.get("aks", [])
+    aks_node_names = sorted({
+        node.get("name", "")
+        for node in (aks_nodes if isinstance(aks_nodes, list) else [])
+        if isinstance(node, dict) and node.get("name")
+    })
+    versions = snapshot.get("versions", {}) if isinstance(snapshot.get("versions"), dict) else {}
+    checks.append(
+        check_cni_service_ownership(
+            snapshot.get("cniOwnership"),
+            expected_aks_nodes=aks_node_names,
+            expected_flex_nodes=live_flex_names,
+            cilium_running_pods=versions.get("ciliumRunningPods"),
+        )
+    )
 
     statuses = {entry["status"] for entry in checks}
     if "failed" in statuses:
@@ -7065,7 +7150,12 @@ def _validate_peer(
         if not isinstance(selector, dict):
             raise FlexCiliumError("invalid-peer-pod-selector")
         for key, value in selector.items():
-            if not _valid_qualified_label_key(key) or not isinstance(value, str) or (value != "" and not valid_uid(value)):
+            if (
+                key == "io.kubernetes.pod.namespace"
+                or not _valid_qualified_label_key(key)
+                or not isinstance(value, str)
+                or (value != "" and not valid_uid(value))
+            ):
                 raise FlexCiliumError("invalid-peer-pod-selector-entry")
     if forbid_selector and has_selector:
         raise FlexCiliumError("pod-selector-unsupported-for-peer-type")
@@ -7097,21 +7187,31 @@ def _validate_peer(
             raise FlexCiliumError("selector-bound-gateway-requires-protected-peer-label")
 
 
-def _validate_ports(ports):
+def _validate_ports(ports, *, allowed_protocols=None):
     if not isinstance(ports, list) or len(ports) == 0:
         raise FlexCiliumError("destination-requires-ports")
+    valid_protocols = set(allowed_protocols) if allowed_protocols is not None else {"TCP", "UDP"}
     for port in ports:
         if not isinstance(port, dict) or not set(port).issubset({"port", "protocol"}):
             raise FlexCiliumError("invalid-destination-port")
         num = port.get("port")
-        proto = port.get("protocol", "TCP")
+        proto = port.get("protocol")
+        if proto is None or proto == "":
+            proto = "TCP"
         if type(num) is not int or num < 1 or num > 65535:
             raise FlexCiliumError("invalid-destination-port-number")
-        if proto not in ("TCP", "UDP"):
+        if proto not in ("TCP", "UDP", "SCTP") or proto not in valid_protocols:
             raise FlexCiliumError("unsupported-destination-port-protocol")
 
 
-def _validate_topology(topology, *, allow_pod_selectors=True):
+def _validate_topology(
+    topology,
+    *,
+    allow_pod_selectors=True,
+    allowed_protocols=None,
+    ip_families=None,
+    kubernetes_access=False,
+):
     if not isinstance(topology, dict):
         raise FlexCiliumError("missing-platform-topology")
     if not set(topology).issubset(ALLOWED_TOPOLOGY_KEYS):
@@ -7120,6 +7220,8 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
         raise FlexCiliumError("topology-revision-required")
     if topology.get("managedPeersComplete") is not True:
         raise FlexCiliumError("topology-managed-peers-complete-required")
+    if ip_families is not None and "IPv4" not in ip_families:
+        raise FlexCiliumError("topology-ipv4-not-in-capabilities-ipFamilies")
 
     cidr_maps = {}
     for field in ("podCIDRs", "serviceCIDRs", "nodeCIDRs", "managementCIDRs", "metadataCIDRs"):
@@ -7134,6 +7236,15 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
             nets.append(net)
         cidr_maps[field] = nets
 
+    hard_denied = (
+        list(MANDATORY_EXCLUSION_CIDRS)
+        + cidr_maps["nodeCIDRs"]
+        + cidr_maps["managementCIDRs"]
+        + cidr_maps["metadataCIDRs"]
+    )
+    if any(net.prefixlen == 0 for net in hard_denied + cidr_maps["podCIDRs"] + cidr_maps["serviceCIDRs"]):
+        raise FlexCiliumError("topology-internal-cidrs-cover-entire-ipv4-space")
+
     dns_peers = topology.get("dns")
     if not isinstance(dns_peers, list) or len(dns_peers) == 0:
         raise FlexCiliumError("topology-dns-peers-required")
@@ -7147,6 +7258,10 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
             pod_cidrs=cidr_maps["podCIDRs"],
         )
         dns_ips.update(peer.get("ips", []))
+    for raw_ip in sorted(dns_ips):
+        ip_net = ipaddress.ip_network(f"{raw_ip}/32")
+        if any(ip_net.overlaps(denied) for denied in hard_denied):
+            raise FlexCiliumError("topology-required-destination-overlaps-hard-denied")
 
     resolvers = topology.get("dnsResolverIPs")
     if not isinstance(resolvers, list) or not (1 <= len(resolvers) <= 3):
@@ -7154,6 +7269,18 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
     for resolver_ip in resolvers:
         if parse_ipv4_address(resolver_ip) is None or resolver_ip not in dns_ips:
             raise FlexCiliumError("topology-dns-resolver-not-in-dns-peers")
+
+    def _validate_required_destination_conflicts(dest):
+        peer_ips = dest["peer"].get("ips") or []
+        for port in dest["ports"]:
+            proto = port.get("protocol") or "TCP"
+            if port.get("port") == 53 and proto in ("TCP", "UDP"):
+                if any(raw_ip not in dns_ips for raw_ip in peer_ips):
+                    raise FlexCiliumError("topology-port-53-reserved-for-dns-peers")
+        for raw_ip in peer_ips:
+            ip_net = ipaddress.ip_network(f"{raw_ip}/32")
+            if any(ip_net.overlaps(denied) for denied in hard_denied):
+                raise FlexCiliumError("topology-required-destination-overlaps-hard-denied")
 
     gateways = topology.get("gateway")
     if not isinstance(gateways, list) or len(gateways) == 0:
@@ -7171,7 +7298,8 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
             service_cidrs=cidr_maps["serviceCIDRs"],
             pod_cidrs=cidr_maps["podCIDRs"],
         )
-        _validate_ports(dest.get("ports"))
+        _validate_ports(dest.get("ports"), allowed_protocols=allowed_protocols)
+        _validate_required_destination_conflicts(dest)
 
     proxy_exclusions = (
         list(MANDATORY_EXCLUSION_CIDRS)
@@ -7186,14 +7314,14 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
         peer = dest.get("peer")
         has_selector = isinstance(peer, dict) and bool(peer.get("podSelector"))
         _validate_peer(peer, forbid_ips=has_selector, forbid_selector=not allow_pod_selectors)
-        _validate_ports(dest.get("ports"))
+        _validate_ports(dest.get("ports"), allowed_protocols=allowed_protocols)
         trusted_cidrs = dest.get("trustedProxyCIDRs", [])
         if has_selector:
             if not isinstance(trusted_cidrs, list) or len(trusted_cidrs) == 0:
                 raise FlexCiliumError("selector-bound-ingress-requires-trusted-proxy-cidrs")
             for raw_cidr in trusted_cidrs:
                 net = parse_ipv4_cidr(raw_cidr)
-                if net is None:
+                if net is None or str(net) != raw_cidr:
                     raise FlexCiliumError("invalid-trusted-proxy-cidr")
                 if not any(net.subnet_of(pod_net) for pod_net in cidr_maps["podCIDRs"]):
                     raise FlexCiliumError("trusted-proxy-cidr-must-be-within-pod-cidrs")
@@ -7202,14 +7330,15 @@ def _validate_topology(topology, *, allow_pod_selectors=True):
         elif trusted_cidrs:
             raise FlexCiliumError("trusted-proxy-cidrs-require-selector-bound-ingress")
 
-
     for dest in topology.get("kubernetesAPI", []):
         if not isinstance(dest, dict) or not set(dest).issubset({"peer", "ports", "trustedProxyCIDRs"}):
             raise FlexCiliumError("invalid-kubernetes-api-destination")
         if dest.get("trustedProxyCIDRs"):
             raise FlexCiliumError("kubernetes-api-cannot-declare-trusted-proxy-cidrs")
         _validate_peer(dest.get("peer"), require_ips=True, forbid_selector=True)
-        _validate_ports(dest.get("ports"))
+        _validate_ports(dest.get("ports"), allowed_protocols=allowed_protocols)
+        if kubernetes_access:
+            _validate_required_destination_conflicts(dest)
 
     for peer in topology.get("peers", []):
         _validate_peer(peer, require_ips=True, forbid_selector=True)
@@ -7716,7 +7845,13 @@ def _validate_registration_and_platform(
             raise FlexCiliumError("qualified-profile-requires-azure-cni-overlay-cilium-qualified-adapter")
     if adapter.get("available") is not True:
         raise FlexCiliumError("platform-adapter-must-be-available")
-    _validate_topology(platform.get("topology"), allow_pod_selectors=(profile == "native-single-start"))
+    _validate_topology(
+        platform.get("topology"),
+        allow_pod_selectors=(profile == "native-single-start"),
+        allowed_protocols=protocols,
+        ip_families=ip_families,
+        kubernetes_access=(caps.get("kubernetesAccess") is True),
+    )
     if caps.get("authenticatedIngress") is True:
         ingress_dests = (platform.get("topology") or {}).get("ingress")
         has_usable_ingress = (
@@ -8573,16 +8708,16 @@ def evaluate_status(target, snapshot):
 
     flex_node_ver = versions.get("aksFlexNode", "")
     flex_by_node = versions.get("aksFlexNodeByNode")
-    pinned_flex_sem = parse_semver(PINNED_VERSION_MATRIX["aksFlexNode"])
+    pinned_flex_sem = parse_exact_semver(PINNED_VERSION_MATRIX["aksFlexNode"])
     flex_version_drifted_nodes = []
     if isinstance(flex_by_node, dict) and live_flex_names:
         for node_name in live_flex_names:
             observed = flex_by_node.get(node_name, "")
-            if parse_semver(observed) != pinned_flex_sem:
+            if parse_exact_semver(observed) != pinned_flex_sem:
                 flex_version_drifted_nodes.append({"node": node_name, "observed": observed or "missing"})
         flex_drift = len(flex_version_drifted_nodes) > 0
     else:
-        flex_drift = (parse_semver(flex_node_ver) != pinned_flex_sem)
+        flex_drift = (parse_exact_semver(flex_node_ver) != pinned_flex_sem)
     if flex_drift:
         add_finding("versionDrift", "drift", "aks-flex-node-version-drift", {
             "observed": flex_node_ver or "missing",
@@ -8591,19 +8726,19 @@ def evaluate_status(target, snapshot):
         })
 
     cilium_ver = versions.get("cilium", cilium.get("version", ""))
-    pinned_cilium_sem = parse_semver(PINNED_VERSION_MATRIX["cilium"])
+    pinned_cilium_sem = parse_exact_semver(PINNED_VERSION_MATRIX["cilium"])
     cilium_running_pods = versions.get("ciliumRunningPods")
     cilium_drifted_pods = []
     if isinstance(cilium_running_pods, dict):
         for pod_name, info in sorted(cilium_running_pods.items()):
             obs_ver = info.get("version", "") if isinstance(info, dict) else ""
-            if parse_semver(obs_ver) != pinned_cilium_sem:
+            if parse_exact_semver(obs_ver) != pinned_cilium_sem:
                 cilium_drifted_pods.append({
                     "pod": pod_name,
                     "node": info.get("node", "") if isinstance(info, dict) else "",
                     "observed": obs_ver or "missing",
                 })
-    cilium_drift = (parse_semver(cilium_ver) != pinned_cilium_sem) or len(cilium_drifted_pods) > 0
+    cilium_drift = (parse_exact_semver(cilium_ver) != pinned_cilium_sem) or len(cilium_drifted_pods) > 0
     if cilium_drift:
         add_finding("versionDrift", "drift", "cilium-version-drift", {
             "observed": cilium_ver or "missing",
@@ -8626,23 +8761,23 @@ def evaluate_status(target, snapshot):
             "requiredRedirection": PINNED_VERSION_MATRIX["managedIstioRedirection"],
         })
 
-    pinned_csi_sem = parse_semver(PINNED_VERSION_MATRIX["csiDriverNfs"])
+    pinned_csi_sem = parse_exact_semver(PINNED_VERSION_MATRIX["csiDriverNfs"])
     csi_nfs_ver = versions.get("csiDriverNfs", "")
     csi_ctrl_ver = versions.get("csiDriverNfsController")
     csi_node_ver = versions.get("csiDriverNfsNode")
     csi_ctrl_pods = versions.get("csiDriverNfsControllerRunningPods")
     csi_node_pods = versions.get("csiDriverNfsNodeRunningPods")
     csi_drifted_components = {}
-    if isinstance(csi_ctrl_ver, str) and parse_semver(csi_ctrl_ver) != pinned_csi_sem:
+    if isinstance(csi_ctrl_ver, str) and parse_exact_semver(csi_ctrl_ver) != pinned_csi_sem:
         csi_drifted_components["controllerTemplate"] = csi_ctrl_ver or "missing"
-    if isinstance(csi_node_ver, str) and parse_semver(csi_node_ver) != pinned_csi_sem:
+    if isinstance(csi_node_ver, str) and parse_exact_semver(csi_node_ver) != pinned_csi_sem:
         csi_drifted_components["nodeTemplate"] = csi_node_ver or "missing"
     csi_drifted_pods = []
     for role_label, pod_map in (("controller", csi_ctrl_pods), ("node", csi_node_pods)):
         if isinstance(pod_map, dict):
             for pod_name, info in sorted(pod_map.items()):
                 obs_ver = info.get("version", "") if isinstance(info, dict) else ""
-                if parse_semver(obs_ver) != pinned_csi_sem:
+                if parse_exact_semver(obs_ver) != pinned_csi_sem:
                     csi_drifted_pods.append({
                         "role": role_label,
                         "pod": pod_name,
@@ -8650,7 +8785,7 @@ def evaluate_status(target, snapshot):
                         "observed": obs_ver or "missing",
                     })
     csi_drift = (
-        (parse_semver(csi_nfs_ver) != pinned_csi_sem)
+        (parse_exact_semver(csi_nfs_ver) != pinned_csi_sem)
         or bool(csi_drifted_components)
         or len(csi_drifted_pods) > 0
     )
