@@ -160,6 +160,18 @@ master/provider credentials, another Agent's model key, global budgets, or
 owner authentication. Use the per-instance Virtual Key already provided by the
 Operator. Preserve an existing model selection and spend history.
 
+## Escalate Agents on Flex pools and NFS HOME
+
+The storage and network steps of the playbooks assume AKS nodes and Azure Disk
+HOME volumes. Before you apply such a step to an Agent, read its Sandbox and
+the StorageClass of its HOME PVC. When the Sandbox sets `spec.pool`, the Agent
+runs in a named pool, for example on AKS Flex nodes outside the AKS node pools.
+When the StorageClass has the provisioner `nfs.csi.k8s.io`, HOME is a directory
+of an NFS export, and the size of its PVC is nominal. For such an Agent, report
+the symptom with its evidence and escalate to the administrator. Do not grow
+its PVC, and do not change the nodes, network, or storage of the pool. Refer to
+[Agents on Flex pools or NFS HOME](references/remediation-playbooks.md#agents-on-flex-pools-or-nfs-home).
+
 ## Read the reference for the requested operation
 
 - For concurrency, rate limits, observation windows, and every mutation audit,

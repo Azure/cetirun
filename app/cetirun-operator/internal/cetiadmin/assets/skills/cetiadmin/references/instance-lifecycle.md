@@ -174,7 +174,7 @@ configuration before reporting success.
 | --- | --- | --- |
 | Memory or CPU limits | `spec.helm.values.resources.limits.memory` or `.cpu` | Confirm; check policy and resulting Pod resources |
 | Runtime release | `spec.helm.version` and matching `spec.agent.image` | Confirm planned changes and use the canary process |
-| HOME capacity | Growth of the PVC that the running Pod mounts as HOME, then of `spec.helm.values.persistence.size` when the chart creates that PVC: the chart's own claim always, the claim template's only when `spec.helm.version` is later than 0.2.2, never an `existingClaim` | Confirm; never shrink, delete, or change storage ownership |
+| HOME capacity | Growth of the PVC that the running Pod mounts as HOME, then of `spec.helm.values.persistence.size` when the chart creates that PVC: the chart's own claim always, the claim template's only when `spec.helm.version` is later than 0.2.2, never an `existingClaim` | Confirm; never shrink, delete, or change storage ownership. For an Agent in a named pool or with NFS HOME, escalate instead; refer to [Agents on Flex pools or NFS HOME](remediation-playbooks.md#agents-on-flex-pools-or-nfs-home) |
 | Preferred model | `spec.model` within existing authorization | Preserve spend and external blocks; do not inject provider keys |
 | Tailscale or registry credentials | Existing typed references | Refer changes to the responsible administrator; do not copy secrets |
 | Shared skills, Team, Sandbox, identity, RBAC, mounts | Platform-governed configuration | Do not turn a normal config update into new operations authority |

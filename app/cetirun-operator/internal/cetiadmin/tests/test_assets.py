@@ -21,6 +21,10 @@ def code_blocks(text, language):
     return re.findall(r"^```" + language + r"\n(.*?)^```", text, flags=re.MULTILINE | re.DOTALL)
 
 
+def flat(text):
+    return " ".join(text.split())
+
+
 class AssetContractTest(unittest.TestCase):
     def test_entrypoints_exist_and_documents_are_nonempty(self):
         for relative in ENTRYPOINTS:
@@ -126,6 +130,35 @@ class AssetContractTest(unittest.TestCase):
                             self.assertIn(args[1], {"status", "history"})
         self.assertGreater(kubectl_commands, 0)
         self.assertGreater(helm_commands, 0)
+
+    def test_flex_pools_and_nfs_home_escalate_instead_of_aks_storage_steps(self):
+        # On a named pool or an NFS HOME, the size of the PVC is nominal and the nodes, network, and storage are not
+        # AKS ones: CetiAdmin reports and escalates instead of growing the PVC (Azure/cetirun#754).
+        guard = "agents-on-flex-pools-or-nfs-home"
+        skill = flat((ASSETS / "skills/cetiadmin/SKILL.md").read_text())
+        self.assertIn(f"(references/remediation-playbooks.md#{guard})", skill)
+        for marker in ("`spec.pool`", "`nfs.csi.k8s.io`", "escalate to the administrator", "Do not grow its PVC"):
+            self.assertIn(marker, skill)
+
+        playbooks = (ASSETS / "skills/cetiadmin/references/remediation-playbooks.md").read_text()
+        section = flat(playbooks[playbooks.index("## Agents on Flex pools or NFS HOME"):
+                                 playbooks.index("## CrashLoopBackOff")])
+        for marker in ("`status.sandbox.sandboxUID`", "`spec.pool`", "`nfs.csi.k8s.io`",
+                       "escalate to the administrator", "Do not grow the PVC or raise `persistence.size`."):
+            self.assertIn(marker, section)
+        disk = flat(playbooks[playbooks.index("## Disk usage above 85 percent"):
+                              playbooks.index("## PVC or workload stuck Pending")])
+        self.assertLess(disk.index(f"(#{guard})"), disk.index("recommend expansion"))
+        pending = playbooks[playbooks.index("## PVC or workload stuck Pending"):
+                            playbooks.index("## Native authentication expired")]
+        self.assertIn(f"(#{guard})", pending)
+        self.assertIn("| Agent in a named pool or with NFS HOME |", playbooks[playbooks.index("## Failure branch index"):])
+
+        lifecycle = (ASSETS / "skills/cetiadmin/references/instance-lifecycle.md").read_text()
+        home_capacity = next(line for line in lifecycle.splitlines() if line.startswith("| HOME capacity |"))
+        self.assertIn(f"(remediation-playbooks.md#{guard})", home_capacity)
+        self.assertIn("With an `nfs.csi.k8s.io` HOME, `df` shows the whole NFS export",
+                      flat((ASSETS / "cron/cetirun-monitor-cron.md").read_text()))
 
 
 if __name__ == "__main__":

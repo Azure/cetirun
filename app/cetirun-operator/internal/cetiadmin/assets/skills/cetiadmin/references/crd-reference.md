@@ -222,12 +222,12 @@ set `cetiadmin.kubernetes.apiAudience` to an audience that the API server
 accepts.
 
 Allowed writes are limited to admitted Agent creation/updates, eligible ordinary
-Pod restart/exec, exact native-auth fields, confirmed PVC growth, target Events,
-and the selected release's supported objects during `Held`. Standard routes
-are recovered by the Operator, not arbitrary VirtualService edits. Team,
-Sandbox, AgentPolicy, RBAC, SA, NetworkPolicy, admission, Node, namespace/PVC
-deletion, finalizers, protected bindings, platform, and self-modification are
-outside CetiAdmin's write authority.
+Pod restart/exec, exact native-auth fields, confirmed PVC growth outside named
+pools and NFS HOME, target Events, and the selected release's supported objects
+during `Held`. Standard routes are recovered by the Operator, not arbitrary
+VirtualService edits. Team, Sandbox, AgentPolicy, RBAC, SA, NetworkPolicy,
+admission, Node, namespace/PVC deletion, finalizers, protected bindings,
+platform, and self-modification are outside CetiAdmin's write authority.
 
 Helm reads include unchanged supported manifest objects such as SA, Role,
 RoleBinding, NetworkPolicy, Sidecar, admission policies/bindings, PVC, PV,
