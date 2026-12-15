@@ -206,6 +206,115 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     self.helper.prepare_imported_profile_for_nfs(orphan_invalid)
             self.assertEqual(orphan_invalid_wal.read_bytes(), b"recovery-wal-bytes-2")
 
+    def test_exclusive_wal_conversion_cleans_stale_shm_and_preserves_fail_closed_guards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            # 1. Hard-crashed WAL database with uncheckpointed -wal and -shm frames converts cleanly
+            #    and preserves uncheckpointed rows even though EXCLUSIVE mode skips -shm internally.
+            src_dir = root / "crash-src"
+            src_dir.mkdir()
+            src_db = src_dir / "state.db"
+            writer = sqlite3.connect(str(src_db), isolation_level=None)
+            try:
+                self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("CREATE TABLE items (label TEXT)")
+                writer.execute("INSERT INTO items VALUES ('uncheckpointed-crash-row')")
+                crashed_dir = root / "crashed"
+                crashed_dir.mkdir()
+                for suffix in ("", "-wal", "-shm"):
+                    candidate = src_dir / f"state.db{suffix}"
+                    self.assertTrue(candidate.exists(), f"expected {candidate.name} while WAL writer is open")
+                    shutil.copy2(candidate, crashed_dir / candidate.name)
+            finally:
+                writer.close()
+
+            crashed_db = crashed_dir / "state.db"
+            self.assertGreater(crashed_db.with_name("state.db-wal").stat().st_size, 0)
+            self.assertGreater(crashed_db.with_name("state.db-shm").stat().st_size, 0)
+            self.helper.convert_wal_database_to_delete(crashed_dir, crashed_db)
+            _assert_delete_on_disk(self, crashed_db)
+            verify_conn = sqlite3.connect(str(crashed_db))
+            try:
+                self.assertEqual(verify_conn.execute("SELECT label FROM items").fetchall(), [("uncheckpointed-crash-row",)])
+            finally:
+                verify_conn.close()
+
+            # 2. Already-DELETE database with a leftover regular -shm file (e.g., interrupted prior switch)
+            #    is cleaned under the exclusive OS lock instead of looping forever.
+            stale_dir = root / "stale-shm"
+            stale_dir.mkdir()
+            stale_db = stale_dir / "state.db"
+            conn = sqlite3.connect(str(stale_db), isolation_level=None)
+            try:
+                conn.execute("CREATE TABLE items (label TEXT)")
+                conn.execute("INSERT INTO items VALUES ('already-delete')")
+            finally:
+                conn.close()
+            stale_db.with_name("state.db-shm").write_bytes(b"\x00" * 32768)
+            converted = self.helper.reconcile_databases(stale_dir, [stale_db])
+            self.assertEqual(converted, [stale_db])
+            _assert_delete_on_disk(self, stale_db)
+
+            # 3. Symlink -shm fails closed without unlinking the symlink or its target.
+            sym_dir = root / "symlink-shm"
+            sym_dir.mkdir()
+            sym_db = sym_dir / "state.db"
+            _seed_wal_db(sym_db, "sym")
+            victim = sym_dir / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            sym_shm = sym_db.with_name("state.db-shm")
+            sym_shm.symlink_to(victim)
+            with self.assertRaisesRegex(self.helper.RetainedWALError, "is a symlink"):
+                self.helper.convert_wal_database_to_delete(sym_dir, sym_db)
+            self.assertTrue(sym_shm.is_symlink())
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+            # 4. Read-only WAL database with -shm fails closed without removing -shm.
+            ro_dir = root / "readonly-shm"
+            ro_dir.mkdir()
+            ro_db = ro_dir / "state.db"
+            _seed_wal_db(ro_db, "ro")
+            ro_probe = sqlite3.connect(f"file:{ro_db}?mode=ro", uri=True)
+            try:
+                ro_probe.execute("PRAGMA journal_mode").fetchone()
+            finally:
+                ro_probe.close()
+            ro_shm = ro_db.with_name("state.db-shm")
+            self.assertTrue(ro_shm.exists())
+            ro_db.chmod(0o444)
+            try:
+                with self.assertRaises(self.helper.RetainedWALError):
+                    self.helper.convert_wal_database_to_delete(ro_dir, ro_db)
+                self.assertTrue(ro_shm.exists())
+            finally:
+                ro_db.chmod(0o644)
+
+            # 5. Active concurrent WAL reader fails closed without touching -shm.
+            live_dir = root / "active-reader"
+            live_dir.mkdir()
+            live_db = live_dir / "state.db"
+            live_writer = sqlite3.connect(str(live_db), isolation_level=None)
+            live_reader = None
+            try:
+                live_writer.execute("PRAGMA journal_mode=WAL")
+                live_writer.execute("CREATE TABLE items (label TEXT)")
+                live_writer.execute("INSERT INTO items VALUES ('live')")
+                live_reader = sqlite3.connect(str(live_db), isolation_level=None)
+                live_reader.execute("BEGIN")
+                live_reader.execute("SELECT label FROM items").fetchall()
+                live_shm = live_db.with_name("state.db-shm")
+                self.assertTrue(live_shm.exists())
+                with self.assertRaises(self.helper.RetainedWALError):
+                    self.helper.convert_wal_database_to_delete(live_dir, live_db)
+                self.assertTrue(live_shm.exists())
+            finally:
+                if live_reader is not None:
+                    live_reader.execute("COMMIT")
+                    live_reader.close()
+                live_writer.close()
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

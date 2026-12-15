@@ -760,6 +760,35 @@ def _inspect_or_convert_live_store(
     return True
 
 
+def _unlink_stale_shm_under_exclusive_lock(display_root: Path | None, path: Path) -> None:
+    """Remove a stale regular -shm file after EXCLUSIVE WAL->DELETE conversion.
+
+    Under PRAGMA locking_mode=EXCLUSIVE, SQLite uses a heap WAL index (WAL-without-shm):
+    it checkpoints and unlinks -wal and rewrites the DB header to DELETE without opening
+    or unlinking any pre-existing -shm file left behind by a crash or read-only opener.
+    Caller must hold the exclusive OS lock on path and have already verified DELETE mode.
+    """
+    wal_path = path.with_name(path.name + "-wal")
+    if lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}") is not None:
+        return
+    shm_path = path.with_name(path.name + "-shm")
+    shm_entry = lstat_path(display_root, shm_path, context=f"cannot inspect {shm_path.name}")
+    if shm_entry is None:
+        return
+    if stat.S_ISLNK(shm_entry.st_mode):
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink"))
+    if not stat.S_ISREG(shm_entry.st_mode):
+        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+    try:
+        shm_path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"cannot remove stale {shm_path.name}: {type(exc).__name__}")
+        ) from exc
+
+
 def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> None:
     """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
     conn: sqlite3.Connection | None = None
@@ -774,6 +803,7 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         conn.execute("BEGIN EXCLUSIVE")
         conn.execute("COMMIT")
         _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
+        _unlink_stale_shm_under_exclusive_lock(display_root, path)
         conn.execute("PRAGMA locking_mode=NORMAL")
         conn.execute("SELECT 1").fetchone()
     except RetainedWALError:
