@@ -492,7 +492,13 @@ same way, and keeps its other fields, such as `summary`. A default
 the request, where the Responses API refuses it. The guard moves it into the
 `reasoning` object that the model gets: the one in `extra_body`, else the
 request's own. An effort that is already in that object wins. The guard then
-changes the effort in the same way. A request that LiteLLM sends through Chat
+changes the effort in the same way. An effort of `default` in the `reasoning`
+object of `extra_body` goes for a deployment that declares its levels in
+`model_info.reasoning_effort_levels`. LiteLLM sends no effort for `default` to
+such a deployment, but it lays `extra_body` over the request after it resolved
+the request's own effort. The object stays with its other fields, so it still
+replaces the request's own `reasoning`, and the model reasons at its own
+default. A request that LiteLLM sends through Chat
 Completions keeps the default in `extra_body`. The guard makes these changes in
 a copy of `extra_body`, so the deployment's default stays as it is for other
 requests.
@@ -2799,7 +2805,13 @@ these actions:
   it, and the guard keeps it. On the Responses API, LiteLLM sends one
   `reasoning` object: the request's, or else one with the `reasoning_effort` of
   the request or the deployment. So the guard keeps both parameters or removes
-  both, and `reasoning` in `allowed_openai_params` keeps them. A Responses API
+  both, and `reasoning` in `allowed_openai_params` keeps them. The `reasoning`
+  object of `extra_body` reaches the provider past LiteLLM's mapper, so the
+  guard judges it as it judges the reasoning of a turn of a native Responses
+  WebSocket. It removes the object for a model that does not reason, unless the
+  deployment's declared levels take its effort, the deployment declares no
+  levels and sets `model_info.supports_reasoning: true`, or
+  `allowed_openai_params` allows `reasoning`. A Responses API
   request that LiteLLM sends through Chat Completions keeps an effort that the
   request allows. The AI Gateway logs a warning for each request that it
   changes. An Azure deployment of a reasoning model under a name of your own
