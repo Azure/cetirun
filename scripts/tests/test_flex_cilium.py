@@ -611,9 +611,13 @@ class FlexCiliumCLITests(unittest.TestCase):
             cmd[:7],
             ["kubectl", "--kubeconfig", EXAMPLE_KUBECONFIG, "--context", EXAMPLE_CONTEXT, "--request-timeout=15s", "get"],
         )
-        az_cmd = runner.az_command(target, ["aks", "show", "--ids", EXAMPLE_CLUSTER_ID])
+        az_cmd = runner.az_command(
+            target,
+            ["aks", "show", "--resource-group", target["resourceGroup"], "--name", target["clusterName"]],
+        )
         self.assertIn("--subscription", az_cmd)
         self.assertIn(EXAMPLE_SUBSCRIPTION, az_cmd)
+        self.assertNotIn("--ids", az_cmd)
 
         secret_stderr = "Bearer synthetic-secret-token-must-not-echo"
         fake_proc = subprocess.CompletedProcess(cmd, 1, "", secret_stderr)
@@ -1144,8 +1148,15 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertEqual(cilium_vals["podAnnotations"]["adx-mon/scrape"], "true")
         self.assertEqual(cilium_vals["operator"]["replicas"], 2)
         self.assertEqual(cilium_vals["operator"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
-        self.assertTrue(any(t["key"] == "CriticalAddonsOnly" for t in cilium_vals["operator"]["tolerations"]))
-        self.assertFalse(any(t["key"] == "cetirun.microsoft.com/flex" for t in cilium_vals["operator"]["tolerations"]))
+        cilium_op_tols = {t["key"] for t in cilium_vals["operator"]["tolerations"]}
+        for required_key in (
+            "CriticalAddonsOnly",
+            "node.kubernetes.io/not-ready",
+            "node.kubernetes.io/unreachable",
+            "node.cilium.io/agent-not-ready",
+        ):
+            self.assertIn(required_key, cilium_op_tols)
+        self.assertNotIn("cetirun.microsoft.com/flex", cilium_op_tols)
 
         csi_vals = yaml.safe_load((EXAMPLES_DIR / "csi-driver-nfs-values.yaml").read_text(encoding="utf-8"))
         self.assertEqual(csi_vals["controller"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
@@ -1564,6 +1575,8 @@ def _make_healthy_live_runner(
         exe = cmd[0]
         if exe == "az":
             if "aks" in cmd and "show" in cmd:
+                if "--ids" in cmd or "--resource-group" not in cmd or "--name" not in cmd:
+                    return completed("", returncode=2, stderr="ERROR: --resource-group/-g and --name/-n are required")
                 pool_profiles = []
                 for idx, sid in enumerate(subnet_list):
                     pool_entry = {"name": f"pool-{idx}", "vnetSubnetId": sid}
@@ -8611,6 +8624,109 @@ class PostMergeP2FollowupTests(unittest.TestCase):
                     any(f["reason"] == "cilium-version-drift" for f in res["findings"]),
                     res["findings"],
                 )
+
+    def test_live_aks137_compatibility_flexnodes_localdns_kata_label_native_sidecar_and_status_dedupe(self):
+        # 1. Real AKS ARM agentPoolProfiles include type=FlexNodes pools with localDnsProfile=null.
+        #    Both probe-environment and status must ignore FlexNodes pools while staying fail-closed on VMSS pools.
+        flex_arm_pools = [
+            {
+                "name": "system",
+                "type": "VirtualMachineScaleSets",
+                "vnetSubnetId": "/subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Network/virtualNetworks/aks-vnet/subnets/aks-subnet",
+                "localDnsProfile": {"mode": "Disabled"},
+            },
+            {"name": "flexsitea", "type": "FlexNodes", "localDnsProfile": None},
+            {"name": "flexsiteb", "type": "FlexNodes", "localDnsProfile": None},
+        ]
+        runner_flex_pools, _, _ = _make_healthy_live_runner(agent_pool_profiles_override=flex_arm_pools)
+        measurements = _synthetic_live_measurements(path_mtu=1500)
+        with patch.object(flex, "read_json_file", return_value=measurements):
+            code_probe, out_probe = invoke_cli(
+                ["probe-environment", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_flex_pools,
+            )
+            code_status, out_status = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_flex_pools,
+            )
+        self.assertEqual(code_probe, 0, out_probe)
+        self.assertEqual(out_probe["status"], "passed")
+        self.assertEqual(code_status, 0, out_status)
+        self.assertEqual(out_status["status"], "healthy")
+
+        # Only FlexNodes pools (zero AKS-managed pools) must still fail closed.
+        snap_flex_only = healthy_snapshot()
+        snap_flex_only["aks"]["agentPools"] = [{"name": "flexsitea", "type": "FlexNodes", "localDNSMode": ""}]
+        probe_flex_only = flex.evaluate_probe_environment(valid_target(), snap_flex_only)
+        self.assertEqual(
+            next(c for c in probe_flex_only["checks"] if c["check"] == "aks-localdns-disabled")["status"],
+            "blocked",
+        )
+        status_flex_only = flex.evaluate_status(valid_target(), snap_flex_only)
+        self.assertTrue(any(f["reason"] == "aks-agent-pools-missing" for f in status_flex_only["findings"]))
+
+        # 2. AKS 1.37 Azure Linux 3 Kata Gen2 nodes carry kubernetes.azure.com/kata-vm-isolation=true.
+        aks_doc = {
+            "agentPoolProfiles": [
+                {"name": "system", "workloadRuntime": "KataVmIsolation"},
+            ],
+        }
+        nodes_doc = {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "aks-system-0",
+                        "labels": {
+                            "kubernetes.azure.com/agentpool": "system",
+                            "kubernetes.azure.com/kata-vm-isolation": "true",
+                        },
+                    },
+                    "spec": {"providerID": "azure:///subscriptions/example/resourceGroups/rg/providers/Microsoft.Compute/virtualMachineScaleSets/vmss/virtualMachines/0"},
+                },
+            ],
+        }
+        inv = flex._inspect_live_kata_pool_inventory(aks_doc, nodes_doc)
+        self.assertTrue(inv["inventoryAvailable"])
+        self.assertTrue(inv["kataPoolDetected"])
+        self.assertEqual(inv["kataNodes"], {"aks-system-0"})
+        self.assertEqual(inv["kataNodePools"], {"aks-system-0": "system"})
+
+        # 3. Istio asm-1-31 on Kubernetes 1.37 injects istio-proxy as a native sidecar
+        #    (spec.initContainers with restartPolicy=Always, status.initContainerStatuses).
+        native_sidecar_pod = {
+            "spec": {
+                "initContainers": [
+                    {"name": "istio-init"},
+                    {"name": "istio-proxy", "restartPolicy": "Always"},
+                ],
+                "containers": [{"name": "app"}],
+            },
+            "status": {
+                "initContainerStatuses": [
+                    {"name": "istio-init", "ready": True},
+                    {"name": "istio-proxy", "ready": True, "started": True},
+                ],
+                "containerStatuses": [{"name": "app", "ready": True}],
+            },
+        }
+        self.assertTrue(flex._pod_has_ready_sidecar(native_sidecar_pod))
+        unready_native = copy.deepcopy(native_sidecar_pod)
+        unready_native["status"]["initContainerStatuses"][1]["ready"] = False
+        self.assertFalse(flex._pod_has_ready_sidecar(unready_native))
+        non_sidecar_init = copy.deepcopy(native_sidecar_pod)
+        non_sidecar_init["spec"]["initContainers"][1].pop("restartPolicy")
+        self.assertFalse(flex._pod_has_ready_sidecar(non_sidecar_init))
+
+        # 4. Missing AKS Cilium Pod emits a single deduplicated cilium-not-ready-on-all-nodes finding in status.
+        runner_no_aks_cil, _, _ = _make_healthy_live_runner(cilium_aks_pod_present=False)
+        with patch.object(flex, "read_json_file", return_value=measurements):
+            code_st, out_st = invoke_cli(
+                ["status", *target_argv(), "--measurements-file", "measurements.json"],
+                runner=runner_no_aks_cil,
+            )
+        self.assertEqual(code_st, 1)
+        cil_findings = [f for f in out_st["findings"] if f["reason"] == "cilium-not-ready-on-all-nodes"]
+        self.assertEqual(len(cil_findings), 1, cil_findings)
 
 
 if __name__ == "__main__":
