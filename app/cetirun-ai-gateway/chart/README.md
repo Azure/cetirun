@@ -487,9 +487,15 @@ default first. On the Responses API, a deployment can
 set a default `reasoning` object in `litellm_params.extra_body.reasoning`.
 LiteLLM lays `extra_body` over the request that it built, so that object
 replaces the request's own `reasoning`. The guard changes its effort in the
-same way, and keeps its other fields, such as `summary`. It makes these changes
-in a copy of `extra_body`, so the deployment's default stays as it is for
-other requests.
+same way, and keeps its other fields, such as `summary`. A default
+`reasoning_effort` in `extra_body` would reach the provider at the top level of
+the request, where the Responses API refuses it. The guard moves it into the
+`reasoning` object that the model gets: the one in `extra_body`, else the
+request's own. An effort that is already in that object wins. The guard then
+changes the effort in the same way. A request that LiteLLM sends through Chat
+Completions keeps the default in `extra_body`. The guard makes these changes in
+a copy of `extra_body`, so the deployment's default stays as it is for other
+requests.
 
 The guard judges the sampling parameters of a request by the effort that the
 model gets, and by the effort that LiteLLM's own check reads first: the one at
