@@ -4412,9 +4412,12 @@ def check_unbounded_nfs_routing_and_storage(
             else:
                 eff_ready = len(enrolled_ready)
             if gp_type == "External":
+                nfs_disallowed_nets = _collect_disallowed_lan_nets(
+                    sites=list(sites_by_name.values()), networks=networks
+                )
                 enrolled_pub = [
                     nd for nd in enrolled_ready
-                    if (nd.get("externalIPs") or pub_ext_ips_map.get(nd["name"]))
+                    if bool(_resolve_member_selected_external_endpoints(nd, gp, disallowed_nets=nfs_disallowed_nets)[0])
                     and str(nd.get("providerID", "")).lower().startswith("azure://")
                     and nd["name"] not in sys_pool_m
                 ]
@@ -11090,7 +11093,23 @@ def evaluate_verify_governance(
                         g_sel = g_sp.get("nodeSelector") if isinstance(g_sp.get("nodeSelector"), dict) else {}
                         g_hc = g_sp.get("healthCheckSettings") if isinstance(g_sp.get("healthCheckSettings"), dict) else {}
                         g_nm_list, g_m_en = _extract_non_masquerade_spec(g_sp)
-                        g_pub_nodes, g_pub_ext_ips = _extract_gateway_pool_published_endpoints(g)
+                        g_pub_nodes, g_pub_eps, g_pub_ports, g_pub_sites = _extract_gateway_pool_published_details(g)
+                        g_disallowed_nets = _collect_disallowed_lan_nets(sites=live_sites_summary, aks=aks.get("networkProfile") if isinstance(aks, dict) else None)
+                        g_node_int_by_name = {nd["name"]: (nd.get("internalIPs") or []) for nd in live_all_node_records if nd.get("name")}
+                        g_pub_ext_ips = {}
+                        for g_nm, g_eps in g_pub_eps.items():
+                            g_ips = sorted({
+                                ep["ip"]
+                                for ep in g_eps
+                                if isinstance(ep, dict)
+                                and _is_public_routable_ipv4(
+                                    ep.get("ip", ""),
+                                    node_internal_ips=g_node_int_by_name.get(g_nm, ()),
+                                    disallowed_nets=g_disallowed_nets,
+                                )
+                            })
+                            if g_ips:
+                                g_pub_ext_ips[g_nm] = g_ips
                         g_comp_nodes = sorted(live_gpn_by_pool.get(g_name, set()))
                         g_confirmed_set = set(g_pub_nodes) & set(g_comp_nodes)
                         g_matched = [nd for nd in live_all_node_records if _node_matches_selector(nd.get("labels", {}), g_sel)]
@@ -11122,9 +11141,14 @@ def evaluate_verify_governance(
                             and nd["name"] not in set(g_untainted)
                             and nd["name"] in g_confirmed_set
                         ]
+                        g_ep_ctx = {
+                            "publishedEndpoints": g_pub_eps,
+                            "publishedExternalIPs": g_pub_ext_ips,
+                            "publishedPorts": g_pub_ports,
+                        }
                         g_ready_pub = [
                             nd for nd in g_valid_ready
-                            if (nd.get("externalIPs") or g_pub_ext_ips.get(nd.get("name", "")))
+                            if bool(_resolve_member_selected_external_endpoints(nd, g_ep_ctx, disallowed_nets=g_disallowed_nets)[0])
                             and str(nd.get("providerID", "")).lower().startswith("azure://")
                             and nd["name"] not in set(g_sys_nodes)
                         ]
@@ -11138,7 +11162,10 @@ def evaluate_verify_governance(
                             "matchedNodes": sorted(nd["name"] for nd in g_matched if nd.get("name")),
                             "publishedNodes": g_pub_nodes,
                             "gatewayPoolNodes": g_comp_nodes,
+                            **({"publishedEndpoints": g_pub_eps} if g_pub_eps else {}),
                             **({"publishedExternalIPs": g_pub_ext_ips} if g_pub_ext_ips else {}),
+                            **({"publishedPorts": g_pub_ports} if g_pub_ports else {}),
+                            **({"publishedNodeSites": g_pub_sites} if g_pub_sites else {}),
                             "readyNodeCount": len(g_valid_ready),
                             "readyPublicIPNodeCount": len(g_ready_pub),
                             **({"nonMasqueradeCidrs": g_nm_list} if g_nm_list else {}),
