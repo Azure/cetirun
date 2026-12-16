@@ -11809,6 +11809,114 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
             "healthy",
         )
 
+    def test_route_advertisement_vs_configured_reporting_and_driver_forwarded_parameters(self):
+        # 1. When GatewayPoolNode companions lack route-advertisement status fields, preflight and status
+        #    report configuredRoutedCIDRs (never verifiedRoutedCIDRs) with routeAdvertisementVerified=False.
+        snap_cfg = healthy_snapshot()
+        probe_cfg = flex.evaluate_probe_environment(valid_target(), snap_cfg)
+        status_cfg = flex.evaluate_status(valid_target(), snap_cfg)
+        self.assertEqual(probe_cfg["status"], "passed")
+        nfs_cfg_chk = next(c for c in probe_cfg["checks"] if c["check"] == "unbounded-nfs-storage")
+        self.assertEqual(nfs_cfg_chk["reason"], "unbounded-nfs-routing-and-storageclasses-configured")
+        self.assertEqual(nfs_cfg_chk["details"]["configuredRoutedCIDRs"], ["10.82.1.6/32"])
+        self.assertEqual(nfs_cfg_chk["details"]["advertisedRoutedCIDRs"], [])
+        self.assertFalse(nfs_cfg_chk["details"]["routeAdvertisementVerified"])
+        self.assertNotIn("verifiedRoutedCIDRs", nfs_cfg_chk["details"])
+        self.assertEqual(status_cfg["csiCoverage"]["configuredRoutedCIDRs"], ["10.82.1.6/32"])
+        self.assertFalse(status_cfg["csiCoverage"]["routeAdvertisementVerified"])
+
+        # 2. When serving member GatewayPoolNode.status reports empty or stale advertisedCidrs, preflight, status,
+        #    and Stage 2 verify-governance all fail closed; matching export advertisement marks routeAdvertisementVerified=True.
+        for bad_adv in ([], ["10.82.1.5/32"]):
+            runner_stale_adv, _, _ = _make_healthy_live_runner(
+                gateway_pool_nodes_items=[
+                    {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
+                    {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
+                    {
+                        "metadata": {"name": "flex-gw-a-01"},
+                        "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                        "status": {"ready": True, "advertisedCidrs": bad_adv},
+                    },
+                ]
+            )
+            snap_stale = flex.collect_live_snapshot(
+                valid_target(), runner_stale_adv, measurements=_synthetic_live_measurements()
+            )
+            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_stale)["status"], "failed")
+            self.assertEqual(flex.evaluate_status(valid_target(), snap_stale)["status"], "drifted")
+            gov_stale = flex.evaluate_verify_governance(
+                valid_target(),
+                runtime_class="flex-site-a",
+                runtime_handler="runc",
+                storage_class="flex-nfs-site-a",
+                probe_image=EXAMPLE_PROBE_IMAGE,
+                kata_pool_present=False,
+                runner=runner_stale_adv,
+                poll_interval=0.0,
+            )
+            self.assertEqual(gov_stale["status"], "failed")
+            self.assertEqual(runner_stale_adv._test_allocations, [])
+
+        runner_good_adv, _, _ = _make_healthy_live_runner(
+            gateway_pool_nodes_items=[
+                {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
+                {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
+                {
+                    "metadata": {"name": "flex-gw-a-01"},
+                    "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                    "status": {"ready": True, "advertisedCidrs": ["10.82.1.6/32"]},
+                },
+            ]
+        )
+        snap_good_adv = flex.collect_live_snapshot(
+            valid_target(), runner_good_adv, measurements=_synthetic_live_measurements()
+        )
+        probe_good_adv = flex.evaluate_probe_environment(valid_target(), snap_good_adv)
+        status_good_adv = flex.evaluate_status(valid_target(), snap_good_adv)
+        self.assertEqual(probe_good_adv["status"], "passed")
+        self.assertEqual(status_good_adv["status"], "healthy")
+        self.assertTrue(status_good_adv["csiCoverage"]["routeAdvertisementVerified"])
+        self.assertEqual(status_good_adv["csiCoverage"]["advertisedRoutedCIDRs"], ["10.82.1.6/32"])
+
+        # 3. Non-octal mountPermissions (e.g. "rwxrwx---", "0o755", "0999") and unknown driver parameters fail closed,
+        #    while valid octal mountPermissions ("0770") passes.
+        for bad_label, bad_params, expected_sub in (
+            ("symbolic-mountpermissions", {"mountPermissions": "rwxrwx---"}, "nfs-invalid-mountpermissions-octal-required"),
+            ("prefixed-mountpermissions", {"mountPermissions": "0o755"}, "nfs-invalid-mountpermissions-octal-required"),
+            ("non-octal-digit", {"mountPermissions": "0999"}, "nfs-invalid-mountpermissions-octal-required"),
+            ("unknown-driver-param", {"archiveOnDelete": "true"}, "nfs-unsupported-storageclass-parameter:archiveondelete"),
+        ):
+            with self.subTest(bad_sc_param=bad_label):
+                runner_bad_p, _, _ = _make_healthy_live_runner(sc_parameters=bad_params)
+                snap_bad_p = flex.collect_live_snapshot(
+                    valid_target(), runner_bad_p, measurements=_synthetic_live_measurements()
+                )
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_p)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_bad_p)["status"], "drifted")
+                gov_bad_p = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_bad_p,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_bad_p["status"], "failed")
+                self.assertEqual(runner_bad_p._test_allocations, [])
+                self.assertTrue(
+                    any(expected_sub in f for f in gov_bad_p["delegatedReceiptFailures"]),
+                    gov_bad_p["delegatedReceiptFailures"],
+                )
+
+        runner_octal_ok, _, _ = _make_healthy_live_runner(sc_parameters={"mountPermissions": "0770"})
+        snap_octal_ok = flex.collect_live_snapshot(
+            valid_target(), runner_octal_ok, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_octal_ok)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_octal_ok)["status"], "healthy")
+
 
 if __name__ == "__main__":
     unittest.main()

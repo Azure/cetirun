@@ -168,20 +168,152 @@ NFS_PROVISIONER_SECRET_PARAM_KEYS = frozenset({
     "secretnamespace",
 })
 
+NFS_CSI_SECRET_OVERRIDE_PARAM_KEYS = frozenset({
+    "csi.storage.k8s.io/node-publish-secret-name",
+    "csi.storage.k8s.io/node-publish-secret-namespace",
+    "csi.storage.k8s.io/node-stage-secret-name",
+    "csi.storage.k8s.io/node-stage-secret-namespace",
+    "csi.storage.k8s.io/controller-publish-secret-name",
+    "csi.storage.k8s.io/controller-publish-secret-namespace",
+    "csi.storage.k8s.io/controller-expand-secret-name",
+    "csi.storage.k8s.io/controller-expand-secret-namespace",
+})
+
+# Exact case-insensitive parameter keys accepted by csi-driver-nfs v4.11.0 CreateVolume
+# (pkg/nfs/controllerserver.go; external-provisioner strips csi.storage.k8s.io/* before CreateVolume).
+SUPPORTED_NFS_CREATEVOLUME_PARAM_KEYS = frozenset({
+    "server",
+    "share",
+    "subdir",
+    "ondelete",
+    "mountpermissions",
+})
+
 
 def _validate_nfs_delete_options_override(params):
-    """Reject unverified provisioner-secret overrides and unsupported mount-option StorageClass parameters."""
+    """Validate csi-driver-nfs StorageClass parameters forwarded to CreateVolume and reject secret overrides."""
     if not isinstance(params, dict):
-        return ""
+        return "nfs-invalid-storageclass-parameters"
+    seen_lower = set()
     for raw_k, raw_v in params.items():
-        if not isinstance(raw_k, str):
-            continue
-        k_low = raw_k.strip().lower()
+        if not isinstance(raw_k, str) or not raw_k.strip() or raw_k != raw_k.strip():
+            return f"nfs-unsupported-storageclass-parameter:{raw_k}"
+        k_low = raw_k.lower()
+        if k_low in seen_lower:
+            return f"storageclass-duplicate-case-insensitive-param:{k_low}"
+        seen_lower.add(k_low)
         if k_low in NFS_PROVISIONER_SECRET_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
             return f"nfs-provisioner-secret-delete-options-unverified:{k_low}"
-        if k_low in ("mountoptions", "deletemountoptions"):
+        if k_low in NFS_CSI_SECRET_OVERRIDE_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
+            return f"nfs-csi-secret-override-unverified:{k_low}"
+        if k_low == "csi.storage.k8s.io/fstype":
+            if not isinstance(raw_v, str) or raw_v != raw_v.strip() or raw_v.lower() not in ("", "nfs", "nfs4"):
+                return f"nfs-invalid-csi-fstype:{raw_v}"
+            continue
+        if k_low not in SUPPORTED_NFS_CREATEVOLUME_PARAM_KEYS:
             return f"nfs-unsupported-storageclass-parameter:{k_low}"
+        if raw_v is None:
+            if k_low in ("server", "share"):
+                continue
+            return f"nfs-invalid-storageclass-parameter-value:{k_low}"
+        if not isinstance(raw_v, str):
+            return f"nfs-invalid-storageclass-parameter-value:{k_low}"
+        if k_low in ("server", "ondelete") and raw_v != "" and raw_v != raw_v.strip():
+            return f"nfs-parameter-whitespace-invalid:{k_low}"
+        if k_low == "mountpermissions" and raw_v != "":
+            if re.fullmatch(r"[0-7]+", raw_v) is None or int(raw_v, 8) > 0o7777:
+                return f"nfs-invalid-mountpermissions-octal-required:{raw_v}"
     return ""
+
+
+def _extract_route_cidr_list_from_status_obj(status_obj):
+    """Extract (has_route_field, cidr_strings) from a gateway status dict when advertisement fields exist."""
+    if not isinstance(status_obj, dict):
+        return False, []
+    adv_keys = ("advertisedCidrs", "advertisedCIDRs", "routedCidrs", "routedCIDRs", "advertisedRoutes", "routes")
+    found_key = False
+    cidrs = []
+    for ak in adv_keys:
+        if ak not in status_obj:
+            continue
+        raw_list = status_obj.get(ak)
+        if raw_list is None:
+            continue
+        found_key = True
+        if not isinstance(raw_list, list):
+            cidrs.append("<invalid>")
+            continue
+        for item in raw_list:
+            if isinstance(item, str):
+                cidrs.append(item.strip())
+            elif isinstance(item, dict):
+                if item.get("active") is False or item.get("advertised") is False or item.get("ready") is False:
+                    continue
+                c_val = item.get("cidr") or item.get("prefix") or item.get("destination") or ""
+                cidrs.append(c_val.strip() if isinstance(c_val, str) and c_val.strip() else "<invalid>")
+            else:
+                cidrs.append("<invalid>")
+    return found_key, list(dict.fromkeys(cidrs))
+
+
+def _extract_gateway_member_advertisements(gp_item, gpn_doc, gp_name):
+    """Extract per-member advertised route lists from GatewayPool.status.nodes and GatewayPoolNode.status."""
+    by_node = {}
+    if isinstance(gp_item, dict) and isinstance(gp_item.get("status"), dict):
+        for entry in (gp_item["status"].get("nodes") or []):
+            if not isinstance(entry, dict) or entry.get("ready") is False or entry.get("healthy") is False:
+                continue
+            n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
+            if not (isinstance(n_id, str) and n_id.strip()):
+                continue
+            has_adv, c_list = _extract_route_cidr_list_from_status_obj(entry)
+            if has_adv:
+                by_node[n_id.strip()] = c_list
+
+    if isinstance(gpn_doc, dict) and gp_name:
+        for item in gpn_doc.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if meta.get("deletionTimestamp"):
+                continue
+            status = item.get("status") if isinstance(item.get("status"), dict) else {}
+            if status.get("ready") is False or status.get("healthy") is False:
+                continue
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            item_pool = (
+                spec.get("gatewayPool")
+                or spec.get("gatewayPoolName")
+                or spec.get("pool")
+                or labels.get("net.unbounded-cloud.io/gateway-pool")
+                or ""
+            )
+            if not item_pool and isinstance(meta.get("ownerReferences"), list):
+                for owner in meta["ownerReferences"]:
+                    if isinstance(owner, dict) and owner.get("kind") == "GatewayPool" and owner.get("name"):
+                        item_pool = str(owner["name"])
+                        break
+            if str(item_pool).strip() != gp_name:
+                continue
+            node_name = (
+                spec.get("nodeName")
+                or spec.get("node")
+                or labels.get("net.unbounded-cloud.io/node")
+                or labels.get("kubernetes.io/hostname")
+                or ""
+            )
+            if not (isinstance(node_name, str) and node_name.strip()):
+                continue
+            has_adv, c_list = _extract_route_cidr_list_from_status_obj(status)
+            if has_adv:
+                n_clean = node_name.strip()
+                if n_clean in by_node:
+                    # Intersect when both status surfaces report advertisements so stale status on either fails closed
+                    by_node[n_clean] = [c for c in by_node[n_clean] if c in set(c_list)]
+                else:
+                    by_node[n_clean] = c_list
+    return by_node
 
 
 def _extract_gateway_pool_node_companions(gpn_doc):
@@ -2392,6 +2524,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             if pub_ips:
                 published_gw_ext_ips[n_clean] = pub_ips
         companion_gw_nodes = sorted(gpn_companions_by_pool.get(gp_name, set()))
+        member_adv_routes = _extract_gateway_member_advertisements(gp_item, gw_pool_nodes_doc, gp_name)
         confirmed_gw_set = set(published_gw_nodes) & set(companion_gw_nodes)
         non_overlapping_tainted = [
             n for n in matched
@@ -2429,6 +2562,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "matchedNodes": sorted(n["name"] for n in matched if n.get("name")),
             "publishedNodes": published_gw_nodes,
             "gatewayPoolNodes": companion_gw_nodes,
+            **({"advertisedRoutedCidrsByNode": member_adv_routes} if member_adv_routes else {}),
             **({"publishedEndpoints": published_gw_eps} if published_gw_eps else {}),
             **({"publishedInternalEndpoints": published_gw_int_eps} if published_gw_int_eps else {}),
             **({"publishedExternalIPs": published_gw_ext_ips} if published_gw_ext_ips else {}),
@@ -4343,6 +4477,7 @@ def check_unbounded_nfs_routing_and_storage(
     internal_gws = {}
     effective_gp_ready = {}
     effective_gp_ready_pub = {}
+    gp_serving_ready_names = {}
     claimed_gw_enrollment = {}  # node_name -> gp_name
     for gp in gw_pools:
         if not isinstance(gp, dict) or not gp.get("name"):
@@ -4428,6 +4563,11 @@ def check_unbounded_nfs_routing_and_storage(
 
         effective_gp_ready[gp_name] = eff_ready
         effective_gp_ready_pub[gp_name] = eff_pub
+        if all_nodes_combined and gp_sel:
+            gp_serving_ready_names[gp_name] = [nd["name"] for nd in enrolled_ready]
+        else:
+            base_srv = _serving_gateway_names_for_pool(gp)
+            gp_serving_ready_names[gp_name] = [m for m in base_srv if (not has_gpn or m in gpn_set)]
         if gp_type == "External":
             external_gws[gp_name] = gp
             if gp.get("tunnelProtocol") != "WireGuard":
@@ -4520,8 +4660,9 @@ def check_unbounded_nfs_routing_and_storage(
         if any(g in internal_to_ext_peers for g in uniq_gps) and any(g in external_gws for g in uniq_gps):
             issues.append(f"overlapping-site-gateway-pool-assignment:{s_name}")
 
-    # Validate each Internal GatewayPool's routedCidrs, localCidrs pairing, controller External peer, and nonMasqueradeCidrs
-    site_verified_routes = {}  # site_name -> list of (ipaddress.IPv4Network, list[ipaddress.IPv4Network])
+    # Validate each Internal GatewayPool's routedCidrs, localCidrs pairing, controller External peer, nonMasqueradeCidrs,
+    # and serving-member route advertisements when reported on GatewayPool.status.nodes or GatewayPoolNode.status.
+    site_configured_routes = {}  # site_name -> list of (r_net, combined_nm, adv_observed, active_adv_nets)
     site_non_masq_nets = {}
     for s_name, s_obj in sites_by_name.items():
         nm_list = []
@@ -4562,6 +4703,22 @@ def check_unbounded_nfs_routing_and_storage(
             continue
         gp_ready_ok = effective_gp_ready.get(gp_name, 0) >= 1 and gp.get("masqueradeEnabled") is not False
         peered_to_ctrl = bool(ext_peers & controller_ext_gws)
+
+        serving_ready = gp_serving_ready_names.get(gp_name, [])
+        adv_map = gp.get("advertisedRoutedCidrsByNode") if isinstance(gp.get("advertisedRoutedCidrsByNode"), dict) else {}
+        adv_observed = bool(adv_map) and any(m_nm in adv_map for m_nm in serving_ready)
+        active_adv_nets = []
+        if adv_observed:
+            for m_nm in serving_ready:
+                if m_nm not in adv_map:
+                    continue
+                for raw_adv in (adv_map.get(m_nm) or []):
+                    a_net = parse_ipv4_cidr(raw_adv)
+                    if a_net is None:
+                        issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}:{raw_adv}")
+                    elif a_net not in active_adv_nets:
+                        active_adv_nets.append(a_net)
+
         for s_name in assigned_sites:
             s_obj = sites_by_name.get(s_name)
             s_masq_ok = isinstance(s_obj, dict) and s_obj.get("masqueradeEnabled") is not False
@@ -4578,8 +4735,12 @@ def check_unbounded_nfs_routing_and_storage(
                 covered = any(r_net.subnet_of(l_net) for l_net in local_nets)
                 if not covered:
                     issues.append(f"external-nfs-routed-cidr-missing-site-local-cidr:{s_name}:{r_net}")
+                if adv_observed and not any(r_net.subnet_of(a_net) or a_net.subnet_of(r_net) for a_net in active_adv_nets):
+                    issues.append(f"internal-gateway-routed-cidr-not-advertised:{gp_name}:{r_net}")
                 if covered and peered_to_ctrl and gp_ready_ok and s_masq_ok:
-                    site_verified_routes.setdefault(s_name, []).append((r_net, combined_nm))
+                    site_configured_routes.setdefault(s_name, []).append(
+                        (r_net, combined_nm, adv_observed, list(active_adv_nets))
+                    )
 
     # Require a verified 'delete' controller default onDelete policy
     ctrl_default = str(csi.get("nfsControllerDefaultOnDelete", "")).strip().lower()
@@ -4699,13 +4860,15 @@ def check_unbounded_nfs_routing_and_storage(
 
     seen_exports = {}  # (srv_ip_str, norm_share) -> sc_name
     validated_sc_count = 0
+    external_exports_checked = 0
+    external_exports_adv_verified = 0
     for p_name, sc_names in sorted(pool_to_expected_scs.items()):
         if not sc_names:
             issues.append(f"missing-home-storageclass-for-pool:{p_name}")
             continue
         p_site = pool_to_site.get(p_name, "")
-        p_routes = site_verified_routes.get(p_site, []) if p_site else [
-            r_pair for r_list in site_verified_routes.values() for r_pair in r_list
+        p_routes = site_configured_routes.get(p_site, []) if p_site else [
+            r_tup for r_list in site_configured_routes.values() for r_tup in r_list
         ]
         p_non_masq = site_non_masq_nets.get(p_site, []) if p_site else []
         for sc_name in sc_names:
@@ -4793,7 +4956,8 @@ def check_unbounded_nfs_routing_and_storage(
             if srv_ip is not None:
                 in_service_cidr = any(srv_ip in s_net for s_net in service_nets)
                 if not in_service_cidr:
-                    matching_routes = [(r_net, r_nm) for (r_net, r_nm) in p_routes if srv_ip in r_net]
+                    external_exports_checked += 1
+                    matching_routes = [rt for rt in p_routes if srv_ip in rt[0]]
                     if not matching_routes:
                         if any(srv_ip in nm_net for nm_net in p_non_masq):
                             issues.append(
@@ -4804,24 +4968,48 @@ def check_unbounded_nfs_routing_and_storage(
                         )
                     else:
                         non_exempt_routes = [
-                            r_net
-                            for (r_net, r_nm) in matching_routes
-                            if not any(srv_ip in nm_net for nm_net in r_nm)
+                            rt[0]
+                            for rt in matching_routes
+                            if not any(srv_ip in nm_net for nm_net in rt[1])
                         ]
                         if not non_exempt_routes or len(non_exempt_routes) != len(matching_routes):
                             issues.append(
                                 f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
                             )
+                        any_adv_obs = any(rt[2] for rt in matching_routes)
+                        srv_adv_ok = any(srv_ip in a_net for rt in matching_routes if rt[2] for a_net in rt[3])
+                        if any_adv_obs and not srv_adv_ok:
+                            issues.append(
+                                f"storageclass-external-nfs-server-not-advertised-by-serving-gateway:{sc_name}:{srv_ip}"
+                            )
+                        elif srv_adv_ok:
+                            external_exports_adv_verified += 1
 
-    all_verified_routed = sorted({str(r_net) for r_list in site_verified_routes.values() for (r_net, _) in r_list})
+    all_configured_routed = sorted({str(rt[0]) for r_list in site_configured_routes.values() for rt in r_list})
+    all_advertised_routed = sorted({
+        str(a_net)
+        for r_list in site_configured_routes.values()
+        for rt in r_list
+        if rt[2]
+        for a_net in rt[3]
+    })
+    route_adv_verified = (
+        external_exports_checked > 0 and external_exports_adv_verified == external_exports_checked
+    )
     if issues:
         return _check_entry("unbounded-nfs-storage", "failed", ";".join(issues))
     return _check_entry(
         "unbounded-nfs-storage",
         "passed",
-        "unbounded-nfs-routing-dedicated-gateway-and-storageclasses-verified",
+        (
+            "unbounded-nfs-routing-advertised-and-storageclasses-configured"
+            if route_adv_verified
+            else "unbounded-nfs-routing-and-storageclasses-configured"
+        ),
         {
-            "verifiedRoutedCIDRs": all_verified_routed,
+            "configuredRoutedCIDRs": all_configured_routed,
+            "advertisedRoutedCIDRs": all_advertised_routed,
+            "routeAdvertisementVerified": route_adv_verified,
             "nfsStorageClassCount": validated_sc_count,
         },
     )
@@ -11106,6 +11294,7 @@ def evaluate_verify_governance(
                             if g_ips:
                                 g_pub_ext_ips[g_nm] = g_ips
                         g_comp_nodes = sorted(live_gpn_by_pool.get(g_name, set()))
+                        g_adv_routes = _extract_gateway_member_advertisements(g, live_gpn_doc, g_name)
                         g_confirmed_set = set(g_pub_nodes) & set(g_comp_nodes)
                         g_matched = [nd for nd in live_all_node_records if _node_matches_selector(nd.get("labels", {}), g_sel)]
                         g_worker_overlaps = sorted(
@@ -11157,6 +11346,7 @@ def evaluate_verify_governance(
                             "matchedNodes": sorted(nd["name"] for nd in g_matched if nd.get("name")),
                             "publishedNodes": g_pub_nodes,
                             "gatewayPoolNodes": g_comp_nodes,
+                            **({"advertisedRoutedCidrsByNode": g_adv_routes} if g_adv_routes else {}),
                             **({"publishedEndpoints": g_pub_eps} if g_pub_eps else {}),
                             **({"publishedExternalIPs": g_pub_ext_ips} if g_pub_ext_ips else {}),
                             **({"publishedPorts": g_pub_ports} if g_pub_ports else {}),
@@ -14067,6 +14257,9 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
             ),
             "unboundedNfsRoutingCompliant": nfs_routing_check["status"] == "passed",
             "unboundedNfsRoutingReason": nfs_routing_check["reason"],
+            "configuredRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("configuredRoutedCIDRs", [])),
+            "advertisedRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("advertisedRoutedCIDRs", [])),
+            "routeAdvertisementVerified": bool((nfs_routing_check.get("details") or {}).get("routeAdvertisementVerified", False)),
         },
         "nodeMembership": {
             "aksNodeCount": len(aks_nodes),
