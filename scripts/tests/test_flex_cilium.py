@@ -254,7 +254,10 @@ def healthy_snapshot(*, path_mtu=1420):
             "flex-to-aks-unbounded-wireguard": {
                 "reachable": True,
                 "portRange": "51820-51899",
-                "gatewayPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821},
+                "gatewayPorts": {
+                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
+                    "aks-extgw1-1": {"endpoint": "198.51.100.51:51821", "reachable": True},
+                },
             },
         },
         "measuredPathMTU": path_mtu,
@@ -1729,7 +1732,10 @@ def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
             "flex-to-aks-unbounded-wireguard": {
                 "reachable": True,
                 "portRange": "51820-51899",
-                "gatewayPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821},
+                "gatewayPorts": {
+                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
+                    "aks-extgw1-1": {"endpoint": "198.51.100.51:51821", "reachable": True},
+                },
             },
         },
         "measuredPathMTU": path_mtu,
@@ -9961,22 +9967,35 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             True,
             {"reachable": True},
             {"reachable": True, "port": 51820},
-            {"reachable": True, "gatewayPorts": {"aks-extgw1-0": 51820}},
+            {"reachable": True, "portRange": "51820-51899"},
+            {"reachable": True, "gatewayPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821}},
+            {
+                "reachable": True,
+                "gatewayPorts": {
+                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
+                },
+            },
         ):
             with self.subTest(bad_fw=bad_fw):
                 snap = healthy_snapshot()
                 snap["firewall"]["flex-to-aks-unbounded-wireguard"] = bad_fw
                 probe = flex.evaluate_probe_environment(valid_target(), snap)
+                status = flex.evaluate_status(valid_target(), snap)
                 self.assertEqual(probe["status"], "failed")
+                self.assertEqual(status["status"], "drifted")
                 fw_chk = next(c for c in probe["checks"] if c["check"] == "firewall-prerequisites")
                 self.assertEqual(fw_chk["status"], "failed")
 
         snap_peers = healthy_snapshot()
         snap_peers["firewall"]["flex-to-aks-unbounded-wireguard"] = {
             "reachable": True,
-            "gatewayPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51835},
+            "gatewayPorts": {
+                "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
+                "aks-extgw1-1": {"endpoint": "198.51.100.51:51835", "reachable": True},
+            },
         }
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_peers)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_peers)["status"], "healthy")
 
     def test_gateway_dedicated_user_pool_worker_overlap_taint_and_flex_gateway_coverage(self):
         # 1. External gateway on AKS system pool must fail.
@@ -10312,6 +10331,169 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(probe_low["status"], "passed", probe_low)
         self.assertEqual(status_low["status"], "drifted")
         self.assertTrue(any(f["reason"] == "cilium-mtu-drifted-from-pinned-1420" for f in status_low["findings"]))
+
+    def test_round4_lan_only_or_unreachable_standby_endpoint_and_serving_member_site_checks(self):
+        # 1. Standby gateway advertising only a LAN address (10.81.1.6) never counts toward >= 2 public gateways,
+        #    even when Node.status.addresses has ExternalIP or has none.
+        for has_node_ext_ip in (False, True):
+            with self.subTest(lan_standby_has_node_ext_ip=has_node_ext_ip):
+                runner_lan, _, _ = _make_healthy_live_runner(
+                    extgw_node_has_external_ip=has_node_ext_ip,
+                    extgw_published_external_ips={
+                        "aks-extgw1-0": ["198.51.100.50"],
+                        "aks-extgw1-1": ["10.81.1.6"],
+                    },
+                )
+                snap_lan = flex.collect_live_snapshot(
+                    valid_target(), runner_lan, measurements=_synthetic_live_measurements()
+                )
+                probe_lan = flex.evaluate_probe_environment(valid_target(), snap_lan)
+                status_lan = flex.evaluate_status(valid_target(), snap_lan)
+                self.assertEqual(probe_lan["status"], "failed")
+                self.assertEqual(status_lan["status"], "drifted")
+                self.assertFalse(status_lan["unboundedGatewayHA"]["compliant"])
+                self.assertIn(
+                    "external-gateway-advertises-lan-only-endpoint:aks-extgw1-1",
+                    status_lan["unboundedGatewayHA"]["reason"],
+                )
+
+        # 2. Standby gateway with a public published endpoint (no Node ExternalIP) fails both preflight and status
+        #    if its selected endpoint is unreachable from the remote site or probed on a mismatched IP/port.
+        runner_pub_ep, _, _ = _make_healthy_live_runner(
+            extgw_node_has_external_ip=False,
+            extgw_published_external_ips={
+                "aks-extgw1-0": ["198.51.100.50"],
+                "aks-extgw1-1": ["203.0.113.77:51825"],
+            },
+        )
+        for bad_standby_obs in (
+            {"endpoint": "203.0.113.77:51825", "reachable": False},
+            {"endpoint": "198.51.100.51:51825", "reachable": True},
+            {"endpoint": "203.0.113.77:51899", "reachable": True},
+        ):
+            with self.subTest(bad_standby_obs=bad_standby_obs):
+                meas_bad = _synthetic_live_measurements()
+                meas_bad["firewall"]["flex-to-aks-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"] = bad_standby_obs
+                snap_bad_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=meas_bad)
+                probe_bad_ep = flex.evaluate_probe_environment(valid_target(), snap_bad_ep)
+                status_bad_ep = flex.evaluate_status(valid_target(), snap_bad_ep)
+                self.assertEqual(probe_bad_ep["status"], "failed")
+                self.assertEqual(status_bad_ep["status"], "drifted")
+                self.assertFalse(status_bad_ep["unboundedGatewayHA"]["compliant"])
+                self.assertIn(
+                    "external-gateway-selected-endpoint-unreachable:aks-extgw1-1",
+                    status_bad_ep["unboundedGatewayHA"]["reason"],
+                )
+
+        meas_good = _synthetic_live_measurements()
+        meas_good["firewall"]["flex-to-aks-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"] = {
+            "endpoint": "203.0.113.77:51825",
+            "reachable": True,
+        }
+        snap_good_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=meas_good)
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_good_ep)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_good_ep)["status"], "healthy")
+
+        # 3. Site A node matching both Pool A and Pool B selectors while serving ONLY Pool A must NOT fail Pool B
+        #    when Pool B has its own healthy Site B serving member; taint/worker-overlap still cover all selector matches,
+        #    and a mismatched peer-advertised Site on Pool B's serving member fails closed.
+        snap_multi = healthy_snapshot()
+        snap_multi["networks"]["flexNodeCIDRs"].append("10.82.2.0/24")
+        snap_multi["unbounded"]["sites"].append({
+            "name": "flex-site-b",
+            "manageCniPlugin": False,
+            "tunnelProtocol": "WireGuard",
+            "assignmentEnabled": True,
+            "nodeCidrs": ["10.82.2.0/24"],
+            "podCidrs": ["10.83.192.0/18"],
+            "localCidrs": ["10.82.2.6/32"],
+        })
+        # flex-gw-a-01 carries a shared selector label that also matches flex-gw-site-b's selector,
+        # but flex-gw-site-b's serving publishedNodes contains ONLY flex-gw-b-01.
+        snap_multi["nodes"]["flexGateways"][0]["labels"]["node-restriction.kubernetes.io/gw-shared"] = "true"
+        snap_multi["nodes"]["flexGateways"].append({
+            "name": "flex-gw-b-01",
+            "labels": {
+                "kubernetes.io/os": "linux",
+                "node-restriction.kubernetes.io/gw-shared": "true",
+                "aks-flex-node.azure.com/version": "0.4.0",
+                "unbounded-cloud.io/site": "flex-site-b",
+            },
+            "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+            "providerID": "",
+            "podCIDR": "10.83.192.0/24",
+            "ready": True,
+            "internalIPs": ["10.82.2.4"],
+            "externalIPs": [],
+        })
+        snap_multi["versions"]["aksFlexNodeByNode"]["flex-gw-b-01"] = "0.4.0"
+        snap_multi["versions"]["unboundedRunningPods"]["unbounded-net-node-flex-gw-b"] = {
+            "node": "flex-gw-b-01",
+            "ready": True,
+            "version": "0.27.0",
+        }
+        snap_multi["versions"]["ciliumRunningPods"]["cilium-flex-gw-b"] = {
+            "node": "flex-gw-b-01",
+            "ready": True,
+            "version": "1.20.5",
+        }
+        snap_multi["cniOwnership"]["unboundedKubeProxyReadyNodes"].append("flex-gw-b-01")
+        snap_multi["cniOwnership"]["unboundedKubeProxyScheduledNodes"].append("flex-gw-b-01")
+        snap_multi["flexHostReadiness"].append({
+            "node": "flex-gw-b-01",
+            "kernelVersion": "7.0.0-1020-azure",
+            "kernelModules": {mod: True for mod in flex.REQUIRED_KERNEL_MODULES},
+            "iptablesMode": "nft",
+            "iptablesNftNetAdminOnly": True,
+            "unboundedEncapIntact": True,
+            "ciliumAttachedToTunnelDevices": False,
+            "nodeDotOneReservedHost": True,
+            "ciliumVxlanPresent": False,
+        })
+        snap_multi["unbounded"]["gatewayPools"].append({
+            "name": "flex-gw-site-b",
+            "type": "Internal",
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+            "nodeSelector": {"node-restriction.kubernetes.io/gw-shared": "true"},
+            "routedCidrs": ["10.82.2.6/32"],
+            "matchedNodes": ["flex-gw-a-01", "flex-gw-b-01"],
+            "publishedNodes": ["flex-gw-b-01"],
+            "publishedNodeSites": {"flex-gw-b-01": "flex-site-b"},
+            "readyNodeCount": 1,
+            "readyPublicIPNodeCount": 0,
+        })
+        snap_multi["unbounded"]["siteGatewayPoolAssignments"].append({
+            "name": "flex-site-b-flex-gw",
+            "enabled": True,
+            "sites": ["flex-site-b"],
+            "gatewayPools": ["flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+        })
+        snap_multi["unbounded"]["gatewayPoolPeerings"].append({
+            "name": "extgw1-flex-gw-site-b",
+            "enabled": True,
+            "gatewayPools": ["extgw1", "flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+        })
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_multi)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_multi)["status"], "healthy")
+
+        # Peer-advertised Site mismatch on serving member fails closed:
+        snap_adv_mismatch = copy.deepcopy(snap_multi)
+        snap_adv_mismatch["unbounded"]["gatewayPools"][-1]["publishedNodeSites"] = {"flex-gw-b-01": "flex-site-a"}
+        probe_adv = flex.evaluate_probe_environment(valid_target(), snap_adv_mismatch)
+        status_adv = flex.evaluate_status(valid_target(), snap_adv_mismatch)
+        self.assertEqual(probe_adv["status"], "failed")
+        self.assertEqual(status_adv["status"], "drifted")
+        self.assertIn("gateway-member-advertised-site-mismatch", status_adv["unboundedGatewayHA"]["reason"])
+
+        # Taint check still applies to non-serving selector matches:
+        snap_untainted_match = copy.deepcopy(snap_multi)
+        snap_untainted_match["nodes"]["flexGateways"][0]["taints"] = []
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_untainted_match)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_untainted_match)["status"], "drifted")
 
 
 if __name__ == "__main__":
