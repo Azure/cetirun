@@ -181,7 +181,7 @@ PINNED_VERSION_MATRIX = {
     "aksFlexNode": "0.4.0",
     "unbounded": ["0.27.0", "0.30.0"],
     "cilium": "1.20.5",
-    "ciliumMTU": 1350,
+    "ciliumMTU": 1420,
     "minUnderlayPathMTU": 1420,
     "managedIstioRevision": "asm-1-31",
     "managedIstioMinRevision": "asm-1-30",
@@ -193,8 +193,9 @@ PINNED_VERSION_MATRIX = {
 
 REQUIRED_FIREWALL_PATHS = (
     ("flex-to-aks-api", "TCP", 443),
+    ("aks-internal-unbounded-wireguard", "UDP", "51820-51899"),
+    ("flex-internal-unbounded-wireguard", "UDP", "51820-51899"),
     ("flex-to-aks-unbounded-wireguard", "UDP", "51820-51899"),
-    ("aks-flex-vxlan", "UDP", 8472),
     ("aks-flex-cilium-health", "TCP", 4240),
     ("aks-to-flex-konnectivity", "TCP", 10250),
     ("aks-flex-icmp", "ICMP", None),
@@ -204,7 +205,6 @@ REQUIRED_FIREWALL_PATHS = (
 
 REQUIRED_KERNEL_MODULES = (
     "wireguard",
-    "vxlan",
     "xt_owner",
     "iptable_nat",
     "xt_REDIRECT",
@@ -1248,6 +1248,108 @@ def _parse_cm_bool_strict(cm_data, key, *, default_when_absent=None):
     return "invalid"
 
 
+def _strip_yaml_inline_comment(line):
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _parse_scalar_bool_token(raw):
+    if type(raw) is bool:
+        return raw
+    if not isinstance(raw, str):
+        return "invalid"
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        token = token[1:-1].strip()
+    lowered = token.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return "invalid"
+
+
+def _parse_unbounded_manage_same_site_pod_routes(cm_doc):
+    """Parse node.manageSameSitePodRoutes from unbounded-system/unbounded-net-config ConfigMap."""
+    if not isinstance(cm_doc, dict) or not isinstance(cm_doc.get("data"), dict):
+        return None
+    data = cm_doc["data"]
+    observed_values = []
+
+    for flat_key in ("node.manageSameSitePodRoutes", "manageSameSitePodRoutes"):
+        if flat_key in data:
+            observed_values.append(_parse_scalar_bool_token(data.get(flat_key)))
+
+    for cfg_key in ("config.yaml", "config.yml", "config.json"):
+        cfg_text = data.get(cfg_key)
+        if not isinstance(cfg_text, str):
+            continue
+        stripped_doc = cfg_text.strip()
+        if not stripped_doc:
+            continue
+        if stripped_doc.startswith("{"):
+            try:
+                parsed_json = json.loads(stripped_doc)
+            except ValueError:
+                return "invalid"
+            if not isinstance(parsed_json, dict):
+                return "invalid"
+            node_sec = parsed_json.get("node")
+            if node_sec is not None:
+                if not isinstance(node_sec, dict):
+                    return "invalid"
+                if "manageSameSitePodRoutes" in node_sec:
+                    observed_values.append(_parse_scalar_bool_token(node_sec.get("manageSameSitePodRoutes")))
+            continue
+
+        current_section = ""
+        node_child_indent = None
+        for raw_line in cfg_text.splitlines():
+            clean_line = _strip_yaml_inline_comment(raw_line).rstrip()
+            if not clean_line.strip() or clean_line.strip() in ("---", "..."):
+                continue
+            if clean_line[0] == "\t":
+                return "invalid"
+            indent = len(clean_line) - len(clean_line.lstrip(" "))
+            content = clean_line.strip()
+            if indent == 0:
+                m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+                current_section = m_top.group(1) if m_top else ""
+                node_child_indent = None
+                if m_top and m_top.group(1) in ("node.manageSameSitePodRoutes", "manageSameSitePodRoutes") and m_top.group(2):
+                    observed_values.append(_parse_scalar_bool_token(m_top.group(2)))
+                elif m_top and m_top.group(1) == "node" and m_top.group(2).startswith("{") and m_top.group(2).endswith("}"):
+                    try:
+                        inline_node = json.loads(m_top.group(2))
+                    except ValueError:
+                        return "invalid"
+                    if isinstance(inline_node, dict) and "manageSameSitePodRoutes" in inline_node:
+                        observed_values.append(_parse_scalar_bool_token(inline_node.get("manageSameSitePodRoutes")))
+                continue
+            if current_section == "node":
+                if node_child_indent is None:
+                    node_child_indent = indent
+                if indent == node_child_indent:
+                    m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+                    if m_child and m_child.group(1) == "manageSameSitePodRoutes":
+                        observed_values.append(_parse_scalar_bool_token(m_child.group(2)))
+
+    if not observed_values:
+        # Upstream Unbounded defaults node.manageSameSitePodRoutes to false when omitted.
+        return False
+    if "invalid" in observed_values or len(set(observed_values)) > 1:
+        return "invalid"
+    return observed_values[0]
+
+
 def _is_dedicated_flex_gateway_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, internal_gw_selectors=None):
     meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
     labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
@@ -1318,6 +1420,12 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     )
     unbounded_pods_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "pods", "-n", "unbounded-system", "-o", "json"]) or {}
+    )
+    unbounded_cfg_cm = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "configmap", "unbounded-net-config", "-n", "unbounded-system", "-o", "json"]
+        )
+        or {}
     )
     sites_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
@@ -1697,6 +1805,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         sites_summary.append({
             "name": s_name,
             "manageCniPlugin": s_spec.get("manageCniPlugin"),
+            "tunnelProtocol": str(s_spec.get("tunnelProtocol") or ""),
             "assignmentEnabled": bool(pca_list) and all(
                 isinstance(a, dict) and a.get("assignmentEnabled") is True for a in pca_list
             ),
@@ -1979,6 +2088,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "version": unbounded_ver,
             "controllerReady": unbounded_ctrl_ready,
             "nodeDaemonSetReady": unbounded_node_ds_ready,
+            "manageSameSitePodRoutes": _parse_unbounded_manage_same_site_pod_routes(unbounded_cfg_cm),
             "sites": sites_summary,
             "gatewayPools": gw_pools_summary,
             "siteGatewayPoolAssignments": assignments_summary,
@@ -1991,6 +2101,12 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "configMap": cilium_data,
             "ipamMode": str(cilium_data.get("ipam", "")).strip().lower(),
             "routingMode": str(cilium_data.get("routing-mode", "")).strip().lower(),
+            "ipv4NativeRoutingCIDR": str(
+                cilium_data.get("ipv4-native-routing-cidr")
+                or cilium_data.get("native-routing-cidr")
+                or ""
+            ).strip(),
+            "ipv4Masquerade": _parse_cm_bool_strict(cilium_data, "enable-ipv4-masquerade"),
             "tunnelProtocol": str(cilium_data.get("tunnel-protocol", "")).strip().lower(),
             "devices": str(cilium_data.get("devices", "")).strip(),
             "bpfLbSock": str(cilium_data.get("bpf-lb-sock", "")).strip().lower(),
@@ -2147,6 +2263,8 @@ def _merge_external_measurements(snapshot, measurements):
             snapshot["cilium"]["controllersFailing"] = meas_cilium["controllersFailing"]
         if isinstance(meas_cilium.get("bpfCoexistence"), dict):
             snapshot["cilium"]["bpfCoexistence"] = copy.deepcopy(meas_cilium["bpfCoexistence"])
+        if type(meas_cilium.get("ciliumVxlanPresent")) is bool:
+            snapshot["cilium"]["ciliumVxlanPresent"] = meas_cilium["ciliumVxlanPresent"]
 
 
 def _glob_can_match_prefix(glob_pat, prefix):
@@ -2703,6 +2821,11 @@ def check_unbounded_underlay(
         issues.append("unbounded-net-controller-not-ready")
     if unbounded.get("nodeDaemonSetReady") is not True:
         issues.append("unbounded-net-node-daemonset-not-ready")
+    same_site_routes = unbounded.get("manageSameSitePodRoutes")
+    if same_site_routes is not True:
+        issues.append(
+            f"unbounded-manage-same-site-pod-routes-must-be-true:{same_site_routes if same_site_routes is not None else 'missing'}"
+        )
 
     sites = unbounded.get("sites")
     gw_pools = unbounded.get("gatewayPools")
@@ -2722,6 +2845,8 @@ def check_unbounded_underlay(
             sites_by_name[s_name] = site
             if site.get("manageCniPlugin") is not False:
                 issues.append(f"site/{s_name}:manageCniPlugin-must-be-false")
+            if site.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"site/{s_name}:wireguard-tunnel-protocol-required")
             if site.get("assignmentEnabled") is not True:
                 issues.append(f"site/{s_name}:assignmentEnabled-must-be-true")
 
@@ -3112,8 +3237,44 @@ def check_unbounded_underlay(
     )
 
 
-def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_names=None, aks_nodes=None):
-    """Validate Cilium coexistence settings, underlay Path MTU, bootstrap tolerations, and BPF coexistence."""
+def _collect_expected_pod_cidr_nets(snapshot):
+    nets = []
+    seen = set()
+
+    def _add(raw_val):
+        net = parse_ipv4_cidr(raw_val)
+        if net is not None and net not in seen:
+            seen.add(net)
+            nets.append(net)
+
+    if not isinstance(snapshot, dict):
+        return nets
+    networks = snapshot.get("networks")
+    if isinstance(networks, dict):
+        for raw_c in (networks.get("podCIDRs") or []):
+            _add(raw_c)
+    aks = snapshot.get("aks")
+    if isinstance(aks, dict):
+        _add(aks.get("podCidr"))
+    unbounded = snapshot.get("unbounded")
+    if isinstance(unbounded, dict):
+        for s_item in (unbounded.get("sites") or []):
+            if isinstance(s_item, dict):
+                for raw_c in (s_item.get("podCidrs") or []):
+                    _add(raw_c)
+    nodes = snapshot.get("nodes")
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if isinstance(nd, dict):
+                    _add(nd.get("podCIDR"))
+    return nets
+
+
+def check_cilium_coexistence(
+    cilium, path_mtu, *, host_checks=None, live_flex_names=None, aks_nodes=None, pod_cidr_nets=None
+):
+    """Validate Cilium native-routing coexistence settings, underlay Path MTU, bootstrap tolerations, and BPF coexistence."""
     if not isinstance(cilium, dict):
         return _check_entry("cilium-coexistence", "blocked", "missing-cilium-observation")
 
@@ -3136,18 +3297,41 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
     ).strip().lower()
     if not routing_mode:
         unknown_settings.append("routingMode")
-    elif routing_mode != "tunnel":
-        issues.append(f"cilium-routing-mode-must-be-tunnel:{routing_mode}")
+    elif routing_mode != "native":
+        issues.append(f"cilium-routing-mode-must-be-native:{routing_mode}")
 
-    tunnel_proto = str(
-        cilium.get("tunnelProtocol")
-        if cilium.get("tunnelProtocol") is not None
-        else (cm.get("tunnel-protocol", "") if cm is not None else "")
-    ).strip().lower()
-    if not tunnel_proto:
-        unknown_settings.append("tunnelProtocol")
-    elif tunnel_proto != "vxlan":
-        issues.append(f"cilium-tunnel-protocol-must-be-vxlan:{tunnel_proto}")
+    native_cidr_raw = str(
+        cilium.get("ipv4NativeRoutingCIDR")
+        if cilium.get("ipv4NativeRoutingCIDR") is not None
+        else (
+            (cm.get("ipv4-native-routing-cidr") or cm.get("native-routing-cidr") or "")
+            if cm is not None
+            else ""
+        )
+    ).strip()
+    native_cidr_net = parse_ipv4_cidr(native_cidr_raw) if native_cidr_raw else None
+    if not native_cidr_raw:
+        issues.append("cilium-ipv4-native-routing-cidr-missing")
+    elif native_cidr_net is None:
+        issues.append(f"cilium-ipv4-native-routing-cidr-invalid:{native_cidr_raw}")
+    elif pod_cidr_nets:
+        for expected_pod_net in pod_cidr_nets:
+            if isinstance(expected_pod_net, ipaddress.IPv4Network) and not expected_pod_net.subnet_of(native_cidr_net):
+                issues.append(
+                    f"cilium-ipv4-native-routing-cidr-does-not-cover-pod-cidr:{native_cidr_raw}!covers:{expected_pod_net}"
+                )
+
+    ipv4_masq_val = (
+        _parse_cm_bool_strict(cm, "enable-ipv4-masquerade")
+        if cm is not None and cilium.get("ipv4Masquerade") is None
+        else cilium.get("ipv4Masquerade")
+    )
+    if ipv4_masq_val == "invalid":
+        issues.append("cilium-ipv4-masquerade-invalid")
+    elif ipv4_masq_val is True:
+        issues.append("cilium-ipv4-masquerade-must-be-false")
+    elif ipv4_masq_val is not False:
+        unknown_settings.append("ipv4Masquerade")
 
     dev_ok, dev_tokens, dev_err = validate_cilium_devices(
         cilium.get("devices") if cilium.get("devices") is not None else (cm.get("devices") if cm is not None else None)
@@ -3230,8 +3414,12 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
     pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
     min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
     configured_mtu = cilium.get("mtu")
-    if configured_mtu != pinned_mtu:
-        issues.append(f"cilium-mtu-must-be-{pinned_mtu}:{configured_mtu}")
+    if type(configured_mtu) is not int or configured_mtu < 1280:
+        issues.append(f"cilium-mtu-invalid-or-below-1280:{configured_mtu}")
+    elif configured_mtu > pinned_mtu:
+        issues.append(f"cilium-mtu-exceeds-{pinned_mtu}:{configured_mtu}")
+    elif type(path_mtu) is int and configured_mtu > path_mtu:
+        issues.append(f"cilium-mtu-exceeds-measured-path-mtu:{configured_mtu}>{path_mtu}")
     if path_mtu is not None and (type(path_mtu) is not int or path_mtu < min_path_mtu or path_mtu > 9000):
         issues.append(f"underlay-path-mtu-below-{min_path_mtu}-or-missing:{path_mtu}")
 
@@ -3323,6 +3511,11 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
     bpf_failures = []
     missing_bpf_nodes = []
 
+    if cilium.get("ciliumVxlanPresent") is True:
+        bpf_failures.append("summary:unexpected-cilium-vxlan-interface")
+    elif "ciliumVxlanPresent" in cilium and cilium.get("ciliumVxlanPresent") is not None and type(cilium.get("ciliumVxlanPresent")) is not bool:
+        bpf_failures.append("summary:invalid-bpf-coexistence-record")
+
     if coexistence_summary is not None:
         if (
             coexistence_summary.get("unboundedEncapIntact") is False
@@ -3331,6 +3524,14 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
             bpf_failures.append("summary:bpf-displacement-on-unbounded0")
         if coexistence_summary.get("nodeDotOneReservedHost") is False:
             bpf_failures.append("summary:node-dot-one-not-reserved-host")
+        if coexistence_summary.get("ciliumVxlanPresent") is True:
+            bpf_failures.append("summary:unexpected-cilium-vxlan-interface")
+        elif (
+            "ciliumVxlanPresent" in coexistence_summary
+            and coexistence_summary.get("ciliumVxlanPresent") is not None
+            and type(coexistence_summary.get("ciliumVxlanPresent")) is not bool
+        ):
+            bpf_failures.append("summary:invalid-bpf-coexistence-record")
         summary_nodes = coexistence_summary.get("nodes")
         if isinstance(summary_nodes, dict):
             for s_node, s_rec in sorted(summary_nodes.items()):
@@ -3341,6 +3542,14 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
                     bpf_failures.append(f"{s_node}:bpf-displacement-on-unbounded0")
                 if s_rec.get("nodeDotOneReservedHost") is False:
                     bpf_failures.append(f"{s_node}:node-dot-one-not-reserved-host")
+                if (
+                    s_rec.get("ciliumVxlanPresent") is True
+                    or "cilium_vxlan" in (s_rec.get("interfaces") or [])
+                    or "cilium_vxlan" in (s_rec.get("tunnelInterfaces") or [])
+                ):
+                    bpf_failures.append(f"{s_node}:unexpected-cilium-vxlan-interface")
+                elif "ciliumVxlanPresent" in s_rec and type(s_rec.get("ciliumVxlanPresent")) is not bool:
+                    bpf_failures.append(f"{s_node}:invalid-bpf-coexistence-record")
 
     if not expected_nodes:
         if bpf_failures:
@@ -3364,6 +3573,14 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
                     bpf_failures.append(f"{h_node}:bpf-displacement-on-unbounded0")
                 if h.get("nodeDotOneReservedHost") is False:
                     bpf_failures.append(f"{h_node}:node-dot-one-not-reserved-host")
+                if (
+                    h.get("ciliumVxlanPresent") is True
+                    or "cilium_vxlan" in (h.get("interfaces") or [])
+                    or "cilium_vxlan" in (h.get("tunnelInterfaces") or [])
+                ):
+                    bpf_failures.append(f"{h_node}:unexpected-cilium-vxlan-interface")
+                elif "ciliumVxlanPresent" in h and type(h.get("ciliumVxlanPresent")) is not bool:
+                    bpf_failures.append(f"{h_node}:invalid-bpf-coexistence-record")
     summary_nodes_map = (
         coexistence_summary.get("nodes")
         if isinstance(coexistence_summary, dict) and isinstance(coexistence_summary.get("nodes"), dict)
@@ -3377,7 +3594,12 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
         h_rec = h_list[-1] if h_list else None
         s_rec = summary_nodes_map.get(n_name) if isinstance(summary_nodes_map.get(n_name), dict) else None
         if h_rec is not None and s_rec is not None:
-            for fld in ("unboundedEncapIntact", "ciliumAttachedToTunnelDevices", "nodeDotOneReservedHost"):
+            for fld in (
+                "unboundedEncapIntact",
+                "ciliumAttachedToTunnelDevices",
+                "nodeDotOneReservedHost",
+                "ciliumVxlanPresent",
+            ):
                 if fld in h_rec and fld in s_rec and h_rec[fld] != s_rec[fld]:
                     bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-observation:{fld}")
         obs = h_rec if isinstance(h_rec, dict) else s_rec
@@ -3387,13 +3609,21 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
         encap = obs.get("unboundedEncapIntact")
         tunnel_attached = obs.get("ciliumAttachedToTunnelDevices")
         dot_one = obs.get("nodeDotOneReservedHost")
-        if type(encap) is not bool or type(tunnel_attached) is not bool or type(dot_one) is not bool:
+        vxlan_present = obs.get("ciliumVxlanPresent")
+        if (
+            type(encap) is not bool
+            or type(tunnel_attached) is not bool
+            or type(dot_one) is not bool
+            or type(vxlan_present) is not bool
+        ):
             missing_bpf_nodes.append(n_name)
             continue
         if encap is not True or tunnel_attached is True:
             bpf_failures.append(f"{n_name}:bpf-displacement-on-unbounded0")
         if dot_one is not True:
             bpf_failures.append(f"{n_name}:node-dot-one-not-reserved-host")
+        if vxlan_present is True:
+            bpf_failures.append(f"{n_name}:unexpected-cilium-vxlan-interface")
         if coexistence_summary is not None:
             if "unboundedEncapIntact" in coexistence_summary and coexistence_summary["unboundedEncapIntact"] != encap:
                 bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:unboundedEncapIntact")
@@ -3404,6 +3634,10 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
                 bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumAttachedToTunnelDevices")
             if "nodeDotOneReservedHost" in coexistence_summary and coexistence_summary["nodeDotOneReservedHost"] != dot_one:
                 bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:nodeDotOneReservedHost")
+            if "ciliumVxlanPresent" in coexistence_summary and coexistence_summary["ciliumVxlanPresent"] != vxlan_present:
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
+        if "ciliumVxlanPresent" in cilium and cilium.get("ciliumVxlanPresent") is not None and cilium["ciliumVxlanPresent"] != vxlan_present:
+            bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
 
     if bpf_failures:
         return _check_entry("cilium-coexistence", "failed", ";".join(sorted(set(bpf_failures))))
@@ -3422,7 +3656,7 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
         {
             "devices": dev_tokens,
             "routingMode": routing_mode,
-            "tunnelProtocol": tunnel_proto,
+            "ipv4NativeRoutingCIDR": native_cidr_raw,
             "mtu": configured_mtu,
             "measuredPathMTU": path_mtu,
         },
@@ -3631,14 +3865,16 @@ def evaluate_probe_environment(target, snapshot):
     )
     checks.append(unbounded_check)
 
-    # 6. Cilium coexistence (ipam=kubernetes, routing-mode=tunnel, tunnel-protocol=vxlan, devices, KPR=false, socketLB=false, MTU=1350, operator tolerations/selector, unbounded0 BPF & .1 reserved:host)
+    # 6. Cilium coexistence (ipam=kubernetes, routing-mode=native, ipv4-native-routing-cidr, enable-ipv4-masquerade=false, devices, KPR=false, socketLB=false, MTU<=1420, operator tolerations/selector, unbounded0 BPF, .1 reserved:host, zero cilium_vxlan)
     host_checks = snapshot.get("flexHostReadiness")
+    expected_pod_cidr_nets = _collect_expected_pod_cidr_nets(snapshot)
     cilium_check = check_cilium_coexistence(
         cilium,
         snapshot.get("measuredPathMTU"),
         host_checks=host_checks,
         live_flex_names=expected_bpf_nodes,
         aks_nodes=aks_nodes,
+        pod_cidr_nets=expected_pod_cidr_nets,
     )
     checks.append(cilium_check)
 
@@ -3905,7 +4141,7 @@ def evaluate_probe_environment(target, snapshot):
         "status": overall,
         "qualifiesExecution": False,
         "readOnly": True,
-        "networkArchitecture": "unbounded-cilium-vxlan" if supported_in_v1 else None,
+        "networkArchitecture": "unbounded-cilium-native" if supported_in_v1 else None,
         "recommendedCiliumMTU": PINNED_VERSION_MATRIX["ciliumMTU"] if supported_in_v1 else None,
         "supportedInV1": bool(supported_in_v1),
         "checks": checks,
@@ -8242,6 +8478,13 @@ def evaluate_verify_governance(
             live_unbounded_pods_doc = (
                 runner.kubectl_get_absent_ok(target, ["get", "pods", "-n", "unbounded-system", "-o", "json"]) or {}
             )
+            live_unbounded_cfg_cm = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "configmap", "unbounded-net-config", "-n", "unbounded-system", "-o", "json"]
+                )
+                or {}
+            )
+            live_manage_same_site = _parse_unbounded_manage_same_site_pod_routes(live_unbounded_cfg_cm)
             live_unbounded_pods = [
                 p for p in live_unbounded_pods_doc.get("items", []) if isinstance(p, dict)
             ]
@@ -8340,6 +8583,21 @@ def evaluate_verify_governance(
                 and ready_cluster_nodes_live.issubset(ready_unb_node_hosts_live)
             )
             dev_ok_live, _, dev_err_live = validate_cilium_devices(live_cm_data.get("devices", ""))
+            live_native_cidr_raw = str(
+                live_cm_data.get("ipv4-native-routing-cidr")
+                or live_cm_data.get("native-routing-cidr")
+                or ""
+            ).strip()
+            live_native_cidr_net = parse_ipv4_cidr(live_native_cidr_raw) if live_native_cidr_raw else None
+            live_node_pod_nets = [
+                p_net
+                for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else [])
+                if isinstance(nd, dict)
+                and isinstance(nd.get("spec"), dict)
+                and (p_net := parse_ipv4_cidr(nd["spec"].get("podCIDR", ""))) is not None
+            ]
+            live_mtu_raw = str(live_cm_data.get("mtu", "")).strip()
+            live_mtu_val = int(live_mtu_raw) if live_mtu_raw.isdigit() else None
             coexistence_gate_err = ""
             if not unbounded_ctrl_live_ready:
                 coexistence_gate_err = "unbounded-net-controller-not-ready"
@@ -8347,12 +8605,18 @@ def evaluate_verify_governance(
                 coexistence_gate_err = "unbounded-net-node-daemonset-missing"
             elif not unbounded_node_live_ready:
                 coexistence_gate_err = "unbounded-net-node-not-ready-on-all-nodes"
+            elif live_manage_same_site is not True:
+                coexistence_gate_err = "unbounded-manage-same-site-pod-routes-must-be-true"
             elif str(live_cm_data.get("ipam", "")).strip().lower() != "kubernetes":
                 coexistence_gate_err = "cilium-ipam-mode-must-be-kubernetes"
-            elif str(live_cm_data.get("routing-mode", "")).strip().lower() != "tunnel":
-                coexistence_gate_err = "cilium-routing-mode-must-be-tunnel"
-            elif str(live_cm_data.get("tunnel-protocol", "")).strip().lower() != "vxlan":
-                coexistence_gate_err = "cilium-tunnel-protocol-must-be-vxlan"
+            elif str(live_cm_data.get("routing-mode", "")).strip().lower() != "native":
+                coexistence_gate_err = "cilium-routing-mode-must-be-native"
+            elif live_native_cidr_net is None or any(
+                not p_net.subnet_of(live_native_cidr_net) for p_net in live_node_pod_nets
+            ):
+                coexistence_gate_err = "cilium-ipv4-native-routing-cidr-invalid-or-missing"
+            elif str(live_cm_data.get("enable-ipv4-masquerade", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-ipv4-masquerade-must-be-false"
             elif not dev_ok_live:
                 coexistence_gate_err = dev_err_live
             elif str(live_cm_data.get("kube-proxy-replacement", "")).strip().lower() != "false":
@@ -8370,6 +8634,8 @@ def evaluate_verify_governance(
                 coexistence_gate_err = "cilium-bpf-host-legacy-routing-must-be-true"
             elif str(live_cm_data.get("auto-direct-node-routes", "")).strip().lower() != "false":
                 coexistence_gate_err = "cilium-auto-direct-node-routes-must-be-false"
+            elif live_mtu_val is None or live_mtu_val < 1280 or live_mtu_val > PINNED_VERSION_MATRIX["ciliumMTU"]:
+                coexistence_gate_err = "cilium-mtu-exceeds-1420-or-invalid"
             if not preflight_ok:
                 preflight_gate_reason = "delegated-preflight-failed"
             elif rc_handler_live != runtime_handler or not valid_uid(rc_uid):
@@ -10889,8 +11155,13 @@ def evaluate_status(target, snapshot):
         and type(measured_mtu) is int
         and min_path_mtu <= measured_mtu <= 9000
     )
-    if configured_mtu != pinned_mtu:
-        add_finding("wireguardAndMTU", "drift", "cilium-mtu-drifted-from-pinned-1350", {
+    if type(configured_mtu) is not int or configured_mtu < 1280 or configured_mtu > pinned_mtu:
+        add_finding("wireguardAndMTU", "error", "cilium-mtu-exceeds-1420-or-invalid", {
+            "configuredCiliumMTU": configured_mtu,
+            "pinnedCiliumMTU": pinned_mtu,
+        })
+    elif configured_mtu != pinned_mtu:
+        add_finding("wireguardAndMTU", "drift", "cilium-mtu-drifted-from-pinned-1420", {
             "configuredCiliumMTU": configured_mtu,
             "pinnedCiliumMTU": pinned_mtu,
         })
@@ -10925,6 +11196,7 @@ def evaluate_status(target, snapshot):
         host_checks=host_readiness,
         live_flex_names=expected_bpf_status_nodes,
         aks_nodes=aks_nodes,
+        pod_cidr_nets=_collect_expected_pod_cidr_nets(snapshot),
     )
     dev_ok, dev_tokens, _ = validate_cilium_devices(cilium.get("devices"))
     if cilium_check["status"] != "passed":
