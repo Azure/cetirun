@@ -714,8 +714,11 @@ func assessSandboxPrerequisites(ctx context.Context, reader client.Reader, objec
 		!runtimeClass.DeletionTimestamp.IsZero() {
 		return configurationCondition(metav1.ConditionFalse, "ReferenceChanged", "RuntimeClass no longer matches the approved prerequisite."), snapshot.ObservedAt, nil
 	}
-	if spec.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, spec.Storage.Home.StorageClassName) {
-		return configurationCondition(metav1.ConditionFalse, "UnapprovedStorage", "The home StorageClass is not allowed for the selected Sandbox pool."), snapshot.ObservedAt, nil
+	if !lookup.AllowsHomeStorageClass(spec.Storage.Home.StorageClassName) {
+		if spec.Pool != "" {
+			return configurationCondition(metav1.ConditionFalse, "UnapprovedStorage", "The home StorageClass is not allowed for the selected Sandbox pool."), snapshot.ObservedAt, nil
+		}
+		return configurationCondition(metav1.ConditionFalse, "UnapprovedStorage", "The home StorageClass is not allowed for the selected Sandbox runtime."), snapshot.ObservedAt, nil
 	}
 	expectedStorage, exists := snapshot.StorageClasses[spec.Storage.Home.StorageClassName]
 	if !exists || expectedStorage.UID == "" || expectedStorage.Provisioner == "" {

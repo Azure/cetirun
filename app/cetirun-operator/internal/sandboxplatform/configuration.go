@@ -65,6 +65,14 @@ type Target struct {
 
 // Registry returns the shared (type, pool) lookup view of this snapshot.
 func (s Snapshot) Registry() sandbox.Registry {
+	var types map[api.SandboxType]sandbox.Registration
+	if len(s.Registrations) != 0 {
+		types = make(map[api.SandboxType]sandbox.Registration, len(s.Registrations))
+		for kind, reg := range s.Registrations {
+			reg.AllowedHomeStorageClasses = slices.Clone(reg.AllowedHomeStorageClasses)
+			types[kind] = reg
+		}
+	}
 	var pools map[string]sandbox.PoolRegistration
 	if len(s.Pools) != 0 {
 		pools = make(map[string]sandbox.PoolRegistration, len(s.Pools))
@@ -77,7 +85,7 @@ func (s Snapshot) Registry() sandbox.Registry {
 			}
 		}
 	}
-	return sandbox.Registry{Types: s.Registrations, Pools: pools}
+	return sandbox.Registry{Types: types, Pools: pools}
 }
 
 // Lookup resolves a (SandboxType, pool) pair to both its registration and its

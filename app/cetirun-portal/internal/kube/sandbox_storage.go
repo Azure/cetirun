@@ -51,7 +51,15 @@ func FilterSandboxStorageOptions(options sandboxcatalog.Options, sandboxType api
 		modes := slices.Clone(options.HomeAccessModes[sandboxType])
 		if len(modes) > 0 {
 			target.Registered = true
-			target.StorageClasses = slices.Clone(options.StorageClasses)
+			if allowed, restricted := options.AllowedHomeStorageClasses[sandboxType]; restricted {
+				for _, sc := range options.StorageClasses {
+					if slices.Contains(allowed, sc.Name) {
+						target.StorageClasses = append(target.StorageClasses, sc)
+					}
+				}
+			} else {
+				target.StorageClasses = slices.Clone(options.StorageClasses)
+			}
 			target.HomeAccessModes = modes
 		}
 	} else {
@@ -74,13 +82,22 @@ func FilterSandboxStorageOptions(options sandboxcatalog.Options, sandboxType api
 		}
 	}
 	filteredModes := map[api.SandboxType][]corev1.PersistentVolumeAccessMode{}
+	var filteredAllowed map[api.SandboxType][]string
 	if target.Registered {
 		filteredModes[sandboxType] = slices.Clone(target.HomeAccessModes)
+		if pool == "" {
+			if allowed, restricted := options.AllowedHomeStorageClasses[sandboxType]; restricted {
+				copied := make([]string, len(allowed))
+				copy(copied, allowed)
+				filteredAllowed = map[api.SandboxType][]string{sandboxType: copied}
+			}
+		}
 	}
 	filtered := sandboxcatalog.Options{
-		StorageClasses:  slices.Clone(target.StorageClasses),
-		HomeAccessModes: filteredModes,
-		Pools:           cloneCatalogPools(options.Pools),
+		StorageClasses:            slices.Clone(target.StorageClasses),
+		HomeAccessModes:           filteredModes,
+		AllowedHomeStorageClasses: filteredAllowed,
+		Pools:                     cloneCatalogPools(options.Pools),
 	}
 	return filtered, target
 }

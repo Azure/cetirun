@@ -97,7 +97,7 @@ func TeamCompatibilityReportRegistry(team *api.Team, resources Resources, regist
 				message, _ := api.CompatibilityIssueMessage("pool_team_not_allowed")
 				status.Issues = append(status.Issues, compatibilityIssue("pool_team_not_allowed", "spec.sandboxRefs", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))
 			}
-			if normalized.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, normalized.Storage.Home.StorageClassName) {
+			if !lookup.AllowsHomeStorageClass(normalized.Storage.Home.StorageClassName) {
 				status.State, status.Reason = api.CompatibilityIncompatible, "HomeStorageClassUnsupported"
 				message, _ := api.CompatibilityIssueMessage("home_storage_class_unsupported")
 				status.Issues = append(status.Issues, compatibilityIssue("home_storage_class_unsupported", "spec.storage.home.storageClassName", message, &report.Team, referencePointer(report.Policy), referencePointer(status.Sandbox)))

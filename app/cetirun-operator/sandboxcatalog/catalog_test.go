@@ -69,4 +69,25 @@ func TestReaderStorageOptionsNamedPools(t *testing.T) {
 		len(options.Pools[0].AllowedHomeStorageClasses) != 1 || options.Pools[0].AllowedHomeStorageClasses[0] != "nfs-a" {
 		t.Fatalf("unexpected pool catalog options: %+v", options.Pools)
 	}
+	if len(options.AllowedHomeStorageClasses) != 0 {
+		t.Fatalf("unexpected default allowlist when omitted: %+v", options.AllowedHomeStorageClasses)
+	}
+
+	// Verify default registration allowedHomeStorageClasses projects into JSON (including empty fail-closed slice).
+	kataRaw := `{"version":"v2","registrations":{"kata":{"Capabilities":{"runtimeClassName":"kata-vm","revision":"rev","hostResourceLimits":true,"readOnlyRootFilesystem":true,"homeAccessModes":["ReadWriteOncePod"],"ipFamilies":["IPv4"],"protocols":["TCP","UDP"],"guestExternalNetwork":true,"denyPrecedence":true,"nodeTraffic":true,"dnsIPRestrictions":true,"authenticatedIngress":true,"disabledIngress":true,"enforcementObservation":true,"restrictiveFailure":true},"Available":true,"allowedHomeStorageClasses":["missing-disk"]}},"platforms":{"kata":{"adapter":{"name":"azure-cni-overlay-cilium","revision":"v1","qualified":true,"available":true},"topology":{"revision":"t","managedPeersComplete":true,"podCIDRs":["10.244.0.0/16"],"serviceCIDRs":["10.96.0.0/16"],"nodeCIDRs":["10.240.0.0/16"],"managementCIDRs":["10.1.0.0/24"],"metadataCIDRs":["169.254.169.254/32"],"dnsResolverIPs":["10.96.0.10"],"dns":[{"name":"dns","namespace":"kube-system","uid":"d","ips":["10.96.0.10"]}],"gateway":[{"peer":{"name":"gw","namespace":"ns","uid":"g","ips":["10.96.1.10"]},"ports":[{"port":4000,"protocol":"TCP"}]}],"ingress":[{"peer":{"name":"ing","namespace":"ns","uid":"i","ips":["10.96.1.20"]},"ports":[{"port":8080,"protocol":"TCP"}]}]}}},"runtimeClasses":{"kata-vm":{"UID":"rc-kata","Handler":"kata"}},"storageClasses":{"missing-disk":{"UID":"sc-miss","Provisioner":"disk.csi.azure.com"},"nfs-a":{"UID":"sc-uid","Provisioner":"nfs.csi.k8s.io"}}}`
+	kataCM := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "platform-system", Name: "sandbox-platform", UID: "configuration-uid-2", ResourceVersion: "1",
+	}, Data: map[string]string{sandboxplatform.ConfigurationKey: kataRaw}}
+	kataReader := Reader{APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(kataCM, storageClass).Build(), Namespace: "platform-system", Name: "sandbox-platform"}
+	kataOpts, err := kataReader.StorageOptions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(kataOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"storageClasses":[{"name":"nfs-a","provisioner":"nfs.csi.k8s.io","allowVolumeExpansion":false}],"homeAccessModes":{"kata":["ReadWriteOncePod"]},"allowedHomeStorageClasses":{"kata":[]}}` {
+		t.Fatalf("kata fail-closed catalog JSON = %s", encoded)
+	}
 }

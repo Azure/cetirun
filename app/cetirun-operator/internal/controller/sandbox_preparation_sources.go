@@ -116,11 +116,12 @@ func (r *AgentReconciler) sandboxPreparationInput(ctx context.Context, attempt *
 	if storage.UID != storageClass.UID || storage.Provisioner != storageClass.Provisioner || !storageClass.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("Sandbox StorageClass approval changed")
 	}
-	if attempt.resolution.Sandbox.Pool != "" {
-		lookup, _, _ := attempt.configuration.Lookup(attempt.resolution.Sandbox.Type, attempt.resolution.Sandbox.Pool)
-		if !slices.Contains(lookup.AllowedHomeStorageClasses, storageClass.Name) {
+	lookup, _, _ := attempt.configuration.Lookup(attempt.resolution.Sandbox.Type, attempt.resolution.Sandbox.Pool)
+	if !lookup.AllowsHomeStorageClass(storageClass.Name) {
+		if attempt.resolution.Sandbox.Pool != "" {
 			return fmt.Errorf("Sandbox StorageClass is not allowed for the selected pool")
 		}
+		return fmt.Errorf("Sandbox StorageClass is not allowed for the selected runtime")
 	}
 	attempt.input = sandboxworkload.Input{
 		Reconciled: attempt.reconciled, Suspended: attempt.reconciled && agent.Spec.Suspended,

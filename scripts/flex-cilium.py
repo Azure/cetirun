@@ -7782,13 +7782,25 @@ def _validate_registration_and_platform(
     runtime_classes,
     role_names,
     *,
+    allow_registration_storage_allowlist=False,
+    storage_classes=None,
     require_unavailable=False,
     reject_fabricated_pins=False,
 ):
     if sandbox_type not in ("kata", "gvisor", "container"):
         raise FlexCiliumError("unsupported-sandbox-type")
-    if not isinstance(registration, dict) or set(registration) != {"Capabilities", "Available"}:
+    allowed_reg_keys = {"Capabilities", "Available"}
+    if allow_registration_storage_allowlist:
+        allowed_reg_keys = {"Capabilities", "Available", "allowedHomeStorageClasses"}
+    if not isinstance(registration, dict) or not {"Capabilities", "Available"}.issubset(registration) or not set(registration).issubset(allowed_reg_keys):
         raise FlexCiliumError("registration-requires-exact-Capabilities-and-Available")
+    if "allowedHomeStorageClasses" in registration:
+        reg_scs = registration["allowedHomeStorageClasses"]
+        if not isinstance(reg_scs, list) or len(reg_scs) == 0 or len(set(reg_scs)) != len(reg_scs):
+            raise FlexCiliumError("registration-allowedHomeStorageClasses-must-be-unique-nonempty")
+        for sc_name in reg_scs:
+            if not isinstance(sc_name, str) or not valid_dns_subdomain(sc_name) or not storage_classes or sc_name not in storage_classes:
+                raise FlexCiliumError("registration-storage-class-not-pinned")
     if type(registration["Available"]) is not bool:
         raise FlexCiliumError("registration-available-must-be-bool")
     if require_unavailable and registration["Available"] is not False:
@@ -8015,6 +8027,8 @@ def validate_platform_v2_document(
             platforms[kind],
             runtime_classes,
             role_names,
+            allow_registration_storage_allowlist=True,
+            storage_classes=storage_classes,
             require_unavailable=require_unavailable,
             reject_fabricated_pins=reject_fabricated_pins,
         )
@@ -8076,6 +8090,10 @@ def collect_pin_targets(topology_input):
                 rc = reg["Capabilities"].get("runtimeClassName")
                 if isinstance(rc, str) and rc:
                     rc_names.add(rc)
+            if isinstance(reg, dict) and isinstance(reg.get("allowedHomeStorageClasses"), list):
+                for sc in reg["allowedHomeStorageClasses"]:
+                    if isinstance(sc, str) and sc:
+                        sc_names.add(sc)
     raw_pools = topology_input.get("pools", {})
     if isinstance(raw_pools, dict):
         for spec in raw_pools.values():
@@ -8456,6 +8474,10 @@ def generate_registration_draft(
                 referenced_rcs.add(rc)
                 if reg_kind == "kata":
                     base_kata_rc = rc
+        if isinstance(reg, dict) and isinstance(reg.get("allowedHomeStorageClasses"), list):
+            for sc_name in reg["allowedHomeStorageClasses"]:
+                if isinstance(sc_name, str) and sc_name:
+                    referenced_scs.add(sc_name)
 
     if (
         False in report_kata_flags

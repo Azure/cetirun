@@ -788,6 +788,26 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 	badMode.Spec.Storage.Home.AccessMode = corev1.ReadWriteOnce
 	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, badMode, nil, "administrator")), false, "not supported by pool")
 
+	// Default runtime allowedHomeStorageClasses restricts unpooled Sandboxes to their configured classes.
+	kataReg := doc.Registrations[api.SandboxKata]
+	kataReg.AllowedHomeStorageClasses = []string{"test-home"}
+	doc.Registrations[api.SandboxKata] = kataReg
+	rawScoped, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[sandboxplatform.ConfigurationKey] = string(rawScoped)
+	if err := f.client.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	kataFlexSC := f.box.DeepCopy()
+	kataFlexSC.Name, kataFlexSC.UID, kataFlexSC.ResourceVersion = "kata-with-flex-sc", "kata-flex-uid", ""
+	kataFlexSC.Spec.Storage.Home.StorageClassName = "nfs-site-a"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, kataFlexSC, nil, "administrator")), false, `not allowed for runtime "kata"`)
+	kataAllowedSC := kataFlexSC.DeepCopy()
+	kataAllowedSC.Spec.Storage.Home.StorageClassName = "test-home"
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, kataAllowedSC, nil, "administrator")), true, "")
+
 	if err := f.client.Create(context.Background(), flexBox); err != nil {
 		t.Fatal(err)
 	}

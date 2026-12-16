@@ -282,8 +282,16 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 	// A fixed order reports the same failure on every attempt.
 	for _, kind := range slices.Sorted(maps.Keys(document.Registrations)) {
 		registration := document.Registrations[kind]
+		if document.Version == "v1" && registration.AllowedHomeStorageClasses != nil {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "default registration allowedHomeStorageClasses requires platform version v2")
+		}
 		if err := validateSandboxPlatformRegistration(kind, registration, document.RuntimeClasses); err != nil {
 			return err
+		}
+		if registration.AllowedHomeStorageClasses != nil {
+			if err := validateAllowedHomeStorageClasses(registration.AllowedHomeStorageClasses, document.StorageClasses, "registration"); err != nil {
+				return err
+			}
 		}
 		platform, exists := document.Platforms[kind]
 		if !exists {
@@ -303,27 +311,17 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool names must be valid DNS labels")
 		}
 		pool := document.Pools[poolName]
+		if pool.Registration.AllowedHomeStorageClasses != nil {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool registrations must use pool allowedHomeStorageClasses")
+		}
 		if err := validateSandboxPlatformRegistration(pool.Type, pool.Registration, document.RuntimeClasses); err != nil {
 			return err
 		}
 		if err := validateSandboxPlatformRuntime(pool.Platform, pool.Registration.Capabilities, roleNames); err != nil {
 			return err
 		}
-		if len(pool.AllowedHomeStorageClasses) == 0 {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require at least one approved HOME StorageClass")
-		}
-		seenStorage := make(map[string]struct{}, len(pool.AllowedHomeStorageClasses))
-		for _, storageClass := range pool.AllowedHomeStorageClasses {
-			if len(validation.IsDNS1123Subdomain(storageClass)) != 0 {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must be valid DNS subdomains")
-			}
-			if _, duplicate := seenStorage[storageClass]; duplicate {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must not repeat")
-			}
-			if _, approved := document.StorageClasses[storageClass]; !approved {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClasses must be pinned in storageClasses")
-			}
-			seenStorage[storageClass] = struct{}{}
+		if err := validateAllowedHomeStorageClasses(pool.AllowedHomeStorageClasses, document.StorageClasses, "pool"); err != nil {
+			return err
 		}
 		seenTeams := make(map[string]struct{}, len(pool.AllowedTeams))
 		for _, teamName := range pool.AllowedTeams {
@@ -338,6 +336,29 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 	}
 	if len(document.RuntimeClasses)+len(document.StorageClasses)+len(roleNames)+1 > maxSandboxPlatformObjects {
 		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform object inventory exceeds 128 objects")
+	}
+	return nil
+}
+
+func validateAllowedHomeStorageClasses(classes []string, approved map[string]StoragePrerequisite, target string) error {
+	if len(classes) == 0 {
+		if target == "pool" {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require at least one approved HOME StorageClass")
+		}
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration allowedHomeStorageClasses requires at least one approved HOME StorageClass")
+	}
+	seenStorage := make(map[string]struct{}, len(classes))
+	for _, storageClass := range classes {
+		if len(validation.IsDNS1123Subdomain(storageClass)) != 0 {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClass names must be valid DNS subdomains")
+		}
+		if _, duplicate := seenStorage[storageClass]; duplicate {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClass names must not repeat")
+		}
+		if _, ok := approved[storageClass]; !ok {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClasses must be pinned in storageClasses")
+		}
+		seenStorage[storageClass] = struct{}{}
 	}
 	return nil
 }

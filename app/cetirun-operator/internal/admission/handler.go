@@ -178,12 +178,12 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 		if len(errs) != 0 {
 			return admission.Denied(errs.ToAggregate().Error())
 		}
-		if normalized.Pool != "" {
+		if normalized.Pool != "" || h.platformSource != nil || len(h.registrations) > 0 {
 			registry, err := h.platformRegistry(ctx)
 			if err != nil {
 				return dependencyError(ctx, err)
 			}
-			if errs := sandbox.ValidateSandboxPool(normalized, registry); len(errs) != 0 {
+			if errs := sandbox.ValidateSandboxTarget(normalized, registry); len(errs) != 0 {
 				return admission.Denied(errs.ToAggregate().Error())
 			}
 		}

@@ -505,3 +505,83 @@ func TestAdminSandboxRejectsCrossPoolStorageClassAndAccessMode(t *testing.T) {
 		t.Fatalf("stale omitted-pool update returned %d %+v, want 409 configuration_changed", w.Code, staleResp)
 	}
 }
+
+func TestAdminSandboxStorageOptionsDefaultRegistrationAllowlist(t *testing.T) {
+	cm, objects, cfg := multiPoolStorageFixture()
+	cm.Data["platform.json"] = strings.Replace(
+		cm.Data["platform.json"],
+		`"Available": true`,
+		`"Available": true, "allowedHomeStorageClasses": ["aks-premium"]`,
+		1,
+	)
+	h := &AdminSandboxHandler{Kube: kube.NewClient(newFakeClient(objects...)), Config: cfg}
+
+	// ?type=kata returns only aks-premium, excluding pool-scoped Flex NFS classes.
+	w := httptest.NewRecorder()
+	h.GetStorageOptions(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/sandbox-storage-options?type=kata", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var dto sandboxStorageOptionsDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.StorageClasses) != 1 || dto.StorageClasses[0].Name != "aks-premium" || dto.DefaultStorageClassName != "aks-premium" {
+		t.Fatalf("kata options = %+v, want only aks-premium", dto)
+	}
+
+	// Unfiltered response exposes allowedHomeStorageClasses so the UI filters client-side too.
+	wAll := httptest.NewRecorder()
+	h.GetStorageOptions(wAll, httptest.NewRequest(http.MethodGet, "/api/v1/admin/sandbox-storage-options", nil))
+	var allDTO sandboxStorageOptionsDTO
+	if err := json.Unmarshal(wAll.Body.Bytes(), &allDTO); err != nil || wAll.Code != http.StatusOK {
+		t.Fatalf("unfiltered status=%d err=%v body=%s", wAll.Code, err, wAll.Body.String())
+	}
+	if fmt.Sprint(allDTO.AllowedHomeStorageClasses["kata"]) != "[aks-premium]" {
+		t.Fatalf("unfiltered allowedHomeStorageClasses = %+v", allDTO.AllowedHomeStorageClasses)
+	}
+
+	// Creating an unpooled Kata Sandbox with a Flex NFS StorageClass is rejected with 422.
+	badKata := SandboxUpsertRequest{Name: "kata-flex-sc", SandboxSpec: adminSandboxFixture()}
+	badKata.Type = "kata"
+	badKata.Storage.Home.StorageClassName = "nfs-site-a"
+	wCreate := httptest.NewRecorder()
+	h.CreateSandbox(wCreate, sandboxRequest(t, http.MethodPost, "", badKata))
+	var errResp ErrorResponse
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error: %v (%s)", err, wCreate.Body.String())
+	}
+	if wCreate.Code != http.StatusUnprocessableEntity || errResp.Error.Code != "invalid_sandbox" ||
+		!strings.Contains(errResp.Error.Message, `StorageClass "nfs-site-a" is not approved for the kata runtime`) {
+		t.Fatalf("status=%d resp=%+v", wCreate.Code, errResp)
+	}
+
+	// Creating an unpooled Kata Sandbox with aks-premium succeeds.
+	goodKata := badKata
+	goodKata.Name = "kata-aks-sc"
+	goodKata.Storage.Home.StorageClassName = "aks-premium"
+	wGood := httptest.NewRecorder()
+	h.CreateSandbox(wGood, sandboxRequest(t, http.MethodPost, "", goodKata))
+	if wGood.Code != http.StatusCreated {
+		t.Fatalf("valid kata create failed: %d %s", wGood.Code, wGood.Body.String())
+	}
+
+	// When aks-premium disappears from the cluster, ?type=kata fails closed with [] instead of falling back to Flex NFS classes.
+	missingDisk := make([]client.Object, 0, len(objects)-1)
+	for _, obj := range objects {
+		if sc, ok := obj.(*storagev1.StorageClass); ok && sc.Name == "aks-premium" {
+			continue
+		}
+		missingDisk = append(missingDisk, obj)
+	}
+	hDrifted := &AdminSandboxHandler{Kube: kube.NewClient(newFakeClient(missingDisk...)), Config: cfg}
+	wDrifted := httptest.NewRecorder()
+	hDrifted.GetStorageOptions(wDrifted, httptest.NewRequest(http.MethodGet, "/api/v1/admin/sandbox-storage-options?type=kata", nil))
+	var driftedDTO sandboxStorageOptionsDTO
+	if err := json.Unmarshal(wDrifted.Body.Bytes(), &driftedDTO); err != nil || wDrifted.Code != http.StatusOK {
+		t.Fatalf("drifted status=%d err=%v body=%s", wDrifted.Code, err, wDrifted.Body.String())
+	}
+	if len(driftedDTO.StorageClasses) != 0 || driftedDTO.DefaultStorageClassName != "" {
+		t.Fatalf("drifted kata options did not fail closed: %+v", driftedDTO)
+	}
+}

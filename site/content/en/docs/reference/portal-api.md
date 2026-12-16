@@ -284,10 +284,14 @@ endpoints:
 The storage options are the choices of the Sandbox form. The response lists
 the approved StorageClasses with `name`, `provisioner`, and
 `allowVolumeExpansion`. It also gives the HOME access modes of each Sandbox
-type and `defaultStorageClassName`, with `Cache-Control: no-store`. If
-`sandboxStorage.platformNamespace` or `sandboxStorage.platformConfigMapName` of
-the Portal chart is empty, the response is `503` with the code
-`sandbox_storage_not_configured`. These options do not qualify CSI support.
+type, any optional per-type `allowedHomeStorageClasses` allowlist from
+`platform.json` v2, any registered named `pools`, and `defaultStorageClassName`,
+with `Cache-Control: no-store`. Optional `type` and `pool` query parameters
+filter the returned StorageClasses, HOME access modes, and default choice to
+that exact `(type, pool)` target. If `sandboxStorage.platformNamespace` or
+`sandboxStorage.platformConfigMapName` of the Portal chart is empty, the
+response is `503` with the code `sandbox_storage_not_configured`. These options
+do not qualify CSI support.
 
 The Sandbox request contains `name`, an optional `type`, `resources`, and
 `storage`, with the same structure as the CRD spec. If `type` is omitted or

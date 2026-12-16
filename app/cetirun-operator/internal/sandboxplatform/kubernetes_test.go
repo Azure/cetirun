@@ -381,4 +381,96 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 	if _, err := buildSource(nativeKataDoc).Snapshot(context.Background()); err != nil {
 		t.Fatalf("native Kata pool with skillsStorage: false was rejected: %v", err)
 	}
+
+	// Default registrations in v2 accept optional allowedHomeStorageClasses (including shared classes).
+	defaultScopedDoc := validPoolDoc()
+	kataReg := sandbox.Registration{
+		Available: true,
+		Capabilities: sandbox.Capabilities{
+			RuntimeClassName: "flex-site-a", Revision: "kata-rev",
+			HostResourceLimits: true, ReadOnlyRootFilesystem: true,
+			HomeAccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+			IPFamilies:      []corev1.IPFamily{corev1.IPv4Protocol},
+			Protocols:       []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+			GuestExternalNetwork: true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+			AuthenticatedIngress: true, DisabledIngress: true, EnforcementObservation: true, RestrictiveFailure: true,
+		},
+		AllowedHomeStorageClasses: []string{"nfs-site-a"},
+	}
+	kataPlat := defaultScopedDoc.Pools["flex-site-a"].Platform
+	kataPlat.Adapter = sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.AzureCNIOverlayCilium, Revision: "v1", Qualified: true, Available: true}
+	defaultScopedDoc.Registrations[api.SandboxKata] = kataReg
+	defaultScopedDoc.Platforms[api.SandboxKata] = kataPlat
+	scopedSnap, err := buildSource(defaultScopedDoc).Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("valid default registration allowedHomeStorageClasses failed: %v", err)
+	}
+	kataLookup, _, ok := scopedSnap.Lookup(api.SandboxKata, "")
+	if !ok || !kataLookup.AllowsHomeStorageClass("nfs-site-a") || kataLookup.AllowsHomeStorageClass("other-sc") {
+		t.Fatalf("unexpected default registration StorageClass lookup: %+v ok=%v", kataLookup, ok)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*sandboxplatform.Configuration)
+	}{
+		{"v1 rejects default registration allowedHomeStorageClasses", func(d *sandboxplatform.Configuration) {
+			d.Version = "v1"
+			d.Pools = nil
+		}},
+		{"default registration rejects unpinned StorageClass", func(d *sandboxplatform.Configuration) {
+			r := d.Registrations[api.SandboxKata]
+			r.AllowedHomeStorageClasses = []string{"unpinned-sc"}
+			d.Registrations[api.SandboxKata] = r
+		}},
+		{"default registration rejects duplicate StorageClass", func(d *sandboxplatform.Configuration) {
+			r := d.Registrations[api.SandboxKata]
+			r.AllowedHomeStorageClasses = []string{"nfs-site-a", "nfs-site-a"}
+			d.Registrations[api.SandboxKata] = r
+		}},
+		{"pool registration rejects nested allowedHomeStorageClasses", func(d *sandboxplatform.Configuration) {
+			p := d.Pools["flex-site-a"]
+			p.Registration.AllowedHomeStorageClasses = []string{"nfs-site-a"}
+			d.Pools["flex-site-a"] = p
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := validPoolDoc()
+			doc.Registrations[api.SandboxKata] = kataReg
+			doc.Platforms[api.SandboxKata] = kataPlat
+			tc.mutate(&doc)
+			if _, err := buildSource(doc).Snapshot(context.Background()); err == nil {
+				t.Fatalf("expected invalid config %q to be rejected", tc.name)
+			}
+		})
+	}
+	// Raw JSON explicit empty array on default registration must also be rejected fail-closed.
+	t.Run("default registration rejects raw JSON empty allowedHomeStorageClasses", func(t *testing.T) {
+		raw, err := json.Marshal(defaultScopedDoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyRaw := strings.Replace(string(raw), `"allowedHomeStorageClasses":["nfs-site-a"]`, `"allowedHomeStorageClasses":[]`, 1)
+		if emptyRaw == string(raw) {
+			t.Fatal("failed to construct raw empty allowedHomeStorageClasses fixture")
+		}
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = nodev1.AddToScheme(scheme)
+		_ = storagev1.AddToScheme(scheme)
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "operator-system", Name: "sandbox-platform", UID: "cm-uid", ResourceVersion: "1"},
+			Data:       map[string]string{sandboxplatform.ConfigurationKey: emptyRaw},
+		}
+		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-a-uid", ResourceVersion: "1"}, Handler: "runc"}
+		sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-a-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"}
+		src := &sandboxplatform.KubernetesSource{
+			APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, rc, sc).Build(),
+			Namespace: cm.Namespace, Name: cm.Name,
+			Now: func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) },
+		}
+		if _, err := src.Snapshot(context.Background()); err == nil {
+			t.Fatal("expected raw JSON empty allowedHomeStorageClasses to be rejected")
+		}
+	})
 }

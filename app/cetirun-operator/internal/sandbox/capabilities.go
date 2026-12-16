@@ -55,8 +55,9 @@ func (c Capabilities) SkillsStorageSupported() bool {
 }
 
 type Registration struct {
-	Capabilities Capabilities
-	Available    bool
+	Capabilities              Capabilities
+	Available                 bool
+	AllowedHomeStorageClasses []string `json:"allowedHomeStorageClasses,omitempty"`
 }
 
 // PoolRegistration registers one named Sandbox pool for a single SandboxType.
@@ -92,7 +93,11 @@ type LookupResult struct {
 func (r Registry) Lookup(kind cetirunv1alpha1.SandboxType, pool string) LookupResult {
 	if pool == "" {
 		registration, ok := r.Types[kind]
-		return LookupResult{Registration: registration, Found: ok}
+		return LookupResult{
+			Registration:              registration,
+			AllowedHomeStorageClasses: registration.AllowedHomeStorageClasses,
+			Found:                     ok,
+		}
 	}
 	entry, ok := r.Pools[pool]
 	if !ok {
@@ -108,6 +113,41 @@ func (r Registry) Lookup(kind cetirunv1alpha1.SandboxType, pool string) LookupRe
 		AllowedTeams:              entry.AllowedTeams,
 		Found:                     true,
 	}
+}
+
+// AllowsHomeStorageClass reports whether storageClass is permitted for this
+// resolved target. Named pools always require an explicit match. Default
+// per-type registrations allow any approved StorageClass when their allowlist
+// is omitted and enforce the list when configured.
+func (r LookupResult) AllowsHomeStorageClass(storageClass string) bool {
+	if !r.Found || r.TypeMismatch {
+		return false
+	}
+	if r.Pool != "" {
+		return slices.Contains(r.AllowedHomeStorageClasses, storageClass)
+	}
+	if len(r.AllowedHomeStorageClasses) == 0 {
+		return true
+	}
+	return slices.Contains(r.AllowedHomeStorageClasses, storageClass)
+}
+
+// ValidateSandboxTarget checks that a normalized Sandbox satisfies registered
+// target constraints: full pool validation when spec.pool is set, and optional
+// default-runtime HOME StorageClass restrictions when spec.pool is empty.
+func ValidateSandboxTarget(spec cetirunv1alpha1.SandboxSpec, registry Registry) field.ErrorList {
+	if spec.Pool != "" {
+		return ValidateSandboxPool(spec, registry)
+	}
+	lookup := registry.Lookup(spec.Type, "")
+	if !lookup.Found || lookup.AllowsHomeStorageClass(spec.Storage.Home.StorageClassName) {
+		return nil
+	}
+	return field.ErrorList{field.Invalid(
+		field.NewPath("spec", "storage", "home", "storageClassName"),
+		spec.Storage.Home.StorageClassName,
+		fmt.Sprintf("is not allowed for runtime %q", spec.Type),
+	)}
 }
 
 // ValidateSandboxPool checks that a normalized Sandbox matches its registered

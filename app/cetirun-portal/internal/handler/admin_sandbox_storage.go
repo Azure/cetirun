@@ -83,7 +83,7 @@ func (h *AdminSandboxHandler) validateTargetStorage(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusServiceUnavailable, "sandbox_storage_not_configured", "Sandbox storage options are not configured. Configure the Portal to read the Operator's approved platform configuration.")
 		return false
 	}
-	_, target, err := h.Kube.GetSandboxTargetStorageOptions(r.Context(), h.Config.SandboxStoragePlatformNamespace, h.Config.SandboxStoragePlatformConfigMapName, spec.Type, spec.Pool)
+	filtered, target, err := h.Kube.GetSandboxTargetStorageOptions(r.Context(), h.Config.SandboxStoragePlatformNamespace, h.Config.SandboxStoragePlatformConfigMapName, spec.Type, spec.Pool)
 	if err != nil {
 		slog.Error("admin: read Sandbox storage options", "error", err)
 		writeError(w, http.StatusServiceUnavailable, "sandbox_storage_unavailable", "Unable to load approved Sandbox storage options. Retry or ask the platform administrator to check the configuration and Portal read permissions.")
@@ -105,6 +105,8 @@ func (h *AdminSandboxHandler) validateTargetStorage(w http.ResponseWriter, r *ht
 	}) {
 		if spec.Pool != "" {
 			writeError(w, http.StatusUnprocessableEntity, "invalid_sandbox", fmt.Sprintf("spec.storage.home.storageClassName: StorageClass %q is not approved for pool %q", spec.Storage.Home.StorageClassName, spec.Pool))
+		} else if _, restricted := filtered.AllowedHomeStorageClasses[spec.Type]; restricted {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_sandbox", fmt.Sprintf("spec.storage.home.storageClassName: StorageClass %q is not approved for the %s runtime", spec.Storage.Home.StorageClassName, spec.Type))
 		} else {
 			writeError(w, http.StatusUnprocessableEntity, "invalid_sandbox", fmt.Sprintf("spec.storage.home.storageClassName: StorageClass %q is not approved", spec.Storage.Home.StorageClassName))
 		}
