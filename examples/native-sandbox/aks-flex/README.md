@@ -80,8 +80,11 @@ clusters:
    Keep `extgw1` on a dedicated `User` node pool (`--enable-node-public-ip`,
    `--allowed-host-ports 51820-51899/udp`,
    `--labels net.unbounded-cloud.io/gateway=aks-public`) separate from `system`,
-   **and ensure trusted AKS capacity remains schedulable after `GatewayPool`
-   tainting** — either keep the AKS `System` pool untainted (do **not** set
+   **and ensure enough trusted AKS hosts remain schedulable after `GatewayPool`
+   tainting (`>= 2` eligible untainted trusted AKS hosts for Unbounded `v0.30.0`,
+   whose two stock `unbounded-operator` replicas bind the same `hostNetwork`
+   ports and cannot share one node; `>= 1` host for the `v0.27.0` singleton)** —
+   either keep the AKS `System` pool untainted (do **not** set
    `CriticalAddonsOnly=true:NoSchedule`) or run a separate untainted trusted AKS
    `User` node pool alongside `extgw1`. Unbounded taints every `GatewayPool` node
    with `net.unbounded-cloud.io/gateway-node=true:NoSchedule`, and Flex nodes
@@ -90,8 +93,8 @@ clusters:
    `machina-controller`) tolerate none of those taints: if `system` carries
    `CriticalAddonsOnly`, `extgw1` is the only AKS `User` pool, and Flex nodes are
    tainted, an initially running `unbounded-operator` Pod on `extgw1` survives
-   gateway tainting (`NoSchedule`), but its replacement stays `Pending` when
-   evicted or rolled out, halting Unbounded reconciliation.
+   gateway tainting (`NoSchedule`), but its replacement (or `v0.30.0`'s second
+   host-network replica) stays `Pending`, stalling rollouts or reconciliation.
 4. **Dedicated Flex gateway nodes outside worker pools:** When `csi-nfs-controller`
    routes to an external Flex-LAN NFS server via `flex-gw-*` (`type: Internal`,
    `routedCidrs`), dedicate separate Flex gateway host(s) outside every Agent
@@ -129,8 +132,10 @@ clusters:
    | Path | Protocol / port | Purpose |
    | --- | --- | --- |
    | Flex nodes -> AKS API server | `TCP 443` | Kubelet, Unbounded, Cilium, and CSI API communication |
-   | Ordinary AKS nodes <-> AKS `extgw1` **internal VNet IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard between AKS nodes and `extgw1` gateway members (plus intra-site `manageSameSitePodRoutes` Pod-to-Pod WireGuard across AKS nodes) |
-   | Flex worker nodes <-> site `flex-gw-*` **internal LAN IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `flex-gw-*` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard between Flex workers and their site's `flex-gw-*` gateway members (plus intra-site `manageSameSitePodRoutes` Pod-to-Pod WireGuard across same-site Flex nodes) |
+   | Ordinary AKS nodes <-> ordinary AKS nodes **internal VNet IPs** (bidirectional node-to-node mesh) | `UDP 51820` (or configured Unbounded node WireGuard listen port in `UDP 51820-51899`) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh across AKS nodes (`node.manageSameSitePodRoutes: true`, separate from gateway transit) |
+   | Same-site Flex nodes <-> same-site Flex nodes **internal LAN IPs** (bidirectional node-to-node mesh per Flex site) | `UDP 51820` (or configured Unbounded node WireGuard listen port in `UDP 51820-51899`) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh across Flex nodes in the same site (`node.manageSameSitePodRoutes: true`, separate from gateway transit) |
+   | Ordinary AKS nodes <-> AKS `extgw1` **internal VNet IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between AKS nodes and `extgw1` members |
+   | Flex worker nodes <-> site `flex-gw-*` **internal LAN IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `flex-gw-*` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between Flex workers and their site's `flex-gw-*` members |
    | Site `flex-gw-*` (or Flex nodes when assigned directly to `extgw1`) <-> AKS `extgw1` **public IPs** (outbound + return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | Cross-site Unbounded WireGuard peering / site-to-gateway tunnels from NAT-isolated Flex sites |
    | Inside Unbounded WireGuard tunnels (AKS <-> Flex) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (Pod traffic is native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
    | Inside Unbounded WireGuard tunnel (approved AKS `csi-nfs-controller` sources -> intended pool export via `flex-gw-*` `routedCidrs`) | `TCP 2049` | Pre-SNAT controller `CreateVolume` / `DeleteVolume` transit to that pool's NFS export (keep each export ACL scoped strictly to its own pool) |
@@ -195,15 +200,27 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      [[ -s "$TMP_UNBOUNDED_KUBECONFIG" ]]
      [[ "$(kubectl --kubeconfig "$TMP_UNBOUNDED_KUBECONFIG" config current-context)" == "$TARGET_CONTEXT" ]]
      KUBECONFIG="$TMP_UNBOUNDED_KUBECONFIG" kubectl-unbounded install --timeout 5m
-   )
 
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     apply -f examples/native-sandbox/aks-flex/unbounded-net.yaml
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       apply -f examples/native-sandbox/aks-flex/unbounded-net.yaml
 
-   # Enable intra-site PodCIDR tunneling so Cilium runs in routingMode: native:
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     -n unbounded-system get cm unbounded-net-config -o json \
-     | python3 -c '
+     # Wait for unbounded-operator to reconcile Sites and create cm/unbounded-net-config:
+     CM_READY=false
+     for _ in $(seq 1 60); do
+       if kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+         -n unbounded-system get cm unbounded-net-config >/dev/null 2>&1; then
+         CM_READY=true
+         break
+       fi
+       sleep 3
+     done
+     [[ "$CM_READY" == "true" ]]
+
+     # Enable intra-site PodCIDR tunneling so Cilium runs in routingMode: native,
+     # verify the stored ConfigMap value, and wait for node-agent rollout:
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system get cm unbounded-net-config -o json \
+       | python3 -c '
    import json, sys
    cm = json.load(sys.stdin)
    cfg = cm["data"]["config.yaml"]
@@ -212,17 +229,24 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
    assert "manageSameSitePodRoutes: true" in cm["data"]["config.yaml"], "manageSameSitePodRoutes missing"
    json.dump(cm, sys.stdout)
    ' | kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" apply -f -
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     -n unbounded-system rollout restart ds/unbounded-net-node
 
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     -n unbounded-system rollout status deploy/unbounded-operator --timeout=5m
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     -n unbounded-system rollout status deploy/unbounded-net-controller --timeout=5m
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     get sites,gatewaypools,sitegatewaypoolassignments,gatewaypoolpeerings -o wide
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     get nodes -o custom-columns='NAME:.metadata.name,POD_CIDR:.spec.podCIDR'
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system get cm unbounded-net-config -o jsonpath='{.data.config\.yaml}' \
+       | grep -q 'manageSameSitePodRoutes: true'
+
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system rollout restart ds/unbounded-net-node
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system rollout status deploy/unbounded-operator --timeout=5m
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system rollout status deploy/unbounded-net-controller --timeout=5m
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       get sites,gatewaypools,sitegatewaypoolassignments,gatewaypoolpeerings -o wide
+     kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+       get nodes -o custom-columns='NAME:.metadata.name,POD_CIDR:.spec.podCIDR'
+   )
    ```
 
 2. **Install Cilium `1.20.5` second** with customized

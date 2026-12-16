@@ -14,12 +14,13 @@
 # - AKS cluster created with networkPlugin: none and autoUpgradeChannel: none
 #   (synchronized with installed Unbounded release bootstrap artifacts).
 # - Untainted trusted AKS capacity that remains schedulable after GatewayPool
-#   tainting: either keep the AKS System pool untainted (no
-#   CriticalAddonsOnly=true:NoSchedule) or run a separate untainted trusted AKS
-#   User node pool outside extgw1, because Unbounded control-plane Deployments
-#   (unbounded-operator, unbounded-net-controller, machina-controller) tolerate
-#   neither CriticalAddonsOnly, net.unbounded-cloud.io/gateway-node=true:NoSchedule,
-#   nor cetirun.microsoft.com/flex taints.
+#   tainting (>= 2 eligible trusted AKS hosts for Unbounded v0.30.0's 2-replica
+#   hostNetwork operator; >= 1 for v0.27.0's singleton): either keep the AKS System
+#   pool untainted (no CriticalAddonsOnly=true:NoSchedule) or run a separate
+#   untainted trusted AKS User node pool outside extgw1, because Unbounded
+#   control-plane Deployments (unbounded-operator, unbounded-net-controller,
+#   machina-controller) tolerate neither CriticalAddonsOnly,
+#   net.unbounded-cloud.io/gateway-node=true:NoSchedule, nor cetirun.microsoft.com/flex taints.
 # - At least 2 public-IP AKS gateway nodes in a dedicated User pool labeled
 #   net.unbounded-cloud.io/gateway=aks-public, with bidirectional WireGuard UDP
 #   51820-51899 allowed on both site-local internal gateway paths (AKS nodes <->
