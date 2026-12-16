@@ -703,6 +703,191 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     finally:
                         check.close()
 
+    def test_interrupted_shm_initialization_recovers_nondestructively_and_ambiguous_guidance_avoids_inplace_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            def make_crashed_wal_snapshot(prefix: str, *, page_size: int = 4096) -> tuple[bytes, bytes, bytes]:
+                src_dir = root / f"snap-{prefix}"
+                src_dir.mkdir(exist_ok=True)
+                src_db = src_dir / "src.db"
+                w = sqlite3.connect(str(src_db), isolation_level=None)
+                try:
+                    w.execute(f"PRAGMA page_size={page_size}")
+                    w.execute("CREATE TABLE items (label TEXT)")
+                    w.execute("PRAGMA journal_mode=WAL")
+                    w.execute("PRAGMA wal_autocheckpoint=0")
+                    w.execute("INSERT INTO items VALUES (?)", (f"recovered-{prefix}",))
+                    return (
+                        src_db.read_bytes(),
+                        (src_dir / "src.db-wal").read_bytes(),
+                        (src_dir / "src.db-shm").read_bytes(),
+                    )
+                finally:
+                    w.close()
+
+            db4k_bytes, wal4k_bytes, shm4k_bytes = make_crashed_wal_snapshot("4k", page_size=4096)
+            self.assertGreater(len(wal4k_bytes), 32)
+            self.assertEqual(len(shm4k_bytes), 32768)
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Interrupted WAL-index initialization (0B, 4096B all-zero, 32768B all-zero,
+                #    or valid region-0 + all-zero partial region-1) beside a genuine WAL recovers
+                #    cleanly via both quiescent and live paths with zero row loss.
+                interrupted_payloads = (
+                    ("zero-byte", b""),
+                    ("4k-all-zero", b"\x00" * 4096),
+                    ("32k-all-zero", b"\x00" * 32768),
+                    ("partial-second-region", shm4k_bytes + (b"\x00" * 8192)),
+                )
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(ws, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    for label, shm_payload in interrupted_payloads:
+                        with self.subTest(path=path_name, case=label):
+                            db = ws / f"int-{path_name}-{label}.db"
+                            db.write_bytes(db4k_bytes)
+                            db.with_name(db.name + "-wal").write_bytes(wal4k_bytes)
+                            db.with_name(db.name + "-shm").write_bytes(shm_payload)
+                            # Probe (convert=False) must report WAL without mutating -shm or -wal.
+                            self.assertTrue(self.helper.is_wal_store_for_nfs(db))
+                            self.assertEqual(db.with_name(db.name + "-shm").read_bytes(), shm_payload)
+                            self.assertEqual(db.with_name(db.name + "-wal").read_bytes(), wal4k_bytes)
+
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            check = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(check.execute("SELECT label FROM items").fetchall(), [("recovered-4k",)])
+                            finally:
+                                check.close()
+
+                # 2. Interrupted WAL-index init on a WAL-mode DB with absent -wal (interrupted before first write).
+                for label, shm_payload in (("zero-no-wal", b""), ("4k-zero-no-wal", b"\x00" * 4096)):
+                    with self.subTest(case=label):
+                        db = ws / f"nowal-{label}.db"
+                        _seed_wal_db(db, label)
+                        db.with_name(db.name + "-shm").write_bytes(shm_payload)
+                        self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
+                        _assert_delete_on_disk(self, db)
+
+                # 3. Non-destructive guarantee on conversion failure: read-only WAL DB leaves the
+                #    short all-zero -shm and -wal completely unmodified on disk.
+                with self.subTest(case="readonly-wal-leaves-interrupted-shm-untouched"):
+                    ro_db = ws / "ro-interrupted.db"
+                    ro_db.write_bytes(db4k_bytes)
+                    ro_wal = ro_db.with_name(ro_db.name + "-wal")
+                    ro_shm = ro_db.with_name(ro_db.name + "-shm")
+                    ro_wal.write_bytes(wal4k_bytes)
+                    ro_shm.write_bytes(b"\x00" * 4096)
+                    ro_db.chmod(0o444)
+                    try:
+                        for fn in (
+                            lambda p: self.helper.ensure_store_delete_for_nfs(p),
+                            lambda p: self.helper.convert_wal_database_to_delete(ws, p),
+                        ):
+                            with self.assertRaises(self.helper.RetainedWALError):
+                                fn(ro_db)
+                            self.assertEqual(ro_shm.read_bytes(), b"\x00" * 4096)
+                            self.assertEqual(ro_wal.read_bytes(), wal4k_bytes)
+                    finally:
+                        ro_db.chmod(0o644)
+
+                # 4. Short non-zero files (text, non-zero byte in zero buffer, 4 KiB sibling SQLite DB,
+                #    non-zero trailing partial region) are NOT treated as disposable even beside a
+                #    genuine WAL: refused BEFORE SQLite opens DB, preserved untouched, and guidance
+                #    does NOT recommend in-place sqlite3 conversion.
+                small_sib_src = root / "small-sib.db"
+                sc = sqlite3.connect(str(small_sib_src), isolation_level=None)
+                try:
+                    sc.execute("CREATE TABLE sib (v TEXT)")
+                    sc.execute("INSERT INTO sib VALUES ('keep-short-sibling')")
+                finally:
+                    sc.close()
+                small_sib_bytes = small_sib_src.read_bytes()
+                self.assertLess(len(small_sib_bytes), 32768)
+
+                for label, bad_shm in (
+                    ("short-text", b"not-a-wal-index"),
+                    ("single-nonzero-byte", (b"\x00" * 4095) + b"\x01"),
+                    ("4k-sqlite-sibling-db", small_sib_bytes),
+                    ("nonzero-second-region-tail", shm4k_bytes + (b"\x00" * 100) + b"X" + (b"\x00" * 100)),
+                ):
+                    with self.subTest(case=f"non-disposable-{label}"):
+                        db = ws / f"keep-{label}.db"
+                        db.write_bytes(db4k_bytes)
+                        wal = db.with_name(db.name + "-wal")
+                        shm = db.with_name(db.name + "-shm")
+                        wal.write_bytes(wal4k_bytes)
+                        shm.write_bytes(bad_shm)
+                        for fn in (
+                            lambda p: self.helper.ensure_store_delete_for_nfs(p),
+                            lambda p: self.helper.convert_wal_database_to_delete(ws, p),
+                        ):
+                            with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                                fn(db)
+                            assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(shm.read_bytes(), bad_shm)
+                        self.assertEqual(wal.read_bytes(), wal4k_bytes)
+                        self.assertEqual(db.read_bytes()[18], 2)
+
+                # 5. Mismatched-page-size -wal beside an 8 KiB WAL DB + short zero -shm, AND orphaned
+                #    genuine -wal beside a DELETE-mode DB: both refused untouched with safe guidance.
+                with self.subTest(case="mismatched-wal-page-size-with-zero-shm"):
+                    db8k = ws / "wal-8k.db"
+                    c8 = sqlite3.connect(str(db8k), isolation_level=None)
+                    try:
+                        c8.execute("PRAGMA page_size=8192")
+                        c8.execute("CREATE TABLE t (x INT)")
+                        c8.execute("PRAGMA journal_mode=WAL")
+                    finally:
+                        c8.close()
+                    wal8k = db8k.with_name(db8k.name + "-wal")
+                    shm8k = db8k.with_name(db8k.name + "-shm")
+                    wal8k.write_bytes(wal4k_bytes)
+                    shm8k.write_bytes(b"\x00" * 4096)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(db8k)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(wal8k.read_bytes(), wal4k_bytes)
+                    self.assertEqual(shm8k.read_bytes(), b"\x00" * 4096)
+
+                with self.subTest(case="orphan-genuine-wal-beside-delete-db"):
+                    del_db = ws / "del-with-orphan-wal.db"
+                    cd = sqlite3.connect(str(del_db), isolation_level=None)
+                    try:
+                        cd.execute("CREATE TABLE t (x INT)")
+                    finally:
+                        cd.close()
+                    orphan_wal = del_db.with_name(del_db.name + "-wal")
+                    orphan_wal.write_bytes(wal4k_bytes)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(del_db)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(orphan_wal.read_bytes(), wal4k_bytes)
+
+                # 6. Sibling SQLite DB at -wal also uses ambiguous guidance (never recommends in-place sqlite3).
+                with self.subTest(case="sibling-db-at-wal-safe-guidance"):
+                    db = ws / "wal-sibling-guidance.db"
+                    _seed_wal_db(db, "primary")
+                    sib_wal = db.with_name(db.name + "-wal")
+                    sib_wal.write_bytes(small_sib_bytes)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.convert_wal_database_to_delete(ws, db)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(sib_wal.read_bytes(), small_sib_bytes)
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2797,6 +2982,144 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     (safe_read.read_header_bytes_preopen(board_path, length=16) or b"").startswith(b"SQLite format 3\x00")
                 )
                 _assert_delete_on_disk(self, board_path)
+
+    def test_plugin_and_kanban_recover_interrupted_shm_and_ambiguous_errors_avoid_inplace_advice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
+            plugin_storage_mod = modules["plugin_storage"]
+            kanban_connect_mod = modules["kanban_connect"]
+
+            profile = fx["make_wal_profile"]("interrupted-shm-native")
+
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]):
+                # 1. Plugin DB with crashed genuine -wal + interrupted 4096-byte all-zero -shm recovers cleanly.
+                with self.subTest(store="plugin-db-interrupted-4k-zero-shm"):
+                    src_dir = root / "plug-snap"
+                    src_dir.mkdir()
+                    src_db = src_dir / "data.db"
+                    w = sqlite3.connect(str(src_db), isolation_level=None)
+                    try:
+                        w.execute("PRAGMA journal_mode=WAL")
+                        w.execute("PRAGMA wal_autocheckpoint=0")
+                        w.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                        w.execute("INSERT INTO kv VALUES ('k-int', 'from-crashed-wal')")
+                        plug_db_bytes = src_db.read_bytes()
+                        plug_wal_bytes = (src_dir / "data.db-wal").read_bytes()
+                        pdir = profile / "plugin-data/interrupted-plugin"
+                        pdir.mkdir(parents=True, exist_ok=True)
+                        (pdir / "data.db").write_bytes(plug_db_bytes)
+                        (pdir / "data.db-wal").write_bytes(plug_wal_bytes)
+                        (pdir / "data.db-shm").write_bytes(b"\x00" * 4096)
+                    finally:
+                        w.close()
+
+                    env = {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }
+                    with mock.patch.dict(os.environ, env):
+                        self._reset_caches()
+                        pdb = plugin_storage_mod.plugin_db("interrupted-plugin", "data.db")
+                        try:
+                            self.assertEqual(pdb.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                            self.assertEqual(pdb.execute("SELECT k, v FROM kv").fetchall(), [("k-int", "from-crashed-wal")])
+                        finally:
+                            pdb.close()
+                    _assert_delete_on_disk(self, profile / "plugin-data/interrupted-plugin/data.db")
+
+                # 2. Kanban board with crashed genuine -wal + interrupted 0-byte -shm recovers cleanly.
+                with self.subTest(store="kanban-interrupted-0b-shm"):
+                    board_path = profile / "workspace/interrupted-kanban.db"
+                    board_path.parent.mkdir(parents=True, exist_ok=True)
+                    src_dir = root / "kb-snap"
+                    src_dir.mkdir()
+                    src_kb = src_dir / "kanban.db"
+                    with mock.patch.dict(os.environ, {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(root / "seed-kb"),
+                        "HERMES_MANAGED_DIR": "",
+                        "CETIRUN_HERMES_NFS_HOME": "",
+                        "PYTEST_CURRENT_TEST": "seed",
+                        "HERMES_KANBAN_DB": str(src_kb),
+                    }):
+                        self._reset_caches()
+                        seed = kanban_connect_mod.connect()
+                        try:
+                            seed.isolation_level = None
+                            seed.execute("PRAGMA wal_autocheckpoint=0")
+                            seed.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('k-int', 'rebuilt', 'todo', 1700000040)"
+                            )
+                            board_path.write_bytes(src_kb.read_bytes())
+                            board_path.with_name(board_path.name + "-wal").write_bytes(
+                                (src_dir / "kanban.db-wal").read_bytes()
+                            )
+                            board_path.with_name(board_path.name + "-shm").write_bytes(b"")
+                        finally:
+                            seed.close()
+
+                    env = {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                        "HERMES_KANBAN_DB": str(board_path),
+                    }
+                    with mock.patch.dict(os.environ, env):
+                        self._reset_caches()
+                        kdb = kanban_connect_mod.connect()
+                        try:
+                            self.assertEqual(kdb.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                            rows = kdb.execute("SELECT id, title FROM tasks").fetchall()
+                            self.assertEqual([(r[0], r[1]) for r in rows], [("k-int", "rebuilt")])
+                        finally:
+                            kdb.close()
+                    _assert_delete_on_disk(self, board_path)
+
+                # 3. Short non-zero sibling SQLite DB at data.db-shm beside WAL primary + genuine -wal:
+                #    plugin_db refuses BEFORE SQLite opens primary, preserves sibling DB intact, and
+                #    error guidance avoids recommending in-place sqlite3 conversion.
+                with self.subTest(store="plugin-short-sibling-safe-guidance"):
+                    pdir = profile / "plugin-data/short-sibling-plugin"
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    primary_path = pdir / "data.db"
+                    sib_path = pdir / "data.db-shm"
+                    primary_path.write_bytes(plug_db_bytes)
+                    primary_path.with_name("data.db-wal").write_bytes(plug_wal_bytes)
+                    sib = sqlite3.connect(str(sib_path), isolation_level=None)
+                    try:
+                        sib.execute("CREATE TABLE keep (v TEXT)")
+                        sib.execute("INSERT INTO keep VALUES ('do-not-destroy')")
+                    finally:
+                        sib.close()
+                    before_sib = sib_path.read_bytes()
+                    self.assertLess(len(before_sib), 32768)
+
+                    env = {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }
+                    with mock.patch.dict(os.environ, env):
+                        self._reset_caches()
+                        with self.assertRaises(ValueError) as ctx:
+                            plugin_storage_mod.plugin_db("short-sibling-plugin", "data.db")
+                    msg = str(ctx.exception)
+                    self.assertIn("preserve", msg)
+                    self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                    self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                    self.assertNotIn("journal_mode=DELETE", msg)
+                    self.assertEqual(sib_path.read_bytes(), before_sib)
 
 
 if __name__ == "__main__":

@@ -547,18 +547,33 @@ def is_path_on_governed_home(path: Path) -> bool:
     return target_dev == anchor_dev
 
 
-def wal_recovery_message(display_root: Path | None, path: Path, detail: str) -> str:
+def _display_rel(display_root: Path | None, path: Path) -> str:
     rel = path.name
     if display_root is not None:
         try:
             rel = path.relative_to(display_root).as_posix()
         except ValueError:
             rel = path.name
+    return rel
+
+
+def wal_recovery_message(display_root: Path | None, path: Path, detail: str) -> str:
+    rel = _display_rel(display_root, path)
     return (
         f"RetainedSQLiteWALDatabase: {rel} ({detail}). "
         f"Stop all writers to HOME, convert retained WAL databases offline with "
         f"'sqlite3 {rel} \"PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;\"' "
         f"on a WAL-capable host or mount, verify no -wal/-shm files remain, and restart the Agent."
+    )
+
+
+def ambiguous_sidecar_recovery_message(display_root: Path | None, path: Path, detail: str) -> str:
+    rel = _display_rel(display_root, path)
+    return (
+        f"RetainedSQLiteWALDatabase: {rel} ({detail}). "
+        f"Stop all writers to HOME, preserve {rel} and any {rel}-wal/{rel}-shm files untouched "
+        f"(copy the quiescent file set first), establish which store owns each file before opening "
+        f"any of them writable, separate unrelated files, and restart the Agent."
     )
 
 
@@ -573,7 +588,9 @@ def _check_sidecar_paths(display_root: Path | None, path: Path) -> bool:
         if entry is None:
             continue
         if stat.S_ISLNK(entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{sidecar.name} is a symlink"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{sidecar.name} is a symlink")
+            )
         found = True
     return found
 
@@ -600,14 +617,18 @@ def resolve_database(
     entry = lstat_path(display_root, target, context="cannot inspect database path")
     if entry is None:
         if has_sidecars:
-            raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, target, "orphan WAL sidecar files exist")
+            )
         return None
     if stat.S_ISLNK(entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
     if not stat.S_ISREG(entry.st_mode):
         if allow_directory_fallback and stat.S_ISDIR(entry.st_mode):
             if has_sidecars:
-                raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(display_root, target, "orphan WAL sidecar files exist")
+                )
             return None
         raise RetainedWALError(wal_recovery_message(display_root, target, "database path is not a regular file"))
     return target
@@ -639,7 +660,9 @@ def sqlite_wal_status(display_root: Path | None, path: Path) -> tuple[bool, bool
     entry = lstat_path(display_root, path, context="cannot inspect database path")
     if entry is None:
         if has_sidecars:
-            raise RetainedWALError(wal_recovery_message(display_root, path, "orphan WAL sidecar files exist"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, "orphan WAL sidecar files exist")
+            )
         return False, False, False
     if stat.S_ISLNK(entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
@@ -653,7 +676,9 @@ def sqlite_wal_status(display_root: Path | None, path: Path) -> tuple[bool, bool
     if len(header) < 20 or header[:16] != SQLITE_MAGIC:
         if has_sidecars:
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, "orphan WAL sidecar files exist alongside invalid database file")
+                ambiguous_sidecar_recovery_message(
+                    display_root, path, "orphan WAL sidecar files exist alongside invalid database file"
+                )
             )
         return False, False, False
     header_is_wal = header[18] == 2 or header[19] == 2
@@ -725,7 +750,9 @@ def _process_has_open_inode(display_root: Path | None, path: Path, target_path: 
         entries = os.listdir(fd_dir)
     except OSError as exc:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"cannot inspect open descriptors for {target_path.name}: {type(exc).__name__}")
+            ambiguous_sidecar_recovery_message(
+                display_root, path, f"cannot inspect open descriptors for {target_path.name}: {type(exc).__name__}"
+            )
         ) from exc
     for entry in entries:
         try:
@@ -739,67 +766,182 @@ def _process_has_open_inode(display_root: Path | None, path: Path, target_path: 
     return False
 
 
+def _pread_exact(fd: int, offset: int, length: int) -> bytes:
+    """Read up to length bytes from fd starting at offset without relying on single-call reads."""
+    if length <= 0:
+        return b""
+    chunks: list[bytes] = []
+    pos = offset
+    remaining = length
+    has_pread = hasattr(os, "pread")
+    if not has_pread:
+        os.lseek(fd, offset, os.SEEK_SET)
+    while remaining > 0:
+        chunk = os.pread(fd, remaining, pos) if has_pread else os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _is_all_zero_range(fd: int, offset: int, length: int) -> bool:
+    """Return True iff [offset, offset + length) exists in fd and contains only 0x00 bytes."""
+    if length == 0:
+        return True
+    data = _pread_exact(fd, offset, length)
+    return len(data) == length and not any(data)
+
+
+def _read_unopened_db_wal_header(
+    display_root: Path | None,
+    path: Path,
+    db_entry: os.stat_result | None,
+) -> tuple[bool, int] | None:
+    """Read (header_is_wal, page_size) from path only when this process does not hold path open.
+
+    Skipping raw open()/close() whenever path is already open in this process preserves any
+    POSIX advisory locks held by live SQLite connections in this process.
+    """
+    if db_entry is None or not stat.S_ISREG(db_entry.st_mode) or db_entry.st_size < 20:
+        return None
+    if _process_has_open_inode(display_root, path, path, db_entry.st_dev, db_entry.st_ino):
+        return None
+    ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        db_fd = os.open(os.fspath(path), ro_flags)
+    except OSError:
+        return None
+    try:
+        fd_stat = os.fstat(db_fd)
+        if not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_ino != db_entry.st_ino or fd_stat.st_dev != db_entry.st_dev:
+            return None
+        header = _pread_exact(db_fd, 0, 20)
+    except OSError:
+        return None
+    finally:
+        os.close(db_fd)
+    if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+        return False, 0
+    header_is_wal = header[18] == 2 or header[19] == 2
+    raw_ps = struct.unpack_from(">H", header, 16)[0]
+    page_size = 65536 if raw_ps == 1 else raw_ps
+    return header_is_wal, (page_size if page_size in _VALID_SQLITE_PAGE_SIZES else 0)
+
+
 def _verify_genuine_wal_file(
     display_root: Path | None,
     path: Path,
     wal_path: Path,
     size: int,
     header_bytes: bytes,
-) -> None:
-    """Confirm a non-empty -wal file carries a genuine SQLite WAL header and checksum."""
+) -> int:
+    """Confirm a non-empty -wal file carries a genuine SQLite WAL header and return its page_size."""
     if header_bytes[:16] == SQLITE_MAGIC:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{wal_path.name} is a SQLite database, not a WAL file")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is a SQLite database, not a WAL file")
         )
     if size < _WAL_HEADER_SIZE or len(header_bytes) < _WAL_HEADER_SIZE:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
         )
     magic, fmt_version, page_size, _ckpt_seq, _salt0, _salt1, ck0, ck1 = _WAL_HEADER_STRUCT.unpack(
         header_bytes[:_WAL_HEADER_SIZE]
     )
     if magic not in (_WAL_MAGIC_LE, _WAL_MAGIC_BE):
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
         )
     if fmt_version != _WAL_INDEX_VERSION or page_size not in _VALID_SQLITE_PAGE_SIZES:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
         )
     if _wal_checksum(header_bytes[:24], big_endian=(magic == _WAL_MAGIC_BE)) != (ck0, ck1):
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
         )
+    return page_size
 
 
-def _validate_existing_sidecars_before_open(display_root: Path | None, path: Path) -> None:
+def _is_interrupted_wal_index_shm(
+    shm_fd: int,
+    size: int,
+    header_bytes: bytes,
+    page_size: int,
+) -> bool:
+    """Return True iff shm_fd matches an interrupted SQLite unixShmMap WAL-index initialization.
+
+    SQLite extends a -shm region with zero bytes before mmap()/walIndexWriteHdr():
+    - An interrupted first region is 0..32768 bytes containing strictly 0x00 bytes (zero user data).
+    - An interrupted subsequent region (> 32768 bytes, not a 32 KiB multiple) already carries a
+      valid 48-byte WalIndexHdr in region 0 and strictly 0x00 bytes in the trailing partial region.
+    """
+    if header_bytes[:16] == SQLITE_MAGIC:
+        return False
+    if size <= _WAL_INDEX_REGION_SIZE:
+        return _is_all_zero_range(shm_fd, 0, size)
+    if size % _WAL_INDEX_REGION_SIZE == 0 or len(header_bytes) < _WAL_INDEX_HEADER_SIZE * 2:
+        return False
+    hdr1 = header_bytes[:_WAL_INDEX_HEADER_SIZE]
+    hdr2 = header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2]
+    if not (_is_valid_wal_index_header(hdr1, page_size) or _is_valid_wal_index_header(hdr2, page_size)):
+        return False
+    tail_offset = (size // _WAL_INDEX_REGION_SIZE) * _WAL_INDEX_REGION_SIZE
+    return _is_all_zero_range(shm_fd, tail_offset, size - tail_offset)
+
+
+def _validate_existing_sidecars_before_open(display_root: Path | None, path: Path) -> bool:
     """Validate any pre-existing -wal/-shm files before SQLite opens path.
 
     Opening a retained WAL database with SQLite can immediately initialize/overwrite -shm
     or delete an unrecognized -wal. Checking sidecar identity first—and refusing before
     open() whenever this process already holds an open descriptor to that inode—preserves
     both the contents and POSIX transaction locks of sibling databases sharing a directory.
+
+    Returns True when a pre-existing -shm matches an interrupted SQLite WAL-index
+    initialization beside a confirmed unopened WAL-mode database, signaling callers to run
+    WAL-without-shm (PRAGMA locking_mode=EXCLUSIVE) conversion without modifying -shm
+    unless checkpoint and DELETE conversion succeed.
     """
     db_entry = lstat_path(display_root, path, context="cannot inspect database path")
     ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    db_hdr_loaded = False
+    db_hdr: tuple[bool, int] | None = None
+
+    def get_db_hdr() -> tuple[bool, int] | None:
+        nonlocal db_hdr_loaded, db_hdr
+        if not db_hdr_loaded:
+            db_hdr = _read_unopened_db_wal_header(display_root, path, db_entry)
+            db_hdr_loaded = True
+        return db_hdr
 
     wal_path = path.with_name(path.name + "-wal")
     wal_entry = lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}")
     if wal_entry is not None:
         if stat.S_ISLNK(wal_entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is a symlink"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is a symlink")
+            )
         if not stat.S_ISREG(wal_entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is not a regular file"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a regular file")
+            )
         if db_entry is not None and wal_entry.st_ino == db_entry.st_ino and wal_entry.st_dev == db_entry.st_dev:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} aliases database file"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} aliases database file")
+            )
         if _process_has_open_inode(display_root, path, wal_path, wal_entry.st_dev, wal_entry.st_ino):
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"{wal_path.name} is currently open in this process")
+                ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is currently open in this process")
             )
+        wal_page_size = 0
         if wal_entry.st_size > 0:
             if wal_entry.st_size < _WAL_HEADER_SIZE:
                 raise RetainedWALError(
-                    wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+                    ambiguous_sidecar_recovery_message(
+                        display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file"
+                    )
                 )
             try:
                 wal_fd = os.open(os.fspath(wal_path), ro_flags)
@@ -807,77 +949,133 @@ def _validate_existing_sidecars_before_open(display_root: Path | None, path: Pat
                 wal_fd = -1
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
-                    raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is a symlink")) from exc
+                    raise RetainedWALError(
+                        ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is a symlink")
+                    ) from exc
                 raise RetainedWALError(
-                    wal_recovery_message(display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}")
+                    ambiguous_sidecar_recovery_message(
+                        display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}"
+                    )
                 ) from exc
             if wal_fd >= 0:
                 try:
                     fd_stat = os.fstat(wal_fd)
                     if not stat.S_ISREG(fd_stat.st_mode):
-                        raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is not a regular file"))
+                        raise RetainedWALError(
+                            ambiguous_sidecar_recovery_message(display_root, path, f"{wal_path.name} is not a regular file")
+                        )
                     if fd_stat.st_ino != wal_entry.st_ino or fd_stat.st_dev != wal_entry.st_dev:
                         raise RetainedWALError(
-                            wal_recovery_message(display_root, path, f"{wal_path.name} changed during inspection")
+                            ambiguous_sidecar_recovery_message(
+                                display_root, path, f"{wal_path.name} changed during inspection"
+                            )
                         )
-                    header_bytes = os.pread(wal_fd, _WAL_HEADER_SIZE, 0) if hasattr(os, "pread") else os.read(wal_fd, _WAL_HEADER_SIZE)
+                    header_bytes = _pread_exact(wal_fd, 0, _WAL_HEADER_SIZE)
                 except RetainedWALError:
                     raise
                 except OSError as exc:
                     raise RetainedWALError(
-                        wal_recovery_message(display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}")
+                        ambiguous_sidecar_recovery_message(
+                            display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}"
+                        )
                     ) from exc
                 finally:
                     os.close(wal_fd)
-                _verify_genuine_wal_file(display_root, path, wal_path, fd_stat.st_size, header_bytes)
+                wal_page_size = _verify_genuine_wal_file(display_root, path, wal_path, fd_stat.st_size, header_bytes)
 
+        primary_hdr = get_db_hdr()
+        if primary_hdr is not None:
+            primary_is_wal, primary_page_size = primary_hdr
+            if not primary_is_wal:
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(
+                        display_root, path, f"{wal_path.name} exists alongside non-WAL database"
+                    )
+                )
+            if wal_page_size > 0 and primary_page_size > 0 and wal_page_size != primary_page_size:
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(
+                        display_root, path, f"{wal_path.name} page size does not match database"
+                    )
+                )
+
+    shm_is_interrupted = False
     shm_path = path.with_name(path.name + "-shm")
     shm_entry = lstat_path(display_root, shm_path, context=f"cannot inspect {shm_path.name}")
     if shm_entry is not None:
         if stat.S_ISLNK(shm_entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is a symlink")
+            )
         if not stat.S_ISREG(shm_entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a regular file")
+            )
         if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} aliases database file")
+            )
         if _process_has_open_inode(display_root, path, shm_path, shm_entry.st_dev, shm_entry.st_ino):
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
             )
-        if shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0:
+        primary_hdr = get_db_hdr()
+        allow_interrupted = bool(primary_hdr is not None and primary_hdr[0])
+        expected_page_size = primary_hdr[1] if (primary_hdr is not None and primary_hdr[1] > 0) else 0
+        if not allow_interrupted and (
+            shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0
+        ):
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+                ambiguous_sidecar_recovery_message(
+                    display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index"
+                )
             )
         try:
             shm_fd = os.open(os.fspath(shm_path), ro_flags)
         except FileNotFoundError:
-            return
+            return False
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is a symlink")
+                ) from exc
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+                ambiguous_sidecar_recovery_message(
+                    display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}"
+                )
             ) from exc
         try:
             fd_stat = os.fstat(shm_fd)
             if not stat.S_ISREG(fd_stat.st_mode):
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a regular file")
+                )
             if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
-                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
-            header_bytes = (
-                os.pread(shm_fd, _WAL_INDEX_HEADER_SIZE * 2, 0)
-                if hasattr(os, "pread")
-                else os.read(shm_fd, _WAL_INDEX_HEADER_SIZE * 2)
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} changed during inspection")
+                )
+            header_bytes = _pread_exact(shm_fd, 0, _WAL_INDEX_HEADER_SIZE * 2)
+            shm_is_interrupted = _verify_genuine_wal_index_shm(
+                display_root,
+                path,
+                shm_path,
+                fd_stat.st_size,
+                header_bytes,
+                expected_page_size,
+                shm_fd=shm_fd,
+                allow_interrupted=allow_interrupted,
             )
         except RetainedWALError:
             raise
         except OSError as exc:
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+                ambiguous_sidecar_recovery_message(
+                    display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}"
+                )
             ) from exc
         finally:
             os.close(shm_fd)
-        _verify_genuine_wal_index_shm(display_root, path, shm_path, fd_stat.st_size, header_bytes, 0)
+    return shm_is_interrupted
 
 
 def _is_valid_wal_index_header(hdr: bytes, page_size: int) -> bool:
@@ -919,31 +1117,34 @@ def _verify_genuine_wal_index_shm(
     size: int,
     header_bytes: bytes,
     page_size: int,
-) -> None:
-    """Confirm shm_path is a genuine SQLite WAL-index (-shm) file before unlinking.
+    *,
+    shm_fd: int | None = None,
+    allow_interrupted: bool = False,
+) -> bool:
+    """Confirm shm_path is a genuine SQLite WAL-index (-shm) file before open/unlink.
 
     Refuses ambiguous regular files (including recognizable SQLite databases, arbitrary
-    user files, 0-byte files, and uninitialized zero buffers) fail-closed so unrelated
-    stores sharing a directory are never deleted.
+    user files, short non-zero files, and uninitialized zero buffers beside non-WAL
+    databases) fail-closed so unrelated stores sharing a directory are never modified.
+
+    Returns True iff shm_path was accepted specifically as an interrupted SQLite
+    WAL-index initialization (zero-filled initial region or valid region 0 plus
+    zero-filled partial trailing region) when allow_interrupted is True.
     """
     if header_bytes[:16] == SQLITE_MAGIC:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is a SQLite database, not a WAL index")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is a SQLite database, not a WAL index")
         )
-    if size < _WAL_INDEX_REGION_SIZE or size % _WAL_INDEX_REGION_SIZE != 0:
-        raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
-        )
-    if len(header_bytes) < _WAL_INDEX_HEADER_SIZE * 2:
-        raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
-        )
-    hdr1 = header_bytes[:_WAL_INDEX_HEADER_SIZE]
-    hdr2 = header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2]
-    if not (_is_valid_wal_index_header(hdr1, page_size) or _is_valid_wal_index_header(hdr2, page_size)):
-        raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
-        )
+    if size >= _WAL_INDEX_REGION_SIZE and size % _WAL_INDEX_REGION_SIZE == 0 and len(header_bytes) >= _WAL_INDEX_HEADER_SIZE * 2:
+        hdr1 = header_bytes[:_WAL_INDEX_HEADER_SIZE]
+        hdr2 = header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2]
+        if _is_valid_wal_index_header(hdr1, page_size) or _is_valid_wal_index_header(hdr2, page_size):
+            return False
+    if allow_interrupted and shm_fd is not None and _is_interrupted_wal_index_shm(shm_fd, size, header_bytes, page_size):
+        return True
+    raise RetainedWALError(
+        ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+    )
 
 
 def _verify_converted_delete_mode(
@@ -997,7 +1198,9 @@ def _inspect_or_convert_live_store(
     entry = lstat_path(display_root, target, context="cannot inspect database path")
     if entry is None:
         if has_sidecars:
-            raise RetainedWALError(wal_recovery_message(display_root, target, "orphan WAL sidecar files exist"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, target, "orphan WAL sidecar files exist")
+            )
         return False
     if stat.S_ISLNK(entry.st_mode):
         raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
@@ -1006,12 +1209,19 @@ def _inspect_or_convert_live_store(
     if entry.st_size == 0:
         if has_sidecars:
             raise RetainedWALError(
-                wal_recovery_message(display_root, target, "orphan WAL sidecar files exist alongside empty database file")
+                ambiguous_sidecar_recovery_message(
+                    display_root, target, "orphan WAL sidecar files exist alongside empty database file"
+                )
             )
         return False
 
+    shm_is_interrupted = False
     if has_sidecars:
-        _validate_existing_sidecars_before_open(display_root, target)
+        shm_is_interrupted = _validate_existing_sidecars_before_open(display_root, target)
+        if shm_is_interrupted and not convert:
+            # Avoid letting a normal mode=rw probe extend/modify an interrupted -shm before
+            # explicit exclusive WAL-without-shm conversion runs.
+            return True
 
     conn: sqlite3.Connection | None = None
     try:
@@ -1019,7 +1229,13 @@ def _inspect_or_convert_live_store(
         try:
             conn = _connect_live_sqlite(rw_uri, tracking_path=target, uri=True, timeout=0.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout=0")
+            if shm_is_interrupted:
+                lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+                if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
+                    raise RetainedWALError(wal_recovery_message(display_root, target, "could not enter exclusive locking mode"))
             row = conn.execute("PRAGMA journal_mode").fetchone()
+        except RetainedWALError:
+            raise
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if ("locked" in msg or "busy" in msg) and not has_sidecars:
@@ -1031,7 +1247,9 @@ def _inspect_or_convert_live_store(
         except sqlite3.DatabaseError:
             if has_sidecars:
                 raise RetainedWALError(
-                    wal_recovery_message(display_root, target, "orphan WAL sidecar files exist alongside invalid database file")
+                    ambiguous_sidecar_recovery_message(
+                        display_root, target, "orphan WAL sidecar files exist alongside invalid database file"
+                    )
                 )
             return False
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
@@ -1050,6 +1268,16 @@ def _inspect_or_convert_live_store(
                 conn.execute("BEGIN EXCLUSIVE")
                 conn.execute("COMMIT")
                 _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+                if shm_is_interrupted:
+                    _unlink_stale_shm_under_exclusive_lock(display_root, target, conn, allow_interrupted_shm=True)
+                    conn.execute("PRAGMA locking_mode=NORMAL")
+                    conn.execute("SELECT 1").fetchone()
+            elif shm_is_interrupted:
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(
+                        display_root, target, f"{target.name}-shm is not a recognized SQLite WAL index"
+                    )
+                )
             else:
                 # Database is already non-WAL (typically DELETE) with leftover sidecars such as a
                 # stale regular -shm left after an interrupted cleanup. Acquire an exclusive
@@ -1088,6 +1316,8 @@ def _unlink_stale_shm_under_exclusive_lock(
     display_root: Path | None,
     path: Path,
     conn: sqlite3.Connection,
+    *,
+    allow_interrupted_shm: bool = False,
 ) -> None:
     """Remove a genuine stale SQLite WAL-index (-shm) file while holding an exclusive DB lock.
 
@@ -1096,7 +1326,8 @@ def _unlink_stale_shm_under_exclusive_lock(
     or unlinking any pre-existing -shm file left behind by a crash or read-only opener.
     Live on-demand opens (plugin DBs and workspace Kanban boards) also call this helper
     under BEGIN EXCLUSIVE when a DELETE-mode database still has a stale regular -shm
-    sidecar with no -wal.
+    sidecar with no -wal, or after exclusive WAL-without-shm recovery of an interrupted
+    -shm initialization.
 
     Caller must hold an exclusive OS lock on path and have already verified DELETE mode.
     Refuses ambiguous files (including SQLite databases or arbitrary files placed at the
@@ -1105,25 +1336,37 @@ def _unlink_stale_shm_under_exclusive_lock(
     """
     wal_path = path.with_name(path.name + "-wal")
     if lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}") is not None:
-        return
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(
+                display_root, path, f"{wal_path.name} exists alongside DELETE-mode database"
+            )
+        )
     shm_path = path.with_name(path.name + "-shm")
     shm_entry = lstat_path(display_root, shm_path, context=f"cannot inspect {shm_path.name}")
     if shm_entry is None:
         return
     if stat.S_ISLNK(shm_entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is a symlink")
+        )
     if not stat.S_ISREG(shm_entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a regular file")
+        )
     db_entry = lstat_path(display_root, path, context="cannot inspect database path")
     if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} aliases database file")
+        )
     if _process_has_open_inode(display_root, path, shm_path, shm_entry.st_dev, shm_entry.st_ino):
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
         )
-    if shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0:
+    if not allow_interrupted_shm and (
+        shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0
+    ):
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+            ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
         )
 
     ps_row = conn.execute("PRAGMA page_size").fetchone()
@@ -1136,23 +1379,42 @@ def _unlink_stale_shm_under_exclusive_lock(
         return
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is a symlink")
+            ) from exc
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"cannot open stale {shm_path.name}: {type(exc).__name__}")
+            ambiguous_sidecar_recovery_message(
+                display_root, path, f"cannot open stale {shm_path.name}: {type(exc).__name__}"
+            )
         ) from exc
     try:
         fd_stat = os.fstat(shm_fd)
         if not stat.S_ISREG(fd_stat.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} is not a regular file")
+            )
         if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
-            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, f"{shm_path.name} changed during inspection")
+            )
         try:
-            header_bytes = os.pread(shm_fd, _WAL_INDEX_HEADER_SIZE * 2, 0) if hasattr(os, "pread") else os.read(shm_fd, _WAL_INDEX_HEADER_SIZE * 2)
+            header_bytes = _pread_exact(shm_fd, 0, _WAL_INDEX_HEADER_SIZE * 2)
         except OSError as exc:
             raise RetainedWALError(
-                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+                ambiguous_sidecar_recovery_message(
+                    display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}"
+                )
             ) from exc
-        _verify_genuine_wal_index_shm(display_root, path, shm_path, fd_stat.st_size, header_bytes, page_size)
+        _verify_genuine_wal_index_shm(
+            display_root,
+            path,
+            shm_path,
+            fd_stat.st_size,
+            header_bytes,
+            page_size,
+            shm_fd=shm_fd,
+            allow_interrupted=allow_interrupted_shm,
+        )
         if fcntl is not None:
             try:
                 fcntl.lockf(shm_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1178,7 +1440,7 @@ def _unlink_stale_shm_under_exclusive_lock(
 
 def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> None:
     """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
-    _validate_existing_sidecars_before_open(display_root, path)
+    shm_is_interrupted = _validate_existing_sidecars_before_open(display_root, path)
     conn: sqlite3.Connection | None = None
     try:
         conn = _connect_live_sqlite(path, tracking_path=path, timeout=0.0, isolation_level=None)
@@ -1190,8 +1452,16 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         # opener fails fast instead of losing uncheckpointed WAL frames.
         conn.execute("BEGIN EXCLUSIVE")
         conn.execute("COMMIT")
-        _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
-        _unlink_stale_shm_under_exclusive_lock(display_root, path, conn)
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        mode_before = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else ""
+        if mode_before != "delete":
+            _checkpoint_and_switch_open_connection_to_delete(display_root, path, conn)
+        _unlink_stale_shm_under_exclusive_lock(
+            display_root,
+            path,
+            conn,
+            allow_interrupted_shm=(shm_is_interrupted and mode_before == "wal"),
+        )
         conn.execute("PRAGMA locking_mode=NORMAL")
         conn.execute("SELECT 1").fetchone()
     except RetainedWALError:
