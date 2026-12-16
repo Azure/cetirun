@@ -143,6 +143,22 @@ func (p *PreparedRelease) ReconcileExpectation() (sandboxworkload.ReconcileExpec
 	return result, err
 }
 
+// RegistryIsolationValues returns values for registry credential isolation
+// checks, stripping only operator-managed Sandbox proxy surfaces verified
+// against the sealed bundle.
+func (p *PreparedRelease) RegistryIsolationValues() (map[string]any, error) {
+	if p == nil {
+		return nil, fmt.Errorf("prepared release is unavailable")
+	}
+	if p.sandboxBundle == nil {
+		return p.Values, nil
+	}
+	if p.sealedInput != p.inputDigest() {
+		return nil, fmt.Errorf("prepared Sandbox release is unsealed")
+	}
+	return p.sandboxBundle.RegistryIsolationValues(p.Values)
+}
+
 func applySandboxChartValues(chrt *chart.Chart, values map[string]any, bundle *sandboxworkload.Bundle) (map[string]any, error) {
 	values, err := bundle.Apply(values)
 	if err != nil {
