@@ -20,8 +20,10 @@
 #    diagnostic Pods mounting an export should set securityContext.runAsGroup: 1024
 #    alongside runAsUser: 1024 and fsGroup: 1024 (matching CetiRun Agent containers).
 # 5. Do not exempt the NFS server IP via Unbounded nonMasqueradeCIDRs (controller
-#    traffic must arrive masqueraded to the flex-gw-* LAN IP with a reserved port
-#    < 1024, without mountOptions 'noresvport'). Under Unbounded
+#    traffic must arrive masqueraded to the flex-gw-* default IPv4 LAN NIC with a
+#    reserved port < 1024, without mountOptions 'noresvport'; on multi-NIC hosts,
+#    route the NFS server out flex-gw-*'s default IPv4 interface where
+#    UNBOUNDED-MASQUERADE applies). Under Unbounded
 #    node.manageSameSitePodRoutes: true + Cilium routingMode: native, flex-gw-*
 #    returns NFS replies to <AKS_POD_CIDR> directly over unbounded0 without any
 #    policy-route workaround.

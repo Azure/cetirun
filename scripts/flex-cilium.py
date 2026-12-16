@@ -170,7 +170,7 @@ NFS_PROVISIONER_SECRET_PARAM_KEYS = frozenset({
 
 
 def _validate_nfs_delete_options_override(params):
-    """Reject unverified provisioner-secret or read-only parameter mount overrides used during DeleteVolume."""
+    """Reject unverified provisioner-secret overrides and unsupported mount-option StorageClass parameters."""
     if not isinstance(params, dict):
         return ""
     for raw_k, raw_v in params.items():
@@ -179,13 +179,8 @@ def _validate_nfs_delete_options_override(params):
         k_low = raw_k.strip().lower()
         if k_low in NFS_PROVISIONER_SECRET_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
             return f"nfs-provisioner-secret-delete-options-unverified:{k_low}"
-        if k_low in ("mountoptions", "deletemountoptions") and raw_v is not None:
-            raw_s = str(raw_v)
-            if not raw_s.strip():
-                return f"nfs-delete-mount-options-override-invalid:{k_low}"
-            override_err = _validate_nfs_mount_options([raw_s])
-            if override_err:
-                return f"nfs-delete-mount-options-override-{override_err}"
+        if k_low in ("mountoptions", "deletemountoptions"):
+            return f"nfs-unsupported-storageclass-parameter:{k_low}"
     return ""
 
 

@@ -11733,7 +11733,17 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
             (
                 "readonly-param-mountoptions-override",
                 {"sc_parameters": {"mountOptions": "nfsvers=4.1,hard,ro"}},
-                "nfs-readonly-mount-option-unsupported",
+                "nfs-unsupported-storageclass-parameter:mountoptions",
+            ),
+            (
+                "writable-param-mountoptions-rejected",
+                {"sc_parameters": {"mountOptions": "nfsvers=4.1,hard"}},
+                "nfs-unsupported-storageclass-parameter:mountoptions",
+            ),
+            (
+                "writable-param-deletemountoptions-rejected",
+                {"sc_parameters": {"deleteMountOptions": "nfsvers=4.1,hard"}},
+                "nfs-unsupported-storageclass-parameter:deletemountoptions",
             ),
         ):
             with self.subTest(round3_stage2=label):
