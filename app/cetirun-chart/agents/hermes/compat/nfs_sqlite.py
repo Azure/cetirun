@@ -324,7 +324,7 @@ def _nfs_delete_applies_to_path(path: Path) -> bool:
         if mount_kind == "non-nfs":
             return False
         raise RetainedWALError(
-            wal_recovery_message(None, path, "cannot verify filesystem mount type for database path")
+            ambiguous_sidecar_recovery_message(None, path, "cannot verify filesystem mount type for database path")
         )
 
     mount_kind = _inspect_path_nfs_mount(path)
@@ -342,7 +342,7 @@ def _nfs_delete_applies_to_path(path: Path) -> bool:
         if mount_kind == "non-nfs":
             return False
         raise RetainedWALError(
-            wal_recovery_message(None, path, "cannot verify filesystem mount type for database path")
+            ambiguous_sidecar_recovery_message(None, path, "cannot verify filesystem mount type for database path")
         )
     return False
 
@@ -391,10 +391,14 @@ def lstat_path(
     path: Path,
     *,
     context: str = "filesystem lookup failed",
-    ambiguous_sidecar: bool = False,
+    ambiguous_sidecar: bool = True,
     target_path: Path | None = None,
 ) -> os.stat_result | None:
-    """Strict lstat wrapper that converts indeterminate lookup OSErrors into RetainedWALError."""
+    """Strict lstat wrapper that converts indeterminate lookup OSErrors into RetainedWALError.
+
+    Always defaults to preservation-first guidance because ownership of the file set
+    cannot be established when a lookup fails.
+    """
     try:
         return _lstat_entry(path)
     except OSError as exc:
@@ -456,7 +460,7 @@ def _canonical_parent_target(display_root: Path | None, path: Path) -> Path:
         return parent_real / path.name
     except OSError as exc:
         raise RetainedWALError(
-            wal_recovery_message(display_root, path, f"cannot resolve database path: {type(exc).__name__}")
+            ambiguous_sidecar_recovery_message(display_root, path, f"cannot resolve database path: {type(exc).__name__}")
         ) from exc
 
 
@@ -553,22 +557,24 @@ def is_path_on_governed_home(path: Path) -> bool:
         scope_root, anchor = _governed_home_boundary()
     except OSError as exc:
         raise RetainedWALError(
-            wal_recovery_message(None, path, f"cannot verify governed HOME root: {type(exc).__name__}")
+            ambiguous_sidecar_recovery_message(None, path, f"cannot verify governed HOME root: {type(exc).__name__}")
         ) from exc
     if scope_root is None or anchor is None:
-        raise RetainedWALError(wal_recovery_message(None, path, "cannot determine governed HOME root"))
+        raise RetainedWALError(ambiguous_sidecar_recovery_message(None, path, "cannot determine governed HOME root"))
     try:
         target_real = _realpath_with_retry(path)
     except OSError as exc:
         raise RetainedWALError(
-            wal_recovery_message(scope_root, path, f"cannot resolve database path: {type(exc).__name__}")
+            ambiguous_sidecar_recovery_message(scope_root, path, f"cannot resolve database path: {type(exc).__name__}")
         ) from exc
     if target_real != scope_root and not target_real.is_relative_to(scope_root):
         return False
     anchor_dev = _path_device(anchor)
     target_dev = _path_device(target_real)
     if anchor_dev is None or target_dev is None:
-        raise RetainedWALError(wal_recovery_message(scope_root, path, "cannot verify governed HOME mount device"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(scope_root, path, "cannot verify governed HOME mount device")
+        )
     return target_dev == anchor_dev
 
 
@@ -602,6 +608,25 @@ def validate_plugin_db_filename(filename: str) -> str:
             f"invalid plugin db filename: {filename!r} uses a reserved SQLite sidecar suffix"
         )
     return filename
+
+
+def validate_sqlite_store_path(path: Path) -> Path:
+    """Reject SQLite sidecar suffixes on writable SQLite store paths (including resolved
+    symlink targets) so distinct writable boards and plugin stores stay disjoint from
+    each other's -journal, -wal, and -shm companion files in both directions."""
+    if not path.name or path.name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+        raise ValueError(
+            f"invalid sqlite database path: {path.name!r} uses a reserved SQLite sidecar suffix"
+        )
+    try:
+        resolved = _realpath_with_retry(path)
+    except OSError:
+        return path
+    if resolved.name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+        raise ValueError(
+            f"invalid sqlite database path: {resolved.name!r} uses a reserved SQLite sidecar suffix"
+        )
+    return path
 
 
 def ambiguous_sidecar_recovery_message(display_root: Path | None, path: Path, detail: str) -> str:
@@ -671,7 +696,9 @@ def resolve_database(
         if entry is None:
             return None
         if stat.S_ISLNK(entry.st_mode):
-            raise RetainedWALError(wal_recovery_message(display_root, current, "database parent directory is a symlink"))
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, current, "database parent directory is a symlink")
+            )
         if not stat.S_ISDIR(entry.st_mode):
             return None
     target = current / relative.parts[-1]
@@ -684,14 +711,16 @@ def resolve_database(
             raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, target, detail))
         return None
     if stat.S_ISLNK(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
+        raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, target, "database path is a symlink"))
     if not stat.S_ISREG(entry.st_mode):
         if allow_directory_fallback and stat.S_ISDIR(entry.st_mode):
             if has_sidecars or has_journal:
                 detail = "orphan WAL sidecar files exist" if has_sidecars else "orphan rollback journal file exists"
                 raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, target, detail))
             return None
-        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is not a regular file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, target, "database path is not a regular file")
+        )
     return target
 
 
@@ -726,14 +755,18 @@ def sqlite_wal_status(display_root: Path | None, path: Path) -> tuple[bool, bool
             )
         return False, False, False
     if stat.S_ISLNK(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
+        raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, path, "database path is a symlink"))
     if not stat.S_ISREG(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is not a regular file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, "database path is not a regular file")
+        )
     try:
         with path.open("rb") as handle:
             header = handle.read(20)
     except OSError as exc:
-        raise RetainedWALError(wal_recovery_message(display_root, path, f"unreadable file: {type(exc).__name__}")) from exc
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"unreadable file: {type(exc).__name__}")
+        ) from exc
     if len(header) < 20 or header[:16] != SQLITE_MAGIC:
         if has_sidecars:
             raise RetainedWALError(
@@ -780,11 +813,14 @@ def _connect_live_sqlite(
     return connect_tracked(target, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
 
 
+_WAL_CKSUM_UNPACK_LE = struct.Struct("<II").iter_unpack
+_WAL_CKSUM_UNPACK_BE = struct.Struct(">II").iter_unpack
+
+
 def _wal_checksum_update(s0: int, s1: int, data: bytes, *, big_endian: bool) -> tuple[int, int]:
     """Update SQLite's 64-bit cumulative WAL checksum over 8-byte words."""
-    fmt = ">II" if big_endian else "<II"
-    for offset in range(0, len(data), 8):
-        x0, x1 = struct.unpack_from(fmt, data, offset)
+    unpacker = _WAL_CKSUM_UNPACK_BE if big_endian else _WAL_CKSUM_UNPACK_LE
+    for x0, x1 in unpacker(data):
         s0 = (s0 + x0 + s1) & 0xFFFFFFFF
         s1 = (s1 + x1 + s0) & 0xFFFFFFFF
     return s0, s1
@@ -898,15 +934,23 @@ def _parse_wal_frame_pgnos(
     wal_fd: int,
     wal_size: int,
     unpacked_hdr: tuple[int, int, int, int, int, int, int, int],
+    *,
+    max_frames: int | None = None,
 ) -> list[int]:
     """Parse valid contiguous WAL frames (matching salt and cumulative 64-bit checksum)
-    and return their 1-based page numbers, mirroring SQLite's walIndexRecover()."""
+    and return their 1-based page numbers, mirroring SQLite's walIndexRecover().
+
+    When max_frames is provided, stops as soon as max_frames valid frames have been
+    verified so interrupted-index verification avoids scanning unneeded WAL tail frames.
+    """
     magic, _fmt, page_size, _ckpt_seq, salt0, salt1, s0, s1 = unpacked_hdr
     big_endian = magic == _WAL_MAGIC_BE
     stride = _WAL_FRAME_HEADER_SIZE + page_size
     pgnos: list[int] = []
     offset = _WAL_HEADER_SIZE
     while offset + stride <= wal_size:
+        if max_frames is not None and len(pgnos) >= max_frames:
+            break
         frame_hdr = _pread_exact(wal_fd, offset, _WAL_FRAME_HEADER_SIZE)
         if len(frame_hdr) != _WAL_FRAME_HEADER_SIZE:
             break
@@ -925,10 +969,54 @@ def _parse_wal_frame_pgnos(
     return pgnos
 
 
+def _rollback_journal_page_cksum(page_data: bytes, nonce: int) -> int:
+    """Compute SQLite's pager_cksum() over a rollback journal page record."""
+    cksum = nonce & 0xFFFFFFFF
+    idx = len(page_data) - 200
+    while idx > 0:
+        cksum = (cksum + page_data[idx]) & 0xFFFFFFFF
+        idx -= 200
+    return cksum
+
+
+def _parse_rollback_journal_header(
+    hdr: bytes,
+    expected_page_size: int,
+    *,
+    primary_is_empty: bool,
+) -> tuple[bool, tuple[bytes, int, int, int, int, int] | None]:
+    """Validate a 28-byte SQLite rollback journal header.
+
+    Never accepts an all-zero 28-byte header (which cannot be distinguished from an
+    unrelated workspace file starting with zero bytes). Accepts both synced headers
+    (_ROLLBACK_JOURNAL_MAGIC) and active pre-sync headers (8-byte zero magic with
+    valid non-zero power-of-2 sector_size and matching SQLite page_size).
+    """
+    if len(hdr) < _ROLLBACK_JOURNAL_HEADER_SIZE:
+        return False, None
+    magic = hdr[:8]
+    if magic not in (_ROLLBACK_JOURNAL_MAGIC, b"\x00" * 8):
+        return False, None
+    if not any(hdr):
+        return False, None
+    n_page, nonce, init_db_size, sector_size, page_size = struct.unpack_from(">IIIII", hdr, 8)
+    if not (512 <= sector_size <= 65536 and (sector_size & (sector_size - 1)) == 0):
+        return False, None
+    if page_size not in _VALID_SQLITE_PAGE_SIZES:
+        return False, None
+    if expected_page_size > 0 and page_size != expected_page_size:
+        return False, None
+    if primary_is_empty and init_db_size != 0:
+        return False, None
+    return True, (magic, n_page, nonce, init_db_size, sector_size, page_size)
+
+
 def _verify_genuine_rollback_journal_fd(
     journal_fd: int,
     size: int,
     expected_page_size: int,
+    *,
+    primary_is_empty: bool = False,
 ) -> tuple[bool, str]:
     """Confirm a -journal file is a genuine SQLite rollback journal (not a sibling DB or arbitrary file)."""
     if size == 0:
@@ -937,30 +1025,65 @@ def _verify_genuine_rollback_journal_fd(
     if hdr[:16] == SQLITE_MAGIC:
         return False, "is a SQLite database, not a rollback journal"
     if size < _ROLLBACK_JOURNAL_HEADER_SIZE:
-        if not any(hdr):
-            return True, ""
         return False, "is not a recognized SQLite rollback journal"
-    # SQLite writes the rollback journal header fields (nonce, db size, sector size, page size)
-    # with an 8-byte zero magic before sync, then writes _ROLLBACK_JOURNAL_MAGIC on sync (and
-    # zeroes the header on PERSIST/TRUNCATE commit).
-    if hdr[:8] == _ROLLBACK_JOURNAL_MAGIC:
-        _n_page, _nonce, _init_db_size, sector_size, page_size = struct.unpack_from(">IIIII", hdr, 8)
-        sector_ok = sector_size == 0 or (512 <= sector_size <= 65536 and (sector_size & (sector_size - 1)) == 0)
-        page_ok = page_size == 0 or (
-            page_size in _VALID_SQLITE_PAGE_SIZES and (expected_page_size == 0 or page_size == expected_page_size)
-        )
-        if sector_ok and page_ok:
-            return True, ""
-    elif hdr[:8] == b"\x00" * 8:
-        if not any(hdr):
-            return True, ""
-        _n_page, _nonce, _init_db_size, sector_size, page_size = struct.unpack_from(">IIIII", hdr, 8)
-        sector_ok = 512 <= sector_size <= 65536 and (sector_size & (sector_size - 1)) == 0
-        page_ok = page_size in _VALID_SQLITE_PAGE_SIZES and (
-            expected_page_size == 0 or page_size == expected_page_size
-        )
-        if sector_ok and page_ok:
-            return True, ""
+    ok, parsed = _parse_rollback_journal_header(hdr, expected_page_size, primary_is_empty=primary_is_empty)
+    if not ok or parsed is None:
+        return False, "is not a recognized SQLite rollback journal"
+    magic, n_page, nonce, init_db_size, sector_size, page_size = parsed
+
+    # Header sector padding [28 .. min(size, sector_size)) is always strictly zero in SQLite.
+    pad_len = min(size, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
+    if pad_len > 0 and not _is_all_zero_range(journal_fd, _ROLLBACK_JOURNAL_HEADER_SIZE, pad_len):
+        return False, "is not a recognized SQLite rollback journal"
+    if size <= sector_size:
+        return True, ""
+
+    # For an initial transaction on an empty (0-page) primary, there are no original pages to
+    # preserve; every subsequent sector_size block must be another valid init_db_size=0 header
+    # sector (e.g., cache spill / sub-journal boundary) with zero sector padding.
+    if init_db_size == 0:
+        offset = sector_size
+        while offset < size:
+            rem = size - offset
+            if rem < _ROLLBACK_JOURNAL_HEADER_SIZE:
+                return False, "is not a recognized SQLite rollback journal"
+            sub_hdr = _pread_exact(journal_fd, offset, _ROLLBACK_JOURNAL_HEADER_SIZE)
+            sub_ok, sub_parsed = _parse_rollback_journal_header(
+                sub_hdr, page_size, primary_is_empty=True
+            )
+            if not sub_ok or sub_parsed is None:
+                return False, "is not a recognized SQLite rollback journal"
+            if sub_parsed[4] != sector_size or sub_parsed[5] != page_size:
+                return False, "is not a recognized SQLite rollback journal"
+            sub_pad = min(rem, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
+            if sub_pad > 0 and not _is_all_zero_range(journal_fd, offset + _ROLLBACK_JOURNAL_HEADER_SIZE, sub_pad):
+                return False, "is not a recognized SQLite rollback journal"
+            offset += sector_size
+        return True, ""
+
+    # Non-empty primary with bytes beyond the first header sector: validate the first page record
+    # (pgno within [1, init_db_size] and exact SQLite pager_cksum), or a valid chained header sector.
+    record_size = 4 + page_size + 4
+    if size >= sector_size + record_size:
+        rec = _pread_exact(journal_fd, sector_size, record_size)
+        if len(rec) == record_size:
+            pgno = struct.unpack_from(">I", rec, 0)[0]
+            stored_cksum = struct.unpack_from(">I", rec, 4 + page_size)[0]
+            if 1 <= pgno <= init_db_size and stored_cksum == _rollback_journal_page_cksum(rec[4 : 4 + page_size], nonce):
+                return True, ""
+    if n_page == 0 and size >= sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE:
+        next_hdr = _pread_exact(journal_fd, sector_size, _ROLLBACK_JOURNAL_HEADER_SIZE)
+        next_ok, next_parsed = _parse_rollback_journal_header(next_hdr, page_size, primary_is_empty=False)
+        if next_ok and next_parsed is not None and next_parsed[4] == sector_size and next_parsed[5] == page_size:
+            next_pad = min(size - sector_size, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
+            if next_pad <= 0 or _is_all_zero_range(journal_fd, sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE, next_pad):
+                return True, ""
+    if magic == _ROLLBACK_JOURNAL_MAGIC and sector_size + 4 <= size < sector_size + record_size:
+        pgno_bytes = _pread_exact(journal_fd, sector_size, 4)
+        if len(pgno_bytes) == 4:
+            pgno = struct.unpack_from(">I", pgno_bytes, 0)[0]
+            if 1 <= pgno <= init_db_size:
+                return True, ""
     return False, "is not a recognized SQLite rollback journal"
 
 
@@ -1047,10 +1170,17 @@ def _verify_interrupted_frame_map_shm(
     size: int,
     header_bytes: bytes,
     page_size: int,
-    wal_pgnos: list[int],
+    wal_reader,
 ) -> bool:
-    """Return True iff shm_fd matches a SQLite walIndexRecover() interrupted after populating
-    some or all aPgno/aHash entries from the intact -wal before finalizing either WalIndexHdr."""
+    """Return True iff shm_fd matches a SQLite walIndexRecover() interrupted while copying
+    a privately built WAL-index region into shared memory before publishing WalIndexHdr.
+
+    Validates all -shm structural invariants first and only lazily invokes wal_reader(needed)
+    for the exact prefix of WAL frames referenced by -shm. Accepts any subset of hash slots
+    matching SQLite's deterministic open-addressed hash table (including 0 hash slots or a
+    partially copied aHash table where multiple page numbers lack hash slots yet), while
+    rejecting any mismatched pgno or stray non-zero hash entry.
+    """
     if size < _WAL_INDEX_REGION_SIZE or len(header_bytes) < _WAL_INDEX_HEADER_SIZE * 2:
         return False
     n_full = size // _WAL_INDEX_REGION_SIZE
@@ -1068,17 +1198,15 @@ def _verify_interrupted_frame_map_shm(
     # nBackfillAttempted (u32), notUsed0 (u32, zero on disk).
     n_backfill, rm0, rm1, rm2, rm3, rm4 = struct.unpack_from("=6I", ckpt, 0)
     n_backfill_attempted, not_used0 = struct.unpack_from("=2I", ckpt, 32)
-    max_wal = len(wal_pgnos)
-    if (
-        any(ckpt[24:32])
-        or not_used0 != 0
-        or n_backfill > max_wal
-        or n_backfill_attempted > max_wal
-        or rm0 != 0
-        or any(rm not in (0, 0xFFFFFFFF) and rm > max_wal for rm in (rm1, rm2, rm3, rm4))
-    ):
+    if any(ckpt[24:32]) or not_used0 != 0 or rm0 != 0:
         return False
+    max_ckpt_mark = max(
+        n_backfill,
+        n_backfill_attempted,
+        *(rm for rm in (rm1, rm2, rm3, rm4) if rm != 0xFFFFFFFF),
+    )
 
+    regions: list[tuple[list[int], list[int]]] = []
     total_populated = 0
     ended = False
     for region in range(n_full):
@@ -1103,27 +1231,37 @@ def _verify_interrupted_frame_map_shm(
             k_r += 1
         if ended and any(pgnos[k_r:]):
             return False
-        if total_populated + k_r > len(wal_pgnos):
+        if k_r == 0 and any(actual_hash):
             return False
-        expected_slice = wal_pgnos[total_populated:total_populated + k_r]
-        if list(pgnos[:k_r]) != expected_slice:
-            return False
-        if k_r == 0:
-            if any(actual_hash):
-                return False
-        else:
-            full_hash = _build_wal_index_hash_table(expected_slice)
-            if actual_hash != full_hash:
-                # Allow an interruption strictly between writing aPgno[K] and inserting K into aHash
-                # on the final populated frame.
-                partial_hash = _build_wal_index_hash_table(expected_slice[:-1])
-                if not ended or actual_hash != partial_hash:
-                    return False
+        regions.append((list(pgnos[:k_r]), actual_hash))
         total_populated += k_r
 
-    if total_populated > 0:
+    needed_frames = max(total_populated, max_ckpt_mark)
+    if needed_frames == 0:
+        # Zero frames populated yet (e.g., cleared/in-progress header right before frame 1 copy).
         return True
-    # Zero frames populated yet (e.g., cleared/in-progress header right before frame 1 append).
+    if wal_reader is None:
+        return False
+    wal_pgnos = wal_reader(needed_frames)
+    if wal_pgnos is None or len(wal_pgnos) < needed_frames:
+        return False
+
+    frame_offset = 0
+    for region_pgnos, actual_hash in regions:
+        k_r = len(region_pgnos)
+        if k_r == 0:
+            continue
+        expected_slice = wal_pgnos[frame_offset : frame_offset + k_r]
+        if region_pgnos != expected_slice:
+            return False
+        full_hash = _build_wal_index_hash_table(expected_slice)
+        # Because linear probing only writes empty slots, both a partial linear copy of the
+        # privately built region (leaving multiple page numbers without hash slots) and any
+        # partial sequential insertion prefix satisfy: every non-zero hash slot equals full_hash[h].
+        for actual_slot, expected_slot in zip(actual_hash, full_hash):
+            if actual_slot != 0 and actual_slot != expected_slot:
+                return False
+        frame_offset += k_r
     return True
 
 
@@ -1133,7 +1271,7 @@ def _is_interrupted_wal_index_shm(
     header_bytes: bytes,
     page_size: int,
     *,
-    wal_pgnos: list[int] | None = None,
+    wal_reader=None,
 ) -> bool:
     """Return True iff shm_fd matches a native SQLite interrupted WAL-index state.
 
@@ -1142,11 +1280,11 @@ def _is_interrupted_wal_index_shm(
     - Interrupted reattachment truncation (os_unix.c robust_ftruncate(fd, 3) + optional
       zero-extension): 1..32768 bytes starting with the native iVersion=3007000 prefix
       followed solely by 0x00 bytes.
-    - Interrupted walIndexRecover() frame-map population: >= 32768 bytes with uninitialized
-      or in-progress WalIndexHdr, valid WalCkptInfo, and aPgno/aHash matching a contiguous
-      prefix of the intact verified -wal file's frames.
     - Interrupted subsequent-region extension: > 32768 bytes with valid region-0 WalIndexHdr
       plus an all-zero partial trailing region.
+    - Interrupted walIndexRecover() region copy: >= 32768 bytes with uninitialized or
+      in-progress WalIndexHdr, valid WalCkptInfo, and aPgno/aHash matching a contiguous
+      prefix of the intact verified -wal file's frames (scanned lazily only when needed).
     """
     if header_bytes[:16] == SQLITE_MAGIC:
         return False
@@ -1161,8 +1299,8 @@ def _is_interrupted_wal_index_shm(
                 return True
             if header_bytes[:4] == _WAL_INDEX_VERSION_BYTES and _is_all_zero_range(shm_fd, 4, size - 4):
                 return True
-        if size == _WAL_INDEX_REGION_SIZE and wal_pgnos is not None:
-            return _verify_interrupted_frame_map_shm(shm_fd, size, header_bytes, page_size, wal_pgnos)
+        if size == _WAL_INDEX_REGION_SIZE and wal_reader is not None:
+            return _verify_interrupted_frame_map_shm(shm_fd, size, header_bytes, page_size, wal_reader)
         return False
     if size % _WAL_INDEX_REGION_SIZE != 0 and len(header_bytes) >= _WAL_INDEX_HEADER_SIZE * 2:
         hdr1 = header_bytes[:_WAL_INDEX_HEADER_SIZE]
@@ -1170,8 +1308,8 @@ def _is_interrupted_wal_index_shm(
         if _is_valid_wal_index_header(hdr1, page_size) or _is_valid_wal_index_header(hdr2, page_size):
             tail_offset = (size // _WAL_INDEX_REGION_SIZE) * _WAL_INDEX_REGION_SIZE
             return _is_all_zero_range(shm_fd, tail_offset, size - tail_offset)
-    if wal_pgnos is not None:
-        return _verify_interrupted_frame_map_shm(shm_fd, size, header_bytes, page_size, wal_pgnos)
+    if wal_reader is not None:
+        return _verify_interrupted_frame_map_shm(shm_fd, size, header_bytes, page_size, wal_reader)
     return False
 
 
@@ -1180,47 +1318,97 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
 
     Intended to run inside a short-lived isolated child process so the lock-owning
     parent process never calls open()/close() on the primary DB or any sidecar inode.
+    Validates -wal header bytes eagerly but defers full WAL frame scanning unless an
+    interrupted -shm frame map actually requires it.
     """
     ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     db_path = Path(payload["db_path"])
     expected_db_dev = payload.get("db_dev")
     expected_db_ino = payload.get("db_ino")
+    journal_info = payload.get("journal")
+    wal_info = payload.get("wal")
+    shm_info = payload.get("shm")
+    has_wal_or_shm = wal_info is not None or shm_info is not None
+    has_any_sidecar = has_wal_or_shm or journal_info is not None
 
     def fail(detail: str, *, ambiguous: bool = True) -> dict:
         return {"ok": False, "ambiguous": ambiguous, "detail": detail}
 
-    # 1. Always read and verify the primary DB's 20-byte SQLite header whenever any sidecar exists.
-    #    A failed/invalid primary read MUST fail closed (never return None and skip checks).
+    # 1. Always read and verify the primary DB's 20-byte SQLite header.
+    #    A failed/unreadable read MUST fail closed (never return None and skip checks).
     try:
         db_fd = os.open(os.fspath(db_path), ro_flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            return fail("database path is a symlink", ambiguous=False)
+            return fail("database path is a symlink")
         return fail(f"cannot inspect database header: {type(exc).__name__}")
     try:
         db_stat = os.fstat(db_fd)
         if not stat.S_ISREG(db_stat.st_mode):
-            return fail("database path is not a regular file", ambiguous=False)
+            return fail("database path is not a regular file")
         if expected_db_dev is not None and (db_stat.st_dev != expected_db_dev or db_stat.st_ino != expected_db_ino):
             return fail("database file changed during inspection")
-        if db_stat.st_size < 20:
-            return fail("orphan WAL sidecar files exist alongside invalid database file")
-        db_header = _pread_exact(db_fd, 0, 20)
+        db_size = db_stat.st_size
+        db_header = _pread_exact(db_fd, 0, min(db_size, 20)) if db_size > 0 else b""
     except OSError as exc:
         return fail(f"cannot inspect database header: {type(exc).__name__}")
     finally:
         os.close(db_fd)
 
-    if len(db_header) < 20 or db_header[:16] != SQLITE_MAGIC:
-        return fail("orphan WAL sidecar files exist alongside invalid database file")
-    primary_is_wal = db_header[18] == 2 or db_header[19] == 2
-    raw_ps = struct.unpack_from(">H", db_header, 16)[0]
-    primary_page_size = 65536 if raw_ps == 1 else raw_ps
-    if primary_page_size not in _VALID_SQLITE_PAGE_SIZES:
-        return fail("database header has unsupported page size")
+    primary_is_empty = db_size == 0
+    is_sqlite = False
+    primary_is_wal = False
+    primary_page_size = 0
+
+    if primary_is_empty:
+        if has_wal_or_shm:
+            return fail("orphan WAL sidecar files exist alongside empty database file")
+        if not has_any_sidecar:
+            return {
+                "ok": True,
+                "is_sqlite": False,
+                "primary_is_empty": True,
+                "primary_is_wal": False,
+                "primary_page_size": 0,
+                "shm_is_interrupted": False,
+                "shm_pin": None,
+            }
+    elif len(db_header) < 20 or db_header[:16] != SQLITE_MAGIC:
+        if has_any_sidecar:
+            detail = (
+                "orphan WAL sidecar files exist alongside invalid database file"
+                if has_wal_or_shm
+                else "orphan rollback journal file exists alongside invalid database file"
+            )
+            return fail(detail)
+        return {
+            "ok": True,
+            "is_sqlite": False,
+            "primary_is_empty": False,
+            "primary_is_wal": False,
+            "primary_page_size": 0,
+            "shm_is_interrupted": False,
+            "shm_pin": None,
+        }
+    else:
+        raw_ps = struct.unpack_from(">H", db_header, 16)[0]
+        primary_page_size = 65536 if raw_ps == 1 else raw_ps
+        if primary_page_size not in _VALID_SQLITE_PAGE_SIZES:
+            if has_any_sidecar:
+                return fail("database header has unsupported page size")
+            return {
+                "ok": True,
+                "is_sqlite": False,
+                "primary_is_empty": False,
+                "primary_is_wal": False,
+                "primary_page_size": 0,
+                "shm_is_interrupted": False,
+                "shm_pin": None,
+            }
+        is_sqlite = True
+        primary_is_wal = db_header[18] == 2 or db_header[19] == 2
 
     # 2. Validate pre-existing rollback journal (-journal), if present.
-    journal_info = payload.get("journal")
     if journal_info is not None:
         journal_path = Path(journal_info["path"])
         try:
@@ -1238,7 +1426,9 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                     return fail(f"{journal_path.name} is not a regular file")
                 if j_stat.st_dev != journal_info["dev"] or j_stat.st_ino != journal_info["ino"]:
                     return fail(f"{journal_path.name} changed during inspection")
-                ok, reason = _verify_genuine_rollback_journal_fd(j_fd, j_stat.st_size, primary_page_size)
+                ok, reason = _verify_genuine_rollback_journal_fd(
+                    j_fd, j_stat.st_size, primary_page_size, primary_is_empty=primary_is_empty
+                )
                 if not ok:
                     return fail(f"{journal_path.name} {reason}")
             except OSError as exc:
@@ -1246,101 +1436,119 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
             finally:
                 os.close(j_fd)
 
-    # 3. Validate pre-existing -wal, if present, and parse intact frame pgnos.
-    wal_pgnos: list[int] | None = None
-    wal_info = payload.get("wal")
-    if wal_info is not None:
-        wal_path = Path(wal_info["path"])
-        if not primary_is_wal:
-            return fail(f"{wal_path.name} exists alongside non-WAL database")
-        try:
-            wal_fd = os.open(os.fspath(wal_path), ro_flags)
-        except FileNotFoundError:
-            wal_fd = -1
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return fail(f"{wal_path.name} is a symlink")
-            return fail(f"cannot inspect {wal_path.name}: {type(exc).__name__}")
-        if wal_fd >= 0:
+    # 3. Validate pre-existing -wal header only (32 bytes); defer frame scanning unless -shm needs it.
+    wal_fd = -1
+    wal_size = 0
+    wal_unpacked_hdr = None
+    try:
+        if wal_info is not None:
+            wal_path = Path(wal_info["path"])
+            if not primary_is_wal:
+                return fail(f"{wal_path.name} exists alongside non-WAL database")
             try:
-                w_stat = os.fstat(wal_fd)
-                if not stat.S_ISREG(w_stat.st_mode):
-                    return fail(f"{wal_path.name} is not a regular file")
-                if w_stat.st_dev != wal_info["dev"] or w_stat.st_ino != wal_info["ino"]:
-                    return fail(f"{wal_path.name} changed during inspection")
-                if w_stat.st_size > 0:
-                    if w_stat.st_size < _WAL_HEADER_SIZE:
-                        return fail(f"{wal_path.name} is not a recognized SQLite WAL file")
-                    wal_hdr = _pread_exact(wal_fd, 0, _WAL_HEADER_SIZE)
-                    wal_page_size, hdr_or_err = _parse_wal_header_bytes(w_stat.st_size, wal_hdr)
-                    if wal_page_size is None:
-                        return fail(f"{wal_path.name} {hdr_or_err}")
-                    if wal_page_size != primary_page_size:
-                        return fail(f"{wal_path.name} page size does not match database")
-                    wal_pgnos = _parse_wal_frame_pgnos(wal_fd, w_stat.st_size, hdr_or_err)
-                else:
-                    wal_pgnos = []
+                wal_fd = os.open(os.fspath(wal_path), ro_flags)
+            except FileNotFoundError:
+                wal_fd = -1
             except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return fail(f"{wal_path.name} is a symlink")
                 return fail(f"cannot inspect {wal_path.name}: {type(exc).__name__}")
-            finally:
-                os.close(wal_fd)
+            if wal_fd >= 0:
+                try:
+                    w_stat = os.fstat(wal_fd)
+                    if not stat.S_ISREG(w_stat.st_mode):
+                        return fail(f"{wal_path.name} is not a regular file")
+                    if w_stat.st_dev != wal_info["dev"] or w_stat.st_ino != wal_info["ino"]:
+                        return fail(f"{wal_path.name} changed during inspection")
+                    wal_size = w_stat.st_size
+                    if wal_size > 0:
+                        if wal_size < _WAL_HEADER_SIZE:
+                            return fail(f"{wal_path.name} is not a recognized SQLite WAL file")
+                        wal_hdr = _pread_exact(wal_fd, 0, _WAL_HEADER_SIZE)
+                        wal_page_size, hdr_or_err = _parse_wal_header_bytes(wal_size, wal_hdr)
+                        if wal_page_size is None:
+                            return fail(f"{wal_path.name} {hdr_or_err}")
+                        if wal_page_size != primary_page_size:
+                            return fail(f"{wal_path.name} page size does not match database")
+                        wal_unpacked_hdr = hdr_or_err
+                except OSError as exc:
+                    return fail(f"cannot inspect {wal_path.name}: {type(exc).__name__}")
 
-    # 4. Validate pre-existing -shm, if present, and pin exact (dev, ino, size, sha256).
-    shm_is_interrupted = False
-    shm_pin: dict | None = None
-    shm_info = payload.get("shm")
-    if shm_info is not None:
-        shm_path = Path(shm_info["path"])
-        try:
-            shm_fd = os.open(os.fspath(shm_path), ro_flags)
-        except FileNotFoundError:
-            shm_fd = -1
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return fail(f"{shm_path.name} is a symlink")
-            return fail(f"cannot inspect {shm_path.name}: {type(exc).__name__}")
-        if shm_fd >= 0:
+        def _lazy_wal_reader(needed_frames: int) -> list[int] | None:
+            if wal_fd < 0:
+                return None
+            if wal_size == 0 or wal_unpacked_hdr is None:
+                return []
+            stride = _WAL_FRAME_HEADER_SIZE + wal_unpacked_hdr[2]
+            max_possible = max(0, (wal_size - _WAL_HEADER_SIZE) // stride)
+            if needed_frames > max_possible:
+                return None
+            return _parse_wal_frame_pgnos(wal_fd, wal_size, wal_unpacked_hdr, max_frames=needed_frames)
+
+        # 4. Validate pre-existing -shm, if present, and pin exact (dev, ino, size, sha256).
+        shm_is_interrupted = False
+        shm_pin: dict | None = None
+        if shm_info is not None:
+            shm_path = Path(shm_info["path"])
             try:
-                s_stat = os.fstat(shm_fd)
-                if not stat.S_ISREG(s_stat.st_mode):
-                    return fail(f"{shm_path.name} is not a regular file")
-                if s_stat.st_dev != shm_info["dev"] or s_stat.st_ino != shm_info["ino"]:
-                    return fail(f"{shm_path.name} changed during inspection")
-                header_bytes = _pread_exact(shm_fd, 0, _WAL_INDEX_HEADER_SIZE * 2)
-                if header_bytes[:16] == SQLITE_MAGIC:
-                    return fail(f"{shm_path.name} is a SQLite database, not a WAL index")
-                valid_complete = (
-                    s_stat.st_size >= _WAL_INDEX_REGION_SIZE
-                    and s_stat.st_size % _WAL_INDEX_REGION_SIZE == 0
-                    and len(header_bytes) >= _WAL_INDEX_HEADER_SIZE * 2
-                    and (
-                        _is_valid_wal_index_header(header_bytes[:_WAL_INDEX_HEADER_SIZE], primary_page_size)
-                        or _is_valid_wal_index_header(
-                            header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2], primary_page_size
+                shm_fd = os.open(os.fspath(shm_path), ro_flags)
+            except FileNotFoundError:
+                shm_fd = -1
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return fail(f"{shm_path.name} is a symlink")
+                return fail(f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+            if shm_fd >= 0:
+                try:
+                    s_stat = os.fstat(shm_fd)
+                    if not stat.S_ISREG(s_stat.st_mode):
+                        return fail(f"{shm_path.name} is not a regular file")
+                    if s_stat.st_dev != shm_info["dev"] or s_stat.st_ino != shm_info["ino"]:
+                        return fail(f"{shm_path.name} changed during inspection")
+                    header_bytes = _pread_exact(shm_fd, 0, _WAL_INDEX_HEADER_SIZE * 2)
+                    if header_bytes[:16] == SQLITE_MAGIC:
+                        return fail(f"{shm_path.name} is a SQLite database, not a WAL index")
+                    valid_complete = (
+                        s_stat.st_size >= _WAL_INDEX_REGION_SIZE
+                        and s_stat.st_size % _WAL_INDEX_REGION_SIZE == 0
+                        and len(header_bytes) >= _WAL_INDEX_HEADER_SIZE * 2
+                        and (
+                            _is_valid_wal_index_header(header_bytes[:_WAL_INDEX_HEADER_SIZE], primary_page_size)
+                            or _is_valid_wal_index_header(
+                                header_bytes[_WAL_INDEX_HEADER_SIZE:_WAL_INDEX_HEADER_SIZE * 2], primary_page_size
+                            )
                         )
                     )
-                )
-                if not valid_complete:
-                    if primary_is_wal and _is_interrupted_wal_index_shm(
-                        shm_fd, s_stat.st_size, header_bytes, primary_page_size, wal_pgnos=wal_pgnos
-                    ):
-                        shm_is_interrupted = True
-                    else:
-                        return fail(f"{shm_path.name} is not a recognized SQLite WAL index")
-                shm_pin = {
-                    "dev": s_stat.st_dev,
-                    "ino": s_stat.st_ino,
-                    "size": s_stat.st_size,
-                    "sha256": _hash_fd(shm_fd, s_stat.st_size),
-                    "interrupted": shm_is_interrupted,
-                }
-            except OSError as exc:
-                return fail(f"cannot inspect {shm_path.name}: {type(exc).__name__}")
-            finally:
-                os.close(shm_fd)
+                    if not valid_complete:
+                        if primary_is_wal and _is_interrupted_wal_index_shm(
+                            shm_fd,
+                            s_stat.st_size,
+                            header_bytes,
+                            primary_page_size,
+                            wal_reader=_lazy_wal_reader if wal_fd >= 0 else None,
+                        ):
+                            shm_is_interrupted = True
+                        else:
+                            return fail(f"{shm_path.name} is not a recognized SQLite WAL index")
+                    shm_pin = {
+                        "dev": s_stat.st_dev,
+                        "ino": s_stat.st_ino,
+                        "size": s_stat.st_size,
+                        "sha256": _hash_fd(shm_fd, s_stat.st_size),
+                        "interrupted": shm_is_interrupted,
+                    }
+                except OSError as exc:
+                    return fail(f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+                finally:
+                    os.close(shm_fd)
+    finally:
+        if wal_fd >= 0:
+            os.close(wal_fd)
 
     return {
         "ok": True,
+        "is_sqlite": is_sqlite,
+        "primary_is_empty": primary_is_empty,
         "primary_is_wal": primary_is_wal,
         "primary_page_size": primary_page_size,
         "shm_is_interrupted": shm_is_interrupted,
@@ -1433,7 +1641,12 @@ def _run_isolated_sidecar_helper(
     payload: dict,
 ) -> dict:
     """Run raw byte inspection or stale-shm unlink in a short-lived child process so the
-    lock-owning parent process never calls open()/close() on the primary DB or sidecars."""
+    lock-owning parent process never calls open()/close() on the primary DB or sidecars.
+
+    Uses no fixed wall-clock cutoff because --inspect-sidecars performs read-only I/O (no
+    locks) and --unlink-shm uses non-blocking LOCK_EX|LOCK_NB, so a necessary large WAL
+    scan on slow NFS can complete instead of aborting every restart.
+    """
     script_path = Path(__file__).resolve()
     try:
         proc = subprocess.run(
@@ -1441,7 +1654,7 @@ def _run_isolated_sidecar_helper(
             input=json.dumps(payload),
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=None,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1477,8 +1690,13 @@ def _run_isolated_sidecar_helper(
     return result
 
 
-def _validate_existing_sidecars_before_open(display_root: Path | None, path: Path) -> dict:
-    """Validate any pre-existing -wal/-shm/-journal files before SQLite opens path.
+def _validate_existing_sidecars_before_open(
+    display_root: Path | None,
+    path: Path,
+    *,
+    always_read_primary: bool = False,
+) -> dict:
+    """Validate the primary header and any pre-existing -wal/-shm/-journal files before SQLite opens path.
 
     Runs only lstat() and /proc/self/fd checks in-process, delegating all raw file reads to
     an isolated child process so neither the primary database nor any sibling store open in
@@ -1490,9 +1708,11 @@ def _validate_existing_sidecars_before_open(display_root: Path | None, path: Pat
             ambiguous_sidecar_recovery_message(display_root, path, "orphan WAL sidecar files exist")
         )
     if stat.S_ISLNK(db_entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is a symlink"))
+        raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, path, "database path is a symlink"))
     if not stat.S_ISREG(db_entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, path, "database path is not a regular file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, "database path is not a regular file")
+        )
 
     payload: dict[str, object] = {
         "db_path": os.fspath(path),
@@ -1536,8 +1756,16 @@ def _validate_existing_sidecars_before_open(display_root: Path | None, path: Pat
         payload[key] = {"path": os.fspath(sidecar_path), "dev": entry.st_dev, "ino": entry.st_ino}
         has_any_sidecar = True
 
-    if not has_any_sidecar:
-        return {"ok": True, "primary_is_wal": False, "primary_page_size": 0, "shm_is_interrupted": False, "shm_pin": None}
+    if not has_any_sidecar and not always_read_primary:
+        return {
+            "ok": True,
+            "is_sqlite": True,
+            "primary_is_empty": db_entry.st_size == 0,
+            "primary_is_wal": False,
+            "primary_page_size": 0,
+            "shm_is_interrupted": False,
+            "shm_pin": None,
+        }
 
     return _run_isolated_sidecar_helper(display_root, path, "--inspect-sidecars", payload)
 
@@ -1596,6 +1824,51 @@ def _switch_open_connection_to_delete_only(
         raise RetainedWALError(wal_recovery_message(display_root, path, f"journal_mode remained {actual}"))
 
 
+def _recover_empty_primary_rollback_journal(
+    display_root: Path | None,
+    path: Path,
+    *,
+    allow_active_lock: bool = False,
+) -> None:
+    """Recover an interrupted initial DELETE-mode transaction on a 0-byte primary database
+    under an exclusive lock once its -journal file has been verified genuine."""
+    conn: sqlite3.Connection | None = None
+    try:
+        rw_uri = f"file:{quote(str(path), safe='/')}?mode=rw"
+        conn = _connect_live_sqlite(rw_uri, tracking_path=path, uri=True, timeout=0.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=0")
+        lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+        if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, "could not enter exclusive locking mode")
+            )
+        # Reading sqlite_master under EXCLUSIVE locking triggers SQLite's hot rollback journal
+        # recovery on the 0-byte primary and removes the rolled-back initial -journal.
+        conn.execute("SELECT 1 FROM sqlite_master").fetchall()
+        conn.execute("PRAGMA locking_mode=NORMAL")
+        conn.execute("SELECT 1").fetchone()
+    except RetainedWALError:
+        raise
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if allow_active_lock and ("locked" in msg or "busy" in msg):
+            return
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"initial rollback journal recovery failed: {exc}")
+        ) from exc
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, f"initial rollback journal recovery failed: {exc}")
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+    if not allow_active_lock and _check_rollback_journal_path(display_root, path):
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, path, "rollback journal remains after initial recovery")
+        )
+
+
 def _inspect_or_convert_live_store(
     display_root: Path | None,
     path: Path,
@@ -1603,13 +1876,16 @@ def _inspect_or_convert_live_store(
     convert: bool,
 ) -> bool:
     """Inspect (and optionally convert) a potentially live SQLite store without ever performing
-    raw open()/close() on the database or sidecars in the lock-owning process.
+    raw open()/close() on the database or sidecars in the lock-owning process, and without
+    requiring working WAL shared memory (-shm) before switching to DELETE.
 
     All pre-open header/sidecar byte validation and stale-shm unlink operations execute in a
     short-lived child process so POSIX advisory locks held by any thread in this process remain
-    intact. When converting a WAL database that has a -shm file, WAL-without-shm
-    (PRAGMA locking_mode=EXCLUSIVE) checkpoints all frames and atomically unlinks the verified
-    -shm BEFORE switching journal_mode to DELETE, so interruption at any point stays resumable.
+    intact. Probes (convert=False) determine WAL status purely from the isolated header/sidecar
+    inspection without opening SQLite or -shm. Conversions (convert=True) always enter
+    PRAGMA locking_mode=EXCLUSIVE (WAL-without-shm) before opening WAL state, unlink any
+    verified -shm BEFORE running wal_checkpoint(TRUNCATE), and switch to DELETE last so
+    interruption at any point remains resumable.
     """
     target = _canonical_parent_target(display_root, path)
     has_wal_sidecars = _check_sidecar_paths(display_root, target)
@@ -1617,95 +1893,97 @@ def _inspect_or_convert_live_store(
     entry = lstat_path(display_root, target, context="cannot inspect database path")
     if entry is None:
         if has_wal_sidecars or has_journal:
-            raise RetainedWALError(
-                ambiguous_sidecar_recovery_message(display_root, target, "orphan WAL sidecar files exist")
-            )
+            detail = "orphan WAL sidecar files exist" if has_wal_sidecars else "orphan rollback journal file exists"
+            raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, target, detail))
         return False
     if stat.S_ISLNK(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is a symlink"))
+        raise RetainedWALError(ambiguous_sidecar_recovery_message(display_root, target, "database path is a symlink"))
     if not stat.S_ISREG(entry.st_mode):
-        raise RetainedWALError(wal_recovery_message(display_root, target, "database path is not a regular file"))
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(display_root, target, "database path is not a regular file")
+        )
     if entry.st_size == 0:
-        if has_wal_sidecars or has_journal:
+        if has_wal_sidecars:
             raise RetainedWALError(
                 ambiguous_sidecar_recovery_message(
                     display_root, target, "orphan WAL sidecar files exist alongside empty database file"
                 )
             )
+        if not has_journal:
+            return False
+        # Empty primary with only a -journal: allow locked hot-journal recovery iff -journal
+        # is verified as a genuine initial-transaction SQLite rollback journal (init_db_size=0).
+        _validate_existing_sidecars_before_open(display_root, target, always_read_primary=True)
+        if convert:
+            _recover_empty_primary_rollback_journal(display_root, target, allow_active_lock=True)
         return False
 
-    shm_pin: dict | None = None
-    shm_is_interrupted = False
-    if has_wal_sidecars or has_journal:
-        inspection = _validate_existing_sidecars_before_open(display_root, target)
-        shm_pin = inspection.get("shm_pin")
-        shm_is_interrupted = bool(inspection.get("shm_is_interrupted"))
-        if shm_is_interrupted and not convert:
-            # Avoid letting a normal mode=rw probe extend/modify an interrupted -shm before
-            # explicit exclusive WAL-without-shm conversion runs.
-            return True
+    inspection = _validate_existing_sidecars_before_open(display_root, target, always_read_primary=True)
+    is_sqlite = bool(inspection.get("is_sqlite", True))
+    primary_is_wal = bool(inspection.get("primary_is_wal"))
+    shm_pin = inspection.get("shm_pin")
+    shm_is_interrupted = bool(inspection.get("shm_is_interrupted"))
 
-    use_exclusive_wal_without_shm = bool(convert and shm_pin is not None and (shm_is_interrupted or has_wal_sidecars))
+    if not is_sqlite:
+        return False
+    if not primary_is_wal and not has_wal_sidecars:
+        return False
+    if not convert:
+        # Pure lock-safe, shm-free WAL detection (used by cached Kanban fast-path probe).
+        return True
+
     conn: sqlite3.Connection | None = None
     try:
         rw_uri = f"file:{quote(str(target), safe='/')}?mode=rw"
         try:
             conn = _connect_live_sqlite(rw_uri, tracking_path=target, uri=True, timeout=0.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout=0")
-            if use_exclusive_wal_without_shm:
-                lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
-                if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
-                    raise RetainedWALError(wal_recovery_message(display_root, target, "could not enter exclusive locking mode"))
+            # Always enter WAL-without-shm (PRAGMA locking_mode=EXCLUSIVE) before reading WAL
+            # state so retained WAL stores with or without -shm convert cleanly even on NFS
+            # mounts that support POSIX DB locks but not WAL shared memory.
+            lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+            if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
+                raise RetainedWALError(wal_recovery_message(display_root, target, "could not enter exclusive locking mode"))
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("COMMIT")
             row = conn.execute("PRAGMA journal_mode").fetchone()
         except RetainedWALError:
             raise
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if ("locked" in msg or "busy" in msg) and not has_wal_sidecars:
-                # In WAL mode, PRAGMA journal_mode succeeds even under an active EXCLUSIVE writer
-                # and sidecars exist on disk. A lock error before observing WAL with no WAL sidecars
-                # indicates an active DELETE EXCLUSIVE transaction; leave it undisturbed.
-                return False
-            raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             if has_wal_sidecars or has_journal:
                 raise RetainedWALError(
                     ambiguous_sidecar_recovery_message(
                         display_root, target, "orphan WAL sidecar files exist alongside invalid database file"
                     )
-                )
-            return False
+                ) from exc
+            raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
             raise RetainedWALError(wal_recovery_message(display_root, target, f"exclusive conversion failed: {exc}")) from exc
 
         mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
         if mode != "wal" and not has_wal_sidecars:
+            conn.execute("PRAGMA locking_mode=NORMAL")
+            conn.execute("SELECT 1").fetchone()
             return False
-        if not convert:
-            return True
 
         try:
             if mode == "wal":
-                conn.execute("BEGIN EXCLUSIVE")
-                conn.execute("COMMIT")
                 if shm_pin is not None:
-                    # Under WAL-without-shm, checkpoint all frames and unlink the verified -shm
-                    # BEFORE switching journal_mode=DELETE so an interruption at any point leaves
-                    # either WAL+shm (resumable), WAL without -shm (resumable), or DELETE without -shm.
-                    _checkpoint_open_connection_only(display_root, target, conn)
+                    # Unlink the verified -shm BEFORE wal_checkpoint(TRUNCATE) while holding the
+                    # exclusive WAL-without-shm DB lock and while -wal is still intact, so a crash
+                    # at any step (before unlink, after unlink/before truncate, or after truncate)
+                    # stays 100% resumable without losing WAL frames needed to verify -shm.
                     _unlink_stale_shm_under_exclusive_lock(
                         display_root,
                         target,
                         conn,
                         shm_pin=shm_pin,
-                        allow_zero_wal=True,
+                        allow_existing_wal=True,
                     )
-                    _switch_open_connection_to_delete_only(display_root, target, conn)
-                else:
-                    _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
-                if use_exclusive_wal_without_shm:
-                    conn.execute("PRAGMA locking_mode=NORMAL")
-                    conn.execute("SELECT 1").fetchone()
+                _checkpoint_open_connection_only(display_root, target, conn)
+                _switch_open_connection_to_delete_only(display_root, target, conn)
+                conn.execute("PRAGMA locking_mode=NORMAL")
+                conn.execute("SELECT 1").fetchone()
             elif shm_is_interrupted:
                 raise RetainedWALError(
                     ambiguous_sidecar_recovery_message(
@@ -1713,30 +1991,15 @@ def _inspect_or_convert_live_store(
                     )
                 )
             else:
-                # Database is already non-WAL (typically DELETE) with leftover sidecars such as a
-                # stale regular -shm left after an interrupted cleanup. Acquire an exclusive
-                # database lock, recheck journal_mode, and unlink a stale -shm only while holding
-                # the exclusive lock and confirming it is a genuine unlocked SQLite WAL index.
-                conn.execute("BEGIN EXCLUSIVE")
-                try:
-                    recheck = conn.execute("PRAGMA journal_mode").fetchone()
-                    recheck_mode = str(recheck[0]).strip().lower() if recheck and recheck[0] is not None else ""
-                    if recheck_mode == "wal":
-                        conn.execute("COMMIT")
-                        _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
-                    elif recheck_mode == "delete":
-                        _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
-                    else:
-                        conn.execute("COMMIT")
-                        _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
-                        conn.execute("BEGIN EXCLUSIVE")
-                        _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
-                finally:
-                    if conn.in_transaction:
-                        conn.execute("COMMIT")
-                if use_exclusive_wal_without_shm:
-                    conn.execute("PRAGMA locking_mode=NORMAL")
-                    conn.execute("SELECT 1").fetchone()
+                # Database is already non-WAL (typically DELETE) with a stale complete -shm left
+                # over; we already hold the exclusive DB lock via locking_mode=EXCLUSIVE.
+                if mode == "delete":
+                    _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
+                else:
+                    _checkpoint_and_switch_open_connection_to_delete(display_root, target, conn)
+                    _unlink_stale_shm_under_exclusive_lock(display_root, target, conn)
+                conn.execute("PRAGMA locking_mode=NORMAL")
+                conn.execute("SELECT 1").fetchone()
         except RetainedWALError:
             raise
         except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
@@ -1755,7 +2018,7 @@ def _unlink_stale_shm_under_exclusive_lock(
     conn: sqlite3.Connection,
     *,
     shm_pin: dict | None = None,
-    allow_zero_wal: bool = False,
+    allow_existing_wal: bool = False,
 ) -> None:
     """Remove a genuine stale/interrupted SQLite WAL-index (-shm) while holding an exclusive DB lock.
 
@@ -1771,13 +2034,12 @@ def _unlink_stale_shm_under_exclusive_lock(
         ambiguous_sidecar=True,
         target_path=path,
     )
-    if wal_entry is not None:
-        if not (allow_zero_wal and stat.S_ISREG(wal_entry.st_mode) and wal_entry.st_size == 0):
-            raise RetainedWALError(
-                ambiguous_sidecar_recovery_message(
-                    display_root, path, f"{wal_path.name} exists alongside non-WAL or uncheckpointed database"
-                )
+    if wal_entry is not None and not allow_existing_wal:
+        raise RetainedWALError(
+            ambiguous_sidecar_recovery_message(
+                display_root, path, f"{wal_path.name} exists alongside non-WAL or uncheckpointed database"
             )
+        )
     shm_path = path.with_name(path.name + "-shm")
     shm_entry = lstat_path(
         display_root,
@@ -1841,15 +2103,17 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         mode_row = conn.execute("PRAGMA journal_mode").fetchone()
         mode_before = str(mode_row[0]).strip().lower() if mode_row and mode_row[0] is not None else ""
         if mode_before == "wal":
-            _checkpoint_open_connection_only(display_root, path, conn)
             if shm_pin is not None:
+                # Unlink the verified -shm BEFORE wal_checkpoint(TRUNCATE) while -wal is still
+                # intact so stopping after TRUNCATE never leaves an unverifiable frame-map -shm.
                 _unlink_stale_shm_under_exclusive_lock(
                     display_root,
                     path,
                     conn,
                     shm_pin=shm_pin,
-                    allow_zero_wal=True,
+                    allow_existing_wal=True,
                 )
+            _checkpoint_open_connection_only(display_root, path, conn)
             _switch_open_connection_to_delete_only(display_root, path, conn)
         elif mode_before == "delete":
             _unlink_stale_shm_under_exclusive_lock(display_root, path, conn)
@@ -1880,17 +2144,19 @@ def find_wal_databases(display_root: Path | None, paths: list[Path]) -> list[Pat
 
 def reconcile_databases(display_root: Path | None, paths: list[Path], *, check_only: bool = False) -> list[Path]:
     """Convert or verify retained WAL SQLite databases in paths."""
-    retained: list[tuple[Path, bool, bool]] = []
+    retained: list[tuple[Path, bool, bool, bool]] = []
     for candidate in paths:
         has_journal = _check_rollback_journal_path(display_root, candidate)
         is_sqlite, header_is_wal, has_sidecars = sqlite_wal_status(display_root, candidate)
         if has_journal and not (is_sqlite and (header_is_wal or has_sidecars)):
-            _validate_existing_sidecars_before_open(display_root, candidate)
+            inspection = _validate_existing_sidecars_before_open(display_root, candidate, always_read_primary=True)
+            if inspection.get("primary_is_empty") and not check_only:
+                _recover_empty_primary_rollback_journal(display_root, candidate, allow_active_lock=False)
         if is_sqlite and (header_is_wal or has_sidecars):
-            retained.append((candidate, header_is_wal, has_sidecars))
+            retained.append((candidate, header_is_wal, has_sidecars, has_journal))
     if check_only:
-        for candidate, header_is_wal, has_sidecars in retained:
-            if has_sidecars:
+        for candidate, header_is_wal, has_sidecars, has_journal in retained:
+            if has_sidecars or has_journal:
                 _validate_existing_sidecars_before_open(display_root, candidate)
             if not header_is_wal:
                 raise RetainedWALError(
@@ -1900,13 +2166,14 @@ def reconcile_databases(display_root: Path | None, paths: list[Path], *, check_o
                 )
             raise RetainedWALError(wal_recovery_message(display_root, candidate, "database is still in WAL mode"))
         return []
-    for candidate, _header_is_wal, _has_sidecars in retained:
+    for candidate, _header_is_wal, _has_sidecars, _has_journal in retained:
         convert_wal_database_to_delete(display_root, candidate)
-    return [candidate for candidate, _, _ in retained]
+    return [candidate for candidate, _, _, _ in retained]
 
 
 def is_wal_store_for_nfs(path: Path) -> bool:
-    """Lock-safe probe used to detect WAL mode on a selected live store under governed NFS HOME."""
+    """Lock-safe, shm-free probe used to detect WAL mode on a selected live store under governed NFS HOME."""
+    validate_sqlite_store_path(path)
     if not _nfs_delete_applies_to_path(path):
         return False
     return _inspect_or_convert_live_store(path.parent, path, convert=False)
@@ -1914,6 +2181,7 @@ def is_wal_store_for_nfs(path: Path) -> bool:
 
 def ensure_store_delete_for_nfs(path: Path, *, display_root: Path | None = None) -> bool:
     """Convert a single selected live SQLite store on governed NFS HOME from WAL to DELETE."""
+    validate_sqlite_store_path(path)
     if not _nfs_delete_applies_to_path(path):
         return False
     root = display_root if display_root is not None else path.parent

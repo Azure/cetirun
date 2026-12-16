@@ -1128,6 +1128,380 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     assert_ambiguous_guidance(ctx.exception)
                     self.assertEqual(j_sib.read_bytes(), j_sib_before)
 
+    def test_partial_region_copy_resumable_framemap_empty_journal_lazy_wal_and_shm_free_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            # Seed a multi-frame crashed WAL database (12 frames so multiple page numbers exist in aPgno/aHash).
+            src = root / "src-region.db"
+            c_src = sqlite3.connect(str(src), isolation_level=None)
+            try:
+                c_src.execute("PRAGMA journal_mode=WAL")
+                c_src.execute("PRAGMA wal_autocheckpoint=0")
+                c_src.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+                for i in range(12):
+                    c_src.execute("INSERT INTO items VALUES (?, ?)", (i, f"row-{i}-" + ("v" * 2000)))
+                db_bytes = src.read_bytes()
+                wal_bytes = src.with_name(src.name + "-wal").read_bytes()
+                shm_bytes = src.with_name(src.name + "-shm").read_bytes()
+            finally:
+                c_src.close()
+            self.assertGreaterEqual(len(shm_bytes), 32768)
+
+            # 1a. Interrupted private-region copy leaving ALL page numbers with ZERO hash slots copied.
+            region_zero_hash = bytearray(shm_bytes[:32768])
+            region_zero_hash[:96] = b"\x00" * 96
+            region_zero_hash[16384:32768] = b"\x00" * 16384
+
+            # 1b. Interrupted private-region copy midway through aHash (leaving several page numbers without hash slots).
+            region_half_hash = bytearray(shm_bytes[:32768])
+            region_half_hash[:96] = b"\x00" * 96
+            region_half_hash[24576:32768] = b"\x00" * 8192
+
+            # 1c. Negative: unrelated file with a single stray non-zero hash slot must fail closed untouched.
+            region_stray_hash = bytearray(region_zero_hash)
+            struct.pack_into("=H", region_stray_hash, 16384, 777)
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Partial region copies recover on BOTH startup and live paths; stray hash fails closed.
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(ws, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    for label, shm_payload in (
+                        ("zero-hash-slots", bytes(region_zero_hash)),
+                        ("half-hash-slots", bytes(region_half_hash)),
+                    ):
+                        with self.subTest(path=path_name, case=label):
+                            db = ws / f"copy-{path_name}-{label}.db"
+                            db.write_bytes(db_bytes)
+                            db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                            db.with_name(db.name + "-shm").write_bytes(shm_payload)
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            chk = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 12)
+                            finally:
+                                chk.close()
+
+                with self.subTest(case="stray-hash-entry-fails-closed"):
+                    db = ws / "bad-stray-hash.db"
+                    db.write_bytes(db_bytes)
+                    db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                    shm = db.with_name(db.name + "-shm")
+                    shm.write_bytes(bytes(region_stray_hash))
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(db)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(shm.read_bytes(), bytes(region_stray_hash))
+
+                # 2. Populated frame-map cleanup is resumable across interruption before AND after TRUNCATE:
+                #    -shm is unlinked BEFORE wal_checkpoint(TRUNCATE), so stopping at either checkpoint or
+                #    DELETE switch leaves zero unverifiable -shm files and resumes cleanly on both paths.
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(ws, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    for fail_hook in ("_checkpoint_open_connection_only", "_switch_open_connection_to_delete_only"):
+                        with self.subTest(path=path_name, stop_at=fail_hook):
+                            db = ws / f"resumable-fmap-{path_name}-{fail_hook}.db"
+                            db.write_bytes(db_bytes)
+                            db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                            db.with_name(db.name + "-shm").write_bytes(bytes(region_half_hash))
+                            with mock.patch.object(
+                                self.helper, fail_hook, side_effect=RuntimeError(f"stop-at-{fail_hook}")
+                            ):
+                                with self.assertRaises(self.helper.RetainedWALError):
+                                    convert_fn(db)
+                            # -shm is already gone before TRUNCATE ran; DB is still WAL and 100% resumable.
+                            self.assertFalse(db.with_name(db.name + "-shm").exists())
+                            self.assertEqual(db.read_bytes()[18], 2)
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            chk = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 12)
+                            finally:
+                                chk.close()
+
+                # 3. check_only on WAL primary with ONLY a -journal sibling DB AND primary read/lookup errors
+                #    during discovery all emit preservation-first advice (never in-place sqlite3 conversion).
+                with self.subTest(case="check-only-wal-with-journal-sibling"):
+                    wal_j = ws / "wal-only-journal.db"
+                    _seed_wal_db(wal_j, "wal-primary")
+                    self.assertFalse(wal_j.with_name(wal_j.name + "-wal").exists())
+                    self.assertFalse(wal_j.with_name(wal_j.name + "-shm").exists())
+                    j_sib = wal_j.with_name(wal_j.name + "-journal")
+                    sc = sqlite3.connect(str(j_sib), isolation_level=None)
+                    try:
+                        sc.execute("CREATE TABLE keep (v TEXT)")
+                        sc.execute("INSERT INTO keep VALUES ('journal-sibling')")
+                    finally:
+                        sc.close()
+                    before = j_sib.read_bytes()
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.reconcile_databases(ws, [wal_j], check_only=True)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(j_sib.read_bytes(), before)
+
+                with self.subTest(case="discovery-primary-lookup-and-read-errors-preserve-set"):
+                    disc_db = ws / "discovery-err.db"
+                    _seed_wal_db(disc_db, "disc")
+                    disc_abs = Path(os.path.abspath(os.fspath(disc_db)))
+                    real_lstat = os.lstat
+
+                    def fail_primary_lstat(p, *args, **kwargs):
+                        if Path(os.path.abspath(os.fspath(p))) == disc_abs:
+                            raise PermissionError(13, "Permission denied")
+                        return real_lstat(p, *args, **kwargs)
+
+                    with mock.patch.object(self.helper.os, "lstat", side_effect=fail_primary_lstat):
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.resolve_database(ws, ws, Path("discovery-err.db"))
+                    assert_ambiguous_guidance(ctx.exception)
+
+                    if os.geteuid() != 0:
+                        disc_db.chmod(0o000)
+                        try:
+                            with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                                self.helper.reconcile_databases(ws, [disc_db], check_only=True)
+                            assert_ambiguous_guidance(ctx.exception)
+                        finally:
+                            disc_db.chmod(0o644)
+
+                # 4. Workspace file starting with 28 (or 512) zero bytes at <db>-journal is rejected untouched,
+                #    and validate_sqlite_store_path rejects companion suffixes (including via symlinks).
+                with self.subTest(case="zero-prefixed-workspace-file-at-journal-preserved"):
+                    del_db = ws / "workspace-zero-j.db"
+                    dc = sqlite3.connect(str(del_db), isolation_level=None)
+                    try:
+                        dc.execute("PRAGMA journal_mode=DELETE")
+                        dc.execute("CREATE TABLE t (x INT)")
+                    finally:
+                        dc.close()
+                    for label, payload in (
+                        ("28-zeros-plus-data", (b"\x00" * 28) + b"user-workspace-payload"),
+                        ("512-zeros-only", b"\x00" * 512),
+                        ("short-16-zeros", b"\x00" * 16),
+                    ):
+                        jp = del_db.with_name(del_db.name + "-journal")
+                        jp.write_bytes(payload)
+                        try:
+                            with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                                self.helper.ensure_store_delete_for_nfs(del_db)
+                            assert_ambiguous_guidance(ctx.exception)
+                            self.assertEqual(jp.read_bytes(), payload)
+                        finally:
+                            jp.unlink(missing_ok=True)
+
+                    for bad in ("board.db-journal", "board.db-wal", "board.db-shm", "BOARD.DB-JOURNAL"):
+                        with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                            self.helper.validate_sqlite_store_path(ws / bad)
+                    sym_to_j = ws / "board-alias.db"
+                    sym_to_j.symlink_to(ws / "other.db-journal")
+                    with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                        self.helper.validate_sqlite_store_path(sym_to_j)
+
+                # 5. Empty 0-byte primary + genuine initial-transaction rollback journal recovers cleanly
+                #    under exclusive lock on BOTH startup and live paths, while rejecting unverified WAL/siblings.
+                with self.subTest(case="empty-primary-with-genuine-initial-rollback-journal"):
+                    # Capture genuine synced + spilled initial-transaction hot journal from SQLite.
+                    seed_empty = root / "seed-empty.db"
+                    ce = sqlite3.connect(str(seed_empty), isolation_level=None)
+                    try:
+                        ce.execute("PRAGMA journal_mode=DELETE")
+                        ce.execute("PRAGMA cache_size=2")
+                        ce.execute("BEGIN EXCLUSIVE")
+                        ce.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                        for i in range(40):
+                            ce.execute("INSERT INTO t VALUES (?, ?)", (i, "x" * 2000))
+                        synced_empty_journal = seed_empty.with_name(seed_empty.name + "-journal").read_bytes()
+                        ce.execute("ROLLBACK")
+                    finally:
+                        ce.close()
+                    presync_empty_journal = (b"\x00" * 8) + synced_empty_journal[8:512]
+
+                    for label, jbytes in (
+                        ("synced-initial-journal", synced_empty_journal),
+                        ("presync-initial-journal", presync_empty_journal),
+                    ):
+                        # check_only passes on genuine DELETE initial-transaction pair
+                        chk_db = ws / f"empty-chk-{label}.db"
+                        chk_db.write_bytes(b"")
+                        chk_db.with_name(chk_db.name + "-journal").write_bytes(jbytes)
+                        self.assertEqual(self.helper.reconcile_databases(ws, [chk_db], check_only=True), [])
+
+                        # Startup reconcile recovers under exclusive lock and removes hot -journal
+                        start_db = ws / f"empty-start-{label}.db"
+                        start_db.write_bytes(b"")
+                        start_j = start_db.with_name(start_db.name + "-journal")
+                        start_j.write_bytes(jbytes)
+                        self.assertEqual(self.helper.reconcile_databases(ws, [start_db], check_only=False), [])
+                        self.assertFalse(start_j.exists())
+
+                        # Live on-demand opener recovers under exclusive lock and removes hot -journal
+                        live_db = ws / f"empty-live-{label}.db"
+                        live_db.write_bytes(b"")
+                        live_j = live_db.with_name(live_db.name + "-journal")
+                        live_j.write_bytes(jbytes)
+                        self.assertFalse(self.helper.ensure_store_delete_for_nfs(live_db))
+                        self.assertFalse(live_j.exists())
+
+                    # Negative cases on 0-byte primary: -wal, -shm, sibling DB at -journal, 28-zero file,
+                    # and journal with init_db_size > 0 all fail closed untouched.
+                    nonzero_init_j = bytearray(synced_empty_journal[:512])
+                    struct.pack_into(">I", nonzero_init_j, 16, 3)  # init_db_size = 3 != 0
+                    for bad_label, suffix, payload in (
+                        ("empty-with-wal", "-wal", wal_bytes),
+                        ("empty-with-shm", "-shm", shm_bytes),
+                        ("empty-with-28-zero-journal", "-journal", (b"\x00" * 28) + b"unrelated"),
+                        ("empty-with-nonzero-init-journal", "-journal", bytes(nonzero_init_j)),
+                    ):
+                        bad_db = ws / f"bad-{bad_label}.db"
+                        bad_db.write_bytes(b"")
+                        bad_sidecar = bad_db.with_name(bad_db.name + suffix)
+                        bad_sidecar.write_bytes(payload)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.ensure_store_delete_for_nfs(bad_db)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bad_sidecar.read_bytes(), payload)
+
+                # 6. Lazy & bounded WAL scan + no hardcoded 30s timeout:
+                #    - _parse_wal_frame_pgnos is NOT called when -shm is absent, complete, or short prefix.
+                #    - When -shm is an interrupted frame map referencing only K frames, max_frames=K is passed.
+                with self.subTest(case="lazy-bounded-wal-scan-and-no-fixed-timeout"):
+                    for label, shm_payload in (
+                        ("no-shm", None),
+                        ("complete-shm", shm_bytes),
+                        ("version-prefix-shm", struct.pack("=I", 3007000)[:3]),
+                    ):
+                        db = ws / f"lazy-{label}.db"
+                        db.write_bytes(db_bytes)
+                        wal = db.with_name(db.name + "-wal")
+                        wal.write_bytes(wal_bytes)
+                        payload = {
+                            "db_path": str(db),
+                            "db_dev": os.lstat(db).st_dev,
+                            "db_ino": os.lstat(db).st_ino,
+                            "wal": {"path": str(wal), "dev": os.lstat(wal).st_dev, "ino": os.lstat(wal).st_ino},
+                        }
+                        if shm_payload is not None:
+                            shm = db.with_name(db.name + "-shm")
+                            shm.write_bytes(shm_payload)
+                            payload["shm"] = {"path": str(shm), "dev": os.lstat(shm).st_dev, "ino": os.lstat(shm).st_ino}
+                        with mock.patch.object(
+                            self.helper,
+                            "_parse_wal_frame_pgnos",
+                            side_effect=AssertionError(f"unexpected full WAL scan for {label}"),
+                        ):
+                            res = self.helper._inspect_sidecars_direct(payload)
+                        self.assertTrue(res["ok"], label)
+
+                    # Frame-map referencing only first 2 frames passes max_frames=2 to _parse_wal_frame_pgnos.
+                    two_frame_shm = bytearray(32768)
+                    two_frame_shm[136:144] = shm_bytes[136:144]  # first 2 aPgno u32 entries only
+                    db2 = ws / "lazy-bounded-2.db"
+                    db2.write_bytes(db_bytes)
+                    wal2 = db2.with_name(db2.name + "-wal")
+                    wal2.write_bytes(wal_bytes)
+                    shm2 = db2.with_name(db2.name + "-shm")
+                    shm2.write_bytes(bytes(two_frame_shm))
+                    payload2 = {
+                        "db_path": str(db2),
+                        "db_dev": os.lstat(db2).st_dev,
+                        "db_ino": os.lstat(db2).st_ino,
+                        "wal": {"path": str(wal2), "dev": os.lstat(wal2).st_dev, "ino": os.lstat(wal2).st_ino},
+                        "shm": {"path": str(shm2), "dev": os.lstat(shm2).st_dev, "ino": os.lstat(shm2).st_ino},
+                    }
+                    seen_limits = []
+                    real_parse = self.helper._parse_wal_frame_pgnos
+
+                    def spy_parse(*args, **kwargs):
+                        seen_limits.append(kwargs.get("max_frames"))
+                        return real_parse(*args, **kwargs)
+
+                    with mock.patch.object(self.helper, "_parse_wal_frame_pgnos", side_effect=spy_parse):
+                        res2 = self.helper._inspect_sidecars_direct(payload2)
+                    self.assertTrue(res2["ok"])
+                    self.assertTrue(res2["shm_is_interrupted"])
+                    self.assertEqual(seen_limits, [2])
+
+                    # Verify subprocess helper does not impose a 30s cutoff.
+                    real_run = subprocess.run
+                    seen_timeouts = []
+
+                    def spy_run(*args, **kwargs):
+                        seen_timeouts.append(kwargs.get("timeout"))
+                        return real_run(*args, **kwargs)
+
+                    with mock.patch.object(self.helper.subprocess, "run", side_effect=spy_run):
+                        self.assertTrue(self.helper.is_wal_store_for_nfs(db2))
+                    self.assertEqual(seen_timeouts, [None])
+
+                # 7. Neither retained WAL conversion without -shm nor cached-board probe (is_wal_store_for_nfs)
+                #    requires working WAL shared memory (-shm):
+                #    - is_wal_store_for_nfs never opens SQLite (even with complete -shm or no -shm).
+                #    - ensure_store_delete_for_nfs on WAL without -shm enters locking_mode=EXCLUSIVE first.
+                with self.subTest(case="shm-free-probe-and-noshm-wal-conversion"):
+                    wal_complete = ws / "probe-complete-shm.db"
+                    wal_complete.write_bytes(db_bytes)
+                    wal_complete.with_name(wal_complete.name + "-wal").write_bytes(wal_bytes)
+                    wal_complete.with_name(wal_complete.name + "-shm").write_bytes(shm_bytes)
+
+                    wal_noshm = ws / "convert-noshm.db"
+                    _seed_wal_db(wal_noshm, "noshm-retained")
+                    self.assertFalse(wal_noshm.with_name(wal_noshm.name + "-shm").exists())
+
+                    with mock.patch.object(
+                        self.helper.sqlite3,
+                        "connect",
+                        side_effect=AssertionError("is_wal_store_for_nfs must not open sqlite/-shm"),
+                    ):
+                        self.assertTrue(self.helper.is_wal_store_for_nfs(wal_complete))
+                        self.assertTrue(self.helper.is_wal_store_for_nfs(wal_noshm))
+
+                    # Converting wal_noshm enters PRAGMA locking_mode=EXCLUSIVE before PRAGMA journal_mode
+                    # and never creates a -shm file.
+                    real_connect = self.helper._connect_live_sqlite
+                    executed_sql = []
+
+                    class _SpyConn:
+                        def __init__(self, inner):
+                            self._inner = inner
+
+                        def execute(self, sql, *args, **kwargs):
+                            executed_sql.append(sql)
+                            return self._inner.execute(sql, *args, **kwargs)
+
+                        def __getattr__(self, name):
+                            return getattr(self._inner, name)
+
+                    def spy_connect(target, *, tracking_path, **kwargs):
+                        conn = real_connect(target, tracking_path=tracking_path, **kwargs)
+                        if "?mode=rw" in str(target):
+                            return _SpyConn(conn)
+                        return conn
+
+                    with mock.patch.object(self.helper, "_connect_live_sqlite", side_effect=spy_connect):
+                        self.assertTrue(self.helper.ensure_store_delete_for_nfs(wal_noshm))
+                    self.assertIn("PRAGMA locking_mode=EXCLUSIVE", executed_sql)
+                    self.assertLess(
+                        executed_sql.index("PRAGMA locking_mode=EXCLUSIVE"),
+                        executed_sql.index("PRAGMA journal_mode"),
+                    )
+                    _assert_delete_on_disk(self, wal_noshm)
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1299,8 +1673,15 @@ class NFSSQLiteCompatTests(unittest.TestCase):
             self.assertFalse(live_err_db.with_name(live_err_db.name + "-wal").exists())
 
             class _FailingCheckpointConn:
+                def __init__(self):
+                    self.statements = []
+
                 def execute(self, sql, *args, **kwargs):
+                    self.statements.append(sql)
                     cur = mock.MagicMock()
+                    if sql == "PRAGMA locking_mode=EXCLUSIVE":
+                        cur.fetchone.return_value = ("exclusive",)
+                        return cur
                     if sql == "PRAGMA journal_mode":
                         cur.fetchone.return_value = ("wal",)
                         return cur
@@ -1311,10 +1692,16 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                 def close(self):
                     pass
 
+            conn_spy = _FailingCheckpointConn()
             with mock.patch.dict(os.environ, env), \
-                    mock.patch.object(self.helper.sqlite3, "connect", return_value=_FailingCheckpointConn()):
+                    mock.patch.object(self.helper.sqlite3, "connect", return_value=conn_spy):
                 with self.assertRaisesRegex(ValueError, "exclusive conversion failed: database disk image is malformed"):
                     self.helper.ensure_store_delete_for_nfs(live_err_db)
+            self.assertIn("PRAGMA locking_mode=EXCLUSIVE", conn_spy.statements)
+            self.assertLess(
+                conn_spy.statements.index("PRAGMA locking_mode=EXCLUSIVE"),
+                conn_spy.statements.index("PRAGMA journal_mode"),
+            )
 
     def test_optional_memory_fallback_directories_skip_without_sidecars_and_reject_anomalies(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3435,6 +3822,98 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                             finally:
                                 pdb.close()
                         _assert_delete_on_disk(self, profile / f"plugin-data/native-{label}/data.db")
+
+                # 5. Native Kanban board rejects companion suffixes (-journal/-wal/-shm) on connect/init/repair,
+                #    recovers empty 0-byte primary + genuine initial rollback journal, and detects/converts
+                #    cached WAL boards with complete -shm or no -shm without opening SQLite in normal mode.
+                with self.subTest(store="kanban-companion-names-empty-journal-and-shm-free-probe"):
+                    kdir = profile / "workspace/kanban-round6"
+                    kdir.mkdir(parents=True, exist_ok=True)
+                    env = {
+                        "HOME": str(fx["home"]),
+                        "HERMES_HOME": str(profile),
+                        "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                        "CETIRUN_HERMES_NFS_HOME": "true",
+                    }
+                    with mock.patch.dict(os.environ, env):
+                        self._reset_caches()
+                        for bad_name in ("board.db-journal", "board.db-wal", "board.db-shm"):
+                            bad_path = kdir / bad_name
+                            with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                                kanban_connect_mod.connect(db_path=bad_path)
+                            with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                                kanban_connect_mod.init_db(db_path=bad_path)
+                            with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                                kanban_connect_mod.repair_db(db_path=bad_path)
+
+                        # Empty 0-byte primary + genuine initial rollback journal recovers cleanly on connect().
+                        seed_e = root / "native-empty-seed.db"
+                        ce = sqlite3.connect(str(seed_e), isolation_level=None)
+                        try:
+                            ce.execute("PRAGMA journal_mode=DELETE")
+                            ce.execute("PRAGMA cache_size=2")
+                            ce.execute("BEGIN EXCLUSIVE")
+                            ce.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                            for i in range(40):
+                                ce.execute("INSERT INTO t VALUES (?, ?)", (i, "x" * 2000))
+                            init_j = seed_e.with_name(seed_e.name + "-journal").read_bytes()
+                            ce.execute("ROLLBACK")
+                        finally:
+                            ce.close()
+                        empty_board = kdir / "empty-hot-board.db"
+                        empty_board.write_bytes(b"")
+                        empty_board.with_name(empty_board.name + "-journal").write_bytes(init_j)
+                        kempty = kanban_connect_mod.connect(db_path=empty_board)
+                        try:
+                            self.assertEqual(kempty.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                        finally:
+                            kempty.close()
+                        _assert_delete_on_disk(self, empty_board)
+
+                        # Cached Kanban board externally replaced with WAL + complete -shm:
+                        # is_wal_store_for_nfs detects WAL without opening SQLite/-shm, then connect()
+                        # converts via WAL-without-shm back to DELETE.
+                        cached_board = kdir / "cached-shm-free.db"
+                        k1 = kanban_connect_mod.connect(db_path=cached_board)
+                        try:
+                            k1.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('t1', 'before', 'todo', 1700000099)"
+                            )
+                            k1.commit()
+                        finally:
+                            k1.close()
+                        self.assertIn(str(cached_board.resolve()), kanban_connect_mod._INITIALIZED_PATHS)
+
+                        # Externally switch cached board to WAL with a complete -shm + uncheckpointed frame.
+                        ext = sqlite3.connect(str(cached_board), isolation_level=None)
+                        try:
+                            ext.execute("PRAGMA journal_mode=WAL")
+                            ext.execute("PRAGMA wal_autocheckpoint=0")
+                            ext.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('t2', 'wal-frame', 'todo', 1700000100)"
+                            )
+                            wb = cached_board.with_name(cached_board.name + "-wal").read_bytes()
+                            sb = cached_board.with_name(cached_board.name + "-shm").read_bytes()
+                        finally:
+                            ext.close()
+                        cached_board.with_name(cached_board.name + "-wal").write_bytes(wb)
+                        cached_board.with_name(cached_board.name + "-shm").write_bytes(sb)
+
+                        with mock.patch.object(
+                            compat_mod.sqlite3,
+                            "connect",
+                            side_effect=AssertionError("cached probe must not open sqlite/-shm"),
+                        ):
+                            self.assertTrue(compat_mod.is_wal_store_for_nfs(cached_board))
+
+                        k2 = kanban_connect_mod.connect(db_path=cached_board)
+                        try:
+                            self.assertEqual(k2.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                            ids = [r[0] for r in k2.execute("SELECT id FROM tasks ORDER BY id").fetchall()]
+                            self.assertEqual(ids, ["t1", "t2"])
+                        finally:
+                            k2.close()
+                        _assert_delete_on_disk(self, cached_board)
 
 
 if __name__ == "__main__":

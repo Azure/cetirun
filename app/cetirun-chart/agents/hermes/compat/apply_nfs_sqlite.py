@@ -68,6 +68,28 @@ SQLITE_UTIL_REPLACEMENTS = (
 KANBAN_CONNECT_SHA256 = "4b6e14bd4796db77c255d8267ff2ae24cc463db25a4ee80abe3d80d83d29ccbc"
 KANBAN_CONNECT_REPLACEMENTS = (
     (
+        "    path = db_path if db_path is not None else _kb.kanban_db_path(board=board)\n"
+        "    try:\n"
+        "        resolved = path.resolve()\n",
+        "    path = db_path if db_path is not None else _kb.kanban_db_path(board=board)\n"
+        "    from cetirun_compat.nfs_sqlite import validate_sqlite_store_path\n"
+        "    validate_sqlite_store_path(path)\n"
+        "    try:\n"
+        "        resolved = path.resolve()\n",
+    ),
+    (
+        "    _refuse_dead_board_resurrection(path, board)\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "\n"
+        "    # Fast path: once THIS process has initialized this path, skip the\n",
+        "    _refuse_dead_board_resurrection(path, board)\n"
+        "    from cetirun_compat.nfs_sqlite import validate_sqlite_store_path\n"
+        "    validate_sqlite_store_path(path)\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "\n"
+        "    # Fast path: once THIS process has initialized this path, skip the\n",
+    ),
+    (
         "    resolved = str(path.resolve())\n"
         "    if resolved in _INITIALIZED_PATHS:\n",
         "    resolved = str(path.resolve())\n"
@@ -81,6 +103,16 @@ KANBAN_CONNECT_REPLACEMENTS = (
         "        from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n"
         "        ensure_store_delete_for_nfs(path)\n"
         "        _guard_existing_db_is_healthy(path)\n",
+    ),
+    (
+        "    _refuse_dead_board_resurrection(path, board)\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    # Clear the cache entry so connect() re-runs schema + migrations.\n",
+        "    _refuse_dead_board_resurrection(path, board)\n"
+        "    from cetirun_compat.nfs_sqlite import validate_sqlite_store_path\n"
+        "    validate_sqlite_store_path(path)\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    # Clear the cache entry so connect() re-runs schema + migrations.\n",
     ),
 )
 

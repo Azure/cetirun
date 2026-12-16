@@ -241,7 +241,9 @@ def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
             boards_dir = None
             break
         if stat.S_ISLNK(entry.st_mode):
-            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink"))
+            raise RetainedWALError(
+                _NFS_SQLITE.ambiguous_sidecar_recovery_message(hermes_dir, boards_dir, "kanban directory is a symlink")
+            )
         if not stat.S_ISDIR(entry.st_mode):
             boards_dir = None
             break
@@ -250,14 +252,20 @@ def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
             board_entries = sorted(boards_dir.iterdir())
         except OSError as exc:
             raise RetainedWALError(
-                _NFS_SQLITE.wal_recovery_message(hermes_dir, boards_dir, f"cannot list kanban boards: {type(exc).__name__}")
+                _NFS_SQLITE.ambiguous_sidecar_recovery_message(
+                    hermes_dir, boards_dir, f"cannot list kanban boards: {type(exc).__name__}"
+                )
             ) from exc
         for board_dir in board_entries:
             entry = _NFS_SQLITE.lstat_path(hermes_dir, board_dir, context="cannot inspect kanban board directory")
             if entry is None:
                 continue
             if stat.S_ISLNK(entry.st_mode):
-                raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, board_dir, "kanban board directory is a symlink"))
+                raise RetainedWALError(
+                    _NFS_SQLITE.ambiguous_sidecar_recovery_message(
+                        hermes_dir, board_dir, "kanban board directory is a symlink"
+                    )
+                )
             if not stat.S_ISDIR(entry.st_mode):
                 continue
             found = _NFS_SQLITE.resolve_database(hermes_dir, board_dir, HERMES_ROOT_KANBAN_DB)
@@ -267,20 +275,28 @@ def _iter_hermes_database_paths(hermes_dir: Path) -> list[Path]:
     profiles_entry = _NFS_SQLITE.lstat_path(hermes_dir, profiles_dir, context="cannot inspect profiles directory")
     if profiles_entry is not None:
         if stat.S_ISLNK(profiles_entry.st_mode):
-            raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink"))
+            raise RetainedWALError(
+                _NFS_SQLITE.ambiguous_sidecar_recovery_message(hermes_dir, profiles_dir, "profiles directory is a symlink")
+            )
         if stat.S_ISDIR(profiles_entry.st_mode):
             try:
                 profile_entries = sorted(profiles_dir.iterdir())
             except OSError as exc:
                 raise RetainedWALError(
-                    _NFS_SQLITE.wal_recovery_message(hermes_dir, profiles_dir, f"cannot list profiles: {type(exc).__name__}")
+                    _NFS_SQLITE.ambiguous_sidecar_recovery_message(
+                        hermes_dir, profiles_dir, f"cannot list profiles: {type(exc).__name__}"
+                    )
                 ) from exc
             for profile_dir in profile_entries:
                 entry = _NFS_SQLITE.lstat_path(hermes_dir, profile_dir, context="cannot inspect profile directory")
                 if entry is None:
                     continue
                 if stat.S_ISLNK(entry.st_mode):
-                    raise RetainedWALError(_NFS_SQLITE.wal_recovery_message(hermes_dir, profile_dir, "profile directory is a symlink"))
+                    raise RetainedWALError(
+                        _NFS_SQLITE.ambiguous_sidecar_recovery_message(
+                            hermes_dir, profile_dir, "profile directory is a symlink"
+                        )
+                    )
                 if not stat.S_ISDIR(entry.st_mode):
                     continue
                 candidates.extend(_NFS_SQLITE.iter_profile_databases(profile_dir, display_root=hermes_dir))
