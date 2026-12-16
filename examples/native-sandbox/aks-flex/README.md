@@ -132,13 +132,14 @@ clusters:
    | Path | Protocol / port | Purpose |
    | --- | --- | --- |
    | Flex nodes -> AKS API server | `TCP 443` | Kubelet, Unbounded, Cilium, and CSI API communication |
-   | Ordinary AKS nodes <-> ordinary AKS nodes **internal VNet IPs** (bidirectional node-to-node mesh) | `UDP 51820` (or configured Unbounded node WireGuard listen port in `UDP 51820-51899`) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh across AKS nodes (`node.manageSameSitePodRoutes: true`, separate from gateway transit) |
-   | Same-site Flex nodes <-> same-site Flex nodes **internal LAN IPs** (bidirectional node-to-node mesh per Flex site) | `UDP 51820` (or configured Unbounded node WireGuard listen port in `UDP 51820-51899`) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh across Flex nodes in the same site (`node.manageSameSitePodRoutes: true`, separate from gateway transit) |
+   | All AKS nodes (`system`, Kata, `User`, and `extgw1`) <-> all AKS nodes **internal VNet IPs** (bidirectional intra-site mesh + `extgw1` <-> `extgw1` same-pool gateway links) | `UDP 51820-51899` (configured node WireGuard mesh port, default `51820`, plus `extgw1` same-pool gateway-to-gateway port) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh (`node.manageSameSitePodRoutes: true`) and same-pool `extgw1` gateway-to-gateway WireGuard links |
+   | All same-site Flex nodes (workers and `flex-gw-*`) <-> same-site Flex nodes **internal LAN IPs** (bidirectional intra-site mesh + `flex-gw-*` <-> `flex-gw-*` same-pool gateway links) | `UDP 51820-51899` (configured node WireGuard mesh port, default `51820`, plus `flex-gw-*` same-pool gateway-to-gateway port) | Direct intra-site Unbounded WireGuard Pod-to-Pod mesh (`node.manageSameSitePodRoutes: true`) and same-pool `flex-gw-*` gateway-to-gateway WireGuard links |
    | Ordinary AKS nodes <-> AKS `extgw1` **internal VNet IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between AKS nodes and `extgw1` members |
    | Flex worker nodes <-> site `flex-gw-*` **internal LAN IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `flex-gw-*` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between Flex workers and their site's `flex-gw-*` members |
    | Site `flex-gw-*` (or Flex nodes when assigned directly to `extgw1`) <-> AKS `extgw1` **public IPs** (outbound + return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | Cross-site Unbounded WireGuard peering / site-to-gateway tunnels from NAT-isolated Flex sites |
    | Inside Unbounded WireGuard tunnels (tunnel-internal health endpoints for enabled node-to-gateway, same-site mesh, and gateway peering checks, bidirectional / return traffic) | `UDP 9997` (default `node.healthCheckPort` and `healthCheckSettings` port, or configured value; no public ingress rule required) | Unbounded node-to-gateway (`SiteGatewayPoolAssignment`), same-site mesh (`manageSameSitePodRoutes`), and `GatewayPool` / `GatewayPoolPeering` tunnel health probes and replies |
-   | Inside Unbounded WireGuard tunnels (AKS <-> Flex) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (Pod traffic is native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
+   | Inside Unbounded WireGuard tunnels (AKS <-> Flex platform/node control) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
+   | Inside Unbounded WireGuard tunnels (approved Pod-to-Pod workload paths, with return replies scoped to registered `platform.json` peers) | `UDP/TCP 53` (Flex Pods -> CoreDNS), `TCP 4000` or registered AI Gateway port (Flex Pods -> AI Gateway), `TCP 18789, 7681, 8642, 9120` (+ `6080` if desktop enabled) (authenticated Istio ingress -> Flex Agent Pods) | Native-routed Agent DNS resolution, AI Gateway model calls, and authenticated ingress reverse-proxy traffic across sites |
    | Inside Unbounded WireGuard tunnel (approved AKS `csi-nfs-controller` sources -> intended pool export via `flex-gw-*` `routedCidrs`) | `TCP 2049` | Pre-SNAT controller `CreateVolume` / `DeleteVolume` transit to that pool's NFS export (keep each export ACL scoped strictly to its own pool) |
    | Dedicated `flex-gw-*` LAN IPs -> site NFS server | `TCP 2049` | `UNBOUNDED-MASQUERADE` translated controller mounts on the site LAN |
    | Flex worker nodes -> site NFS server | `TCP 2049` | Local-LAN `csi-nfs-node` HOME mounts |
@@ -320,6 +321,11 @@ root. Pool exports therefore require `no_root_squash`:
   whole-export capacity in `kubelet_volume_stats_*`.
 - Hermes renders `database.journal_mode: delete` on `nfs.csi.k8s.io` HOME
   volumes because SQLite WAL is unsafe on Linux NFS.
+- Stock `UNBOUNDED-MASQUERADE` applies on each gateway host's default IPv4
+  interface: ensure every eligible `flex-gw-*` member (including any standby)
+  routes the pool's NFS export out that masqueraded interface, or configure
+  equivalent scoped SNAT on a separate storage NIC so the export ACL stays
+  narrow to the pool's worker IPs and dedicated `flex-gw-*` IPs.
 
 ## Observability (`cetirun-observability` values overlay and `AlertRule`)
 
