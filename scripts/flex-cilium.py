@@ -151,6 +151,7 @@ CILIUM_OPERATOR_REQUIRED_BOOTSTRAP_TOLERATIONS = (
 )
 UNBOUNDED_GATEWAY_TAINT_KEY = "net.unbounded-cloud.io/gateway-node"
 UNBOUNDED_WIREGUARD_PORT_RANGE = (51820, 51899)
+UNBOUNDED_WIREGUARD_OVERHEAD = 80
 FORBIDDEN_CILIUM_DEVICE_PREFIXES = (
     "unbounded",
     "wg",
@@ -182,7 +183,7 @@ PINNED_VERSION_MATRIX = {
     "unbounded": ["0.27.0", "0.30.0"],
     "cilium": "1.20.5",
     "ciliumMTU": 1420,
-    "minUnderlayPathMTU": 1420,
+    "minUnderlayPathMTU": 1360,
     "managedIstioRevision": "asm-1-31",
     "managedIstioMinRevision": "asm-1-30",
     "managedIstioRedirection": "InitContainers",
@@ -1358,31 +1359,33 @@ def _resolve_member_selected_external_endpoints(nd, gp, *, disallowed_nets=()):
     adv_port = pub_ports_map.get(n_name) if type(pub_ports_map.get(n_name)) is int else None
 
     if n_name in pub_eps_map and isinstance(pub_eps_map[n_name], list) and len(pub_eps_map[n_name]) > 0:
-        selected = [
-            {"ip": ep["ip"], "port": ep.get("port") if type(ep.get("port")) is int else adv_port}
-            for ep in pub_eps_map[n_name]
-            if isinstance(ep, dict)
-            and _is_public_routable_ipv4(ep.get("ip", ""), node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
-        ]
-        return selected, len(selected) == 0
+        first_ep = pub_eps_map[n_name][0]
+        if isinstance(first_ep, dict) and _is_public_routable_ipv4(
+            first_ep.get("ip", ""), node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [
+                {
+                    "ip": first_ep["ip"],
+                    "port": first_ep.get("port") if type(first_ep.get("port")) is int else adv_port,
+                }
+            ], False
+        return [], True
 
     if n_name in pub_ips_map and isinstance(pub_ips_map[n_name], list) and len(pub_ips_map[n_name]) > 0:
-        selected = [
-            {"ip": ip, "port": adv_port}
-            for ip in pub_ips_map[n_name]
-            if isinstance(ip, str)
-            and _is_public_routable_ipv4(ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
-        ]
-        return selected, len(selected) == 0
+        first_ip = pub_ips_map[n_name][0]
+        if isinstance(first_ip, str) and _is_public_routable_ipv4(
+            first_ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [{"ip": first_ip, "port": adv_port}], False
+        return [], True
 
     node_ext_ips = (nd.get("externalIPs") or []) if isinstance(nd, dict) else []
-    selected = [
-        {"ip": ip, "port": adv_port}
-        for ip in node_ext_ips
-        if isinstance(ip, str)
-        and _is_public_routable_ipv4(ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
-    ]
-    return selected, False
+    for ip in node_ext_ips:
+        if isinstance(ip, str) and _is_public_routable_ipv4(
+            ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [{"ip": ip, "port": adv_port}], False
+    return [], False
 
 
 def _extract_gateway_pool_published_nodes(gp_item):
@@ -1455,72 +1458,66 @@ def _parse_scalar_bool_token(raw):
 
 
 def _parse_unbounded_manage_same_site_pod_routes(cm_doc):
-    """Parse node.manageSameSitePodRoutes from unbounded-system/unbounded-net-config ConfigMap."""
+    """Parse node.manageSameSitePodRoutes strictly from mounted data['config.yaml'] in unbounded-net-config."""
     if not isinstance(cm_doc, dict) or not isinstance(cm_doc.get("data"), dict):
         return None
-    data = cm_doc["data"]
+    cfg_text = cm_doc["data"].get("config.yaml")
+    if not isinstance(cfg_text, str):
+        return False
+    stripped_doc = cfg_text.strip()
+    if not stripped_doc:
+        return False
+    if stripped_doc.startswith("{"):
+        try:
+            parsed_json = json.loads(stripped_doc)
+        except ValueError:
+            return "invalid"
+        if not isinstance(parsed_json, dict):
+            return "invalid"
+        node_sec = parsed_json.get("node")
+        if node_sec is None:
+            return False
+        if not isinstance(node_sec, dict):
+            return "invalid"
+        if "manageSameSitePodRoutes" not in node_sec:
+            return False
+        return _parse_scalar_bool_token(node_sec.get("manageSameSitePodRoutes"))
+
     observed_values = []
-
-    for flat_key in ("node.manageSameSitePodRoutes", "manageSameSitePodRoutes"):
-        if flat_key in data:
-            observed_values.append(_parse_scalar_bool_token(data.get(flat_key)))
-
-    for cfg_key in ("config.yaml", "config.yml", "config.json"):
-        cfg_text = data.get(cfg_key)
-        if not isinstance(cfg_text, str):
+    current_section = ""
+    node_child_indent = None
+    for raw_line in cfg_text.splitlines():
+        clean_line = _strip_yaml_inline_comment(raw_line).rstrip()
+        if not clean_line.strip() or clean_line.strip() in ("---", "..."):
             continue
-        stripped_doc = cfg_text.strip()
-        if not stripped_doc:
-            continue
-        if stripped_doc.startswith("{"):
-            try:
-                parsed_json = json.loads(stripped_doc)
-            except ValueError:
-                return "invalid"
-            if not isinstance(parsed_json, dict):
-                return "invalid"
-            node_sec = parsed_json.get("node")
-            if node_sec is not None:
-                if not isinstance(node_sec, dict):
+        if clean_line[0] == "\t":
+            return "invalid"
+        indent = len(clean_line) - len(clean_line.lstrip(" "))
+        content = clean_line.strip()
+        if indent == 0:
+            m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+            current_section = m_top.group(1) if m_top else ""
+            node_child_indent = None
+            if m_top and m_top.group(1) == "node" and m_top.group(2).startswith("{") and m_top.group(2).endswith("}"):
+                try:
+                    inline_node = json.loads(m_top.group(2))
+                except ValueError:
                     return "invalid"
-                if "manageSameSitePodRoutes" in node_sec:
-                    observed_values.append(_parse_scalar_bool_token(node_sec.get("manageSameSitePodRoutes")))
+                if not isinstance(inline_node, dict):
+                    return "invalid"
+                if "manageSameSitePodRoutes" in inline_node:
+                    observed_values.append(_parse_scalar_bool_token(inline_node.get("manageSameSitePodRoutes")))
             continue
-
-        current_section = ""
-        node_child_indent = None
-        for raw_line in cfg_text.splitlines():
-            clean_line = _strip_yaml_inline_comment(raw_line).rstrip()
-            if not clean_line.strip() or clean_line.strip() in ("---", "..."):
-                continue
-            if clean_line[0] == "\t":
-                return "invalid"
-            indent = len(clean_line) - len(clean_line.lstrip(" "))
-            content = clean_line.strip()
-            if indent == 0:
-                m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
-                current_section = m_top.group(1) if m_top else ""
-                node_child_indent = None
-                if m_top and m_top.group(1) in ("node.manageSameSitePodRoutes", "manageSameSitePodRoutes") and m_top.group(2):
-                    observed_values.append(_parse_scalar_bool_token(m_top.group(2)))
-                elif m_top and m_top.group(1) == "node" and m_top.group(2).startswith("{") and m_top.group(2).endswith("}"):
-                    try:
-                        inline_node = json.loads(m_top.group(2))
-                    except ValueError:
-                        return "invalid"
-                    if isinstance(inline_node, dict) and "manageSameSitePodRoutes" in inline_node:
-                        observed_values.append(_parse_scalar_bool_token(inline_node.get("manageSameSitePodRoutes")))
-                continue
-            if current_section == "node":
-                if node_child_indent is None:
-                    node_child_indent = indent
-                if indent == node_child_indent:
-                    m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
-                    if m_child and m_child.group(1) == "manageSameSitePodRoutes":
-                        observed_values.append(_parse_scalar_bool_token(m_child.group(2)))
+        if current_section == "node":
+            if node_child_indent is None:
+                node_child_indent = indent
+            if indent == node_child_indent:
+                m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+                if m_child and m_child.group(1) == "manageSameSitePodRoutes":
+                    observed_values.append(_parse_scalar_bool_token(m_child.group(2)))
 
     if not observed_values:
-        # Upstream Unbounded defaults node.manageSameSitePodRoutes to false when omitted.
+        # Upstream Unbounded defaults node.manageSameSitePodRoutes to false when omitted in config.yaml.
         return False
     if "invalid" in observed_values or len(set(observed_values)) > 1:
         return "invalid"
@@ -1941,6 +1938,11 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         and unbounded_ctrl_avail >= unbounded_ctrl_spec_rep
         and unbounded_ctrl_pods_ready
     )
+    unbounded_node_meta = (
+        unbounded_node_ds.get("metadata", {})
+        if isinstance(unbounded_node_ds, dict) and isinstance(unbounded_node_ds.get("metadata"), dict)
+        else {}
+    )
     unbounded_node_status = (
         unbounded_node_ds.get("status", {})
         if isinstance(unbounded_node_ds, dict) and isinstance(unbounded_node_ds.get("status"), dict)
@@ -1949,6 +1951,16 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     unbounded_node_desired = int(unbounded_node_status.get("desiredNumberScheduled", 0) or 0)
     unbounded_node_ready_cnt = int(unbounded_node_status.get("numberReady", 0) or 0)
     unbounded_node_unavail = int(unbounded_node_status.get("numberUnavailable", 0) or 0)
+    unbounded_node_updated = (
+        int(unbounded_node_status.get("updatedNumberScheduled", unbounded_node_ready_cnt) or 0)
+        if "updatedNumberScheduled" in unbounded_node_status
+        else unbounded_node_ready_cnt
+    )
+    unbounded_node_gen_ok = (
+        "generation" not in unbounded_node_meta
+        or "observedGeneration" not in unbounded_node_status
+        or int(unbounded_node_status.get("observedGeneration", 0) or 0) >= int(unbounded_node_meta.get("generation", 0) or 0)
+    )
     unbounded_node_pods = [
         pod for pod in unbounded_pods
         if pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name") == "unbounded-net-node"
@@ -1967,6 +1979,8 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     unbounded_node_ds_ready = (
         isinstance(unbounded_node_ds, dict)
         and unbounded_node_desired > 0
+        and unbounded_node_gen_ok
+        and unbounded_node_updated >= unbounded_node_desired
         and unbounded_node_unavail == 0
         and unbounded_node_ready_cnt == unbounded_node_desired
         and (not expected_unbounded_hosts or expected_unbounded_hosts.issubset(ready_unbounded_node_hosts))
@@ -3016,7 +3030,7 @@ def _parse_wireguard_gateway_reachability_map(entry):
 
 
 def _gateway_member_remote_endpoint_verified(obs, *, selected_eps=None, disallowed_nets=()):
-    """Verify a remote-site WireGuard probe observation matches a member's selected public endpoint."""
+    """Verify a remote-site WireGuard probe observation matches a member's selected public IPv4 endpoint."""
     wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
     if not isinstance(obs, dict) or obs.get("reachable") is not True:
         return False
@@ -3026,16 +3040,15 @@ def _gateway_member_remote_endpoint_verified(obs, *, selected_eps=None, disallow
     probed_ip, probed_port = parsed
     if type(probed_port) is not int or not (wg_min <= probed_port <= wg_max):
         return False
+    if "expectedPort" in obs and obs.get("expectedPort") is not None and obs.get("expectedPort") != probed_port:
+        return False
     if not _is_public_routable_ipv4(probed_ip, disallowed_nets=disallowed_nets):
         return False
     if selected_eps is not None:
         if not selected_eps:
             return False
-        if not any(
-            ep.get("ip") == probed_ip and (ep.get("port") is None or ep.get("port") == probed_port)
-            for ep in selected_eps
-            if isinstance(ep, dict)
-        ):
+        primary_ep = selected_eps[0]
+        if not isinstance(primary_ep, dict) or primary_ep.get("ip") != probed_ip:
             return False
     return True
 
@@ -3568,6 +3581,15 @@ def check_unbounded_underlay(
     )
 
 
+def _recommended_cilium_inner_mtu(path_mtu):
+    """Compute safe inner Cilium Pod MTU from outer WAN Path MTU minus 80-byte WireGuard overhead."""
+    pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
+    min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
+    if type(path_mtu) is not int or path_mtu < min_path_mtu or path_mtu > 9000:
+        return None
+    return min(pinned_mtu, path_mtu - UNBOUNDED_WIREGUARD_OVERHEAD)
+
+
 def _collect_expected_pod_cidr_nets(snapshot):
     nets = []
     seen = set()
@@ -3745,14 +3767,15 @@ def check_cilium_coexistence(
     pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
     min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
     configured_mtu = cilium.get("mtu")
+    safe_inner_mtu = _recommended_cilium_inner_mtu(path_mtu)
+    if path_mtu is not None and safe_inner_mtu is None:
+        issues.append(f"underlay-path-mtu-below-{min_path_mtu}-or-missing:{path_mtu}")
     if type(configured_mtu) is not int or configured_mtu < 1280:
         issues.append(f"cilium-mtu-invalid-or-below-1280:{configured_mtu}")
     elif configured_mtu > pinned_mtu:
         issues.append(f"cilium-mtu-exceeds-{pinned_mtu}:{configured_mtu}")
-    elif type(path_mtu) is int and configured_mtu > path_mtu:
-        issues.append(f"cilium-mtu-exceeds-measured-path-mtu:{configured_mtu}>{path_mtu}")
-    if path_mtu is not None and (type(path_mtu) is not int or path_mtu < min_path_mtu or path_mtu > 9000):
-        issues.append(f"underlay-path-mtu-below-{min_path_mtu}-or-missing:{path_mtu}")
+    elif safe_inner_mtu is not None and configured_mtu > safe_inner_mtu:
+        issues.append(f"cilium-mtu-exceeds-wireguard-inner-mtu:{configured_mtu}>{safe_inner_mtu}")
 
     op_tols = cilium.get("operatorTolerations")
     if not isinstance(op_tols, list):
@@ -4478,6 +4501,7 @@ def evaluate_probe_environment(target, snapshot):
         overall = "passed"
 
     supported_in_v1 = unbounded_check["status"] == "passed" and cilium_check["status"] == "passed"
+    rec_cilium_mtu = _recommended_cilium_inner_mtu(snapshot.get("measuredPathMTU")) if supported_in_v1 else None
     return {
         "version": "v1",
         "command": "probe-environment",
@@ -4485,7 +4509,7 @@ def evaluate_probe_environment(target, snapshot):
         "qualifiesExecution": False,
         "readOnly": True,
         "networkArchitecture": "unbounded-cilium-native" if supported_in_v1 else None,
-        "recommendedCiliumMTU": PINNED_VERSION_MATRIX["ciliumMTU"] if supported_in_v1 else None,
+        "recommendedCiliumMTU": rec_cilium_mtu,
         "supportedInV1": bool(supported_in_v1),
         "checks": checks,
     }
@@ -8827,6 +8851,9 @@ def evaluate_verify_governance(
                 )
                 or {}
             )
+            live_sites_gate_doc = (
+                runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
+            )
             live_manage_same_site = _parse_unbounded_manage_same_site_pod_routes(live_unbounded_cfg_cm)
             live_unbounded_pods = [
                 p for p in live_unbounded_pods_doc.get("items", []) if isinstance(p, dict)
@@ -8889,6 +8916,11 @@ def evaluate_verify_governance(
                 ),
                 None,
             )
+            unb_node_meta_live = (
+                unb_node_ds_live.get("metadata", {})
+                if isinstance(unb_node_ds_live, dict) and isinstance(unb_node_ds_live.get("metadata"), dict)
+                else {}
+            )
             unb_node_st = (
                 unb_node_ds_live.get("status", {})
                 if isinstance(unb_node_ds_live, dict) and isinstance(unb_node_ds_live.get("status"), dict)
@@ -8897,6 +8929,16 @@ def evaluate_verify_governance(
             unb_node_desired = int(unb_node_st.get("desiredNumberScheduled", 0) or 0)
             unb_node_ready = int(unb_node_st.get("numberReady", 0) or 0)
             unb_node_unavail = int(unb_node_st.get("numberUnavailable", 0) or 0)
+            unb_node_updated = (
+                int(unb_node_st.get("updatedNumberScheduled", unb_node_ready) or 0)
+                if "updatedNumberScheduled" in unb_node_st
+                else unb_node_ready
+            )
+            unb_node_gen_ok = (
+                "generation" not in unb_node_meta_live
+                or "observedGeneration" not in unb_node_st
+                or int(unb_node_st.get("observedGeneration", 0) or 0) >= int(unb_node_meta_live.get("generation", 0) or 0)
+            )
             ready_cluster_nodes_live = {
                 nd.get("metadata", {}).get("name")
                 for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else [])
@@ -8920,6 +8962,8 @@ def evaluate_verify_governance(
             unbounded_node_live_ready = (
                 isinstance(unb_node_ds_live, dict)
                 and unb_node_desired > 0
+                and unb_node_gen_ok
+                and unb_node_updated >= unb_node_desired
                 and unb_node_unavail == 0
                 and unb_node_ready == unb_node_desired
                 and bool(ready_cluster_nodes_live)
@@ -8932,13 +8976,31 @@ def evaluate_verify_governance(
                 or ""
             ).strip()
             live_native_cidr_net = parse_ipv4_cidr(live_native_cidr_raw) if live_native_cidr_raw else None
-            live_node_pod_nets = [
-                p_net
-                for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else [])
-                if isinstance(nd, dict)
-                and isinstance(nd.get("spec"), dict)
-                and (p_net := parse_ipv4_cidr(nd["spec"].get("podCIDR", ""))) is not None
-            ]
+            live_gate_sites = [s for s in live_sites_gate_doc.get("items", []) if isinstance(s, dict)]
+            live_sites_wireguard_ok = len(live_gate_sites) >= 2 and all(
+                isinstance(s.get("spec"), dict)
+                and s["spec"].get("manageCniPlugin") is False
+                and s["spec"].get("tunnelProtocol") == "WireGuard"
+                for s in live_gate_sites
+            )
+            live_expected_pod_nets = []
+            aks_net_gate = aks.get("networkProfile", {}) if isinstance(aks, dict) and isinstance(aks.get("networkProfile"), dict) else {}
+            for raw_pc in [
+                *(aks_net_gate.get("podCidrs") if isinstance(aks_net_gate.get("podCidrs"), list) else []),
+                *([aks_net_gate["podCidr"]] if isinstance(aks_net_gate.get("podCidr"), str) else []),
+            ]:
+                if (p_net := parse_ipv4_cidr(raw_pc)) is not None:
+                    live_expected_pod_nets.append(p_net)
+            for s_it in live_gate_sites:
+                for pca in ((s_it.get("spec") or {}).get("podCidrAssignments") or []):
+                    if isinstance(pca, dict):
+                        for raw_cb in (pca.get("cidrBlocks") or []):
+                            if (p_net := parse_ipv4_cidr(raw_cb)) is not None:
+                                live_expected_pod_nets.append(p_net)
+            for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else []):
+                if isinstance(nd, dict) and isinstance(nd.get("spec"), dict):
+                    if (p_net := parse_ipv4_cidr(nd["spec"].get("podCIDR", ""))) is not None:
+                        live_expected_pod_nets.append(p_net)
             live_mtu_raw = str(live_cm_data.get("mtu", "")).strip()
             live_mtu_val = int(live_mtu_raw) if live_mtu_raw.isdigit() else None
             coexistence_gate_err = ""
@@ -8950,12 +9012,14 @@ def evaluate_verify_governance(
                 coexistence_gate_err = "unbounded-net-node-not-ready-on-all-nodes"
             elif live_manage_same_site is not True:
                 coexistence_gate_err = "unbounded-manage-same-site-pod-routes-must-be-true"
+            elif not live_sites_wireguard_ok:
+                coexistence_gate_err = "unbounded-sites-wireguard-tunnel-protocol-required"
             elif str(live_cm_data.get("ipam", "")).strip().lower() != "kubernetes":
                 coexistence_gate_err = "cilium-ipam-mode-must-be-kubernetes"
             elif str(live_cm_data.get("routing-mode", "")).strip().lower() != "native":
                 coexistence_gate_err = "cilium-routing-mode-must-be-native"
-            elif live_native_cidr_net is None or any(
-                not p_net.subnet_of(live_native_cidr_net) for p_net in live_node_pod_nets
+            elif live_native_cidr_net is None or not live_expected_pod_nets or any(
+                not p_net.subnet_of(live_native_cidr_net) for p_net in live_expected_pod_nets
             ):
                 coexistence_gate_err = "cilium-ipv4-native-routing-cidr-invalid-or-missing"
             elif str(live_cm_data.get("enable-ipv4-masquerade", "")).strip().lower() != "false":
@@ -11499,25 +11563,30 @@ def evaluate_status(target, snapshot):
     configured_mtu = cilium.get("mtu")
     pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
     min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
+    expected_inner_mtu = _recommended_cilium_inner_mtu(measured_mtu)
     mtu_compliant = (
-        configured_mtu == pinned_mtu
-        and type(measured_mtu) is int
-        and min_path_mtu <= measured_mtu <= 9000
+        expected_inner_mtu is not None
+        and configured_mtu == expected_inner_mtu
     )
-    if type(configured_mtu) is not int or configured_mtu < 1280 or configured_mtu > pinned_mtu:
-        add_finding("wireguardAndMTU", "error", "cilium-mtu-exceeds-1420-or-invalid", {
-            "configuredCiliumMTU": configured_mtu,
-            "pinnedCiliumMTU": pinned_mtu,
-        })
-    elif configured_mtu != pinned_mtu:
-        add_finding("wireguardAndMTU", "drift", "cilium-mtu-drifted-from-pinned-1420", {
-            "configuredCiliumMTU": configured_mtu,
-            "pinnedCiliumMTU": pinned_mtu,
-        })
-    if type(measured_mtu) is not int or measured_mtu < min_path_mtu or measured_mtu > 9000:
-        add_finding("wireguardAndMTU", "error", "underlay-path-mtu-below-1420-or-missing", {
+    if expected_inner_mtu is None:
+        add_finding("wireguardAndMTU", "error", "underlay-path-mtu-below-1360-or-missing", {
             "measuredPathMTU": measured_mtu,
             "minimumRequired": min_path_mtu,
+        })
+    if (
+        type(configured_mtu) is not int
+        or configured_mtu < 1280
+        or configured_mtu > pinned_mtu
+        or (expected_inner_mtu is not None and configured_mtu > expected_inner_mtu)
+    ):
+        add_finding("wireguardAndMTU", "error", "cilium-mtu-exceeds-wireguard-inner-mtu-or-invalid", {
+            "configuredCiliumMTU": configured_mtu,
+            "recommendedCiliumMTU": expected_inner_mtu if expected_inner_mtu is not None else pinned_mtu,
+        })
+    elif expected_inner_mtu is not None and configured_mtu != expected_inner_mtu:
+        add_finding("wireguardAndMTU", "drift", "cilium-mtu-drifted-from-recommended-inner-mtu", {
+            "configuredCiliumMTU": configured_mtu,
+            "recommendedCiliumMTU": expected_inner_mtu,
         })
 
     ext_gw_status_names = sorted({
