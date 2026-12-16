@@ -487,7 +487,9 @@ default first. On the Responses API, a deployment can
 set a default `reasoning` object in `litellm_params.extra_body.reasoning`.
 LiteLLM lays `extra_body` over the request that it built, so that object
 replaces the request's own `reasoning`. The guard changes its effort in the
-same way, and keeps its other fields, such as `summary`. A default
+same way, and keeps its other fields, such as `summary`. The object stays when
+the guard removes its effort and no field is left, so that it still replaces
+the request's own `reasoning`. A default
 `reasoning_effort` in `extra_body` would reach the provider at the top level of
 the request, where the Responses API refuses it. The guard moves it into the
 `reasoning` object that the model gets: the one in `extra_body`, else the
@@ -2771,7 +2773,8 @@ these actions:
   the model refuses it beside that reasoning, because the provider refuses it.
   As the turn does not go through the mapper, a deployment that
   declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
-  of a turn that these levels take. A deployment that declares no levels keeps
+  of a turn that these levels take, and of a turn without an effort, such as
+  one with only a `summary`. A deployment that declares no levels keeps
   it with `model_info.supports_reasoning: true`, also under a name such as
   `openai/team/gpt-4o`. Declared levels decide over `supports_reasoning`: with
   `reasoning_effort_levels: []`, a turn to such a name loses its reasoning,
@@ -2816,7 +2819,9 @@ these actions:
   the request or the deployment allows with `allowed_openai_params`, because
   LiteLLM then sends it as it is. A deployment that lists levels in
   `model_info.reasoning_effort_levels` keeps an effort that these levels take,
-  because LiteLLM then sends it at the level that it rounds the effort to. On
+  because LiteLLM then sends it at the level that it rounds the effort to. It
+  also keeps a `reasoning` object without an effort, such as one with only a
+  `summary`, because the levels say that its model reasons. On
   the Responses API, OpenAI's own API still refuses the effort for a model that
   the price table says does not reason, also when `allowed_openai_params`
   allows it. LiteLLM's mapper refuses it with a 400 before it calls the
