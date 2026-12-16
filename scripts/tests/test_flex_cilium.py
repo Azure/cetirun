@@ -1399,7 +1399,8 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertNotIn("UDP 8472", readme)
         for required_phrase in (
             "unbounded-net.yaml",
-            "manageSameSitePodRoutes: true",
+            "yaml.safe_load",
+            "UDP 9997",
             "routingMode: native",
             "ipv4NativeRoutingCIDR",
             "enableIPv4Masquerade: false",

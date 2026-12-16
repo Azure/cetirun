@@ -137,6 +137,7 @@ clusters:
    | Ordinary AKS nodes <-> AKS `extgw1` **internal VNet IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between AKS nodes and `extgw1` members |
    | Flex worker nodes <-> site `flex-gw-*` **internal LAN IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `flex-gw-*` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard gateway transit between Flex workers and their site's `flex-gw-*` members |
    | Site `flex-gw-*` (or Flex nodes when assigned directly to `extgw1`) <-> AKS `extgw1` **public IPs** (outbound + return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | Cross-site Unbounded WireGuard peering / site-to-gateway tunnels from NAT-isolated Flex sites |
+   | Inside Unbounded WireGuard tunnels (participating gateway / peering tunnel-internal health addresses, bidirectional / return traffic) | `UDP 9997` (or configured `healthCheckSettings` port; no public ingress rule required) | Unbounded `GatewayPool` and `GatewayPoolPeering` tunnel health probes and replies (`healthCheckSettings.enabled: true`) |
    | Inside Unbounded WireGuard tunnels (AKS <-> Flex) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (Pod traffic is native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
    | Inside Unbounded WireGuard tunnel (approved AKS `csi-nfs-controller` sources -> intended pool export via `flex-gw-*` `routedCidrs`) | `TCP 2049` | Pre-SNAT controller `CreateVolume` / `DeleteVolume` transit to that pool's NFS export (keep each export ACL scoped strictly to its own pool) |
    | Dedicated `flex-gw-*` LAN IPs -> site NFS server | `TCP 2049` | `UNBOUNDED-MASQUERADE` translated controller mounts on the site LAN |
@@ -216,23 +217,31 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      done
      [[ "$CM_READY" == "true" ]]
 
-     # Enable intra-site PodCIDR tunneling so Cilium runs in routingMode: native,
-     # verify the stored ConfigMap value, and wait for node-agent rollout:
+     # Enable intra-site PodCIDR tunneling on the parsed node.manageSameSitePodRoutes
+     # field (requires PyYAML / python3-yaml), verify the stored YAML field, and
+     # wait for node-agent rollout before installing Cilium:
      kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
        -n unbounded-system get cm unbounded-net-config -o json \
        | python3 -c '
-   import json, sys
+   import json, sys, yaml
    cm = json.load(sys.stdin)
-   cfg = cm["data"]["config.yaml"]
-   if "manageSameSitePodRoutes: false" in cfg:
-       cm["data"]["config.yaml"] = cfg.replace("manageSameSitePodRoutes: false", "manageSameSitePodRoutes: true", 1)
-   assert "manageSameSitePodRoutes: true" in cm["data"]["config.yaml"], "manageSameSitePodRoutes missing"
+   doc = yaml.safe_load(cm["data"]["config.yaml"]) or {}
+   assert isinstance(doc, dict), "config.yaml root must be a mapping"
+   node_cfg = doc.setdefault("node", {})
+   assert isinstance(node_cfg, dict), "config.yaml node section must be a mapping"
+   node_cfg["manageSameSitePodRoutes"] = True
+   cm["data"]["config.yaml"] = yaml.safe_dump(doc, sort_keys=False)
    json.dump(cm, sys.stdout)
    ' | kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" apply -f -
 
      kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
        -n unbounded-system get cm unbounded-net-config -o jsonpath='{.data.config\.yaml}' \
-       | grep -q 'manageSameSitePodRoutes: true'
+       | python3 -c '
+   import sys, yaml
+   doc = yaml.safe_load(sys.stdin) or {}
+   assert isinstance(doc, dict) and isinstance(doc.get("node"), dict)
+   assert doc["node"].get("manageSameSitePodRoutes") is True, "node.manageSameSitePodRoutes is not true"
+   '
 
      kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
        -n unbounded-system rollout restart ds/unbounded-net-node
