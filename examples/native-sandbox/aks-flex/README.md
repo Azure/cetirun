@@ -140,6 +140,7 @@ clusters:
    | Inside Unbounded WireGuard tunnels (tunnel-internal health endpoints for enabled node-to-gateway, same-site mesh, and gateway peering checks, bidirectional / return traffic) | `UDP 9997` (default `node.healthCheckPort` and `healthCheckSettings` port, or configured value; no public ingress rule required) | Unbounded node-to-gateway (`SiteGatewayPoolAssignment`), same-site mesh (`manageSameSitePodRoutes`), and `GatewayPool` / `GatewayPoolPeering` tunnel health probes and replies |
    | Inside Unbounded WireGuard tunnels (AKS <-> Flex platform/node control) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
    | Inside Unbounded WireGuard tunnels (approved Pod-to-Pod workload paths, with return replies scoped to registered `platform.json` peers) | `UDP/TCP 53` (Flex Pods -> CoreDNS), `TCP 4000` or registered AI Gateway port (Flex Pods -> AI Gateway), `TCP 18789, 7681, 8642, 9120` (+ `6080` if desktop enabled) (authenticated Istio ingress -> Flex Agent Pods) | Native-routed Agent DNS resolution, AI Gateway model calls, and authenticated ingress reverse-proxy traffic across sites |
+   | Inside Unbounded WireGuard tunnels (Flex `cetirun-adx-mon-collector` Pods -> AKS `cetirun-adx-mon-ingestor` Service / selected backend Pod, with return traffic scoped to those collector and ingestor peers) | `TCP 9090` | Native-routed TLS WAL segment uploads from Flex collectors to the ADX-Mon ingestor when `cetirun-observability` is installed |
    | Inside Unbounded WireGuard tunnel (approved AKS `csi-nfs-controller` sources -> intended pool export via `flex-gw-*` `routedCidrs`) | `TCP 2049` | Pre-SNAT controller `CreateVolume` / `DeleteVolume` transit to that pool's NFS export (keep each export ACL scoped strictly to its own pool) |
    | Dedicated `flex-gw-*` LAN IPs -> site NFS server | `TCP 2049` | `UNBOUNDED-MASQUERADE` translated controller mounts on the site LAN |
    | Flex worker nodes -> site NFS server | `TCP 2049` | Local-LAN `csi-nfs-node` HOME mounts |
@@ -333,7 +334,12 @@ root. Pool exports therefore require `no_root_squash`:
   the five Cilium health metrics in its default `metrics.keep` list and scrapes
   kubelets via `https://$(HOSTIP):10250` so NAT-isolated Flex nodes whose
   hostnames do not resolve in CoreDNS still report container, volume, and
-  filesystem metrics. Do not override `metrics.keep` with a copied list.
+  filesystem metrics. Do not override `metrics.keep` with a copied list. If the
+  site filters inner-tunnel traffic, allow `TCP 9090` from Flex
+  `cetirun-adx-mon-collector` Pods to the AKS `cetirun-adx-mon-ingestor` Service
+  (or its selected backend Pod), with return traffic scoped to those collector
+  and ingestor peers, so collectors can upload TLS WAL segments before their
+  local buffers fill.
 - **Platform log routing (`observability-values-overlay.yaml`):** Pass
   [`observability-values-overlay.yaml`](observability-values-overlay.yaml) to
   `cetirun-observability`. It adds `unbounded-system` to
