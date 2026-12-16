@@ -160,6 +160,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "routedCidrs": [],
                     "matchedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
                     "publishedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
+                    "publishedPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821},
                     "readyNodeCount": 2,
                     "readyPublicIPNodeCount": 2,
                 },
@@ -172,6 +173,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "routedCidrs": ["10.82.1.6/32"],
                     "matchedNodes": ["flex-gw-a-01"],
                     "publishedNodes": ["flex-gw-a-01"],
+                    "publishedPorts": {"flex-gw-a-01": 51822},
                     "readyNodeCount": 1,
                     "readyPublicIPNodeCount": 0,
                 },
@@ -251,13 +253,41 @@ def healthy_snapshot(*, path_mtu=1500):
         },
         "firewall": {
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
+            "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "aks-internal-unbounded-wireguard": {
+                "reachable": True,
+                "gatewayPorts": {
+                    "aks-extgw1-0": {"endpoint": "10.81.1.5:51820", "reachable": True, "returnReachable": True},
+                    "aks-extgw1-1": {"endpoint": "10.81.1.6:51821", "reachable": True, "returnReachable": True},
+                },
+            },
+            "flex-internal-unbounded-wireguard": {
+                "reachable": True,
+                "gatewayPorts": {
+                    "flex-gw-a-01": {"endpoint": "10.82.1.4:51822", "reachable": True, "returnReachable": True},
+                },
+            },
             "flex-to-aks-unbounded-wireguard": {
                 "reachable": True,
-                "portRange": "51820-51899",
-                "gatewayPorts": {
-                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
-                    "aks-extgw1-1": {"endpoint": "198.51.100.51:51821", "reachable": True},
-                },
+                "legs": [
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-0",
+                        "endpoint": "198.51.100.50:51822",
+                        "reachable": True,
+                    },
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-1",
+                        "endpoint": "198.51.100.51:51822",
+                        "reachable": True,
+                    },
+                ],
             },
         },
         "measuredPathMTU": path_mtu,
@@ -1729,13 +1759,41 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
         },
         "firewall": {
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
+            "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "aks-internal-unbounded-wireguard": {
+                "reachable": True,
+                "gatewayPorts": {
+                    "aks-extgw1-0": {"endpoint": "10.81.1.5:51820", "reachable": True, "returnReachable": True},
+                    "aks-extgw1-1": {"endpoint": "10.81.1.6:51821", "reachable": True, "returnReachable": True},
+                },
+            },
+            "flex-internal-unbounded-wireguard": {
+                "reachable": True,
+                "gatewayPorts": {
+                    "flex-gw-a-01": {"endpoint": "10.82.1.4:51822", "reachable": True, "returnReachable": True},
+                },
+            },
             "flex-to-aks-unbounded-wireguard": {
                 "reachable": True,
-                "portRange": "51820-51899",
-                "gatewayPorts": {
-                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
-                    "aks-extgw1-1": {"endpoint": "198.51.100.51:51821", "reachable": True},
-                },
+                "legs": [
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-0",
+                        "endpoint": "198.51.100.50:51822",
+                        "reachable": True,
+                    },
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-1",
+                        "endpoint": "198.51.100.51:51822",
+                        "reachable": True,
+                    },
+                ],
             },
         },
         "measuredPathMTU": path_mtu,
@@ -2995,9 +3053,11 @@ def _make_healthy_live_runner(
                         if extgw_published_nodes is not None
                         else ["aks-extgw1-0", "aks-extgw1-1"]
                     )
+                    ext_default_ports = {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821}
                     ext_pub = [
                         {
                             "name": n,
+                            **({"gatewayWireguardPort": ext_default_ports[n]} if n in ext_default_ports else {"gatewayWireguardPort": 51820}),
                             **(
                                 {"externalIPs": list(extgw_published_external_ips[n])}
                                 if isinstance(extgw_published_external_ips, dict) and n in extgw_published_external_ips
@@ -3007,9 +3067,9 @@ def _make_healthy_live_runner(
                         for n in pub_names
                     ]
                     flex_pub = (
-                        [{"name": n} for n in flex_gw_published_nodes]
+                        [{"name": n, "gatewayWireguardPort": 51822} for n in flex_gw_published_nodes]
                         if flex_gw_published_nodes is not None
-                        else [{"name": "flex-gw-a-01"}]
+                        else [{"name": "flex-gw-a-01", "gatewayWireguardPort": 51822}]
                     )
                     return completed(json.dumps({
                         "items": [
@@ -9971,9 +10031,38 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             {"reachable": True, "gatewayPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821}},
             {
                 "reachable": True,
-                "gatewayPorts": {
-                    "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
-                },
+                "legs": [
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-0",
+                        "endpoint": "198.51.100.50:51822",
+                        "reachable": True,
+                    },
+                ],
+            },
+            # Wrong port on peering leg (destination gateway's 51821 instead of source gateway's assigned 51822):
+            {
+                "reachable": True,
+                "legs": [
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-0",
+                        "endpoint": "198.51.100.50:51822",
+                        "reachable": True,
+                    },
+                    {
+                        "sourceSite": "flex-site-a",
+                        "peerRole": "peering",
+                        "sourcePeer": "flex-gw-a-01",
+                        "node": "aks-extgw1-1",
+                        "endpoint": "198.51.100.51:51821",
+                        "reachable": True,
+                    },
+                ],
             },
         ):
             with self.subTest(bad_fw=bad_fw):
@@ -9986,16 +10075,76 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 fw_chk = next(c for c in probe["checks"] if c["check"] == "firewall-prerequisites")
                 self.assertEqual(fw_chk["status"], "failed")
 
-        snap_peers = healthy_snapshot()
-        snap_peers["firewall"]["flex-to-aks-unbounded-wireguard"] = {
-            "reachable": True,
-            "gatewayPorts": {
-                "aks-extgw1-0": {"endpoint": "198.51.100.50:51820", "reachable": True},
-                "aks-extgw1-1": {"endpoint": "198.51.100.51:51835", "reachable": True},
+        # Direct Site -> External assignment matches each destination gateway's published port (51820 and 51821).
+        snap_direct = healthy_snapshot()
+        snap_direct["unbounded"]["gatewayPools"] = [snap_direct["unbounded"]["gatewayPools"][0]]
+        snap_direct["unbounded"]["gatewayPoolPeerings"] = []
+        snap_direct["unbounded"]["siteGatewayPoolAssignments"] = [
+            {
+                "name": "cluster-extgw1",
+                "enabled": True,
+                "sites": ["cluster"],
+                "gatewayPools": ["extgw1"],
+                "tunnelProtocol": "WireGuard",
             },
+            {
+                "name": "flex-site-a-direct-extgw1",
+                "enabled": True,
+                "sites": ["flex-site-a"],
+                "gatewayPools": ["extgw1"],
+                "tunnelProtocol": "WireGuard",
+            },
+        ]
+        snap_direct["nodes"].pop("flexGateways", None)
+        snap_direct["versions"]["aksFlexNodeByNode"].pop("flex-gw-a-01", None)
+        snap_direct["versions"]["unboundedRunningPods"].pop("unbounded-net-node-flex-gw-0", None)
+        snap_direct["versions"]["ciliumRunningPods"].pop("cilium-flex-gw-0", None)
+        snap_direct["cniOwnership"]["unboundedKubeProxyReadyNodes"] = ["flex-site-a-01"]
+        snap_direct["cniOwnership"]["unboundedKubeProxyScheduledNodes"] = ["flex-site-a-01"]
+        snap_direct["flexHostReadiness"] = [h for h in snap_direct["flexHostReadiness"] if h["node"] != "flex-gw-a-01"]
+        for sc_rec in snap_direct.get("csi", {}).get("nfsStorageClasses", []):
+            sc_rec["parameters"]["server"] = "10.84.0.50"
+        snap_direct["firewall"]["flex-internal-unbounded-wireguard"] = {"reachable": True, "returnReachable": True}
+        snap_direct["firewall"]["flex-to-aks-unbounded-wireguard"] = {
+            "reachable": True,
+            "legs": [
+                {
+                    "sourceSite": "flex-site-a",
+                    "peerRole": "direct",
+                    "node": "aks-extgw1-0",
+                    "endpoint": "198.51.100.50:51820",
+                    "reachable": True,
+                },
+                {
+                    "sourceSite": "flex-site-a",
+                    "peerRole": "direct",
+                    "node": "aks-extgw1-1",
+                    "endpoint": "198.51.100.51:51821",
+                    "reachable": True,
+                },
+            ],
         }
-        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_peers)["status"], "passed")
-        self.assertEqual(flex.evaluate_status(valid_target(), snap_peers)["status"], "healthy")
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_direct)["status"], "healthy")
+        # Random in-range port (51835) on direct assignment fails closed:
+        snap_direct_wrong_port = copy.deepcopy(snap_direct)
+        snap_direct_wrong_port["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"][1]["endpoint"] = "198.51.100.51:51835"
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct_wrong_port)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_direct_wrong_port)["status"], "drifted")
+
+        # Missing intra-site mesh bidirectional observation or local standby/return path fails closed:
+        for mesh_key in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh"):
+            snap_no_mesh = healthy_snapshot()
+            snap_no_mesh["firewall"][mesh_key] = {"reachable": True}
+            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_mesh)["status"], "failed")
+        for local_key, gw_node in (
+            ("aks-internal-unbounded-wireguard", "aks-extgw1-1"),
+            ("flex-internal-unbounded-wireguard", "flex-gw-a-01"),
+        ):
+            snap_no_ret = healthy_snapshot()
+            snap_no_ret["firewall"][local_key]["gatewayPorts"][gw_node]["returnReachable"] = False
+            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_ret)["status"], "failed")
+            self.assertEqual(flex.evaluate_status(valid_target(), snap_no_ret)["status"], "drifted")
 
     def test_gateway_dedicated_user_pool_worker_overlap_taint_and_flex_gateway_coverage(self):
         # 1. External gateway on AKS system pool must fail.
@@ -10374,8 +10523,8 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 )
 
         # 2. Standby gateway with a public published endpoint (no Node ExternalIP) fails both preflight and status
-        #    if its primary selected endpoint is unreachable, probed on a secondary unused IP, or outside WireGuard port range,
-        #    while accepting a peering-assigned WireGuard port (51830) on the primary selected IPv4 address.
+        #    if its primary selected endpoint is unreachable, probed on a secondary unused IP, or probed on an unpeered port,
+        #    while passing when probed on the source peering gateway's assigned port (51822) and primary IPv4 address.
         runner_pub_ep, _, _ = _make_healthy_live_runner(
             extgw_node_has_external_ip=False,
             extgw_published_external_ips={
@@ -10384,14 +10533,15 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             },
         )
         for bad_standby_obs in (
-            {"endpoint": "203.0.113.77:51825", "reachable": False},
-            {"endpoint": "198.51.100.51:51825", "reachable": True},
-            {"endpoint": "203.0.113.88:51825", "reachable": True},
-            {"endpoint": "203.0.113.77:51999", "reachable": True},
+            {"sourceSite": "flex-site-a", "peerRole": "peering", "sourcePeer": "flex-gw-a-01", "node": "aks-extgw1-1", "endpoint": "203.0.113.77:51822", "reachable": False},
+            {"sourceSite": "flex-site-a", "peerRole": "peering", "sourcePeer": "flex-gw-a-01", "node": "aks-extgw1-1", "endpoint": "198.51.100.51:51822", "reachable": True},
+            {"sourceSite": "flex-site-a", "peerRole": "peering", "sourcePeer": "flex-gw-a-01", "node": "aks-extgw1-1", "endpoint": "203.0.113.88:51822", "reachable": True},
+            {"sourceSite": "flex-site-a", "peerRole": "peering", "sourcePeer": "flex-gw-a-01", "node": "aks-extgw1-1", "endpoint": "203.0.113.77:51830", "reachable": True},
+            {"sourceSite": "other-site", "peerRole": "peering", "sourcePeer": "flex-gw-a-01", "node": "aks-extgw1-1", "endpoint": "203.0.113.77:51822", "reachable": True},
         ):
             with self.subTest(bad_standby_obs=bad_standby_obs):
                 meas_bad = _synthetic_live_measurements()
-                meas_bad["firewall"]["flex-to-aks-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"] = bad_standby_obs
+                meas_bad["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"][1] = bad_standby_obs
                 snap_bad_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=meas_bad)
                 probe_bad_ep = flex.evaluate_probe_environment(valid_target(), snap_bad_ep)
                 status_bad_ep = flex.evaluate_status(valid_target(), snap_bad_ep)
@@ -10404,8 +10554,12 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 )
 
         meas_good = _synthetic_live_measurements()
-        meas_good["firewall"]["flex-to-aks-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"] = {
-            "endpoint": "203.0.113.77:51830",
+        meas_good["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"][1] = {
+            "sourceSite": "flex-site-a",
+            "peerRole": "peering",
+            "sourcePeer": "flex-gw-a-01",
+            "node": "aks-extgw1-1",
+            "endpoint": "203.0.113.77:51822",
             "reachable": True,
         }
         snap_good_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=meas_good)
@@ -10477,10 +10631,34 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             "routedCidrs": ["10.82.2.6/32"],
             "matchedNodes": ["flex-gw-a-01", "flex-gw-b-01"],
             "publishedNodes": ["flex-gw-b-01"],
+            "publishedPorts": {"flex-gw-b-01": 51823},
             "publishedNodeSites": {"flex-gw-b-01": "flex-site-b"},
             "readyNodeCount": 1,
             "readyPublicIPNodeCount": 0,
         })
+        snap_multi["firewall"]["flex-internal-unbounded-wireguard"]["gatewayPorts"]["flex-gw-b-01"] = {
+            "endpoint": "10.82.2.4:51823",
+            "reachable": True,
+            "returnReachable": True,
+        }
+        snap_multi["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"].extend([
+            {
+                "sourceSite": "flex-site-b",
+                "peerRole": "peering",
+                "sourcePeer": "flex-gw-b-01",
+                "node": "aks-extgw1-0",
+                "endpoint": "198.51.100.50:51823",
+                "reachable": True,
+            },
+            {
+                "sourceSite": "flex-site-b",
+                "peerRole": "peering",
+                "sourcePeer": "flex-gw-b-01",
+                "node": "aks-extgw1-1",
+                "endpoint": "198.51.100.51:51823",
+                "reachable": True,
+            },
+        ])
         snap_multi["unbounded"]["siteGatewayPoolAssignments"].append({
             "name": "flex-site-b-flex-gw",
             "enabled": True,
