@@ -263,11 +263,17 @@ def healthy_snapshot(*, path_mtu=1500):
             },
             "unbounded-tunnel-healthcheck": {
                 "reachable": True,
-                "members": {
-                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
-                },
+                "sessions": [
+                    {"role": "gateway-pool", "source": "aks-extgw1-0", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "flex-site-a", "peer": "flex-gw-a-01", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "peering", "source": "flex-gw-a-01", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "peering", "source": "flex-gw-a-01", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "cluster", "source": "aks-extgw1-0", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "cluster", "source": "aks-extgw1-1", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "flex-site-a", "source": "flex-gw-a-01", "peer": "flex-site-a-01", "port": 9997, "reachable": True, "returnReachable": True},
+                ],
             },
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
@@ -1783,11 +1789,17 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
             },
             "unbounded-tunnel-healthcheck": {
                 "reachable": True,
-                "members": {
-                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
-                },
+                "sessions": [
+                    {"role": "gateway-pool", "source": "aks-extgw1-0", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "site-to-gateway", "source": "flex-site-a", "peer": "flex-gw-a-01", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "peering", "source": "flex-gw-a-01", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "peering", "source": "flex-gw-a-01", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "cluster", "source": "aks-extgw1-0", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "cluster", "source": "aks-extgw1-1", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+                    {"role": "same-site", "site": "flex-site-a", "source": "flex-gw-a-01", "peer": "flex-site-a-01", "port": 9997, "reachable": True, "returnReachable": True},
+                ],
             },
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
@@ -6001,6 +6013,10 @@ class Round8ReviewHardeningTests(unittest.TestCase):
             "nodeDotOneReservedHost": True,
             "ciliumVxlanPresent": False,
         })
+        meas["firewall"]["unbounded-tunnel-healthcheck"]["sessions"].extend([
+            {"role": "same-site", "site": "flex-site-a", "source": "flex-gw-a-01", "peer": "flex-site-a-02", "port": 9997, "reachable": True, "returnReachable": True},
+            {"role": "same-site", "site": "flex-site-a", "source": "flex-site-a-01", "peer": "flex-site-a-02", "port": 9997, "reachable": True, "returnReachable": True},
+        ])
 
         # 1. Two Flex workers, all images pinned to 4.11.0, but Ready csi-nfs-node on only ONE worker.
         runner_partial, _, _ = _make_healthy_live_runner(
@@ -10135,7 +10151,18 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         snap_direct["firewall"].pop("flex-internal-unbounded-wireguard", None)
         # Singleton Flex Site (only flex-site-a-01) needs no flex-intra-site-wireguard-mesh observation:
         snap_direct["firewall"].pop("flex-intra-site-wireguard-mesh", None)
-        snap_direct["firewall"]["unbounded-tunnel-healthcheck"]["members"].pop("flex-gw-a-01", None)
+        snap_direct["firewall"]["unbounded-tunnel-healthcheck"] = {
+            "reachable": True,
+            "sessions": [
+                {"role": "gateway-pool", "source": "aks-extgw1-0", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "site-to-gateway", "source": "cluster", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "site-to-gateway", "source": "flex-site-a", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "site-to-gateway", "source": "flex-site-a", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "same-site", "site": "cluster", "source": "aks-extgw1-0", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+                {"role": "same-site", "site": "cluster", "source": "aks-extgw1-1", "peer": "aks-system-0", "port": 9997, "reachable": True, "returnReachable": True},
+            ],
+        }
         snap_direct["firewall"]["flex-to-aks-unbounded-wireguard"] = {
             "reachable": True,
             "legs": [
@@ -10157,6 +10184,18 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         }
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_direct)["status"], "healthy")
+        # When two Sites (cluster and flex-site-a) share standby gateway aks-extgw1-1, a reply to cluster alone
+        # without flex-site-a -> aks-extgw1-1 must fail preflight and mark status.unboundedGatewayHA non-compliant:
+        snap_shared_standby_gap = copy.deepcopy(snap_direct)
+        snap_shared_standby_gap["firewall"]["unbounded-tunnel-healthcheck"]["sessions"] = [
+            s
+            for s in snap_shared_standby_gap["firewall"]["unbounded-tunnel-healthcheck"]["sessions"]
+            if not (s["role"] == "site-to-gateway" and s["source"] == "flex-site-a" and s["peer"] == "aks-extgw1-1")
+        ]
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_shared_standby_gap)["status"], "failed")
+        st_standby_gap = flex.evaluate_status(valid_target(), snap_shared_standby_gap)
+        self.assertEqual(st_standby_gap["status"], "drifted")
+        self.assertFalse(st_standby_gap["unboundedGatewayHA"]["compliant"])
         # Empty Internal GatewayPool (0 serving members) still fails local hop check:
         snap_empty_int = healthy_snapshot()
         snap_empty_int["unbounded"]["gatewayPools"][1]["publishedNodes"] = []
@@ -10186,24 +10225,40 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_pub_int)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_pub_int)["status"], "healthy")
 
-        # Port-only healthcheck (without per-member coverage), standby healthcheck failure, or wrong port fails closed:
+        # Member-only healthcheck (without source-peer sessions), missing ordinary same-Site health session,
+        # standby peering failure, or wrong port fails closed:
+        base_sessions = healthy_snapshot()["firewall"]["unbounded-tunnel-healthcheck"]["sessions"]
         for bad_hc in (
             {"reachable": True, "returnReachable": True, "port": 9997},
             {
                 "reachable": True,
                 "members": {
                     "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "aks-extgw1-1": {"reachable": True, "returnReachable": False, "port": 9997},
+                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9997},
                     "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
                 },
             },
             {
                 "reachable": True,
-                "members": {
-                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
-                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9998},
-                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
-                },
+                "sessions": [s for s in copy.deepcopy(base_sessions) if s["role"] != "same-site"],
+            },
+            {
+                "reachable": True,
+                "sessions": [
+                    dict(s, returnReachable=False)
+                    if (s["role"] == "peering" and s["peer"] == "aks-extgw1-1")
+                    else s
+                    for s in copy.deepcopy(base_sessions)
+                ],
+            },
+            {
+                "reachable": True,
+                "sessions": [
+                    dict(s, port=9998)
+                    if (s["role"] == "same-site" and s["site"] == "flex-site-a")
+                    else s
+                    for s in copy.deepcopy(base_sessions)
+                ],
             },
         ):
             snap_bad_hc_port = healthy_snapshot()
@@ -10734,11 +10789,10 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             "reachable": True,
             "returnReachable": True,
         }
-        snap_multi["firewall"]["unbounded-tunnel-healthcheck"]["members"]["flex-gw-b-01"] = {
-            "reachable": True,
-            "returnReachable": True,
-            "port": 9997,
-        }
+        snap_multi["firewall"]["unbounded-tunnel-healthcheck"]["sessions"].extend([
+            {"role": "peering", "source": "flex-gw-b-01", "peer": "aks-extgw1-0", "port": 9997, "reachable": True, "returnReachable": True},
+            {"role": "peering", "source": "flex-gw-b-01", "peer": "aks-extgw1-1", "port": 9997, "reachable": True, "returnReachable": True},
+        ])
         snap_multi["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"].extend([
             {
                 "sourceSite": "flex-site-b",
