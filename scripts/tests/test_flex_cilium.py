@@ -65,7 +65,7 @@ def valid_target():
     )
 
 
-def healthy_snapshot(*, path_mtu=1420):
+def healthy_snapshot(*, path_mtu=1500):
     return {
         "target": {
             "clusterId": EXAMPLE_CLUSTER_ID,
@@ -845,7 +845,7 @@ class FlexCiliumCLITests(unittest.TestCase):
 
 class ProbeEnvironmentTests(unittest.TestCase):
     def test_probe_environment_unbounded_cilium_passes_with_pinned_1420_mtu(self):
-        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(path_mtu=1420))
+        result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(path_mtu=1500))
         self.assertEqual(result["status"], "passed", result)
         self.assertFalse(result["qualifiesExecution"])
         self.assertTrue(result["readOnly"])
@@ -959,11 +959,11 @@ class ProbeEnvironmentTests(unittest.TestCase):
             next(c for c in res_ipam["checks"] if c["check"] == "cilium-coexistence")["reason"],
         )
 
-        snap_mtu = healthy_snapshot(path_mtu=1380)
+        snap_mtu = healthy_snapshot(path_mtu=1340)
         res_mtu = flex.evaluate_probe_environment(valid_target(), snap_mtu)
         self.assertEqual(res_mtu["status"], "failed")
         self.assertIn(
-            "underlay-path-mtu-below-1420-or-missing",
+            "underlay-path-mtu-below-1360-or-missing",
             next(c for c in res_mtu["checks"] if c["check"] == "cilium-coexistence")["reason"],
         )
 
@@ -1350,7 +1350,7 @@ class RegistrationDraftTests(unittest.TestCase):
 
 class StatusDriftTests(unittest.TestCase):
     def test_status_healthy_when_aligned_with_pinned_v1_matrix(self):
-        result = flex.evaluate_status(valid_target(), healthy_snapshot(path_mtu=1420))
+        result = flex.evaluate_status(valid_target(), healthy_snapshot(path_mtu=1500))
         self.assertEqual(result["status"], "healthy", result)
         self.assertTrue(result["readOnly"])
         self.assertFalse(result["qualifiesExecution"])
@@ -1360,7 +1360,7 @@ class StatusDriftTests(unittest.TestCase):
         self.assertTrue(result["socketLB"]["compliant"])
 
     def test_status_detects_unbounded_gateway_bpf_socketlb_cidr_and_ownership_drift(self):
-        snap = healthy_snapshot(path_mtu=1420)
+        snap = healthy_snapshot(path_mtu=1500)
         snap["kubernetesVersion"] = "v1.38.0"
         snap["aks"]["autoUpgradeChannel"] = "patch"
         snap["versions"]["unbounded"] = "0.26.0"
@@ -1395,7 +1395,7 @@ class StatusDriftTests(unittest.TestCase):
         self.assertFalse(result["ownership"]["compliant"])
 
     def test_cli_status_and_probe_via_snapshot_mock(self):
-        snap = healthy_snapshot(path_mtu=1420)
+        snap = healthy_snapshot(path_mtu=1500)
         with patch.object(flex, "read_json_file", return_value=snap):
             code_probe, out_probe = invoke_cli(["probe-environment", *target_argv(), "--snapshot-file", "in-memory.json"])
             code_status, out_status = invoke_cli(["status", *target_argv(), "--snapshot-file", "in-memory.json"])
@@ -1721,7 +1721,7 @@ class ExampleAssetsTests(unittest.TestCase):
             self.assertIn(required_phrase, readme)
 
 
-def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
+def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
     data = {
         "target": {
             "clusterUID": EXAMPLE_CLUSTER_UID,
@@ -10077,6 +10077,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             ({"unbounded_ctrl_ready": False}, "unbounded-net-controller-not-ready"),
             ({"unbounded_node_ready_count": 2}, "unbounded-net-node-not-ready-on-all-nodes"),
             ({"unbounded_manage_same_site_routes": False}, "unbounded-manage-same-site-pod-routes-must-be-true"),
+            ({"site_tunnel_protocol": "GENEVE"}, "unbounded-sites-wireguard-tunnel-protocol-required"),
             ({"cilium_routing_mode": "tunnel"}, "cilium-routing-mode-must-be-native"),
             ({"cilium_native_routing_cidr": "10.83.0.0/17"}, "cilium-ipv4-native-routing-cidr-invalid-or-missing"),
             ({"cilium_ipv4_masquerade": "true"}, "cilium-ipv4-masquerade-must-be-false"),
@@ -10281,7 +10282,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         )
         self.assertIs(
             flex._parse_unbounded_manage_same_site_pod_routes(
-                {"data": {"config.yaml": "controller:\n  logLevel: info\n"}}
+                {"data": {"config.yaml": "controller:\n  logLevel: info\n", "manageSameSitePodRoutes": "true", "node.manageSameSitePodRoutes": "true"}}
             ),
             False,
         )
@@ -10324,13 +10325,28 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             next(c for c in probe_vx["checks"] if c["check"] == "cilium-coexistence")["reason"],
         )
 
-        snap_lower_mtu = healthy_snapshot(path_mtu=1420)
+        snap_lower_mtu = healthy_snapshot(path_mtu=1500)
         snap_lower_mtu["cilium"]["mtu"] = 1380
         probe_low = flex.evaluate_probe_environment(valid_target(), snap_lower_mtu)
         status_low = flex.evaluate_status(valid_target(), snap_lower_mtu)
         self.assertEqual(probe_low["status"], "passed", probe_low)
+        self.assertEqual(probe_low["recommendedCiliumMTU"], 1420)
         self.assertEqual(status_low["status"], "drifted")
-        self.assertTrue(any(f["reason"] == "cilium-mtu-drifted-from-pinned-1420" for f in status_low["findings"]))
+        self.assertTrue(any(f["reason"] == "cilium-mtu-drifted-from-recommended-inner-mtu" for f in status_low["findings"]))
+
+        # On a 1420-byte WAN path, 1420 Pod MTU fails (exceeds 1340 WireGuard inner MTU),
+        # whereas 1340 passes preflight, recommends 1340, and reports zero drift in status.
+        snap_wan_1420_too_high = healthy_snapshot(path_mtu=1420)
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_wan_1420_too_high)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_wan_1420_too_high)["status"], "drifted")
+
+        snap_wan_1420_safe = healthy_snapshot(path_mtu=1420)
+        snap_wan_1420_safe["cilium"]["mtu"] = 1340
+        probe_1340 = flex.evaluate_probe_environment(valid_target(), snap_wan_1420_safe)
+        status_1340 = flex.evaluate_status(valid_target(), snap_wan_1420_safe)
+        self.assertEqual(probe_1340["status"], "passed", probe_1340)
+        self.assertEqual(probe_1340["recommendedCiliumMTU"], 1340)
+        self.assertEqual(status_1340["status"], "healthy", status_1340["findings"])
 
     def test_round4_lan_only_or_unreachable_standby_endpoint_and_serving_member_site_checks(self):
         # 1. Standby gateway advertising only a LAN address (10.81.1.6) never counts toward >= 2 public gateways,
@@ -10358,18 +10374,20 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 )
 
         # 2. Standby gateway with a public published endpoint (no Node ExternalIP) fails both preflight and status
-        #    if its selected endpoint is unreachable from the remote site or probed on a mismatched IP/port.
+        #    if its primary selected endpoint is unreachable, probed on a secondary unused IP, or outside WireGuard port range,
+        #    while accepting a peering-assigned WireGuard port (51830) on the primary selected IPv4 address.
         runner_pub_ep, _, _ = _make_healthy_live_runner(
             extgw_node_has_external_ip=False,
             extgw_published_external_ips={
                 "aks-extgw1-0": ["198.51.100.50"],
-                "aks-extgw1-1": ["203.0.113.77:51825"],
+                "aks-extgw1-1": ["203.0.113.77:51825", "203.0.113.88:51825"],
             },
         )
         for bad_standby_obs in (
             {"endpoint": "203.0.113.77:51825", "reachable": False},
             {"endpoint": "198.51.100.51:51825", "reachable": True},
-            {"endpoint": "203.0.113.77:51899", "reachable": True},
+            {"endpoint": "203.0.113.88:51825", "reachable": True},
+            {"endpoint": "203.0.113.77:51999", "reachable": True},
         ):
             with self.subTest(bad_standby_obs=bad_standby_obs):
                 meas_bad = _synthetic_live_measurements()
@@ -10387,7 +10405,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
 
         meas_good = _synthetic_live_measurements()
         meas_good["firewall"]["flex-to-aks-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"] = {
-            "endpoint": "203.0.113.77:51825",
+            "endpoint": "203.0.113.77:51830",
             "reachable": True,
         }
         snap_good_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=meas_good)
