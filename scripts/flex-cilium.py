@@ -194,6 +194,8 @@ PINNED_VERSION_MATRIX = {
 
 REQUIRED_FIREWALL_PATHS = (
     ("flex-to-aks-api", "TCP", 443),
+    ("aks-intra-site-wireguard-mesh", "UDP", "51820-51899"),
+    ("flex-intra-site-wireguard-mesh", "UDP", "51820-51899"),
     ("aks-internal-unbounded-wireguard", "UDP", "51820-51899"),
     ("flex-internal-unbounded-wireguard", "UDP", "51820-51899"),
     ("flex-to-aks-unbounded-wireguard", "UDP", "51820-51899"),
@@ -1325,6 +1327,8 @@ def _extract_gateway_pool_published_details(gp_item):
                     _record_ep(_parse_endpoint_ip_port(ep, default_port=entry_port))
             if found_eps:
                 endpoints_by_node[n_clean] = found_eps
+                if n_clean not in ports_by_node and type(found_eps[0].get("port")) is int:
+                    ports_by_node[n_clean] = found_eps[0]["port"]
     return sorted(set(published)), endpoints_by_node, ports_by_node, sites_by_node
 
 
@@ -3029,28 +3033,282 @@ def _parse_wireguard_gateway_reachability_map(entry):
     return None
 
 
-def _gateway_member_remote_endpoint_verified(obs, *, selected_eps=None, disallowed_nets=()):
-    """Verify a remote-site WireGuard probe observation matches a member's selected public IPv4 endpoint."""
+def _published_gateway_port(gp, node_name):
+    """Return the published WireGuard UDP port for node_name in GatewayPool summary gp, or None."""
+    if not isinstance(gp, dict) or not isinstance(node_name, str) or not node_name:
+        return None
     wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
-    if not isinstance(obs, dict) or obs.get("reachable") is not True:
+    ports_map = gp.get("publishedPorts")
+    if isinstance(ports_map, dict):
+        p_val = ports_map.get(node_name)
+        if type(p_val) is int and wg_min <= p_val <= wg_max:
+            return p_val
+    eps_map = gp.get("publishedEndpoints")
+    if isinstance(eps_map, dict) and isinstance(eps_map.get(node_name), list) and eps_map[node_name]:
+        first_ep = eps_map[node_name][0]
+        if isinstance(first_ep, dict):
+            ep_port = first_ep.get("port")
+            if type(ep_port) is int and wg_min <= ep_port <= wg_max:
+                return ep_port
+    return None
+
+
+def _serving_gateway_names_for_pool(gp):
+    """Return serving member names for a GatewayPool summary record."""
+    if not isinstance(gp, dict):
+        return []
+    has_pub = isinstance(gp.get("publishedNodes"), list)
+    pub_set = {str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n}
+    has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+    gpn_set = {str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n}
+    if has_pub:
+        return sorted(pub_set & gpn_set) if has_gpn else sorted(pub_set)
+    return sorted(str(n) for n in (gp.get("matchedNodes") or []) if isinstance(n, str) and n)
+
+
+def _collect_local_gateway_leg_expectations(unbounded, nodes):
+    """Collect expected internal IP and published port per serving AKS (External) and Flex (Internal) gateway member."""
+    aks_local = {}
+    flex_local = {}
+    if not isinstance(unbounded, dict):
+        return aks_local, flex_local
+    nodes_by_name = {}
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if isinstance(nd, dict) and isinstance(nd.get("name"), str) and nd["name"]:
+                    nodes_by_name[nd["name"]] = nd
+    for gp in (unbounded.get("gatewayPools") or []):
+        if not isinstance(gp, dict):
+            continue
+        gp_type = gp.get("type", "")
+        target_map = aks_local if gp_type == "External" else (flex_local if gp_type == "Internal" else None)
+        if target_map is None:
+            continue
+        for m_name in _serving_gateway_names_for_pool(gp):
+            nd_obj = nodes_by_name.get(m_name, {})
+            int_ips = [
+                ip for ip in (nd_obj.get("internalIPs") or []) if isinstance(ip, str) and parse_ipv4_address(ip) is not None
+            ]
+            target_map[m_name] = {
+                "ip": int_ips[0] if int_ips else None,
+                "port": _published_gateway_port(gp, m_name),
+            }
+    return aks_local, flex_local
+
+
+def _local_wireguard_leg_valid(entry, expected_members, *, require_non_empty):
+    """Verify site-local WireGuard reachability and return path across all serving gateway members and ports."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
         return False
-    parsed = _parse_endpoint_ip_port(obs)
-    if parsed is None:
-        return False
-    probed_ip, probed_port = parsed
-    if type(probed_port) is not int or not (wg_min <= probed_port <= wg_max):
-        return False
-    if "expectedPort" in obs and obs.get("expectedPort") is not None and obs.get("expectedPort") != probed_port:
-        return False
-    if not _is_public_routable_ipv4(probed_ip, disallowed_nets=disallowed_nets):
-        return False
-    if selected_eps is not None:
-        if not selected_eps:
+    if not expected_members:
+        if require_non_empty:
             return False
-        primary_ep = selected_eps[0]
-        if not isinstance(primary_ep, dict) or primary_ep.get("ip") != probed_ip:
+        return entry.get("returnReachable") is True or entry.get("bidirectional") is True
+    gw_map = _parse_wireguard_gateway_reachability_map(entry)
+    if not isinstance(gw_map, dict) or not set(expected_members).issubset(set(gw_map)):
+        return False
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    for m_name, exp in expected_members.items():
+        obs = gw_map.get(m_name)
+        if not isinstance(obs, dict) or obs.get("reachable") is not True:
+            return False
+        if not (obs.get("returnReachable") is True or obs.get("bidirectional") is True):
+            return False
+        parsed = _parse_endpoint_ip_port(obs)
+        if parsed is None:
+            return False
+        probed_ip, probed_port = parsed
+        exp_ip = exp.get("ip")
+        exp_port = exp.get("port")
+        if exp_ip is None or type(exp_port) is not int or not (wg_min <= exp_port <= wg_max):
+            return False
+        if probed_ip != exp_ip or probed_port != exp_port:
             return False
     return True
+
+
+def _intra_site_wireguard_mesh_valid(entry):
+    """Require explicit bidirectional intra-site node-to-node WireGuard mesh verification."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return False
+    if not (entry.get("returnReachable") is True or entry.get("bidirectional") is True):
+        return False
+    if "port" in entry and entry.get("port") is not None:
+        wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+        p_val = entry.get("port")
+        if type(p_val) is not int or not (wg_min <= p_val <= wg_max):
+            return False
+    return True
+
+
+def _build_required_cross_site_wireguard_legs(unbounded, nodes, *, disallowed_nets=()):
+    """Build required cross-site WireGuard legs bound to sourceSite, peerRole, sourcePeer, selected IP, and exact port.
+
+    - Direct Site -> External GatewayPool assignment: worker dials destination gateway's published port.
+    - Peered Internal -> External GatewayPool: source Internal gateway member dials its own assigned port.
+    """
+    if not isinstance(unbounded, dict):
+        return []
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    gw_pools = [g for g in (unbounded.get("gatewayPools") or []) if isinstance(g, dict) and g.get("name")]
+    ext_pools = {g["name"]: g for g in gw_pools if g.get("type") == "External"}
+    int_pools = {g["name"]: g for g in gw_pools if g.get("type") == "Internal"}
+    if not sites_by_name or not ext_pools:
+        return []
+
+    aks_nodes = (nodes.get("aks") or []) if isinstance(nodes, dict) else []
+    _, ext_selected_eps = _collect_serving_external_gateway_endpoints(
+        unbounded, aks_nodes, disallowed_nets=disallowed_nets
+    )
+
+    site_to_gws = {}
+    for assign in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+            continue
+        for s_name in (assign.get("sites") or []):
+            for g_name in (assign.get("gatewayPools") or []):
+                if isinstance(s_name, str) and isinstance(g_name, str):
+                    site_to_gws.setdefault(s_name, []).append(g_name)
+
+    int_to_ext_peers = {}
+    for pr in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False:
+            continue
+        p_gws = [g for g in (pr.get("gatewayPools") or []) if isinstance(g, str)]
+        exts = [g for g in p_gws if g in ext_pools]
+        for g in p_gws:
+            if g in int_pools and exts:
+                int_to_ext_peers.setdefault(g, set()).update(exts)
+
+    aks_sites = set()
+    for nd in aks_nodes:
+        if not isinstance(nd, dict):
+            continue
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            aks_sites.add(lbl_s)
+            continue
+        for raw_ip in (nd.get("internalIPs") or []):
+            addr = parse_ipv4_address(raw_ip)
+            if addr is None:
+                continue
+            for s_nm, s_doc in sites_by_name.items():
+                if any(
+                    addr in net
+                    for raw_c in (s_doc.get("nodeCidrs") or [])
+                    if (net := parse_ipv4_cidr(raw_c)) is not None
+                ):
+                    aks_sites.add(s_nm)
+    if not aks_sites and "cluster" in sites_by_name:
+        aks_sites.add("cluster")
+
+    flex_sites = sorted(s_nm for s_nm in sites_by_name if s_nm not in aks_sites)
+    required_legs = []
+    for s_name in flex_sites:
+        assigned_gps = sorted(set(site_to_gws.get(s_name, [])))
+        for gp_name in assigned_gps:
+            if gp_name in ext_pools:
+                ext_gp = ext_pools[gp_name]
+                for ext_node in _serving_gateway_names_for_pool(ext_gp):
+                    sel_list = ext_selected_eps.get(ext_node) or []
+                    dest_ip = sel_list[0]["ip"] if sel_list and isinstance(sel_list[0], dict) else None
+                    dest_port = _published_gateway_port(ext_gp, ext_node)
+                    required_legs.append({
+                        "sourceSite": s_name,
+                        "peerRole": "direct",
+                        "sourcePeer": s_name,
+                        "targetGatewayPool": gp_name,
+                        "targetNode": ext_node,
+                        "expectedIP": dest_ip,
+                        "expectedPort": dest_port,
+                    })
+            elif gp_name in int_pools:
+                int_gp = int_pools[gp_name]
+                src_members = _serving_gateway_names_for_pool(int_gp)
+                peered_exts = sorted(int_to_ext_peers.get(gp_name, set()))
+                for src_gw in src_members:
+                    src_port = _published_gateway_port(int_gp, src_gw)
+                    for ext_gp_name in peered_exts:
+                        ext_gp = ext_pools[ext_gp_name]
+                        for ext_node in _serving_gateway_names_for_pool(ext_gp):
+                            sel_list = ext_selected_eps.get(ext_node) or []
+                            dest_ip = sel_list[0]["ip"] if sel_list and isinstance(sel_list[0], dict) else None
+                            required_legs.append({
+                                "sourceSite": s_name,
+                                "peerRole": "peering",
+                                "sourcePeer": src_gw,
+                                "targetGatewayPool": ext_gp_name,
+                                "targetNode": ext_node,
+                                "expectedIP": dest_ip,
+                                "expectedPort": src_port,
+                            })
+    return required_legs
+
+
+def _verify_cross_site_wireguard_legs(entry, required_legs, *, disallowed_nets=()):
+    """Verify every required cross-site WireGuard leg against its bound sourceSite, peerRole, sourcePeer, IP, and port."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True or not required_legs:
+        return False, set(), list(required_legs or [])
+    if "port" in entry and entry.get("port") is not None:
+        return False, set(), list(required_legs)
+    raw_legs = entry.get("legs")
+    if not isinstance(raw_legs, list) or len(raw_legs) == 0:
+        return False, set(), list(required_legs)
+
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    unverified = []
+    verified_targets = set()
+    targets_with_unverified = set()
+
+    for req in required_legs:
+        t_node = req["targetNode"]
+        exp_ip = req.get("expectedIP")
+        exp_port = req.get("expectedPort")
+        if (
+            not isinstance(exp_ip, str)
+            or not _is_public_routable_ipv4(exp_ip, disallowed_nets=disallowed_nets)
+            or type(exp_port) is not int
+            or not (wg_min <= exp_port <= wg_max)
+        ):
+            unverified.append(req)
+            targets_with_unverified.add(t_node)
+            continue
+
+        matched_leg = False
+        for obs in raw_legs:
+            if not isinstance(obs, dict) or obs.get("reachable") is not True:
+                continue
+            obs_site = str(obs.get("sourceSite") or "").strip()
+            obs_role = str(obs.get("peerRole") or "").strip()
+            obs_target = str(obs.get("node") or obs.get("targetNode") or obs.get("targetGateway") or "").strip()
+            if obs_site != req["sourceSite"] or obs_role != req["peerRole"] or obs_target != t_node:
+                continue
+            if req["peerRole"] == "peering":
+                obs_peer = str(obs.get("sourcePeer") or obs.get("sourceGateway") or obs.get("peer") or "").strip()
+                if obs_peer != req["sourcePeer"]:
+                    continue
+            else:
+                raw_peer = obs.get("sourcePeer") or obs.get("peer")
+                if raw_peer is not None and str(raw_peer).strip() != req["sourceSite"]:
+                    continue
+            parsed = _parse_endpoint_ip_port(obs)
+            if parsed is None:
+                continue
+            probed_ip, probed_port = parsed
+            if probed_ip == exp_ip and probed_port == exp_port:
+                matched_leg = True
+                break
+
+        if matched_leg:
+            verified_targets.add(t_node)
+        else:
+            unverified.append(req)
+            targets_with_unverified.add(t_node)
+
+    fully_verified_targets = verified_targets - targets_with_unverified
+    return len(unverified) == 0, fully_verified_targets, unverified
 
 
 def check_unbounded_underlay(
@@ -3150,7 +3408,30 @@ def check_unbounded_underlay(
         aks=aks,
     )
     wg_fw_entry = firewall.get("flex-to-aks-unbounded-wireguard") if isinstance(firewall, dict) else None
-    wg_reach_map = _parse_wireguard_gateway_reachability_map(wg_fw_entry) if isinstance(firewall, dict) else None
+    required_cross_legs = (
+        _build_required_cross_site_wireguard_legs(unbounded, nodes, disallowed_nets=disallowed_lan_nets)
+        if isinstance(firewall, dict)
+        else []
+    )
+    _, verified_remote_ext_nodes, _ = (
+        _verify_cross_site_wireguard_legs(wg_fw_entry, required_cross_legs, disallowed_nets=disallowed_lan_nets)
+        if isinstance(firewall, dict)
+        else (False, set(), [])
+    )
+    aks_local_gws, flex_local_gws = (
+        _collect_local_gateway_leg_expectations(unbounded, nodes)
+        if isinstance(firewall, dict)
+        else ({}, {})
+    )
+    if isinstance(firewall, dict):
+        if not _local_wireguard_leg_valid(
+            firewall.get("aks-internal-unbounded-wireguard"), aks_local_gws, require_non_empty=True
+        ):
+            issues.append("aks-local-wireguard-gateway-legs-unverified")
+        if not _local_wireguard_leg_valid(
+            firewall.get("flex-internal-unbounded-wireguard"), flex_local_gws, require_non_empty=False
+        ):
+            issues.append("flex-local-wireguard-gateway-legs-unverified")
     nodes_by_name = {nd["name"]: nd for nd in all_nodes_list if isinstance(nd, dict) and nd.get("name")}
 
     external_pools = {}
@@ -3260,10 +3541,7 @@ def check_unbounded_underlay(
                         ):
                             continue
                         if isinstance(firewall, dict):
-                            obs_m = wg_reach_map.get(nd["name"]) if isinstance(wg_reach_map, dict) else None
-                            if not _gateway_member_remote_endpoint_verified(
-                                obs_m, selected_eps=selected_eps, disallowed_nets=disallowed_lan_nets
-                            ):
+                            if nd["name"] not in verified_remote_ext_nodes:
                                 unreachable_members.append(nd["name"])
                                 continue
                         valid_ready_user_pub.append(nd)
@@ -3280,11 +3558,7 @@ def check_unbounded_underlay(
                 serving_names = sorted(published_set & gpn_set) if has_gpn else sorted(published_set)
                 gp_serving_names_map[gp_name] = serving_names
                 if gp_type == "External" and isinstance(firewall, dict) and serving_names:
-                    unreachable_members = []
-                    for nm in serving_names:
-                        obs_m = wg_reach_map.get(nm) if isinstance(wg_reach_map, dict) else None
-                        if not _gateway_member_remote_endpoint_verified(obs_m, disallowed_nets=disallowed_lan_nets):
-                            unreachable_members.append(nm)
+                    unreachable_members = [nm for nm in serving_names if nm not in verified_remote_ext_nodes]
                     if unreachable_members:
                         issues.append(
                             f"gatewaypool/{gp_name}:external-gateway-selected-endpoint-unreachable:{','.join(sorted(unreachable_members))}"
@@ -4055,27 +4329,10 @@ def _collect_serving_external_gateway_endpoints(unbounded, aks_nodes, *, disallo
     return sorted(serving_names), selected_map
 
 
-def _wireguard_firewall_entry_valid(
-    entry, expected_ext_gateway_nodes, *, member_selected_endpoints=None, disallowed_nets=()
-):
-    """Require per-member remote-site WireGuard reachability on each serving External gateway's selected endpoint."""
-    gw_map = _parse_wireguard_gateway_reachability_map(entry)
-    if not isinstance(gw_map, dict):
-        return False
-    req_nodes = set(expected_ext_gateway_nodes) if expected_ext_gateway_nodes else set(gw_map.keys())
-    if len(req_nodes) < 2 or not req_nodes.issubset(set(gw_map.keys())):
-        return False
-    for g_node in req_nodes:
-        sel_eps = (
-            member_selected_endpoints.get(g_node)
-            if isinstance(member_selected_endpoints, dict) and g_node in member_selected_endpoints
-            else None
-        )
-        if not _gateway_member_remote_endpoint_verified(
-            gw_map.get(g_node), selected_eps=sel_eps, disallowed_nets=disallowed_nets
-        ):
-            return False
-    return True
+def _wireguard_firewall_entry_valid(entry, required_legs, *, disallowed_nets=()):
+    """Require source-Site and peer-role bound WireGuard leg reachability on each serving External gateway."""
+    ok, _, _ = _verify_cross_site_wireguard_legs(entry, required_legs, disallowed_nets=disallowed_nets)
+    return ok
 
 
 def evaluate_probe_environment(target, snapshot):
@@ -4309,15 +4566,18 @@ def evaluate_probe_environment(target, snapshot):
                 {"proxyRedirectionMechanism": redirection, "revisions": revisions},
             ))
 
-    # 9. Bidirectional port/protocol firewall prerequisites (including per-member Unbounded WireGuard endpoint reachability and TCP 2049)
+    # 9. Bidirectional port/protocol firewall prerequisites (intra-site mesh, site-local gateway hops, cross-site legs, and TCP 2049)
     firewall = snapshot.get("firewall")
     probe_disallowed_nets = _collect_disallowed_lan_nets(
         sites=((snapshot.get("unbounded") or {}).get("sites") if isinstance(snapshot.get("unbounded"), dict) else None),
         networks=snapshot.get("networks"),
         aks=aks,
     )
-    expected_ext_gw_nodes, ext_gw_selected_eps = _collect_serving_external_gateway_endpoints(
-        snapshot.get("unbounded"), aks_nodes, disallowed_nets=probe_disallowed_nets
+    required_cross_legs_probe = _build_required_cross_site_wireguard_legs(
+        snapshot.get("unbounded"), nodes, disallowed_nets=probe_disallowed_nets
+    )
+    probe_aks_local_gws, probe_flex_local_gws = _collect_local_gateway_leg_expectations(
+        snapshot.get("unbounded"), nodes
     )
     if not isinstance(firewall, dict):
         checks.append(_check_entry("firewall-prerequisites", "blocked", "missing-firewall-probe-results"))
@@ -4325,11 +4585,20 @@ def evaluate_probe_environment(target, snapshot):
         failed_paths = []
         for path_name, proto, port in REQUIRED_FIREWALL_PATHS:
             entry = firewall.get(path_name)
-            if path_name == "flex-to-aks-unbounded-wireguard":
+            if path_name in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh"):
+                reachable = _intra_site_wireguard_mesh_valid(entry)
+            elif path_name == "aks-internal-unbounded-wireguard":
+                reachable = _local_wireguard_leg_valid(
+                    entry, probe_aks_local_gws, require_non_empty=True
+                )
+            elif path_name == "flex-internal-unbounded-wireguard":
+                reachable = _local_wireguard_leg_valid(
+                    entry, probe_flex_local_gws, require_non_empty=False
+                )
+            elif path_name == "flex-to-aks-unbounded-wireguard":
                 reachable = _wireguard_firewall_entry_valid(
                     entry,
-                    expected_ext_gw_nodes,
-                    member_selected_endpoints=ext_gw_selected_eps,
+                    required_cross_legs_probe,
                     disallowed_nets=probe_disallowed_nets,
                 )
             else:
