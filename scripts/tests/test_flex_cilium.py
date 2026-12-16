@@ -156,6 +156,7 @@ def healthy_snapshot(*, path_mtu=1420):
                     "nodeSelector": {"net.unbounded-cloud.io/gateway": "aks-public"},
                     "routedCidrs": [],
                     "matchedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
+                    "publishedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
                     "readyNodeCount": 2,
                     "readyPublicIPNodeCount": 2,
                 },
@@ -167,6 +168,7 @@ def healthy_snapshot(*, path_mtu=1420):
                     "nodeSelector": {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-a"},
                     "routedCidrs": ["10.82.1.6/32"],
                     "matchedNodes": ["flex-gw-a-01"],
+                    "publishedNodes": ["flex-gw-a-01"],
                     "readyNodeCount": 1,
                     "readyPublicIPNodeCount": 0,
                 },
@@ -226,6 +228,20 @@ def healthy_snapshot(*, path_mtu=1420):
             "mtu": 1350,
             "unreachableNodes": 0,
             "controllersFailing": 0,
+            "bpfCoexistence": {
+                "nodes": {
+                    "aks-extgw1-0": {
+                        "unboundedEncapIntact": True,
+                        "ciliumAttachedToTunnelDevices": False,
+                        "nodeDotOneReservedHost": True,
+                    },
+                    "aks-extgw1-1": {
+                        "unboundedEncapIntact": True,
+                        "ciliumAttachedToTunnelDevices": False,
+                        "nodeDotOneReservedHost": True,
+                    },
+                },
+            },
         },
         "firewall": {
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
@@ -1735,8 +1751,25 @@ def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
             },
         ],
     }
+    data["cilium"] = {
+        "bpfCoexistence": {
+            "nodes": {
+                "aks-extgw1-0": {
+                    "unboundedEncapIntact": True,
+                    "ciliumAttachedToTunnelDevices": False,
+                    "nodeDotOneReservedHost": True,
+                },
+                "aks-extgw1-1": {
+                    "unboundedEncapIntact": True,
+                    "ciliumAttachedToTunnelDevices": False,
+                    "nodeDotOneReservedHost": True,
+                },
+            },
+        },
+    }
     if include_cilium_health:
-        data["cilium"] = {"unreachableNodes": 0, "controllersFailing": 0}
+        data["cilium"]["unreachableNodes"] = 0
+        data["cilium"]["controllersFailing"] = 0
     return data
 
 
@@ -1800,6 +1833,11 @@ def _make_healthy_live_runner(
     kube_proxy_on_flex=False,
     unbounded_kp_on_flex=True,
     extgw_ready_count=2,
+    extgw_published_nodes=None,
+    flex_gw_published_nodes=None,
+    site_peerings_items=None,
+    omit_assignment_enabled=False,
+    omit_flex_version_labels=False,
     cilium_devices="eth+ en+ bond+",
     cilium_routing_mode="tunnel",
     cilium_tunnel_protocol="vxlan",
@@ -1956,7 +1994,7 @@ def _make_healthy_live_runner(
                     "labels": {
                         "kubernetes.io/os": "linux",
                         "node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-a",
-                        "aks-flex-node.azure.com/version": aks_flex_node_version,
+                        **({} if omit_flex_version_labels else {"aks-flex-node.azure.com/version": aks_flex_node_version}),
                     },
                 },
                 "spec": {
@@ -1976,7 +2014,7 @@ def _make_healthy_live_runner(
                     "labels": {
                         "kubernetes.io/os": "linux",
                         "node-restriction.kubernetes.io/cetirun-pool": "flex-site-a",
-                        "aks-flex-node.azure.com/version": aks_flex_node_version,
+                        **({} if omit_flex_version_labels else {"aks-flex-node.azure.com/version": aks_flex_node_version}),
                     },
                 },
                 "spec": {
@@ -2903,6 +2941,16 @@ def _make_healthy_live_runner(
                         ],
                     }))
                 if get_resource == "gatewaypools.net.unbounded-cloud.io":
+                    ext_pub = (
+                        [{"name": n} for n in extgw_published_nodes]
+                        if extgw_published_nodes is not None
+                        else [{"name": "aks-extgw1-0"}, {"name": "aks-extgw1-1"}]
+                    )
+                    flex_pub = (
+                        [{"name": n} for n in flex_gw_published_nodes]
+                        if flex_gw_published_nodes is not None
+                        else [{"name": "flex-gw-a-01"}]
+                    )
                     return completed(json.dumps({
                         "items": [
                             {
@@ -2913,6 +2961,7 @@ def _make_healthy_live_runner(
                                     "tunnelProtocol": "WireGuard",
                                     "healthCheckSettings": {"enabled": True},
                                 },
+                                "status": {"nodes": ext_pub},
                             },
                             {
                                 "metadata": {"name": "flex-gw-site-a"},
@@ -2923,6 +2972,7 @@ def _make_healthy_live_runner(
                                     "routedCidrs": ["10.82.1.6/32"],
                                     "healthCheckSettings": {"enabled": True},
                                 },
+                                "status": {"nodes": flex_pub},
                             },
                         ],
                     }))
@@ -2932,7 +2982,7 @@ def _make_healthy_live_runner(
                             {
                                 "metadata": {"name": "cluster-extgw1"},
                                 "spec": {
-                                    "enabled": True,
+                                    **({} if omit_assignment_enabled else {"enabled": True}),
                                     "sites": ["cluster"],
                                     "gatewayPools": ["extgw1"],
                                     "tunnelProtocol": "WireGuard",
@@ -2941,7 +2991,7 @@ def _make_healthy_live_runner(
                             {
                                 "metadata": {"name": "flex-site-a-flex-gw"},
                                 "spec": {
-                                    "enabled": True,
+                                    **({} if omit_assignment_enabled else {"enabled": True}),
                                     "sites": ["flex-site-a"],
                                     "gatewayPools": ["flex-gw-site-a"],
                                     "tunnelProtocol": "WireGuard",
@@ -2949,6 +2999,8 @@ def _make_healthy_live_runner(
                             },
                         ],
                     }))
+                if get_resource == "sitepeerings.net.unbounded-cloud.io":
+                    return completed(json.dumps({"items": copy.deepcopy(site_peerings_items or [])}))
                 if get_resource == "gatewaypoolpeerings.net.unbounded-cloud.io":
                     return completed(json.dumps({
                         "items": [
@@ -9966,6 +10018,72 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                     any(expected_reason in f for f in res_g["delegatedReceiptFailures"]),
                     res_g["delegatedReceiptFailures"],
                 )
+
+    def test_round2_external_gateway_bpf_published_status_sitepeering_enabled_default_and_flex_versions(self):
+        # 1. AKS External GatewayPool nodes (aks-extgw1-0/1) are included in required BPF coverage.
+        for ext_gw in ("aks-extgw1-0", "aks-extgw1-1"):
+            with self.subTest(ext_gw_bpf_fail=ext_gw):
+                snap = healthy_snapshot()
+                host = dict(
+                    snap["flexHostReadiness"][0],
+                    node=ext_gw,
+                    unboundedEncapIntact=False,
+                    ciliumAttachedToTunnelDevices=True,
+                    nodeDotOneReservedHost=False,
+                )
+                snap["flexHostReadiness"].append(host)
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap)["status"], "drifted")
+
+            with self.subTest(ext_gw_bpf_missing=ext_gw):
+                snap_miss = healthy_snapshot()
+                del snap_miss["cilium"]["bpfCoexistence"]["nodes"][ext_gw]
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_miss)["status"], "blocked")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_miss)["status"], "drifted")
+
+        # 2. Replacement gateway Ready with public IP before GatewayPool.status.nodes publishes it is not counted.
+        runner_unpub, _, _ = _make_healthy_live_runner(extgw_published_nodes=["aks-extgw1-0"])
+        snap_unpub = flex.collect_live_snapshot(valid_target(), runner_unpub, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_unpub)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_unpub)["status"], "drifted")
+
+        # 3. Omitted spec.enabled on SiteGatewayPoolAssignment defaults to True (both valid and competing assignments).
+        runner_def_en, _, _ = _make_healthy_live_runner(omit_assignment_enabled=True)
+        snap_def_en = flex.collect_live_snapshot(valid_target(), runner_def_en, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_def_en)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_def_en)["status"], "healthy")
+
+        # 4. Enabled SitePeering between qualified AKS and Flex Sites fails; disabled or unrelated SitePeering passes.
+        runner_sp_on, _, _ = _make_healthy_live_runner(
+            site_peerings_items=[{"metadata": {"name": "aks-flex-mesh"}, "spec": {"sites": ["cluster", "flex-site-a"]}}]
+        )
+        snap_sp_on = flex.collect_live_snapshot(valid_target(), runner_sp_on, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_sp_on)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_sp_on)["status"], "drifted")
+
+        for allowed_sp in (
+            {"metadata": {"name": "disabled-mesh"}, "spec": {"enabled": False, "sites": ["cluster", "flex-site-a"]}},
+            {"metadata": {"name": "unrelated-mesh"}, "spec": {"sites": ["aux-site-1", "aux-site-2"]}},
+        ):
+            with self.subTest(allowed_sp=allowed_sp["metadata"]["name"]):
+                runner_sp_ok, _, _ = _make_healthy_live_runner(site_peerings_items=[allowed_sp])
+                snap_sp_ok = flex.collect_live_snapshot(
+                    valid_target(), runner_sp_ok, measurements=_synthetic_live_measurements()
+                )
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_sp_ok)["status"], "passed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_sp_ok)["status"], "healthy")
+
+        # 5. Nodes lacking version labels derive healthy aksFlexNode summary when measurements supply pinned versions.
+        runner_nolbl, _, _ = _make_healthy_live_runner(omit_flex_version_labels=True)
+        meas_vers = _synthetic_live_measurements()
+        meas_vers["versions"] = {
+            "aksFlexNodeByNode": {"flex-gw-a-01": "0.4.0", "flex-site-a-01": "0.4.0"},
+        }
+        snap_nolbl = flex.collect_live_snapshot(valid_target(), runner_nolbl, measurements=meas_vers)
+        status_nolbl = flex.evaluate_status(valid_target(), snap_nolbl)
+        self.assertEqual(status_nolbl["status"], "healthy", status_nolbl["findings"])
+        self.assertEqual(status_nolbl["versionDrift"]["aksFlexNode"], "0.4.0")
+        self.assertFalse(status_nolbl["versionDrift"]["aksFlexNodeDrifted"])
 
 
 if __name__ == "__main__":
