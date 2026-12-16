@@ -1157,18 +1157,120 @@ def _node_has_flex_worker_markers(labels, taints, *, flex_label_key=DEFAULT_FLEX
     return False
 
 
-def _extract_gateway_pool_published_endpoints(gp_item):
-    """Extract registered gateway node names and per-node published external IPv4s from GatewayPool.status.nodes."""
+NON_PUBLIC_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+
+
+def _is_public_routable_ipv4(ip_str, *, node_internal_ips=(), disallowed_nets=()):
+    """Return True iff ip_str is an IPv4 address outside LAN/RFC1918/CGNAT/link-local and cluster CIDRs."""
+    addr = parse_ipv4_address(ip_str)
+    if addr is None:
+        return False
+    if any(addr in net for net in NON_PUBLIC_IPV4_NETWORKS):
+        return False
+    if any(parse_ipv4_address(raw_int) == addr for raw_int in (node_internal_ips or ())):
+        return False
+    if any(isinstance(net, ipaddress.IPv4Network) and addr in net for net in (disallowed_nets or ())):
+        return False
+    return True
+
+
+def _collect_disallowed_lan_nets(*, sites=None, networks=None, aks=None):
+    nets = []
+    seen = set()
+
+    def _add(raw_val):
+        net = parse_ipv4_cidr(raw_val)
+        if net is not None and net not in seen:
+            seen.add(net)
+            nets.append(net)
+
+    if isinstance(sites, list):
+        for s_item in sites:
+            if not isinstance(s_item, dict):
+                continue
+            for key in ("nodeCidrs", "localCidrs", "podCidrs"):
+                for raw_c in (s_item.get(key) or []):
+                    _add(raw_c)
+    if isinstance(networks, dict):
+        for key in ("aksNodeCIDRs", "flexNodeCIDRs", "podCIDRs", "serviceCIDRs", "managementCIDRs"):
+            for raw_c in (networks.get(key) or []):
+                _add(raw_c)
+    if isinstance(aks, dict):
+        _add(aks.get("podCidr"))
+        _add(aks.get("serviceCidr"))
+    return nets
+
+
+def _parse_endpoint_ip_port(raw_ep, *, default_port=None):
+    """Parse an advertised gateway endpoint string or dict into (ip_str, port_int_or_None) or None."""
+    port_val = default_port if (type(default_port) is int and 1 <= default_port <= 65535) else None
+    raw_host = ""
+    if isinstance(raw_ep, str):
+        token = raw_ep.strip()
+        if ":" in token:
+            host_part, port_part = token.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+            parsed_p = int(port_part)
+            if not (1 <= parsed_p <= 65535):
+                return None
+            raw_host = host_part.strip()
+            port_val = parsed_p
+        else:
+            raw_host = token
+    elif isinstance(raw_ep, dict):
+        ep_field = raw_ep.get("endpoint")
+        if isinstance(ep_field, str) and ep_field.strip():
+            return _parse_endpoint_ip_port(ep_field, default_port=port_val)
+        raw_host = str(raw_ep.get("address") or raw_ep.get("ip") or raw_ep.get("host") or "").strip()
+        if ":" in raw_host:
+            host_part, port_part = raw_host.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+            parsed_p = int(port_part)
+            if not (1 <= parsed_p <= 65535):
+                return None
+            raw_host = host_part.strip()
+            port_val = parsed_p
+        for pk in ("gatewayWireguardPort", "wireguardPort", "port"):
+            if pk in raw_ep and raw_ep.get(pk) is not None:
+                pv = raw_ep.get(pk)
+                if type(pv) is int and 1 <= pv <= 65535:
+                    port_val = pv
+                else:
+                    return None
+                break
+    else:
+        return None
+    if not raw_host or parse_ipv4_address(raw_host) is None:
+        return None
+    return (raw_host, port_val)
+
+
+def _extract_gateway_pool_published_details(gp_item):
+    """Extract published gateway members, advertised endpoints, ports, and peer-advertised Sites from GatewayPool.status.nodes."""
     if not isinstance(gp_item, dict):
-        return [], {}
+        return [], {}, {}, {}
     gp_status = gp_item.get("status")
     if not isinstance(gp_status, dict):
-        return [], {}
+        return [], {}, {}, {}
     raw_nodes = gp_status.get("nodes")
     if not isinstance(raw_nodes, list):
-        return [], {}
+        return [], {}, {}, {}
     published = []
-    ext_ips_by_node = {}
+    endpoints_by_node = {}
+    ports_by_node = {}
+    sites_by_node = {}
     for entry in raw_nodes:
         if isinstance(entry, str) and entry.strip():
             published.append(entry.strip())
@@ -1180,32 +1282,107 @@ def _extract_gateway_pool_published_endpoints(gp_item):
                 continue
             n_clean = n_id.strip()
             published.append(n_clean)
-            found_ips = []
+
+            entry_port = None
+            for pk in ("gatewayWireguardPort", "wireguardPort", "port"):
+                pv = entry.get(pk)
+                if type(pv) is int and 1 <= pv <= 65535:
+                    entry_port = pv
+                    break
+            if entry_port is not None:
+                ports_by_node[n_clean] = entry_port
+
+            adv_site = (
+                entry.get("site")
+                or entry.get("siteName")
+                or ((entry.get("labels") or {}).get("unbounded-cloud.io/site") if isinstance(entry.get("labels"), dict) else "")
+            )
+            if isinstance(adv_site, str) and adv_site.strip():
+                sites_by_node[n_clean] = adv_site.strip()
+
+            found_eps = []
+            seen_eps = set()
+
+            def _record_ep(parsed_pair):
+                if parsed_pair is None or parsed_pair in seen_eps:
+                    return
+                seen_eps.add(parsed_pair)
+                found_eps.append({"ip": parsed_pair[0], "port": parsed_pair[1]})
+
             for list_key in ("externalIPs", "publicIPs"):
                 vals = entry.get(list_key)
                 if isinstance(vals, list):
                     for v in vals:
-                        if isinstance(v, str) and parse_ipv4_address(v.strip()) is not None:
-                            found_ips.append(v.strip())
-            for single_key in ("externalIP", "publicIP"):
+                        _record_ep(_parse_endpoint_ip_port(v, default_port=entry_port))
+            for single_key in ("externalIP", "publicIP", "endpoint", "address", "ip"):
                 sv = entry.get(single_key)
-                if isinstance(sv, str) and parse_ipv4_address(sv.strip()) is not None:
-                    found_ips.append(sv.strip())
+                if sv is not None:
+                    _record_ep(_parse_endpoint_ip_port(sv, default_port=entry_port))
             eps = entry.get("endpoints")
             if isinstance(eps, list):
                 for ep in eps:
-                    raw_ep = ""
-                    if isinstance(ep, str):
-                        raw_ep = ep.strip().rsplit(":", 1)[0] if ":" in ep else ep.strip()
-                    elif isinstance(ep, dict):
-                        raw_ep = str(ep.get("address") or ep.get("ip") or ep.get("host") or "").strip()
-                        if ":" in raw_ep:
-                            raw_ep = raw_ep.rsplit(":", 1)[0]
-                    if raw_ep and parse_ipv4_address(raw_ep) is not None:
-                        found_ips.append(raw_ep)
-            if found_ips:
-                ext_ips_by_node[n_clean] = sorted(set(found_ips))
-    return sorted(set(published)), ext_ips_by_node
+                    _record_ep(_parse_endpoint_ip_port(ep, default_port=entry_port))
+            if found_eps:
+                endpoints_by_node[n_clean] = found_eps
+    return sorted(set(published)), endpoints_by_node, ports_by_node, sites_by_node
+
+
+def _extract_gateway_pool_published_endpoints(gp_item, *, disallowed_nets=()):
+    """Extract registered gateway node names and per-node public IPv4s from GatewayPool.status.nodes."""
+    published, endpoints_by_node, _, _ = _extract_gateway_pool_published_details(gp_item)
+    ext_ips_by_node = {}
+    for n_clean, eps in endpoints_by_node.items():
+        pub_ips = sorted({
+            ep["ip"]
+            for ep in eps
+            if isinstance(ep, dict)
+            and _is_public_routable_ipv4(ep.get("ip", ""), disallowed_nets=disallowed_nets)
+        })
+        if pub_ips:
+            ext_ips_by_node[n_clean] = pub_ips
+    return published, ext_ips_by_node
+
+
+def _resolve_member_selected_external_endpoints(nd, gp, *, disallowed_nets=()):
+    """Resolve the selected public endpoint(s) for an External GatewayPool member.
+
+    Returns (selected_public_endpoints, advertised_lan_only). When GatewayPool.status.nodes
+    advertises explicit endpoint addresses for a member, peers dial those advertised addresses;
+    do not fall back to Node.status.addresses[ExternalIP] if status.nodes advertised only LAN IPs.
+    """
+    n_name = nd.get("name", "") if isinstance(nd, dict) else ""
+    node_int_ips = (nd.get("internalIPs") or []) if isinstance(nd, dict) else []
+    pub_eps_map = gp.get("publishedEndpoints") if isinstance(gp, dict) and isinstance(gp.get("publishedEndpoints"), dict) else {}
+    pub_ips_map = gp.get("publishedExternalIPs") if isinstance(gp, dict) and isinstance(gp.get("publishedExternalIPs"), dict) else {}
+    pub_ports_map = gp.get("publishedPorts") if isinstance(gp, dict) and isinstance(gp.get("publishedPorts"), dict) else {}
+    adv_port = pub_ports_map.get(n_name) if type(pub_ports_map.get(n_name)) is int else None
+
+    if n_name in pub_eps_map and isinstance(pub_eps_map[n_name], list) and len(pub_eps_map[n_name]) > 0:
+        selected = [
+            {"ip": ep["ip"], "port": ep.get("port") if type(ep.get("port")) is int else adv_port}
+            for ep in pub_eps_map[n_name]
+            if isinstance(ep, dict)
+            and _is_public_routable_ipv4(ep.get("ip", ""), node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
+        ]
+        return selected, len(selected) == 0
+
+    if n_name in pub_ips_map and isinstance(pub_ips_map[n_name], list) and len(pub_ips_map[n_name]) > 0:
+        selected = [
+            {"ip": ip, "port": adv_port}
+            for ip in pub_ips_map[n_name]
+            if isinstance(ip, str)
+            and _is_public_routable_ipv4(ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
+        ]
+        return selected, len(selected) == 0
+
+    node_ext_ips = (nd.get("externalIPs") or []) if isinstance(nd, dict) else []
+    selected = [
+        {"ip": ip, "port": adv_port}
+        for ip in node_ext_ips
+        if isinstance(ip, str)
+        and _is_public_routable_ipv4(ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets)
+    ]
+    return selected, False
 
 
 def _extract_gateway_pool_published_nodes(gp_item):
@@ -1863,7 +2040,25 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
                 or str(n.get("labels", {}).get("kubernetes.azure.com/agentpool", "")) in arm_system_pools
             )
         )
-        published_gw_nodes, published_gw_ext_ips = _extract_gateway_pool_published_endpoints(gp_item)
+        published_gw_nodes, published_gw_eps, published_gw_ports, published_gw_sites = _extract_gateway_pool_published_details(
+            gp_item
+        )
+        live_disallowed_nets = _collect_disallowed_lan_nets(sites=sites_summary, aks=aks_network)
+        published_gw_ext_ips = {}
+        node_int_by_name = {n["name"]: (n.get("internalIPs") or []) for n in all_node_records if n.get("name")}
+        for n_clean, eps in published_gw_eps.items():
+            pub_ips = sorted({
+                ep["ip"]
+                for ep in eps
+                if isinstance(ep, dict)
+                and _is_public_routable_ipv4(
+                    ep.get("ip", ""),
+                    node_internal_ips=node_int_by_name.get(n_clean, ()),
+                    disallowed_nets=live_disallowed_nets,
+                )
+            })
+            if pub_ips:
+                published_gw_ext_ips[n_clean] = pub_ips
         published_gw_set = set(published_gw_nodes)
         non_overlapping_tainted = [
             n for n in matched
@@ -1874,9 +2069,14 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             n for n in non_overlapping_tainted
             if n.get("ready") is True and n.get("name") in published_gw_set
         ]
+        gp_ep_ctx = {
+            "publishedEndpoints": published_gw_eps,
+            "publishedExternalIPs": published_gw_ext_ips,
+            "publishedPorts": published_gw_ports,
+        }
         ready_pub_matched = [
             n for n in ready_matched
-            if (n.get("externalIPs") or published_gw_ext_ips.get(n.get("name", "")))
+            if bool(_resolve_member_selected_external_endpoints(n, gp_ep_ctx, disallowed_nets=live_disallowed_nets)[0])
             and str(n.get("providerID", "")).lower().startswith("azure://")
             and n.get("name") not in set(system_pool_gw_nodes)
             and (
@@ -1893,7 +2093,10 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "routedCidrs": [c for c in (gp_spec.get("routedCidrs") or []) if isinstance(c, str)],
             "matchedNodes": sorted(n["name"] for n in matched if n.get("name")),
             "publishedNodes": published_gw_nodes,
+            **({"publishedEndpoints": published_gw_eps} if published_gw_eps else {}),
             **({"publishedExternalIPs": published_gw_ext_ips} if published_gw_ext_ips else {}),
+            **({"publishedPorts": published_gw_ports} if published_gw_ports else {}),
+            **({"publishedNodeSites": published_gw_sites} if published_gw_sites else {}),
             "readyNodeCount": len(ready_matched),
             "readyPublicIPNodeCount": len(ready_pub_matched),
             **({"workerOverlapNodes": worker_overlap_nodes} if worker_overlap_nodes else {}),
@@ -2793,6 +2996,50 @@ def validate_node_site_pod_cidrs(nodes, sites, *, global_pod_cidr_nets=None):
     return result
 
 
+def _parse_wireguard_gateway_reachability_map(entry):
+    """Extract per-member WireGuard endpoint reachability observations from a firewall entry."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return None
+    if "port" in entry and entry.get("port") is not None:
+        return None
+    raw_gw = entry.get("gatewayEndpoints") if "gatewayEndpoints" in entry else entry.get("gatewayPorts")
+    if isinstance(raw_gw, dict):
+        return raw_gw
+    if isinstance(raw_gw, list):
+        out = {}
+        for item in raw_gw:
+            if not isinstance(item, dict) or not isinstance(item.get("node"), str) or not item["node"].strip():
+                return None
+            out[item["node"].strip()] = item
+        return out
+    return None
+
+
+def _gateway_member_remote_endpoint_verified(obs, *, selected_eps=None, disallowed_nets=()):
+    """Verify a remote-site WireGuard probe observation matches a member's selected public endpoint."""
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    if not isinstance(obs, dict) or obs.get("reachable") is not True:
+        return False
+    parsed = _parse_endpoint_ip_port(obs)
+    if parsed is None:
+        return False
+    probed_ip, probed_port = parsed
+    if type(probed_port) is not int or not (wg_min <= probed_port <= wg_max):
+        return False
+    if not _is_public_routable_ipv4(probed_ip, disallowed_nets=disallowed_nets):
+        return False
+    if selected_eps is not None:
+        if not selected_eps:
+            return False
+        if not any(
+            ep.get("ip") == probed_ip and (ep.get("port") is None or ep.get("port") == probed_port)
+            for ep in selected_eps
+            if isinstance(ep, dict)
+        ):
+            return False
+    return True
+
+
 def check_unbounded_underlay(
     unbounded,
     kubernetes_version="",
@@ -2803,6 +3050,8 @@ def check_unbounded_underlay(
     runtime_classes=None,
     flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL,
     global_pod_cidr_nets=None,
+    firewall=None,
+    networks=None,
 ):
     """Validate Unbounded-Net underlay, >= 2 HA User-pool External GatewayPool nodes, Sites, assignments, and PodCIDRs."""
     if not isinstance(unbounded, dict):
@@ -2882,11 +3131,22 @@ def check_unbounded_underlay(
                 elif p_mode == "user":
                     arm_user_pools.add(str(p["name"]))
 
+    disallowed_lan_nets = _collect_disallowed_lan_nets(
+        sites=sites if isinstance(sites, list) else None,
+        networks=networks,
+        aks=aks,
+    )
+    wg_fw_entry = firewall.get("flex-to-aks-unbounded-wireguard") if isinstance(firewall, dict) else None
+    wg_reach_map = _parse_wireguard_gateway_reachability_map(wg_fw_entry) if isinstance(firewall, dict) else None
+    nodes_by_name = {nd["name"]: nd for nd in all_nodes_list if isinstance(nd, dict) and nd.get("name")}
+
     external_pools = {}
     internal_pools = {}
     claimed_gateway_nodes = {}  # node_name -> gateway_pool_name
     gp_matched_nodes_map = {}  # gp_name -> list[node_dict]
     gp_enrolled_ready_map = {}  # gp_name -> list[node_dict]
+    gp_serving_nodes_map = {}  # gp_name -> list[node_dict]
+    gp_serving_names_map = {}  # gp_name -> list[str]
     if not isinstance(gw_pools, list) or len(gw_pools) == 0:
         issues.append("unbounded-gateway-pools-missing")
     else:
@@ -2906,16 +3166,18 @@ def check_unbounded_underlay(
             published_set = {
                 str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n
             }
-            pub_ext_ips_map = (
-                gp.get("publishedExternalIPs")
-                if isinstance(gp.get("publishedExternalIPs"), dict)
-                else {}
-            )
+            has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+            gpn_set = {
+                str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n
+            }
             live_ready_cnt = int(gp.get("readyNodeCount", 0) or 0)
             live_ready_pub_cnt = int(gp.get("readyPublicIPNodeCount", 0) or 0)
             if has_published:
                 live_ready_cnt = min(live_ready_cnt, len(published_set))
                 live_ready_pub_cnt = min(live_ready_pub_cnt, len(published_set))
+            if has_gpn:
+                live_ready_cnt = min(live_ready_cnt, len(gpn_set))
+                live_ready_pub_cnt = min(live_ready_pub_cnt, len(gpn_set))
 
             if all_nodes_list and gp_sel:
                 matched_nodes = [nd for nd in all_nodes_list if _node_matches_selector(nd.get("labels", {}), gp_sel)]
@@ -2941,6 +3203,7 @@ def check_unbounded_underlay(
                     and nd["name"] not in worker_overlaps
                     and nd["name"] not in untainted_gws
                     and (not has_published or nd["name"] in published_set)
+                    and (not has_gpn or nd["name"] in gpn_set)
                 ]
                 enrolled_ready_matched = []
                 for nd in valid_ready_matched:
@@ -2951,19 +3214,69 @@ def check_unbounded_underlay(
                         claimed_gateway_nodes[nd["name"]] = gp_name
                         enrolled_ready_matched.append(nd)
                 gp_enrolled_ready_map[gp_name] = enrolled_ready_matched
+                if has_published:
+                    serving_names = sorted(published_set & gpn_set) if has_gpn else sorted(published_set)
+                    gp_serving_names_map[gp_name] = serving_names
+                    gp_serving_nodes_map[gp_name] = [
+                        nodes_by_name[nm] for nm in serving_names if nm in nodes_by_name
+                    ]
+                else:
+                    gp_serving_nodes_map[gp_name] = list(enrolled_ready_matched)
+                    gp_serving_names_map[gp_name] = sorted(nd["name"] for nd in enrolled_ready_matched)
                 live_ready_cnt = min(live_ready_cnt, len(enrolled_ready_matched))
                 if gp_type == "External":
-                    valid_ready_user_pub = [
-                        nd for nd in enrolled_ready_matched
-                        if (nd.get("externalIPs") or pub_ext_ips_map.get(nd["name"]))
-                        and str(nd.get("providerID", "")).lower().startswith("azure://")
-                        and nd["name"] not in system_pool_gws
-                        and (
+                    lan_only_members = []
+                    unreachable_members = []
+                    valid_ready_user_pub = []
+                    for nd in enrolled_ready_matched:
+                        selected_eps, adv_lan_only = _resolve_member_selected_external_endpoints(
+                            nd, gp, disallowed_nets=disallowed_lan_nets
+                        )
+                        if adv_lan_only:
+                            lan_only_members.append(nd["name"])
+                            continue
+                        if not selected_eps:
+                            continue
+                        if not str(nd.get("providerID", "")).lower().startswith("azure://"):
+                            continue
+                        if nd["name"] in system_pool_gws:
+                            continue
+                        if not (
                             str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() == "user"
                             or str((nd.get("labels") or {}).get("kubernetes.azure.com/agentpool", "")) in arm_user_pools
+                        ):
+                            continue
+                        if isinstance(firewall, dict):
+                            obs_m = wg_reach_map.get(nd["name"]) if isinstance(wg_reach_map, dict) else None
+                            if not _gateway_member_remote_endpoint_verified(
+                                obs_m, selected_eps=selected_eps, disallowed_nets=disallowed_lan_nets
+                            ):
+                                unreachable_members.append(nd["name"])
+                                continue
+                        valid_ready_user_pub.append(nd)
+                    if lan_only_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-advertises-lan-only-endpoint:{','.join(sorted(lan_only_members))}"
                         )
-                    ]
+                    if unreachable_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-selected-endpoint-unreachable:{','.join(sorted(unreachable_members))}"
+                        )
                     live_ready_pub_cnt = min(live_ready_pub_cnt, len(valid_ready_user_pub))
+            elif has_published:
+                serving_names = sorted(published_set & gpn_set) if has_gpn else sorted(published_set)
+                gp_serving_names_map[gp_name] = serving_names
+                if gp_type == "External" and isinstance(firewall, dict) and serving_names:
+                    unreachable_members = []
+                    for nm in serving_names:
+                        obs_m = wg_reach_map.get(nm) if isinstance(wg_reach_map, dict) else None
+                        if not _gateway_member_remote_endpoint_verified(obs_m, disallowed_nets=disallowed_lan_nets):
+                            unreachable_members.append(nm)
+                    if unreachable_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-selected-endpoint-unreachable:{','.join(sorted(unreachable_members))}"
+                        )
+                    live_ready_pub_cnt = min(live_ready_pub_cnt, len(serving_names) - len(unreachable_members))
 
             if worker_overlaps:
                 issues.append(f"gatewaypool/{gp_name}:worker-gateway-node-overlap:{','.join(sorted(worker_overlaps))}")
@@ -3108,9 +3421,26 @@ def check_unbounded_underlay(
                 net for c in (site_doc.get("localCidrs") or []) if (net := parse_ipv4_cidr(c)) is not None
             ]
             for gp_name in sorted(unique_gps):
-                if gp_name in internal_pools:
-                    if all_nodes_list and gp_name in gp_matched_nodes_map:
-                        for gw_nd in gp_matched_nodes_map[gp_name]:
+                gp_obj = internal_pools.get(gp_name) or external_pools.get(gp_name)
+                gp_assigned_sites = {
+                    cand_site
+                    for cand_site, cand_gps in site_to_gws.items()
+                    if gp_name in cand_gps
+                }
+                if gp_name in internal_pools or len(gp_assigned_sites) == 1:
+                    pub_sites_map = (
+                        gp_obj.get("publishedNodeSites")
+                        if isinstance(gp_obj, dict) and isinstance(gp_obj.get("publishedNodeSites"), dict)
+                        else {}
+                    )
+                    for m_name in gp_serving_names_map.get(gp_name, []):
+                        adv_site = str(pub_sites_map.get(m_name) or "").strip()
+                        if adv_site and adv_site != s_name:
+                            issues.append(
+                                f"gatewaypool/{gp_name}:gateway-member-advertised-site-mismatch:{m_name}:{adv_site}!={s_name}"
+                            )
+                    if all_nodes_list and gp_name in gp_serving_nodes_map:
+                        for gw_nd in gp_serving_nodes_map[gp_name]:
                             gw_lbl_site = (gw_nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
                             gw_ip_sites = sorted({
                                 cand_s
@@ -3134,6 +3464,7 @@ def check_unbounded_underlay(
                                 issues.append(
                                     f"gatewaypool/{gp_name}:gateway-node-site-mismatch:{gw_nd['name']}:{obs_gw_site or 'unmapped'}!={s_name}"
                                 )
+                if gp_name in internal_pools:
                     for rc_raw in (internal_pools[gp_name].get("routedCidrs") or []):
                         rc_net = parse_ipv4_cidr(rc_raw)
                         if rc_net is None:
@@ -3663,61 +3994,65 @@ def check_cilium_coexistence(
     )
 
 
-def _wireguard_firewall_entry_valid(entry, expected_ext_gateway_nodes):
-    """Require WireGuard firewall probe results to cover UDP 51820-51899 or all active+failover gateway ports."""
-    if not isinstance(entry, dict) or entry.get("reachable") is not True:
-        return False
-    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
-    # Reject single-port measurements (e.g. {"reachable": True, "port": 51820}).
-    if "port" in entry and entry.get("port") is not None:
-        return False
-    port_range_str = str(entry.get("portRange") or "").strip()
-    range_verified = (
-        port_range_str == f"{wg_min}-{wg_max}"
-        or (entry.get("portMin") == wg_min and entry.get("portMax") == wg_max)
-    )
-    if not range_verified and isinstance(entry.get("ports"), list):
-        ports_set = {p for p in entry["ports"] if type(p) is int}
-        range_verified = set(range(wg_min, wg_max + 1)).issubset(ports_set)
+def _collect_serving_external_gateway_endpoints(unbounded, aks_nodes, *, disallowed_nets=()):
+    """Collect {node_name: selected_public_endpoints} across serving External GatewayPools."""
+    selected_map = {}
+    serving_names = set()
+    if not isinstance(unbounded, dict):
+        return [], {}
+    aks_by_name = {
+        nd["name"]: nd
+        for nd in (aks_nodes if isinstance(aks_nodes, list) else [])
+        if isinstance(nd, dict) and isinstance(nd.get("name"), str) and nd["name"]
+    }
+    for gp in (unbounded.get("gatewayPools") or []):
+        if not isinstance(gp, dict) or gp.get("type") != "External":
+            continue
+        has_pub = isinstance(gp.get("publishedNodes"), list)
+        pub_set = {str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n}
+        has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+        gpn_set = {str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n}
+        if has_pub:
+            names = sorted(pub_set & gpn_set) if has_gpn else sorted(pub_set)
+        else:
+            names = sorted(str(n) for n in (gp.get("matchedNodes") or []) if isinstance(n, str) and n)
+        for nm in names:
+            serving_names.add(nm)
+            nd_obj = aks_by_name.get(nm)
+            if nd_obj is not None:
+                sel_eps, _ = _resolve_member_selected_external_endpoints(
+                    nd_obj, gp, disallowed_nets=disallowed_nets
+                )
+                selected_map[nm] = sel_eps
+            elif isinstance(gp.get("publishedEndpoints"), dict) and nm in gp["publishedEndpoints"]:
+                sel_eps, _ = _resolve_member_selected_external_endpoints(
+                    {"name": nm, "internalIPs": [], "externalIPs": []}, gp, disallowed_nets=disallowed_nets
+                )
+                selected_map[nm] = sel_eps
+    return sorted(serving_names), selected_map
 
-    gw_ports = entry.get("gatewayPorts")
-    gateways_verified = False
-    if isinstance(gw_ports, dict) and len(gw_ports) >= 2:
-        req_nodes = set(expected_ext_gateway_nodes) if expected_ext_gateway_nodes else set(gw_ports.keys())
-        if len(req_nodes) >= 2 and req_nodes.issubset(set(gw_ports.keys())):
-            gateways_verified = True
-            for g_node in req_nodes:
-                val = gw_ports.get(g_node)
-                if isinstance(val, dict):
-                    p_num = val.get("port")
-                    if val.get("reachable") is not True or type(p_num) is not int or not (wg_min <= p_num <= wg_max):
-                        gateways_verified = False
-                        break
-                elif type(val) is int:
-                    if not (wg_min <= val <= wg_max):
-                        gateways_verified = False
-                        break
-                else:
-                    gateways_verified = False
-                    break
-    elif isinstance(gw_ports, list) and len(gw_ports) >= 2:
-        by_gw = {}
-        valid_items = True
-        for item in gw_ports:
-            if not isinstance(item, dict) or not isinstance(item.get("node"), str):
-                valid_items = False
-                break
-            p_num = item.get("port")
-            if item.get("reachable") is not True or type(p_num) is not int or not (wg_min <= p_num <= wg_max):
-                valid_items = False
-                break
-            by_gw[item["node"]] = p_num
-        req_nodes = set(expected_ext_gateway_nodes) if expected_ext_gateway_nodes else set(by_gw.keys())
-        gateways_verified = valid_items and len(req_nodes) >= 2 and req_nodes.issubset(set(by_gw.keys()))
 
-    if isinstance(gw_ports, (dict, list)) and not gateways_verified:
+def _wireguard_firewall_entry_valid(
+    entry, expected_ext_gateway_nodes, *, member_selected_endpoints=None, disallowed_nets=()
+):
+    """Require per-member remote-site WireGuard reachability on each serving External gateway's selected endpoint."""
+    gw_map = _parse_wireguard_gateway_reachability_map(entry)
+    if not isinstance(gw_map, dict):
         return False
-    return range_verified or gateways_verified
+    req_nodes = set(expected_ext_gateway_nodes) if expected_ext_gateway_nodes else set(gw_map.keys())
+    if len(req_nodes) < 2 or not req_nodes.issubset(set(gw_map.keys())):
+        return False
+    for g_node in req_nodes:
+        sel_eps = (
+            member_selected_endpoints.get(g_node)
+            if isinstance(member_selected_endpoints, dict) and g_node in member_selected_endpoints
+            else None
+        )
+        if not _gateway_member_remote_endpoint_verified(
+            gw_map.get(g_node), selected_eps=sel_eps, disallowed_nets=disallowed_nets
+        ):
+            return False
+    return True
 
 
 def evaluate_probe_environment(target, snapshot):
@@ -3862,6 +4197,8 @@ def evaluate_probe_environment(target, snapshot):
         aks=aks,
         runtime_classes=snapshot.get("runtimeClasses"),
         global_pod_cidr_nets=global_pod_nets,
+        firewall=snapshot.get("firewall"),
+        networks=snapshot.get("networks"),
     )
     checks.append(unbounded_check)
 
@@ -3949,15 +4286,16 @@ def evaluate_probe_environment(target, snapshot):
                 {"proxyRedirectionMechanism": redirection, "revisions": revisions},
             ))
 
-    # 9. Bidirectional port/protocol firewall prerequisites (including Unbounded WireGuard UDP 51820-51899 and TCP 2049)
+    # 9. Bidirectional port/protocol firewall prerequisites (including per-member Unbounded WireGuard endpoint reachability and TCP 2049)
     firewall = snapshot.get("firewall")
-    expected_ext_gw_nodes = sorted({
-        n
-        for gp in ((snapshot.get("unbounded") or {}).get("gatewayPools") or [])
-        if isinstance(snapshot.get("unbounded"), dict) and isinstance(gp, dict) and gp.get("type") == "External"
-        for n in (gp.get("matchedNodes") or [])
-        if isinstance(n, str) and n
-    })
+    probe_disallowed_nets = _collect_disallowed_lan_nets(
+        sites=((snapshot.get("unbounded") or {}).get("sites") if isinstance(snapshot.get("unbounded"), dict) else None),
+        networks=snapshot.get("networks"),
+        aks=aks,
+    )
+    expected_ext_gw_nodes, ext_gw_selected_eps = _collect_serving_external_gateway_endpoints(
+        snapshot.get("unbounded"), aks_nodes, disallowed_nets=probe_disallowed_nets
+    )
     if not isinstance(firewall, dict):
         checks.append(_check_entry("firewall-prerequisites", "blocked", "missing-firewall-probe-results"))
     else:
@@ -3965,7 +4303,12 @@ def evaluate_probe_environment(target, snapshot):
         for path_name, proto, port in REQUIRED_FIREWALL_PATHS:
             entry = firewall.get(path_name)
             if path_name == "flex-to-aks-unbounded-wireguard":
-                reachable = _wireguard_firewall_entry_valid(entry, expected_ext_gw_nodes)
+                reachable = _wireguard_firewall_entry_valid(
+                    entry,
+                    expected_ext_gw_nodes,
+                    member_selected_endpoints=ext_gw_selected_eps,
+                    disallowed_nets=probe_disallowed_nets,
+                )
             else:
                 reachable = (
                     entry is True
@@ -11134,6 +11477,7 @@ def evaluate_status(target, snapshot):
     pod_cidr_nets = parsed_nets.get("podCIDRs", [])
 
     # 3. Unbounded-Net GatewayPool HA, BPF coexistence, and Cilium / MTU health
+    status_firewall = snapshot.get("firewall")
     unb_check = check_unbounded_underlay(
         snapshot.get("unbounded"),
         kubernetes_version=k8s_raw,
@@ -11142,9 +11486,14 @@ def evaluate_status(target, snapshot):
         aks=aks,
         runtime_classes=snapshot.get("runtimeClasses"),
         global_pod_cidr_nets=pod_cidr_nets,
+        firewall=status_firewall,
+        networks=snapshot.get("networks"),
     )
+    unb_remote_reach_verified = isinstance(status_firewall, dict)
     if unb_check["status"] != "passed":
         add_finding("unboundedGatewayHA", "error", unb_check["reason"], unb_check.get("details"))
+    elif not unb_remote_reach_verified:
+        add_finding("unboundedGatewayHA", "error", "external-gateway-remote-reachability-unverified")
 
     measured_mtu = snapshot.get("measuredPathMTU")
     configured_mtu = cilium.get("mtu")
@@ -11364,8 +11713,10 @@ def evaluate_status(target, snapshot):
             "compliant": socket_lb_ok,
         },
         "unboundedGatewayHA": {
-            "compliant": unb_check["status"] == "passed",
-            "reason": unb_check["reason"],
+            "compliant": unb_check["status"] == "passed" and unb_remote_reach_verified,
+            "reason": unb_check["reason"] if unb_check["status"] != "passed" else (
+                "unbounded-underlay-verified" if unb_remote_reach_verified else "external-gateway-remote-reachability-unverified"
+            ),
             "gatewayPools": copy.deepcopy(unbounded.get("gatewayPools", [])),
         },
         "bpfCoexistence": {
