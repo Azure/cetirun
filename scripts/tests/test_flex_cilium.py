@@ -1954,6 +1954,7 @@ def _make_healthy_live_runner(
     extgw_published_external_ips=None,
     flex_gw_published_nodes=None,
     site_peerings_items=None,
+    flex_site_healthcheck_enabled=None,
     omit_assignment_enabled=False,
     omit_flex_version_labels=False,
     cilium_devices="eth+ en+ bond+",
@@ -3080,6 +3081,11 @@ def _make_healthy_live_runner(
                                 "spec": {
                                     "manageCniPlugin": False,
                                     **site_proto_field,
+                                    **(
+                                        {"healthCheckSettings": {"enabled": flex_site_healthcheck_enabled}}
+                                        if flex_site_healthcheck_enabled is not None
+                                        else {}
+                                    ),
                                     "nodeCidrs": ["10.82.1.0/24"],
                                     "podCidrAssignments": [{"cidrBlocks": ["10.83.128.0/18"], "assignmentEnabled": True}],
                                     "localCidrs": ["10.82.1.6/32"],
@@ -10855,6 +10861,100 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         snap_untainted_match["nodes"]["flexGateways"][0]["taints"] = []
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_untainted_match)["status"], "failed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_untainted_match)["status"], "drifted")
+
+    def test_compact_128_node_mesh_coverage_and_per_site_healthcheck_settings(self):
+        # 1. A Site with 128 ordinary AKS nodes (8,128+ mesh pairs) fits well within MAX_DOCUMENT_BYTES (512 KiB)
+        #    using sameSiteMesh peerBitmapHex while preserving exact per-pair coverage.
+        snap_128 = healthy_snapshot()
+        base_aks_node = copy.deepcopy(snap_128["nodes"]["aks"][0])
+        for idx in range(1, 128):
+            nd_name = f"aks-ord-{idx:03d}"
+            oct2 = 10 + (idx // 200)
+            oct3 = 10 + (idx % 200)
+            pod_oct3 = 10 + (idx // 2)
+            pod_oct4 = (idx % 2) * 128
+            snap_128["nodes"]["aks"].append({
+                **copy.deepcopy(base_aks_node),
+                "name": nd_name,
+                "podCIDR": f"10.83.{pod_oct3}.{pod_oct4}/25",
+                "internalIPs": [f"10.81.{oct2}.{oct3}"],
+            })
+            snap_128["versions"]["unboundedRunningPods"][f"unb-{nd_name}"] = {"node": nd_name, "ready": True, "version": "0.27.0"}
+            snap_128["versions"]["ciliumRunningPods"][f"cil-{nd_name}"] = {"node": nd_name, "ready": True, "version": "1.20.5"}
+            snap_128["cniOwnership"]["kubeProxyReadyNodes"].append(nd_name)
+            snap_128["cniOwnership"]["kubeProxyScheduledNodes"].append(nd_name)
+
+        cluster_nodes = sorted(n["name"] for n in snap_128["nodes"]["aks"])
+        self.assertGreaterEqual(len(cluster_nodes), 130)  # 128 ordinary + 2 extgw1
+        all_cluster_pairs = [
+            (cluster_nodes[i], cluster_nodes[j])
+            for i in range(len(cluster_nodes))
+            for j in range(i + 1, len(cluster_nodes))
+        ]
+        snap_128["firewall"]["unbounded-tunnel-healthcheck"] = {
+            "reachable": True,
+            "sessions": [
+                s
+                for s in snap_128["firewall"]["unbounded-tunnel-healthcheck"]["sessions"]
+                if s["role"] != "same-site"
+            ],
+            "sameSiteMesh": {
+                "cluster": flex.encode_same_site_mesh_coverage(cluster_nodes, all_cluster_pairs, port=9997),
+                "flex-site-a": flex.encode_same_site_mesh_coverage(
+                    ["flex-gw-a-01", "flex-site-a-01"], [("flex-gw-a-01", "flex-site-a-01")], port=9997
+                ),
+            },
+        }
+        raw_128 = json.dumps(snap_128)
+        self.assertLess(len(raw_128.encode("utf-8")), flex.MAX_DOCUMENT_BYTES)
+        parsed_128 = flex.load_json_document(raw_128)
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), parsed_128)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), parsed_128)["status"], "healthy")
+
+        # Flipping a single ordinary-node pair bit to 0 fails both preflight and status:
+        incomplete_pairs = [p for p in all_cluster_pairs if p != ("aks-ord-042", "aks-ord-099")]
+        snap_128_gap = copy.deepcopy(snap_128)
+        snap_128_gap["firewall"]["unbounded-tunnel-healthcheck"]["sameSiteMesh"]["cluster"] = (
+            flex.encode_same_site_mesh_coverage(cluster_nodes, incomplete_pairs, port=9997)
+        )
+        snap_128_gap["firewall"]["unbounded-tunnel-healthcheck"]["sameSiteMesh"]["cluster"]["reachable"] = True
+        snap_128_gap["firewall"]["unbounded-tunnel-healthcheck"]["sameSiteMesh"]["cluster"]["returnReachable"] = True
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_128_gap)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_128_gap)["status"], "drifted")
+
+        # 2. Per-Site Site.spec.healthCheckSettings.enabled=false is preserved by live collection and omits ONLY
+        #    that Site's ordinary mesh health checks without skipping enabled Sites or waiving gateway checks.
+        runner_site_hc_off, _, _ = _make_healthy_live_runner(flex_site_healthcheck_enabled=False)
+        meas_site_hc_off = _synthetic_live_measurements()
+        meas_site_hc_off["firewall"]["unbounded-tunnel-healthcheck"]["sessions"] = [
+            s
+            for s in meas_site_hc_off["firewall"]["unbounded-tunnel-healthcheck"]["sessions"]
+            if not (s["role"] == "same-site" and s.get("site") == "flex-site-a")
+        ]
+        snap_site_hc_off = flex.collect_live_snapshot(valid_target(), runner_site_hc_off, measurements=meas_site_hc_off)
+        flex_site_rec = next(s for s in snap_site_hc_off["unbounded"]["sites"] if s["name"] == "flex-site-a")
+        self.assertFalse(flex_site_rec["healthCheckEnabled"])
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_site_hc_off)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_site_hc_off)["status"], "healthy")
+
+        # Enabled cluster Site still requires same-site replies even if a snapshot sets nodeHealthCheckEnabled=False:
+        snap_no_blanket_skip = copy.deepcopy(snap_site_hc_off)
+        snap_no_blanket_skip["unbounded"]["nodeHealthCheckEnabled"] = False
+        snap_no_blanket_skip["firewall"]["unbounded-tunnel-healthcheck"]["sessions"] = [
+            s for s in snap_no_blanket_skip["firewall"]["unbounded-tunnel-healthcheck"]["sessions"] if s["role"] != "same-site"
+        ]
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_blanket_skip)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_no_blanket_skip)["status"], "drifted")
+
+        # Separate gateway checks (flex-site-a -> flex-gw-a-01) are never waived when Site mesh HC is disabled:
+        snap_gw_still_req = copy.deepcopy(snap_site_hc_off)
+        snap_gw_still_req["firewall"]["unbounded-tunnel-healthcheck"]["sessions"] = [
+            s
+            for s in snap_gw_still_req["firewall"]["unbounded-tunnel-healthcheck"]["sessions"]
+            if not (s["role"] == "site-to-gateway" and s["source"] == "flex-site-a")
+        ]
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_gw_still_req)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_gw_still_req)["status"], "drifted")
 
 
 if __name__ == "__main__":

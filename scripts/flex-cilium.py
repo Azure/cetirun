@@ -2143,11 +2143,33 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             continue
         s_name = s_item.get("metadata", {}).get("name", "")
         s_spec = s_item.get("spec", {}) if isinstance(s_item.get("spec"), dict) else {}
+        s_hc_raw = s_spec.get("healthCheckSettings")
+        if s_hc_raw is None:
+            s_hc_enabled = True
+            s_hc_port = None
+        elif not isinstance(s_hc_raw, dict):
+            s_hc_enabled = "invalid"
+            s_hc_port = None
+        else:
+            s_hc_enabled = (
+                _parse_scalar_bool_token(s_hc_raw.get("enabled"))
+                if "enabled" in s_hc_raw and s_hc_raw.get("enabled") is not None
+                else True
+            )
+            raw_shp = s_hc_raw.get("port") if s_hc_raw.get("port") is not None else s_hc_raw.get("udpPort")
+            if raw_shp is None:
+                s_hc_port = None
+            elif type(raw_shp) is int and 1 <= raw_shp <= 65535:
+                s_hc_port = raw_shp
+            else:
+                s_hc_port = "invalid"
         pca_list = s_spec.get("podCidrAssignments", []) if isinstance(s_spec.get("podCidrAssignments"), list) else []
         sites_summary.append({
             "name": s_name,
             "manageCniPlugin": s_spec.get("manageCniPlugin"),
             "tunnelProtocol": str(s_spec.get("tunnelProtocol") or ""),
+            "healthCheckEnabled": s_hc_enabled,
+            **({"healthCheckPort": s_hc_port} if s_hc_port is not None else {}),
             "assignmentEnabled": bool(pca_list) and all(
                 isinstance(a, dict) and a.get("assignmentEnabled") is True for a in pca_list
             ),
@@ -3506,13 +3528,43 @@ def _collect_expected_healthcheck_sessions(unbounded, nodes=None):
                                 "port": eff_hp,
                             })
 
-    # 4. Ordinary same-Site mesh health sessions when manageSameSitePodRoutes is enabled
-    if unbounded.get("manageSameSitePodRoutes") is True and unbounded.get("nodeHealthCheckEnabled", True) is not False:
+    # 4. Ordinary same-Site mesh health sessions per Site when manageSameSitePodRoutes is enabled
+    #    (respecting each Site's own healthCheckSettings without any snapshot-wide skip or gateway waiver).
+    if unbounded.get("manageSameSitePodRoutes") is True:
         raw_node_hp = unbounded.get("nodeHealthCheckPort", DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
-        node_hp = raw_node_hp if (type(raw_node_hp) is int and 1 <= raw_node_hp <= 65535) else "invalid"
+        default_node_hp = raw_node_hp if (type(raw_node_hp) is int and 1 <= raw_node_hp <= 65535) else "invalid"
         for s_name, n_set in sorted(site_nodes_map.items()):
+            s_doc = sites_by_name.get(s_name, {})
+            if "healthCheckEnabled" in s_doc and s_doc.get("healthCheckEnabled") is not None:
+                s_hc_en = s_doc.get("healthCheckEnabled")
+                if type(s_hc_en) is not bool:
+                    s_hc_en = "invalid"
+            elif isinstance(s_doc.get("healthCheckSettings"), dict) and "enabled" in s_doc["healthCheckSettings"]:
+                s_hc_en = _parse_scalar_bool_token(s_doc["healthCheckSettings"].get("enabled"))
+            else:
+                s_hc_en = True
+            if s_hc_en is False:
+                continue
+            raw_s_hp = s_doc.get("healthCheckPort")
+            if raw_s_hp is None and isinstance(s_doc.get("healthCheckSettings"), dict):
+                raw_s_hp = (
+                    s_doc["healthCheckSettings"].get("port")
+                    if s_doc["healthCheckSettings"].get("port") is not None
+                    else s_doc["healthCheckSettings"].get("udpPort")
+                )
+            if s_hc_en == "invalid":
+                eff_s_hp = "invalid"
+            elif raw_s_hp is None:
+                eff_s_hp = default_node_hp
+            elif type(raw_s_hp) is int and 1 <= raw_s_hp <= 65535:
+                eff_s_hp = raw_s_hp
+            else:
+                eff_s_hp = "invalid"
+
             n_sorted = sorted(n_set)
             if len(n_sorted) < 2:
+                if eff_s_hp == "invalid":
+                    sessions.append({"role": "same-site", "site": s_name, "source": s_name, "peer": s_name, "port": "invalid"})
                 continue
             for idx_a in range(len(n_sorted)):
                 for idx_b in range(idx_a + 1, len(n_sorted)):
@@ -3524,10 +3576,89 @@ def _collect_expected_healthcheck_sessions(unbounded, nodes=None):
                         "site": s_name,
                         "source": n_a,
                         "peer": n_b,
-                        "port": node_hp,
+                        "port": eff_s_hp,
                     })
 
     return sessions
+
+
+def encode_same_site_mesh_coverage(nodes, verified_pairs, *, port=DEFAULT_UNBOUNDED_HEALTHCHECK_PORT):
+    """Encode exact per-peer bidirectional health-check coverage as a compact upper-triangular hex bitset."""
+    uniq_nodes = list(dict.fromkeys(str(n).strip() for n in (nodes or []) if isinstance(n, str) and str(n).strip()))
+    n_cnt = len(uniq_nodes)
+    num_pairs = (n_cnt * (n_cnt - 1)) // 2
+    pair_set = set()
+    for pr in (verified_pairs or ()):
+        if isinstance(pr, (list, tuple)) and len(pr) == 2:
+            a, b = str(pr[0]).strip(), str(pr[1]).strip()
+            if a and b and a != b:
+                pair_set.add((min(a, b), max(a, b)))
+    hex_digits = []
+    cur_nibble = 0
+    bit_pos = 0
+    for i in range(n_cnt):
+        for j in range(i + 1, n_cnt):
+            a, b = uniq_nodes[i], uniq_nodes[j]
+            bit_val = 1 if (min(a, b), max(a, b)) in pair_set else 0
+            cur_nibble = (cur_nibble << 1) | bit_val
+            bit_pos += 1
+            if bit_pos == 4:
+                hex_digits.append(f"{cur_nibble:x}")
+                cur_nibble = 0
+                bit_pos = 0
+    if bit_pos > 0:
+        cur_nibble <<= 4 - bit_pos
+        hex_digits.append(f"{cur_nibble:x}")
+    return {
+        "reachable": len(pair_set) >= num_pairs and num_pairs > 0,
+        "returnReachable": len(pair_set) >= num_pairs and num_pairs > 0,
+        "port": port,
+        "nodes": uniq_nodes,
+        "peerBitmapHex": "".join(hex_digits),
+    }
+
+
+def _decode_same_site_mesh_coverage(site_entry):
+    """Decode compact sameSiteMesh[site] entry -> (port, set_of_ordered_min_max_pairs) or (None, None)."""
+    if not isinstance(site_entry, dict):
+        return None, None
+    if site_entry.get("reachable") is False or site_entry.get("returnReachable") is False or site_entry.get("bidirectional") is False:
+        return None, None
+    port = site_entry.get("port")
+    if type(port) is not int or not (1 <= port <= 65535):
+        return None, None
+    raw_nodes = site_entry.get("nodes")
+    raw_hex = site_entry.get("peerBitmapHex")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) < 2 or not isinstance(raw_hex, str):
+        return None, None
+    clean_nodes = []
+    seen_n = set()
+    for n in raw_nodes:
+        if not isinstance(n, str) or not n.strip() or n.strip() in seen_n:
+            return None, None
+        clean_nodes.append(n.strip())
+        seen_n.add(n.strip())
+    n_cnt = len(clean_nodes)
+    num_pairs = (n_cnt * (n_cnt - 1)) // 2
+    expected_hex_len = (num_pairs + 3) // 4
+    if len(raw_hex) != expected_hex_len or re.fullmatch(r"[0-9a-fA-F]+", raw_hex) is None:
+        return None, None
+    trailing_unused = (expected_hex_len * 4) - num_pairs
+    if trailing_unused > 0:
+        last_nib = int(raw_hex[-1], 16)
+        if last_nib & ((1 << trailing_unused) - 1) != 0:
+            return None, None
+    covered_pairs = set()
+    pair_idx = 0
+    for i in range(n_cnt):
+        for j in range(i + 1, n_cnt):
+            nib = int(raw_hex[pair_idx // 4], 16)
+            bit_val = (nib >> (3 - (pair_idx % 4))) & 1
+            if bit_val == 1:
+                a, b = clean_nodes[i], clean_nodes[j]
+                covered_pairs.add((min(a, b), max(a, b)))
+            pair_idx += 1
+    return port, covered_pairs
 
 
 def _tunnel_healthcheck_valid(entry, *, expected_sessions=None):
@@ -3538,14 +3669,26 @@ def _tunnel_healthcheck_valid(entry, *, expected_sessions=None):
         return False
     if not expected_sessions:
         return entry.get("returnReachable") is True or entry.get("bidirectional") is True
-    raw_sessions = entry.get("sessions")
-    if not isinstance(raw_sessions, list) or len(raw_sessions) == 0:
+    raw_sessions = entry.get("sessions") if isinstance(entry.get("sessions"), list) else []
+    raw_compact_mesh = entry.get("sameSiteMesh") if isinstance(entry.get("sameSiteMesh"), dict) else {}
+    decoded_mesh_by_site = {}
+    for s_nm, s_mesh_entry in raw_compact_mesh.items():
+        m_port, m_pairs = _decode_same_site_mesh_coverage(s_mesh_entry)
+        if m_port is None or m_pairs is None:
+            return False
+        decoded_mesh_by_site[str(s_nm)] = (m_port, m_pairs)
+    if not raw_sessions and not decoded_mesh_by_site:
         return False
     for req in expected_sessions:
         exp_port = req.get("port")
         if type(exp_port) is not int or not (1 <= exp_port <= 65535):
             return False
         req_role = req["role"]
+        if req_role == "same-site" and req.get("site") in decoded_mesh_by_site:
+            m_port, m_pairs = decoded_mesh_by_site[req["site"]]
+            pair_key = (min(req["source"], req["peer"]), max(req["source"], req["peer"]))
+            if m_port == exp_port and pair_key in m_pairs:
+                continue
         matched = False
         for obs in raw_sessions:
             if not isinstance(obs, dict) or obs.get("reachable") is not True:
@@ -3897,6 +4040,12 @@ def check_unbounded_underlay(
                 issues.append(f"site/{s_name}:wireguard-tunnel-protocol-required")
             if site.get("assignmentEnabled") is not True:
                 issues.append(f"site/{s_name}:assignmentEnabled-must-be-true")
+            if "healthCheckEnabled" in site and site.get("healthCheckEnabled") is not None and type(site.get("healthCheckEnabled")) is not bool:
+                issues.append(f"site/{s_name}:invalid-healthCheckSettings")
+            if "healthCheckPort" in site and site.get("healthCheckPort") is not None:
+                s_hp_v = site.get("healthCheckPort")
+                if type(s_hp_v) is not int or not (1 <= s_hp_v <= 65535):
+                    issues.append(f"site/{s_name}:invalid-healthCheckSettings-port")
 
     all_nodes_list = []
     if isinstance(nodes, dict):
