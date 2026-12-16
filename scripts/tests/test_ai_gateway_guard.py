@@ -3908,10 +3908,31 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn("removed extra_body.reasoning.effort low from a request the router auto sent to unknown, which "
                       "does not take it", logs.output[0])
-        # A field of the call's own keeps nothing of an effort alone, as before.
-        self.assertEqual([self.module.without_effort(field, {}, True)
-                          for field in ("reasoning", "reasoning_effort", self.module.EXTRA_BODY_REASONING)],
-                         [None, None, {}])
+        # Fifth review of #807: a call that LiteLLM makes through Chat Completions got reasoning: {} in its body, which
+        # a Chat Completions endpoint that refuses fields it does not have refused. There the object goes, as before
+        # the follow-up, and the rest of the extra_body stays; on the Responses API, {} stays, as above.
+        bridged = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        bridged["model_info"]["reasoning_effort_levels"] = []
+        bridged["litellm_params"].update(use_chat_completions_api=True,
+                                         extra_body={"reasoning": {"effort": "high"}, "store": False})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), bridged)
+        self.assertEqual(call["extra_body"], {"store": False})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("removed extra_body.reasoning.effort high from a request the router auto sent to gpt-5.1, which "
+                      "takes no reasoning effort.", logs.output[0])
+        native = copy.deepcopy(bridged)
+        native["litellm_params"].pop("use_chat_completions_api")
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), native)
+        self.assertEqual(call["extra_body"], {"reasoning": {}, "store": False})
+        # A field of the call's own keeps nothing of an effort alone, as before, nor the object of extra_body where the
+        # call does not go through the Responses API.
+        self.assertEqual([self.module.without_effort(field, {}, True, deployment["litellm_params"], deployment)
+                          for field in ("reasoning", "reasoning_effort", self.module.EXTRA_BODY_REASONING)
+                          for deployment in (native, bridged)],
+                         [None, None, None, None, {}, None])
+        self.assertIsNone(self.module.without_effort(self.module.EXTRA_BODY_REASONING, {}, True))
 
     def test_the_sampling_of_a_chat_completions_call_passes_litellms_check_and_the_provider(self):
         # Seventh review of #752: gpt-5.5, which takes none but defaults to another level, with a default of none in
@@ -7853,7 +7874,8 @@ class GuardTest(unittest.TestCase):
         # object, and the call's own none, as low there beside the default's summary, and then in its own reasoning; the
         # object with a summary alone that gpt-4o under a name with a path loses, with the call's own summary; the
         # efforts that go from the call's own reasoning and from a reasoning object of extra_body, which stays, for
-        # gpt-5.1 that declares no level, and xhigh from such an object of another LiteLLM proxy; then, for
+        # gpt-5.1 that declares no level, and xhigh from such an object of another LiteLLM proxy, and high from one that
+        # goes on a call that LiteLLM makes through Chat Completions; then, for
         # the Responses API
         # calls that LiteLLM makes through Chat Completions, kept off its Responses API, max that goes from the Chat
         # Completions call to a model of the GPT-6 series whose levels are not known, and low for none to a deployment
@@ -7862,7 +7884,7 @@ class GuardTest(unittest.TestCase):
         # to Foundry's api_base, among them none for gpt-6-astra that model_alias_map renames to gpt-5.1 on Chat
         # Completions, and one with a default effort in extra_body, from the deployment with a default effort at the
         # top and another in extra_body, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 66)
+        self.assertEqual(len(logs.output), 67)
         self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
@@ -7975,10 +7997,12 @@ class GuardTest(unittest.TestCase):
                       "cetirun-exercise-responses-overlay-unleveled, which takes no reasoning effort.", logs.output[62])
         self.assertIn("removed extra_body.reasoning.effort xhigh from a request for "
                       "cetirun-exercise-responses-overlay-proxied, which does not take it", logs.output[63])
+        self.assertIn("removed extra_body.reasoning.effort high from a request for "
+                      "cetirun-exercise-responses-overlay-bridged, which takes no reasoning effort.", logs.output[64])
         self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
-                      "take it", logs.output[64])
+                      "take it", logs.output[65])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
-                      logs.output[65])
+                      logs.output[66])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -8058,7 +8082,8 @@ class GuardTest(unittest.TestCase):
                               lambda request_kwargs, deployment, field, fields, default: None),
                              ("judged_effort", lambda request_kwargs, deployment: request_kwargs),
                              ("declaration_keeps_reasoning", lambda request_kwargs, deployment: False),
-                             ("without_effort", lambda field, rest, responses: rest or None)):
+                             ("without_effort",
+                              lambda field, rest, responses, request_kwargs=None, deployment=None: rest or None)):
             original = getattr(self.module, name)
             setattr(self.module, name, broken)
             try:

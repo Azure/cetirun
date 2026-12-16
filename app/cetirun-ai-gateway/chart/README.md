@@ -489,7 +489,9 @@ LiteLLM lays `extra_body` over the request that it built, so that object
 replaces the request's own `reasoning`. The guard changes its effort in the
 same way, and keeps its other fields, such as `summary`. The object stays when
 the guard removes its effort and no field is left, so that it still replaces
-the request's own `reasoning`. A default
+the request's own `reasoning`. A request that LiteLLM sends through Chat
+Completions gets the object as a field of its own, so there the emptied object
+goes, and the rest of `extra_body` stays. A default
 `reasoning_effort` in `extra_body` would reach the provider at the top level of
 the request, where the Responses API refuses it. The guard moves it into the
 `reasoning` object that the model gets: the one in `extra_body`, else the
