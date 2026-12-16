@@ -37,11 +37,31 @@ PLUGIN_STORAGE_REPLACEMENTS = (
     (
         '    return open_db(plugin_data_dir(name) / filename, db_label=f"plugin-data/{name}/{filename}",\n'
         '                   foreign_keys=True, row_factory=None, check_same_thread=False)\n',
+        '    from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs, validate_plugin_db_filename\n'
+        '    validate_plugin_db_filename(filename)\n'
         '    target = plugin_data_dir(name) / filename\n'
-        '    from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n'
         '    ensure_store_delete_for_nfs(target)\n'
         '    return open_db(target, db_label=f"plugin-data/{name}/{filename}",\n'
         '                   foreign_keys=True, row_factory=None, check_same_thread=False)\n',
+    ),
+)
+
+SQLITE_UTIL_SHA256 = "1ffde9d5e896dee3282514c81676d00d7535c833fc6d5ef9c43a42ae3778de79"
+SQLITE_UTIL_REPLACEMENTS = (
+    (
+        "    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.\n"
+        "    conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)\n",
+        "    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.\n"
+        "    # Route through connect_tracked so open_db() callers (including plugins) coordinate with\n"
+        "    # sqlite_safe_read._live_lock alongside SessionDB and Kanban connections.\n"
+        "    from hermes_cli.sqlite_safe_read import connect_tracked\n"
+        "    conn = connect_tracked(\n"
+        "        path,\n"
+        "        tracking_path=path,\n"
+        "        connect_fn=sqlite3.connect,\n"
+        "        timeout=busy_timeout_ms / 1000,\n"
+        "        check_same_thread=check_same_thread,\n"
+        "    )\n",
     ),
 )
 
@@ -129,6 +149,7 @@ STATE_WAL_REPLACEMENTS = (
 TARGETS = (
     ("hermes_cli/profiles.py", PROFILES_SHA256, PROFILES_REPLACEMENTS),
     ("plugins/plugin_storage.py", PLUGIN_STORAGE_SHA256, PLUGIN_STORAGE_REPLACEMENTS),
+    ("hermes_cli/sqlite_util.py", SQLITE_UTIL_SHA256, SQLITE_UTIL_REPLACEMENTS),
     ("hermes_cli/kanban_db_connect.py", KANBAN_CONNECT_SHA256, KANBAN_CONNECT_REPLACEMENTS),
     ("hermes_state_wal.py", STATE_WAL_SHA256, STATE_WAL_REPLACEMENTS),
 )

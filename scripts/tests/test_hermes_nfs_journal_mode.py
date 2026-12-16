@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
@@ -888,6 +889,245 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     assert_ambiguous_guidance(ctx.exception)
                     self.assertEqual(sib_wal.read_bytes(), small_sib_bytes)
 
+    def test_native_shm_interruption_states_resumable_cleanup_check_only_journal_and_lock_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            # Seed a multi-frame crashed WAL snapshot so aPgno/aHash has multiple real frames.
+            src_dir = root / "snap-multi"
+            src_dir.mkdir()
+            src_db = src_dir / "src.db"
+            w = sqlite3.connect(str(src_db), isolation_level=None)
+            try:
+                w.execute("PRAGMA page_size=4096")
+                w.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+                w.execute("PRAGMA journal_mode=WAL")
+                w.execute("PRAGMA wal_autocheckpoint=0")
+                for i in range(6):
+                    w.execute("INSERT INTO items VALUES (?, ?)", (i, f"frame-{i}-" + ("v" * 1800)))
+                db_bytes = src_db.read_bytes()
+                wal_bytes = (src_dir / "src.db-wal").read_bytes()
+                shm_bytes = (src_dir / "src.db-shm").read_bytes()
+            finally:
+                w.close()
+
+            ver_bytes = struct.pack("=I", 3007000)
+            # 1a. Nonzero version prefix left by SQLite reattachment ftruncate(fd, 3) (+ zero extension).
+            trunc_3b = ver_bytes[:3]
+            trunc_4k_zero = ver_bytes[:3] + (b"\x00" * 4093)
+            # 1b. walIndexRecover() populated aPgno + aHash while both WalIndexHdr copies are still zeroed.
+            framemap_zero_hdr = bytearray(shm_bytes)
+            framemap_zero_hdr[:96] = b"\x00" * 96
+            # 1c. walIndexRecover() with hdr1 isInit=0 (unfinalized) and hdr2 zeroed.
+            framemap_uninit_hdr = bytearray(shm_bytes)
+            framemap_uninit_hdr[12] = 0
+            framemap_uninit_hdr[48:96] = b"\x00" * 48
+            # 1d. Negative: tampered frame map (corrupt pgno in aPgno[0]) must fail closed!
+            tampered_framemap = bytearray(framemap_zero_hdr)
+            struct.pack_into("=I", tampered_framemap, 136, 999999)
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Native SQLite interruption states recover cleanly on BOTH quiescent and live paths.
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(ws, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    for label, shm_payload in (
+                        ("reattach-3b-version-prefix", trunc_3b),
+                        ("reattach-4k-version-prefix-zeros", trunc_4k_zero),
+                        ("framemap-zero-headers", bytes(framemap_zero_hdr)),
+                        ("framemap-uninit-hdr1", bytes(framemap_uninit_hdr)),
+                    ):
+                        with self.subTest(path=path_name, case=label):
+                            db = ws / f"nat-{path_name}-{label}.db"
+                            db.write_bytes(db_bytes)
+                            db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                            db.with_name(db.name + "-shm").write_bytes(shm_payload)
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            check = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(check.execute("SELECT COUNT(*) FROM items").fetchone()[0], 6)
+                            finally:
+                                check.close()
+
+                # Tampered frame map and arbitrary 3-byte file must fail closed untouched.
+                for label, bad_shm in (
+                    ("tampered-framemap", bytes(tampered_framemap)),
+                    ("arbitrary-3b-text", b"abc"),
+                ):
+                    with self.subTest(case=label):
+                        db = ws / f"bad-{label}.db"
+                        db.write_bytes(db_bytes)
+                        db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                        shm = db.with_name(db.name + "-shm")
+                        shm.write_bytes(bad_shm)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.ensure_store_delete_for_nfs(db)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(shm.read_bytes(), bad_shm)
+
+                # 2. Resumable cleanup across interruption before/after -shm unlink:
+                #    Because -shm is unlinked BEFORE PRAGMA journal_mode=DELETE, a simulated crash
+                #    on _switch_open_connection_to_delete_only leaves the DB in WAL mode without -shm,
+                #    and the next startup / on-demand open resumes cleanly to DELETE with zero data loss!
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(ws, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    with self.subTest(case=f"resumable-crash-after-unlink-{path_name}"):
+                        db = ws / f"resume-{path_name}.db"
+                        db.write_bytes(db_bytes)
+                        db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                        db.with_name(db.name + "-shm").write_bytes(trunc_3b)
+
+                        with mock.patch.object(
+                            self.helper,
+                            "_switch_open_connection_to_delete_only",
+                            side_effect=RuntimeError("simulated-stop-after-unlink"),
+                        ):
+                            with self.assertRaises(self.helper.RetainedWALError):
+                                convert_fn(db)
+                        # After the simulated stop: -shm is already gone while DB is still WAL (resumable!).
+                        self.assertFalse(db.with_name(db.name + "-shm").exists())
+                        self.assertEqual(db.read_bytes()[18], 2)
+
+                        # Next startup / on-demand open resumes cleanly to DELETE with all 6 rows intact.
+                        convert_fn(db)
+                        _assert_delete_on_disk(self, db)
+                        check = sqlite3.connect(str(db))
+                        try:
+                            self.assertEqual(check.execute("SELECT COUNT(*) FROM items").fetchone()[0], 6)
+                        finally:
+                            check.close()
+
+                # 3. check_only=True and early sidecar lstat failure use preservation-first advice.
+                with self.subTest(case="check-only-ambiguous-vs-genuine-wal"):
+                    del_db = ws / "chk-del-sibling.db"
+                    c = sqlite3.connect(str(del_db), isolation_level=None)
+                    try:
+                        c.execute("CREATE TABLE t (x INT)")
+                    finally:
+                        c.close()
+                    sib = del_db.with_name(del_db.name + "-shm")
+                    sc = sqlite3.connect(str(sib), isolation_level=None)
+                    try:
+                        sc.execute("CREATE TABLE s (v TEXT)")
+                        sc.execute("INSERT INTO s VALUES ('sibling-row')")
+                    finally:
+                        sc.close()
+                    before_sib = sib.read_bytes()
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.reconcile_databases(ws, [del_db], check_only=True)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(sib.read_bytes(), before_sib)
+
+                    # Genuine retained WAL DB with no ambiguous sidecar still reports WAL recovery advice.
+                    wal_only = ws / "chk-genuine-wal.db"
+                    _seed_wal_db(wal_only, "real-wal")
+                    with self.assertRaisesRegex(self.helper.RetainedWALError, "wal_checkpoint\\(TRUNCATE\\)"):
+                        self.helper.reconcile_databases(ws, [wal_only], check_only=True)
+
+                with self.subTest(case="early-sidecar-lstat-failure-uses-preservation-advice"):
+                    lstat_db = ws / "lstat-err.db"
+                    _seed_wal_db(lstat_db, "lstat")
+                    lstat_wal = Path(os.path.abspath(os.fspath(lstat_db.with_name(lstat_db.name + "-wal"))))
+                    real_lstat = os.lstat
+
+                    def fail_wal_lstat(p, *args, **kwargs):
+                        if Path(os.path.abspath(os.fspath(p))) == lstat_wal:
+                            raise PermissionError(13, "Permission denied")
+                        return real_lstat(p, *args, **kwargs)
+
+                    with mock.patch.object(self.helper.os, "lstat", side_effect=fail_wal_lstat):
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.ensure_store_delete_for_nfs(lstat_db)
+                    assert_ambiguous_guidance(ctx.exception)
+
+                # 4. Primary DB header read fails closed when unreadable/invalid alongside a nonempty -wal.
+                with self.subTest(case="unreadable-primary-header-with-nonempty-wal-fails-closed"):
+                    bad_prim = ws / "trunc-prim.db"
+                    bad_prim.write_bytes(b"SHORT")
+                    bad_prim_wal = bad_prim.with_name(bad_prim.name + "-wal")
+                    bad_prim_wal.write_bytes(wal_bytes)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(bad_prim)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(bad_prim.read_bytes(), b"SHORT")
+                    self.assertEqual(bad_prim_wal.read_bytes(), wal_bytes)
+
+                    if os.geteuid() != 0:
+                        unreadable = ws / "unreadable-prim.db"
+                        unreadable.write_bytes(db_bytes)
+                        unreadable_wal = unreadable.with_name(unreadable.name + "-wal")
+                        unreadable_wal.write_bytes(wal_bytes)
+                        unreadable.chmod(0o000)
+                        try:
+                            with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                                self.helper.ensure_store_delete_for_nfs(unreadable)
+                            assert_ambiguous_guidance(ctx.exception)
+                            self.assertEqual(unreadable_wal.read_bytes(), wal_bytes)
+                        finally:
+                            unreadable.chmod(0o644)
+
+                # 5. Isolated subprocess inspection preserves live POSIX EXCLUSIVE locks on the primary DB
+                #    even when primary is opened directly via raw sqlite3.connect() in the same process!
+                if sys.platform == "linux":
+                    with self.subTest(case="isolated-primary-header-read-preserves-primary-posix-lock"):
+                        locked_db = ws / "locked-primary.db"
+                        lc = sqlite3.connect(str(locked_db), isolation_level=None)
+                        try:
+                            lc.execute("PRAGMA journal_mode=DELETE")
+                            lc.execute("CREATE TABLE t (x TEXT)")
+                            lc.execute("INSERT INTO t VALUES ('initial')")
+                            lc.execute("BEGIN EXCLUSIVE")
+                            lc.execute("UPDATE t SET x = 'in-flight'")
+                            self.assertFalse(_other_process_can_exclusive_lock(locked_db))
+                            # Trigger pre-open inspection while primary holds BEGIN EXCLUSIVE (via a -journal on disk).
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(locked_db))
+                            # Primary's POSIX exclusive lock MUST still be intact!
+                            self.assertFalse(_other_process_can_exclusive_lock(locked_db))
+                            lc.execute("COMMIT")
+                        finally:
+                            lc.close()
+
+                # 6. Rollback -journal sibling DB preservation & plugin filename disjointness.
+                with self.subTest(case="rollback-journal-sibling-preserved-and-sidecar-names-rejected"):
+                    for bad_name in ("data.db-journal", "data.db-wal", "data.db-shm", "DATA.DB-JOURNAL"):
+                        with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                            self.helper.validate_plugin_db_filename(bad_name)
+                    self.assertEqual(self.helper.validate_plugin_db_filename("data.db"), "data.db")
+                    self.assertEqual(self.helper.validate_plugin_db_filename("my-journal-store.db"), "my-journal-store.db")
+
+                    j_prim = ws / "journal-prim.db"
+                    jc = sqlite3.connect(str(j_prim), isolation_level=None)
+                    try:
+                        jc.execute("CREATE TABLE a (x INT)")
+                    finally:
+                        jc.close()
+                    j_sib = j_prim.with_name(j_prim.name + "-journal")
+                    jsc = sqlite3.connect(str(j_sib), isolation_level=None)
+                    try:
+                        jsc.execute("CREATE TABLE keep (v TEXT)")
+                        jsc.execute("INSERT INTO keep VALUES ('do-not-overwrite-journal-sibling')")
+                    finally:
+                        jsc.close()
+                    j_sib_before = j_sib.read_bytes()
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(j_prim)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(j_sib.read_bytes(), j_sib_before)
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1482,6 +1722,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
             "compat_pkg": compat_pkg,
             "compat_mod": compat_mod,
             "profiles": load_patched("cetirun_patched_hermes_profiles", "hermes_cli/profiles.py", "patched_profiles.py"),
+            "sqlite_util": load_patched("cetirun_patched_sqlite_util", "hermes_cli/sqlite_util.py", "patched_sqlite_util.py"),
             "plugin_storage": load_patched("cetirun_patched_plugin_storage", "plugins/plugin_storage.py", "patched_plugin_storage.py"),
             "kanban_connect": load_patched("cetirun_patched_kanban_connect", "hermes_cli/kanban_db_connect.py", "patched_kanban_db_connect.py"),
             "state_wal": load_patched("cetirun_patched_hermes_state_wal", "hermes_state_wal.py", "patched_hermes_state_wal.py"),
@@ -1500,6 +1741,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
         return {
             "cetirun_compat": modules["compat_pkg"],
             "cetirun_compat.nfs_sqlite": modules["compat_mod"],
+            "hermes_cli.sqlite_util": modules["sqlite_util"],
             "hermes_state_wal": modules["state_wal"],
         }
 
@@ -2765,8 +3007,12 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
                     mock.patch.dict(os.environ, env):
                 self._reset_caches()
-                # Create two separate plugin databases in the same directory where the second
-                # happens to be named data.db-shm (an exact 32KiB+ SQLite DB with committed rows).
+                # 1. plugin_db() rejects reserved SQLite sidecar suffixes (-journal, -wal, -shm)
+                #    in both directions (before AND after opening data.db).
+                for bad_name in ("data.db-journal", "data.db-wal", "data.db-shm"):
+                    with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                        plugin_storage_mod.plugin_db("multi-store", bad_name)
+
                 primary = plugin_storage_mod.plugin_db("multi-store", "data.db")
                 try:
                     primary.execute("CREATE TABLE primary_t (v TEXT)")
@@ -2775,33 +3021,50 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 finally:
                     primary.close()
 
-                sibling = plugin_storage_mod.plugin_db("multi-store", "data.db-shm")
-                try:
-                    sibling.execute("CREATE TABLE sibling_t (id INTEGER PRIMARY KEY, payload TEXT)")
-                    for idx in range(70):
-                        sibling.execute("INSERT INTO sibling_t VALUES (?, ?)", (idx, f"committed-{idx}-" + ("z" * 400)))
-                    sibling.commit()
-                finally:
-                    sibling.close()
+                for bad_name in ("data.db-journal", "data.db-wal", "data.db-shm"):
+                    with self.assertRaisesRegex(ValueError, "reserved SQLite sidecar suffix"):
+                        plugin_storage_mod.plugin_db("multi-store", bad_name)
 
-                sibling_path = profile / "plugin-data/multi-store/data.db-shm"
-                self.assertGreaterEqual(sibling_path.stat().st_size, 32768)
+                # 2. If a pre-existing sibling SQLite DB sits on disk at data.db-shm or data.db-journal
+                #    (e.g., created externally before this guard), reopening data.db refuses fail-closed
+                #    and preserves the sibling database's committed rows intact.
+                for suffix in ("-shm", "-journal"):
+                    with self.subTest(suffix=suffix):
+                        store_name = f"preexisting{suffix}"
+                        p = plugin_storage_mod.plugin_db(store_name, "data.db")
+                        try:
+                            p.execute("CREATE TABLE primary_t (v TEXT)")
+                            p.execute("INSERT INTO primary_t VALUES ('p1')")
+                            p.commit()
+                        finally:
+                            p.close()
+                        sibling_path = profile / f"plugin-data/{store_name}/data.db{suffix}"
+                        sib = sqlite3.connect(str(sibling_path))
+                        try:
+                            sib.execute("CREATE TABLE sibling_t (id INTEGER PRIMARY KEY, payload TEXT)")
+                            for idx in range(70):
+                                sib.execute("INSERT INTO sibling_t VALUES (?, ?)", (idx, f"committed-{idx}-" + ("z" * 400)))
+                            sib.commit()
+                        finally:
+                            sib.close()
+                        self.assertGreaterEqual(sibling_path.stat().st_size, 32768)
 
-                # Reopening data.db must refuse fail-closed and preserve sibling data.db-shm intact.
-                with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
-                    plugin_storage_mod.plugin_db("multi-store", "data.db")
+                        with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                            plugin_storage_mod.plugin_db(store_name, "data.db")
 
-                self.assertTrue(sibling_path.exists())
-                check = sqlite3.connect(str(sibling_path))
-                try:
-                    self.assertEqual(check.execute("SELECT COUNT(*) FROM sibling_t").fetchone()[0], 70)
-                    self.assertTrue(
-                    check.execute("SELECT payload FROM sibling_t WHERE id = 0").fetchone()[0].startswith("committed-0-")
-                    )
-                finally:
-                    check.close()
+                        self.assertTrue(sibling_path.exists())
+                        check = sqlite3.connect(str(sibling_path))
+                        try:
+                            self.assertEqual(check.execute("SELECT COUNT(*) FROM sibling_t").fetchone()[0], 70)
+                            self.assertTrue(
+                                check.execute("SELECT payload FROM sibling_t WHERE id = 0").fetchone()[0].startswith("committed-0-")
+                            )
+                        finally:
+                            check.close()
 
     def test_plugin_db_preserves_live_sibling_transaction_locks_and_retained_wal_siblings(self):
+        import hermes_cli.sqlite_safe_read as safe_read
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fx = self._prepare_unreadable_managed_fixture(root)
@@ -2824,56 +3087,68 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     mock.patch.dict(os.environ, env):
                 self._reset_caches()
 
-                # 1. Open sibling plugin DB at data.db-shm (32 KiB+) with an active EXCLUSIVE
+                # 0. open_db() used by plugin_db() registers in sqlite_safe_read while open and untracks on close.
+                with self.subTest(case="plugin-db-connect-tracked"):
+                    tracked_path = profile / "plugin-data/tracked-plugin/data.db"
+                    self.assertFalse(safe_read.has_live_connection(tracked_path))
+                    conn = plugin_storage_mod.plugin_db("tracked-plugin", "data.db")
+                    try:
+                        self.assertTrue(safe_read.has_live_connection(tracked_path))
+                    finally:
+                        conn.close()
+                    self.assertFalse(safe_read.has_live_connection(tracked_path))
+
+                # 1. Pre-existing open sibling DB at data.db-shm / data.db-journal with an active EXCLUSIVE
                 #    transaction: reopening data.db must refuse without releasing its POSIX lock.
-                with self.subTest(case="open-sibling-shm-lock-preserved"):
-                    primary = plugin_storage_mod.plugin_db("locked-store", "data.db")
-                    try:
-                        primary.execute("CREATE TABLE p (v TEXT)")
-                        primary.commit()
-                    finally:
-                        primary.close()
+                for suffix in ("-shm", "-journal"):
+                    with self.subTest(case=f"open-sibling{suffix}-lock-preserved"):
+                        store_name = f"locked-store{suffix}"
+                        primary = plugin_storage_mod.plugin_db(store_name, "data.db")
+                        try:
+                            primary.execute("CREATE TABLE p (v TEXT)")
+                            primary.commit()
+                        finally:
+                            primary.close()
 
-                    sibling_path = profile / "plugin-data/locked-store/data.db-shm"
-                    sibling = plugin_storage_mod.plugin_db("locked-store", "data.db-shm")
-                    try:
-                        sibling.isolation_level = None
-                        sibling.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, body TEXT)")
-                        idx = 0
-                        while sibling_path.stat().st_size < 32768 or sibling_path.stat().st_size % 32768 != 0:
-                            sibling.execute("INSERT INTO s VALUES (?, ?)", (idx, f"row-{idx}-" + ("m" * 450)))
-                            idx += 1
-                        sibling.execute("BEGIN EXCLUSIVE")
-                        sibling.execute("INSERT INTO s VALUES (99999, 'active-exclusive-row')")
-                        if sys.platform == "linux":
-                            self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
-                        with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
-                            plugin_storage_mod.plugin_db("locked-store", "data.db")
-                        if sys.platform == "linux":
-                            self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
-                        sibling.execute("COMMIT")
-                    finally:
-                        sibling.close()
+                        sibling_path = profile / f"plugin-data/{store_name}/data.db{suffix}"
+                        sibling = sqlite3.connect(str(sibling_path), isolation_level=None)
+                        try:
+                            sibling.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, body TEXT)")
+                            idx = 0
+                            while sibling_path.stat().st_size < 32768 or sibling_path.stat().st_size % 32768 != 0:
+                                sibling.execute("INSERT INTO s VALUES (?, ?)", (idx, f"row-{idx}-" + ("m" * 450)))
+                                idx += 1
+                            sibling.execute("BEGIN EXCLUSIVE")
+                            sibling.execute("INSERT INTO s VALUES (99999, 'active-exclusive-row')")
+                            if sys.platform == "linux":
+                                self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
+                            with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                                plugin_storage_mod.plugin_db(store_name, "data.db")
+                            if sys.platform == "linux":
+                                self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
+                            sibling.execute("COMMIT")
+                        finally:
+                            sibling.close()
 
-                    check = sqlite3.connect(str(sibling_path))
-                    try:
-                        self.assertEqual(
-                            check.execute("SELECT body FROM s WHERE id = 99999").fetchone(),
-                            ("active-exclusive-row",),
-                        )
-                    finally:
-                        check.close()
+                        check = sqlite3.connect(str(sibling_path))
+                        try:
+                            self.assertEqual(
+                                check.execute("SELECT body FROM s WHERE id = 99999").fetchone(),
+                                ("active-exclusive-row",),
+                            )
+                        finally:
+                            check.close()
 
-                # 2. Retained WAL primary plugin DB + closed sibling SQLite DBs at -shm and -wal:
-                #    plugin_db("wal-store", "data.db") refuses BEFORE SQLite modifies or deletes either.
-                for suffix in ("-shm", "-wal"):
+                # 2. Retained WAL primary plugin DB + closed pre-existing sibling SQLite DBs at -shm, -wal, -journal:
+                #    plugin_db(store_name, "data.db") refuses BEFORE SQLite modifies or deletes any of them.
+                for suffix in ("-shm", "-wal", "-journal"):
                     with self.subTest(case=f"retained-wal-sibling{suffix}"):
                         store_name = f"wal-store{suffix}"
                         store_dir = profile / "plugin-data" / store_name
                         primary_path = store_dir / "data.db"
                         _seed_wal_db(primary_path, "retained-wal-primary")
                         sibling_path = store_dir / f"data.db{suffix}"
-                        sib = plugin_storage_mod.plugin_db(store_name, f"data.db{suffix}")
+                        sib = sqlite3.connect(str(sibling_path))
                         try:
                             sib.execute("CREATE TABLE keep (id INTEGER PRIMARY KEY, body TEXT)")
                             for idx in range(70):
@@ -3120,6 +3395,46 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
                     self.assertNotIn("journal_mode=DELETE", msg)
                     self.assertEqual(sib_path.read_bytes(), before_sib)
+
+                # 4. Native plugin_db recovers SQLite reattachment 3-byte iVersion prefix AND populated
+                #    frame-map with zeroed WalIndexHdr from an intact crashed WAL.
+                for label, mutate_shm in (
+                    ("reattach-3b-version-prefix", lambda raw: struct.pack("=I", 3007000)[:3]),
+                    ("framemap-zero-headers", lambda raw: (b"\x00" * 96) + raw[96:]),
+                ):
+                    with self.subTest(store=f"plugin-native-{label}"):
+                        src_dir = root / f"plug-nat-{label}"
+                        src_dir.mkdir()
+                        src_db = src_dir / "data.db"
+                        w = sqlite3.connect(str(src_db), isolation_level=None)
+                        try:
+                            w.execute("PRAGMA journal_mode=WAL")
+                            w.execute("PRAGMA wal_autocheckpoint=0")
+                            w.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+                            w.execute("INSERT INTO kv VALUES ('k-nat', ?)", (label,))
+                            pdir = profile / f"plugin-data/native-{label}"
+                            pdir.mkdir(parents=True, exist_ok=True)
+                            (pdir / "data.db").write_bytes(src_db.read_bytes())
+                            (pdir / "data.db-wal").write_bytes((src_dir / "data.db-wal").read_bytes())
+                            (pdir / "data.db-shm").write_bytes(mutate_shm((src_dir / "data.db-shm").read_bytes()))
+                        finally:
+                            w.close()
+
+                        env = {
+                            "HOME": str(fx["home"]),
+                            "HERMES_HOME": str(profile),
+                            "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                            "CETIRUN_HERMES_NFS_HOME": "true",
+                        }
+                        with mock.patch.dict(os.environ, env):
+                            self._reset_caches()
+                            pdb = plugin_storage_mod.plugin_db(f"native-{label}", "data.db")
+                            try:
+                                self.assertEqual(pdb.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                                self.assertEqual(pdb.execute("SELECT k, v FROM kv").fetchall(), [("k-nat", label)])
+                            finally:
+                                pdb.close()
+                        _assert_delete_on_disk(self, profile / f"plugin-data/native-{label}/data.db")
 
 
 if __name__ == "__main__":
