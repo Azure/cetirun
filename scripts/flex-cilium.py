@@ -20,6 +20,7 @@ never mutates default Azure CLI subscriptions or kubeconfig contexts, and never 
 
 import argparse
 import copy
+from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import ipaddress
@@ -226,49 +227,190 @@ def _validate_nfs_delete_options_override(params):
     return ""
 
 
-def _extract_route_cidr_list_from_status_obj(status_obj):
-    """Extract (has_route_field, cidr_strings) from a gateway status dict when advertisement fields exist."""
+# Unbounded-Net gatewayNodeHeartbeatInterval is 10s and staleAfter is 4 * 10s = 40s
+# (cmd/net/unbounded-net-node/main.go & site_watch_reconcile.go).
+GATEWAY_NODE_ROUTE_STALE_SECONDS = 40
+
+
+def _parse_rfc3339_utc(raw_ts):
+    """Parse a non-zero RFC3339 / ISO-8601 timestamp into a timezone-aware UTC datetime, or None."""
+    if not isinstance(raw_ts, str):
+        return None
+    s = raw_ts.strip()
+    if not s or s.startswith("0001-01-01"):
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.year <= 1:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_gateway_status_advertisement_record(status_obj, *, meta_obj=None):
+    """Extract structured route advertisement record from GatewayPoolNode.status or GatewayPool.status.nodes[].
+
+    In Unbounded v0.27.0 and v0.30.0, GatewayPoolNode.status publishes:
+      - lastUpdated: RFC3339 heartbeat timestamp (stale after 40s)
+      - routes: map[string]GatewayNodeRoute keyed by CIDR prefix, containing RoutedCidr, NodeCidr, and PodCidr entries
+    Returns None when no advertisement fields exist on status_obj (configuration-only companion).
+    """
     if not isinstance(status_obj, dict):
-        return False, []
-    adv_keys = ("advertisedCidrs", "advertisedCIDRs", "routedCidrs", "routedCIDRs", "advertisedRoutes", "routes")
-    found_key = False
-    cidrs = []
-    for ak in adv_keys:
+        return None
+    map_or_list_keys = ("routes", "advertisedRoutes", "advertisedCidrs", "advertisedCIDRs", "routedCidrs", "routedCIDRs")
+    has_route_key = any(k in status_obj for k in map_or_list_keys)
+    has_heartbeat = "lastUpdated" in status_obj and status_obj.get("lastUpdated") is not None
+    if not has_route_key and not has_heartbeat:
+        return None
+
+    gen_stale = False
+    if isinstance(meta_obj, dict) and type(meta_obj.get("generation")) is int and type(status_obj.get("observedGeneration")) is int:
+        if status_obj["observedGeneration"] < meta_obj["generation"]:
+            gen_stale = True
+
+    malformed = False
+    routes_out = []
+    requires_heartbeat = ("routes" in status_obj or "advertisedRoutes" in status_obj or has_heartbeat)
+
+    for ak in map_or_list_keys:
         if ak not in status_obj:
             continue
-        raw_list = status_obj.get(ak)
-        if raw_list is None:
+        raw_val = status_obj.get(ak)
+        if raw_val is None:
             continue
-        found_key = True
-        if not isinstance(raw_list, list):
-            cidrs.append("<invalid>")
-            continue
-        for item in raw_list:
-            if isinstance(item, str):
-                cidrs.append(item.strip())
-            elif isinstance(item, dict):
-                if item.get("active") is False or item.get("advertised") is False or item.get("ready") is False:
+        if isinstance(raw_val, dict):
+            # Canonical Unbounded GatewayPoolNode.status.routes map keyed by CIDR
+            for cidr_k, route_v in raw_val.items():
+                if route_v is None:
+                    # MergePatch deletion tombstone
                     continue
-                c_val = item.get("cidr") or item.get("prefix") or item.get("destination") or ""
-                cidrs.append(c_val.strip() if isinstance(c_val, str) and c_val.strip() else "<invalid>")
-            else:
-                cidrs.append("<invalid>")
-    return found_key, list(dict.fromkeys(cidrs))
+                if not isinstance(cidr_k, str) or not cidr_k.strip() or not isinstance(route_v, dict):
+                    malformed = True
+                    continue
+                r_type = str(route_v.get("type") or "").strip()
+                if r_type and r_type.lower() != "routedcidr":
+                    # Ignore NodeCidr and PodCidr entries; only RoutedCidr advertises GatewayPool.spec.routedCidrs
+                    continue
+                flags_ok = (
+                    route_v.get("usable") is not False
+                    and route_v.get("ready") is not False
+                    and route_v.get("active") is not False
+                    and route_v.get("healthy") is not False
+                    and route_v.get("stale") is not True
+                )
+                has_paths_key = "paths" in route_v and route_v.get("paths") is not None
+                clean_paths = None
+                if has_paths_key:
+                    raw_paths = route_v.get("paths")
+                    if not isinstance(raw_paths, list):
+                        malformed = True
+                        continue
+                    clean_paths = []
+                    for p_seq in raw_paths:
+                        if not isinstance(p_seq, list):
+                            malformed = True
+                            break
+                        hops = []
+                        bad_hop = False
+                        for hop in p_seq:
+                            if not isinstance(hop, dict):
+                                bad_hop = True
+                                break
+                            hops.append({
+                                "type": str(hop.get("type") or "").strip(),
+                                "name": str(hop.get("name") or "").strip(),
+                            })
+                        if bad_hop:
+                            malformed = True
+                            break
+                        clean_paths.append(hops)
+                routes_out.append({
+                    "cidr": cidr_k.strip(),
+                    "usableFlagsOk": flags_ok,
+                    **({"paths": clean_paths} if clean_paths is not None else {}),
+                })
+        elif isinstance(raw_val, list):
+            for item in raw_val:
+                if isinstance(item, str) and item.strip():
+                    routes_out.append({"cidr": item.strip(), "usableFlagsOk": True})
+                elif isinstance(item, dict):
+                    r_type = str(item.get("type") or "").strip()
+                    if r_type and r_type.lower() != "routedcidr":
+                        continue
+                    c_val = item.get("cidr") or item.get("prefix") or item.get("destination") or ""
+                    if not isinstance(c_val, str) or not c_val.strip():
+                        malformed = True
+                        continue
+                    flags_ok = (
+                        item.get("usable") is not False
+                        and item.get("ready") is not False
+                        and item.get("active") is not False
+                        and item.get("advertised") is not False
+                        and item.get("healthy") is not False
+                        and item.get("stale") is not True
+                    )
+                    routes_out.append({"cidr": c_val.strip(), "usableFlagsOk": flags_ok})
+                else:
+                    malformed = True
+        else:
+            malformed = True
+
+    return {
+        "lastUpdated": status_obj.get("lastUpdated") if isinstance(status_obj.get("lastUpdated"), str) else None,
+        "requiresHeartbeat": requires_heartbeat,
+        "generationStale": gen_stale,
+        "malformed": malformed,
+        "routes": routes_out,
+    }
+
+
+def _route_usable_for_controller(route_rec, *, controller_sites=(), controller_ext_gws=()):
+    """Check route usability matching Unbounded FilterGatewayAdvertisedRoutes loop/path rules."""
+    if not isinstance(route_rec, dict) or route_rec.get("usableFlagsOk") is not True:
+        return False
+    if "paths" not in route_rec:
+        return True
+    paths = route_rec.get("paths")
+    if not isinstance(paths, list) or len(paths) == 0:
+        return False
+    ctrl_site_set = {str(s) for s in (controller_sites or ()) if s}
+    ctrl_ext_set = {str(g) for g in (controller_ext_gws or ()) if g}
+    for path in paths:
+        if not isinstance(path, list) or len(path) == 0:
+            continue
+        if any(not h.get("type") or not h.get("name") for h in path if isinstance(h, dict)):
+            continue
+        # Reject paths that loop through the controller's own Site
+        if ctrl_site_set and any(h.get("type") == "Site" and h.get("name") in ctrl_site_set for h in path):
+            continue
+        # Reject paths where a controller External GatewayPool appears as an intermediate hop
+        if ctrl_ext_set and any(h.get("type") == "GatewayPool" and h.get("name") in ctrl_ext_set for h in path[:-1]):
+            continue
+        # Reject self-cycles within the hop sequence
+        hop_pairs = [(h.get("type"), h.get("name")) for h in path]
+        if len(hop_pairs) != len(set(hop_pairs)):
+            continue
+        return True
+    return False
 
 
 def _extract_gateway_member_advertisements(gp_item, gpn_doc, gp_name):
-    """Extract per-member advertised route lists from GatewayPool.status.nodes and GatewayPoolNode.status."""
+    """Extract per-member route advertisement records from GatewayPool.status.nodes and GatewayPoolNode.status."""
     by_node = {}
     if isinstance(gp_item, dict) and isinstance(gp_item.get("status"), dict):
+        gp_meta = gp_item.get("metadata") if isinstance(gp_item.get("metadata"), dict) else None
         for entry in (gp_item["status"].get("nodes") or []):
             if not isinstance(entry, dict) or entry.get("ready") is False or entry.get("healthy") is False:
                 continue
             n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
             if not (isinstance(n_id, str) and n_id.strip()):
                 continue
-            has_adv, c_list = _extract_route_cidr_list_from_status_obj(entry)
-            if has_adv:
-                by_node[n_id.strip()] = c_list
+            rec = _extract_gateway_status_advertisement_record(entry, meta_obj=gp_meta)
+            if rec is not None:
+                by_node[n_id.strip()] = rec
 
     if isinstance(gpn_doc, dict) and gp_name:
         for item in gpn_doc.get("items", []):
@@ -305,14 +447,9 @@ def _extract_gateway_member_advertisements(gp_item, gpn_doc, gp_name):
             )
             if not (isinstance(node_name, str) and node_name.strip()):
                 continue
-            has_adv, c_list = _extract_route_cidr_list_from_status_obj(status)
-            if has_adv:
-                n_clean = node_name.strip()
-                if n_clean in by_node:
-                    # Intersect when both status surfaces report advertisements so stale status on either fails closed
-                    by_node[n_clean] = [c for c in by_node[n_clean] if c in set(c_list)]
-                else:
-                    by_node[n_clean] = c_list
+            rec = _extract_gateway_status_advertisement_record(status, meta_obj=meta)
+            if rec is not None:
+                by_node[node_name.strip()] = rec
     return by_node
 
 
@@ -2861,6 +2998,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         },
         "unbounded": {
             "installed": bool(unbounded_components or sites_summary or gw_pools_summary),
+            "observedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "version": unbounded_ver,
             "controllerReady": unbounded_ctrl_ready,
             "nodeDaemonSetReady": unbounded_node_ds_ready,
@@ -4707,17 +4845,58 @@ def check_unbounded_nfs_routing_and_storage(
         serving_ready = gp_serving_ready_names.get(gp_name, [])
         adv_map = gp.get("advertisedRoutedCidrsByNode") if isinstance(gp.get("advertisedRoutedCidrsByNode"), dict) else {}
         adv_observed = bool(adv_map) and any(m_nm in adv_map for m_nm in serving_ready)
+        ref_now = _parse_rfc3339_utc(unbounded.get("observedAt")) or datetime.now(timezone.utc)
         active_adv_nets = []
+        fresh_members = []
+        stale_members = []
         if adv_observed:
             for m_nm in serving_ready:
                 if m_nm not in adv_map:
                     continue
-                for raw_adv in (adv_map.get(m_nm) or []):
+                m_rec = adv_map.get(m_nm)
+                if isinstance(m_rec, list):
+                    if any(not isinstance(c, str) for c in m_rec):
+                        issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+                        continue
+                    m_rec = {
+                        "requiresHeartbeat": False,
+                        "generationStale": False,
+                        "malformed": False,
+                        "routes": [{"cidr": c.strip(), "usableFlagsOk": True} for c in m_rec],
+                    }
+                elif not isinstance(m_rec, dict):
+                    issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+                    continue
+                if m_rec.get("malformed") is True:
+                    issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+                    continue
+                if m_rec.get("generationStale") is True:
+                    stale_members.append(m_nm)
+                    continue
+                if m_rec.get("requiresHeartbeat") is True:
+                    dt_lu = _parse_rfc3339_utc(m_rec.get("lastUpdated"))
+                    age_s = (ref_now - dt_lu).total_seconds() if dt_lu is not None else None
+                    if dt_lu is None or age_s is None or age_s > GATEWAY_NODE_ROUTE_STALE_SECONDS or age_s < -5.0:
+                        stale_members.append(m_nm)
+                        continue
+                fresh_members.append(m_nm)
+                for rt_rec in (m_rec.get("routes") or []):
+                    raw_adv = rt_rec.get("cidr", "") if isinstance(rt_rec, dict) else ""
                     a_net = parse_ipv4_cidr(raw_adv)
                     if a_net is None:
                         issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}:{raw_adv}")
-                    elif a_net not in active_adv_nets:
-                        active_adv_nets.append(a_net)
+                        continue
+                    if _route_usable_for_controller(
+                        rt_rec,
+                        controller_sites=controller_sites,
+                        controller_ext_gws=controller_ext_gws,
+                    ):
+                        if a_net not in active_adv_nets:
+                            active_adv_nets.append(a_net)
+            if not fresh_members and stale_members:
+                issues.append(
+                    f"internal-gateway-route-advertisement-stale:{gp_name}:{','.join(sorted(stale_members))}"
+                )
 
         for s_name in assigned_sites:
             s_obj = sites_by_name.get(s_name)
@@ -11363,6 +11542,7 @@ def evaluate_verify_governance(
                     live_sp_records = _extract_site_peering_records(live_site_peerings_doc)
                     live_unb_summary = {
                         "installed": True,
+                        "observedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "sites": live_sites_summary,
                         "gatewayPools": live_gws_summary,
                         "siteGatewayPoolAssignments": [

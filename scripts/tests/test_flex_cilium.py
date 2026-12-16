@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -3291,18 +3292,37 @@ def _make_healthy_live_runner(
                 if get_resource == "sitepeerings.net.unbounded-cloud.io":
                     return completed(json.dumps({"items": copy.deepcopy(site_peerings_items or [])}))
                 if get_resource == "gatewaypoolnodes.net.unbounded-cloud.io":
+                    now_rfc3339 = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    eff_flex_routed = (
+                        list(flex_gw_routed_cidrs_override)
+                        if flex_gw_routed_cidrs_override is not None
+                        else ["10.82.1.6/32"]
+                    )
+                    flex_gw_path = [[{"type": "Site", "name": "flex-site-a"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}]]
                     default_gpn_items = [
                         {
                             "metadata": {"name": "extgw1-aks-extgw1-0"},
-                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"},
+                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0", "site": "cluster"},
                         },
                         {
                             "metadata": {"name": "extgw1-aks-extgw1-1"},
-                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"},
+                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1", "site": "cluster"},
                         },
                         {
                             "metadata": {"name": "flex-gw-site-a-flex-gw-a-01"},
-                            "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                            "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01", "site": "flex-site-a"},
+                            "status": {
+                                "forwardingMTU": 1420,
+                                "lastUpdated": now_rfc3339,
+                                "routes": {
+                                    "10.82.1.0/24": {"type": "NodeCidr", "paths": copy.deepcopy(flex_gw_path)},
+                                    "10.83.128.0/18": {"type": "PodCidr", "paths": copy.deepcopy(flex_gw_path)},
+                                    **{
+                                        c: {"type": "RoutedCidr", "paths": copy.deepcopy(flex_gw_path)}
+                                        for c in eff_flex_routed
+                                    },
+                                },
+                            },
                         },
                     ]
                     return completed(json.dumps({
@@ -11825,49 +11845,112 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
         self.assertEqual(status_cfg["csiCoverage"]["configuredRoutedCIDRs"], ["10.82.1.6/32"])
         self.assertFalse(status_cfg["csiCoverage"]["routeAdvertisementVerified"])
 
-        # 2. When serving member GatewayPoolNode.status reports empty or stale advertisedCidrs, preflight, status,
-        #    and Stage 2 verify-governance all fail closed; matching export advertisement marks routeAdvertisementVerified=True.
-        for bad_adv in ([], ["10.82.1.5/32"]):
-            runner_stale_adv, _, _ = _make_healthy_live_runner(
-                gateway_pool_nodes_items=[
-                    {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
-                    {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
-                    {
-                        "metadata": {"name": "flex-gw-a-01"},
-                        "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
-                        "status": {"ready": True, "advertisedCidrs": bad_adv},
-                    },
-                ]
-            )
-            snap_stale = flex.collect_live_snapshot(
-                valid_target(), runner_stale_adv, measurements=_synthetic_live_measurements()
-            )
-            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_stale)["status"], "failed")
-            self.assertEqual(flex.evaluate_status(valid_target(), snap_stale)["status"], "drifted")
-            gov_stale = flex.evaluate_verify_governance(
-                valid_target(),
-                runtime_class="flex-site-a",
-                runtime_handler="runc",
-                storage_class="flex-nfs-site-a",
-                probe_image=EXAMPLE_PROBE_IMAGE,
-                kata_pool_present=False,
-                runner=runner_stale_adv,
-                poll_interval=0.0,
-            )
-            self.assertEqual(gov_stale["status"], "failed")
-            self.assertEqual(runner_stale_adv._test_allocations, [])
+        # 2. Canonical Unbounded GatewayPoolNode.status.routes is a map keyed by CIDR (with lastUpdated heartbeat):
+        #    fresh + usable RoutedCidr route marks routeAdvertisementVerified=True, whereas missing/stale heartbeat,
+        #    empty routes, NodeCidr-only without RoutedCidr, or looping paths all fail closed; companion without
+        #    status reports configuration only.
+        fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        good_paths = [[{"type": "Site", "name": "flex-site-a"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}]]
 
-        runner_good_adv, _, _ = _make_healthy_live_runner(
+        runner_cfg_only, _, _ = _make_healthy_live_runner(
             gateway_pool_nodes_items=[
                 {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
                 {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
-                {
-                    "metadata": {"name": "flex-gw-a-01"},
-                    "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
-                    "status": {"ready": True, "advertisedCidrs": ["10.82.1.6/32"]},
-                },
+                {"metadata": {"name": "flex-gw-a-01"}, "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"}},
             ]
         )
+        snap_cfg_only = flex.collect_live_snapshot(
+            valid_target(), runner_cfg_only, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_cfg_only)["status"], "passed")
+        st_cfg_only = flex.evaluate_status(valid_target(), snap_cfg_only)
+        self.assertEqual(st_cfg_only["status"], "healthy")
+        self.assertFalse(st_cfg_only["csiCoverage"]["routeAdvertisementVerified"])
+        self.assertEqual(st_cfg_only["csiCoverage"]["configuredRoutedCIDRs"], ["10.82.1.6/32"])
+        self.assertEqual(st_cfg_only["csiCoverage"]["advertisedRoutedCIDRs"], [])
+
+        for bad_case_name, bad_status in (
+            ("empty-routes-map", {"lastUpdated": fresh_ts, "routes": {}}),
+            (
+                "nodecidr-only-stale-routedcidr",
+                {
+                    "lastUpdated": fresh_ts,
+                    "routes": {
+                        "10.82.1.0/24": {"type": "NodeCidr", "paths": good_paths},
+                        "10.82.1.5/32": {"type": "RoutedCidr", "paths": good_paths},
+                    },
+                },
+            ),
+            (
+                "stale-heartbeat-over-40s",
+                {
+                    "lastUpdated": stale_ts,
+                    "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": good_paths}},
+                },
+            ),
+            (
+                "missing-heartbeat",
+                {
+                    "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": good_paths}},
+                },
+            ),
+            (
+                "looping-controller-site-path",
+                {
+                    "lastUpdated": fresh_ts,
+                    "routes": {
+                        "10.82.1.6/32": {
+                            "type": "RoutedCidr",
+                            "paths": [[{"type": "Site", "name": "cluster"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}]],
+                        },
+                    },
+                },
+            ),
+            (
+                "looping-intermediate-extgw-path",
+                {
+                    "lastUpdated": fresh_ts,
+                    "routes": {
+                        "10.82.1.6/32": {
+                            "type": "RoutedCidr",
+                            "paths": [[{"type": "GatewayPool", "name": "extgw1"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}]],
+                        },
+                    },
+                },
+            ),
+        ):
+            with self.subTest(bad_route_adv=bad_case_name):
+                runner_stale_adv, _, _ = _make_healthy_live_runner(
+                    gateway_pool_nodes_items=[
+                        {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
+                        {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
+                        {
+                            "metadata": {"name": "flex-gw-a-01"},
+                            "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                            "status": bad_status,
+                        },
+                    ]
+                )
+                snap_stale = flex.collect_live_snapshot(
+                    valid_target(), runner_stale_adv, measurements=_synthetic_live_measurements()
+                )
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_stale)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_stale)["status"], "drifted")
+                gov_stale = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_stale_adv,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_stale["status"], "failed")
+                self.assertEqual(runner_stale_adv._test_allocations, [])
+
+        runner_good_adv, _, _ = _make_healthy_live_runner()
         snap_good_adv = flex.collect_live_snapshot(
             valid_target(), runner_good_adv, measurements=_synthetic_live_measurements()
         )
