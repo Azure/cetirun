@@ -3734,6 +3734,99 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(call["extra_body"], {"reasoning": {"effort": "high", "summary": "detailed"}})
         self.assertEqual(call["reasoning_effort"], "low")
 
+    def test_the_guard_judges_the_effort_before_it_decides_what_the_calls_own_reasoning_would_lose(self):
+        # Fourth review of #807: gpt-5.1 that declares low and high, with drop_params, additional_drop_params
+        # [reasoning], and a default of none in extra_body.reasoning_effort. LiteLLM's resolution drops none with
+        # drop_params, the guard asked it what the provider should get of the default before its own judgment, which
+        # sends low for none to such a deployment, and an input-only call lost the default. The guard now judges the
+        # effort first, past a drop of reasoning or of reasoning.effort, and the call's own effort too; a default of
+        # default stays no effort.
+        self.with_litellms_rules()
+        gpt51 = self.model_deployment("gpt-5.1", "openai/gpt-5.1")
+        gpt51["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        for drops in (["reasoning"], ["reasoning.effort"]):
+            gpt51["litellm_params"].update(drop_params=True, additional_drop_params=drops,
+                                           extra_body={"reasoning_effort": "none"})
+            with self.subTest(drops=drops):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), gpt51)
+                self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low"}})
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("moved extra_body.reasoning_effort none, under the request's own fields, into a new "
+                              "extra_body.reasoning {'effort': 'low'} of a request the router auto sent to gpt-5.1, "
+                              "as the Responses API refuses a reasoning_effort of its own, and the request's own "
+                              "reasoning would lose them to the call's additional_drop_params.", logs.output[0])
+        gpt51["litellm_params"].update(additional_drop_params=["reasoning"], extra_body={"reasoning_effort": "default"})
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), gpt51)
+        self.assertEqual((call["reasoning"], call["extra_body"]), ({"effort": "default"}, {}))
+        self.assertEqual(len(logs.output), 1)
+        # The call's own none goes as low beside the default's summary, past a drop of reasoning.summary.
+        gpt51["litellm_params"].update(additional_drop_params=["reasoning.summary"],
+                                       extra_body={"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+        with self.assertLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "none"}),
+                                  gpt51)
+        self.assertEqual(call["extra_body"], {"reasoning": {"effort": "low", "summary": "detailed"}})
+        # Without drops, the call's own reasoning brings the low that the guard sends for none: no new object.
+        gpt51["litellm_params"].pop("additional_drop_params")
+        gpt51["litellm_params"]["extra_body"] = {"reasoning_effort": "none"}
+        for own in (None, {"effort": "none"}):
+            with self.subTest(own=own):
+                request = self.routed(bucket="litellm_metadata", input="hi", **({"reasoning": own} if own else {}))
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(request, gpt51)
+                self.assertEqual((call["reasoning"], call["extra_body"]), ({"effort": "low"}, {}))
+                self.assertIn("sent reasoning.effort none as low in a request", logs.output[-1])
+
+    def test_a_reasoning_object_of_extra_body_keeps_the_calls_own_effort_out_where_it_goes_and_where_it_stays(self):
+        # Fourth review of #807: azure/gpt-4.1-mini, which the price table says does not reason, for a model that
+        # reasons and declares low and high, with extra_body.reasoning {summary: auto}. The guard removed that object,
+        # whose effort, as it has none, the declaration does not take, and the call's own high, which the object
+        # replaces on the wire, reached the model in place of its default. Declared levels now keep such an object, and
+        # where the object goes, the call's own reasoning goes with it, also where the guard's rule for the call's own
+        # reasoning keeps it.
+        self.with_litellms_rules()
+        mini = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
+        mini["model_info"]["reasoning_effort_levels"] = ["low", "high"]
+        mini["litellm_params"]["extra_body"] = {"reasoning": {"summary": "auto"}}
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  mini)
+        self.assertEqual((call["reasoning"], call["extra_body"]),
+                         ({"effort": "high"}, {"reasoning": {"summary": "auto"}}))
+        # Without the object, the call's declared effort passes.
+        mini["litellm_params"].pop("extra_body")
+        with self.assertNoLogs(LOGGER, "WARNING"):
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  mini)
+        self.assertEqual(call["reasoning"], {"effort": "high"})
+        # Without the declaration, the model does not reason, and both go.
+        plain = self.model_deployment("gpt-4.1-mini", "azure/gpt-4.1-mini")
+        plain["litellm_params"]["extra_body"] = {"reasoning": {"summary": "auto"}}
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            call = self.responses(self.routed(bucket="litellm_metadata", input="hi", reasoning={"effort": "high"}),
+                                  plain)
+        self.assertEqual(call["extra_body"], {})
+        self.assertNotIn("reasoning", call)
+        self.assertIn("removed reasoning, extra_body.reasoning from a request", logs.output[-1])
+        # gpt-4o under a name with a path: the call's own summary passes the rule for the call's own reasoning past a
+        # drop of reasoning.effort, and goes with the object, which the model refuses.
+        team = self.model_deployment("team", "openai/team/gpt-4o")
+        team["litellm_params"].update(extra_body={"reasoning": {"summary": "auto"}},
+                                      additional_drop_params=["reasoning.effort"])
+        for own in ({"reasoning": {"summary": "auto"}}, {"reasoning_effort": {"summary": "auto"}}):
+            with self.subTest(own=own):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi", **own), team)
+                self.assertEqual(call["extra_body"], {})
+                self.assertNotIn("reasoning", call)
+                self.assertNotIn("reasoning_effort", call)
+                self.assertEqual(call["additional_drop_params"], ["reasoning.effort"])
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f"removed extra_body.reasoning, {next(iter(own))} from a request the router auto sent "
+                              "to team, which does not reason.", logs.output[0])
+
     def test_the_sampling_of_a_chat_completions_call_passes_litellms_check_and_the_provider(self):
         # Seventh review of #752: gpt-5.5, which takes none but defaults to another level, with a default of none in
         # extra_body.reasoning_effort, and temperature 0 at the top of a call. The guard kept the temperature by the
@@ -7670,7 +7763,10 @@ class GuardTest(unittest.TestCase):
         # with that summary, and the call's own reasoning, then, as the model does not reason; the default's summary
         # and a default of a summary alone, which go past the drops in a new object, and LiteLLM's automatic summary of
         # the call's level, which goes with the default there; a default of default, which goes into the call's own
-        # reasoning; then, for the Responses API
+        # reasoning; a default of none past a drop of reasoning and of reasoning.effort, which goes as low into a new
+        # object, and the call's own none, as low there beside the default's summary, and then in its own reasoning; the
+        # object with a summary alone that gpt-4o under a name with a path loses, with the call's own summary; then, for
+        # the Responses API
         # calls that LiteLLM makes through Chat Completions, kept off its Responses API, max that goes from the Chat
         # Completions call to a model of the GPT-6 series whose levels are not known, and low for none to a deployment
         # that declares low and high before its drop_params drop none. Nothing from the deployments that LiteLLM calls
@@ -7678,7 +7774,7 @@ class GuardTest(unittest.TestCase):
         # to Foundry's api_base, among them none for gpt-6-astra that model_alias_map renames to gpt-5.1 on Chat
         # Completions, and one with a default effort in extra_body, from the deployment with a default effort at the
         # top and another in extra_body, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 59)
+        self.assertEqual(len(logs.output), 64)
         self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
@@ -7774,10 +7870,23 @@ class GuardTest(unittest.TestCase):
                       "cetirun-exercise-responses-effort-auto-summary,", logs.output[55])
         self.assertIn("moved extra_body.reasoning_effort default into reasoning of a request for "
                       "cetirun-exercise-responses-effort-plain-default,", logs.output[56])
+        self.assertIn("moved extra_body.reasoning_effort none, under the request's own fields, into a new "
+                      "extra_body.reasoning {'effort': 'low'} of a request for "
+                      "cetirun-exercise-responses-effort-none-dropped, as the Responses API refuses a reasoning_effort "
+                      "of its own, and the request's own reasoning would lose them to the call's "
+                      "additional_drop_params.", logs.output[57])
+        self.assertIn("into a new extra_body.reasoning {'effort': 'low'} of a request for "
+                      "cetirun-exercise-responses-effort-none-effort,", logs.output[58])
+        self.assertIn("into a new extra_body.reasoning {'summary': 'detailed', 'effort': 'low'} of a request for "
+                      "cetirun-exercise-responses-effort-own-none,", logs.output[59])
+        self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-responses-effort-own-none",
+                      logs.output[60])
+        self.assertIn("removed extra_body.reasoning, reasoning from a request for "
+                      "cetirun-exercise-responses-overlay-shadowed, which does not reason.", logs.output[61])
         self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
-                      "take it", logs.output[57])
+                      "take it", logs.output[62])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
-                      logs.output[58])
+                      logs.output[63])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -7845,13 +7954,15 @@ class GuardTest(unittest.TestCase):
     def test_the_build_needs_the_reasoning_object_of_extra_body_judged_past_litellms_mapper(self):
         # Review of #807: a guard that left default in the reasoning object of extra_body for a deployment that declares
         # its levels sent default to the provider as a level, and one that judged only the call's own fields for a model
-        # that does not reason sent gpt-4o the effort that went into that object.
+        # that does not reason sent gpt-4o the effort that went into that object. Fourth review: one that did not judge
+        # the effort before it decided what the call's own reasoning would lose sent no effort for a default of none.
         self.install_router_modules(self.calling_router())
         self.with_litellms_rules()
         for name, broken in (("strip_overlaid_default", lambda request_kwargs, deployment: []),
                              ("strip_refused_overlay", lambda request_kwargs, deployment: []),
                              ("default_reasoning_lost",
-                              lambda request_kwargs, deployment, field, fields, default: None)):
+                              lambda request_kwargs, deployment, field, fields, default: None),
+                             ("judged_effort", lambda request_kwargs, deployment: request_kwargs)):
             original = getattr(self.module, name)
             setattr(self.module, name, broken)
             try:

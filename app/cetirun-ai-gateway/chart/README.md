@@ -503,8 +503,12 @@ the request's own fields as LiteLLM sends them, which win, and the default's
 other fields. A request's `default` that LiteLLM sends as no effort to a
 deployment that declares its levels wins too, and so does LiteLLM's automatic
 summary. A field of the request's own that `additional_drop_params` remove
-stays out. The guard then
-changes the effort in the same way. An effort of `default` in the `reasoning`
+stays out. The guard changes each effort in the same way as the request's own
+effort before it decides which fields the request's own reasoning would lose.
+For example, `gpt-5.1` that declares `low` and `high`, with `drop_params: true`
+and `additional_drop_params: [reasoning]`, gets `low` for a default of `none`,
+although LiteLLM drops `none` for such a deployment with `drop_params`. An
+effort of `default` in the `reasoning`
 object of `extra_body` goes for a deployment that declares its levels in
 `model_info.reasoning_effort_levels`. LiteLLM sends no effort for `default` to
 such a deployment, but it lays `extra_body` over the request after it resolved
@@ -2826,9 +2830,13 @@ these actions:
   WebSocket. It removes the object for a model that does not reason, unless the
   deployment's declared levels take its effort, the deployment declares no
   levels and sets `model_info.supports_reasoning: true`, or
-  `allowed_openai_params` allows `reasoning`. It judges the object without the
-  request's `additional_drop_params`, because LiteLLM applies them to the
-  request that it maps, not to `extra_body`. A Responses API
+  `allowed_openai_params` allows `reasoning`. Declared levels also keep an
+  object without an effort, such as one with only a `summary`. It judges the
+  object without the request's `additional_drop_params`, because LiteLLM
+  applies them to the request that it maps, not to `extra_body`. The object
+  replaces the request's own reasoning, so when the guard removes the object,
+  it removes the request's own `reasoning` and `reasoning_effort` too. A
+  Responses API
   request that LiteLLM sends through Chat Completions keeps an effort that the
   request allows. The AI Gateway logs a warning for each request that it
   changes. An Azure deployment of a reasoning model under a name of your own
