@@ -474,3 +474,173 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 		}
 	})
 }
+
+func TestKubernetesSourceSandboxTarget(t *testing.T) {
+	ctx := context.Background()
+	now := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	skillsOff := false
+	kataPlat := sandboxpolicy.Platform{
+		Adapter: sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "1.20.5", Available: true},
+		Topology: sandboxpolicy.Topology{
+			Revision: "topo-1", ManagedPeersComplete: true,
+			PodCIDRs: []string{"10.244.0.0/16"}, ServiceCIDRs: []string{"10.96.0.0/12"},
+			NodeCIDRs: []string{"192.168.0.0/16"}, ManagementCIDRs: []string{"10.1.0.0/16"},
+			MetadataCIDRs: []string{"169.254.169.254/32"}, DNSResolverIPs: []string{"10.96.0.10"},
+			DNS:     []sandboxpolicy.Peer{{Name: "dns", Namespace: "kube-system", UID: "dns-uid", IPs: []string{"10.96.0.10"}}},
+			Gateway: []sandboxpolicy.Destination{{Peer: sandboxpolicy.Peer{Name: "gw", Namespace: "platform", UID: "gw-uid", IPs: []string{"10.96.1.50"}}, Ports: []api.AgentPolicyPort{{Port: 8443, Protocol: corev1.ProtocolTCP}}}},
+			Ingress: []sandboxpolicy.Destination{{Peer: sandboxpolicy.Peer{Name: "in", Namespace: "platform", UID: "in-uid", IPs: []string{"10.96.1.60"}}, Ports: []api.AgentPolicyPort{{Port: 8080, Protocol: corev1.ProtocolTCP}}}},
+		},
+	}
+	makeDoc := func(kataAllowed []string) sandboxplatform.Configuration {
+		return sandboxplatform.Configuration{
+			Version: "v2",
+			Registrations: map[api.SandboxType]sandbox.Registration{
+				api.SandboxKata: {
+					Available:                 true,
+					AllowedHomeStorageClasses: kataAllowed,
+					Capabilities: sandbox.Capabilities{
+						Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: "test-kata", Revision: "kata-rev",
+						HostResourceLimits: true, ReadOnlyRootFilesystem: true,
+						HomeAccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+						IPFamilies:           []corev1.IPFamily{corev1.IPv4Protocol},
+						Protocols:            []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+						GuestExternalNetwork: true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+						AuthenticatedIngress: true, DisabledIngress: true,
+					},
+				},
+			},
+			Platforms: map[api.SandboxType]sandboxpolicy.Platform{api.SandboxKata: kataPlat},
+			Pools: map[string]sandboxplatform.PoolConfiguration{
+				"flex-site-a": {
+					Type: api.SandboxContainer,
+					Registration: sandbox.Registration{
+						Available: true,
+						Capabilities: sandbox.Capabilities{
+							Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: "flex-site-a", Revision: "flex-rev",
+							HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
+							ReadOnlyRootFilesystem: true,
+							HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+							IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
+							Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+							GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
+							AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
+						},
+					},
+					Platform:                  kataPlat,
+					AllowedHomeStorageClasses: []string{"nfs-site-a"},
+				},
+			},
+			RuntimeClasses: map[string]sandboxplatform.RuntimePrerequisite{
+				"test-kata":   {UID: "rc-kata-uid", Handler: "kata"},
+				"flex-site-a": {UID: "rc-flex-uid", Handler: "runc"},
+			},
+			StorageClasses: map[string]sandboxplatform.StoragePrerequisite{
+				"test-home":  {UID: "sc-home-uid", Provisioner: "disk.csi.azure.com"},
+				"nfs-site-a": {UID: "sc-nfs-a-uid", Provisioner: "nfs.csi.k8s.io"},
+				"nfs-site-b": {UID: "sc-nfs-b-uid", Provisioner: "nfs.csi.k8s.io"},
+			},
+		}
+	}
+	buildSource := func(doc sandboxplatform.Configuration, objects ...client.Object) *sandboxplatform.KubernetesSource {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = nodev1.AddToScheme(scheme)
+		_ = storagev1.AddToScheme(scheme)
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "operator-system", Name: "sandbox-platform", UID: "cm-uid", ResourceVersion: "1"},
+			Data:       map[string]string{sandboxplatform.ConfigurationKey: string(raw)},
+		}
+		all := append([]client.Object{cm}, objects...)
+		return &sandboxplatform.KubernetesSource{
+			APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(all...).Build(),
+			Namespace: cm.Namespace, Name: cm.Name, Now: now,
+		}
+	}
+	rcKata := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "test-kata", UID: "rc-kata-uid", ResourceVersion: "1"}, Handler: "kata"}
+	rcFlex := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-flex-uid", ResourceVersion: "1"}, Handler: "runc"}
+	scHome := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "test-home", UID: "sc-home-uid", ResourceVersion: "1"}, Provisioner: "disk.csi.azure.com"}
+	scNfsA := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-nfs-a-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"}
+	scNfsBRecreated := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b", UID: "sc-nfs-b-NEW-uid", ResourceVersion: "2"}, Provisioner: "nfs.csi.k8s.io"}
+
+	kataSpec := func(sc string) api.SandboxSpec {
+		return api.SandboxSpec{
+			Type:    api.SandboxKata,
+			Storage: api.SandboxStorage{Home: api.SandboxHomeStorage{StorageClassName: sc, AccessMode: corev1.ReadWriteOncePod}},
+		}
+	}
+
+	// Unrelated broken StorageClass (deleted or recreated) and unrelated broken RuntimeClass
+	// must NOT fail SandboxTarget for healthy default registrations (with or without allowlist)
+	// or healthy named pools, while full Snapshot still rejects the broken pin.
+	for _, tc := range []struct {
+		name        string
+		kataAllowed []string
+		objects     []client.Object
+		spec        api.SandboxSpec
+	}{
+		{
+			name:        "unpooled without allowlist ignores deleted unrelated StorageClass and RuntimeClass",
+			kataAllowed: nil,
+			objects:     []client.Object{rcKata, scHome},
+			spec:        kataSpec("test-home"),
+		},
+		{
+			name:        "unpooled with allowlist ignores recreated unrelated StorageClass",
+			kataAllowed: []string{"test-home"},
+			objects:     []client.Object{rcKata, rcFlex, scHome, scNfsA, scNfsBRecreated},
+			spec:        kataSpec("test-home"),
+		},
+		{
+			name:        "pooled Sandbox ignores deleted unrelated kata RuntimeClass and nfs-site-b StorageClass",
+			kataAllowed: []string{"test-home"},
+			objects:     []client.Object{rcFlex, scNfsA},
+			spec: api.SandboxSpec{
+				Type:    api.SandboxContainer,
+				Pool:    "flex-site-a",
+				Storage: api.SandboxStorage{Home: api.SandboxHomeStorage{StorageClassName: "nfs-site-a", AccessMode: corev1.ReadWriteOncePod}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := buildSource(makeDoc(tc.kataAllowed), tc.objects...)
+			if _, err := src.Snapshot(ctx); err == nil {
+				t.Fatal("expected full Snapshot to fail on missing/drifted unrelated pin")
+			}
+			target, err := src.SandboxTarget(ctx, tc.spec)
+			if err != nil {
+				t.Fatalf("SandboxTarget failed on unrelated broken pin: %v", err)
+			}
+			if !target.HomeApproved {
+				t.Fatal("expected healthy pinned StorageClass to be marked HomeApproved")
+			}
+		})
+	}
+
+	// Selected StorageClass or selected RuntimeClass deleted/recreated must fail closed.
+	t.Run("selected broken StorageClass fails closed", func(t *testing.T) {
+		src := buildSource(makeDoc(nil), rcKata, rcFlex, scHome, scNfsA, scNfsBRecreated)
+		if _, err := src.SandboxTarget(ctx, kataSpec("nfs-site-b")); !errors.Is(err, sandboxpolicy.ErrUnavailable) {
+			t.Fatalf("expected ErrUnavailable for recreated selected StorageClass, got %v", err)
+		}
+	})
+	t.Run("selected broken RuntimeClass fails closed", func(t *testing.T) {
+		src := buildSource(makeDoc(nil), rcFlex, scHome, scNfsA)
+		if _, err := src.SandboxTarget(ctx, kataSpec("test-home")); err == nil {
+			t.Fatal("expected error for missing selected RuntimeClass")
+		}
+	})
+	t.Run("unapproved StorageClass reports HomeApproved=false", func(t *testing.T) {
+		src := buildSource(makeDoc(nil), rcKata, scHome)
+		target, err := src.SandboxTarget(ctx, kataSpec("unpinned-sc"))
+		if err != nil {
+			t.Fatalf("unexpected error for unapproved StorageClass: %v", err)
+		}
+		if target.HomeApproved {
+			t.Fatal("expected unpinned StorageClass to report HomeApproved=false")
+		}
+	})
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -29,17 +30,90 @@ func (h *Handler) withPlatformSnapshot(ctx context.Context, request admission.Re
 ) admission.Response {
 	current := *h
 	current.platformSnapshot = nil
+	current.sandboxTarget = nil
+	current.sandboxTargetSpec = nil
 	current.nativeGrantChecks = nil
 	ctx, cancel := context.WithTimeout(ctx, h.requestTimeout)
 	defer cancel()
 	response := handle(&current, ctx, request)
-	if !response.Allowed || current.platformSnapshot == nil {
+	if !response.Allowed {
 		return response
 	}
-	if err := current.verifyPlatformSnapshot(ctx); err != nil {
-		return dependencyError(ctx, err)
+	if current.platformSnapshot != nil {
+		if err := current.verifyPlatformSnapshot(ctx); err != nil {
+			return dependencyError(ctx, err)
+		}
+		return response
+	}
+	if current.sandboxTarget != nil {
+		if err := current.verifySandboxTarget(ctx); err != nil {
+			return dependencyError(ctx, err)
+		}
 	}
 	return response
+}
+
+func (h *Handler) validateSandboxTarget(ctx context.Context, normalized api.SandboxSpec) admission.Response {
+	if normalized.Pool == "" && h.platformSource == nil && len(h.registrations) == 0 {
+		return admission.Allowed("")
+	}
+	if targetSource, ok := h.platformSource.(sandboxplatform.TargetSource); ok {
+		target, err := targetSource.SandboxTarget(ctx, normalized)
+		if err != nil {
+			return dependencyError(ctx, err)
+		}
+		if err := sandboxplatform.CheckFreshness(target.ObservedAt, time.Now(), 0); err != nil {
+			return dependencyError(ctx, err)
+		}
+		if errs := sandbox.ValidateSandboxTarget(normalized, target.Registry); len(errs) != 0 {
+			return admission.Denied(errs.ToAggregate().Error())
+		}
+		if !target.HomeApproved {
+			return admission.Denied(field.Invalid(
+				field.NewPath("spec", "storage", "home", "storageClassName"),
+				normalized.Storage.Home.StorageClassName,
+				"is not approved",
+			).Error())
+		}
+		specCopy := *normalized.DeepCopy()
+		h.sandboxTarget = &target
+		h.sandboxTargetSpec = &specCopy
+		return admission.Allowed("")
+	}
+	registry, err := h.platformRegistry(ctx)
+	if err != nil {
+		return dependencyError(ctx, err)
+	}
+	if errs := sandbox.ValidateSandboxTarget(normalized, registry); len(errs) != 0 {
+		return admission.Denied(errs.ToAggregate().Error())
+	}
+	return admission.Allowed("")
+}
+
+func (h *Handler) verifySandboxTarget(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	targetSource, ok := h.platformSource.(sandboxplatform.TargetSource)
+	if !ok || h.sandboxTarget == nil || h.sandboxTargetSpec == nil {
+		return nil
+	}
+	previous := *h.sandboxTarget
+	if err := sandboxplatform.CheckFreshness(previous.ObservedAt, time.Now(), 0); err != nil {
+		return err
+	}
+	current, err := targetSource.SandboxTarget(ctx, *h.sandboxTargetSpec)
+	if err != nil {
+		return err
+	}
+	if err := sandboxplatform.CheckFreshness(current.ObservedAt, time.Now(), 0); err != nil {
+		return err
+	}
+	previous.ObservedAt, current.ObservedAt = time.Time{}, time.Time{}
+	if !reflect.DeepEqual(previous, current) {
+		return fmt.Errorf("%w: Sandbox admission platform target changed during validation", sandboxplatform.ErrSourceChanged)
+	}
+	return ctx.Err()
 }
 
 func (h *Handler) platformRegistry(ctx context.Context) (sandbox.Registry, error) {

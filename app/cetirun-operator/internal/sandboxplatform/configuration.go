@@ -15,6 +15,7 @@ import (
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 )
 
 // ErrSourceChanged indicates that a captured source identity has changed.
@@ -65,18 +66,27 @@ type Target struct {
 
 // Registry returns the shared (type, pool) lookup view of this snapshot.
 func (s Snapshot) Registry() sandbox.Registry {
+	return registryFromMaps(s.Registrations, s.Pools)
+}
+
+// Registry returns the shared (type, pool) lookup view of this configuration.
+func (c Configuration) Registry() sandbox.Registry {
+	return registryFromMaps(c.Registrations, c.Pools)
+}
+
+func registryFromMaps(registrations map[api.SandboxType]sandbox.Registration, poolConfigs map[string]PoolConfiguration) sandbox.Registry {
 	var types map[api.SandboxType]sandbox.Registration
-	if len(s.Registrations) != 0 {
-		types = make(map[api.SandboxType]sandbox.Registration, len(s.Registrations))
-		for kind, reg := range s.Registrations {
+	if len(registrations) != 0 {
+		types = make(map[api.SandboxType]sandbox.Registration, len(registrations))
+		for kind, reg := range registrations {
 			reg.AllowedHomeStorageClasses = slices.Clone(reg.AllowedHomeStorageClasses)
 			types[kind] = reg
 		}
 	}
 	var pools map[string]sandbox.PoolRegistration
-	if len(s.Pools) != 0 {
-		pools = make(map[string]sandbox.PoolRegistration, len(s.Pools))
-		for name, entry := range s.Pools {
+	if len(poolConfigs) != 0 {
+		pools = make(map[string]sandbox.PoolRegistration, len(poolConfigs))
+		for name, entry := range poolConfigs {
 			pools[name] = sandbox.PoolRegistration{
 				Type:                      entry.Type,
 				Registration:              entry.Registration,
@@ -147,6 +157,23 @@ type Source interface {
 	// Policy assessment and workload consumers must authoritatively verify only
 	// their requested grants before use; unrelated roles do not gate capture.
 	Snapshot(context.Context) (Snapshot, error)
+}
+
+// SandboxTarget captures the platform registration view and observed object
+// identities for one Sandbox configuration write without requiring unrelated
+// live RuntimeClass or StorageClass pins. Consumers and execution paths still
+// require a full Source.Snapshot.
+type SandboxTarget struct {
+	ObservedAt   time.Time
+	Registry     sandbox.Registry
+	HomeApproved bool
+	Sources      []sandboxworkload.SourceReference
+}
+
+// TargetSource validates one Sandbox configuration target (its selected
+// registration and HOME StorageClass) without capturing unrelated live pins.
+type TargetSource interface {
+	SandboxTarget(ctx context.Context, spec api.SandboxSpec) (SandboxTarget, error)
 }
 
 // CheckFreshness rejects missing, future-dated or expired observations.

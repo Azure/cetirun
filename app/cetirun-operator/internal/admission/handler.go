@@ -46,6 +46,8 @@ type Handler struct {
 	pools             map[string]sandbox.PoolRegistration
 	platformSource    sandboxplatform.Source
 	platformSnapshot  *sandboxplatform.Snapshot
+	sandboxTarget     *sandboxplatform.SandboxTarget
+	sandboxTargetSpec *api.SandboxSpec
 	nativeGrantChecks []nativePolicyGrantCheck
 	coordination      *sandboxcoordination.Store
 	requestTimeout    time.Duration
@@ -178,14 +180,8 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 		if len(errs) != 0 {
 			return admission.Denied(errs.ToAggregate().Error())
 		}
-		if normalized.Pool != "" || h.platformSource != nil || len(h.registrations) > 0 {
-			registry, err := h.platformRegistry(ctx)
-			if err != nil {
-				return dependencyError(ctx, err)
-			}
-			if errs := sandbox.ValidateSandboxTarget(normalized, registry); len(errs) != 0 {
-				return admission.Denied(errs.ToAggregate().Error())
-			}
+		if response := h.validateSandboxTarget(ctx, normalized); !response.Allowed {
+			return response
 		}
 		if response := h.checkReferencingTeams(ctx, candidate); !response.Allowed {
 			return response

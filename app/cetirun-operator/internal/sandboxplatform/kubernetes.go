@@ -78,7 +78,97 @@ type KubernetesSource struct {
 	Now       func() time.Time
 }
 
-var _ Source = (*KubernetesSource)(nil)
+var (
+	_ Source       = (*KubernetesSource)(nil)
+	_ TargetSource = (*KubernetesSource)(nil)
+)
+
+// SandboxTarget reads platform.json and verifies only the selected registration's
+// RuntimeClass pin (when registered) and the Sandbox's HOME StorageClass pin
+// (when allowed and approved), without requiring unrelated live RuntimeClass or
+// StorageClass pins. Consumers and execution paths must still use Snapshot.
+func (s *KubernetesSource) SandboxTarget(ctx context.Context, spec api.SandboxSpec) (SandboxTarget, error) {
+	empty := SandboxTarget{}
+	if s == nil || s.APIReader == nil || len(validation.IsDNS1123Label(s.Namespace)) != 0 ||
+		len(validation.IsDNS1123Subdomain(s.Name)) != 0 {
+		return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "an authoritative reader and explicit valid configuration namespace/name are required")
+	}
+	observedAt := configurationNow(s.Now)
+	if observedAt.IsZero() {
+		return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "configuration observation time is required")
+	}
+	cm, err := s.readConfiguration(ctx)
+	if err != nil {
+		return empty, err
+	}
+	document, err := decodeSandboxPlatformConfiguration(cm.Data[ConfigurationKey])
+	if err != nil {
+		return empty, err
+	}
+	sources := map[string]sandboxworkload.SourceReference{}
+	if err := addSandboxPlatformSource(sources, sandboxSource(cm, "v1", "ConfigMap")); err != nil {
+		return empty, err
+	}
+	registry := document.Registry()
+	scName := spec.Storage.Home.StorageClassName
+	scPin, homeApproved := document.StorageClasses[scName]
+	if len(sandbox.ValidateSandboxTarget(spec, registry)) == 0 && homeApproved {
+		lookup := registry.Lookup(spec.Type, spec.Pool)
+		if lookup.Found && !lookup.TypeMismatch {
+			rcName := lookup.Registration.Capabilities.RuntimeClassName
+			rcPin := document.RuntimeClasses[rcName]
+			rc := &nodev1.RuntimeClass{}
+			if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: rcName}, rc); err != nil {
+				return empty, err
+			}
+			if rc.UID != rcPin.UID || rc.Handler != rcPin.Handler {
+				return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "RuntimeClass no longer matches its configured UID/handler")
+			}
+			if err := addSandboxPlatformSource(sources, sandboxSource(rc, nodev1.SchemeGroupVersion.String(), "RuntimeClass")); err != nil {
+				return empty, err
+			}
+		}
+		sc := &storagev1.StorageClass{}
+		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: scName}, sc); err != nil {
+			return empty, err
+		}
+		if sc.UID != scPin.UID || sc.Provisioner != scPin.Provisioner {
+			return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "StorageClass no longer matches its configured UID/provisioner")
+		}
+		if err := addSandboxPlatformSource(sources, sandboxSource(sc, storagev1.SchemeGroupVersion.String(), "StorageClass")); err != nil {
+			return empty, err
+		}
+	}
+	references := make([]sandboxworkload.SourceReference, 0, len(sources))
+	for _, key := range slices.Sorted(maps.Keys(sources)) {
+		source := sources[key]
+		references = append(references, source)
+		if source.Kind == "ConfigMap" {
+			continue
+		}
+		object := &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: source.APIVersion, Kind: source.Kind}}
+		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Namespace: source.Namespace, Name: source.Name}, object); err != nil {
+			return empty, err
+		}
+		if sandboxSource(object, source.APIVersion, source.Kind) != source {
+			return empty, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform dependency changed during capture")
+		}
+	}
+	current, err := s.readConfiguration(ctx)
+	if err != nil {
+		return empty, err
+	}
+	if current.UID != cm.UID || current.ResourceVersion != cm.ResourceVersion ||
+		current.Data[ConfigurationKey] != cm.Data[ConfigurationKey] {
+		return empty, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform configuration changed during capture")
+	}
+	return SandboxTarget{
+		ObservedAt:   observedAt,
+		Registry:     registry,
+		HomeApproved: homeApproved,
+		Sources:      references,
+	}, nil
+}
 
 func (s *KubernetesSource) Snapshot(ctx context.Context) (Snapshot, error) {
 	empty := Snapshot{}
