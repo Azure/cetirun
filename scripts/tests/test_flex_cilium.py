@@ -217,8 +217,8 @@ def healthy_snapshot(*, path_mtu=1420):
             "autoDirectNodeRoutes": False,
             "operatorTolerations": [
                 {"key": "CriticalAddonsOnly", "operator": "Exists"},
-                {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
-                {"key": "node.kubernetes.io/unreachable", "operator": "Exists"},
+                {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"},
+                {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoSchedule"},
                 {"key": "node.cilium.io/agent-not-ready", "operator": "Exists"},
             ],
             "operatorNodeSelector": {
@@ -1833,7 +1833,9 @@ def _make_healthy_live_runner(
     kube_proxy_on_flex=False,
     unbounded_kp_on_flex=True,
     extgw_ready_count=2,
+    extgw_node_has_external_ip=True,
     extgw_published_nodes=None,
+    extgw_published_external_ips=None,
     flex_gw_published_nodes=None,
     site_peerings_items=None,
     omit_assignment_enabled=False,
@@ -1960,7 +1962,11 @@ def _make_healthy_live_runner(
                     "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
                     "addresses": [
                         {"type": "InternalIP", "address": "10.81.1.5"},
-                        {"type": "ExternalIP", "address": "198.51.100.50"},
+                        *(
+                            [{"type": "ExternalIP", "address": "198.51.100.50"}]
+                            if extgw_node_has_external_ip
+                            else []
+                        ),
                     ],
                 },
             },
@@ -1984,7 +1990,11 @@ def _make_healthy_live_runner(
                     "nodeInfo": {"kernelVersion": "6.8.0-1020-azure"},
                     "addresses": [
                         {"type": "InternalIP", "address": "10.81.1.6"},
-                        {"type": "ExternalIP", "address": "198.51.100.51"},
+                        *(
+                            [{"type": "ExternalIP", "address": "198.51.100.51"}]
+                            if extgw_node_has_external_ip
+                            else []
+                        ),
                     ],
                 },
             },
@@ -2941,11 +2951,22 @@ def _make_healthy_live_runner(
                         ],
                     }))
                 if get_resource == "gatewaypools.net.unbounded-cloud.io":
-                    ext_pub = (
-                        [{"name": n} for n in extgw_published_nodes]
+                    pub_names = (
+                        list(extgw_published_nodes)
                         if extgw_published_nodes is not None
-                        else [{"name": "aks-extgw1-0"}, {"name": "aks-extgw1-1"}]
+                        else ["aks-extgw1-0", "aks-extgw1-1"]
                     )
+                    ext_pub = [
+                        {
+                            "name": n,
+                            **(
+                                {"externalIPs": list(extgw_published_external_ips[n])}
+                                if isinstance(extgw_published_external_ips, dict) and n in extgw_published_external_ips
+                                else {}
+                            ),
+                        }
+                        for n in pub_names
+                    ]
                     flex_pub = (
                         [{"name": n} for n in flex_gw_published_nodes]
                         if flex_gw_published_nodes is not None
@@ -3136,8 +3157,8 @@ def _make_healthy_live_runner(
                                             },
                                             "tolerations": [
                                                 {"key": "CriticalAddonsOnly", "operator": "Exists"},
-                                                {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
-                                                {"key": "node.kubernetes.io/unreachable", "operator": "Exists"},
+                                                {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"},
+                                                {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoSchedule"},
                                                 {"key": "node.cilium.io/agent-not-ready", "operator": "Exists"},
                                             ],
                                             "containers": [{"name": "cilium-operator", "image": "quay.io/cilium/operator-generic:v1.20.5"}],
@@ -10084,6 +10105,103 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(status_nolbl["status"], "healthy", status_nolbl["findings"])
         self.assertEqual(status_nolbl["versionDrift"]["aksFlexNode"], "0.4.0")
         self.assertFalse(status_nolbl["versionDrift"]["aksFlexNodeDrifted"])
+
+    def test_round3_published_external_ips_internal_gateway_site_match_and_noexecute_operator_tolerations(self):
+        # 1. GatewayPool.status.nodes[].externalIPs satisfies External gateway HA even when Node.status.addresses has no ExternalIP.
+        runner_pub_ep, _, _ = _make_healthy_live_runner(
+            extgw_node_has_external_ip=False,
+            extgw_published_external_ips={
+                "aks-extgw1-0": ["198.51.100.50"],
+                "aks-extgw1-1": ["198.51.100.51"],
+            },
+        )
+        snap_pub_ep = flex.collect_live_snapshot(valid_target(), runner_pub_ep, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_pub_ep)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_pub_ep)["status"], "healthy")
+
+        # Without either Node ExternalIP or GatewayPool.status.nodes[].externalIPs, External HA fails.
+        runner_no_ep, _, _ = _make_healthy_live_runner(extgw_node_has_external_ip=False)
+        snap_no_ep = flex.collect_live_snapshot(valid_target(), runner_no_ep, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_ep)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_no_ep)["status"], "drifted")
+
+        # 2. Swapping Internal gateway selectors across isolated Flex Sites fails underlay check.
+        snap_swapped = healthy_snapshot()
+        snap_swapped["unbounded"]["sites"].append({
+            "name": "flex-site-b",
+            "manageCniPlugin": False,
+            "assignmentEnabled": True,
+            "nodeCidrs": ["10.82.2.0/24"],
+            "podCidrs": ["10.83.192.0/18"],
+            "localCidrs": ["10.82.2.6/32"],
+        })
+        snap_swapped["unbounded"]["gatewayPools"].append({
+            "name": "flex-gw-site-b",
+            "type": "Internal",
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+            "nodeSelector": {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-b"},
+            "routedCidrs": ["10.82.2.6/32"],
+            "matchedNodes": ["flex-gw-b-01"],
+            "publishedNodes": ["flex-gw-b-01"],
+            "readyNodeCount": 1,
+            "readyPublicIPNodeCount": 0,
+        })
+        snap_swapped["unbounded"]["siteGatewayPoolAssignments"].append({
+            "name": "flex-site-b-flex-gw",
+            "enabled": True,
+            "sites": ["flex-site-b"],
+            "gatewayPools": ["flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+        })
+        snap_swapped["unbounded"]["gatewayPoolPeerings"].append({
+            "name": "extgw1-flex-gw-site-b",
+            "enabled": True,
+            "gatewayPools": ["extgw1", "flex-gw-site-b"],
+            "tunnelProtocol": "WireGuard",
+            "healthCheckEnabled": True,
+        })
+        # flex-gw-a-01 actually sits on flex-site-b's LAN (10.82.2.4) while selected by flex-gw-site-a!
+        snap_swapped["nodes"]["flexGateways"][0]["internalIPs"] = ["10.82.2.4"]
+        snap_swapped["nodes"]["flexGateways"][0]["podCIDR"] = "10.83.192.0/24"
+        snap_swapped["nodes"]["flexGateways"].append({
+            "name": "flex-gw-b-01",
+            "labels": {
+                "kubernetes.io/os": "linux",
+                "node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-b",
+                "aks-flex-node.azure.com/version": "0.4.0",
+            },
+            "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
+            "providerID": "",
+            "podCIDR": "10.83.128.0/24",
+            "ready": True,
+            "internalIPs": ["10.82.1.4"],
+            "externalIPs": [],
+        })
+        probe_swap = flex.evaluate_probe_environment(valid_target(), snap_swapped)
+        status_swap = flex.evaluate_status(valid_target(), snap_swapped)
+        self.assertEqual(probe_swap["status"], "failed")
+        self.assertEqual(status_swap["status"], "drifted")
+        self.assertIn("gateway-node-site-mismatch", status_swap["unboundedGatewayHA"]["reason"])
+
+        # 3. Effectless Exists toleration on not-ready or unreachable (indefinite NoExecute) fails cilium-coexistence.
+        for bad_tol in (
+            {"key": "node.kubernetes.io/not-ready", "operator": "Exists"},
+            {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute"},
+        ):
+            with self.subTest(bad_tol=bad_tol):
+                snap_noexec = healthy_snapshot()
+                snap_noexec["cilium"]["operatorTolerations"] = [
+                    {"key": "CriticalAddonsOnly", "operator": "Exists"},
+                    {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"},
+                    {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoSchedule"},
+                    {"key": "node.cilium.io/agent-not-ready", "operator": "Exists"},
+                    bad_tol,
+                ]
+                probe_nx = flex.evaluate_probe_environment(valid_target(), snap_noexec)
+                self.assertEqual(probe_nx["status"], "failed")
+                cil_nx = next(c for c in probe_nx["checks"] if c["check"] == "cilium-coexistence")
+                self.assertIn("cilium-operator-indefinite-noexecute-toleration", cil_nx["reason"])
 
 
 if __name__ == "__main__":

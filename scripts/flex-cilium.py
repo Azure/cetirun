@@ -1157,17 +1157,18 @@ def _node_has_flex_worker_markers(labels, taints, *, flex_label_key=DEFAULT_FLEX
     return False
 
 
-def _extract_gateway_pool_published_nodes(gp_item):
-    """Extract registered gateway node names published in GatewayPool.status.nodes."""
+def _extract_gateway_pool_published_endpoints(gp_item):
+    """Extract registered gateway node names and per-node published external IPv4s from GatewayPool.status.nodes."""
     if not isinstance(gp_item, dict):
-        return []
+        return [], {}
     gp_status = gp_item.get("status")
     if not isinstance(gp_status, dict):
-        return []
+        return [], {}
     raw_nodes = gp_status.get("nodes")
     if not isinstance(raw_nodes, list):
-        return []
+        return [], {}
     published = []
+    ext_ips_by_node = {}
     for entry in raw_nodes:
         if isinstance(entry, str) and entry.strip():
             published.append(entry.strip())
@@ -1175,9 +1176,40 @@ def _extract_gateway_pool_published_nodes(gp_item):
             if entry.get("ready") is False or entry.get("healthy") is False:
                 continue
             n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
-            if isinstance(n_id, str) and n_id.strip():
-                published.append(n_id.strip())
-    return sorted(set(published))
+            if not (isinstance(n_id, str) and n_id.strip()):
+                continue
+            n_clean = n_id.strip()
+            published.append(n_clean)
+            found_ips = []
+            for list_key in ("externalIPs", "publicIPs"):
+                vals = entry.get(list_key)
+                if isinstance(vals, list):
+                    for v in vals:
+                        if isinstance(v, str) and parse_ipv4_address(v.strip()) is not None:
+                            found_ips.append(v.strip())
+            for single_key in ("externalIP", "publicIP"):
+                sv = entry.get(single_key)
+                if isinstance(sv, str) and parse_ipv4_address(sv.strip()) is not None:
+                    found_ips.append(sv.strip())
+            eps = entry.get("endpoints")
+            if isinstance(eps, list):
+                for ep in eps:
+                    raw_ep = ""
+                    if isinstance(ep, str):
+                        raw_ep = ep.strip().rsplit(":", 1)[0] if ":" in ep else ep.strip()
+                    elif isinstance(ep, dict):
+                        raw_ep = str(ep.get("address") or ep.get("ip") or ep.get("host") or "").strip()
+                        if ":" in raw_ep:
+                            raw_ep = raw_ep.rsplit(":", 1)[0]
+                    if raw_ep and parse_ipv4_address(raw_ep) is not None:
+                        found_ips.append(raw_ep)
+            if found_ips:
+                ext_ips_by_node[n_clean] = sorted(set(found_ips))
+    return sorted(set(published)), ext_ips_by_node
+
+
+def _extract_gateway_pool_published_nodes(gp_item):
+    return _extract_gateway_pool_published_endpoints(gp_item)[0]
 
 
 def _extract_site_peering_records(site_peerings_doc):
@@ -1722,7 +1754,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
                 or str(n.get("labels", {}).get("kubernetes.azure.com/agentpool", "")) in arm_system_pools
             )
         )
-        published_gw_nodes = _extract_gateway_pool_published_nodes(gp_item)
+        published_gw_nodes, published_gw_ext_ips = _extract_gateway_pool_published_endpoints(gp_item)
         published_gw_set = set(published_gw_nodes)
         non_overlapping_tainted = [
             n for n in matched
@@ -1735,7 +1767,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         ]
         ready_pub_matched = [
             n for n in ready_matched
-            if n.get("externalIPs")
+            if (n.get("externalIPs") or published_gw_ext_ips.get(n.get("name", "")))
             and str(n.get("providerID", "")).lower().startswith("azure://")
             and n.get("name") not in set(system_pool_gw_nodes)
             and (
@@ -1752,6 +1784,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "routedCidrs": [c for c in (gp_spec.get("routedCidrs") or []) if isinstance(c, str)],
             "matchedNodes": sorted(n["name"] for n in matched if n.get("name")),
             "publishedNodes": published_gw_nodes,
+            **({"publishedExternalIPs": published_gw_ext_ips} if published_gw_ext_ips else {}),
             "readyNodeCount": len(ready_matched),
             "readyPublicIPNodeCount": len(ready_pub_matched),
             **({"workerOverlapNodes": worker_overlap_nodes} if worker_overlap_nodes else {}),
@@ -2727,6 +2760,8 @@ def check_unbounded_underlay(
     external_pools = {}
     internal_pools = {}
     claimed_gateway_nodes = {}  # node_name -> gateway_pool_name
+    gp_matched_nodes_map = {}  # gp_name -> list[node_dict]
+    gp_enrolled_ready_map = {}  # gp_name -> list[node_dict]
     if not isinstance(gw_pools, list) or len(gw_pools) == 0:
         issues.append("unbounded-gateway-pools-missing")
     else:
@@ -2746,6 +2781,11 @@ def check_unbounded_underlay(
             published_set = {
                 str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n
             }
+            pub_ext_ips_map = (
+                gp.get("publishedExternalIPs")
+                if isinstance(gp.get("publishedExternalIPs"), dict)
+                else {}
+            )
             live_ready_cnt = int(gp.get("readyNodeCount", 0) or 0)
             live_ready_pub_cnt = int(gp.get("readyPublicIPNodeCount", 0) or 0)
             if has_published:
@@ -2754,6 +2794,7 @@ def check_unbounded_underlay(
 
             if all_nodes_list and gp_sel:
                 matched_nodes = [nd for nd in all_nodes_list if _node_matches_selector(nd.get("labels", {}), gp_sel)]
+                gp_matched_nodes_map[gp_name] = matched_nodes
                 for nd in matched_nodes:
                     n_name = nd["name"]
                     n_labels = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
@@ -2784,11 +2825,12 @@ def check_unbounded_underlay(
                     else:
                         claimed_gateway_nodes[nd["name"]] = gp_name
                         enrolled_ready_matched.append(nd)
+                gp_enrolled_ready_map[gp_name] = enrolled_ready_matched
                 live_ready_cnt = min(live_ready_cnt, len(enrolled_ready_matched))
                 if gp_type == "External":
                     valid_ready_user_pub = [
                         nd for nd in enrolled_ready_matched
-                        if nd.get("externalIPs")
+                        if (nd.get("externalIPs") or pub_ext_ips_map.get(nd["name"]))
                         and str(nd.get("providerID", "")).lower().startswith("azure://")
                         and nd["name"] not in system_pool_gws
                         and (
@@ -2942,6 +2984,31 @@ def check_unbounded_underlay(
             ]
             for gp_name in sorted(unique_gps):
                 if gp_name in internal_pools:
+                    if all_nodes_list and gp_name in gp_matched_nodes_map:
+                        for gw_nd in gp_matched_nodes_map[gp_name]:
+                            gw_lbl_site = (gw_nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+                            gw_ip_sites = sorted({
+                                cand_s
+                                for cand_s, cand_doc in sites_by_name.items()
+                                if isinstance(cand_doc, dict)
+                                and any(
+                                    addr in c_net
+                                    for raw_ip in (gw_nd.get("internalIPs") or [])
+                                    if (addr := parse_ipv4_address(raw_ip)) is not None
+                                    for raw_c in (cand_doc.get("nodeCidrs") or [])
+                                    if (c_net := parse_ipv4_cidr(raw_c)) is not None
+                                )
+                            })
+                            if gw_lbl_site:
+                                obs_gw_site = gw_lbl_site if (not gw_ip_sites or gw_lbl_site in gw_ip_sites) else ""
+                            elif len(gw_ip_sites) == 1:
+                                obs_gw_site = gw_ip_sites[0]
+                            else:
+                                obs_gw_site = ""
+                            if obs_gw_site != s_name:
+                                issues.append(
+                                    f"gatewaypool/{gp_name}:gateway-node-site-mismatch:{gw_nd['name']}:{obs_gw_site or 'unmapped'}!={s_name}"
+                                )
                     for rc_raw in (internal_pools[gp_name].get("routedCidrs") or []):
                         rc_net = parse_ipv4_cidr(rc_raw)
                         if rc_net is None:
@@ -3176,6 +3243,16 @@ def check_cilium_coexistence(cilium, path_mtu, *, host_checks=None, live_flex_na
             req_taint = {"key": req_key, "value": "", "effect": "NoSchedule"}
             if not any(_toleration_matches_taint(t, req_taint) for t in op_tols if isinstance(t, dict)):
                 issues.append(f"cilium-operator-missing-bootstrap-toleration:{req_key}")
+        for cond_key in ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"):
+            noexec_taint = {"key": cond_key, "value": "", "effect": "NoExecute"}
+            for t in op_tols:
+                if not isinstance(t, dict):
+                    continue
+                if _toleration_matches_taint(t, noexec_taint):
+                    tol_secs = t.get("tolerationSeconds")
+                    if not (type(tol_secs) is int and tol_secs > 0):
+                        issues.append(f"cilium-operator-indefinite-noexecute-toleration:{cond_key}")
+                        break
         sample_flex_taint = {"key": "cetirun.microsoft.com/flex", "value": "pool", "effect": "NoSchedule"}
         sample_gw_taint = {"key": UNBOUNDED_GATEWAY_TAINT_KEY, "value": "true", "effect": "NoSchedule"}
         if any(
