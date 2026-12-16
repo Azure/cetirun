@@ -1,16 +1,30 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 #
-# Pinned reference Unbounded-Net manifests for AKS Flex Node clusters.
+# Pinned reference Unbounded-Net manifests for AKS Flex Node clusters
+# (single-layer WireGuard tunnels for both intra-site and cross-site Pod traffic).
 #
 # Install Unbounded-Net BEFORE Cilium so Unbounded allocates Node.spec.podCIDR
-# and creates unbounded0 before Cilium initializes its host ipcache.
+# and creates unbounded0 before Cilium initializes its host ipcache, and enable
+# node.manageSameSitePodRoutes: true in unbounded-system/unbounded-net-config
+# (followed by restarting ds/unbounded-net-node) so Unbounded handles intra-site
+# PodCIDR tunneling alongside cross-site gateways and Cilium runs in routingMode: native.
 #
 # Prerequisites:
 # - AKS cluster created with networkPlugin: none and autoUpgradeChannel: none
 #   (synchronized with installed Unbounded release bootstrap artifacts).
+# - Untainted trusted AKS capacity that remains schedulable after GatewayPool
+#   tainting: either keep the AKS System pool untainted (no
+#   CriticalAddonsOnly=true:NoSchedule) or run a separate untainted trusted AKS
+#   User node pool outside extgw1, because Unbounded control-plane Deployments
+#   (unbounded-operator, unbounded-net-controller, machina-controller) tolerate
+#   neither CriticalAddonsOnly, net.unbounded-cloud.io/gateway-node=true:NoSchedule,
+#   nor cetirun.microsoft.com/flex taints.
 # - At least 2 public-IP AKS gateway nodes in a dedicated User pool labeled
-#   net.unbounded-cloud.io/gateway=aks-public with inbound WireGuard UDP 51820-51899 allowed.
+#   net.unbounded-cloud.io/gateway=aks-public, with bidirectional WireGuard UDP
+#   51820-51899 allowed on both site-local internal gateway paths (AKS nodes <->
+#   extgw1 internal IPs and Flex workers <-> flex-gw-* internal LAN IPs, plus
+#   intra-site node-to-node WireGuard) and cross-site extgw1 public IPs.
 # - Dedicated Flex gateway node(s) per Flex site outside all Agent worker pools:
 #   register them with net.unbounded-cloud.io/gateway-node=true:NoSchedule, verify
 #   the taint, then label as cluster administrator with
@@ -24,7 +38,11 @@ metadata:
   labels:
     unbounded-cloud.io/site: "cluster"
 spec:
+  # Keep false so Unbounded never overwrites Cilium's CNI conflist; pair with
+  # node.manageSameSitePodRoutes: true in cm/unbounded-net-config and
+  # tunnelProtocol: WireGuard so intra-site Pod traffic uses WireGuard instead of GENEVE.
   manageCniPlugin: false
+  tunnelProtocol: WireGuard
   nodeCidrs:
     - "10.81.0.0/16"
   podCidrAssignments:
@@ -47,6 +65,7 @@ metadata:
     unbounded-cloud.io/site: "flex-site-a"
 spec:
   manageCniPlugin: false
+  tunnelProtocol: WireGuard
   nodeCidrs:
     - "10.82.1.0/24"
   podCidrAssignments:
@@ -73,6 +92,7 @@ metadata:
     unbounded-cloud.io/site: "flex-site-b"
 spec:
   manageCniPlugin: false
+  tunnelProtocol: WireGuard
   nodeCidrs:
     - "10.82.2.0/24"
   podCidrAssignments:

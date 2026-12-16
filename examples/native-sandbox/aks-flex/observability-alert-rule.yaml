@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 #
 # Companion ADX-Mon AlertRule manifest for AKS Flex Node clusters
-# (Unbounded-Net GatewayPool + Cilium VXLAN).
+# (Unbounded-Net WireGuard tunnels + Cilium native routing).
 #
 # Uses existing CetiRunMetrics tables collected by app/cetirun-observability/chart
 # without extra Unbounded Prometheus scrape configuration:

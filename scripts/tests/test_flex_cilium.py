@@ -1145,12 +1145,15 @@ class ExampleAssetsTests(unittest.TestCase):
             ],
         )
 
-        # 1. Cilium values for Unbounded-Net underlay (kubernetes IPAM, no KPR, no socketLB, no Cilium WG)
+        # 1. Cilium values for Unbounded-Net single-layer WireGuard (kubernetes IPAM, native routing, no KPR, no socketLB, no Cilium WG)
         cilium_vals = yaml.safe_load((EXAMPLES_DIR / "cilium-values.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cilium_vals["ipam"]["mode"], "kubernetes")
         self.assertNotIn("operator", cilium_vals["ipam"])
-        self.assertEqual(cilium_vals["routingMode"], "tunnel")
-        self.assertEqual(cilium_vals["tunnelProtocol"], "vxlan")
+        self.assertEqual(cilium_vals["routingMode"], "native")
+        self.assertNotIn("tunnelProtocol", cilium_vals)
+        self.assertEqual(cilium_vals["ipv4NativeRoutingCIDR"], "10.83.0.0/16")
+        self.assertIs(cilium_vals["enableIPv4Masquerade"], False)
+        native_routing_net = ipaddress.IPv4Network(cilium_vals["ipv4NativeRoutingCIDR"])
         self.assertIsInstance(cilium_vals["devices"], list)
         self.assertEqual(cilium_vals["devices"], ["eth+", "en+", "bond+"])
         # Cilium 1.20.5 templates/cilium-configmap.yaml joins slice .Values.devices with spaces
@@ -1169,6 +1172,9 @@ class ExampleAssetsTests(unittest.TestCase):
                 )
                 (chart_path / "templates" / "cilium-configmap.yaml").write_text(
                     "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cilium-config\ndata:\n"
+                    "  routing-mode: {{ .Values.routingMode | quote }}\n"
+                    "  ipv4-native-routing-cidr: {{ .Values.ipv4NativeRoutingCIDR | quote }}\n"
+                    "  enable-ipv4-masquerade: {{ .Values.enableIPv4Masquerade | quote }}\n"
                     '  {{- if kindIs "slice" .Values.devices }}\n'
                     '  devices: {{ join " " .Values.devices | quote }}\n'
                     "  {{- else if .Values.devices }}\n"
@@ -1191,6 +1197,9 @@ class ExampleAssetsTests(unittest.TestCase):
                 )
                 self.assertEqual(helm_cm.returncode, 0, helm_cm.stderr)
                 cm_doc = yaml.safe_load(helm_cm.stdout)
+                self.assertEqual(cm_doc["data"]["routing-mode"], "native")
+                self.assertEqual(cm_doc["data"]["ipv4-native-routing-cidr"], "10.83.0.0/16")
+                self.assertEqual(cm_doc["data"]["enable-ipv4-masquerade"], "false")
                 self.assertEqual(cm_doc["data"]["devices"], "eth+ en+ bond+")
         self.assertIs(cilium_vals["kubeProxyReplacement"], False)
         self.assertIs(cilium_vals["socketLB"]["enabled"], False)
@@ -1199,7 +1208,7 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertIs(cilium_vals["bpf"]["hostLegacyRouting"], True)
         self.assertIs(cilium_vals["autoDirectNodeRoutes"], False)
         self.assertIs(cilium_vals["directRoutingSkipUnreachable"], False)
-        self.assertEqual(cilium_vals["MTU"], 1350)
+        self.assertEqual(cilium_vals["MTU"], 1420)
         self.assertIs(cilium_vals["cni"]["exclusive"], False)
         self.assertEqual(cilium_vals["podAnnotations"]["adx-mon/scrape"], "true")
         self.assertEqual(cilium_vals["operator"]["replicas"], 2)
@@ -1231,7 +1240,11 @@ class ExampleAssetsTests(unittest.TestCase):
         for site_doc in sites.values():
             self.assertEqual(site_doc["apiVersion"], "unbounded-cloud.io/v1alpha3")
             self.assertIs(site_doc["spec"]["manageCniPlugin"], False)
+            self.assertEqual(site_doc["spec"]["tunnelProtocol"], "WireGuard")
             self.assertTrue(all(a["assignmentEnabled"] is True for a in site_doc["spec"]["podCidrAssignments"]))
+            for pca in site_doc["spec"]["podCidrAssignments"]:
+                for block in pca["cidrBlocks"]:
+                    self.assertTrue(ipaddress.IPv4Network(block).subnet_of(native_routing_net))
         self.assertEqual(gw_pools["extgw1"]["spec"]["type"], "External")
         self.assertEqual(gw_pools["extgw1"]["spec"]["tunnelProtocol"], "WireGuard")
         self.assertIs(gw_pools["extgw1"]["spec"]["healthCheckSettings"]["enabled"], True)
@@ -1378,14 +1391,27 @@ class ExampleAssetsTests(unittest.TestCase):
                 f"{table} ({metric_name}) is not kept by cetirun-observability defaults",
             )
 
-        # 6. README documents Unbounded-Net + Cilium VXLAN exclusively (no cluster-pool or KPR=true procedures)
+        # 6. README documents single-encapsulation Unbounded-Net + Cilium native routing exclusively
         readme = (EXAMPLES_DIR / "README.md").read_text(encoding="utf-8")
         self.assertNotIn("cluster-pool", readme)
         self.assertNotIn("kubeProxyReplacement: true", readme)
+        self.assertNotIn("routingMode: tunnel", readme)
+        self.assertNotIn("UDP 8472", readme)
         for required_phrase in (
             "unbounded-net.yaml",
+            "manageSameSitePodRoutes: true",
+            "routingMode: native",
+            "ipv4NativeRoutingCIDR",
+            "enableIPv4Masquerade: false",
+            "MTU: 1420",
             "autoUpgradeProfile.upgradeChannel: none",
+            "CriticalAddonsOnly",
+            "unbounded-operator",
+            "gatewayWireguardPort",
+            "internal VNet IPs",
+            "internal LAN IPs",
             "Azure/unbounded/issues/1308",
+            "cilium/cilium/issues/50366",
             "localCidrs",
             "node-restriction.kubernetes.io/unbounded-gateway-pool",
             "--minify --flatten",

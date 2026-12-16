@@ -2,29 +2,35 @@
 # Licensed under the MIT License.
 #
 # Pinned reference Helm values for Cilium 1.20.5 on AKS Flex Node clusters
-# (Unbounded-Net GatewayPool WireGuard underlay + Cilium VXLAN overlay).
+# (Unbounded-Net single-layer WireGuard tunnels + Cilium native routing).
 #
-# Install Unbounded-Net (unbounded-net.yaml) and confirm Node.spec.podCIDR
-# is assigned on every AKS and Flex node BEFORE installing Cilium.
+# Install Unbounded-Net (unbounded-net.yaml + node.manageSameSitePodRoutes: true
+# in unbounded-system/unbounded-net-config) and confirm Node.spec.podCIDR is
+# assigned on every AKS and Flex node BEFORE installing Cilium.
 
 ipam:
   # Consumes per-node PodCIDRs assigned by Unbounded-Net Sites.
   mode: kubernetes
 
-routingMode: tunnel
-tunnelProtocol: vxlan
+# Single-layer encapsulation: Unbounded-Net owns both intra-site and cross-site
+# WireGuard tunnels (node.manageSameSitePodRoutes: true + Site.spec.tunnelProtocol: WireGuard);
+# Cilium provides Pod veth/IPAM and CiliumNetworkPolicy without VXLAN double-encapsulation.
+# Replace ipv4NativeRoutingCIDR with the cluster Pod CIDR supernet covering all Sites.
+routingMode: native
+ipv4NativeRoutingCIDR: "10.83.0.0/16"
+enableIPv4Masquerade: false
 
 # CRITICAL: restrict Cilium BPF attachment to physical/VM NICs only (YAML list).
 # Do NOT wrap in --set braces ("{eth+,en+,bond+}") inside a YAML values file,
-# and NEVER leave devices unset (which attaches tcx/ingress to unbounded0/wg*
+# and NEVER leave devices unset (which attaches tcx/ingress to unbounded0/geneve0/wg*
 # and displaces unbounded_encap).
 devices:
   - "eth+"
   - "en+"
   - "bond+"
 
-# Unbounded-Net owns cross-site WireGuard encryption; AKS kube-proxy (on AKS)
-# and unbounded-net-kube-proxy (on Flex) own Service forwarding.
+# Unbounded-Net owns intra-site and cross-site WireGuard encryption; AKS kube-proxy
+# (on AKS) and unbounded-net-kube-proxy (on Flex) own Service forwarding.
 kubeProxyReplacement: false
 socketLB:
   enabled: false
@@ -38,9 +44,10 @@ bpf:
 autoDirectNodeRoutes: false
 directRoutingSkipUnreachable: false
 
-# Fits inside Unbounded WireGuard (forwardingMTU: 1420) + VXLAN encapsulation
-# (yields Kata guest VXLAN IP_MTU: 1300). Lower proportionally if WAN Path MTU < 1420.
-MTU: 1350
+# Matches Unbounded WireGuard (forwardingMTU: 1420) directly with zero VXLAN
+# double-encapsulation overhead (yields Kata guest IP_MTU: 1420 / TCP MSS 1380).
+# Lower proportionally (underlay_MTU - 80) if cross-site WAN Path MTU < 1500.
+MTU: 1420
 
 cni:
   exclusive: false

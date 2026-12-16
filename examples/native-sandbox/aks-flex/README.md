@@ -2,9 +2,10 @@
 
 This directory contains pinned reference configuration and examples for running
 CetiRun `container` Sandboxes on customer-provided AKS Flex nodes (including
-non-Azure Linux hosts behind corporate NAT) using **Unbounded-Net `GatewayPool`
-(External WireGuard underlay)**, **self-managed Cilium `1.20.5` (VXLAN +
-`CiliumNetworkPolicy`)**, and **`csi-driver-nfs v4.11.0`**.
+non-Azure Linux hosts behind corporate NAT) using **Unbounded-Net single-layer
+WireGuard tunnels (`manageSameSitePodRoutes: true` + `GatewayPool`)**,
+**self-managed Cilium `1.20.5` (`routingMode: native` + `CiliumNetworkPolicy`,
+zero VXLAN double-encapsulation)**, and **`csi-driver-nfs v4.11.0`**.
 
 > **Warning: Shared kernel and v1 workload-placement boundary**
 >
@@ -23,17 +24,27 @@ non-Azure Linux hosts behind corporate NAT) using **Unbounded-Net `GatewayPool`
 ## Support boundary
 
 Direct Layer 3 node-to-node reachability between AKS and customer Flex sites is
-not guaranteed. CetiRun v1 uses **Unbounded-Net `GatewayPool` + Cilium VXLAN**
-on `networkPlugin: none` clusters:
+not guaranteed. CetiRun v1 uses a **single-encapsulation** split between
+**Unbounded-Net** and **Cilium `routingMode: native`** on `networkPlugin: none`
+clusters:
 
-- **Underlay (Unbounded-Net):** Owns cross-site WireGuard tunnels (`extgw1`),
-  per-node `Node.spec.podCIDR` allocation (`Site`), Flex `unbounded-net-kube-proxy`
-  Service forwarding, and external Flex-LAN NFS routing (`flex-gw-*` `routedCidrs`
-  paired with `Site.spec.localCidrs`).
-- **Overlay (Cilium `1.20.5`):** Owns Pod VXLAN encapsulation (`MTU: 1350`,
-  `ipam.mode: kubernetes`) and `CiliumNetworkPolicy` enforcement on physical/VM
-  NICs (`devices: ["eth+", "en+", "bond+"]`), with `kubeProxyReplacement: false`,
-  `socketLB.enabled: false`, and `encryption.enabled: false`.
+- **Transport (Unbounded-Net):** Owns both intra-site
+  (`node.manageSameSitePodRoutes: true` + `Site.spec.tunnelProtocol: WireGuard`)
+  and cross-site (`extgw1` / `flex-gw-*`) WireGuard Pod tunnels, per-node
+  `Node.spec.podCIDR` allocation (`Site` with `manageCniPlugin: false`), Flex
+  `unbounded-net-kube-proxy` Service forwarding, and external Flex-LAN NFS
+  routing (`flex-gw-*` `routedCidrs` paired with `Site.spec.localCidrs`).
+- **CNI and policy (Cilium `1.20.5`):** Owns Pod veth/IPAM
+  (`ipam.mode: kubernetes`) and eBPF `CiliumNetworkPolicy` enforcement in
+  `routingMode: native` (`ipv4NativeRoutingCIDR`, `enableIPv4Masquerade: false`,
+  `MTU: 1420`) confined to physical/VM NICs (`devices: ["eth+", "en+", "bond+"]`),
+  with `kubeProxyReplacement: false`, `socketLB.enabled: false`, and
+  `encryption.enabled: false`. Avoiding Cilium VXLAN tunnel mode eliminates
+  VXLAN-in-WireGuard double encapsulation
+  ([`Azure/unbounded#1308`](https://github.com/Azure/unbounded/issues/1308)) and
+  bypasses [`cilium/cilium#50366`](https://github.com/cilium/cilium/issues/50366)
+  (where 24-bit VXLAN VNI truncation of node-local CIDR identity `16777217` to
+  `1` / `HOST_ID` causes `cil_from_overlay` on AKS nodes to drop NFS SYN-ACKs).
 - **Operations ownership:** The AKS support policy excludes CNI troubleshooting
   on `networkPlugin: none` clusters, and Unbounded-Net / AKS Flex Node are in
   public preview. The customer or a CNI support vendor owns Unbounded-Net and
@@ -51,10 +62,10 @@ on `networkPlugin: none` clusters:
 | AKS network settings | `networkPlugin: none`, `localDNSProfile.mode: Disabled` on all AKS pools |
 | AKS managed Istio | `asm-1-31` (`asm-1-30+`), explicit `proxyRedirectionMechanism: InitContainers` (never `CNIChaining`), `externalTrafficPolicy: Local` on `svc/aks-istio-ingressgateway-external` |
 | AKS Flex Node agent | `AKSFlexNode v0.4.0` |
-| Unbounded-Net | `v0.27.0` or `v0.30.0` (`kubectl-unbounded` matching operator release; `>= 2` public-IP `extgw1` User-pool gateway nodes with `healthCheckSettings.enabled: true`) |
-| Cilium | `1.20.5` (`ipam.mode: kubernetes`, VXLAN, `devices: ["eth+", "en+", "bond+"]`, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `encryption.enabled: false`, `MTU: 1350`) |
+| Unbounded-Net | `v0.27.0` or `v0.30.0` (`kubectl-unbounded` matching operator release; `node.manageSameSitePodRoutes: true` in `cm/unbounded-net-config`; `Site.spec.tunnelProtocol: WireGuard`; `>= 2` public-IP `extgw1` User-pool gateway nodes with `healthCheckSettings.enabled: true`) |
+| Cilium | `1.20.5` (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR: "10.83.0.0/16"`, `enableIPv4Masquerade: false`, `devices: ["eth+", "en+", "bond+"]`, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `encryption.enabled: false`, `MTU: 1420`) |
 | NFS CSI driver | `csi-driver-nfs v4.11.0` (`nfs.csi.k8s.io`, NFSv4.1) |
-| Flex host kernel / iptables | Linux `7.0+` with `wireguard`, `vxlan`, `xt_owner`, `iptable_nat`, `xt_REDIRECT`, and `NET_ADMIN`-only `iptables-nft` |
+| Flex host kernel / iptables | Linux `7.0+` with `wireguard`, `xt_owner`, `iptable_nat`, `xt_REDIRECT`, and `NET_ADMIN`-only `iptables-nft` |
 
 ## Customer prerequisites and firewall matrix
 
@@ -65,12 +76,22 @@ on `networkPlugin: none` clusters:
 2. **Lock AKS `autoUpgradeChannel: none`:** Coordinate manual AKS patch upgrades
    with the installed Unbounded release's `bootstrap-artifacts-k8s-v*.tar.gz` so
    AKS never drifts ahead of Flex bootstrap artifacts.
-3. **At least 2 public-IP AKS gateway nodes (`extgw1`) in a dedicated `User` pool:**
+3. **At least 2 public-IP AKS gateway nodes (`extgw1`) in a dedicated `User` pool, plus untainted trusted AKS capacity:**
    Keep `extgw1` on a dedicated `User` node pool (`--enable-node-public-ip`,
    `--allowed-host-ports 51820-51899/udp`,
-   `--labels net.unbounded-cloud.io/gateway=aks-public`). Never merge `extgw1`
-   into `system` because Unbounded taints gateway nodes with
-   `net.unbounded-cloud.io/gateway-node=true:NoSchedule`.
+   `--labels net.unbounded-cloud.io/gateway=aks-public`) separate from `system`,
+   **and ensure trusted AKS capacity remains schedulable after `GatewayPool`
+   tainting** — either keep the AKS `System` pool untainted (do **not** set
+   `CriticalAddonsOnly=true:NoSchedule`) or run a separate untainted trusted AKS
+   `User` node pool alongside `extgw1`. Unbounded taints every `GatewayPool` node
+   with `net.unbounded-cloud.io/gateway-node=true:NoSchedule`, and Flex nodes
+   carry gateway or `cetirun.microsoft.com/flex` `NoSchedule` taints. Unbounded's
+   control-plane Deployments (`unbounded-operator`, `unbounded-net-controller`,
+   `machina-controller`) tolerate none of those taints: if `system` carries
+   `CriticalAddonsOnly`, `extgw1` is the only AKS `User` pool, and Flex nodes are
+   tainted, an initially running `unbounded-operator` Pod on `extgw1` survives
+   gateway tainting (`NoSchedule`), but its replacement stays `Pending` when
+   evicted or rolled out, halting Unbounded reconciliation.
 4. **Dedicated Flex gateway nodes outside worker pools:** When `csi-nfs-controller`
    routes to an external Flex-LAN NFS server via `flex-gw-*` (`type: Internal`,
    `routedCidrs`), dedicate separate Flex gateway host(s) outside every Agent
@@ -85,11 +106,10 @@ on `networkPlugin: none` clusters:
      LAN NIC rather than looping into `unbounded0`, and replace any direct
      `flex-site -> extgw1` `SiteGatewayPoolAssignment` with `flex-site -> flex-gw-*`
      (`tunnelProtocol: WireGuard`) plus `GatewayPoolPeering` to `extgw1`.
-   - On Unbounded `v0.27.0` + Cilium `1.20.5`, AKS `hostNetwork` `csi-nfs-controller`
-     connections to `routedCidrs` source from `unbounded0`'s `.1` IP (inside the
-     AKS node's `/24` PodCIDR), so ensure a policy route on `flex-gw-*` returns
-     replies from `<NFS_IP>/32` destined to `<AKS_POD_CIDR>` via `unbounded0`
-     before Cilium's `main`-table `/24` `cilium_host` route. Note upstream
+   - With Unbounded `node.manageSameSitePodRoutes: true` and Cilium
+     `routingMode: native` (no `cilium_vxlan` interface), `flex-gw-*` routes
+     replies from `<NFS_IP>/32` to `<AKS_POD_CIDR>` directly over `unbounded0`
+     with no `flex-gw-*` policy-route workaround needed. Note upstream
      multi-gateway `routedCidrs` return-path symmetry tracking in
      [`Azure/unbounded#1308`](https://github.com/Azure/unbounded/issues/1308)
      (alongside [`Azure/unbounded#930`](https://github.com/Azure/unbounded/pull/930));
@@ -104,13 +124,15 @@ on `networkPlugin: none` clusters:
    in `aks-istio-ingress` so cross-node requests are not SNATed to a `cilium_host`
    IP inside `trustedProxyCIDRs` (which would fail OpenClaw Agent UI proxy
    attribution with `403 proxy_attribution_required`).
-6. **Allow required network paths:**
+6. **Allow required network paths (including site-local internal WireGuard hops and return traffic):**
 
    | Path | Protocol / port | Purpose |
    | --- | --- | --- |
    | Flex nodes -> AKS API server | `TCP 443` | Kubelet, Unbounded, Cilium, and CSI API communication |
-   | Flex nodes / `flex-gw-*` -> AKS `extgw1` public IPs | `UDP 51820-51899` | Outbound Unbounded WireGuard tunnels from NAT-isolated Flex sites |
-   | Inside Unbounded WireGuard tunnel (AKS <-> Flex) | `UDP 8472`, `TCP 4240`, `TCP 10250`, `ICMP` | Cilium VXLAN, `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD |
+   | Ordinary AKS nodes <-> AKS `extgw1` **internal VNet IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard between AKS nodes and `extgw1` gateway members (plus intra-site `manageSameSitePodRoutes` Pod-to-Pod WireGuard across AKS nodes) |
+   | Flex worker nodes <-> site `flex-gw-*` **internal LAN IPs** (bidirectional / return traffic) | `UDP 51820-51899` (each `flex-gw-*` member's advertised `gatewayWireguardPort`) | First-hop site-local Unbounded WireGuard between Flex workers and their site's `flex-gw-*` gateway members (plus intra-site `manageSameSitePodRoutes` Pod-to-Pod WireGuard across same-site Flex nodes) |
+   | Site `flex-gw-*` (or Flex nodes when assigned directly to `extgw1`) <-> AKS `extgw1` **public IPs** (outbound + return traffic) | `UDP 51820-51899` (each `extgw1` member's advertised `gatewayWireguardPort`) | Cross-site Unbounded WireGuard peering / site-to-gateway tunnels from NAT-isolated Flex sites |
+   | Inside Unbounded WireGuard tunnels (AKS <-> Flex) | `TCP 4240`, `TCP 10250`, `ICMP` | `cilium-health`, `konnectivity-agent` kubelet callbacks, PMTUD (Pod traffic is native-routed inside Unbounded WireGuard without VXLAN encapsulation) |
    | Inside Unbounded WireGuard tunnel (approved AKS `csi-nfs-controller` sources -> intended pool export via `flex-gw-*` `routedCidrs`) | `TCP 2049` | Pre-SNAT controller `CreateVolume` / `DeleteVolume` transit to that pool's NFS export (keep each export ACL scoped strictly to its own pool) |
    | Dedicated `flex-gw-*` LAN IPs -> site NFS server | `TCP 2049` | `UNBOUNDED-MASQUERADE` translated controller mounts on the site LAN |
    | Flex worker nodes -> site NFS server | `TCP 2049` | Local-LAN `csi-nfs-node` HOME mounts |
@@ -152,9 +174,12 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
 1. **Install Unbounded-Net first** using a temporary single-context kubeconfig
    isolated to `$TARGET_CONTEXT` (`kubectl-unbounded` reads `current-context` and
    does not accept `--context`), apply customized
-   [`unbounded-net.yaml`](unbounded-net.yaml), and verify `GatewayPool.status`
+   [`unbounded-net.yaml`](unbounded-net.yaml), enable
+   `node.manageSameSitePodRoutes: true` in `unbounded-system/unbounded-net-config`
+   (re-verify this setting after any `kubectl-unbounded` upgrade), and verify
+   Unbounded control-plane rollouts on untainted AKS capacity, `GatewayPool.status`
    membership (`extgw1` `>= 2` registered members and each `flex-gw-*` `>= 1`
-   registered member) and `Node.spec.podCIDR` allocation on every node before
+   registered member), and `Node.spec.podCIDR` allocation on every node before
    installing Cilium (fresh `networkPlugin: none` nodes remain `NotReady` with
    `manageCniPlugin: false` until Cilium installs its CNI configuration in step 2):
 
@@ -174,6 +199,24 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
 
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      apply -f examples/native-sandbox/aks-flex/unbounded-net.yaml
+
+   # Enable intra-site PodCIDR tunneling so Cilium runs in routingMode: native:
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n unbounded-system get cm unbounded-net-config -o json \
+     | python3 -c '
+   import json, sys
+   cm = json.load(sys.stdin)
+   cfg = cm["data"]["config.yaml"]
+   if "manageSameSitePodRoutes: false" in cfg:
+       cm["data"]["config.yaml"] = cfg.replace("manageSameSitePodRoutes: false", "manageSameSitePodRoutes: true", 1)
+   assert "manageSameSitePodRoutes: true" in cm["data"]["config.yaml"], "manageSameSitePodRoutes missing"
+   json.dump(cm, sys.stdout)
+   ' | kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" apply -f -
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n unbounded-system rollout restart ds/unbounded-net-node
+
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n unbounded-system rollout status deploy/unbounded-operator --timeout=5m
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -n unbounded-system rollout status deploy/unbounded-net-controller --timeout=5m
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
@@ -182,9 +225,12 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      get nodes -o custom-columns='NAME:.metadata.name,POD_CIDR:.spec.podCIDR'
    ```
 
-2. **Install Cilium `1.20.5` second** with [`cilium-values.yaml`](cilium-values.yaml)
-   (`devices: ["eth+", "en+", "bond+"]` preserves `unbounded_encap` on
-   `unbounded0`, `MTU: 1350`, and `operator.tolerations` retains `not-ready` /
+2. **Install Cilium `1.20.5` second** with customized
+   [`cilium-values.yaml`](cilium-values.yaml) (`routingMode: native` with
+   `ipv4NativeRoutingCIDR` matching your cluster Pod CIDR supernet,
+   `enableIPv4Masquerade: false`, `devices: ["eth+", "en+", "bond+"]` preserving
+   `unbounded_encap` on `unbounded0` with zero `cilium_vxlan` interface,
+   `MTU: 1420`, and `operator.tolerations` retaining `not-ready` /
    `agent-not-ready` so CRD bootstrap succeeds on `networkPlugin: none`), then
    verify all AKS and Flex nodes reach `Ready` alongside `unbounded-net-node` and
    Flex `unbounded-net-kube-proxy-*` Pods:
@@ -292,8 +338,8 @@ root. Pool exports therefore require `no_root_squash`:
 
 | File | Purpose |
 | --- | --- |
-| [`unbounded-net.yaml`](unbounded-net.yaml) | Pinned Unbounded-Net `Site`, `GatewayPool` (`extgw1` + `flex-gw-*`), `SiteGatewayPoolAssignment`, and `GatewayPoolPeering` manifests |
-| [`cilium-values.yaml`](cilium-values.yaml) | Pinned Cilium `1.20.5` values (`ipam.mode: kubernetes`, VXLAN, `devices` list, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `MTU: 1350`, bootstrap `operator.tolerations`) |
+| [`unbounded-net.yaml`](unbounded-net.yaml) | Pinned Unbounded-Net `Site` (`tunnelProtocol: WireGuard`), `GatewayPool` (`extgw1` + `flex-gw-*`), `SiteGatewayPoolAssignment`, and `GatewayPoolPeering` manifests |
+| [`cilium-values.yaml`](cilium-values.yaml) | Pinned Cilium `1.20.5` values (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR`, `enableIPv4Masquerade: false`, `devices` list, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `MTU: 1420`, bootstrap `operator.tolerations`) |
 | [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml) | Pinned `csi-driver-nfs v4.11.0` values (controller on AKS system pool, node tolerating Flex taints) |
 | [`runtimeclasses.yaml`](runtimeclasses.yaml) | Multi-pool `RuntimeClass` examples with `node-restriction.kubernetes.io/` selectors and `operator: Equal` tolerations |
 | [`platform-v2.json.example`](platform-v2.json.example) | Multi-pool `platform.json` v2 example with synthetic placeholder pins and `Available: false` |
