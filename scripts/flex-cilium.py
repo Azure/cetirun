@@ -1588,15 +1588,14 @@ def _parse_unbounded_manage_same_site_pod_routes(cm_doc):
     return observed_values[0]
 
 
-def _parse_unbounded_same_site_wireguard_port(cm_doc):
-    """Parse configured node WireGuard mesh listen port from data['config.yaml'] (defaults to 51820)."""
+def _parse_unbounded_node_numeric_setting(cm_doc, candidate_keys, default_port):
+    """Parse an integer port setting under `node` in data['config.yaml'] of unbounded-net-config."""
     if not isinstance(cm_doc, dict) or not isinstance(cm_doc.get("data"), dict):
-        return DEFAULT_UNBOUNDED_SAME_SITE_PORT
+        return default_port
     cfg_text = cm_doc["data"].get("config.yaml")
     if not isinstance(cfg_text, str) or not cfg_text.strip():
-        return DEFAULT_UNBOUNDED_SAME_SITE_PORT
+        return default_port
     stripped_doc = cfg_text.strip()
-    port_keys = ("sameSiteWireguardPort", "wireguardPort", "listenPort")
     if stripped_doc.startswith("{"):
         try:
             parsed_json = json.loads(stripped_doc)
@@ -1606,16 +1605,16 @@ def _parse_unbounded_same_site_wireguard_port(cm_doc):
             return "invalid"
         node_sec = parsed_json.get("node")
         if node_sec is None:
-            return DEFAULT_UNBOUNDED_SAME_SITE_PORT
+            return default_port
         if not isinstance(node_sec, dict):
             return "invalid"
-        for pk in port_keys:
+        for pk in candidate_keys:
             if pk in node_sec and node_sec[pk] is not None:
                 pv = node_sec[pk]
                 if type(pv) is int and 1 <= pv <= 65535:
                     return pv
                 return "invalid"
-        return DEFAULT_UNBOUNDED_SAME_SITE_PORT
+        return default_port
 
     observed_ports = []
     current_section = ""
@@ -1638,7 +1637,7 @@ def _parse_unbounded_same_site_wireguard_port(cm_doc):
                 except ValueError:
                     return "invalid"
                 if isinstance(inline_node, dict):
-                    for pk in port_keys:
+                    for pk in candidate_keys:
                         if pk in inline_node and inline_node[pk] is not None:
                             pv = inline_node[pk]
                             observed_ports.append(pv if (type(pv) is int and 1 <= pv <= 65535) else "invalid")
@@ -1649,17 +1648,31 @@ def _parse_unbounded_same_site_wireguard_port(cm_doc):
                 node_child_indent = indent
             if indent == node_child_indent:
                 m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
-                if m_child and m_child.group(1) in port_keys:
+                if m_child and m_child.group(1) in candidate_keys:
                     tok = m_child.group(2).strip().strip("'\"")
                     if tok.isdigit() and 1 <= int(tok) <= 65535:
                         observed_ports.append(int(tok))
                     else:
                         observed_ports.append("invalid")
     if not observed_ports:
-        return DEFAULT_UNBOUNDED_SAME_SITE_PORT
+        return default_port
     if "invalid" in observed_ports or len(set(observed_ports)) > 1:
         return "invalid"
     return observed_ports[0]
+
+
+def _parse_unbounded_same_site_wireguard_port(cm_doc):
+    """Parse configured node WireGuard mesh listen port from data['config.yaml'] (defaults to 51820)."""
+    return _parse_unbounded_node_numeric_setting(
+        cm_doc, ("sameSiteWireguardPort", "wireguardPort", "listenPort"), DEFAULT_UNBOUNDED_SAME_SITE_PORT
+    )
+
+
+def _parse_unbounded_node_healthcheck_port(cm_doc):
+    """Parse configured node tunnel health-check UDP port from data['config.yaml'] (defaults to 9997)."""
+    return _parse_unbounded_node_numeric_setting(
+        cm_doc, ("healthCheckPort", "healthCheckUdpPort"), DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+    )
 
 
 def _is_dedicated_flex_gateway_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, internal_gw_selectors=None):
@@ -2268,12 +2281,21 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         if not isinstance(a_item, dict):
             continue
         a_spec = a_item.get("spec", {}) if isinstance(a_item.get("spec"), dict) else {}
+        a_hc = a_spec.get("healthCheckSettings", {}) if isinstance(a_spec.get("healthCheckSettings"), dict) else {}
+        a_hc_port_raw = a_hc.get("port") if a_hc.get("port") is not None else a_hc.get("udpPort")
+        a_hc_port = (
+            a_hc_port_raw
+            if (type(a_hc_port_raw) is int and 1 <= a_hc_port_raw <= 65535)
+            else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        )
         assignments_summary.append({
             "name": a_item.get("metadata", {}).get("name", ""),
             "enabled": a_spec.get("enabled") is not False,
             "sites": [s for s in (a_spec.get("sites") or []) if isinstance(s, str)],
             "gatewayPools": [g for g in (a_spec.get("gatewayPools") or []) if isinstance(g, str)],
             "tunnelProtocol": str(a_spec.get("tunnelProtocol") or ""),
+            **({"healthCheckEnabled": a_hc.get("enabled") is True} if "enabled" in a_hc else {}),
+            **({"healthCheckPort": a_hc_port} if a_hc.get("enabled") is True or a_hc_port_raw is not None else {}),
         })
 
     peerings_summary = []
@@ -2459,6 +2481,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "nodeDaemonSetReady": unbounded_node_ds_ready,
             "manageSameSitePodRoutes": _parse_unbounded_manage_same_site_pod_routes(unbounded_cfg_cm),
             "sameSiteWireguardPort": _parse_unbounded_same_site_wireguard_port(unbounded_cfg_cm),
+            "nodeHealthCheckPort": _parse_unbounded_node_healthcheck_port(unbounded_cfg_cm),
             "sites": sites_summary,
             "gatewayPools": gw_pools_summary,
             "siteGatewayPoolAssignments": assignments_summary,
@@ -3353,66 +3376,210 @@ def _local_wireguard_leg_valid(entry, expected_members, *, applicable=True):
     return True
 
 
-def _collect_expected_healthcheck_members(unbounded):
-    """Collect {serving_member_name: expected_udp_port} across health-checked GatewayPools and peerings."""
-    members = {}
+def _collect_expected_healthcheck_sessions(unbounded, nodes=None):
+    """Collect enabled inner-tunnel UDP health-check sessions keyed by (role, source, peer, port)."""
     if not isinstance(unbounded, dict):
-        return members
-    peered_hc_ports = {}
-    for pr in (unbounded.get("gatewayPoolPeerings") or []):
-        if isinstance(pr, dict) and pr.get("enabled", True) is not False and pr.get("healthCheckEnabled") is True:
-            hp = pr.get("healthCheckPort")
-            eff_hp = hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
-            for gp_nm in (pr.get("gatewayPools") or []):
-                if isinstance(gp_nm, str) and gp_nm:
-                    peered_hc_ports[gp_nm] = eff_hp
-    for gp in (unbounded.get("gatewayPools") or []):
-        if not isinstance(gp, dict) or not gp.get("name"):
-            continue
-        gp_nm = gp["name"]
-        hc_en = gp.get("healthCheckEnabled") is True or gp_nm in peered_hc_ports
-        if not hc_en:
+        return None
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    gw_pools = [g for g in (unbounded.get("gatewayPools") or []) if isinstance(g, dict) and g.get("name")]
+    gw_pools_by_name = {g["name"]: g for g in gw_pools}
+
+    def _node_site_for_hc(nd, *, is_aks=False):
+        if not isinstance(nd, dict):
+            return ""
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            return lbl_s
+        matched = [
+            s_nm
+            for s_nm, s_doc in sites_by_name.items()
+            if any(
+                addr in net
+                for raw_ip in (nd.get("internalIPs") or [])
+                if (addr := parse_ipv4_address(raw_ip)) is not None
+                for raw_c in (s_doc.get("nodeCidrs") or [])
+                if (net := parse_ipv4_cidr(raw_c)) is not None
+            )
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if is_aks and not matched and "cluster" in sites_by_name and not (sites_by_name["cluster"].get("nodeCidrs") or []):
+            return "cluster"
+        return ""
+
+    site_nodes_map = {}
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if not isinstance(nd, dict) or not nd.get("name"):
+                    continue
+                s_nm = _node_site_for_hc(nd, is_aks=(grp_key == "aks"))
+                if s_nm:
+                    site_nodes_map.setdefault(s_nm, set()).add(nd["name"])
+
+    sessions = []
+    same_pool_gw_pairs = set()
+
+    # 1. Same-pool gateway-to-gateway health sessions for multi-member GatewayPools
+    for gp in gw_pools:
+        if gp.get("healthCheckEnabled") is not True:
             continue
         hp = gp.get("healthCheckPort")
-        eff_hp = (
-            hp
-            if (type(hp) is int and 1 <= hp <= 65535)
-            else peered_hc_ports.get(gp_nm, DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
-        )
-        for m_name in _serving_gateway_names_for_pool(gp):
-            members[m_name] = eff_hp
-    return members
+        eff_hp = hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        serving = sorted(set(_serving_gateway_names_for_pool(gp)))
+        for idx_a in range(len(serving)):
+            for idx_b in range(idx_a + 1, len(serving)):
+                m_a, m_b = serving[idx_a], serving[idx_b]
+                same_pool_gw_pairs.add((m_a, m_b))
+                sessions.append({
+                    "role": "gateway-pool",
+                    "source": m_a,
+                    "peer": m_b,
+                    "gatewayPool": gp["name"],
+                    "port": eff_hp,
+                })
+
+    # 2. Site-to-gateway health sessions per enabled SiteGatewayPoolAssignment (Site -> serving member)
+    seen_s2g = set()
+    for assign in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+            continue
+        if assign.get("healthCheckEnabled") is False:
+            continue
+        a_hp = assign.get("healthCheckPort")
+        for s_name in (assign.get("sites") or []):
+            if not isinstance(s_name, str) or not s_name or (sites_by_name and s_name not in sites_by_name):
+                continue
+            s_node_set = site_nodes_map.get(s_name, set())
+            for gp_name in (assign.get("gatewayPools") or []):
+                gp = gw_pools_by_name.get(gp_name)
+                if not isinstance(gp, dict):
+                    continue
+                if gp.get("healthCheckEnabled") is not True and assign.get("healthCheckEnabled") is not True:
+                    continue
+                gp_hp = gp.get("healthCheckPort")
+                eff_hp = (
+                    a_hp
+                    if (type(a_hp) is int and 1 <= a_hp <= 65535)
+                    else (gp_hp if (type(gp_hp) is int and 1 <= gp_hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+                )
+                for m_name in _serving_gateway_names_for_pool(gp):
+                    if s_node_set and not any(nd_nm != m_name for nd_nm in s_node_set):
+                        continue
+                    s2g_key = (s_name, m_name, gp_name, eff_hp)
+                    if s2g_key not in seen_s2g:
+                        seen_s2g.add(s2g_key)
+                        sessions.append({
+                            "role": "site-to-gateway",
+                            "source": s_name,
+                            "peer": m_name,
+                            "gatewayPool": gp_name,
+                            "port": eff_hp,
+                        })
+
+    # 3. Cross-pool gateway peering health sessions per enabled GatewayPoolPeering
+    seen_peerings = set()
+    for pr in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False or pr.get("healthCheckEnabled") is not True:
+            continue
+        p_hp = pr.get("healthCheckPort")
+        eff_hp = p_hp if (type(p_hp) is int and 1 <= p_hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        p_gps = [g for g in dict.fromkeys(pr.get("gatewayPools") or []) if isinstance(g, str) and g in gw_pools_by_name]
+        for idx_a in range(len(p_gps)):
+            for idx_b in range(idx_a + 1, len(p_gps)):
+                gp_a, gp_b = gw_pools_by_name[p_gps[idx_a]], gw_pools_by_name[p_gps[idx_b]]
+                if gp_a.get("type") == "External" and gp_b.get("type") == "Internal":
+                    src_gp, dst_gp = gp_b, gp_a
+                else:
+                    src_gp, dst_gp = gp_a, gp_b
+                for src_m in _serving_gateway_names_for_pool(src_gp):
+                    for dst_m in _serving_gateway_names_for_pool(dst_gp):
+                        pr_key = (min(src_m, dst_m), max(src_m, dst_m), eff_hp)
+                        if pr_key not in seen_peerings:
+                            seen_peerings.add(pr_key)
+                            sessions.append({
+                                "role": "peering",
+                                "source": src_m,
+                                "peer": dst_m,
+                                "peering": pr.get("name", ""),
+                                "port": eff_hp,
+                            })
+
+    # 4. Ordinary same-Site mesh health sessions when manageSameSitePodRoutes is enabled
+    if unbounded.get("manageSameSitePodRoutes") is True and unbounded.get("nodeHealthCheckEnabled", True) is not False:
+        raw_node_hp = unbounded.get("nodeHealthCheckPort", DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+        node_hp = raw_node_hp if (type(raw_node_hp) is int and 1 <= raw_node_hp <= 65535) else "invalid"
+        for s_name, n_set in sorted(site_nodes_map.items()):
+            n_sorted = sorted(n_set)
+            if len(n_sorted) < 2:
+                continue
+            for idx_a in range(len(n_sorted)):
+                for idx_b in range(idx_a + 1, len(n_sorted)):
+                    n_a, n_b = n_sorted[idx_a], n_sorted[idx_b]
+                    if (n_a, n_b) in same_pool_gw_pairs:
+                        continue
+                    sessions.append({
+                        "role": "same-site",
+                        "site": s_name,
+                        "source": n_a,
+                        "peer": n_b,
+                        "port": node_hp,
+                    })
+
+    return sessions
 
 
-def _tunnel_healthcheck_valid(entry, *, expected_members=None):
-    """Require per-member bidirectional inner-tunnel UDP health-check replies on each serving gateway member."""
+def _tunnel_healthcheck_valid(entry, *, expected_sessions=None):
+    """Require bidirectional inner-tunnel UDP health-check replies for every enabled source-peer relationship."""
     if not isinstance(entry, dict) or entry.get("reachable") is not True:
         return False
-    req_members = expected_members if isinstance(expected_members, dict) else {}
-    if not req_members:
+    if expected_sessions is None or not isinstance(expected_sessions, (list, tuple)):
         return False
-    member_map = (
-        entry.get("members")
-        if isinstance(entry.get("members"), dict)
-        else _parse_wireguard_gateway_reachability_map(entry)
-    )
-    if not isinstance(member_map, dict) or not set(req_members).issubset(set(member_map)):
+    if not expected_sessions:
+        return entry.get("returnReachable") is True or entry.get("bidirectional") is True
+    raw_sessions = entry.get("sessions")
+    if not isinstance(raw_sessions, list) or len(raw_sessions) == 0:
         return False
-    for m_name, exp_port in req_members.items():
-        m_obs = member_map.get(m_name)
-        if not isinstance(m_obs, dict) or m_obs.get("reachable") is not True:
+    for req in expected_sessions:
+        exp_port = req.get("port")
+        if type(exp_port) is not int or not (1 <= exp_port <= 65535):
             return False
-        if not (m_obs.get("returnReachable") is True or m_obs.get("bidirectional") is True):
-            return False
-        obs_port = m_obs.get("port")
-        if obs_port is None and isinstance(m_obs.get("endpoint"), str):
-            parsed = _parse_endpoint_ip_port(m_obs["endpoint"])
-            obs_port = parsed[1] if parsed is not None else "invalid"
-        if obs_port is not None and (type(obs_port) is not int or obs_port != exp_port):
+        req_role = req["role"]
+        matched = False
+        for obs in raw_sessions:
+            if not isinstance(obs, dict) or obs.get("reachable") is not True:
+                continue
+            if not (obs.get("returnReachable") is True or obs.get("bidirectional") is True):
+                continue
+            obs_role = str(obs.get("role") or obs.get("kind") or obs.get("peerRole") or "").strip()
+            if obs_role != req_role:
+                continue
+            obs_src = str(obs.get("source") or obs.get("sourceSite") or obs.get("sourcePeer") or "").strip()
+            obs_peer = str(obs.get("peer") or obs.get("target") or obs.get("member") or "").strip()
+            if req_role == "site-to-gateway":
+                if obs_src != req["source"] or obs_peer != req["peer"]:
+                    continue
+                if obs.get("gatewayPool") and str(obs["gatewayPool"]).strip() != req.get("gatewayPool"):
+                    continue
+            else:
+                if obs_src == obs_peer or {obs_src, obs_peer} != {req["source"], req["peer"]}:
+                    continue
+                if req_role == "same-site" and obs.get("site") and str(obs["site"]).strip() != req.get("site"):
+                    continue
+            obs_port = obs.get("port")
+            if obs_port is None and isinstance(obs.get("endpoint"), str):
+                parsed = _parse_endpoint_ip_port(obs["endpoint"])
+                obs_port = parsed[1] if parsed is not None else "invalid"
+            if type(obs_port) is not int or obs_port != exp_port:
+                continue
+            matched = True
+            break
+        if not matched:
             return False
     if "port" in entry and entry.get("port") is not None:
         top_p = entry.get("port")
-        if type(top_p) is not int or top_p not in set(req_members.values()):
+        if type(top_p) is not int or top_p not in {r["port"] for r in expected_sessions}:
             return False
     return True
 
@@ -3795,9 +3962,9 @@ def check_unbounded_underlay(
             applicable=_flex_local_gateway_hop_required(unbounded, nodes),
         ):
             issues.append("flex-local-wireguard-gateway-legs-unverified")
-        expected_hc_members = _collect_expected_healthcheck_members(unbounded)
+        expected_hc_sessions = _collect_expected_healthcheck_sessions(unbounded, nodes)
         if not _tunnel_healthcheck_valid(
-            firewall.get("unbounded-tunnel-healthcheck"), expected_members=expected_hc_members
+            firewall.get("unbounded-tunnel-healthcheck"), expected_sessions=expected_hc_sessions
         ):
             issues.append("unbounded-tunnel-healthcheck-unverified")
         pop_aks_sites, pop_flex_sites = _collect_populated_mesh_sites(unbounded, nodes)
@@ -4009,6 +4176,8 @@ def check_unbounded_underlay(
             a_name = assign.get("name", "<unnamed>")
             if assign.get("tunnelProtocol") != "WireGuard":
                 issues.append(f"sitegatewaypoolassignment/{a_name}:wireguard-tunnel-protocol-required")
+            if assign.get("healthCheckEnabled") is False:
+                issues.append(f"sitegatewaypoolassignment/{a_name}:healthCheckSettings-enabled-required")
             a_sites = assign.get("sites") if isinstance(assign.get("sites"), list) else []
             a_gps = assign.get("gatewayPools") if isinstance(assign.get("gatewayPools"), list) else []
             if not a_sites or not a_gps:
@@ -4958,7 +5127,7 @@ def evaluate_probe_environment(target, snapshot):
         snapshot.get("unbounded"), nodes
     )
     probe_flex_local_applicable = _flex_local_gateway_hop_required(snapshot.get("unbounded"), nodes)
-    probe_expected_hc_members = _collect_expected_healthcheck_members(snapshot.get("unbounded"))
+    probe_expected_hc_sessions = _collect_expected_healthcheck_sessions(snapshot.get("unbounded"), nodes)
     probe_aks_mesh_sites, probe_flex_mesh_sites = _collect_populated_mesh_sites(
         snapshot.get("unbounded"), nodes
     )
@@ -4982,7 +5151,7 @@ def evaluate_probe_environment(target, snapshot):
                     entry, expected_sites=probe_flex_mesh_sites, expected_port=probe_mesh_port
                 )
             elif path_name == "unbounded-tunnel-healthcheck":
-                reachable = _tunnel_healthcheck_valid(entry, expected_members=probe_expected_hc_members)
+                reachable = _tunnel_healthcheck_valid(entry, expected_sessions=probe_expected_hc_sessions)
             elif path_name == "aks-internal-unbounded-wireguard":
                 reachable = _local_wireguard_leg_valid(
                     entry, probe_aks_local_gws, applicable=True
