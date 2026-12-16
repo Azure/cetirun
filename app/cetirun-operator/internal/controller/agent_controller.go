@@ -1148,7 +1148,15 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 	}
 	if !alreadyDeployed && instance.Spec.Agent.RegistrySecretRef != nil {
-		sa, err := registryServiceAccount(helmValues, instanceServiceName(instance.Name))
+		isolationValues := helmValues
+		if reconciledSandbox {
+			var err error
+			isolationValues, err = prepared.RegistryIsolationValues()
+			if err != nil {
+				return r.registryWaiting(ctx, instance, "RegistryIsolationUnverified")
+			}
+		}
+		sa, err := registryServiceAccount(isolationValues, instanceServiceName(instance.Name))
 		if err != nil {
 			return r.registryWaiting(ctx, instance, "RegistryIsolationUnverified")
 		}

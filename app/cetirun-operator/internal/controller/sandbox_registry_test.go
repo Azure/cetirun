@@ -7,14 +7,19 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/egresscapture"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/ingressmtls"
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -181,4 +186,113 @@ func TestReconciledSandboxRegistryRequiresBootstrap(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestReconciledSandboxRegistryWithManagedProxyControls(t *testing.T) {
+	modes := []struct {
+		name string
+		mtls bool
+		sni  bool
+	}{
+		{name: "fqdn-only", sni: true},
+		{name: "mtls-only", mtls: true},
+		{name: "both", mtls: true, sni: true},
+	}
+	for _, kind := range []string{"openclaw", "hermes"} {
+		for _, mode := range modes {
+			t.Run(kind+"/"+mode.name, func(t *testing.T) {
+				options := []func(*AgentReconciler, client.Client){withNativeHomeAccessMode(t, corev1.ReadWriteOnce)}
+				if mode.mtls {
+					options = append(options, withIngressMTLS(t, kind))
+				}
+				if mode.sni {
+					options = append(options, withObservedSNI(t, kind))
+				}
+				f, _ := reconciledRegistryFixture(t, kind, options...)
+				ctx := context.Background()
+				for range 3 {
+					f.reconcileOK(t)
+				}
+				agent := f.current(t)
+				if agent.Status.RegistryCredentials == nil || f.installer.stages != 1 {
+					t.Fatalf("managed proxy Agent with registrySecretRef did not install: stages=%d conditions=%+v",
+						f.installer.stages, agent.Status.Conditions)
+				}
+				if cond := meta.FindStatusCondition(agent.Status.Conditions, api.ConditionRegistryCredentialsReady); cond == nil || cond.Status != metav1.ConditionTrue {
+					t.Fatalf("registry credentials were not ready: %+v", cond)
+				}
+				pullName, err := registryauth.PullSecretName(agent.UID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				spec := f.workload(t).Spec.Template.Spec
+				if !slices.Equal(spec.ImagePullSecrets, []corev1.LocalObjectReference{{Name: pullName}}) {
+					t.Fatalf("expected pinned pull secret %q, got %+v", pullName, spec.ImagePullSecrets)
+				}
+				if mode.sni && !slices.ContainsFunc(spec.InitContainers, func(c corev1.Container) bool { return c.Name == egresscapture.InitContainerName }) {
+					t.Fatal("observed-SNI capture initializer missing from workload")
+				}
+				if mode.mtls && !mode.sni && !slices.ContainsFunc(spec.Containers, func(c corev1.Container) bool { return c.Name == ingressmtls.ContainerName }) {
+					t.Fatal("ingress mTLS sidecar missing from workload")
+				}
+				// Ensure the registry pull Secret is never mounted as a volume into any container.
+				for _, vol := range spec.Volumes {
+					if vol.Secret != nil && vol.Secret.SecretName == pullName {
+						t.Fatalf("registry pull Secret %q was mounted as volume %q", pullName, vol.Name)
+					}
+				}
+				_ = ctx
+			})
+		}
+	}
+}
+
+func TestReconciledSandboxRegistryWithManagedProxyStillRejectsUnauthorizedSurfacesAndRBAC(t *testing.T) {
+	t.Run("rejects-user-extra-volume", func(t *testing.T) {
+		f, _ := reconciledRegistryFixture(t, "hermes",
+			withNativeHomeAccessMode(t, corev1.ReadWriteOnce),
+			withObservedSNI(t, "hermes"),
+		)
+		ctx := context.Background()
+		agent := f.current(t)
+		agent.Spec.Helm.Values = map[string]runtime.RawExtension{
+			"extraVolumes": {Raw: []byte(`[{"name":"user-extra","emptyDir":{}}]`)},
+		}
+		agent.Generation++
+		if err := f.kube.Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			f.reconcileOK(t)
+		}
+		if f.installer.stages != 0 {
+			t.Fatal("user-injected extraVolumes bypassed registry isolation")
+		}
+		cond := meta.FindStatusCondition(f.current(t).Status.Conditions, api.ConditionRegistryCredentialsReady)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "RegistryIsolationUnverified" {
+			t.Fatalf("expected RegistryIsolationUnverified for user extraVolumes, got %+v", cond)
+		}
+	})
+
+	t.Run("rejects-rbac-allowed-subject-access-review", func(t *testing.T) {
+		f, _ := reconciledRegistryFixture(t, "hermes",
+			withNativeHomeAccessMode(t, corev1.ReadWriteOnce),
+			withObservedSNI(t, "hermes"),
+		)
+		audit := f.r.Client.(*registryAuditClient)
+		audit.allow.Store(true)
+		for range 2 {
+			f.reconcileOK(t)
+		}
+		if f.installer.stages != 0 {
+			t.Fatal("allowed SubjectAccessReview bypassed registry isolation with managed proxy")
+		}
+		cond := meta.FindStatusCondition(f.current(t).Status.Conditions, api.ConditionRegistryCredentialsReady)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "RegistryIsolationUnverified" {
+			t.Fatalf("expected RegistryIsolationUnverified on SAR failure, got %+v", cond)
+		}
+		if !strings.Contains(cond.Message, "Registry credentials are not synchronized") {
+			t.Fatalf("unexpected condition message: %+v", cond)
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/ingressmtls"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/observability"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -395,6 +396,70 @@ func (b *Bundle) Apply(values map[string]any) (map[string]any, error) {
 	}
 	if b.input.Controls.EgressSNI != nil {
 		if err := b.applyEgressSNI(out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// RegistryIsolationValues returns a clone of values with operator-managed
+// Sandbox proxy sidecars, volumes, and volume mounts removed only when each
+// field matches this bundle's exact managed controls and never references the
+// Agent's registry pull Secret. Any user-supplied or modified mount surface
+// stays present so registry isolation checks reject it fail-closed.
+func (b *Bundle) RegistryIsolationValues(values map[string]any) (map[string]any, error) {
+	if b == nil {
+		return nil, fmt.Errorf("Sandbox bundle is unavailable")
+	}
+	out, err := clone(values)
+	if err != nil {
+		return nil, err
+	}
+	if b.input.Controls.IngressMTLS == nil && b.input.Controls.EgressSNI == nil {
+		return out, nil
+	}
+	if b.input.ImagePullSecret != nil && b.input.Controls.IngressMTLS != nil &&
+		b.input.Controls.IngressMTLS.ServerSecret.Name == b.input.ImagePullSecret.Name {
+		return nil, fmt.Errorf("managed ingress TLS Secret collides with registry pull Secret")
+	}
+	var managedSidecars []corev1.Container
+	var managedVolumes []corev1.Volume
+	var managedMounts []corev1.VolumeMount
+	if b.input.Controls.IngressMTLS != nil {
+		if b.input.Controls.EgressSNI == nil {
+			managedSidecars = []corev1.Container{b.mtlsContainer()}
+		}
+		managedVolumes = append(managedVolumes, b.mtlsVolumes()...)
+		managedMounts = []corev1.VolumeMount{{Name: "ingress-public", MountPath: ingressmtls.PublicPath, ReadOnly: true}}
+	}
+	if b.input.Controls.EgressSNI != nil {
+		managedVolumes = append(managedVolumes, b.egressVolumes()...)
+	}
+	clearIfExact := func(key string, expected any) error {
+		if !nonzeroValue(out[key]) {
+			return nil
+		}
+		encoded, err := jsonValue(expected)
+		if err != nil {
+			return err
+		}
+		if equalJSON(out[key], encoded) {
+			out[key] = []any{}
+		}
+		return nil
+	}
+	if len(managedSidecars) != 0 {
+		if err := clearIfExact("sidecars", managedSidecars); err != nil {
+			return nil, err
+		}
+	}
+	if len(managedVolumes) != 0 {
+		if err := clearIfExact("extraVolumes", managedVolumes); err != nil {
+			return nil, err
+		}
+	}
+	if len(managedMounts) != 0 {
+		if err := clearIfExact("extraVolumeMounts", managedMounts); err != nil {
 			return nil, err
 		}
 	}
