@@ -494,11 +494,16 @@ the request, where the Responses API refuses it. The guard moves it into the
 request's own `reasoning`, else the request's `reasoning_effort`, which
 LiteLLM sends as that object. An effort that is already in that object wins.
 `extra_body` passes LiteLLM's mapper and `additional_drop_params`, and the
-request's own reasoning does not. So when `additional_drop_params` would remove
-the effort from the request's own reasoning, or LiteLLM's mapper takes no
-reasoning for the model, the guard puts the effort into a new `reasoning`
-object of `extra_body`. That object replaces the request's own reasoning, so
-it also gets what LiteLLM sends of it. The guard then
+request's own reasoning does not. So when the request's own reasoning would not
+bring the provider each field of the default, because `additional_drop_params`
+remove one, or LiteLLM's mapper refuses an effort for the model, the guard
+puts the reasoning that the provider should get into a new `reasoning` object
+of `extra_body`, which replaces the request's own reasoning. That object has
+the request's own fields as LiteLLM sends them, which win, and the default's
+other fields. A request's `default` that LiteLLM sends as no effort to a
+deployment that declares its levels wins too, and so does LiteLLM's automatic
+summary. A field of the request's own that `additional_drop_params` remove
+stays out. The guard then
 changes the effort in the same way. An effort of `default` in the `reasoning`
 object of `extra_body` goes for a deployment that declares its levels in
 `model_info.reasoning_effort_levels`. LiteLLM sends no effort for `default` to

@@ -489,7 +489,7 @@ EXTRA_BODY_EFFORT = "extra_body.reasoning_effort"
 EXTRA_BODY_REASONING = "extra_body.reasoning"
 # Why a default effort in a Responses API call's extra_body would not reach the
 # provider in the call's own reasoning, which goes through LiteLLM's mapper and
-# the call's drops, as the extra_body does not (extra_body_effort_lost).
+# the call's drops, as the extra_body does not (default_reasoning_lost).
 DROPS_LOSE_REASONING = "the call's additional_drop_params"
 MAPPER_LOSES_REASONING = "LiteLLM's mapper, which takes no reasoning for the model"
 # The fields that hold a reasoning object of the Responses API, which keeps its
@@ -2215,7 +2215,10 @@ def exercise_call_changes():
     not reason, loses it, also under a name with a path and where the call's additional_drop_params remove reasoning,
     which LiteLLM removes from what its mapper gets only. A default effort that the call's own reasoning would lose, to
     the call's additional_drop_params or to LiteLLM's mapper, which takes no reasoning for gpt-4o that declares low and
-    high, goes into a new reasoning object of extra_body instead."""
+    high, goes into a new reasoning object of extra_body instead, with the call's own fields as LiteLLM sends them: an
+    effort of default that LiteLLM resolves to none keeps the default out, a summary without an effort stays, the
+    default's summary goes past a drop of reasoning.summary, a summary alone past a drop of reasoning, and LiteLLM's
+    automatic summary stays where the drops remove the call's effort alone."""
 
     def deployment(name, model, info=None, **params):
         params = {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
@@ -2415,11 +2418,36 @@ def exercise_call_changes():
                                 additional_drop_params=["reasoning"], extra_body={"reasoning_effort": "high"})
     folded_declared = deployment(f"{EXERCISE_MODEL}-responses-effort-declared", "openai/gpt-4o",
                                  {DECLARED_EFFORTS: ["low", "high"]}, extra_body={"reasoning_effort": "high"})
+    # The call's own fields win as LiteLLM sends them, also an effort of default that it resolves to none for gpt-4o
+    # that declares low and high and allows reasoning, and a summary that LiteLLM's mapper sends without an effort; the
+    # default's other fields go past the drops, without the call's fields that the drops remove; and LiteLLM's
+    # automatic summary stays where the drops remove the effort alone.
+    folded_declared_default = deployment(f"{EXERCISE_MODEL}-responses-effort-declared-default", "openai/gpt-4o",
+                                         {DECLARED_EFFORTS: ["low", "high"]}, allowed_openai_params=["reasoning"],
+                                         extra_body={"reasoning_effort": "high"})
+    folded_declared_summary = deployment(f"{EXERCISE_MODEL}-responses-effort-declared-summary", "openai/gpt-4o",
+                                         {DECLARED_EFFORTS: ["low", "high"]}, extra_body={"reasoning_effort": "high"})
+    folded_default_summary = deployment(f"{EXERCISE_MODEL}-responses-effort-default-summary", "openai/gpt-5.1",
+                                        additional_drop_params=["reasoning.summary"],
+                                        extra_body={"reasoning_effort": {"effort": "high", "summary": "detailed"}})
+    folded_summary_only = deployment(f"{EXERCISE_MODEL}-responses-effort-summary-only", "openai/gpt-5.1",
+                                     additional_drop_params=["reasoning"],
+                                     extra_body={"reasoning_effort": {"summary": "auto"}})
+    folded_auto_summary = deployment(f"{EXERCISE_MODEL}-responses-effort-auto-summary", "openai/gpt-5.1",
+                                     additional_drop_params=["reasoning.effort"],
+                                     extra_body={"reasoning_effort": "high"})
+    # A default of default goes into the call's own reasoning, where LiteLLM sends no effort for it to gpt-5.1 that
+    # declares low and high: no new object.
+    folded_plain_default = deployment(f"{EXERCISE_MODEL}-responses-effort-plain-default", "openai/gpt-5.1",
+                                      {DECLARED_EFFORTS: ["low", "high"]},
+                                      extra_body={"reasoning_effort": DEFAULT_EFFORT})
     router = importlib.import_module(ROUTER_MODULE).Router(
         model_list=[*(target for target, _ in (*refused, *kept)),
                     *(target for target, _, _ in (*responses, *levels, *inner)), *relayed, defaulted, undeclared,
                     lowered, strict, overlaid, overlaid_low, both, allowed_low, split, chat_only, folded, folded_chat,
-                    overlaid_default, overlaid_refused, overlaid_dropped, folded_dropped, folded_declared])
+                    overlaid_default, overlaid_refused, overlaid_dropped, folded_dropped, folded_declared,
+                    folded_declared_default, folded_declared_summary, folded_default_summary, folded_summary_only,
+                    folded_auto_summary, folded_plain_default])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -2468,6 +2496,20 @@ def exercise_call_changes():
         await router.aresponses(model=overlaid_dropped["model_name"], input=EXERCISE_MODEL)
         await router.aresponses(model=folded_dropped["model_name"], input=EXERCISE_MODEL)
         await router.aresponses(model=folded_declared["model_name"], input=EXERCISE_MODEL)
+        await router.aresponses(model=folded_declared_default["model_name"], input=EXERCISE_MODEL,
+                                reasoning={"effort": DEFAULT_EFFORT, "summary": "auto"})
+        await router.aresponses(model=folded_declared_summary["model_name"], input=EXERCISE_MODEL,
+                                reasoning={"summary": "auto"})
+        await router.aresponses(model=folded_default_summary["model_name"], input=EXERCISE_MODEL)
+        await router.aresponses(model=folded_summary_only["model_name"], input=EXERCISE_MODEL)
+        automatic = getattr(litellm, "reasoning_auto_summary", False)
+        litellm.reasoning_auto_summary = True
+        try:
+            await router.aresponses(model=folded_auto_summary["model_name"], input=EXERCISE_MODEL,
+                                    reasoning_effort="low")
+        finally:
+            litellm.reasoning_auto_summary = automatic
+        await router.aresponses(model=folded_plain_default["model_name"], input=EXERCISE_MODEL)
         for target, params, _ in inner:
             with contextlib.suppress(Exception):
                 await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, num_retries=0, **params)
@@ -2520,6 +2562,13 @@ def exercise_call_changes():
     overlaid_dropped_call = seen.get((overlaid_dropped["model_name"], "responses")) or {}
     folded_dropped_call = seen.get((folded_dropped["model_name"], "responses")) or {}
     folded_declared_call = seen.get((folded_declared["model_name"], "responses")) or {}
+    declared_default_call = seen.get((folded_declared_default["model_name"], "responses")) or {}
+    declared_summary_call = seen.get((folded_declared_summary["model_name"], "responses")) or {}
+    default_summary_call = seen.get((folded_default_summary["model_name"], "responses")) or {}
+    summary_only_call = seen.get((folded_summary_only["model_name"], "responses")) or {}
+    auto_summary = ((seen.get((folded_auto_summary["model_name"], "responses")) or {}).get("extra_body") or {}).get(
+        "reasoning") or {}
+    plain_default_call = seen.get((folded_plain_default["model_name"], "responses")) or {}
     return (answered and all(call is not None and call.get("temperature") == 0 for call in (*left, *sent))
             and all(call is not None and changed_as_expected(call, params, changed) for call, params, changed in judged)
             and efforts == [effort for _, _, effort in (*levels, *inner)] and default == {"reasoning_effort": "xhigh"}
@@ -2543,7 +2592,15 @@ def exercise_call_changes():
             and folded_dropped_call.get("extra_body") == {"reasoning": {"effort": "high"}}
             and folded_dropped_call.get(ADDITIONAL_DROPS) == ["reasoning"]
             and folded_declared_call.get("extra_body") == {"reasoning": {"effort": "high"}}
-            and "reasoning" not in folded_declared_call)
+            and "reasoning" not in folded_declared_call
+            and declared_default_call.get("extra_body") == {}
+            and declared_default_call.get("reasoning") == {"effort": DEFAULT_EFFORT, "summary": "auto"}
+            and declared_summary_call.get("extra_body") == {"reasoning": {"effort": "high", "summary": "auto"}}
+            and default_summary_call.get("extra_body") == {"reasoning": {"effort": "high", "summary": "detailed"}}
+            and summary_only_call.get("extra_body") == {"reasoning": {"summary": "auto"}}
+            and auto_summary.get("effort") == "high" and bool(auto_summary.get("summary"))
+            and plain_default_call.get("extra_body") == {}
+            and plain_default_call.get("reasoning") == {"effort": DEFAULT_EFFORT})
 
 
 def exercise_websocket_turns():
@@ -4300,9 +4357,10 @@ def fold_extra_body_effort(request_kwargs, deployment=None):
     reasoning object; the call's own fields win there, an effort of its own too, as for a turn of a native Responses
     WebSocket, over which LiteLLM lays the extra_body as well (fold_turn_effort). The extra_body passes the call's
     additional_drop_params and LiteLLM's mapper, as such a turn does, and the call's own reasoning does not: where the
-    effort would not reach the provider there (extra_body_effort_lost), it goes into a new reasoning object of the
-    extra_body instead, over what LiteLLM sends of the call's own reasoning (responses_sent), which that object replaces
-    on the wire. The guard then judges the effort as the call's own (send_taken_effort). A call that LiteLLM makes
+    call's own reasoning would not bring the provider each field that it should get, the call's own as LiteLLM sends
+    them and the default's other fields (default_reasoning_lost), those go into a new reasoning object of the extra_body
+    instead, which that object replaces on the wire. The guard then judges the effort as the call's own
+    (send_taken_effort). A call that LiteLLM makes
     through Chat Completions keeps it: Chat Completions takes reasoning_effort at the top, and the hook of that call
     judges it there. A call whose route the guard cannot tell (responses_route) keeps it too, as the guard's other
     judgments of the route leave such a call. In the reasoning object of the extra_body, an effort of default goes
@@ -4326,36 +4384,85 @@ def fold_extra_body_effort(request_kwargs, deployment=None):
     field = next((name for name in ("reasoning", "reasoning_effort") if request_kwargs.get(name) is not None),
                  "reasoning")
     own = request_kwargs.get(field)
+    if field == "reasoning_effort" and isinstance(own, str) and deployment is not None:
+        own = requested_reasoning(request_kwargs, deployment)
     kept = dict(own) if isinstance(own, dict) else {} if own is None else {"effort": own}
     fields = {**default, **kept}
-    lost = None if deployment is None else extra_body_effort_lost(request_kwargs, deployment, fields)
+    lost = None if deployment is None else default_reasoning_lost(request_kwargs, deployment, field, fields, default)
     if lost is None:
         if fields == kept:
             return value, None, None
         set_effort_value(request_kwargs, field, fields)
         return value, field, None
-    sent = None if lost == MAPPER_LOSES_REASONING else responses_sent(request_kwargs, deployment).get("reasoning")
-    fields = {**default, **(dict(sent) if isinstance(sent, dict) else {})}
-    if not fields:
-        return value, None, None
-    set_effort_value(request_kwargs, EXTRA_BODY_REASONING, fields)
-    return value, EXTRA_BODY_REASONING, lost
+    why, provided = lost
+    set_effort_value(request_kwargs, EXTRA_BODY_REASONING, provided)
+    return value, EXTRA_BODY_REASONING, why
 
 
-def extra_body_effort_lost(request_kwargs, deployment, fields):
-    """Why the effort of the reasoning in fields would not reach the provider as the call's own reasoning, which
-    LiteLLM sends through its mapper and after the call's additional_drop_params: the mapper takes no reasoning for the
-    model, as it judges the model by its name (mapper_refuses_any_reasoning), asked without those drops, which remove
-    the reasoning from the probe too; or the drops remove the effort (without_configured_drops). None where it would
-    reach the provider, also where LiteLLM resolves the effort itself, such as default for a deployment that declares
-    its levels, and where fields have no effort."""
-    if effort_level(fields) is None:
+def requested_reasoning(request_kwargs, deployment):
+    """The reasoning object that LiteLLM's Responses API builds from a call before it resolves its effort: the call's
+    reasoning object, else its reasoning_effort, an object as it is, and a level with the summary that LiteLLM adds
+    where its automatic summary is on (map_reasoning_effort); None without either."""
+    reasoning = request_kwargs.get("reasoning")
+    if reasoning is not None:
+        return reasoning
+    effort = request_kwargs.get("reasoning_effort")
+    if effort is None or isinstance(effort, dict):
+        return effort
+    summary = automatic_reasoning_summary(deployment)
+    return {"effort": effort} if summary is None else {"effort": effort, "summary": summary}
+
+
+def automatic_reasoning_summary(deployment):
+    """The summary that LiteLLM's Responses API adds to the reasoning object that it builds from a level of a call's
+    reasoning_effort, where its automatic summary is on (reasoning_auto_summary, or LITELLM_REASONING_AUTO_SUMMARY), for
+    the deployment's model (opt_in_auto_reasoning_summary); None where it is off or the guard cannot tell."""
+    found = deployment_provider(deployment)
+    if found is None:
         return None
-    judged = {name: item for name, item in request_kwargs.items() if name != ADDITIONAL_DROPS}
-    if mapper_refuses_any_reasoning(judged, deployment):
-        return MAPPER_LOSES_REASONING
-    kept = without_configured_drops({"reasoning": fields}, configured_drops(request_kwargs)).get("reasoning")
-    return DROPS_LOSE_REASONING if effort_level(kept) is None else None
+    name, provider, _ = found
+    try:
+        summary = importlib.import_module(RESPONSES_UTILS_MODULE).opt_in_auto_reasoning_summary(name, provider)
+    except Exception:  # noqa: BLE001
+        return None
+    return summary if isinstance(summary, str) and summary else None
+
+
+def default_reasoning_lost(request_kwargs, deployment, field, fields, default):
+    """Where the call's own reasoning, with the default of its extra_body under its fields, would not bring the provider
+    the reasoning that it should get: (why, that reasoning), or None, also where the guard cannot tell.
+
+    LiteLLM sends the call's own reasoning (requested_reasoning) after it resolves the effort, removes what the call's
+    additional_drop_params name, and runs its mapper, which refuses or drops the whole object where that asks for an
+    effort and the model, by the price table, does not reason (responses_mapped); the extra_body passes all three. The
+    provider should get each field of the call's own that the drops leave, as LiteLLM resolves it, so also no effort
+    for an effort of default that LiteLLM resolves to none, and each other field of the default, as the extra_body
+    brings it, with its effort as LiteLLM would resolve it for the call, so that a default of default is no effort for
+    a deployment that declares its levels too; a field of the call's that the drops remove is not restored. Where the
+    call's own reasoning would not bring each of these fields (delivered), they go into a new reasoning object of the
+    extra_body, which replaces the call's own on the wire: why is the call's additional_drop_params where they remove
+    such a field, else LiteLLM's mapper."""
+    candidate = dict(request_kwargs)
+    set_effort_value(candidate, field, fields)
+    mapped = responses_mapped(candidate, deployment)
+    if mapped is None:
+        return None
+    drops = configured_drops(request_kwargs)
+    own = requested_reasoning(request_kwargs, deployment)
+    own = own if isinstance(own, dict) else None
+    asked = without_configured_drops({"reasoning": own}, drops).get("reasoning") if own is not None else None
+    view = {name: item for name, item in request_kwargs.items() if name not in REASONING_PARAMETERS}
+    sent = responses_sent({**view, "reasoning": own}, deployment).get("reasoning") if own is not None else None
+    added = {name: item for name, item in default.items() if not (isinstance(asked, dict) and name in asked)}
+    resolved = responses_reasoning({**view, "reasoning": added}, deployment)[0] if added else None
+    provided = {**(dict(resolved) if isinstance(resolved, dict) else {}),
+                **(dict(sent) if isinstance(sent, dict) else {})}
+    delivered = mapped.get("reasoning")
+    if set(provided) <= set(delivered if isinstance(delivered, dict) else ()):
+        return None
+    dropped = without_configured_drops({"reasoning": fields}, drops).get("reasoning")
+    return (DROPS_LOSE_REASONING if not set(provided) <= set(dropped if isinstance(dropped, dict) else ())
+            else MAPPER_LOSES_REASONING), provided
 
 
 def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=True):
@@ -5314,10 +5421,10 @@ class Guard(CustomLogger):
                     "; the reasoning object that it gets keeps its own effort" if effort_level(effort) else "")
             elif lost is not None:
                 verbose_proxy_logger.warning(
-                    "CetiRun guard: moved extra_body.reasoning_effort %s into a new extra_body.reasoning of a request "
-                    "%s %s, as the Responses API refuses a reasoning_effort of its own, and the request's own "
-                    "reasoning would lose it to %s. That object replaces the request's own reasoning.", effort, target,
-                    model, lost)
+                    "CetiRun guard: moved extra_body.reasoning_effort %s, under the request's own fields, into a new "
+                    "extra_body.reasoning %s of a request %s %s, as the Responses API refuses a reasoning_effort of "
+                    "its own, and the request's own reasoning would lose them to %s. That object replaces the "
+                    "request's own reasoning.", effort, kwargs["extra_body"].get("reasoning"), target, model, lost)
             else:
                 verbose_proxy_logger.warning(
                     "CetiRun guard: moved extra_body.reasoning_effort %s into %s of a request %s %s, as the Responses "
