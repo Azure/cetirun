@@ -159,6 +159,76 @@ def _validate_nfs_mount_options(mount_opts):
     return ""
 
 
+NFS_PROVISIONER_SECRET_PARAM_KEYS = frozenset({
+    "csi.storage.k8s.io/provisioner-secret-name",
+    "csi.storage.k8s.io/provisioner-secret-namespace",
+    "provisioner-secret-name",
+    "provisioner-secret-namespace",
+    "secretname",
+    "secretnamespace",
+})
+
+
+def _validate_nfs_delete_options_override(params):
+    """Reject unverified provisioner-secret or read-only parameter mount overrides used during DeleteVolume."""
+    if not isinstance(params, dict):
+        return ""
+    for raw_k, raw_v in params.items():
+        if not isinstance(raw_k, str):
+            continue
+        k_low = raw_k.strip().lower()
+        if k_low in NFS_PROVISIONER_SECRET_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
+            return f"nfs-provisioner-secret-delete-options-unverified:{k_low}"
+        if k_low in ("mountoptions", "deletemountoptions") and raw_v is not None:
+            raw_s = str(raw_v)
+            if not raw_s.strip():
+                return f"nfs-delete-mount-options-override-invalid:{k_low}"
+            override_err = _validate_nfs_mount_options([raw_s])
+            if override_err:
+                return f"nfs-delete-mount-options-override-{override_err}"
+    return ""
+
+
+def _extract_gateway_pool_node_companions(gpn_doc):
+    """Extract active GatewayPoolNode companion objects mapped as pool_name -> set of node names."""
+    by_pool = {}
+    if not isinstance(gpn_doc, dict):
+        return by_pool
+    for item in gpn_doc.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        if meta.get("deletionTimestamp"):
+            continue
+        status = item.get("status") if isinstance(item.get("status"), dict) else {}
+        if status.get("ready") is False or status.get("healthy") is False:
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+        gp_name = (
+            spec.get("gatewayPool")
+            or spec.get("gatewayPoolName")
+            or spec.get("pool")
+            or labels.get("net.unbounded-cloud.io/gateway-pool")
+            or ""
+        )
+        if not gp_name and isinstance(meta.get("ownerReferences"), list):
+            for owner in meta["ownerReferences"]:
+                if isinstance(owner, dict) and owner.get("kind") == "GatewayPool" and owner.get("name"):
+                    gp_name = str(owner["name"])
+                    break
+        node_name = (
+            spec.get("nodeName")
+            or spec.get("node")
+            or labels.get("net.unbounded-cloud.io/node")
+            or labels.get("kubernetes.io/hostname")
+            or ""
+        )
+        if isinstance(gp_name, str) and gp_name.strip() and isinstance(node_name, str) and node_name.strip():
+            by_pool.setdefault(gp_name.strip(), set()).add(node_name.strip())
+    return by_pool
+
+
 def _extract_non_masquerade_spec(spec_obj):
     """Extract nonMasqueradeCidrs and masqueradeEnabled from an Unbounded Site or GatewayPool spec."""
     if not isinstance(spec_obj, dict):
@@ -1835,6 +1905,9 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     site_peerings_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "sitepeerings.net.unbounded-cloud.io", "-o", "json"]) or {}
     )
+    gw_pool_nodes_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
     cetirun_cms_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
     )
@@ -2266,6 +2339,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         if isinstance(p, dict) and str(p.get("mode") or "").lower() == "user"
     }
 
+    gpn_companions_by_pool = _extract_gateway_pool_node_companions(gw_pool_nodes_doc)
     gw_pools_summary = []
     for gp_item in raw_gw_pools:
         gp_name = gp_item.get("metadata", {}).get("name", "")
@@ -2322,7 +2396,8 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             })
             if pub_ips:
                 published_gw_ext_ips[n_clean] = pub_ips
-        published_gw_set = set(published_gw_nodes)
+        companion_gw_nodes = sorted(gpn_companions_by_pool.get(gp_name, set()))
+        confirmed_gw_set = set(published_gw_nodes) & set(companion_gw_nodes)
         non_overlapping_tainted = [
             n for n in matched
             if n.get("name") not in set(worker_overlap_nodes)
@@ -2330,7 +2405,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         ]
         ready_matched = [
             n for n in non_overlapping_tainted
-            if n.get("ready") is True and n.get("name") in published_gw_set
+            if n.get("ready") is True and n.get("name") in confirmed_gw_set
         ]
         gp_ep_ctx = {
             "publishedEndpoints": published_gw_eps,
@@ -2358,6 +2433,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "routedCidrs": [c for c in (gp_spec.get("routedCidrs") or []) if isinstance(c, str)],
             "matchedNodes": sorted(n["name"] for n in matched if n.get("name")),
             "publishedNodes": published_gw_nodes,
+            "gatewayPoolNodes": companion_gw_nodes,
             **({"publishedEndpoints": published_gw_eps} if published_gw_eps else {}),
             **({"publishedInternalEndpoints": published_gw_int_eps} if published_gw_int_eps else {}),
             **({"publishedExternalIPs": published_gw_ext_ips} if published_gw_ext_ips else {}),
@@ -2493,8 +2569,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         for p_key, p_cfg in plat_pools.items():
             if not isinstance(p_cfg, dict) or p_cfg.get("type", "container") != "container":
                 continue
-            p_stor = p_cfg.get("storage") if isinstance(p_cfg.get("storage"), dict) else {}
-            allowed_h = p_stor.get("allowedHomeStorageClasses")
+            allowed_h = p_cfg.get("allowedHomeStorageClasses")
             if isinstance(allowed_h, list) and allowed_h:
                 expected_home_by_pool[str(p_key)] = [str(s) for s in allowed_h if isinstance(s, str) and s]
 
@@ -4282,6 +4357,13 @@ def check_unbounded_nfs_routing_and_storage(
         gp_sel = gp.get("nodeSelector") if isinstance(gp.get("nodeSelector"), dict) else {}
         has_pub = isinstance(gp.get("publishedNodes"), list)
         pub_set = {str(x) for x in (gp.get("publishedNodes") or []) if isinstance(x, str) and x}
+        has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+        gpn_set = {str(x) for x in (gp.get("gatewayPoolNodes") or []) if isinstance(x, str) and x}
+        pub_ext_ips_map = (
+            gp.get("publishedExternalIPs")
+            if isinstance(gp.get("publishedExternalIPs"), dict)
+            else {}
+        )
         untainted_m = set(gp.get("untaintedGatewayNodes") or [])
         sys_pool_m = set(gp.get("systemPoolNodes") or [])
         overlap_m = set(gp.get("workerOverlapNodes") or [])
@@ -4290,6 +4372,9 @@ def check_unbounded_nfs_routing_and_storage(
         if has_pub:
             eff_ready = min(eff_ready, len(pub_set))
             eff_pub = min(eff_pub, len(pub_set))
+        if has_gpn:
+            eff_ready = min(eff_ready, len(gpn_set))
+            eff_pub = min(eff_pub, len(gpn_set))
 
         if all_nodes_combined and gp_sel:
             sel_matched = [nd for nd in all_nodes_combined if _node_matches_selector(nd.get("labels", {}), gp_sel)]
@@ -4312,6 +4397,7 @@ def check_unbounded_nfs_routing_and_storage(
                 and nd["name"] not in untainted_m
                 and nd["name"] not in overlap_m
                 and (not has_pub or nd["name"] in pub_set)
+                and (not has_gpn or nd["name"] in gpn_set)
             ]
             enrolled_ready = []
             for nd in cand_ready:
@@ -4321,18 +4407,18 @@ def check_unbounded_nfs_routing_and_storage(
                 else:
                     claimed_gw_enrollment[nd["name"]] = gp_name
                     enrolled_ready.append(nd)
-            if "readyNodeCount" in gp or has_pub:
+            if "readyNodeCount" in gp or has_pub or has_gpn:
                 eff_ready = min(eff_ready, len(enrolled_ready))
             else:
                 eff_ready = len(enrolled_ready)
             if gp_type == "External":
                 enrolled_pub = [
                     nd for nd in enrolled_ready
-                    if nd.get("externalIPs")
+                    if (nd.get("externalIPs") or pub_ext_ips_map.get(nd["name"]))
                     and str(nd.get("providerID", "")).lower().startswith("azure://")
                     and nd["name"] not in sys_pool_m
                 ]
-                if "readyPublicIPNodeCount" in gp or has_pub:
+                if "readyPublicIPNodeCount" in gp or has_pub or has_gpn:
                     eff_pub = min(eff_pub, len(enrolled_pub))
                 else:
                     eff_pub = len(enrolled_pub)
@@ -4346,6 +4432,8 @@ def check_unbounded_nfs_routing_and_storage(
         effective_gp_ready_pub[gp_name] = eff_pub
         if gp_type == "External":
             external_gws[gp_name] = gp
+            if gp.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"external-gateway-wireguard-tunnel-protocol-required:{gp_name}")
             if sys_pool_m:
                 issues.append(
                     f"gatewaypool/{gp_name}:external-gateway-must-use-dedicated-user-pool:{','.join(sorted(sys_pool_m))}"
@@ -4354,7 +4442,7 @@ def check_unbounded_nfs_routing_and_storage(
             internal_gws[gp_name] = gp
             if not gp_sel or any(not str(k).startswith(NODE_RESTRICTION_PREFIX) for k in gp_sel):
                 issues.append(f"internal-gateway-node-restriction-selector-required:{gp_name}")
-            if gp.get("tunnelProtocol") and gp.get("tunnelProtocol") != "WireGuard":
+            if gp.get("tunnelProtocol") != "WireGuard":
                 issues.append(f"internal-gateway-wireguard-tunnel-protocol-required:{gp_name}")
             if eff_ready < 1:
                 issues.append(f"internal-gateway-no-ready-nodes:{gp_name}")
@@ -4398,7 +4486,7 @@ def check_unbounded_nfs_routing_and_storage(
         for gp_name in site_to_gws.get(c_site, [])
         if gp_name in external_gws
         and c_site in gw_to_sites.get(gp_name, set())
-        and external_gws[gp_name].get("tunnelProtocol", "WireGuard") == "WireGuard"
+        and external_gws[gp_name].get("tunnelProtocol") == "WireGuard"
         and effective_gp_ready_pub.get(gp_name, 0) >= 2
     }
     if not controller_sites and external_gws:
@@ -4406,7 +4494,7 @@ def check_unbounded_nfs_routing_and_storage(
         controller_ext_gws = {
             gp_name
             for gp_name, gp_doc in external_gws.items()
-            if gp_doc.get("tunnelProtocol", "WireGuard") == "WireGuard"
+            if gp_doc.get("tunnelProtocol") == "WireGuard"
             and effective_gp_ready_pub.get(gp_name, 0) >= 2
         }
 
@@ -4510,13 +4598,18 @@ def check_unbounded_nfs_routing_and_storage(
         if sn is not None
     ]
 
-    # Map Flex worker pools -> worker Site(s)
+    # Map Flex worker pools -> worker Site(s) using recorded eligibilityLabelKey when present
     pool_to_workers = {}
     for nd in flex_list:
         if not isinstance(nd, dict) or not nd.get("name"):
             continue
         nl = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
-        p_val = nl.get(flex_label_key, "") if isinstance(nl.get(flex_label_key), str) else ""
+        eff_label_key = (
+            nd["eligibilityLabelKey"]
+            if isinstance(nd.get("eligibilityLabelKey"), str) and nd["eligibilityLabelKey"]
+            else flex_label_key
+        )
+        p_val = nl.get(eff_label_key, "") if isinstance(nl.get(eff_label_key), str) else ""
         if not p_val:
             for rc in rc_list:
                 if isinstance(rc, dict) and _node_matches_selector(nl, rc.get("nodeSelector", {})):
@@ -4536,6 +4629,29 @@ def check_unbounded_nfs_routing_and_storage(
             issues.append(f"flex-pool-workers-span-multiple-sites:{p_name}:{','.join(sorted(p_sites))}")
         elif p_name in sites_by_name:
             pool_to_site[p_name] = p_name
+
+    # Reject enabled SitePeerings connecting participating AKS controller Site(s) and qualified Flex Site(s)
+    site_peerings_list = unbounded.get("sitePeerings")
+    if isinstance(site_peerings_list, list) and len(site_peerings_list) > 0:
+        if isinstance(target_pool_storage_classes, dict) and target_pool_storage_classes:
+            participating_flex_sites = {
+                pool_to_site[p_k]
+                for p_k in target_pool_storage_classes
+                if p_k in pool_to_site and pool_to_site[p_k]
+            }
+        else:
+            participating_flex_sites = set(pool_to_site.values())
+        if not participating_flex_sites:
+            participating_flex_sites = {s_k for s_k in sites_by_name if s_k not in controller_sites}
+        for sp in site_peerings_list:
+            if not isinstance(sp, dict) or sp.get("enabled", True) is False:
+                continue
+            sp_name = sp.get("name", "<unnamed>")
+            sp_sites = {s for s in (sp.get("sites") or []) if isinstance(s, str) and s}
+            if bool(sp_sites & controller_sites) and bool(sp_sites & participating_flex_sites):
+                issues.append(
+                    f"sitepeering/{sp_name}:enabled-site-peering-bypasses-gatewaypool:{','.join(sorted(sp_sites))}"
+                )
 
     # Build observed StorageClass inventory (all provisioners when available, else nfsStorageClasses)
     raw_all_scs = csi.get("storageClasses")
@@ -4631,6 +4747,9 @@ def check_unbounded_nfs_routing_and_storage(
             mount_err = _validate_nfs_mount_options(sc.get("mountOptions"))
             if mount_err:
                 issues.append(f"storageclass-{mount_err}:{sc_name}")
+            del_opt_err = _validate_nfs_delete_options_override(params)
+            if del_opt_err:
+                issues.append(f"storageclass-{del_opt_err}:{sc_name}")
 
             raw_srv, dup_srv = _nfs_param_ci(params, "server")
             if dup_srv:
@@ -5759,8 +5878,9 @@ def _wireguard_firewall_entry_valid(entry, required_legs, *, disallowed_nets=())
     return ok
 
 
-def evaluate_probe_environment(target, snapshot):
+def evaluate_probe_environment(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Run all read-only Stage 1 environment checks against an observed cluster snapshot."""
+    flex_label_key = _validate_flex_label_key(flex_label_key)
     if not isinstance(snapshot, dict):
         raise FlexCiliumError("invalid-snapshot")
 
@@ -5900,6 +6020,7 @@ def evaluate_probe_environment(target, snapshot):
         nodes=nodes,
         aks=aks,
         runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
         global_pod_cidr_nets=global_pod_nets,
         firewall=snapshot.get("firewall"),
         networks=snapshot.get("networks"),
@@ -6181,6 +6302,7 @@ def evaluate_probe_environment(target, snapshot):
             csi,
             networks=snapshot.get("networks"),
             runtime_classes=snapshot.get("runtimeClasses"),
+            flex_label_key=flex_label_key,
         )
     )
 
@@ -8323,6 +8445,9 @@ def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_clas
     mount_err = _validate_nfs_mount_options(sc_obj.get("mountOptions"))
     if mount_err:
         return f"storageclass-{mount_err}"
+    del_opt_err = _validate_nfs_delete_options_override(params)
+    if del_opt_err:
+        return f"storageclass-{del_opt_err}"
     raw_srv, srv_dup_err = _nfs_param_ci(params, "server")
     if srv_dup_err:
         return srv_dup_err
@@ -10818,6 +10943,18 @@ def evaluate_verify_governance(
                     )
                     or {}
                 )
+                live_site_peerings_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "sitepeerings.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_gpn_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
                 live_rcs_doc = (
                     runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
                 )
@@ -10943,16 +11080,19 @@ def evaluate_verify_governance(
                             **({"masqueradeEnabled": False} if not s_m_en else {}),
                         })
 
+                    live_gpn_by_pool = _extract_gateway_pool_node_companions(live_gpn_doc)
                     live_gws_summary = []
                     for g in live_gws_doc.get("items", []):
                         if not isinstance(g, dict):
                             continue
+                        g_name = g.get("metadata", {}).get("name", "")
                         g_sp = g.get("spec") if isinstance(g.get("spec"), dict) else {}
                         g_sel = g_sp.get("nodeSelector") if isinstance(g_sp.get("nodeSelector"), dict) else {}
                         g_hc = g_sp.get("healthCheckSettings") if isinstance(g_sp.get("healthCheckSettings"), dict) else {}
                         g_nm_list, g_m_en = _extract_non_masquerade_spec(g_sp)
-                        g_pub_nodes = _extract_gateway_pool_published_nodes(g)
-                        g_pub_set = set(g_pub_nodes)
+                        g_pub_nodes, g_pub_ext_ips = _extract_gateway_pool_published_endpoints(g)
+                        g_comp_nodes = sorted(live_gpn_by_pool.get(g_name, set()))
+                        g_confirmed_set = set(g_pub_nodes) & set(g_comp_nodes)
                         g_matched = [nd for nd in live_all_node_records if _node_matches_selector(nd.get("labels", {}), g_sel)]
                         g_worker_overlaps = sorted(
                             nd["name"]
@@ -10980,16 +11120,16 @@ def evaluate_verify_governance(
                             if nd.get("ready") is True
                             and nd["name"] not in set(g_worker_overlaps)
                             and nd["name"] not in set(g_untainted)
-                            and nd["name"] in g_pub_set
+                            and nd["name"] in g_confirmed_set
                         ]
                         g_ready_pub = [
                             nd for nd in g_valid_ready
-                            if nd.get("externalIPs")
+                            if (nd.get("externalIPs") or g_pub_ext_ips.get(nd.get("name", "")))
                             and str(nd.get("providerID", "")).lower().startswith("azure://")
                             and nd["name"] not in set(g_sys_nodes)
                         ]
                         live_gws_summary.append({
-                            "name": g.get("metadata", {}).get("name", ""),
+                            "name": g_name,
                             "type": g_sp.get("type", ""),
                             "tunnelProtocol": g_sp.get("tunnelProtocol", ""),
                             "healthCheckEnabled": g_hc.get("enabled") is True,
@@ -10997,6 +11137,8 @@ def evaluate_verify_governance(
                             "routedCidrs": list(g_sp.get("routedCidrs") or []),
                             "matchedNodes": sorted(nd["name"] for nd in g_matched if nd.get("name")),
                             "publishedNodes": g_pub_nodes,
+                            "gatewayPoolNodes": g_comp_nodes,
+                            **({"publishedExternalIPs": g_pub_ext_ips} if g_pub_ext_ips else {}),
                             "readyNodeCount": len(g_valid_ready),
                             "readyPublicIPNodeCount": len(g_ready_pub),
                             **({"nonMasqueradeCidrs": g_nm_list} if g_nm_list else {}),
@@ -11006,6 +11148,7 @@ def evaluate_verify_governance(
                             **({"systemPoolNodes": g_sys_nodes} if g_sys_nodes else {}),
                         })
 
+                    live_sp_records = _extract_site_peering_records(live_site_peerings_doc)
                     live_unb_summary = {
                         "installed": True,
                         "sites": live_sites_summary,
@@ -11032,6 +11175,7 @@ def evaluate_verify_governance(
                             for pr in live_peer_doc.get("items", [])
                             if isinstance(pr, dict)
                         ],
+                        **({"sitePeerings": live_sp_records} if live_sp_records else {}),
                     }
 
                     target_sc_rec = {
@@ -13251,8 +13395,9 @@ def _validate_running_pod_map(pod_map):
     return True
 
 
-def evaluate_status(target, snapshot):
+def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Report read-only version drift, WireGuard/MTU health, node membership, CIDR drift, and ownership."""
+    flex_label_key = _validate_flex_label_key(flex_label_key)
     if not isinstance(snapshot, dict):
         raise FlexCiliumError("invalid-snapshot")
 
@@ -13611,6 +13756,7 @@ def evaluate_status(target, snapshot):
         nodes=nodes,
         aks=aks,
         runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
         global_pod_cidr_nets=pod_cidr_nets,
         firewall=status_firewall,
         networks=snapshot.get("networks"),
@@ -13776,6 +13922,7 @@ def evaluate_status(target, snapshot):
         csi,
         networks=snapshot.get("networks"),
         runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
     )
     if nfs_routing_check["status"] != "passed":
         add_finding("csiCoverage", "error", nfs_routing_check["reason"], nfs_routing_check.get("details"))
@@ -14034,14 +14181,15 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
+            flex_label_key = _validate_flex_label_key(args.flex_label_key)
             if args.snapshot_file:
                 snapshot = read_json_file(args.snapshot_file)
             else:
                 measurements = read_json_file(args.measurements_file) if args.measurements_file else None
                 snapshot = collect_live_snapshot(
-                    target, active_runner, measurements=measurements, flex_label_key=args.flex_label_key
+                    target, active_runner, measurements=measurements, flex_label_key=flex_label_key
                 )
-            result = evaluate_probe_environment(target, snapshot)
+            result = evaluate_probe_environment(target, snapshot, flex_label_key=flex_label_key)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "passed" else 1
 
@@ -14191,14 +14339,15 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
+            flex_label_key = _validate_flex_label_key(args.flex_label_key)
             if args.snapshot_file:
                 snapshot = read_json_file(args.snapshot_file)
             else:
                 measurements = read_json_file(args.measurements_file) if args.measurements_file else None
                 snapshot = collect_live_snapshot(
-                    target, active_runner, measurements=measurements, flex_label_key=args.flex_label_key
+                    target, active_runner, measurements=measurements, flex_label_key=flex_label_key
                 )
-            result = evaluate_status(target, snapshot)
+            result = evaluate_status(target, snapshot, flex_label_key=flex_label_key)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "healthy" else 1
 

@@ -160,6 +160,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "routedCidrs": [],
                     "matchedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
                     "publishedNodes": ["aks-extgw1-0", "aks-extgw1-1"],
+                    "gatewayPoolNodes": ["aks-extgw1-0", "aks-extgw1-1"],
                     "publishedPorts": {"aks-extgw1-0": 51820, "aks-extgw1-1": 51821},
                     "readyNodeCount": 2,
                     "readyPublicIPNodeCount": 2,
@@ -173,6 +174,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "routedCidrs": ["10.82.1.6/32"],
                     "matchedNodes": ["flex-gw-a-01"],
                     "publishedNodes": ["flex-gw-a-01"],
+                    "gatewayPoolNodes": ["flex-gw-a-01"],
                     "publishedPorts": {"flex-gw-a-01": 51822},
                     "readyNodeCount": 1,
                     "readyPublicIPNodeCount": 0,
@@ -2036,6 +2038,8 @@ def _make_healthy_live_runner(
     peering_tunnel_protocol="WireGuard",
     omit_peering_enabled=False,
     assignment_tunnel_protocol="WireGuard",
+    internal_gw_tunnel_protocol="WireGuard",
+    gateway_pool_nodes_items=None,
     direct_ext_assignment_on_flex_site=False,
     sc_mount_options=None,
     extra_storage_classes=None,
@@ -3236,7 +3240,7 @@ def _make_healthy_live_runner(
                                         if flex_gw_node_selector_override is not None
                                         else {"node-restriction.kubernetes.io/unbounded-gateway-pool": "flex-gw-site-a"}
                                     ),
-                                    "tunnelProtocol": "WireGuard",
+                                    **({"tunnelProtocol": internal_gw_tunnel_protocol} if internal_gw_tunnel_protocol is not None else {}),
                                     "routedCidrs": (
                                         list(flex_gw_routed_cidrs_override)
                                         if flex_gw_routed_cidrs_override is not None
@@ -3282,6 +3286,24 @@ def _make_healthy_live_runner(
                     return completed(json.dumps({"items": assign_items}))
                 if get_resource == "sitepeerings.net.unbounded-cloud.io":
                     return completed(json.dumps({"items": copy.deepcopy(site_peerings_items or [])}))
+                if get_resource == "gatewaypoolnodes.net.unbounded-cloud.io":
+                    default_gpn_items = [
+                        {
+                            "metadata": {"name": "extgw1-aks-extgw1-0"},
+                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"},
+                        },
+                        {
+                            "metadata": {"name": "extgw1-aks-extgw1-1"},
+                            "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"},
+                        },
+                        {
+                            "metadata": {"name": "flex-gw-site-a-flex-gw-a-01"},
+                            "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                        },
+                    ]
+                    return completed(json.dumps({
+                        "items": copy.deepcopy(default_gpn_items if gateway_pool_nodes_items is None else gateway_pool_nodes_items)
+                    }))
                 if get_resource == "gatewaypoolpeerings.net.unbounded-cloud.io":
                     return completed(json.dumps({
                         "items": [
@@ -11484,22 +11506,19 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
                 self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_missing_home)["status"], "failed")
                 self.assertEqual(flex.evaluate_status(valid_target(), snap_missing_home)["status"], "drifted")
 
-        # 2. Platform ConfigMap v2 in cetirun namespace independently sets expectedHomeStorageClassesByPool.
+        # 2. Schema-valid platform.json v2 ConfigMap (top-level pools.<pool>.allowedHomeStorageClasses) sets expectedHomeStorageClassesByPool.
+        schema_valid_plat = json.loads((EXAMPLES_DIR / "platform-v2.json.example").read_text(encoding="utf-8"))
+        schema_valid_plat["pools"] = {"flex-site-a": schema_valid_plat["pools"]["flex-site-a"]}
+        schema_valid_plat["pools"]["flex-site-a"]["allowedHomeStorageClasses"] = ["custom-home-nfs-a"]
+        schema_valid_plat["storageClasses"]["custom-home-nfs-a"] = {
+            "UID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "Provisioner": "nfs.csi.k8s.io",
+        }
         runner_plat_cm, _, _ = _make_healthy_live_runner(
             cetirun_platform_cm_items=[
                 {
                     "metadata": {"name": "cetirun-platform-config"},
-                    "data": {
-                        "platform.json": json.dumps({
-                            "version": "v2",
-                            "pools": {
-                                "flex-site-a": {
-                                    "type": "container",
-                                    "storage": {"allowedHomeStorageClasses": ["custom-home-nfs-a"]},
-                                }
-                            },
-                        })
-                    },
+                    "data": {"platform.json": json.dumps(schema_valid_plat)},
                 }
             ]
         )
@@ -11511,6 +11530,7 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
             {"flex-site-a": ["custom-home-nfs-a"]},
         )
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_plat_cm)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_plat_cm)["status"], "drifted")
 
         # 3. Omitted spec.enabled on assignments and peerings defaults to True in Stage 2 (competing assignment still caught).
         runner_omit_en, _, _ = _make_healthy_live_runner(
@@ -11642,6 +11662,137 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
         self.assertTrue(
             any("internal-gateway-no-ready-nodes" in f for f in gov_unpub_int["delegatedReceiptFailures"]),
             gov_unpub_int["delegatedReceiptFailures"],
+        )
+
+    def test_round3_stage2_published_ext_ips_gpn_companions_internal_proto_sitepeering_custom_label_and_delete_secret_override(self):
+        # 1. Stage 2 accepts GatewayPool.status.nodes[].externalIPs when Node.status.addresses has only InternalIP.
+        runner_pub_ep_s2, _, _ = _make_healthy_live_runner(
+            extgw_node_has_external_ip=False,
+            extgw_published_external_ips={
+                "aks-extgw1-0": ["198.51.100.50"],
+                "aks-extgw1-1": ["198.51.100.51"],
+            },
+        )
+        gov_pub_ep = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_pub_ep_s2,
+            poll_interval=0.0,
+        )
+        self.assertFalse(
+            any("missing-controller-external-peer" in f for f in gov_pub_ep.get("delegatedReceiptFailures", [])),
+            gov_pub_ep.get("delegatedReceiptFailures", []),
+        )
+
+        # 2. Missing GatewayPoolNode companion object fails both status and Stage 2 before probe allocation.
+        runner_no_gpn, _, _ = _make_healthy_live_runner(
+            gateway_pool_nodes_items=[
+                {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
+                {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
+                # flex-gw-site-a companion GatewayPoolNode intentionally missing!
+            ]
+        )
+        snap_no_gpn = flex.collect_live_snapshot(
+            valid_target(), runner_no_gpn, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_no_gpn)["status"], "drifted")
+        gov_no_gpn = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_no_gpn,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_no_gpn["status"], "failed")
+        self.assertEqual(runner_no_gpn._test_allocations, [])
+
+        # 3. Omitted Internal GatewayPool tunnelProtocol, enabled participating SitePeering, and provisioner Secret / delete-options overrides block Stage 2.
+        for label, kwargs, expected_err in (
+            ("omitted-internal-gw-proto", {"internal_gw_tunnel_protocol": None}, "internal-gateway-wireguard-tunnel-protocol-required"),
+            (
+                "participating-sitepeering",
+                {"site_peerings_items": [{"metadata": {"name": "aks-flex-mesh"}, "spec": {"sites": ["cluster", "flex-site-a"]}}]},
+                "enabled-site-peering-bypasses-gatewaypool",
+            ),
+            (
+                "provisioner-secret-delete-override",
+                {"sc_parameters": {"csi.storage.k8s.io/provisioner-secret-name": "nfs-del-ro", "csi.storage.k8s.io/provisioner-secret-namespace": "kube-system"}},
+                "nfs-provisioner-secret-delete-options-unverified",
+            ),
+            (
+                "readonly-param-mountoptions-override",
+                {"sc_parameters": {"mountOptions": "nfsvers=4.1,hard,ro"}},
+                "nfs-readonly-mount-option-unsupported",
+            ),
+        ):
+            with self.subTest(round3_stage2=label):
+                runner_r3, _, _ = _make_healthy_live_runner(**kwargs)
+                gov_r3 = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_r3,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_r3["status"], "failed")
+                self.assertEqual(runner_r3._test_allocations, [])
+                self.assertTrue(
+                    any(expected_err in f for f in gov_r3["delegatedReceiptFailures"]),
+                    gov_r3["delegatedReceiptFailures"],
+                )
+
+        # Disabled or unrelated SitePeerings do NOT block Stage 2.
+        for ok_sp in (
+            {"metadata": {"name": "disabled-sp"}, "spec": {"enabled": False, "sites": ["cluster", "flex-site-a"]}},
+            {"metadata": {"name": "unrelated-sp"}, "spec": {"sites": ["aux-1", "aux-2"]}},
+        ):
+            with self.subTest(allowed_stage2_sp=ok_sp["metadata"]["name"]):
+                runner_sp_ok, _, _ = _make_healthy_live_runner(site_peerings_items=[ok_sp])
+                gov_sp_ok = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_sp_ok,
+                    poll_interval=0.0,
+                )
+                self.assertFalse(
+                    any("site-peering" in f for f in gov_sp_ok.get("delegatedReceiptFailures", [])),
+                    gov_sp_ok.get("delegatedReceiptFailures", []),
+                )
+
+        # 4. Custom --flex-label-key where worker label is pool-a and RuntimeClass is rc-a passes probe-environment and status without inventing rc-a pool.
+        snap_custom = healthy_snapshot()
+        custom_key = "node-restriction.kubernetes.io/custom-pool"
+        snap_custom["nodes"]["flex"][0]["labels"] = {
+            "kubernetes.io/os": "linux",
+            custom_key: "pool-a",
+            "aks-flex-node.azure.com/version": "0.4.0",
+        }
+        snap_custom["nodes"]["flex"][0]["eligibilityLabelKey"] = custom_key
+        snap_custom["runtimeClasses"][0]["name"] = "rc-a"
+        snap_custom["runtimeClasses"][0]["nodeSelector"] = {custom_key: "pool-a"}
+        snap_custom["csi"]["expectedHomeStorageClassesByPool"] = {"pool-a": ["flex-nfs-pool-a"]}
+        snap_custom["csi"]["nfsStorageClasses"][0]["name"] = "flex-nfs-pool-a"
+        self.assertEqual(
+            flex.evaluate_probe_environment(valid_target(), snap_custom, flex_label_key=custom_key)["status"],
+            "passed",
+        )
+        self.assertEqual(
+            flex.evaluate_status(valid_target(), snap_custom, flex_label_key=custom_key)["status"],
+            "healthy",
         )
 
 
