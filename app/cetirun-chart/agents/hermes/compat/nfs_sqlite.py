@@ -22,6 +22,10 @@ from urllib.parse import quote
 
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
+_WAL_HEADER_SIZE = 32
+_WAL_MAGIC_LE = 0x377F0682
+_WAL_MAGIC_BE = 0x377F0683
+_WAL_HEADER_STRUCT = struct.Struct(">IIIIIIII")
 _WAL_INDEX_REGION_SIZE = 32768
 _WAL_INDEX_HEADER_SIZE = 48
 _WAL_INDEX_VERSION = 3007000
@@ -690,9 +694,9 @@ def _connect_live_sqlite(
     return connect_tracked(target, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
 
 
-def _wal_index_checksum(data: bytes) -> tuple[int, int]:
-    """Compute SQLite's native-endian 64-bit WAL-index header checksum over 8-byte words."""
-    fmt = ">II" if sys.byteorder == "big" else "<II"
+def _wal_checksum(data: bytes, *, big_endian: bool) -> tuple[int, int]:
+    """Compute SQLite's 64-bit cumulative WAL checksum over 8-byte words."""
+    fmt = ">II" if big_endian else "<II"
     s0 = 0
     s1 = 0
     for offset in range(0, len(data), 8):
@@ -700,6 +704,180 @@ def _wal_index_checksum(data: bytes) -> tuple[int, int]:
         s0 = (s0 + x0 + s1) & 0xFFFFFFFF
         s1 = (s1 + x1 + s0) & 0xFFFFFFFF
     return s0, s1
+
+
+def _wal_index_checksum(data: bytes) -> tuple[int, int]:
+    """Compute SQLite's native-endian 64-bit WAL-index header checksum over 8-byte words."""
+    return _wal_checksum(data, big_endian=(sys.byteorder == "big"))
+
+
+def _process_has_open_inode(display_root: Path | None, path: Path, target_path: Path, st_dev: int, st_ino: int) -> bool:
+    """Return True if any file descriptor in this process already references (st_dev, st_ino).
+
+    Uses stat() on /proc/self/fd entries without ever opening or closing target_path, so
+    POSIX advisory locks held by another open SQLite connection in this process (for example
+    a sibling plugin database named like a sidecar) remain intact.
+    """
+    if sys.platform != "linux":
+        return False
+    fd_dir = "/proc/self/fd"
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError as exc:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"cannot inspect open descriptors for {target_path.name}: {type(exc).__name__}")
+        ) from exc
+    for entry in entries:
+        try:
+            fd_stat = os.stat(f"{fd_dir}/{entry}")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        if fd_stat.st_dev == st_dev and fd_stat.st_ino == st_ino:
+            return True
+    return False
+
+
+def _verify_genuine_wal_file(
+    display_root: Path | None,
+    path: Path,
+    wal_path: Path,
+    size: int,
+    header_bytes: bytes,
+) -> None:
+    """Confirm a non-empty -wal file carries a genuine SQLite WAL header and checksum."""
+    if header_bytes[:16] == SQLITE_MAGIC:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{wal_path.name} is a SQLite database, not a WAL file")
+        )
+    if size < _WAL_HEADER_SIZE or len(header_bytes) < _WAL_HEADER_SIZE:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+        )
+    magic, fmt_version, page_size, _ckpt_seq, _salt0, _salt1, ck0, ck1 = _WAL_HEADER_STRUCT.unpack(
+        header_bytes[:_WAL_HEADER_SIZE]
+    )
+    if magic not in (_WAL_MAGIC_LE, _WAL_MAGIC_BE):
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+        )
+    if fmt_version != _WAL_INDEX_VERSION or page_size not in _VALID_SQLITE_PAGE_SIZES:
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+        )
+    if _wal_checksum(header_bytes[:24], big_endian=(magic == _WAL_MAGIC_BE)) != (ck0, ck1):
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+        )
+
+
+def _validate_existing_sidecars_before_open(display_root: Path | None, path: Path) -> None:
+    """Validate any pre-existing -wal/-shm files before SQLite opens path.
+
+    Opening a retained WAL database with SQLite can immediately initialize/overwrite -shm
+    or delete an unrecognized -wal. Checking sidecar identity first—and refusing before
+    open() whenever this process already holds an open descriptor to that inode—preserves
+    both the contents and POSIX transaction locks of sibling databases sharing a directory.
+    """
+    db_entry = lstat_path(display_root, path, context="cannot inspect database path")
+    ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+    wal_path = path.with_name(path.name + "-wal")
+    wal_entry = lstat_path(display_root, wal_path, context=f"cannot inspect {wal_path.name}")
+    if wal_entry is not None:
+        if stat.S_ISLNK(wal_entry.st_mode):
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is a symlink"))
+        if not stat.S_ISREG(wal_entry.st_mode):
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is not a regular file"))
+        if db_entry is not None and wal_entry.st_ino == db_entry.st_ino and wal_entry.st_dev == db_entry.st_dev:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} aliases database file"))
+        if _process_has_open_inode(display_root, path, wal_path, wal_entry.st_dev, wal_entry.st_ino):
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"{wal_path.name} is currently open in this process")
+            )
+        if wal_entry.st_size > 0:
+            if wal_entry.st_size < _WAL_HEADER_SIZE:
+                raise RetainedWALError(
+                    wal_recovery_message(display_root, path, f"{wal_path.name} is not a recognized SQLite WAL file")
+                )
+            try:
+                wal_fd = os.open(os.fspath(wal_path), ro_flags)
+            except FileNotFoundError:
+                wal_fd = -1
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is a symlink")) from exc
+                raise RetainedWALError(
+                    wal_recovery_message(display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}")
+                ) from exc
+            if wal_fd >= 0:
+                try:
+                    fd_stat = os.fstat(wal_fd)
+                    if not stat.S_ISREG(fd_stat.st_mode):
+                        raise RetainedWALError(wal_recovery_message(display_root, path, f"{wal_path.name} is not a regular file"))
+                    if fd_stat.st_ino != wal_entry.st_ino or fd_stat.st_dev != wal_entry.st_dev:
+                        raise RetainedWALError(
+                            wal_recovery_message(display_root, path, f"{wal_path.name} changed during inspection")
+                        )
+                    header_bytes = os.pread(wal_fd, _WAL_HEADER_SIZE, 0) if hasattr(os, "pread") else os.read(wal_fd, _WAL_HEADER_SIZE)
+                except RetainedWALError:
+                    raise
+                except OSError as exc:
+                    raise RetainedWALError(
+                        wal_recovery_message(display_root, path, f"cannot inspect {wal_path.name}: {type(exc).__name__}")
+                    ) from exc
+                finally:
+                    os.close(wal_fd)
+                _verify_genuine_wal_file(display_root, path, wal_path, fd_stat.st_size, header_bytes)
+
+    shm_path = path.with_name(path.name + "-shm")
+    shm_entry = lstat_path(display_root, shm_path, context=f"cannot inspect {shm_path.name}")
+    if shm_entry is not None:
+        if stat.S_ISLNK(shm_entry.st_mode):
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink"))
+        if not stat.S_ISREG(shm_entry.st_mode):
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+        if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
+            raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
+        if _process_has_open_inode(display_root, path, shm_path, shm_entry.st_dev, shm_entry.st_ino):
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
+            )
+        if shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0:
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
+            )
+        try:
+            shm_fd = os.open(os.fspath(shm_path), ro_flags)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is a symlink")) from exc
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+            ) from exc
+        try:
+            fd_stat = os.fstat(shm_fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} is not a regular file"))
+            if fd_stat.st_ino != shm_entry.st_ino or fd_stat.st_dev != shm_entry.st_dev:
+                raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} changed during inspection"))
+            header_bytes = (
+                os.pread(shm_fd, _WAL_INDEX_HEADER_SIZE * 2, 0)
+                if hasattr(os, "pread")
+                else os.read(shm_fd, _WAL_INDEX_HEADER_SIZE * 2)
+            )
+        except RetainedWALError:
+            raise
+        except OSError as exc:
+            raise RetainedWALError(
+                wal_recovery_message(display_root, path, f"cannot inspect {shm_path.name}: {type(exc).__name__}")
+            ) from exc
+        finally:
+            os.close(shm_fd)
+        _verify_genuine_wal_index_shm(display_root, path, shm_path, fd_stat.st_size, header_bytes, 0)
 
 
 def _is_valid_wal_index_header(hdr: bytes, page_size: int) -> bool:
@@ -832,6 +1010,9 @@ def _inspect_or_convert_live_store(
             )
         return False
 
+    if has_sidecars:
+        _validate_existing_sidecars_before_open(display_root, target)
+
     conn: sqlite3.Connection | None = None
     try:
         rw_uri = f"file:{quote(str(target), safe='/')}?mode=rw"
@@ -936,6 +1117,10 @@ def _unlink_stale_shm_under_exclusive_lock(
     db_entry = lstat_path(display_root, path, context="cannot inspect database path")
     if db_entry is not None and shm_entry.st_ino == db_entry.st_ino and shm_entry.st_dev == db_entry.st_dev:
         raise RetainedWALError(wal_recovery_message(display_root, path, f"{shm_path.name} aliases database file"))
+    if _process_has_open_inode(display_root, path, shm_path, shm_entry.st_dev, shm_entry.st_ino):
+        raise RetainedWALError(
+            wal_recovery_message(display_root, path, f"{shm_path.name} is currently open in this process")
+        )
     if shm_entry.st_size < _WAL_INDEX_REGION_SIZE or shm_entry.st_size % _WAL_INDEX_REGION_SIZE != 0:
         raise RetainedWALError(
             wal_recovery_message(display_root, path, f"{shm_path.name} is not a recognized SQLite WAL index")
@@ -993,6 +1178,7 @@ def _unlink_stale_shm_under_exclusive_lock(
 
 def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> None:
     """Convert a quiesced SQLite WAL database to DELETE mode using an exclusive lock."""
+    _validate_existing_sidecars_before_open(display_root, path)
     conn: sqlite3.Connection | None = None
     try:
         conn = _connect_live_sqlite(path, tracking_path=path, timeout=0.0, isolation_level=None)

@@ -586,6 +586,123 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     self.assertTrue(self.helper.ensure_store_delete_for_nfs(db))
                     _assert_delete_on_disk(self, db)
 
+    def test_retained_wal_refuses_ambiguous_sidecars_before_open_and_preserves_live_sibling_locks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+
+            def make_32kib_sibling_db(path: Path, tag: str) -> bytes:
+                conn = sqlite3.connect(str(path), isolation_level=None)
+                try:
+                    conn.execute("CREATE TABLE sib (id INTEGER PRIMARY KEY, body TEXT)")
+                    idx = 0
+                    while path.stat().st_size < 32768 or path.stat().st_size % 32768 != 0:
+                        conn.execute("INSERT INTO sib VALUES (?, ?)", (idx, f"{tag}-{idx}-" + ("q" * 450)))
+                        idx += 1
+                finally:
+                    conn.close()
+                return path.read_bytes()
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Retained WAL primary + closed sibling SQLite DB at -shm or -wal:
+                #    conversion must refuse BEFORE SQLite opens primary (which would otherwise
+                #    overwrite -shm or unlink -wal).
+                for suffix in ("-shm", "-wal"):
+                    with self.subTest(case=f"retained-wal-with-closed-sibling{suffix}"):
+                        db = ws / f"wal-prim{suffix}.db"
+                        _seed_wal_db(db, "primary-wal")
+                        sibling = db.with_name(db.name + suffix)
+                        before_bytes = make_32kib_sibling_db(sibling, f"sib{suffix}")
+                        for fn in (
+                            lambda p: self.helper.ensure_store_delete_for_nfs(p),
+                            lambda p: self.helper.convert_wal_database_to_delete(ws, p),
+                        ):
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "SQLite database"):
+                                fn(db)
+                        self.assertEqual(db.read_bytes()[18], 2)
+                        self.assertEqual(sibling.read_bytes(), before_bytes)
+
+                # 2. Retained WAL primary + arbitrary non-WAL file or bad-checksum -wal: refused untouched.
+                for label, payload in (
+                    ("short-wal-text", b"not-a-wal"),
+                    ("large-wal-text", b"W" * 4096),
+                    ("corrupt-wal-cksum", b"\x37\x7f\x06\x82\x00\x2d\xe2\x18\x00\x00\x10\x00" + b"\x00" * 20),
+                ):
+                    with self.subTest(case=label):
+                        db = ws / f"wal-{label}.db"
+                        _seed_wal_db(db, "primary-wal")
+                        bad_wal = db.with_name(db.name + "-wal")
+                        bad_wal.write_bytes(payload)
+                        with self.assertRaisesRegex(self.helper.RetainedWALError, "not a recognized SQLite WAL file"):
+                            self.helper.ensure_store_delete_for_nfs(db)
+                        self.assertEqual(bad_wal.read_bytes(), payload)
+
+                # 3. Open sibling SQLite DB with an active BEGIN EXCLUSIVE transaction in this process
+                #    at -shm or -wal (beside DELETE or WAL primary): refusing must preserve BOTH
+                #    its contents and its POSIX exclusive lock on Linux.
+                if sys.platform == "linux":
+                    for primary_mode in ("delete", "wal"):
+                        for suffix in ("-shm", "-wal"):
+                            with self.subTest(case=f"live-lock-{primary_mode}{suffix}"):
+                                db = ws / f"live-{primary_mode}{suffix}.db"
+                                if primary_mode == "wal":
+                                    _seed_wal_db(db, "prim-wal")
+                                else:
+                                    c = sqlite3.connect(str(db), isolation_level=None)
+                                    try:
+                                        c.execute("CREATE TABLE items (label TEXT)")
+                                    finally:
+                                        c.close()
+                                sibling = db.with_name(db.name + suffix)
+                                make_32kib_sibling_db(sibling, f"live-{primary_mode}{suffix}")
+                                sib_conn = sqlite3.connect(str(sibling), isolation_level=None)
+                                try:
+                                    sib_conn.execute("BEGIN EXCLUSIVE")
+                                    sib_conn.execute("INSERT INTO sib VALUES (99999, 'in-flight-txn')")
+                                    self.assertFalse(_other_process_can_exclusive_lock(sibling))
+                                    with self.assertRaisesRegex(self.helper.RetainedWALError, "currently open in this process"):
+                                        self.helper.ensure_store_delete_for_nfs(db)
+                                    # POSIX exclusive lock must remain intact after refusal!
+                                    self.assertFalse(_other_process_can_exclusive_lock(sibling))
+                                    sib_conn.execute("COMMIT")
+                                finally:
+                                    sib_conn.close()
+                                check = sqlite3.connect(str(sibling))
+                                try:
+                                    self.assertEqual(
+                                        check.execute("SELECT body FROM sib WHERE id = 99999").fetchone(),
+                                        ("in-flight-txn",),
+                                    )
+                                finally:
+                                    check.close()
+
+                # 4. Positive control: genuine crashed WAL (-wal + -shm with uncheckpointed rows)
+                #    still converts cleanly on live on-demand path and preserves all rows.
+                with self.subTest(case="genuine-crashed-wal-live-recovery"):
+                    src_dir = root / "gen-live-src"
+                    src_dir.mkdir()
+                    src_db = src_dir / "board.db"
+                    w = sqlite3.connect(str(src_db), isolation_level=None)
+                    try:
+                        w.execute("PRAGMA journal_mode=WAL")
+                        w.execute("PRAGMA wal_autocheckpoint=0")
+                        w.execute("CREATE TABLE items (label TEXT)")
+                        w.execute("INSERT INTO items VALUES ('genuine-wal-row')")
+                        dst_db = ws / "genuine-live.db"
+                        for sfx in ("", "-wal", "-shm"):
+                            shutil.copy2(src_dir / f"board.db{sfx}", dst_db.with_name(dst_db.name + sfx))
+                    finally:
+                        w.close()
+                    self.assertTrue(self.helper.ensure_store_delete_for_nfs(dst_db))
+                    _assert_delete_on_disk(self, dst_db)
+                    check = sqlite3.connect(str(dst_db))
+                    try:
+                        self.assertEqual(check.execute("SELECT label FROM items").fetchall(), [("genuine-wal-row",)])
+                    finally:
+                        check.close()
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2498,6 +2615,94 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     )
                 finally:
                     check.close()
+
+    def test_plugin_db_preserves_live_sibling_transaction_locks_and_retained_wal_siblings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_wal_mod = modules["state_wal"]
+            plugin_storage_mod = modules["plugin_storage"]
+
+            profile = fx["make_wal_profile"]("plugin-live-locks")
+            env = {
+                "HOME": str(fx["home"]),
+                "HERMES_HOME": str(profile),
+                "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                "CETIRUN_HERMES_NFS_HOME": "true",
+            }
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                    mock.patch.dict(os.environ, env):
+                self._reset_caches()
+
+                # 1. Open sibling plugin DB at data.db-shm (32 KiB+) with an active EXCLUSIVE
+                #    transaction: reopening data.db must refuse without releasing its POSIX lock.
+                with self.subTest(case="open-sibling-shm-lock-preserved"):
+                    primary = plugin_storage_mod.plugin_db("locked-store", "data.db")
+                    try:
+                        primary.execute("CREATE TABLE p (v TEXT)")
+                        primary.commit()
+                    finally:
+                        primary.close()
+
+                    sibling_path = profile / "plugin-data/locked-store/data.db-shm"
+                    sibling = plugin_storage_mod.plugin_db("locked-store", "data.db-shm")
+                    try:
+                        sibling.isolation_level = None
+                        sibling.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, body TEXT)")
+                        idx = 0
+                        while sibling_path.stat().st_size < 32768 or sibling_path.stat().st_size % 32768 != 0:
+                            sibling.execute("INSERT INTO s VALUES (?, ?)", (idx, f"row-{idx}-" + ("m" * 450)))
+                            idx += 1
+                        sibling.execute("BEGIN EXCLUSIVE")
+                        sibling.execute("INSERT INTO s VALUES (99999, 'active-exclusive-row')")
+                        if sys.platform == "linux":
+                            self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
+                        with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                            plugin_storage_mod.plugin_db("locked-store", "data.db")
+                        if sys.platform == "linux":
+                            self.assertFalse(_other_process_can_exclusive_lock(sibling_path))
+                        sibling.execute("COMMIT")
+                    finally:
+                        sibling.close()
+
+                    check = sqlite3.connect(str(sibling_path))
+                    try:
+                        self.assertEqual(
+                            check.execute("SELECT body FROM s WHERE id = 99999").fetchone(),
+                            ("active-exclusive-row",),
+                        )
+                    finally:
+                        check.close()
+
+                # 2. Retained WAL primary plugin DB + closed sibling SQLite DBs at -shm and -wal:
+                #    plugin_db("wal-store", "data.db") refuses BEFORE SQLite modifies or deletes either.
+                for suffix in ("-shm", "-wal"):
+                    with self.subTest(case=f"retained-wal-sibling{suffix}"):
+                        store_name = f"wal-store{suffix}"
+                        store_dir = profile / "plugin-data" / store_name
+                        primary_path = store_dir / "data.db"
+                        _seed_wal_db(primary_path, "retained-wal-primary")
+                        sibling_path = store_dir / f"data.db{suffix}"
+                        sib = plugin_storage_mod.plugin_db(store_name, f"data.db{suffix}")
+                        try:
+                            sib.execute("CREATE TABLE keep (id INTEGER PRIMARY KEY, body TEXT)")
+                            for idx in range(70):
+                                sib.execute("INSERT INTO keep VALUES (?, ?)", (idx, f"keep-{idx}-" + ("k" * 400)))
+                            sib.commit()
+                        finally:
+                            sib.close()
+                        before_bytes = sibling_path.read_bytes()
+
+                        with self.assertRaisesRegex(ValueError, "RetainedSQLiteWALDatabase"):
+                            plugin_storage_mod.plugin_db(store_name, "data.db")
+
+                        self.assertEqual(primary_path.read_bytes()[18], 2)
+                        self.assertEqual(sibling_path.read_bytes(), before_bytes)
 
     def test_live_kanban_recovery_and_readback_use_sqlite_safe_read_tracking(self):
         import hermes_cli.sqlite_safe_read as safe_read
