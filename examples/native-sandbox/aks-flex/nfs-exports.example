@@ -21,9 +21,15 @@
 #    alongside runAsUser: 1024 and fsGroup: 1024 (matching CetiRun Agent containers).
 # 5. Do not exempt the NFS server IP via Unbounded nonMasqueradeCIDRs (controller
 #    traffic must arrive masqueraded to the flex-gw-* LAN IP with a reserved port
-#    < 1024, without mountOptions 'noresvport'). On Unbounded v0.27.0 + Cilium 1.20.5,
-#    ensure flex-gw-* carries the return-path policy route (<NFS_IP>/32 -> <AKS_POD_CIDR>
-#    via unbounded0) documented in README.md.
+#    < 1024, without mountOptions 'noresvport'). Under Unbounded
+#    node.manageSameSitePodRoutes: true + Cilium routingMode: native, flex-gw-*
+#    returns NFS replies to <AKS_POD_CIDR> directly over unbounded0 without any
+#    policy-route workaround.
+# 6. When exporting /srv/nfs with 'sync', place /srv/nfs on a dedicated data disk
+#    with host caching disabled (for example, Azure Premium SSD v2 --caching None,
+#    ~2-3 ms commit RTT) rather than a ReadWrite-cached VM OS disk (~17-19 ms
+#    commit RTT even at high IOPS), which otherwise slows concurrent OpenClaw
+#    cold starts (init-home-data / doctor) past the startup probe.
 
 # --- Site A NFS server (10.82.1.6): pool flex-site-a ---
 # Worker node(s): 10.82.1.11/32

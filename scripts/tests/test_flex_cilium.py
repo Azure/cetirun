@@ -1821,11 +1821,15 @@ class ExampleAssetsTests(unittest.TestCase):
             "node-restriction.kubernetes.io/unbounded-gateway-pool",
             "--minify --flatten",
             "externalTrafficPolicy: Local",
+            "--caching None",
             "alerter.endpoint",
             "observability-values-overlay.yaml",
             "observability-alert-rule.yaml",
         ):
             self.assertIn(required_phrase, readme)
+        exports_text = (EXAMPLES_DIR / "nfs-exports.example").read_text(encoding="utf-8")
+        self.assertIn("--caching None", exports_text)
+        self.assertNotIn("return-path policy route", exports_text)
 
 
 def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):

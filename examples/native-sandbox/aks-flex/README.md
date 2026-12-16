@@ -326,10 +326,14 @@ root. Pool exports therefore require `no_root_squash` (see
   **only** that pool's Flex worker node IPs **plus** that site's dedicated
   `flex-gw-*` LAN IPs (`UNBOUNDED-MASQUERADE` preserves privileged source ports
   `< 1024`, so standard Linux `secure` exports work without `insecure` as long
-  as `noresvport` is not set and the NFS IP is not in `nonMasqueradeCIDRs`; see
-  step 4 above for the `flex-gw-*` return-path policy route on Unbounded `v0.27.0`
-  + Cilium `1.20.5`). Never include another Flex pool's worker IPs or share one
-  export directory across pools.
+  as `noresvport` is not set and the NFS IP is not in `nonMasqueradeCIDRs`).
+  Never include another Flex pool's worker IPs or share one export directory
+  across pools.
+- When exporting `/srv/nfs` with `sync`, place `/srv/nfs` on a **dedicated data
+  disk with host caching `None`** (for example, Premium SSD v2 `--caching None`,
+  ~2–3 ms commit RTT) rather than a `ReadWrite`-cached VM OS disk (~17–19 ms
+  commit RTT even at high IOPS), which otherwise slows concurrent OpenClaw cold
+  starts (`init-home-data` / `doctor`) past the startup probe.
 - Ubuntu 24.04 `nfs-kernel-server` defaults to `manage-gids=y`; custom test Pods
   mounting an export should set `runAsGroup: 1024` alongside `runAsUser: 1024`
   and `fsGroup: 1024` (matching CetiRun Agent containers).
