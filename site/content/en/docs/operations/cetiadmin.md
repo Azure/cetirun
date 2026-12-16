@@ -288,7 +288,11 @@ older administration Agent, refer to
 If you install the operator chart without `make deploy`, an enabled CetiAdmin
 also needs the admission server, even when `sandboxAdmission.enabled` is
 `false`. [CetiAdmin values](../../reference/helm/#cetiadmin-values) lists the
-inputs of the admission server.
+inputs of the admission server. Every CA certificate in
+`sandboxAdmission.caBundle` must be within its validity period and include
+`basicConstraints CA:TRUE` and `keyUsage` with `keyCertSign`, or the
+post-install and post-upgrade CetiAdmin check hook (`cetirun-cetiadmin-check`)
+fails. Refer to [The admission certificate](../policy-teams/#the-admission-certificate).
 
 Owner access also needs Portal ID-token verification. For separate chart
 installations, configure the Portal's `agentIdentity.tenantId` and
@@ -318,7 +322,17 @@ The API audience is cluster-specific. When the environment file does not set
 issuer that the API server publishes. Before it writes, `make deploy` asks the
 API server to review a ten-minute token for the audience. It does so for an
 explicit audience too. If the API server refuses the token, `make deploy` stops
-and asks for an audience that the API server accepts.
+and asks for an audience that the API server accepts. For a direct Helm chart
+installation without `make deploy`, read the published issuer from the cluster
+first (for example, the OIDC issuer URL on an OIDC-enabled AKS cluster):
+
+```bash
+kubectl get --raw /.well-known/openid-configuration
+```
+
+Use the `issuer` value only if the API server accepts a ServiceAccount token
+for it; an API server DNS name such as `https://kubernetes.default.svc` is not
+always accepted.
 
 Without `cetiadmin.kubernetes.apiEgressCIDRs`, `make deploy` reads the ready
 addresses of the API server from the EndpointSlices of the `default/kubernetes`

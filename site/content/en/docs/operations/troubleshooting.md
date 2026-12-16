@@ -153,6 +153,8 @@ the existing network isolation instead of adding a broad DNS exception.
 | New Agents get no status | The Operator is not ready | `kubectl get deployment cetirun-operator -n cetirun-system` |
 | Agents do not get models | The AI Gateway or its database is not ready | `kubectl get deployment cetirun-ai-gateway -n cetirun-system` and `kubectl get statefulset cetirun-ai-gateway-postgresql -n cetirun-system`. Refer to [AI Gateway](../ai-gateway/) |
 | Agent connections fail | The Broker or Connections MCP is not ready | `kubectl get pods -n <broker namespace>` and `kubectl get deployment cetirun-connections-mcp -n cetirun-system`. Refer to [Prepare Agent connections](../agent-identity/#troubleshooting) |
+| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) fails with `has no keyUsage keyCertSign` | A CA certificate in `sandboxAdmission.caBundle` lacks `keyUsage` `keyCertSign` | Re-issue the admission CA with `keyUsage=critical,keyCertSign,cRLSign` using the same key so the server certificate stays valid. Refer to [The admission certificate](../policy-teams/#the-admission-certificate) |
+| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) times out with `waiting for the CetiAdmin Agent` and a token refusal | `cetiadmin.kubernetes.apiAudience` does not match an audience that the Kubernetes API server accepts (common on direct Helm installs on OIDC-enabled AKS clusters) | `kubectl get agent cetiadmin -o jsonpath='{.status.conditions}'` and `kubectl get --raw /.well-known/openid-configuration`. Refer to [Configure CetiAdmin](../cetiadmin/#configure-cetiadmin) |
 
 Read the logs of a platform component privately. The logs of the Portal and of
 OAuth2 Proxy can contain user identities.
