@@ -409,8 +409,8 @@ and policy objects (requiring cluster write permissions) before cleaning them up
      --runtime-class flex-site-a \
      --storage-class flex-nfs-site-a \
      --probe-image "$DIGEST_PINNED_PROBE_IMAGE" \
-     --recovery-evidence "$RECOVERY_EVIDENCE_JSON" \
-     --isolation-evidence "$ISOLATION_EVIDENCE_JSON"
+     --recovery-evidence-file "$RECOVERY_EVIDENCE_JSON" \
+     --isolation-evidence-file "$ISOLATION_EVIDENCE_JSON"
    ```
 
 ## Rolling upgrade order (`platform.json` v1 -> v2) and Kata-less clusters

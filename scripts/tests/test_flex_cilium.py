@@ -129,10 +129,12 @@ def healthy_snapshot(*, path_mtu=1420):
             "version": "0.27.0",
             "controllerReady": True,
             "nodeDaemonSetReady": True,
+            "manageSameSitePodRoutes": True,
             "sites": [
                 {
                     "name": "cluster",
                     "manageCniPlugin": False,
+                    "tunnelProtocol": "WireGuard",
                     "assignmentEnabled": True,
                     "nodeCidrs": ["10.81.0.0/16"],
                     "podCidrs": ["10.83.0.0/17"],
@@ -141,6 +143,7 @@ def healthy_snapshot(*, path_mtu=1420):
                 {
                     "name": "flex-site-a",
                     "manageCniPlugin": False,
+                    "tunnelProtocol": "WireGuard",
                     "assignmentEnabled": True,
                     "nodeCidrs": ["10.82.1.0/24"],
                     "podCidrs": ["10.83.128.0/18"],
@@ -203,8 +206,9 @@ def healthy_snapshot(*, path_mtu=1420):
         "cilium": {
             "version": "1.20.5",
             "ipamMode": "kubernetes",
-            "routingMode": "tunnel",
-            "tunnelProtocol": "vxlan",
+            "routingMode": "native",
+            "ipv4NativeRoutingCIDR": "10.83.0.0/16",
+            "ipv4Masquerade": False,
             "devices": "eth+ en+ bond+",
             "bpfLbSock": "false",
             "bpfLbSockHostnsOnly": "false",
@@ -225,7 +229,7 @@ def healthy_snapshot(*, path_mtu=1420):
                 "kubernetes.io/os": "linux",
                 "kubernetes.azure.com/mode": "system",
             },
-            "mtu": 1350,
+            "mtu": 1420,
             "unreachableNodes": 0,
             "controllersFailing": 0,
             "bpfCoexistence": {
@@ -234,11 +238,13 @@ def healthy_snapshot(*, path_mtu=1420):
                         "unboundedEncapIntact": True,
                         "ciliumAttachedToTunnelDevices": False,
                         "nodeDotOneReservedHost": True,
+                        "ciliumVxlanPresent": False,
                     },
                     "aks-extgw1-1": {
                         "unboundedEncapIntact": True,
                         "ciliumAttachedToTunnelDevices": False,
                         "nodeDotOneReservedHost": True,
+                        "ciliumVxlanPresent": False,
                     },
                 },
             },
@@ -385,6 +391,7 @@ def healthy_snapshot(*, path_mtu=1420):
                 "unboundedEncapIntact": True,
                 "ciliumAttachedToTunnelDevices": False,
                 "nodeDotOneReservedHost": True,
+                "ciliumVxlanPresent": False,
             },
             {
                 "node": "flex-site-a-01",
@@ -395,6 +402,7 @@ def healthy_snapshot(*, path_mtu=1420):
                 "unboundedEncapIntact": True,
                 "ciliumAttachedToTunnelDevices": False,
                 "nodeDotOneReservedHost": True,
+                "ciliumVxlanPresent": False,
             },
         ],
         "csi": {
@@ -833,13 +841,13 @@ class FlexCiliumCLITests(unittest.TestCase):
 
 
 class ProbeEnvironmentTests(unittest.TestCase):
-    def test_probe_environment_unbounded_cilium_passes_with_pinned_1350_mtu(self):
+    def test_probe_environment_unbounded_cilium_passes_with_pinned_1420_mtu(self):
         result = flex.evaluate_probe_environment(valid_target(), healthy_snapshot(path_mtu=1420))
         self.assertEqual(result["status"], "passed", result)
         self.assertFalse(result["qualifiesExecution"])
         self.assertTrue(result["readOnly"])
-        self.assertEqual(result["networkArchitecture"], "unbounded-cilium-vxlan")
-        self.assertEqual(result["recommendedCiliumMTU"], 1350)
+        self.assertEqual(result["networkArchitecture"], "unbounded-cilium-native")
+        self.assertEqual(result["recommendedCiliumMTU"], 1420)
         self.assertTrue(result["supportedInV1"])
 
     def test_probe_environment_rejects_pure_cilium_without_unbounded_net(self):
@@ -1739,6 +1747,7 @@ def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
                 "unboundedEncapIntact": True,
                 "ciliumAttachedToTunnelDevices": False,
                 "nodeDotOneReservedHost": True,
+                "ciliumVxlanPresent": False,
             },
             {
                 "node": "flex-site-a-01",
@@ -1748,6 +1757,7 @@ def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
                 "unboundedEncapIntact": True,
                 "ciliumAttachedToTunnelDevices": False,
                 "nodeDotOneReservedHost": True,
+                "ciliumVxlanPresent": False,
             },
         ],
     }
@@ -1758,11 +1768,13 @@ def _synthetic_live_measurements(*, path_mtu=1420, include_cilium_health=True):
                     "unboundedEncapIntact": True,
                     "ciliumAttachedToTunnelDevices": False,
                     "nodeDotOneReservedHost": True,
+                    "ciliumVxlanPresent": False,
                 },
                 "aks-extgw1-1": {
                     "unboundedEncapIntact": True,
                     "ciliumAttachedToTunnelDevices": False,
                     "nodeDotOneReservedHost": True,
+                    "ciliumVxlanPresent": False,
                 },
             },
         },
@@ -1841,13 +1853,18 @@ def _make_healthy_live_runner(
     omit_assignment_enabled=False,
     omit_flex_version_labels=False,
     cilium_devices="eth+ en+ bond+",
-    cilium_routing_mode="tunnel",
-    cilium_tunnel_protocol="vxlan",
+    cilium_routing_mode="native",
+    cilium_native_routing_cidr="10.83.0.0/16",
+    cilium_ipv4_masquerade="false",
+    cilium_mtu="1420",
+    cilium_tunnel_protocol="",
     cilium_enable_ipsec="false",
     cilium_bpf_lb_sock="false",
     cilium_ipam="kubernetes",
     unbounded_ctrl_ready=True,
     unbounded_node_ready_count=None,
+    unbounded_manage_same_site_routes=True,
+    site_tunnel_protocol="WireGuard",
     node_pod_cidr_override=None,
     rc_tolerations=None,
     azure_fabric_reachable=True,
@@ -2910,10 +2927,23 @@ def _make_healthy_live_runner(
                     return completed(json.dumps({
                         "items": [{"metadata": {"name": "istio-asm-1-31", "labels": {"istio.io/rev": "asm-1-31"}}}],
                     }))
+                if "configmap" in cmd and "unbounded-net-config" in cmd:
+                    if unbounded_manage_same_site_routes is None:
+                        if ignore_nf:
+                            return completed("")
+                        return completed("", returncode=1, stderr="Error from server (NotFound): configmaps not found")
+                    cfg_str = (
+                        unbounded_manage_same_site_routes
+                        if isinstance(unbounded_manage_same_site_routes, str)
+                        else f"controller:\n  logLevel: info\nnode:\n  manageSameSitePodRoutes: {'true' if unbounded_manage_same_site_routes else 'false'}\n"
+                    )
+                    return completed(json.dumps({"metadata": {"name": "unbounded-net-config"}, "data": {"config.yaml": cfg_str}}))
                 if "configmap" in cmd and "cilium-config" in cmd:
                     cm_data = {
                         "ipam": cilium_ipam,
                         "routing-mode": cilium_routing_mode,
+                        "ipv4-native-routing-cidr": cilium_native_routing_cidr,
+                        "enable-ipv4-masquerade": cilium_ipv4_masquerade,
                         "tunnel-protocol": cilium_tunnel_protocol,
                         "devices": cilium_devices,
                         "bpf-lb-sock": cilium_bpf_lb_sock,
@@ -2924,17 +2954,19 @@ def _make_healthy_live_runner(
                         "enable-bpf-masquerade": "false",
                         "enable-host-legacy-routing": "true",
                         "auto-direct-node-routes": "false",
-                        "mtu": "1350",
+                        "mtu": str(cilium_mtu),
                     }
                     return completed(json.dumps({"data": cm_data}))
                 get_resource = cmd[cmd.index("get") + 1] if ("get" in cmd and cmd.index("get") + 1 < len(cmd)) else ""
                 if get_resource == "sites.unbounded-cloud.io":
+                    site_proto_field = {"tunnelProtocol": site_tunnel_protocol} if site_tunnel_protocol is not None else {}
                     return completed(json.dumps({
                         "items": [
                             {
                                 "metadata": {"name": "cluster"},
                                 "spec": {
                                     "manageCniPlugin": False,
+                                    **site_proto_field,
                                     "nodeCidrs": ["10.81.0.0/16"],
                                     "podCidrAssignments": [{"cidrBlocks": ["10.83.0.0/17"], "assignmentEnabled": True}],
                                 },
@@ -2943,6 +2975,7 @@ def _make_healthy_live_runner(
                                 "metadata": {"name": "flex-site-a"},
                                 "spec": {
                                     "manageCniPlugin": False,
+                                    **site_proto_field,
                                     "nodeCidrs": ["10.82.1.0/24"],
                                     "podCidrAssignments": [{"cidrBlocks": ["10.83.128.0/18"], "assignmentEnabled": True}],
                                     "localCidrs": ["10.82.1.6/32"],
@@ -3542,8 +3575,8 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(code_probe, 0, out_probe)
         self.assertEqual(out_probe["status"], "passed")
         self.assertFalse(out_probe["qualifiesExecution"])
-        self.assertEqual(out_probe["networkArchitecture"], "unbounded-cilium-vxlan")
-        self.assertEqual(out_probe["recommendedCiliumMTU"], 1350)
+        self.assertEqual(out_probe["networkArchitecture"], "unbounded-cilium-native")
+        self.assertEqual(out_probe["recommendedCiliumMTU"], 1420)
 
         self.assertEqual(code_status, 0, out_status)
         self.assertEqual(out_status["status"], "healthy")
@@ -5872,6 +5905,7 @@ class Round8ReviewHardeningTests(unittest.TestCase):
             "unboundedEncapIntact": True,
             "ciliumAttachedToTunnelDevices": False,
             "nodeDotOneReservedHost": True,
+            "ciliumVxlanPresent": False,
         })
 
         # 1. Two Flex workers, all images pinned to 4.11.0, but Ready csi-nfs-node on only ONE worker.
@@ -9862,8 +9896,14 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertIn("overlapping-node-pod-cidrs", status_ov["unboundedGatewayHA"]["reason"])
 
     def test_cilium_routing_tunnel_protocol_ipsec_and_unknown_settings_enforced(self):
-        # 1. Geneve or native routing rejected in probe-environment and status.
-        for field, bad_val in (("tunnelProtocol", "geneve"), ("routingMode", "native")):
+        # 1. Tunnel routing, missing/narrow ipv4NativeRoutingCIDR, or enabled IPv4 masquerade rejected.
+        for field, bad_val in (
+            ("routingMode", "tunnel"),
+            ("ipv4NativeRoutingCIDR", ""),
+            ("ipv4NativeRoutingCIDR", "10.83.0.0/17"),
+            ("ipv4Masquerade", True),
+            ("mtu", 1500),
+        ):
             with self.subTest(field=field, bad_val=bad_val):
                 snap = healthy_snapshot()
                 snap["cilium"][field] = bad_val
@@ -9883,8 +9923,8 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(probe_ipsec["status"], "failed")
         self.assertEqual(status_ipsec["status"], "drifted")
 
-        # 3. Missing snapshot values for bpfMasquerade, hostLegacyRouting, autoDirectNodeRoutes block as unknown.
-        for missing_key in ("bpfMasquerade", "hostLegacyRouting", "autoDirectNodeRoutes"):
+        # 3. Missing snapshot values for ipv4Masquerade, bpfMasquerade, hostLegacyRouting, autoDirectNodeRoutes block as unknown.
+        for missing_key in ("ipv4Masquerade", "bpfMasquerade", "hostLegacyRouting", "autoDirectNodeRoutes"):
             with self.subTest(missing_key=missing_key):
                 snap_unk = healthy_snapshot()
                 del snap_unk["cilium"][missing_key]
@@ -10013,12 +10053,15 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_both)["status"], "failed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_both)["status"], "drifted")
 
-        # 3. Stage 2 gate blocks before allocation on unready Unbounded workloads or Geneve/IPsec Cilium ConfigMap.
+        # 3. Stage 2 gate blocks before allocation on unready Unbounded workloads, disabled manageSameSitePodRoutes, or tunnel/masquerade/MTU Cilium ConfigMap.
         for kwargs, expected_reason in (
             ({"unbounded_ctrl_ready": False}, "unbounded-net-controller-not-ready"),
             ({"unbounded_node_ready_count": 2}, "unbounded-net-node-not-ready-on-all-nodes"),
-            ({"cilium_tunnel_protocol": "geneve"}, "cilium-tunnel-protocol-must-be-vxlan"),
-            ({"cilium_routing_mode": "native"}, "cilium-routing-mode-must-be-tunnel"),
+            ({"unbounded_manage_same_site_routes": False}, "unbounded-manage-same-site-pod-routes-must-be-true"),
+            ({"cilium_routing_mode": "tunnel"}, "cilium-routing-mode-must-be-native"),
+            ({"cilium_native_routing_cidr": "10.83.0.0/17"}, "cilium-ipv4-native-routing-cidr-invalid-or-missing"),
+            ({"cilium_ipv4_masquerade": "true"}, "cilium-ipv4-masquerade-must-be-false"),
+            ({"cilium_mtu": "1500"}, "cilium-mtu-exceeds-1420-or-invalid"),
             ({"cilium_enable_ipsec": "true"}, "cilium-encryption-must-be-disabled-with-unbounded-underlay"),
         ):
             with self.subTest(**kwargs):
@@ -10202,6 +10245,73 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 self.assertEqual(probe_nx["status"], "failed")
                 cil_nx = next(c for c in probe_nx["checks"] if c["check"] == "cilium-coexistence")
                 self.assertIn("cilium-operator-indefinite-noexecute-toleration", cil_nx["reason"])
+
+    def test_single_encapsulation_manage_same_site_routes_site_wireguard_and_vxlan_interface_checks(self):
+        # 1. unbounded-net-config parser handles YAML comments, JSON, flat keys, omitted defaults, and invalid values.
+        self.assertIs(
+            flex._parse_unbounded_manage_same_site_pod_routes(
+                {"data": {"config.yaml": "controller:\n  manageSameSitePodRoutes: false\nnode:\n  # comment\n  manageSameSitePodRoutes: true # active\n"}}
+            ),
+            True,
+        )
+        self.assertIs(
+            flex._parse_unbounded_manage_same_site_pod_routes(
+                {"data": {"config.yaml": '{"node": {"manageSameSitePodRoutes": true}}'}}
+            ),
+            True,
+        )
+        self.assertIs(
+            flex._parse_unbounded_manage_same_site_pod_routes(
+                {"data": {"config.yaml": "controller:\n  logLevel: info\n"}}
+            ),
+            False,
+        )
+        self.assertEqual(
+            flex._parse_unbounded_manage_same_site_pod_routes(
+                {"data": {"config.yaml": "node:\n  manageSameSitePodRoutes: maybe\n"}}
+            ),
+            "invalid",
+        )
+        self.assertIsNone(flex._parse_unbounded_manage_same_site_pod_routes({}))
+
+        # 2. Live collection fails closed when manageSameSitePodRoutes is false/missing or Site lacks tunnelProtocol: WireGuard.
+        for runner_kwargs, expected_sub in (
+            ({"unbounded_manage_same_site_routes": False}, "unbounded-manage-same-site-pod-routes-must-be-true:False"),
+            ({"unbounded_manage_same_site_routes": None}, "unbounded-manage-same-site-pod-routes-must-be-true:missing"),
+            ({"site_tunnel_protocol": None}, "site/cluster:wireguard-tunnel-protocol-required"),
+            ({"site_tunnel_protocol": "GENEVE"}, "site/cluster:wireguard-tunnel-protocol-required"),
+        ):
+            with self.subTest(**runner_kwargs):
+                runner_bad, _, _ = _make_healthy_live_runner(**runner_kwargs)
+                snap_bad = flex.collect_live_snapshot(
+                    valid_target(), runner_bad, measurements=_synthetic_live_measurements()
+                )
+                probe_bad = flex.evaluate_probe_environment(valid_target(), snap_bad)
+                status_bad = flex.evaluate_status(valid_target(), snap_bad)
+                self.assertEqual(probe_bad["status"], "failed")
+                self.assertEqual(status_bad["status"], "drifted")
+                unb_chk = next(c for c in probe_bad["checks"] if c["check"] == "unbounded-underlay")
+                self.assertIn(expected_sub, unb_chk["reason"])
+
+        # 3. Unexpected cilium_vxlan double-encapsulation interface fails closed; lowered MTU <= 1420 passes probe but flags drift in status.
+        snap_vxlan = healthy_snapshot()
+        snap_vxlan["flexHostReadiness"][0]["ciliumVxlanPresent"] = True
+        probe_vx = flex.evaluate_probe_environment(valid_target(), snap_vxlan)
+        status_vx = flex.evaluate_status(valid_target(), snap_vxlan)
+        self.assertEqual(probe_vx["status"], "failed")
+        self.assertEqual(status_vx["status"], "drifted")
+        self.assertIn(
+            "flex-gw-a-01:unexpected-cilium-vxlan-interface",
+            next(c for c in probe_vx["checks"] if c["check"] == "cilium-coexistence")["reason"],
+        )
+
+        snap_lower_mtu = healthy_snapshot(path_mtu=1420)
+        snap_lower_mtu["cilium"]["mtu"] = 1380
+        probe_low = flex.evaluate_probe_environment(valid_target(), snap_lower_mtu)
+        status_low = flex.evaluate_status(valid_target(), snap_lower_mtu)
+        self.assertEqual(probe_low["status"], "passed", probe_low)
+        self.assertEqual(status_low["status"], "drifted")
+        self.assertTrue(any(f["reason"] == "cilium-mtu-drifted-from-pinned-1420" for f in status_low["findings"]))
 
 
 if __name__ == "__main__":
