@@ -16,6 +16,12 @@
 #   actual GatewayPool.status membership separately (kubectl get gatewaypools or
 #   scripts/flex-cilium.py status).
 #
+# Prerequisite: enable the ADX-Mon alerter in cetirun-observability first
+# (set alerter.endpoint and alerter.clientId; see site/content/en/docs/operations/observability.md).
+# On a collection-only install (alerter.endpoint == ""), Kubernetes stores this
+# AlertRule without evaluating it; spec.destination is only a routing label for
+# the configured receiver and neither starts the alerter nor configures a receiver.
+#
 # Apply with kubectl after replacing targetCluster, gatewayNodePrefix, namespace,
 # and destination. Keep the non-cetirun-prefixed rule name so make deploy never
 # conflicts with chart-owned cetirun-* AlertRules. The 12m window matches two

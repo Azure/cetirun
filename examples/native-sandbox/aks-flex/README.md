@@ -256,7 +256,17 @@ root. Pool exports therefore require `no_root_squash`:
   they are not dropped; do **not** place Unbounded Pods in `logs.platformPods`
   because their labels are under `app.kubernetes.io/` only) and keeps
   `logs.platformPods` strictly for `kube-system` Cilium and `csi-driver-nfs` Pods.
-- **Unbounded and Cilium `AlertRule` (`observability-alert-rule.yaml`):** Apply
+- **Unbounded and Cilium `AlertRule` (`observability-alert-rule.yaml`):** First
+  enable the ADX-Mon alerter and configure its alert receiver in
+  `cetirun-observability` (`alerter.endpoint` and `alerter.clientId` with Kusto
+  `Viewer` permissions on `CetiRunLogs` and `CetiRunMetrics`, and verify
+  `deploy/cetirun-adx-mon-alerter` is running; see
+  [`site/content/en/docs/operations/observability.md`](../../../site/content/en/docs/operations/observability.md)
+  and
+  [`app/cetirun-observability/chart/values.yaml`](../../../app/cetirun-observability/chart/values.yaml)).
+  On a collection-only install (`alerter.endpoint: ""`), Kubernetes accepts the
+  `AlertRule` object, but no evaluator runs and `spec.destination` neither starts
+  the alerter nor configures a receiver. Once the alerter is active, apply
   [`observability-alert-rule.yaml`](observability-alert-rule.yaml) after
   replacing `targetCluster`, `gatewayNodePrefix`, `namespace`, and `destination`.
   It alerts on cross-tunnel `CiliumUnreachableNodes`, `CiliumControllersFailing`,

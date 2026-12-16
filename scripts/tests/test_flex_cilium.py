@@ -1390,6 +1390,7 @@ class ExampleAssetsTests(unittest.TestCase):
             "node-restriction.kubernetes.io/unbounded-gateway-pool",
             "--minify --flatten",
             "externalTrafficPolicy: Local",
+            "alerter.endpoint",
             "observability-values-overlay.yaml",
             "observability-alert-rule.yaml",
         ):
