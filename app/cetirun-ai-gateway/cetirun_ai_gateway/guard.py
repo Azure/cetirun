@@ -2227,7 +2227,9 @@ def exercise_call_changes():
     loses such an object, the call's own summary goes with it. Such an object whose effort the guard removes stays
     without it, for gpt-5.1 that declares no level and for another LiteLLM proxy whose mapper refuses xhigh, but not
     on a call that LiteLLM makes through Chat Completions, which gets it as a field of its own; and declared levels
-    keep the call's own reasoning without an effort for azure/gpt-4.1-mini."""
+    keep the call's own reasoning without an effort for azure/gpt-4.1-mini. The guard judges whether a model reasons
+    without the call's additional_drop_params: gpt-4o under a name with a path loses a default summary that a drop of
+    reasoning.effort leaves, and keeps it where the deployment declares levels or says that its model reasons."""
 
     def deployment(name, model, info=None, **params):
         params = {"model": model, "api_key": EXERCISE_MODEL, "api_base": "http://127.0.0.1:9",
@@ -2489,6 +2491,17 @@ def exercise_call_changes():
     overlaid_bridged = deployment(f"{EXERCISE_MODEL}-responses-overlay-bridged", "openai/gpt-5.1",
                                   {DECLARED_EFFORTS: []}, use_chat_completions_api=True,
                                   extra_body={"reasoning": {"effort": "high"}, "store": False})
+    # The guard judges whether the model reasons without the call's additional_drop_params: gpt-4o under a name with
+    # a path, which does not reason, loses a default summary that a drop of reasoning.effort leaves, and keeps it where
+    # the deployment declares levels or says that its model reasons.
+    summary_default = {ADDITIONAL_DROPS: ["reasoning.effort"],
+                       "extra_body": {"reasoning_effort": {"summary": "auto"}}}
+    folded_team_summary = deployment(f"{EXERCISE_MODEL}-responses-effort-team-summary", "openai/team/gpt-4o",
+                                     **summary_default)
+    folded_team_declared = deployment(f"{EXERCISE_MODEL}-responses-effort-team-declared", "openai/team/gpt-4o",
+                                      {DECLARED_EFFORTS: ["low", "high"]}, **summary_default)
+    folded_team_reasons = deployment(f"{EXERCISE_MODEL}-responses-effort-team-reasons", "openai/team/gpt-4o",
+                                     {"supports_reasoning": True}, **summary_default)
     router = importlib.import_module(ROUTER_MODULE).Router(
         model_list=[*(target for target, _ in (*refused, *kept)),
                     *(target for target, _, _ in (*responses, *levels, *inner)), *relayed, defaulted, undeclared,
@@ -2497,7 +2510,8 @@ def exercise_call_changes():
                     folded_declared_default, folded_declared_summary, folded_default_summary, folded_summary_only,
                     folded_auto_summary, folded_plain_default, folded_none_dropped, folded_none_effort,
                     folded_own_none, overlaid_summary, overlaid_shadowed, overlaid_unleveled, overlaid_proxied,
-                    declared_summary, overlaid_bridged])
+                    declared_summary, overlaid_bridged, folded_team_summary, folded_team_declared,
+                    folded_team_reasons])
 
     class Recorder(CustomLogger):
         """A deployment hook after the guard's, which records the type and the arguments of each call."""
@@ -2573,6 +2587,8 @@ def exercise_call_changes():
         await router.aresponses(model=declared_summary["model_name"], input=EXERCISE_MODEL,
                                 reasoning={"summary": "auto"})
         await router.aresponses(model=overlaid_bridged["model_name"], input=EXERCISE_MODEL)
+        for target in (folded_team_summary, folded_team_declared, folded_team_reasons):
+            await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL)
         for target, params, _ in inner:
             with contextlib.suppress(Exception):
                 await router.aresponses(model=target["model_name"], input=EXERCISE_MODEL, num_retries=0, **params)
@@ -2641,6 +2657,8 @@ def exercise_call_changes():
     overlaid_proxied_call = seen.get((overlaid_proxied["model_name"], "responses")) or {}
     declared_summary_own = seen.get((declared_summary["model_name"], "responses")) or {}
     overlaid_bridged_call = seen.get((overlaid_bridged["model_name"], "responses")) or {}
+    team_summaries = [(seen.get((target["model_name"], "responses")) or {}).get("reasoning")
+                      for target in (folded_team_summary, folded_team_declared, folded_team_reasons)]
     return (answered and all(call is not None and call.get("temperature") == 0 for call in (*left, *sent))
             and all(call is not None and changed_as_expected(call, params, changed) for call, params, changed in judged)
             and efforts == [effort for _, _, effort in (*levels, *inner)] and default == {"reasoning_effort": "xhigh"}
@@ -2684,7 +2702,8 @@ def exercise_call_changes():
             and overlaid_proxied_call.get("extra_body") == {"reasoning": {}}
             and overlaid_proxied_call.get("reasoning") == {"effort": "low"}
             and declared_summary_own.get("reasoning") == {"summary": "auto"}
-            and overlaid_bridged_call.get("extra_body") == {"store": False})
+            and overlaid_bridged_call.get("extra_body") == {"store": False}
+            and team_summaries == [None, {"summary": "auto"}, {"summary": "auto"}])
 
 
 def exercise_websocket_turns():
@@ -3502,13 +3521,25 @@ def mapper_refuses_any_reasoning(request_kwargs, deployment):
     the call's reasoning at medium, a level that each model that reasons takes, so that a level that a model of the
     series does not take, such as gpt-5's none, is not taken for that: that level is left to LiteLLM. A deployment that
     declares that it takes no level (reasoning_effort_levels: []) is asked without that declaration: with drop_params,
-    LiteLLM drops every level for it, the probe's too, and the mapper would judge no reasoning."""
-    probe = {name: value for name, value in request_kwargs.items() if name not in REASONING_PARAMETERS}
+    LiteLLM drops every level for it, the probe's too, and the mapper would judge no reasoning. So it is asked without
+    the call's additional_drop_params, which LiteLLM applies to what the call sends, not to what the model takes: a drop
+    of reasoning.effort removed the probe's effort and left a summary of the call's own reasoning, which a model that
+    does not reason refuses."""
+    probe = {name: value for name, value in request_kwargs.items()
+             if name not in REASONING_PARAMETERS and name != ADDITIONAL_DROPS}
     probe["reasoning"] = {"effort": "medium"}
     if declares_levels(deployment) and not declared_efforts(deployment):
         info = {name: value for name, value in deployment["model_info"].items() if name != "reasoning_effort_levels"}
         deployment = {**deployment, "model_info": info}
     return mapper_refuses_reasoning(probe, deployment)
+
+
+def drops_remove_reasoning(request_kwargs, deployment):
+    """Whether the call's additional_drop_params remove the whole of the reasoning that LiteLLM's Responses API would
+    send on the call (responses_reasoning): LiteLLM then sends none, and the guard leaves that reasoning to it."""
+    drops = configured_drops(request_kwargs)
+    sent = responses_reasoning(request_kwargs, deployment)[0] if drops else None
+    return sent is not None and without_configured_drops({"reasoning": sent}, drops).get("reasoning") is None
 
 
 def responses_refused_sampling(request_kwargs, deployment):
@@ -4347,15 +4378,18 @@ def declaration_takes_effort(request_kwargs, deployment, responses=False, mapped
 
 
 def declaration_keeps_reasoning(request_kwargs, deployment):
-    """Whether the levels that the deployment declares (reasoning_effort_levels) keep the reasoning that LiteLLM sends
-    on a Responses API call without an effort (responses_reasoning), such as a summary alone, or an effort of default
-    that LiteLLM resolves to none for such a deployment: declared levels say that the model reasons, also where the
-    price table says that it does not, as for an Azure deployment of such a model under another model's name. LiteLLM's
-    mapper of that API refuses the reasoning of a model that does not reason only where it asks for an effort, and a
-    turn of a native Responses WebSocket and the reasoning object of extra_body go past it. A declaration of no level
-    says nothing of the kind: its model takes no effort that a call selects."""
+    """Whether the deployment's word that its model reasons keeps the reasoning that LiteLLM sends on a Responses API
+    call without an effort (responses_reasoning), such as a summary alone, or an effort of default that LiteLLM resolves
+    to none for such a deployment: the levels that it declares (reasoning_effort_levels), or without them its
+    model_info's supports_reasoning, also where the price table says that the model does not reason, as for an Azure
+    deployment of such a model under another model's name. LiteLLM's mapper of that API refuses the reasoning of a model
+    that does not reason only where it asks for an effort, and a turn of a native Responses WebSocket and the reasoning
+    object of extra_body go past it. A declaration of no level says nothing of the kind: its model takes no effort that
+    a call selects, and the declaration decides over supports_reasoning."""
     sent = responses_reasoning(request_kwargs, deployment)[0]
-    return isinstance(sent, dict) and effort_level(sent) is None and bool(deployment_declaration(deployment))
+    return isinstance(sent, dict) and effort_level(sent) is None and (
+        bool(deployment_declaration(deployment))
+        or (declares_reasoning(deployment) and not declares_levels(deployment)))
 
 
 def declares_reasoning(deployment):
@@ -4606,16 +4640,21 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=
     keeps both or removes both: removing the object alone would have LiteLLM
     send the effort in its place. Both stay when the declared levels take the
     effort, or when the reasoning has no effort, such as a summary alone, and
-    the deployment declares levels, which say that its model reasons
-    (declaration_keeps_reasoning), or when the call allows reasoning, the
-    parameter that LiteLLM sends, and LiteLLM sends it: its mapper of the
-    Responses API refuses it also when the call allows it, unless the call's
-    drop_params have LiteLLM put it back (mapper_refuses_reasoning). The mapper
-    judges the model by the name that LiteLLM dispatches, so it can refuse the
-    reasoning of a model that Chat Completions takes it for:
-    openai/team/gpt-4o is a model that Chat Completions does not know and sends
-    reasoning_effort to, and the mapper judges gpt-4o, which does not reason
-    (mapper_refuses_any_reasoning). A turn of a native Responses WebSocket goes
+    the deployment says that its model reasons, by its declared levels or
+    without them by supports_reasoning (declaration_keeps_reasoning), or when
+    the call allows reasoning, the parameter that LiteLLM sends, and LiteLLM
+    sends it: its mapper of the Responses API refuses it also when the call
+    allows it, unless the call's drop_params have LiteLLM put it back
+    (mapper_refuses_reasoning). The mapper judges the model by the name that
+    LiteLLM dispatches, so it can refuse the reasoning of a model that Chat
+    Completions takes it for: openai/team/gpt-4o is a model that Chat
+    Completions does not know and sends reasoning_effort to, and the mapper
+    judges gpt-4o, which does not reason (mapper_refuses_any_reasoning),
+    whatever the call's additional_drop_params leave of the call's reasoning.
+    Reasoning that these drops remove whole is LiteLLM's to remove
+    (drops_remove_reasoning); what they leave of it, such as a summary past a
+    drop of reasoning.effort, is judged as the call's reasoning is.
+    A turn of a native Responses WebSocket goes
     to the provider without that mapper (mapped off): the deployment's
     declared levels, or without them its model_info's supports_reasoning, keep
     its reasoning there.
@@ -4624,6 +4663,8 @@ def strip_refused_reasoning(request_kwargs, deployment, responses=False, mapped=
     if not present:
         return []
     if responses:
+        if drops_remove_reasoning(request_kwargs, deployment):
+            return []
         if not refuses_reasoning(deployment) and not mapper_refuses_any_reasoning(request_kwargs, deployment):
             return []
         if (declaration_takes_effort(request_kwargs, deployment, True, mapped)

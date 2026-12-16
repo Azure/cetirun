@@ -3810,8 +3810,9 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(call["extra_body"], {})
         self.assertNotIn("reasoning", call)
         self.assertIn("removed reasoning, extra_body.reasoning from a request", logs.output[-1])
-        # gpt-4o under a name with a path: the call's own summary passes the rule for the call's own reasoning past a
-        # drop of reasoning.effort, and goes with the object, which the model refuses.
+        # gpt-4o under a name with a path, which refuses such an object: the call's own summary past a drop of
+        # reasoning.effort goes too, by the rule for the call's own reasoning, which judges the model without the drop
+        # (sixth review).
         team = self.model_deployment("team", "openai/team/gpt-4o")
         team["litellm_params"].update(extra_body={"reasoning": {"summary": "auto"}},
                                       additional_drop_params=["reasoning.effort"])
@@ -3824,8 +3825,15 @@ class GuardTest(unittest.TestCase):
                 self.assertNotIn("reasoning_effort", call)
                 self.assertEqual(call["additional_drop_params"], ["reasoning.effort"])
                 self.assertEqual(len(logs.output), 1)
-                self.assertIn(f"removed extra_body.reasoning, {next(iter(own))} from a request the router auto sent "
+                self.assertIn(f"removed {next(iter(own))}, extra_body.reasoning from a request the router auto sent "
                               "to team, which does not reason.", logs.output[0])
+        # Where the object goes, the call's own reasoning and reasoning_effort that it replaces go with it, also where
+        # the rule for the call's own reasoning has not removed them.
+        request = {"reasoning": {"summary": "auto"}, "reasoning_effort": "low",
+                   "extra_body": {"reasoning": {"summary": "auto"}, "store": False}}
+        self.assertEqual(self.module.strip_refused_overlay(request, team),
+                         ["extra_body.reasoning", "reasoning_effort", "reasoning"])
+        self.assertEqual(request, {"extra_body": {"store": False}})
 
     def test_declared_levels_keep_reasoning_without_an_effort_over_http_and_on_a_turn(self):
         # Follow-up of #807's fourth review: declared levels kept only reasoning whose effort they take, so the guard
@@ -3933,6 +3941,62 @@ class GuardTest(unittest.TestCase):
                           for deployment in (native, bridged)],
                          [None, None, None, None, {}, None])
         self.assertIsNone(self.module.without_effort(self.module.EXTRA_BODY_REASONING, {}, True))
+
+    def test_a_model_that_does_not_reason_loses_what_the_drops_leave_of_its_reasoning(self):
+        # Sixth review of #807: openai/team/gpt-4o with extra_body.reasoning_effort {summary: auto} and
+        # additional_drop_params [reasoning.effort]. The drop removed the effort of the guard's probe of whether the
+        # model reasons, but not the summary that the call's own reasoning got, which reached a model that does not
+        # reason, and the backend refused even an input-only call. The probe is now judged without the call's drops,
+        # which apply to what the call sends; a deployment that says that its model reasons keeps the summary.
+        self.with_litellms_rules()
+        for info, kept in (({}, False), ({"reasoning_effort_levels": ["low", "high"]}, True),
+                           ({"supports_reasoning": True}, True)):
+            team = self.model_deployment("team", "openai/team/gpt-4o")
+            team["model_info"].update(info)
+            team["litellm_params"].update(extra_body={"reasoning_effort": {"summary": "auto"}},
+                                          additional_drop_params=["reasoning.effort"])
+            with self.subTest(info=info):
+                with self.assertLogs(LOGGER, "WARNING") as logs:
+                    call = self.responses(self.routed(bucket="litellm_metadata", input="hi"), team)
+                self.assertEqual((call.get("reasoning"), call["extra_body"]),
+                                 ({"summary": "auto"} if kept else None, {}))
+                self.assertIn("moved extra_body.reasoning_effort {'summary': 'auto'} into reasoning of a request",
+                              logs.output[0])
+                self.assertEqual(len(logs.output), 1 if kept else 2)
+                if not kept:
+                    self.assertIn("removed reasoning from a request the router auto sent to team, which does not "
+                                  "reason.", logs.output[1])
+        # The call's own reasoning too, past a drop of reasoning.effort; a drop of reasoning, which removes all of it,
+        # leaves it to LiteLLM, as before.
+        for drops, removed in ((["reasoning.effort"], True), (["reasoning"], False)):
+            team = self.model_deployment("team", "openai/team/gpt-4o")
+            team["litellm_params"]["additional_drop_params"] = drops
+            with self.subTest(drops=drops):
+                request = self.routed(bucket="litellm_metadata", input="hi",
+                                      reasoning={"effort": "low", "summary": "auto"})
+                if removed:
+                    with self.assertLogs(LOGGER, "WARNING") as logs:
+                        call = self.responses(request, team)
+                    self.assertIn("removed reasoning from a request the router auto sent to team, which does not "
+                                  "reason.", logs.output[-1])
+                else:
+                    with self.assertNoLogs(LOGGER, "WARNING"):
+                        call = self.responses(request, team)
+                self.assertEqual(call.get("reasoning"), None if removed else {"effort": "low", "summary": "auto"})
+                self.assertEqual(call["additional_drop_params"], drops)
+        # The probe itself, the drops' whole removal, and the word of supports_reasoning, which a declaration of no
+        # level decides over.
+        self.assertIs(self.module.mapper_refuses_any_reasoning({"additional_drop_params": ["reasoning.effort"]}, team),
+                      True)
+        self.assertEqual([self.module.drops_remove_reasoning({"reasoning": {"summary": "auto"},
+                                                              "additional_drop_params": drops}, team)
+                          for drops in (["reasoning"], ["reasoning.effort"], [])], [True, False, False])
+        reasons = self.model_deployment("team", "openai/team/gpt-4o")
+        reasons["model_info"]["supports_reasoning"] = True
+        unlisted = copy.deepcopy(reasons)
+        unlisted["model_info"]["reasoning_effort_levels"] = []
+        self.assertEqual([self.module.declaration_keeps_reasoning({"reasoning": {"summary": "auto"}}, target)
+                          for target in (reasons, unlisted)], [True, False])
 
     def test_the_sampling_of_a_chat_completions_call_passes_litellms_check_and_the_provider(self):
         # Seventh review of #752: gpt-5.5, which takes none but defaults to another level, with a default of none in
@@ -7875,7 +7939,9 @@ class GuardTest(unittest.TestCase):
         # object with a summary alone that gpt-4o under a name with a path loses, with the call's own summary; the
         # efforts that go from the call's own reasoning and from a reasoning object of extra_body, which stays, for
         # gpt-5.1 that declares no level, and xhigh from such an object of another LiteLLM proxy, and high from one that
-        # goes on a call that LiteLLM makes through Chat Completions; then, for
+        # goes on a call that LiteLLM makes through Chat Completions; a default summary that goes into the call's own
+        # reasoning of gpt-4o under a name with a path past a drop of reasoning.effort, and then goes, as the model does
+        # not reason, and goes into it where the deployment declares levels or says that its model reasons; then, for
         # the Responses API
         # calls that LiteLLM makes through Chat Completions, kept off its Responses API, max that goes from the Chat
         # Completions call to a model of the GPT-6 series whose levels are not known, and low for none to a deployment
@@ -7884,7 +7950,7 @@ class GuardTest(unittest.TestCase):
         # to Foundry's api_base, among them none for gpt-6-astra that model_alias_map renames to gpt-5.1 on Chat
         # Completions, and one with a default effort in extra_body, from the deployment with a default effort at the
         # top and another in extra_body, or from the Messages API calls.
-        self.assertEqual(len(logs.output), 67)
+        self.assertEqual(len(logs.output), 71)
         self.assertIn("sent reasoning_effort none as minimal", logs.output[2])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry,", logs.output[5])
         self.assertIn("removed temperature from a request for cetirun-exercise-foundry-azure,", logs.output[6])
@@ -7989,7 +8055,7 @@ class GuardTest(unittest.TestCase):
                       "cetirun-exercise-responses-effort-own-none,", logs.output[58])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-responses-effort-own-none",
                       logs.output[59])
-        self.assertIn("removed extra_body.reasoning, reasoning from a request for "
+        self.assertIn("removed reasoning, extra_body.reasoning from a request for "
                       "cetirun-exercise-responses-overlay-shadowed, which does not reason.", logs.output[60])
         self.assertIn("removed reasoning.effort low from a request for cetirun-exercise-responses-overlay-unleveled, "
                       "which takes no reasoning effort.", logs.output[61])
@@ -7999,10 +8065,15 @@ class GuardTest(unittest.TestCase):
                       "cetirun-exercise-responses-overlay-proxied, which does not take it", logs.output[63])
         self.assertIn("removed extra_body.reasoning.effort high from a request for "
                       "cetirun-exercise-responses-overlay-bridged, which takes no reasoning effort.", logs.output[64])
+        for index, name in ((65, "team-summary"), (67, "team-declared"), (68, "team-reasons")):
+            self.assertIn("moved extra_body.reasoning_effort {'summary': 'auto'} into reasoning of a request for "
+                          f"cetirun-exercise-responses-effort-{name},", logs.output[index])
+        self.assertIn("removed reasoning from a request for cetirun-exercise-responses-effort-team-summary, which does "
+                      "not reason.", logs.output[66])
         self.assertIn("removed reasoning_effort max from a request for cetirun-exercise-inner-unknown, which does not "
-                      "take it", logs.output[65])
+                      "take it", logs.output[69])
         self.assertIn("sent reasoning.effort none as low in a request for cetirun-exercise-inner-declared",
-                      logs.output[66])
+                      logs.output[70])
         # The guard is LiteLLM's callback for the exercise only.
         self.assertIs(self.module.litellm.callbacks, callbacks)
         self.assertNotIn(self.module.handler, callbacks)
@@ -8054,7 +8125,8 @@ class GuardTest(unittest.TestCase):
         def over_own_fields(request_kwargs, deployment=None):
             found = fold(request_kwargs, deployment)
             if found is not None and found[1] == "reasoning":
-                request_kwargs["reasoning"] = {"effort": request_kwargs["reasoning"]["effort"]}
+                request_kwargs["reasoning"] = {name: item for name, item in request_kwargs["reasoning"].items()
+                                               if name == "effort"}
             return found
 
         for broken in (lambda request_kwargs, deployment=None: None, over_own_fields):

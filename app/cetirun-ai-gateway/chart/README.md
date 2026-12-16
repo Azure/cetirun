@@ -2823,7 +2823,12 @@ these actions:
   `model_info.reasoning_effort_levels` keeps an effort that these levels take,
   because LiteLLM then sends it at the level that it rounds the effort to. It
   also keeps a `reasoning` object without an effort, such as one with only a
-  `summary`, because the levels say that its model reasons. On
+  `summary`, because the levels say that its model reasons. So does a
+  deployment that declares no levels and sets
+  `model_info.supports_reasoning: true`. The guard judges whether a model
+  reasons without the request's `additional_drop_params`. A drop of
+  `reasoning.effort` can leave a `summary`, which a model that does not reason
+  refuses, so the guard removes it there. On
   the Responses API, OpenAI's own API still refuses the effort for a model that
   the price table says does not reason, also when `allowed_openai_params`
   allows it. LiteLLM's mapper refuses it with a 400 before it calls the
