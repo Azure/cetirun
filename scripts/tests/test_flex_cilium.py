@@ -10106,7 +10106,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         snap_direct["flexHostReadiness"] = [h for h in snap_direct["flexHostReadiness"] if h["node"] != "flex-gw-a-01"]
         for sc_rec in snap_direct.get("csi", {}).get("nfsStorageClasses", []):
             sc_rec["parameters"]["server"] = "10.84.0.50"
-        snap_direct["firewall"]["flex-internal-unbounded-wireguard"] = {"reachable": True, "returnReachable": True}
+        snap_direct["firewall"].pop("flex-internal-unbounded-wireguard", None)
         snap_direct["firewall"]["flex-to-aks-unbounded-wireguard"] = {
             "reachable": True,
             "legs": [
@@ -10128,17 +10128,57 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         }
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_direct)["status"], "healthy")
-        # Random in-range port (51835) on direct assignment fails closed:
+        # Empty Internal GatewayPool (0 serving members) still fails local hop check:
+        snap_empty_int = healthy_snapshot()
+        snap_empty_int["unbounded"]["gatewayPools"][1]["publishedNodes"] = []
+        snap_empty_int["firewall"]["flex-internal-unbounded-wireguard"] = {"reachable": True, "returnReachable": True}
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_empty_int)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_empty_int)["status"], "drifted")
+
+        # Random in-range port (51835) or explicit returnReachable=False on cross-site leg fails closed:
         snap_direct_wrong_port = copy.deepcopy(snap_direct)
         snap_direct_wrong_port["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"][1]["endpoint"] = "198.51.100.51:51835"
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct_wrong_port)["status"], "failed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_direct_wrong_port)["status"], "drifted")
+
+        snap_no_cross_ret = healthy_snapshot()
+        snap_no_cross_ret["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"][1]["returnReachable"] = False
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_cross_ret)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_no_cross_ret)["status"], "drifted")
+
+        # Published internal address in GatewayPool.status.nodes overrides Node.internalIPs for local leg probe:
+        snap_pub_int = healthy_snapshot()
+        snap_pub_int["unbounded"]["gatewayPools"][0]["publishedInternalEndpoints"] = {
+            "aks-extgw1-1": [{"ip": "10.81.1.99", "port": 51821}],
+        }
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_pub_int)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_pub_int)["status"], "drifted")
+        snap_pub_int["firewall"]["aks-internal-unbounded-wireguard"]["gatewayPorts"]["aks-extgw1-1"]["endpoint"] = "10.81.1.99:51821"
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_pub_int)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_pub_int)["status"], "healthy")
+
+        # Wrong listener port on healthcheck (9998 != 9997) or intra-site mesh (51855 != 51820) fails closed,
+        # and failed inner-tunnel healthcheck marks status.unboundedGatewayHA non-compliant:
+        snap_bad_hc_port = healthy_snapshot()
+        snap_bad_hc_port["firewall"]["unbounded-tunnel-healthcheck"] = {"reachable": True, "returnReachable": True, "port": 9998}
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_hc_port)["status"], "failed")
+        status_bad_hc = flex.evaluate_status(valid_target(), snap_bad_hc_port)
+        self.assertEqual(status_bad_hc["status"], "drifted")
+        self.assertFalse(status_bad_hc["unboundedGatewayHA"]["compliant"])
+
+        snap_bad_mesh_port = healthy_snapshot()
+        snap_bad_mesh_port["firewall"]["aks-intra-site-wireguard-mesh"] = {"reachable": True, "returnReachable": True, "port": 51855}
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_mesh_port)["status"], "failed")
 
         # Missing intra-site mesh or tunnel healthcheck bidirectional observation or local standby/return path fails closed:
         for mesh_key in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh", "unbounded-tunnel-healthcheck"):
             snap_no_mesh = healthy_snapshot()
             snap_no_mesh["firewall"][mesh_key] = {"reachable": True}
             self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_mesh)["status"], "failed")
+            if mesh_key == "unbounded-tunnel-healthcheck":
+                st_no_hc = flex.evaluate_status(valid_target(), snap_no_mesh)
+                self.assertEqual(st_no_hc["status"], "drifted")
+                self.assertFalse(st_no_hc["unboundedGatewayHA"]["compliant"])
         for local_key, gw_node in (
             ("aks-internal-unbounded-wireguard", "aks-extgw1-1"),
             ("flex-internal-unbounded-wireguard", "flex-gw-a-01"),
