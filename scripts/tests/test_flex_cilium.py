@@ -253,9 +253,22 @@ def healthy_snapshot(*, path_mtu=1500):
         },
         "firewall": {
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
-            "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
-            "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
-            "unbounded-tunnel-healthcheck": {"reachable": True, "returnReachable": True, "port": 9997},
+            "aks-intra-site-wireguard-mesh": {
+                "reachable": True,
+                "sites": {"cluster": {"reachable": True, "returnReachable": True, "port": 51820}},
+            },
+            "flex-intra-site-wireguard-mesh": {
+                "reachable": True,
+                "sites": {"flex-site-a": {"reachable": True, "returnReachable": True, "port": 51820}},
+            },
+            "unbounded-tunnel-healthcheck": {
+                "reachable": True,
+                "members": {
+                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
+                },
+            },
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
                 "gatewayPorts": {
@@ -1760,9 +1773,22 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
         },
         "firewall": {
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
-            "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
-            "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
-            "unbounded-tunnel-healthcheck": {"reachable": True, "returnReachable": True, "port": 9997},
+            "aks-intra-site-wireguard-mesh": {
+                "reachable": True,
+                "sites": {"cluster": {"reachable": True, "returnReachable": True, "port": 51820}},
+            },
+            "flex-intra-site-wireguard-mesh": {
+                "reachable": True,
+                "sites": {"flex-site-a": {"reachable": True, "returnReachable": True, "port": 51820}},
+            },
+            "unbounded-tunnel-healthcheck": {
+                "reachable": True,
+                "members": {
+                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
+                },
+            },
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
                 "gatewayPorts": {
@@ -10107,6 +10133,9 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         for sc_rec in snap_direct.get("csi", {}).get("nfsStorageClasses", []):
             sc_rec["parameters"]["server"] = "10.84.0.50"
         snap_direct["firewall"].pop("flex-internal-unbounded-wireguard", None)
+        # Singleton Flex Site (only flex-site-a-01) needs no flex-intra-site-wireguard-mesh observation:
+        snap_direct["firewall"].pop("flex-intra-site-wireguard-mesh", None)
+        snap_direct["firewall"]["unbounded-tunnel-healthcheck"]["members"].pop("flex-gw-a-01", None)
         snap_direct["firewall"]["flex-to-aks-unbounded-wireguard"] = {
             "reachable": True,
             "legs": [
@@ -10157,18 +10186,40 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_pub_int)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_pub_int)["status"], "healthy")
 
-        # Wrong listener port on healthcheck (9998 != 9997) or intra-site mesh (51855 != 51820) fails closed,
-        # and failed inner-tunnel healthcheck marks status.unboundedGatewayHA non-compliant:
-        snap_bad_hc_port = healthy_snapshot()
-        snap_bad_hc_port["firewall"]["unbounded-tunnel-healthcheck"] = {"reachable": True, "returnReachable": True, "port": 9998}
-        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_hc_port)["status"], "failed")
-        status_bad_hc = flex.evaluate_status(valid_target(), snap_bad_hc_port)
-        self.assertEqual(status_bad_hc["status"], "drifted")
-        self.assertFalse(status_bad_hc["unboundedGatewayHA"]["compliant"])
+        # Port-only healthcheck (without per-member coverage), standby healthcheck failure, or wrong port fails closed:
+        for bad_hc in (
+            {"reachable": True, "returnReachable": True, "port": 9997},
+            {
+                "reachable": True,
+                "members": {
+                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "aks-extgw1-1": {"reachable": True, "returnReachable": False, "port": 9997},
+                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
+                },
+            },
+            {
+                "reachable": True,
+                "members": {
+                    "aks-extgw1-0": {"reachable": True, "returnReachable": True, "port": 9997},
+                    "aks-extgw1-1": {"reachable": True, "returnReachable": True, "port": 9998},
+                    "flex-gw-a-01": {"reachable": True, "returnReachable": True, "port": 9997},
+                },
+            },
+        ):
+            snap_bad_hc_port = healthy_snapshot()
+            snap_bad_hc_port["firewall"]["unbounded-tunnel-healthcheck"] = bad_hc
+            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_hc_port)["status"], "failed")
+            status_bad_hc = flex.evaluate_status(valid_target(), snap_bad_hc_port)
+            self.assertEqual(status_bad_hc["status"], "drifted")
+            self.assertFalse(status_bad_hc["unboundedGatewayHA"]["compliant"])
 
         snap_bad_mesh_port = healthy_snapshot()
-        snap_bad_mesh_port["firewall"]["aks-intra-site-wireguard-mesh"] = {"reachable": True, "returnReachable": True, "port": 51855}
+        snap_bad_mesh_port["firewall"]["aks-intra-site-wireguard-mesh"] = {
+            "reachable": True,
+            "sites": {"cluster": {"reachable": True, "returnReachable": True, "port": 51855}},
+        }
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_mesh_port)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_bad_mesh_port)["status"], "drifted")
 
         # Missing intra-site mesh or tunnel healthcheck bidirectional observation or local standby/return path fails closed:
         for mesh_key in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh", "unbounded-tunnel-healthcheck"):
@@ -10683,6 +10734,11 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             "reachable": True,
             "returnReachable": True,
         }
+        snap_multi["firewall"]["unbounded-tunnel-healthcheck"]["members"]["flex-gw-b-01"] = {
+            "reachable": True,
+            "returnReachable": True,
+            "port": 9997,
+        }
         snap_multi["firewall"]["flex-to-aks-unbounded-wireguard"]["legs"].extend([
             {
                 "sourceSite": "flex-site-b",
@@ -10717,6 +10773,19 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         })
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_multi)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_multi)["status"], "healthy")
+
+        # When flex-site-b adds a worker (2 nodes in flex-site-b), flex-intra-site-wireguard-mesh must cover flex-site-b too:
+        snap_multi_pop = copy.deepcopy(snap_multi)
+        snap_multi_pop["nodes"]["flex"].append(
+            dict(
+                copy.deepcopy(snap_multi_pop["nodes"]["flex"][0]),
+                name="flex-site-b-01",
+                podCIDR="10.83.193.0/24",
+                internalIPs=["10.82.2.10"],
+            )
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_multi_pop)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_multi_pop)["status"], "drifted")
 
         # Peer-advertised Site mismatch on serving member fails closed:
         snap_adv_mismatch = copy.deepcopy(snap_multi)
