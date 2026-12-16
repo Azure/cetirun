@@ -1400,6 +1400,7 @@ class ExampleAssetsTests(unittest.TestCase):
         for required_phrase in (
             "unbounded-net.yaml",
             "yaml.safe_load",
+            "node.healthCheckPort",
             "UDP 9997",
             "routingMode: native",
             "ipv4NativeRoutingCIDR",
