@@ -17,8 +17,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -363,6 +366,66 @@ func TestCetiAdminRuntimePVCGrowth(t *testing.T) {
 			request := adminRequest(t, admissionv1.Update, "", "PersistentVolumeClaim", "persistentvolumeclaims", next, old, f.actor)
 			if response := f.guard.Validate(ctx, request); response.Allowed != test.want {
 				t.Fatalf("allowed=%v want=%v: %v", response.Allowed, test.want, response.Result)
+			}
+		})
+	}
+}
+
+func TestCetiAdminPVCGrowthHomeStorage(t *testing.T) {
+	for _, test := range []struct {
+		name, class, sandboxRef, recorded string
+		denial                            string
+	}{
+		{name: "no StorageClass"},
+		{name: "disk StorageClass", class: "managed-csi"},
+		{name: "default Sandbox", class: "managed-csi", sandboxRef: "kata", recorded: "kata-uid"},
+		{name: "NFS StorageClass", class: "nfs-home", denial: `NFS StorageClass "nfs-home"`},
+		{name: "missing StorageClass", class: "absent", denial: "cannot confirm the StorageClass"},
+		{name: "named pool", class: "managed-csi", sandboxRef: "flex", recorded: "flex-uid", denial: `named pool "flex-pool-a"`},
+		{name: "named pool before status", sandboxRef: "flex", denial: `named pool "flex-pool-a"`},
+		{name: "missing Sandbox", sandboxRef: "absent", denial: "cannot confirm the Sandbox"},
+		{name: "replaced Sandbox", sandboxRef: "kata", recorded: "previous-uid", denial: "cannot confirm the Sandbox"},
+		{name: "recorded Sandbox without reference", recorded: "kata-uid", denial: "cannot confirm the Sandbox"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCetiAdminFixture(t)
+			ctx := context.Background()
+			for _, object := range []client.Object{
+				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "managed-csi", UID: "managed-csi-uid"}, Provisioner: "disk.csi.azure.com"},
+				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-home", UID: "nfs-home-uid"}, Provisioner: nfsProvisioner},
+				&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "kata", UID: "kata-uid"}},
+				&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "flex", UID: "flex-uid"}, Spec: api.SandboxSpec{Pool: "flex-pool-a"}},
+			} {
+				if err := f.kube.Create(ctx, object); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.sandboxRef != "" || test.recorded != "" {
+				f.updateTarget(t, func(agent *api.Agent) {
+					agent.Spec.SandboxRef = test.sandboxRef
+					if test.recorded != "" {
+						agent.Status.Sandbox = &api.SandboxStatus{TeamUID: "target-team-uid", SandboxUID: types.UID(test.recorded), AgentPolicyUID: "policy-uid", AppliedRevision: "example-revision"}
+					}
+				})
+			}
+			old := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: f.target.Status.Namespace, UID: "home-uid",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(f.target, api.GroupVersion.WithKind("Agent"))}},
+				Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}}}}
+			if test.class != "" {
+				old.Spec.StorageClassName = ptr.To(test.class)
+			}
+			if err := f.kube.Create(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			next := old.DeepCopy()
+			next.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("20Gi")
+			response := f.guard.Validate(ctx, adminRequest(t, admissionv1.Update, "", "PersistentVolumeClaim", "persistentvolumeclaims", next, old, f.actor))
+			if test.denial == "" {
+				if !response.Allowed {
+					t.Fatalf("growth was refused: %v", response.Result)
+				}
+			} else if response.Allowed || !strings.Contains(response.Result.Message, test.denial) {
+				t.Fatalf("allowed=%v, want a denial with %q: %v", response.Allowed, test.denial, response.Result)
 			}
 		})
 	}

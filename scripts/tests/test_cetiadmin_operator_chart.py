@@ -309,6 +309,8 @@ class CetiAdminOperatorChartTests(unittest.TestCase):
         for rule in objects[("ClusterRole", ADMISSION)]["rules"]:
             self.assertTrue(set(rule["verbs"]) <= {"get", "list"})
             self.assertNotIn("secrets", rule["resources"])
+        self.assertIn({"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get"]},
+                      objects[("ClusterRole", ADMISSION)]["rules"])
 
     def test_governance_mutator_matches_only_machine_and_never_runs_twice(self):
         for enforce in (False, True):

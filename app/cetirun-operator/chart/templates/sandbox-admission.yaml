@@ -195,6 +195,11 @@ rules:
     resources: ["jobs", "cronjobs"]
     verbs: ["get"]
   {{- end }}
+  {{- if or $cetiAdmin $admission.podsEnabled }}
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+  {{- end }}
   {{- if $admission.podsEnabled }}
   - apiGroups: [""]
     resources: ["namespaces", "pods", "persistentvolumeclaims", "serviceaccounts"]
@@ -226,9 +231,6 @@ rules:
   {{- end }}
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
-    verbs: ["get"]
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses"]
     verbs: ["get"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
