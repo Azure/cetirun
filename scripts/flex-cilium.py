@@ -3353,60 +3353,148 @@ def _local_wireguard_leg_valid(entry, expected_members, *, applicable=True):
     return True
 
 
-def _collect_expected_healthcheck_ports(unbounded):
-    """Collect configured UDP health-check listener ports across active GatewayPools and GatewayPoolPeerings."""
-    ports = set()
+def _collect_expected_healthcheck_members(unbounded):
+    """Collect {serving_member_name: expected_udp_port} across health-checked GatewayPools and peerings."""
+    members = {}
     if not isinstance(unbounded, dict):
-        return [DEFAULT_UNBOUNDED_HEALTHCHECK_PORT]
-    for gp in (unbounded.get("gatewayPools") or []):
-        if isinstance(gp, dict) and gp.get("healthCheckEnabled") is True:
-            hp = gp.get("healthCheckPort")
-            ports.add(hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+        return members
+    peered_hc_ports = {}
     for pr in (unbounded.get("gatewayPoolPeerings") or []):
         if isinstance(pr, dict) and pr.get("enabled", True) is not False and pr.get("healthCheckEnabled") is True:
             hp = pr.get("healthCheckPort")
-            ports.add(hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
-    return sorted(ports) if ports else [DEFAULT_UNBOUNDED_HEALTHCHECK_PORT]
+            eff_hp = hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+            for gp_nm in (pr.get("gatewayPools") or []):
+                if isinstance(gp_nm, str) and gp_nm:
+                    peered_hc_ports[gp_nm] = eff_hp
+    for gp in (unbounded.get("gatewayPools") or []):
+        if not isinstance(gp, dict) or not gp.get("name"):
+            continue
+        gp_nm = gp["name"]
+        hc_en = gp.get("healthCheckEnabled") is True or gp_nm in peered_hc_ports
+        if not hc_en:
+            continue
+        hp = gp.get("healthCheckPort")
+        eff_hp = (
+            hp
+            if (type(hp) is int and 1 <= hp <= 65535)
+            else peered_hc_ports.get(gp_nm, DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+        )
+        for m_name in _serving_gateway_names_for_pool(gp):
+            members[m_name] = eff_hp
+    return members
 
 
-def _tunnel_healthcheck_valid(entry, *, expected_ports=(DEFAULT_UNBOUNDED_HEALTHCHECK_PORT,)):
-    """Require bidirectional inner-tunnel UDP health-check probe and reply matching configured listener port(s)."""
+def _tunnel_healthcheck_valid(entry, *, expected_members=None):
+    """Require per-member bidirectional inner-tunnel UDP health-check replies on each serving gateway member."""
     if not isinstance(entry, dict) or entry.get("reachable") is not True:
         return False
-    req_ports = [p for p in (expected_ports or ()) if type(p) is int and 1 <= p <= 65535]
-    if not req_ports:
-        req_ports = [DEFAULT_UNBOUNDED_HEALTHCHECK_PORT]
-    if isinstance(entry.get("ports"), dict):
-        ports_map = entry["ports"]
-        for req_p in req_ports:
-            p_obs = ports_map.get(str(req_p)) if str(req_p) in ports_map else ports_map.get(req_p)
-            if not isinstance(p_obs, dict) or p_obs.get("reachable") is not True:
-                return False
-            if not (p_obs.get("returnReachable") is True or p_obs.get("bidirectional") is True):
-                return False
-        return True
-    if len(req_ports) > 1:
+    req_members = expected_members if isinstance(expected_members, dict) else {}
+    if not req_members:
         return False
-    if not (entry.get("returnReachable") is True or entry.get("bidirectional") is True):
+    member_map = (
+        entry.get("members")
+        if isinstance(entry.get("members"), dict)
+        else _parse_wireguard_gateway_reachability_map(entry)
+    )
+    if not isinstance(member_map, dict) or not set(req_members).issubset(set(member_map)):
         return False
+    for m_name, exp_port in req_members.items():
+        m_obs = member_map.get(m_name)
+        if not isinstance(m_obs, dict) or m_obs.get("reachable") is not True:
+            return False
+        if not (m_obs.get("returnReachable") is True or m_obs.get("bidirectional") is True):
+            return False
+        obs_port = m_obs.get("port")
+        if obs_port is None and isinstance(m_obs.get("endpoint"), str):
+            parsed = _parse_endpoint_ip_port(m_obs["endpoint"])
+            obs_port = parsed[1] if parsed is not None else "invalid"
+        if obs_port is not None and (type(obs_port) is not int or obs_port != exp_port):
+            return False
     if "port" in entry and entry.get("port") is not None:
-        p_val = entry.get("port")
-        if type(p_val) is not int or p_val != req_ports[0]:
+        top_p = entry.get("port")
+        if type(top_p) is not int or top_p not in set(req_members.values()):
             return False
     return True
 
 
-def _intra_site_wireguard_mesh_valid(entry, *, expected_port=DEFAULT_UNBOUNDED_SAME_SITE_PORT):
-    """Require explicit bidirectional intra-site node-to-node WireGuard mesh verification on the configured port."""
+def _collect_populated_mesh_sites(unbounded, nodes):
+    """Return (populated_aks_sites, populated_flex_sites) containing Sites with >= 2 nodes."""
+    if not isinstance(unbounded, dict) or not isinstance(nodes, dict):
+        return [], []
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    if not sites_by_name:
+        return [], []
+
+    def _node_site(nd):
+        if not isinstance(nd, dict):
+            return ""
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            return lbl_s
+        matched = [
+            s_nm
+            for s_nm, s_doc in sites_by_name.items()
+            if any(
+                addr in net
+                for raw_ip in (nd.get("internalIPs") or [])
+                if (addr := parse_ipv4_address(raw_ip)) is not None
+                for raw_c in (s_doc.get("nodeCidrs") or [])
+                if (net := parse_ipv4_cidr(raw_c)) is not None
+            )
+        ]
+        return matched[0] if len(matched) == 1 else ""
+
+    aks_nodes = nodes.get("aks") or []
+    aks_counts = {}
+    for nd in aks_nodes:
+        s_nm = _node_site(nd)
+        if s_nm:
+            aks_counts[s_nm] = aks_counts.get(s_nm, 0) + 1
+    aks_site_set = set(aks_counts) or ({"cluster"} if "cluster" in sites_by_name else set())
+
+    flex_counts = {}
+    for grp_key in ("flex", "flexGateways"):
+        for nd in (nodes.get(grp_key) or []):
+            s_nm = _node_site(nd)
+            if s_nm and s_nm not in aks_site_set:
+                flex_counts[s_nm] = flex_counts.get(s_nm, 0) + 1
+
+    pop_aks = sorted(s for s, cnt in aks_counts.items() if cnt >= 2)
+    pop_flex = sorted(s for s, cnt in flex_counts.items() if cnt >= 2)
+    return pop_aks, pop_flex
+
+
+def _intra_site_wireguard_mesh_valid(entry, *, expected_sites=None, expected_port=DEFAULT_UNBOUNDED_SAME_SITE_PORT):
+    """Verify bidirectional intra-site WireGuard mesh for each populated multi-node Site; inapplicable for singletons."""
+    req_sites = list(expected_sites) if isinstance(expected_sites, (list, tuple, set)) else []
+    if not req_sites:
+        return True
     if type(expected_port) is not int or not (1 <= expected_port <= 65535):
         return False
     if not isinstance(entry, dict) or entry.get("reachable") is not True:
         return False
-    if not (entry.get("returnReachable") is True or entry.get("bidirectional") is True):
+    sites_map = entry.get("sites")
+    if not isinstance(sites_map, dict):
+        if len(req_sites) == 1 and str(entry.get("site") or "").strip() == req_sites[0]:
+            sites_map = {req_sites[0]: entry}
+        else:
+            return False
+    if not set(req_sites).issubset(set(sites_map)):
         return False
+    for s_name in req_sites:
+        s_obs = sites_map.get(s_name)
+        if not isinstance(s_obs, dict) or s_obs.get("reachable") is not True:
+            return False
+        if not (s_obs.get("returnReachable") is True or s_obs.get("bidirectional") is True):
+            return False
+        if "port" in s_obs and s_obs.get("port") is not None:
+            p_val = s_obs.get("port")
+            if type(p_val) is not int or p_val != expected_port:
+                return False
     if "port" in entry and entry.get("port") is not None:
-        p_val = entry.get("port")
-        if type(p_val) is not int or p_val != expected_port:
+        top_p = entry.get("port")
+        if type(top_p) is not int or top_p != expected_port:
             return False
     return True
 
@@ -3707,11 +3795,21 @@ def check_unbounded_underlay(
             applicable=_flex_local_gateway_hop_required(unbounded, nodes),
         ):
             issues.append("flex-local-wireguard-gateway-legs-unverified")
-        expected_hc_ports = _collect_expected_healthcheck_ports(unbounded)
+        expected_hc_members = _collect_expected_healthcheck_members(unbounded)
         if not _tunnel_healthcheck_valid(
-            firewall.get("unbounded-tunnel-healthcheck"), expected_ports=expected_hc_ports
+            firewall.get("unbounded-tunnel-healthcheck"), expected_members=expected_hc_members
         ):
             issues.append("unbounded-tunnel-healthcheck-unverified")
+        pop_aks_sites, pop_flex_sites = _collect_populated_mesh_sites(unbounded, nodes)
+        same_site_port = unbounded.get("sameSiteWireguardPort", DEFAULT_UNBOUNDED_SAME_SITE_PORT)
+        if not _intra_site_wireguard_mesh_valid(
+            firewall.get("aks-intra-site-wireguard-mesh"), expected_sites=pop_aks_sites, expected_port=same_site_port
+        ):
+            issues.append("aks-intra-site-wireguard-mesh-unverified")
+        if not _intra_site_wireguard_mesh_valid(
+            firewall.get("flex-intra-site-wireguard-mesh"), expected_sites=pop_flex_sites, expected_port=same_site_port
+        ):
+            issues.append("flex-intra-site-wireguard-mesh-unverified")
     nodes_by_name = {nd["name"]: nd for nd in all_nodes_list if isinstance(nd, dict) and nd.get("name")}
 
     external_pools = {}
@@ -4860,7 +4958,10 @@ def evaluate_probe_environment(target, snapshot):
         snapshot.get("unbounded"), nodes
     )
     probe_flex_local_applicable = _flex_local_gateway_hop_required(snapshot.get("unbounded"), nodes)
-    probe_expected_hc_ports = _collect_expected_healthcheck_ports(snapshot.get("unbounded"))
+    probe_expected_hc_members = _collect_expected_healthcheck_members(snapshot.get("unbounded"))
+    probe_aks_mesh_sites, probe_flex_mesh_sites = _collect_populated_mesh_sites(
+        snapshot.get("unbounded"), nodes
+    )
     probe_mesh_port = (
         (snapshot.get("unbounded") or {}).get("sameSiteWireguardPort", DEFAULT_UNBOUNDED_SAME_SITE_PORT)
         if isinstance(snapshot.get("unbounded"), dict)
@@ -4872,10 +4973,16 @@ def evaluate_probe_environment(target, snapshot):
         failed_paths = []
         for path_name, proto, port in REQUIRED_FIREWALL_PATHS:
             entry = firewall.get(path_name)
-            if path_name in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh"):
-                reachable = _intra_site_wireguard_mesh_valid(entry, expected_port=probe_mesh_port)
+            if path_name == "aks-intra-site-wireguard-mesh":
+                reachable = _intra_site_wireguard_mesh_valid(
+                    entry, expected_sites=probe_aks_mesh_sites, expected_port=probe_mesh_port
+                )
+            elif path_name == "flex-intra-site-wireguard-mesh":
+                reachable = _intra_site_wireguard_mesh_valid(
+                    entry, expected_sites=probe_flex_mesh_sites, expected_port=probe_mesh_port
+                )
             elif path_name == "unbounded-tunnel-healthcheck":
-                reachable = _tunnel_healthcheck_valid(entry, expected_ports=probe_expected_hc_ports)
+                reachable = _tunnel_healthcheck_valid(entry, expected_members=probe_expected_hc_members)
             elif path_name == "aks-internal-unbounded-wireguard":
                 reachable = _local_wireguard_leg_valid(
                     entry, probe_aks_local_gws, applicable=True
