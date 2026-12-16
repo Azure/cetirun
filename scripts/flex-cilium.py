@@ -199,6 +199,7 @@ REQUIRED_FIREWALL_PATHS = (
     ("aks-internal-unbounded-wireguard", "UDP", "51820-51899"),
     ("flex-internal-unbounded-wireguard", "UDP", "51820-51899"),
     ("flex-to-aks-unbounded-wireguard", "UDP", "51820-51899"),
+    ("unbounded-tunnel-healthcheck", "UDP", 9997),
     ("aks-flex-cilium-health", "TCP", 4240),
     ("aks-to-flex-konnectivity", "TCP", 10250),
     ("aks-flex-icmp", "ICMP", None),
@@ -3128,6 +3129,19 @@ def _local_wireguard_leg_valid(entry, expected_members, *, require_non_empty):
     return True
 
 
+def _tunnel_healthcheck_valid(entry):
+    """Require bidirectional inner-tunnel UDP health-check probe and reply reachability."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return False
+    if not (entry.get("returnReachable") is True or entry.get("bidirectional") is True):
+        return False
+    if "port" in entry and entry.get("port") is not None:
+        p_val = entry.get("port")
+        if type(p_val) is not int or not (1 <= p_val <= 65535):
+            return False
+    return True
+
+
 def _intra_site_wireguard_mesh_valid(entry):
     """Require explicit bidirectional intra-site node-to-node WireGuard mesh verification."""
     if not isinstance(entry, dict) or entry.get("reachable") is not True:
@@ -4587,6 +4601,8 @@ def evaluate_probe_environment(target, snapshot):
             entry = firewall.get(path_name)
             if path_name in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh"):
                 reachable = _intra_site_wireguard_mesh_valid(entry)
+            elif path_name == "unbounded-tunnel-healthcheck":
+                reachable = _tunnel_healthcheck_valid(entry)
             elif path_name == "aks-internal-unbounded-wireguard":
                 reachable = _local_wireguard_leg_valid(
                     entry, probe_aks_local_gws, require_non_empty=True

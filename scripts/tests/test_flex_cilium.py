@@ -255,6 +255,7 @@ def healthy_snapshot(*, path_mtu=1500):
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
             "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
             "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "unbounded-tunnel-healthcheck": {"reachable": True, "returnReachable": True, "port": 9997},
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
                 "gatewayPorts": {
@@ -1761,6 +1762,7 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
             **{name: {"reachable": True} for name, _, _ in flex.REQUIRED_FIREWALL_PATHS},
             "aks-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
             "flex-intra-site-wireguard-mesh": {"reachable": True, "returnReachable": True, "port": 51820},
+            "unbounded-tunnel-healthcheck": {"reachable": True, "returnReachable": True, "port": 9997},
             "aks-internal-unbounded-wireguard": {
                 "reachable": True,
                 "gatewayPorts": {
@@ -10132,8 +10134,8 @@ class PR797ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_direct_wrong_port)["status"], "failed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_direct_wrong_port)["status"], "drifted")
 
-        # Missing intra-site mesh bidirectional observation or local standby/return path fails closed:
-        for mesh_key in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh"):
+        # Missing intra-site mesh or tunnel healthcheck bidirectional observation or local standby/return path fails closed:
+        for mesh_key in ("aks-intra-site-wireguard-mesh", "flex-intra-site-wireguard-mesh", "unbounded-tunnel-healthcheck"):
             snap_no_mesh = healthy_snapshot()
             snap_no_mesh["firewall"][mesh_key] = {"reachable": True}
             self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_no_mesh)["status"], "failed")
