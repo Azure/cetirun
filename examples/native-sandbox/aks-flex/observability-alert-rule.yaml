@@ -10,7 +10,11 @@
 # - KubeDaemonsetStatusNumberUnavailable for kube-system/cilium and unbounded-system/*
 # - KubeDeploymentSpecReplicas vs KubeDeploymentStatusReplicasAvailable in unbounded-system
 # - KubeNodeStatusCondition for node NotReady/NetworkUnavailable and < 2 Ready
-#   GatewayPool nodes (customize gatewayNodePrefix to match your extgw1 pool name).
+#   dedicated gateway nodes matching gatewayNodePrefix. Because CetiRunMetrics
+#   exports kube_node_status_condition by node name rather than GatewayPool CRD
+#   status, treat this branch as a gateway node-readiness signal and verify
+#   actual GatewayPool.status membership separately (kubectl get gatewaypools or
+#   scripts/flex-cilium.py status).
 #
 # Apply with kubectl after replacing targetCluster, gatewayNodePrefix, namespace,
 # and destination. Keep the non-cetirun-prefixed rule name so make deploy never
@@ -70,13 +74,13 @@ spec:
     let readyGatewaysByCluster = nodeConditions
         | where Node startswith gatewayNodePrefix and Condition == "Ready" and Status == "true"
         | summarize ReadyGateways = countif(Value > 0) by Cluster;
-    let degradedGatewayPool = datatable(Cluster: string)[targetCluster]
+    let degradedGatewayNodes = print Cluster = targetCluster
         | join kind=leftouter readyGatewaysByCluster on Cluster
         | extend ReadyGateways = coalesce(ReadyGateways, 0)
         | where ReadyGateways < 2
-        | project Cluster, Scope = "gatewaypool/extgw1",
-            Reason = strcat("Unbounded GatewayPool prefix ", gatewayNodePrefix, " has only ", ReadyGateways, " Ready gateway nodes (< 2 HA minimum)");
-    union unreachableNodes, failingControllers, unreadyDaemonSets, unreadyDeployments, unhealthyNodes, degradedGatewayPool
+        | project Cluster, Scope = strcat("gateway-node-prefix/", gatewayNodePrefix),
+            Reason = strcat("Gateway node-readiness signal for prefix ", gatewayNodePrefix, " reports only ", ReadyGateways, " Ready nodes (< 2 HA minimum; verify GatewayPool/extgw1 status membership separately)");
+    union unreachableNodes, failingControllers, unreadyDaemonSets, unreadyDeployments, unhealthyNodes, degradedGatewayNodes
     | project Title = strcat("Flex Unbounded-Net or Cilium issue on ", Cluster, " (", Scope, ")"),
         Severity = 3,
         Summary = Reason,

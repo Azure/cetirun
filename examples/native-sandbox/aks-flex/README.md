@@ -152,18 +152,23 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
 1. **Install Unbounded-Net first** using a temporary single-context kubeconfig
    isolated to `$TARGET_CONTEXT` (`kubectl-unbounded` reads `current-context` and
    does not accept `--context`), apply customized
-   [`unbounded-net.yaml`](unbounded-net.yaml), and verify `GatewayPool`
-   membership (`extgw1` `>= 2` Ready nodes and each `flex-gw-*` `>= 1` Ready
-   node), `Node.spec.podCIDR` allocation on every node, and
-   `unbounded-net-kube-proxy-*` readiness on Flex nodes before installing Cilium:
+   [`unbounded-net.yaml`](unbounded-net.yaml), and verify `GatewayPool.status`
+   membership (`extgw1` `>= 2` registered members and each `flex-gw-*` `>= 1`
+   registered member) and `Node.spec.podCIDR` allocation on every node before
+   installing Cilium (fresh `networkPlugin: none` nodes remain `NotReady` with
+   `manageCniPlugin: false` until Cilium installs its CNI configuration in step 2):
 
    ```bash
    (
+     set -euo pipefail
      TMP_UNBOUNDED_KUBECONFIG="$(mktemp)"
-     chmod 0600 "$TMP_UNBOUNDED_KUBECONFIG"
+     [[ -n "$TMP_UNBOUNDED_KUBECONFIG" && -f "$TMP_UNBOUNDED_KUBECONFIG" ]]
      trap 'rm -f "$TMP_UNBOUNDED_KUBECONFIG"' EXIT
+     chmod 0600 "$TMP_UNBOUNDED_KUBECONFIG"
      kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
        config view --minify --flatten > "$TMP_UNBOUNDED_KUBECONFIG"
+     [[ -s "$TMP_UNBOUNDED_KUBECONFIG" ]]
+     [[ "$(kubectl --kubeconfig "$TMP_UNBOUNDED_KUBECONFIG" config current-context)" == "$TARGET_CONTEXT" ]]
      KUBECONFIG="$TMP_UNBOUNDED_KUBECONFIG" kubectl-unbounded install --timeout 5m
    )
 
@@ -172,15 +177,17 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -n unbounded-system rollout status deploy/unbounded-net-controller --timeout=5m
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
-     -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
-   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      get sites,gatewaypools,sitegatewaypoolassignments,gatewaypoolpeerings -o wide
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     get nodes -o custom-columns='NAME:.metadata.name,POD_CIDR:.spec.podCIDR'
    ```
 
 2. **Install Cilium `1.20.5` second** with [`cilium-values.yaml`](cilium-values.yaml)
    (`devices: ["eth+", "en+", "bond+"]` preserves `unbounded_encap` on
    `unbounded0`, `MTU: 1350`, and `operator.tolerations` retains `not-ready` /
-   `agent-not-ready` so CRD bootstrap succeeds on `networkPlugin: none`):
+   `agent-not-ready` so CRD bootstrap succeeds on `networkPlugin: none`), then
+   verify all AKS and Flex nodes reach `Ready` alongside `unbounded-net-node` and
+   Flex `unbounded-net-kube-proxy-*` Pods:
 
    ```bash
    helm repo add cilium https://helm.cilium.io/
@@ -193,6 +200,11 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      --kubeconfig "$TARGET_KUBECONFIG" --kube-context "$TARGET_CONTEXT" \
      -f examples/native-sandbox/aks-flex/cilium-values.yaml \
      --wait --timeout 10m
+
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     wait --for=condition=Ready nodes --all --timeout=5m
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
    ```
 
 3. **Install `csi-driver-nfs v4.11.0` and multi-pool `RuntimeClass` manifests**
@@ -249,8 +261,10 @@ root. Pool exports therefore require `no_root_squash`:
   replacing `targetCluster`, `gatewayNodePrefix`, `namespace`, and `destination`.
   It alerts on cross-tunnel `CiliumUnreachableNodes`, `CiliumControllersFailing`,
   unavailable `kube-system/cilium` or `unbounded-system` DaemonSets/Deployments,
-  unhealthy node conditions, and `< 2` (including `0`) Ready `GatewayPool` nodes
-  using existing `CetiRunMetrics` tables.
+  unhealthy node conditions, and `< 2` (including `0`) `Ready` nodes matching
+  `gatewayNodePrefix` using existing `CetiRunMetrics` tables (pair this gateway
+  node-readiness signal with `GatewayPool.status` membership checks via
+  `kubectl get gatewaypools` or `scripts/flex-cilium.py status`).
 
 ## Rolling upgrade order (`platform.json` v1 -> v2) and Kata-less clusters
 

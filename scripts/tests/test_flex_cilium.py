@@ -1344,9 +1344,29 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertFalse(alert_docs[0]["metadata"]["name"].startswith("cetirun-"))
         query = alert_docs[0]["spec"]["query"]
         self.assertIn("_endTime - 12m", query)
-        self.assertIn("datatable(Cluster: string)[targetCluster]", query)
+        self.assertIn("print Cluster = targetCluster", query)
         self.assertIn("join kind=leftouter", query)
         self.assertIn("coalesce(ReadyGateways, 0)", query)
+        # KQL datatable[...] row lists only accept scalar literals, never let-bound identifiers.
+        let_names = set(re.findall(r"\blet\s+([A-Za-z_]\w*)\s*=", query))
+        for dt_values in re.findall(r"\bdatatable\s*\([^)]*\)\s*\[([^\]]*)\]", query):
+            dt_idents = set(re.findall(r"\b([A-Za-z_]\w*)\b", dt_values)) - {
+                "true",
+                "false",
+                "null",
+                "datetime",
+                "timespan",
+                "real",
+                "long",
+                "int",
+                "dynamic",
+                "guid",
+            }
+            self.assertEqual(
+                dt_idents & let_names,
+                set(),
+                f"datatable literal list cannot reference let variables: {dt_idents & let_names}",
+            )
         keep_res = [re.compile(p) for p in chart_defaults["metrics"]["keep"]]
         drop_res = [re.compile(p) for p in chart_defaults["metrics"]["drop"]]
         referenced_tables = set(re.findall(r"\b((?:Cilium|Kube)[A-Z]\w*)\b", query))
