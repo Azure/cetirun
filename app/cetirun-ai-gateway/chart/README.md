@@ -487,9 +487,44 @@ default first. On the Responses API, a deployment can
 set a default `reasoning` object in `litellm_params.extra_body.reasoning`.
 LiteLLM lays `extra_body` over the request that it built, so that object
 replaces the request's own `reasoning`. The guard changes its effort in the
-same way, and keeps its other fields, such as `summary`. It makes these changes
-in a copy of `extra_body`, so the deployment's default stays as it is for
-other requests.
+same way, and keeps its other fields, such as `summary`. The object stays when
+the guard removes its effort and no field is left, so that it still replaces
+the request's own `reasoning`. A request that LiteLLM sends through Chat
+Completions gets the object as a field of its own, so there the emptied object
+goes, and the rest of `extra_body` stays. A default
+`reasoning_effort` in `extra_body` would reach the provider at the top level of
+the request, where the Responses API refuses it. The guard moves it into the
+`reasoning` object that the model gets: the one in `extra_body`, else the
+request's own `reasoning`, else the request's `reasoning_effort`, which
+LiteLLM sends as that object. An effort that is already in that object wins.
+`extra_body` passes LiteLLM's mapper and `additional_drop_params`, and the
+request's own reasoning does not. So when the request's own reasoning would not
+bring the provider each field of the default, because `additional_drop_params`
+remove one, or LiteLLM's mapper refuses an effort for the model, the guard
+puts the reasoning that the provider should get into a new `reasoning` object
+of `extra_body`, which replaces the request's own reasoning. That object has
+the request's own fields as LiteLLM sends them, which win, and the default's
+other fields. A request's `default` that LiteLLM sends as no effort to a
+deployment that declares its levels wins too, and so does LiteLLM's automatic
+summary. A field of the request's own that `additional_drop_params` remove
+stays out. The guard changes each effort in the same way as the request's own
+effort before it decides which fields the request's own reasoning would lose.
+For example, `gpt-5.1` that declares `low` and `high`, with `drop_params: true`
+and `additional_drop_params: [reasoning]`, gets `low` for a default of `none`,
+although LiteLLM drops `none` for such a deployment with `drop_params`. An
+effort of `default` in the `reasoning`
+object of `extra_body` goes for a deployment that declares its levels in
+`model_info.reasoning_effort_levels`. LiteLLM sends no effort for `default` to
+such a deployment, but it lays `extra_body` over the request after it resolved
+the request's own effort. The object stays with its other fields, so it still
+replaces the request's own `reasoning`, and the model reasons at its own
+default. A default `reasoning_effort` at the top level of the deployment wins
+over the one in `extra_body` on the Responses API, because LiteLLM sends it as
+the request's own. On Chat Completions, the one in `extra_body` wins. A request
+that LiteLLM sends through Chat
+Completions keeps the default in `extra_body`. The guard makes these changes in
+a copy of `extra_body`, so the deployment's default stays as it is for other
+requests.
 
 The guard judges the sampling parameters of a request by the effort that the
 model gets, and by the effort that LiteLLM's own check reads first: the one at
@@ -2740,7 +2775,8 @@ these actions:
   the model refuses it beside that reasoning, because the provider refuses it.
   As the turn does not go through the mapper, a deployment that
   declares levels in `model_info.reasoning_effort_levels` keeps the reasoning
-  of a turn that these levels take. A deployment that declares no levels keeps
+  of a turn that these levels take, and of a turn without an effort, such as
+  one with only a `summary`. A deployment that declares no levels keeps
   it with `model_info.supports_reasoning: true`, also under a name such as
   `openai/team/gpt-4o`. Declared levels decide over `supports_reasoning`: with
   `reasoning_effort_levels: []`, a turn to such a name loses its reasoning,
@@ -2785,7 +2821,14 @@ these actions:
   the request or the deployment allows with `allowed_openai_params`, because
   LiteLLM then sends it as it is. A deployment that lists levels in
   `model_info.reasoning_effort_levels` keeps an effort that these levels take,
-  because LiteLLM then sends it at the level that it rounds the effort to. On
+  because LiteLLM then sends it at the level that it rounds the effort to. It
+  also keeps a `reasoning` object without an effort, such as one with only a
+  `summary`, because the levels say that its model reasons. So does a
+  deployment that declares no levels and sets
+  `model_info.supports_reasoning: true`. The guard judges whether a model
+  reasons without the request's `additional_drop_params`. A drop of
+  `reasoning.effort` can leave a `summary`, which a model that does not reason
+  refuses, so the guard removes it there. On
   the Responses API, OpenAI's own API still refuses the effort for a model that
   the price table says does not reason, also when `allowed_openai_params`
   allows it. LiteLLM's mapper refuses it with a 400 before it calls the
@@ -2793,7 +2836,19 @@ these actions:
   it, and the guard keeps it. On the Responses API, LiteLLM sends one
   `reasoning` object: the request's, or else one with the `reasoning_effort` of
   the request or the deployment. So the guard keeps both parameters or removes
-  both, and `reasoning` in `allowed_openai_params` keeps them. A Responses API
+  both, and `reasoning` in `allowed_openai_params` keeps them. The `reasoning`
+  object of `extra_body` reaches the provider past LiteLLM's mapper, so the
+  guard judges it as it judges the reasoning of a turn of a native Responses
+  WebSocket. It removes the object for a model that does not reason, unless the
+  deployment's declared levels take its effort, the deployment declares no
+  levels and sets `model_info.supports_reasoning: true`, or
+  `allowed_openai_params` allows `reasoning`. Declared levels also keep an
+  object without an effort, such as one with only a `summary`. It judges the
+  object without the request's `additional_drop_params`, because LiteLLM
+  applies them to the request that it maps, not to `extra_body`. The object
+  replaces the request's own reasoning, so when the guard removes the object,
+  it removes the request's own `reasoning` and `reasoning_effort` too. A
+  Responses API
   request that LiteLLM sends through Chat Completions keeps an effort that the
   request allows. The AI Gateway logs a warning for each request that it
   changes. An Azure deployment of a reasoning model under a name of your own
