@@ -140,7 +140,9 @@ def _validate_nfs_mount_options(mount_opts):
         return "nfs-v41-and-hard-mount-options-required"
     if "noresvport" in opt_tokens:
         return "nfs-noresvport-conflicts-with-secure-export"
-    if "soft" in opt_tokens:
+    if "ro" in opt_tokens:
+        return "nfs-readonly-mount-option-unsupported"
+    if "soft" in opt_tokens or "softerr" in opt_tokens:
         return "nfs-soft-mount-option-unsupported"
     if "hard" not in opt_tokens:
         return "nfs-hard-mount-option-required"
@@ -1833,6 +1835,9 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     site_peerings_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "sitepeerings.net.unbounded-cloud.io", "-o", "json"]) or {}
     )
+    cetirun_cms_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
+    )
 
     cilium_data = cilium_cm.get("data", {}) if isinstance(cilium_cm.get("data"), dict) else {}
     aks_network = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}
@@ -2465,6 +2470,43 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             nfs_storage_classes.append(sc_rec)
     ctrl_default_policy, ctrl_default_reason = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
 
+    # Obtain expected HOME StorageClasses independently of the observed StorageClass inventory:
+    # 1) CetiRun platform.json v2 ConfigMap in cetirun namespace when present,
+    # 2) canonical per-pool naming convention flex-nfs-<pool-suffix> for Flex worker pools.
+    expected_home_by_pool = {}
+    for cm_item in cetirun_cms_doc.get("items", []):
+        if not isinstance(cm_item, dict):
+            continue
+        cm_d = cm_item.get("data") if isinstance(cm_item.get("data"), dict) else {}
+        raw_plat = cm_d.get("platform.json")
+        if not isinstance(raw_plat, str) or not raw_plat.strip():
+            continue
+        try:
+            plat_doc = json.loads(raw_plat)
+        except ValueError:
+            continue
+        if not isinstance(plat_doc, dict) or plat_doc.get("version") != "v2":
+            continue
+        plat_pools = plat_doc.get("pools")
+        if not isinstance(plat_pools, dict):
+            continue
+        for p_key, p_cfg in plat_pools.items():
+            if not isinstance(p_cfg, dict) or p_cfg.get("type", "container") != "container":
+                continue
+            p_stor = p_cfg.get("storage") if isinstance(p_cfg.get("storage"), dict) else {}
+            allowed_h = p_stor.get("allowedHomeStorageClasses")
+            if isinstance(allowed_h, list) and allowed_h:
+                expected_home_by_pool[str(p_key)] = [str(s) for s in allowed_h if isinstance(s, str) and s]
+
+    observed_flex_pool_names = sorted({
+        str((nd.get("labels") or {}).get(flex_label_key, ""))
+        for nd in flex_nodes
+        if isinstance(nd, dict) and str((nd.get("labels") or {}).get(flex_label_key, ""))
+    })
+    for p_nm in observed_flex_pool_names:
+        if p_nm not in expected_home_by_pool:
+            expected_home_by_pool[p_nm] = [f"flex-nfs-{p_nm.removeprefix('flex-')}"]
+
     cilium_ds = ds_by_name.get("cilium")
     cilium_op_deploy = deploy_by_name.get("cilium-operator")
     cilium_op_spec = (
@@ -2683,6 +2725,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "nfsNodeReadyOnFlex": nfs_node_ready_on_flex,
             "nfsStorageClasses": nfs_storage_classes,
             "storageClasses": all_storage_classes,
+            **({"expectedHomeStorageClassesByPool": expected_home_by_pool} if expected_home_by_pool else {}),
             **({"missingNfsNodeFlexNodes": missing_nfs_node_flex} if missing_nfs_node_flex else {}),
         },
         "nodes": {
@@ -2791,6 +2834,21 @@ def _merge_external_measurements(snapshot, measurements):
                 item["kernelVersion"] = live_kernels[node_name]
             merged_hosts.append(item)
         snapshot["flexHostReadiness"] = merged_hosts
+
+    meas_csi = measurements.get("csi")
+    if isinstance(meas_csi, dict):
+        if isinstance(meas_csi.get("expectedHomeStorageClassesByPool"), dict):
+            snapshot["csi"]["expectedHomeStorageClassesByPool"] = copy.deepcopy(
+                meas_csi["expectedHomeStorageClassesByPool"]
+            )
+        elif isinstance(meas_csi.get("expectedHomeStorageClasses"), list):
+            snapshot["csi"]["expectedHomeStorageClasses"] = copy.deepcopy(
+                meas_csi["expectedHomeStorageClasses"]
+            )
+    if isinstance(measurements.get("expectedHomeStorageClassesByPool"), dict):
+        snapshot["csi"]["expectedHomeStorageClassesByPool"] = copy.deepcopy(
+            measurements["expectedHomeStorageClassesByPool"]
+        )
 
     meas_cilium = measurements.get("cilium")
     if isinstance(meas_cilium, dict):
@@ -4207,38 +4265,120 @@ def check_unbounded_nfs_routing_and_storage(
         for s in (unbounded.get("sites") or [])
         if isinstance(s, dict) and isinstance(s.get("name"), str) and s.get("name")
     }
+    all_nodes_combined = [
+        nd for nd in (*aks_list, *flex_list, *flex_gw_list)
+        if isinstance(nd, dict) and nd.get("name")
+    ]
     external_gws = {}
     internal_gws = {}
+    effective_gp_ready = {}
+    effective_gp_ready_pub = {}
+    claimed_gw_enrollment = {}  # node_name -> gp_name
     for gp in gw_pools:
         if not isinstance(gp, dict) or not gp.get("name"):
             continue
         gp_name = gp["name"]
         gp_type = gp.get("type", "")
         gp_sel = gp.get("nodeSelector") if isinstance(gp.get("nodeSelector"), dict) else {}
+        has_pub = isinstance(gp.get("publishedNodes"), list)
+        pub_set = {str(x) for x in (gp.get("publishedNodes") or []) if isinstance(x, str) and x}
+        untainted_m = set(gp.get("untaintedGatewayNodes") or [])
+        sys_pool_m = set(gp.get("systemPoolNodes") or [])
+        overlap_m = set(gp.get("workerOverlapNodes") or [])
+        eff_ready = int(gp.get("readyNodeCount", 1 if gp_type == "Internal" else 2) or 0)
+        eff_pub = int(gp.get("readyPublicIPNodeCount", 2 if gp_type == "External" else 0) or 0)
+        if has_pub:
+            eff_ready = min(eff_ready, len(pub_set))
+            eff_pub = min(eff_pub, len(pub_set))
+
+        if all_nodes_combined and gp_sel:
+            sel_matched = [nd for nd in all_nodes_combined if _node_matches_selector(nd.get("labels", {}), gp_sel)]
+            for nd in sel_matched:
+                n_nm = nd["name"]
+                n_lb = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+                n_tt = nd.get("taints", []) if isinstance(nd.get("taints"), list) else []
+                if not _node_has_gateway_noschedule_taint(n_tt):
+                    untainted_m.add(n_nm)
+                if str(n_lb.get("kubernetes.azure.com/mode", "")).lower() == "system":
+                    sys_pool_m.add(n_nm)
+                if _node_has_flex_worker_markers(
+                    n_lb, n_tt, flex_label_key=flex_label_key, runtime_classes=rc_list
+                ):
+                    overlap_m.add(n_nm)
+                    shared_gw_nodes.add(n_nm)
+            cand_ready = [
+                nd for nd in sel_matched
+                if nd.get("ready") is True
+                and nd["name"] not in untainted_m
+                and nd["name"] not in overlap_m
+                and (not has_pub or nd["name"] in pub_set)
+            ]
+            enrolled_ready = []
+            for nd in cand_ready:
+                prev_owner = claimed_gw_enrollment.get(nd["name"])
+                if prev_owner is not None and prev_owner != gp_name:
+                    issues.append(f"gatewaypool/{gp_name}:gateway-node-shared-across-pools:{nd['name']}")
+                else:
+                    claimed_gw_enrollment[nd["name"]] = gp_name
+                    enrolled_ready.append(nd)
+            if "readyNodeCount" in gp or has_pub:
+                eff_ready = min(eff_ready, len(enrolled_ready))
+            else:
+                eff_ready = len(enrolled_ready)
+            if gp_type == "External":
+                enrolled_pub = [
+                    nd for nd in enrolled_ready
+                    if nd.get("externalIPs")
+                    and str(nd.get("providerID", "")).lower().startswith("azure://")
+                    and nd["name"] not in sys_pool_m
+                ]
+                if "readyPublicIPNodeCount" in gp or has_pub:
+                    eff_pub = min(eff_pub, len(enrolled_pub))
+                else:
+                    eff_pub = len(enrolled_pub)
+
+        if overlap_m:
+            shared_gw_nodes.update(overlap_m)
+        if untainted_m:
+            issues.append(f"gatewaypool/{gp_name}:missing-gateway-noschedule-taint:{','.join(sorted(untainted_m))}")
+
+        effective_gp_ready[gp_name] = eff_ready
+        effective_gp_ready_pub[gp_name] = eff_pub
         if gp_type == "External":
             external_gws[gp_name] = gp
+            if sys_pool_m:
+                issues.append(
+                    f"gatewaypool/{gp_name}:external-gateway-must-use-dedicated-user-pool:{','.join(sorted(sys_pool_m))}"
+                )
         elif gp_type == "Internal":
             internal_gws[gp_name] = gp
             if not gp_sel or any(not str(k).startswith(NODE_RESTRICTION_PREFIX) for k in gp_sel):
                 issues.append(f"internal-gateway-node-restriction-selector-required:{gp_name}")
             if gp.get("tunnelProtocol") and gp.get("tunnelProtocol") != "WireGuard":
                 issues.append(f"internal-gateway-wireguard-tunnel-protocol-required:{gp_name}")
-            if "readyNodeCount" in gp and int(gp.get("readyNodeCount", 0) or 0) < 1:
+            if eff_ready < 1:
                 issues.append(f"internal-gateway-no-ready-nodes:{gp_name}")
+
+    if shared_gw_nodes and not any(i.startswith("flex-gateway-node-shares-worker-pool-label-or-taint:") for i in issues):
+        issues.append(
+            "flex-gateway-node-shares-worker-pool-label-or-taint:" + ",".join(sorted(shared_gw_nodes))
+        )
 
     # Build site <-> gateway pool maps and check overlapping site assignments
     gw_to_sites = {}
     site_to_gws = {}
     for a_rec in (unbounded.get("siteGatewayPoolAssignments") or []):
-        if not isinstance(a_rec, dict) or a_rec.get("enabled") is not True:
+        if not isinstance(a_rec, dict) or a_rec.get("enabled", True) is False:
             continue
         a_name = a_rec.get("name", "<unnamed>")
-        if a_rec.get("tunnelProtocol") and a_rec.get("tunnelProtocol") != "WireGuard":
+        a_proto_ok = a_rec.get("tunnelProtocol") == "WireGuard"
+        if not a_proto_ok:
             issues.append(f"sitegatewaypoolassignment-wireguard-required:{a_name}")
         for g_name in (a_rec.get("gatewayPools") or []):
             for s_name in (a_rec.get("sites") or []):
-                gw_to_sites.setdefault(g_name, set()).add(s_name)
                 site_to_gws.setdefault(s_name, []).append(g_name)
+                if a_proto_ok:
+                    gw_to_sites.setdefault(g_name, set()).add(s_name)
 
     # Identify controller-side External GatewayPools serving the AKS system Site(s)
     aks_sys_nodes = [
@@ -4257,8 +4397,9 @@ def check_unbounded_nfs_routing_and_storage(
         for c_site in controller_sites
         for gp_name in site_to_gws.get(c_site, [])
         if gp_name in external_gws
+        and c_site in gw_to_sites.get(gp_name, set())
         and external_gws[gp_name].get("tunnelProtocol", "WireGuard") == "WireGuard"
-        and int(external_gws[gp_name].get("readyPublicIPNodeCount", 2) or 0) >= 2
+        and effective_gp_ready_pub.get(gp_name, 0) >= 2
     }
     if not controller_sites and external_gws:
         # Fallback when synthetic Site records omit nodeCidrs for the cluster Site
@@ -4266,13 +4407,13 @@ def check_unbounded_nfs_routing_and_storage(
             gp_name
             for gp_name, gp_doc in external_gws.items()
             if gp_doc.get("tunnelProtocol", "WireGuard") == "WireGuard"
-            and int(gp_doc.get("readyPublicIPNodeCount", 2) or 0) >= 2
+            and effective_gp_ready_pub.get(gp_name, 0) >= 2
         }
 
     # Map each Internal GatewayPool to its WireGuard-peered External GatewayPools
     internal_to_ext_peers = {}
     for p_rec in (unbounded.get("gatewayPoolPeerings") or []):
-        if not isinstance(p_rec, dict) or p_rec.get("enabled") is not True:
+        if not isinstance(p_rec, dict) or p_rec.get("enabled", True) is False:
             continue
         p_name = p_rec.get("name", "<unnamed>")
         p_proto = p_rec.get("tunnelProtocol")
@@ -4294,7 +4435,7 @@ def check_unbounded_nfs_routing_and_storage(
             issues.append(f"overlapping-site-gateway-pool-assignment:{s_name}")
 
     # Validate each Internal GatewayPool's routedCidrs, localCidrs pairing, controller External peer, and nonMasqueradeCidrs
-    site_verified_routes = {}  # site_name -> list of ipaddress.IPv4Network
+    site_verified_routes = {}  # site_name -> list of (ipaddress.IPv4Network, list[ipaddress.IPv4Network])
     site_non_masq_nets = {}
     for s_name, s_obj in sites_by_name.items():
         nm_list = []
@@ -4333,7 +4474,7 @@ def check_unbounded_nfs_routing_and_storage(
         if not assigned_sites:
             issues.append(f"internal-gateway-routed-cidr-unassigned-site:{gp_name}")
             continue
-        gp_ready_ok = int(gp.get("readyNodeCount", 1) or 0) >= 1 and gp.get("masqueradeEnabled") is not False
+        gp_ready_ok = effective_gp_ready.get(gp_name, 0) >= 1 and gp.get("masqueradeEnabled") is not False
         peered_to_ctrl = bool(ext_peers & controller_ext_gws)
         for s_name in assigned_sites:
             s_obj = sites_by_name.get(s_name)
@@ -4351,13 +4492,8 @@ def check_unbounded_nfs_routing_and_storage(
                 covered = any(r_net.subnet_of(l_net) for l_net in local_nets)
                 if not covered:
                     issues.append(f"external-nfs-routed-cidr-missing-site-local-cidr:{s_name}:{r_net}")
-                exempted_nm = [nm for nm in combined_nm if r_net.overlaps(nm)]
-                if exempted_nm:
-                    issues.append(
-                        f"external-nfs-routed-cidr-exempted-by-nonMasqueradeCIDRs:{s_name}:{r_net}:{exempted_nm[0]}"
-                    )
-                if covered and not exempted_nm and peered_to_ctrl and gp_ready_ok and s_masq_ok:
-                    site_verified_routes.setdefault(s_name, []).append(r_net)
+                if covered and peered_to_ctrl and gp_ready_ok and s_masq_ok:
+                    site_verified_routes.setdefault(s_name, []).append((r_net, combined_nm))
 
     # Require a verified 'delete' controller default onDelete policy
     ctrl_default = str(csi.get("nfsControllerDefaultOnDelete", "")).strip().lower()
@@ -4415,7 +4551,8 @@ def check_unbounded_nfs_routing_and_storage(
             sc_copy.setdefault("provisioner", "nfs.csi.k8s.io")
             observed_scs_by_name[sc["name"]] = sc_copy
 
-    # Determine expected HOME StorageClasses per Flex pool
+    # Determine expected HOME StorageClasses per Flex pool independently of observed StorageClasses
+    # (never adopt an unrelated class on the same routed server when a pool's HOME class is absent).
     pool_to_expected_scs = {}
     if isinstance(target_pool_storage_classes, dict) and target_pool_storage_classes:
         for p_name, sc_names in target_pool_storage_classes.items():
@@ -4425,6 +4562,9 @@ def check_unbounded_nfs_routing_and_storage(
         for p_name, sc_names in csi["expectedHomeStorageClassesByPool"].items():
             if isinstance(sc_names, list):
                 pool_to_expected_scs[p_name] = [str(x) for x in sc_names if isinstance(x, str) and x]
+        for p_name in sorted(pool_to_workers):
+            if p_name not in pool_to_expected_scs:
+                pool_to_expected_scs[p_name] = [f"flex-nfs-{p_name.removeprefix('flex-')}"]
     elif isinstance(csi.get("expectedHomeStorageClasses"), list) and csi["expectedHomeStorageClasses"]:
         exp_list = [str(x) for x in csi["expectedHomeStorageClasses"] if isinstance(x, str) and x]
         if len(pool_to_workers) == 1:
@@ -4440,49 +4580,8 @@ def check_unbounded_nfs_routing_and_storage(
                 )
                 pool_to_expected_scs.setdefault(matched_p, []).append(sc_n)
     else:
-        claimed_scs = set()
         for p_name in sorted(pool_to_workers):
-            short_p = p_name.removeprefix("flex-")
-            canonical_names = [
-                sc_n
-                for sc_n, sc_d in sorted(observed_scs_by_name.items())
-                if sc_n in (f"flex-nfs-{p_name}", f"flex-nfs-{short_p}", p_name)
-                or (isinstance(sc_d.get("labels"), dict) and sc_d["labels"].get("cetirun.microsoft.com/pool") == p_name)
-            ]
-            if canonical_names:
-                pool_to_expected_scs[p_name] = canonical_names
-                claimed_scs.update(canonical_names)
-        for p_name in sorted(pool_to_workers):
-            if p_name in pool_to_expected_scs:
-                continue
-            p_site = pool_to_site.get(p_name, "")
-            p_routes = site_verified_routes.get(p_site, [])
-            site_matched = []
-            for sc_n, sc_d in sorted(observed_scs_by_name.items()):
-                if sc_n in claimed_scs or sc_d.get("provisioner") != "nfs.csi.k8s.io":
-                    continue
-                srv_raw, _ = _nfs_param_ci(sc_d.get("parameters") or {}, "server")
-                srv_addr = parse_ipv4_address(srv_raw)
-                if srv_addr is not None and any(srv_addr in r_n for r_n in p_routes):
-                    site_matched.append(sc_n)
-            if site_matched:
-                pool_to_expected_scs[p_name] = site_matched
-                claimed_scs.update(site_matched)
-            else:
-                unclaimed_nfs = [
-                    sc_n
-                    for sc_n, sc_d in sorted(observed_scs_by_name.items())
-                    if sc_n not in claimed_scs and sc_d.get("provisioner") == "nfs.csi.k8s.io"
-                ]
-                if unclaimed_nfs:
-                    pool_to_expected_scs[p_name] = [unclaimed_nfs[0]]
-                    claimed_scs.add(unclaimed_nfs[0])
-                else:
-                    pool_to_expected_scs[p_name] = []
-
-    if not pool_to_expected_scs and pool_to_workers:
-        for p_name in sorted(pool_to_workers):
-            pool_to_expected_scs[p_name] = []
+            pool_to_expected_scs[p_name] = [f"flex-nfs-{p_name.removeprefix('flex-')}"]
 
     seen_exports = {}  # (srv_ip_str, norm_share) -> sc_name
     validated_sc_count = 0
@@ -4492,7 +4591,7 @@ def check_unbounded_nfs_routing_and_storage(
             continue
         p_site = pool_to_site.get(p_name, "")
         p_routes = site_verified_routes.get(p_site, []) if p_site else [
-            r_n for r_list in site_verified_routes.values() for r_n in r_list
+            r_pair for r_list in site_verified_routes.values() for r_pair in r_list
         ]
         p_non_masq = site_non_masq_nets.get(p_site, []) if p_site else []
         for sc_name in sc_names:
@@ -4513,11 +4612,17 @@ def check_unbounded_nfs_routing_and_storage(
                 issues.append(f"{sc_name}:{dup_od}")
             elif raw_od.lower() not in ("", "delete"):
                 issues.append(f"storageclass-nfs-ondelete-must-be-delete:{sc_name}:{raw_od.lower()}")
-            sub_dir, dup_sd = _nfs_param_ci(params, "subdir")
+            sub_dir, dup_sd = _nfs_param_ci(params, "subdir", strip=False)
             if dup_sd:
                 issues.append(f"{sc_name}:{dup_sd}")
-            elif sub_dir:
-                if "#" in sub_dir or ".." in sub_dir.split("/") or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir):
+            elif sub_dir != "":
+                if (
+                    not sub_dir.strip()
+                    or sub_dir != sub_dir.strip()
+                    or "#" in sub_dir
+                    or ".." in sub_dir.split("/")
+                    or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir)
+                ):
                     issues.append(f"storageclass-invalid-nfs-subdir-template:{sc_name}")
                 else:
                     tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
@@ -4541,16 +4646,22 @@ def check_unbounded_nfs_routing_and_storage(
                         f"storageclass-nfs-server-ipv4-required-for-routed-cidr-verification:{sc_name}:{raw_srv}"
                     )
 
-            raw_share, dup_sh = _nfs_param_ci(params, "share")
-            share_clean = raw_share.strip() if isinstance(raw_share, str) else ""
+            raw_share, dup_sh = _nfs_param_ci(params, "share", strip=False)
             if dup_sh:
                 issues.append(f"{sc_name}:{dup_sh}")
                 norm_share = ""
-            elif not share_clean or not share_clean.startswith("/") or "#" in share_clean or ".." in share_clean.split("/"):
+            elif (
+                not isinstance(raw_share, str)
+                or not raw_share
+                or raw_share != raw_share.strip()
+                or not raw_share.startswith("/")
+                or "#" in raw_share
+                or ".." in raw_share.split("/")
+            ):
                 issues.append(f"storageclass-nfs-share-required-or-invalid:{sc_name}")
                 norm_share = ""
             else:
-                norm_share = posixpath.normpath(share_clean)
+                norm_share = posixpath.normpath(raw_share)
 
             if srv_ip is not None and norm_share:
                 export_key = (str(srv_ip), norm_share)
@@ -4565,16 +4676,27 @@ def check_unbounded_nfs_routing_and_storage(
             if srv_ip is not None:
                 in_service_cidr = any(srv_ip in s_net for s_net in service_nets)
                 if not in_service_cidr:
-                    if any(srv_ip in nm_net for nm_net in p_non_masq):
-                        issues.append(
-                            f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
-                        )
-                    if not any(srv_ip in r_net for r_net in p_routes):
+                    matching_routes = [(r_net, r_nm) for (r_net, r_nm) in p_routes if srv_ip in r_net]
+                    if not matching_routes:
+                        if any(srv_ip in nm_net for nm_net in p_non_masq):
+                            issues.append(
+                                f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
+                            )
                         issues.append(
                             f"storageclass-external-nfs-server-missing-routed-and-local-cidrs:{sc_name}:{srv_ip}"
                         )
+                    else:
+                        non_exempt_routes = [
+                            r_net
+                            for (r_net, r_nm) in matching_routes
+                            if not any(srv_ip in nm_net for nm_net in r_nm)
+                        ]
+                        if not non_exempt_routes or len(non_exempt_routes) != len(matching_routes):
+                            issues.append(
+                                f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
+                            )
 
-    all_verified_routed = sorted({str(n) for r_list in site_verified_routes.values() for n in r_list})
+    all_verified_routed = sorted({str(r_net) for r_list in site_verified_routes.values() for (r_net, _) in r_list})
     if issues:
         return _check_entry("unbounded-nfs-storage", "failed", ";".join(issues))
     return _check_entry(
@@ -8056,14 +8178,15 @@ def _discover_istio_revision(target, runner):
     return valid_revs[0]
 
 
-def _nfs_param_ci(params, target_lower):
+def _nfs_param_ci(params, target_lower, *, strip=True):
     """Read a case-insensitive csi-driver-nfs parameter, rejecting conflicting duplicate casings."""
     if not isinstance(params, dict):
         return "", ""
     matches = []
     for k, v in params.items():
         if isinstance(k, str) and k.lower() == target_lower:
-            matches.append((k, "" if v is None else str(v).strip()))
+            raw_v = "" if v is None else str(v)
+            matches.append((k, raw_v.strip() if strip else raw_v))
     if len(matches) > 1:
         return "", f"storageclass-duplicate-case-insensitive-param:{target_lower}"
     if not matches:
@@ -8179,11 +8302,17 @@ def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_clas
     if ctrl_default != "delete":
         return f"storageclass-nfs-effective-ondelete-unverified:{ctrl_reason}"
 
-    sub_dir, subdir_dup_err = _nfs_param_ci(params, "subdir")
+    sub_dir, subdir_dup_err = _nfs_param_ci(params, "subdir", strip=False)
     if subdir_dup_err:
         return subdir_dup_err
-    if sub_dir:
-        if "#" in sub_dir or ".." in sub_dir.split("/") or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir):
+    if sub_dir != "":
+        if (
+            not sub_dir.strip()
+            or sub_dir != sub_dir.strip()
+            or "#" in sub_dir
+            or ".." in sub_dir.split("/")
+            or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir)
+        ):
             return "storageclass-invalid-nfs-subdir-template"
         tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
         for tok in tokens:
@@ -8201,11 +8330,17 @@ def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_clas
         return "storageclass-nfs-server-required"
     if parse_ipv4_address(raw_srv) is None:
         return f"storageclass-nfs-server-ipv4-required:{raw_srv}"
-    raw_share, share_dup_err = _nfs_param_ci(params, "share")
+    raw_share, share_dup_err = _nfs_param_ci(params, "share", strip=False)
     if share_dup_err:
         return share_dup_err
-    share_clean = raw_share.strip() if isinstance(raw_share, str) else ""
-    if not share_clean or not share_clean.startswith("/") or "#" in share_clean or ".." in share_clean.split("/"):
+    if (
+        not isinstance(raw_share, str)
+        or not raw_share
+        or raw_share != raw_share.strip()
+        or not raw_share.startswith("/")
+        or "#" in raw_share
+        or ".." in raw_share.split("/")
+    ):
         return "storageclass-nfs-share-required-or-invalid"
     if isinstance(existing_pvs_doc, dict):
         for pv in existing_pvs_doc.get("items", []):
@@ -10702,7 +10837,6 @@ def evaluate_verify_governance(
                         rc_nm == runtime_class
                         or flex_label_key in rc_sel
                         or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in rc_tols)
-                        or any(str(k).startswith(NODE_RESTRICTION_PREFIX) for k in rc_sel)
                     )
                     if rc_nm and is_flex_rc_live:
                         seen_rc_names.add(rc_nm)
@@ -10817,23 +10951,42 @@ def evaluate_verify_governance(
                         g_sel = g_sp.get("nodeSelector") if isinstance(g_sp.get("nodeSelector"), dict) else {}
                         g_hc = g_sp.get("healthCheckSettings") if isinstance(g_sp.get("healthCheckSettings"), dict) else {}
                         g_nm_list, g_m_en = _extract_non_masquerade_spec(g_sp)
+                        g_pub_nodes = _extract_gateway_pool_published_nodes(g)
+                        g_pub_set = set(g_pub_nodes)
                         g_matched = [nd for nd in live_all_node_records if _node_matches_selector(nd.get("labels", {}), g_sel)]
-                        g_valid_ready = [
-                            nd for nd in g_matched
-                            if nd.get("ready") is True
-                            and _node_has_gateway_noschedule_taint(nd.get("taints", []))
-                            and not _node_has_flex_worker_markers(
+                        g_worker_overlaps = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name")
+                            and _node_has_flex_worker_markers(
                                 nd.get("labels", {}),
                                 nd.get("taints", []),
                                 flex_label_key=flex_label_key,
                                 runtime_classes=live_runtime_classes,
                             )
+                        )
+                        g_untainted = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name") and not _node_has_gateway_noschedule_taint(nd.get("taints", []))
+                        )
+                        g_sys_nodes = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name") and str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() == "system"
+                        )
+                        g_valid_ready = [
+                            nd for nd in g_matched
+                            if nd.get("ready") is True
+                            and nd["name"] not in set(g_worker_overlaps)
+                            and nd["name"] not in set(g_untainted)
+                            and nd["name"] in g_pub_set
                         ]
                         g_ready_pub = [
                             nd for nd in g_valid_ready
                             if nd.get("externalIPs")
                             and str(nd.get("providerID", "")).lower().startswith("azure://")
-                            and str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() != "system"
+                            and nd["name"] not in set(g_sys_nodes)
                         ]
                         live_gws_summary.append({
                             "name": g.get("metadata", {}).get("name", ""),
@@ -10843,10 +10996,14 @@ def evaluate_verify_governance(
                             "nodeSelector": g_sel,
                             "routedCidrs": list(g_sp.get("routedCidrs") or []),
                             "matchedNodes": sorted(nd["name"] for nd in g_matched if nd.get("name")),
+                            "publishedNodes": g_pub_nodes,
                             "readyNodeCount": len(g_valid_ready),
                             "readyPublicIPNodeCount": len(g_ready_pub),
                             **({"nonMasqueradeCidrs": g_nm_list} if g_nm_list else {}),
                             **({"masqueradeEnabled": False} if not g_m_en else {}),
+                            **({"workerOverlapNodes": g_worker_overlaps} if g_worker_overlaps else {}),
+                            **({"untaintedGatewayNodes": g_untainted} if g_untainted else {}),
+                            **({"systemPoolNodes": g_sys_nodes} if g_sys_nodes else {}),
                         })
 
                     live_unb_summary = {
@@ -10856,7 +11013,7 @@ def evaluate_verify_governance(
                         "siteGatewayPoolAssignments": [
                             {
                                 "name": a.get("metadata", {}).get("name", ""),
-                                "enabled": (a.get("spec") or {}).get("enabled") is True,
+                                "enabled": (a.get("spec") or {}).get("enabled") is not False,
                                 "sites": list((a.get("spec") or {}).get("sites") or []),
                                 "gatewayPools": list((a.get("spec") or {}).get("gatewayPools") or []),
                                 "tunnelProtocol": str((a.get("spec") or {}).get("tunnelProtocol") or ""),
@@ -10867,7 +11024,7 @@ def evaluate_verify_governance(
                         "gatewayPoolPeerings": [
                             {
                                 "name": pr.get("metadata", {}).get("name", ""),
-                                "enabled": (pr.get("spec") or {}).get("enabled") is True,
+                                "enabled": (pr.get("spec") or {}).get("enabled") is not False,
                                 "gatewayPools": list((pr.get("spec") or {}).get("gatewayPools") or []),
                                 "tunnelProtocol": str((pr.get("spec") or {}).get("tunnelProtocol") or ""),
                                 "healthCheckEnabled": ((pr.get("spec") or {}).get("healthCheckSettings") or {}).get("enabled") is True,

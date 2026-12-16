@@ -464,6 +464,9 @@ def healthy_snapshot(*, path_mtu=1500):
             "nfsControllerReadyOnSystem": True,
             "nfsControllerDefaultOnDelete": "delete",
             "nfsNodeReadyOnFlex": True,
+            "expectedHomeStorageClassesByPool": {
+                "flex-site-a": ["flex-nfs-site-a"],
+            },
             "nfsStorageClasses": [
                 {
                     "name": "flex-nfs-site-a",
@@ -2031,9 +2034,13 @@ def _make_healthy_live_runner(
     flex_gw_node_selector_override=None,
     flex_rc_node_selector_override=None,
     peering_tunnel_protocol="WireGuard",
+    omit_peering_enabled=False,
+    assignment_tunnel_protocol="WireGuard",
     direct_ext_assignment_on_flex_site=False,
     sc_mount_options=None,
     extra_storage_classes=None,
+    extra_runtime_classes=None,
+    cetirun_platform_cm_items=None,
     extra_nfs_controller_pods=None,
     csi_controller_node_override=None,
     rc_tolerations=None,
@@ -3117,6 +3124,8 @@ def _make_healthy_live_runner(
                     return completed(json.dumps({
                         "items": [{"metadata": {"name": "istio-asm-1-31", "labels": {"istio.io/rev": "asm-1-31"}}}],
                     }))
+                if "configmaps" in cmd and "cetirun" in cmd:
+                    return completed(json.dumps({"items": copy.deepcopy(cetirun_platform_cm_items or [])}))
                 if "configmap" in cmd and "unbounded-net-config" in cmd:
                     if unbounded_manage_same_site_routes is None:
                         if ignore_nf:
@@ -3256,7 +3265,7 @@ def _make_healthy_live_runner(
                                 **({} if omit_assignment_enabled else {"enabled": True}),
                                 "sites": ["flex-site-a"],
                                 "gatewayPools": ["flex-gw-site-a"],
-                                "tunnelProtocol": "WireGuard",
+                                **({"tunnelProtocol": assignment_tunnel_protocol} if assignment_tunnel_protocol is not None else {}),
                             },
                         },
                     ]
@@ -3279,7 +3288,7 @@ def _make_healthy_live_runner(
                             {
                                 "metadata": {"name": "extgw1-flex-gw-site-a"},
                                 "spec": {
-                                    "enabled": True,
+                                    **({} if omit_peering_enabled else {"enabled": True}),
                                     "gatewayPools": ["extgw1", "flex-gw-site-a"],
                                     "tunnelProtocol": peering_tunnel_protocol,
                                     "healthCheckSettings": {"enabled": True},
@@ -3425,18 +3434,19 @@ def _make_healthy_live_runner(
                         if rc_tolerations is not None
                         else [{"key": "cetirun.microsoft.com/flex", "operator": "Equal", "value": "flex-site-a", "effect": "NoSchedule"}]
                     )
-                    return completed(json.dumps({
-                        "items": [
-                            {
-                                "metadata": {"name": "flex-site-a", "uid": "live-rc-flex-a-uid"},
-                                "handler": "runc",
-                                "scheduling": {
-                                    "nodeSelector": copy.deepcopy(rc_scheduling_map["flex-site-a"]["nodeSelector"]),
-                                    "tolerations": tols,
-                                },
+                    rc_items_all = [
+                        {
+                            "metadata": {"name": "flex-site-a", "uid": "live-rc-flex-a-uid"},
+                            "handler": "runc",
+                            "scheduling": {
+                                "nodeSelector": copy.deepcopy(rc_scheduling_map["flex-site-a"]["nodeSelector"]),
+                                "tolerations": tols,
                             },
-                        ],
-                    }))
+                        },
+                    ]
+                    if extra_runtime_classes:
+                        rc_items_all.extend(copy.deepcopy(extra_runtime_classes))
+                    return completed(json.dumps({"items": rc_items_all}))
                 if "runtimeclass" in cmd:
                     rc_name = cmd[cmd.index("runtimeclass") + 1]
                     if rc_name == kata_rc_name:
@@ -11448,6 +11458,191 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
                     any(expected_substr in f for f in gov_s2["delegatedReceiptFailures"]),
                     gov_s2["delegatedReceiptFailures"],
                 )
+
+    def test_round2_independent_home_sc_enabled_default_assignment_proto_rc_filter_subdir_ro_nonmasq_and_published_gws(self):
+        # 1. Missing flex-nfs-site-a is NOT masked by an unrelated NFS class on the same routed server.
+        for strip_expected in (False, True):
+            with self.subTest(strip_expected=strip_expected):
+                snap_missing_home = healthy_snapshot()
+                if strip_expected:
+                    snap_missing_home["csi"].pop("expectedHomeStorageClassesByPool", None)
+                snap_missing_home["csi"]["nfsStorageClasses"] = [
+                    {
+                        "name": "unrelated-team-nfs",
+                        "provisioner": "nfs.csi.k8s.io",
+                        "reclaimPolicy": "Delete",
+                        "parameters": {
+                            "server": "10.82.1.6",
+                            "share": "/srv/nfs/unrelated",
+                            "subDir": "${pv.metadata.name}",
+                            "onDelete": "delete",
+                        },
+                        "mountOptions": ["nfsvers=4.1", "hard", "timeo=600", "retrans=2"],
+                    }
+                ]
+                snap_missing_home["csi"]["storageClasses"] = copy.deepcopy(snap_missing_home["csi"]["nfsStorageClasses"])
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_missing_home)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_missing_home)["status"], "drifted")
+
+        # 2. Platform ConfigMap v2 in cetirun namespace independently sets expectedHomeStorageClassesByPool.
+        runner_plat_cm, _, _ = _make_healthy_live_runner(
+            cetirun_platform_cm_items=[
+                {
+                    "metadata": {"name": "cetirun-platform-config"},
+                    "data": {
+                        "platform.json": json.dumps({
+                            "version": "v2",
+                            "pools": {
+                                "flex-site-a": {
+                                    "type": "container",
+                                    "storage": {"allowedHomeStorageClasses": ["custom-home-nfs-a"]},
+                                }
+                            },
+                        })
+                    },
+                }
+            ]
+        )
+        snap_plat_cm = flex.collect_live_snapshot(
+            valid_target(), runner_plat_cm, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(
+            snap_plat_cm["csi"]["expectedHomeStorageClassesByPool"],
+            {"flex-site-a": ["custom-home-nfs-a"]},
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_plat_cm)["status"], "failed")
+
+        # 3. Omitted spec.enabled on assignments and peerings defaults to True in Stage 2 (competing assignment still caught).
+        runner_omit_en, _, _ = _make_healthy_live_runner(
+            omit_assignment_enabled=True, omit_peering_enabled=True, direct_ext_assignment_on_flex_site=True
+        )
+        gov_omit_en = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_omit_en,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_omit_en["status"], "failed")
+        self.assertEqual(runner_omit_en._test_allocations, [])
+        self.assertTrue(
+            any("overlapping-site-gateway-pool-assignment" in f for f in gov_omit_en["delegatedReceiptFailures"]),
+            gov_omit_en["delegatedReceiptFailures"],
+        )
+
+        # 4. Omitted assignment tunnelProtocol, whitespace-only subDir, ro, and softerr mountOptions all fail before allocation.
+        for label, kwargs, expected_sub in (
+            ("omitted-assignment-proto", {"assignment_tunnel_protocol": None}, "sitegatewaypoolassignment-wireguard-required"),
+            ("whitespace-only-subdir", {"sc_parameters": {"subDir": "   "}}, "subdir"),
+            ("readonly-mount-option", {"sc_mount_options": ["nfsvers=4.1", "hard", "ro"]}, "nfs-readonly-mount-option-unsupported"),
+            ("softerr-mount-option", {"sc_mount_options": ["nfsvers=4.1", "hard", "softerr"]}, "nfs-soft-mount-option-unsupported"),
+        ):
+            with self.subTest(round2_case=label):
+                runner_r2, _, _ = _make_healthy_live_runner(**kwargs)
+                snap_r2 = flex.collect_live_snapshot(
+                    valid_target(), runner_r2, measurements=_synthetic_live_measurements()
+                )
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_r2)["status"], "failed")
+                self.assertEqual(flex.evaluate_status(valid_target(), snap_r2)["status"], "drifted")
+                gov_r2 = flex.evaluate_verify_governance(
+                    valid_target(),
+                    runtime_class="flex-site-a",
+                    runtime_handler="runc",
+                    storage_class="flex-nfs-site-a",
+                    probe_image=EXAMPLE_PROBE_IMAGE,
+                    kata_pool_present=False,
+                    runner=runner_r2,
+                    poll_interval=0.0,
+                )
+                self.assertEqual(gov_r2["status"], "failed")
+                self.assertEqual(runner_r2._test_allocations, [])
+                self.assertTrue(
+                    any(expected_sub in f for f in gov_r2["delegatedReceiptFailures"]),
+                    gov_r2["delegatedReceiptFailures"],
+                )
+
+        # 5. Non-Flex RuntimeClass with a protected compliance label matching a gateway does NOT misclassify the gateway as a worker.
+        runner_nonflex_rc, _, _ = _make_healthy_live_runner(
+            flex_gw_extra_labels={"node-restriction.kubernetes.io/fips-compliant": "true"},
+            extra_runtime_classes=[
+                {
+                    "metadata": {"name": "aks-fips-runc", "uid": "rc-fips-uid"},
+                    "handler": "runc",
+                    "scheduling": {
+                        "nodeSelector": {"node-restriction.kubernetes.io/fips-compliant": "true"},
+                        "tolerations": [],
+                    },
+                }
+            ],
+        )
+        gov_nonflex = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_nonflex_rc,
+            poll_interval=0.0,
+        )
+        self.assertFalse(
+            any("shares-worker-pool" in f for f in gov_nonflex.get("delegatedReceiptFailures", [])),
+            gov_nonflex.get("delegatedReceiptFailures", []),
+        )
+
+        # 6. Routed /24 prefix where nonMasqueradeCIDRs exempts only another host (10.82.1.20/32) still allows HOME server 10.82.1.6.
+        runner_other_nm, _, _ = _make_healthy_live_runner(
+            flex_gw_routed_cidrs_override=["10.82.1.0/24"],
+            site_local_cidrs_override=["10.82.1.0/24"],
+            site_non_masquerade_cidrs=["10.82.1.20/32"],
+        )
+        snap_other_nm = flex.collect_live_snapshot(
+            valid_target(), runner_other_nm, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_other_nm)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_other_nm)["status"], "healthy")
+
+        # 7. External gateway selector matching an extra system-pool node OR Internal gateway missing publishedNodes fails Stage 2.
+        runner_sys_ext, _, _ = _make_healthy_live_runner(
+            aks_node_extra_labels={"net.unbounded-cloud.io/gateway": "aks-public"}
+        )
+        gov_sys_ext = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_sys_ext,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_sys_ext["status"], "failed")
+        self.assertEqual(runner_sys_ext._test_allocations, [])
+        self.assertTrue(
+            any("external-gateway-must-use-dedicated-user-pool" in f for f in gov_sys_ext["delegatedReceiptFailures"]),
+            gov_sys_ext["delegatedReceiptFailures"],
+        )
+
+        runner_unpub_int, _, _ = _make_healthy_live_runner(flex_gw_published_nodes=[])
+        gov_unpub_int = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_unpub_int,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_unpub_int["status"], "failed")
+        self.assertEqual(runner_unpub_int._test_allocations, [])
+        self.assertTrue(
+            any("internal-gateway-no-ready-nodes" in f for f in gov_unpub_int["delegatedReceiptFailures"]),
+            gov_unpub_int["delegatedReceiptFailures"],
+        )
 
 
 if __name__ == "__main__":
