@@ -204,8 +204,7 @@ func multiPoolStorageFixture() (*corev1.ConfigMap, []client.Object, config.Confi
 						"ingress": [{"peer": {"name": "ing", "namespace": "aks-istio-ingress", "uid": "ing-uid", "ips": ["10.84.1.20"]}, "ports": [{"port": 8080, "protocol": "TCP"}]}]
 					}
 				},
-				"allowedHomeStorageClasses": ["nfs-site-a"],
-				"allowedTeams": ["team-a"]
+				"allowedHomeStorageClasses": ["nfs-site-a"]
 			},
 			"flex-site-b": {
 				"type": "container",

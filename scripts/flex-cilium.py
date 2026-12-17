@@ -808,7 +808,6 @@ ALLOWED_POOL_KEYS = frozenset({
     "registration",
     "platform",
     "allowedHomeStorageClasses",
-    "allowedTeams",
 })
 
 MANDATORY_EXCLUSION_CIDRS = (
@@ -13226,13 +13225,6 @@ def validate_platform_v2_document(
         for sc_name in allowed_scs:
             if not isinstance(sc_name, str) or sc_name not in storage_classes:
                 raise FlexCiliumError("pool-storage-class-not-pinned")
-        if "allowedTeams" in pool_cfg:
-            teams = pool_cfg["allowedTeams"]
-            if not isinstance(teams, list) or len(set(teams)) != len(teams):
-                raise FlexCiliumError("pool-allowedTeams-must-be-unique-list")
-            for team in teams:
-                if not valid_dns_subdomain(team):
-                    raise FlexCiliumError("invalid-pool-allowed-team-name")
 
     total_objects = 1 + len(runtime_classes) + len(storage_classes) + len(role_names)
     if total_objects > MAX_PLATFORM_OBJECTS:
@@ -13827,6 +13819,8 @@ def generate_registration_draft(
         if enable_mtls:
             platform_obj["ingressMTLS"] = copy.deepcopy(ingress_mtls)
 
+        if "allowedTeams" in pool_spec:
+            raise FlexCiliumError("pool-allowedTeams-unsupported")
         pool_entry = {
             "type": "container",
             "registration": {
@@ -13836,11 +13830,6 @@ def generate_registration_draft(
             "platform": platform_obj,
             "allowedHomeStorageClasses": list(allowed_scs),
         }
-        if "allowedTeams" in pool_spec:
-            raw_teams = pool_spec["allowedTeams"]
-            if not isinstance(raw_teams, list):
-                raise FlexCiliumError("pool-allowedTeams-must-be-unique-list")
-            pool_entry["allowedTeams"] = list(raw_teams)
         pools_out[pool_name] = pool_entry
 
     # Include all pinned RuntimeClasses/StorageClasses referenced (plus any additional pins passed explicitly)

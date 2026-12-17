@@ -163,7 +163,7 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 		if err != nil {
 			return dependencyError(ctx, err)
 		}
-		if errs := sandbox.ValidateTeamConfigurationRegistry(candidate.Name, candidate.Spec, resources, registry); len(errs) != 0 {
+		if errs := sandbox.ValidateTeamConfigurationRegistry(candidate.Spec, resources, registry); len(errs) != 0 {
 			return compatibilityDenied(errs.ToAggregate().Error(), sandbox.TeamCompatibilityReportRegistry(candidate, resources, registry, h.config.NativeExecution))
 		}
 		if err := h.checkTeamExecutionProfiles(ctx, candidate.Spec, resources, registry); err != nil {

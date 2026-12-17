@@ -508,13 +508,11 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 				Type:                      cetirunv1alpha1.SandboxContainer,
 				Registration:              Registration{Capabilities: flexCaps("flex-site-a"), Available: true},
 				AllowedHomeStorageClasses: []string{"nfs-site-a"},
-				AllowedTeams:              []string{"engineering"},
 			},
 			"flex-site-b": {
 				Type:                      cetirunv1alpha1.SandboxContainer,
 				Registration:              Registration{Capabilities: flexCaps("flex-site-b"), Available: true},
 				AllowedHomeStorageClasses: []string{"nfs-site-b"},
-				AllowedTeams:              []string{"other-team"},
 			},
 		}
 		box := input.Resources.Sandboxes["standard"]
@@ -528,13 +526,17 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 	if resolvedA.Capabilities.RuntimeClassName != "flex-site-a" || resolvedA.Sandbox.Pool != "flex-site-a" {
 		t.Fatalf("resolved pool A = %+v", resolvedA)
 	}
+	// Any Team may bind a registered pool; pool selection is declared on Team.
+	otherTeamInput := poolFixture()
+	otherTeamInput.Team.Name = "other-team"
+	otherTeamInput.Agent.Spec.Team = "other-team"
+	mustResolve(t, otherTeamInput)
 	// Changing pool must change the effective revision hash even if runtimeClass/revision match.
 	inputB := poolFixture()
 	inputB.Pools["flex-site-b"] = PoolRegistration{
 		Type:                      cetirunv1alpha1.SandboxContainer,
 		Registration:              Registration{Capabilities: flexCaps("flex-site-a"), Available: true},
 		AllowedHomeStorageClasses: []string{"nfs-site-a"},
-		AllowedTeams:              []string{"engineering"},
 	}
 	inputB.Resources.Sandboxes["standard"].Spec.Pool = "flex-site-b"
 	resolvedB := mustResolve(t, inputB)
@@ -563,14 +565,6 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 				i.Resources.Sandboxes["standard"].Spec.Type = cetirunv1alpha1.SandboxKata
 			},
 			wantCode: "pool_type_mismatch",
-		},
-		{
-			name: "disallowed Team rejected",
-			mutate: func(i *ResolveInput) {
-				i.Resources.Sandboxes["standard"].Spec.Pool = "flex-site-b"
-				i.Resources.Sandboxes["standard"].Spec.Storage.Home.StorageClassName = "nfs-site-b"
-			},
-			wantCode: "pool_team_not_allowed",
 		},
 		{
 			name: "wrong site HOME StorageClass rejected",
@@ -651,7 +645,6 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 				Type:                      cetirunv1alpha1.SandboxKata,
 				Registration:              Registration{Capabilities: kataCaps, Available: true},
 				AllowedHomeStorageClasses: []string{"nfs-site-a"},
-				AllowedTeams:              []string{"engineering"},
 			}
 			box := input.Resources.Sandboxes["standard"]
 			box.Spec.Type = cetirunv1alpha1.SandboxKata

@@ -144,9 +144,6 @@
       },
       "allowedHomeStorageClasses": [
         "flex-nfs-site-a"
-      ],
-      "allowedTeams": [
-        "team-site-a"
       ]
     },
     "flex-site-b": {
@@ -289,9 +286,6 @@
       },
       "allowedHomeStorageClasses": [
         "flex-nfs-site-b"
-      ],
-      "allowedTeams": [
-        "team-site-b"
       ]
     }
   },

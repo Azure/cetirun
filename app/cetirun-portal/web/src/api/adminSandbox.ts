@@ -43,7 +43,6 @@ export interface SandboxPoolOption {
   allowedHomeStorageClasses: string[];
   homeAccessModes: SandboxHomeAccessMode[];
   skillsStorage: boolean;
-  allowedTeams?: string[];
 }
 export interface SandboxStorageOptions {
   storageClasses: SandboxStorageClassOption[];

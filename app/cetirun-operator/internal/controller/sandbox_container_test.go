@@ -353,7 +353,6 @@ func withFlexMultiPoolRuntime(t *testing.T, pool string) func(*AgentReconciler, 
 		if err := kube.List(ctx, &teams); err != nil || len(teams.Items) != 1 {
 			t.Fatal("Flex multi-pool fixture requires one Team:", err)
 		}
-		teamName := teams.Items[0].Name
 		// Clear Team skills so empty-only Flex pool starts with SkillsModeEmpty.
 		teams.Items[0].Spec.Skills = nil
 		teams.Items[0].Spec.SkillStorage = nil
@@ -422,14 +421,12 @@ func withFlexMultiPoolRuntime(t *testing.T, pool string) func(*AgentReconciler, 
 					Registration:              makeReg(rcA.Name),
 					Platform:                  platA,
 					AllowedHomeStorageClasses: []string{scA.Name},
-					AllowedTeams:              []string{teamName},
 				},
 				"flex-site-b": {
 					Type:                      api.SandboxContainer,
 					Registration:              makeReg(rcB.Name),
 					Platform:                  platB,
 					AllowedHomeStorageClasses: []string{scB.Name},
-					AllowedTeams:              []string{"other-team"},
 				},
 			}
 		})

@@ -351,7 +351,6 @@ it.each([
       allowedHomeStorageClasses: ["nfs-site-a"],
       homeAccessModes: ["ReadWriteOncePod"],
       skillsStorage: false,
-      allowedTeams: ["team-a"],
     }],
   });
   const user = userEvent.setup(); renderPage("/admin/sandboxes/flex-box/edit");
