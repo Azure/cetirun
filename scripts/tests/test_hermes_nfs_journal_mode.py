@@ -1608,6 +1608,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             self.assertEqual(shm.read_bytes(), fmap_shm)
                         finally:
                             holder.stdin.close()
+                            holder.stdout.close()
                             holder.wait(timeout=10)
                         convert_fn(db)
                         _assert_delete_on_disk(self, db)
@@ -1748,6 +1749,326 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             self.helper.ensure_store_delete_for_nfs(bdb)
                         assert_ambiguous_guidance(ctx.exception)
                         self.assertEqual(bj.read_bytes(), bad_j)
+
+    def test_readonly_wal_retains_shm_delete_shm_pin_mode_race_and_truncated_zero_init_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            # Seed WAL DB + multi-frame -wal + complete and frame-map -shm snapshots.
+            src = root / "src-ro-wal.db"
+            c_src = sqlite3.connect(str(src), isolation_level=None)
+            try:
+                c_src.execute("PRAGMA journal_mode=WAL")
+                c_src.execute("PRAGMA wal_autocheckpoint=0")
+                c_src.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+                for i in range(6):
+                    c_src.execute("INSERT INTO items VALUES (?, ?)", (i, f"row-{i}-" + ("v" * 1200)))
+                wal_db_bytes = src.read_bytes()
+                wal_bytes = src.with_name(src.name + "-wal").read_bytes()
+                complete_shm_bytes = src.with_name(src.name + "-shm").read_bytes()
+            finally:
+                c_src.close()
+            fmap_shm_bytes = (b"\x00" * 96) + complete_shm_bytes[96:]
+
+            # Seed a second distinct complete -shm with different content/hash for TOCTOU swap tests.
+            src2 = root / "src-ro-wal-alt.db"
+            c_src2 = sqlite3.connect(str(src2), isolation_level=None)
+            try:
+                c_src2.execute("PRAGMA journal_mode=WAL")
+                c_src2.execute("PRAGMA wal_autocheckpoint=0")
+                c_src2.execute("CREATE TABLE other (k INTEGER PRIMARY KEY, v TEXT)")
+                c_src2.execute("INSERT INTO other VALUES (1, 'different-shm-hash')")
+                alt_shm_bytes = src2.with_name(src2.name + "-shm").read_bytes()
+            finally:
+                c_src2.close()
+            self.assertNotEqual(alt_shm_bytes, complete_shm_bytes)
+
+            # Seed clean DELETE DB bytes for mode-race / stale-shm-pin tests.
+            del_src = root / "src-delete.db"
+            c_del = sqlite3.connect(str(del_src), isolation_level=None)
+            try:
+                c_del.execute("PRAGMA journal_mode=DELETE")
+                c_del.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+                c_del.execute("INSERT INTO items VALUES (1, 'delete-row')")
+            finally:
+                c_del.close()
+            del_db_bytes = del_src.read_bytes()
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Read-only (non-root) or locked (root-independent) -wal must abort BEFORE
+                #    unlinking -shm, leaving BOTH -shm and -wal completely untouched on disk.
+                if os.geteuid() != 0:
+                    for path_name, convert_fn in (
+                        ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(p.parent, p)),
+                        ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                    ):
+                        with self.subTest(case=f"readonly-wal-retains-shm-{path_name}"):
+                            db = ws / f"ro-wal-{path_name}.db"
+                            wal = db.with_name(db.name + "-wal")
+                            shm = db.with_name(db.name + "-shm")
+                            db.write_bytes(wal_db_bytes)
+                            wal.write_bytes(wal_bytes)
+                            shm.write_bytes(fmap_shm_bytes)
+                            wal.chmod(0o444)
+                            try:
+                                with self.assertRaisesRegex(self.helper.RetainedWALError, "writable"):
+                                    convert_fn(db)
+                                self.assertTrue(shm.exists())
+                                self.assertEqual(shm.read_bytes(), fmap_shm_bytes)
+                                self.assertTrue(wal.exists())
+                                self.assertEqual(wal.read_bytes(), wal_bytes)
+                            finally:
+                                wal.chmod(0o644)
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            chk = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 6)
+                            finally:
+                                chk.close()
+
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(p.parent, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    with self.subTest(case=f"locked-wal-retains-shm-{path_name}"):
+                        db = ws / f"locked-wal-{path_name}.db"
+                        wal = db.with_name(db.name + "-wal")
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(wal_db_bytes)
+                        wal.write_bytes(wal_bytes)
+                        shm.write_bytes(fmap_shm_bytes)
+                        holder = subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDONLY); "
+                                "fcntl.lockf(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()",
+                                os.fspath(wal),
+                            ],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            text=True,
+                        )
+                        try:
+                            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "locked by another process"):
+                                convert_fn(db)
+                            self.assertTrue(shm.exists())
+                            self.assertEqual(shm.read_bytes(), fmap_shm_bytes)
+                            self.assertTrue(wal.exists())
+                            self.assertEqual(wal.read_bytes(), wal_bytes)
+                        finally:
+                            holder.stdin.close()
+                            holder.stdout.close()
+                            holder.wait(timeout=10)
+                        convert_fn(db)
+                        _assert_delete_on_disk(self, db)
+                        chk = sqlite3.connect(str(db))
+                        try:
+                            self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 6)
+                        finally:
+                            chk.close()
+
+                # 2. DELETE-path shm_pin TOCTOU + concurrent mode-flip races + WAL -shm reappearance
+                #    must all fail closed with preservation-first guidance on BOTH quiescent and live paths.
+                real_connect = self.helper._connect_live_sqlite
+
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(p.parent, p)),
+                    ("live", lambda p: self.helper.ensure_store_delete_for_nfs(p)),
+                ):
+                    with self.subTest(case=f"delete-shm-swapped-after-inspect-{path_name}"):
+                        db = ws / f"del-shm-swap-{path_name}.db"
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(del_db_bytes)
+                        shm.write_bytes(complete_shm_bytes)
+                        swapped = {"done": False}
+
+                        def swap_before_connect(target, *, tracking_path, **kwargs):
+                            if not swapped["done"]:
+                                swapped["done"] = True
+                                shm.write_bytes(alt_shm_bytes)
+                            return real_connect(target, tracking_path=tracking_path, **kwargs)
+
+                        with mock.patch.object(self.helper, "_connect_live_sqlite", side_effect=swap_before_connect):
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "changed during inspection") as ctx:
+                                convert_fn(db)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertTrue(shm.exists())
+                        self.assertEqual(shm.read_bytes(), alt_shm_bytes)
+
+                    with self.subTest(case=f"delete-flipped-to-wal-race-{path_name}"):
+                        db = ws / f"del-to-wal-race-{path_name}.db"
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(del_db_bytes)
+                        shm.write_bytes(complete_shm_bytes)
+                        flipped = {"done": False}
+
+                        def flip_to_wal_before_connect(target, *, tracking_path, **kwargs):
+                            if not flipped["done"]:
+                                flipped["done"] = True
+                                db.write_bytes(wal_db_bytes)
+                                db.with_name(db.name + "-wal").write_bytes(wal_bytes)
+                            return real_connect(target, tracking_path=tracking_path, **kwargs)
+
+                        with mock.patch.object(self.helper, "_connect_live_sqlite", side_effect=flip_to_wal_before_connect):
+                            with self.assertRaisesRegex(
+                                self.helper.RetainedWALError, "journal_mode changed during inspection"
+                            ) as ctx:
+                                convert_fn(db)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertTrue(db.with_name(db.name + "-wal").exists())
+                        self.assertEqual(db.with_name(db.name + "-wal").read_bytes(), wal_bytes)
+                        self.assertTrue(shm.exists())
+
+                    with self.subTest(case=f"wal-flipped-to-delete-race-{path_name}"):
+                        db = ws / f"wal-to-del-race-{path_name}.db"
+                        wal = db.with_name(db.name + "-wal")
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(wal_db_bytes)
+                        wal.write_bytes(wal_bytes)
+                        shm.write_bytes(complete_shm_bytes)
+                        flipped = {"done": False}
+
+                        def flip_to_del_before_connect(target, *, tracking_path, **kwargs):
+                            if not flipped["done"]:
+                                flipped["done"] = True
+                                wal.unlink()
+                                db.write_bytes(del_db_bytes)
+                            return real_connect(target, tracking_path=tracking_path, **kwargs)
+
+                        with mock.patch.object(self.helper, "_connect_live_sqlite", side_effect=flip_to_del_before_connect):
+                            with self.assertRaisesRegex(
+                                self.helper.RetainedWALError, "journal_mode changed during inspection"
+                            ) as ctx:
+                                convert_fn(db)
+                        assert_ambiguous_guidance(ctx.exception)
+
+                    with self.subTest(case=f"wal-shm-reappeared-before-exclusive-{path_name}"):
+                        db = ws / f"wal-shm-reappear-{path_name}.db"
+                        wal = db.with_name(db.name + "-wal")
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(wal_db_bytes)
+                        wal.write_bytes(wal_bytes)
+                        shm.write_bytes(complete_shm_bytes)
+                        reappeared = {"done": False}
+
+                        def recreate_shm_before_connect(target, *, tracking_path, **kwargs):
+                            if not reappeared["done"]:
+                                reappeared["done"] = True
+                                shm.write_bytes(alt_shm_bytes)
+                            return real_connect(target, tracking_path=tracking_path, **kwargs)
+
+                        with mock.patch.object(self.helper, "_connect_live_sqlite", side_effect=recreate_shm_before_connect):
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "appeared during inspection") as ctx:
+                                convert_fn(db)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertTrue(wal.exists())
+                        self.assertEqual(wal.read_bytes(), wal_bytes)
+                        self.assertTrue(shm.exists())
+                        self.assertEqual(shm.read_bytes(), alt_shm_bytes)
+
+                with self.subTest(case="unpinned-shm-refused-by-exclusive-unlink"):
+                    db = ws / "unpinned-shm.db"
+                    shm = db.with_name(db.name + "-shm")
+                    db.write_bytes(del_db_bytes)
+                    shm.write_bytes(complete_shm_bytes)
+                    conn = sqlite3.connect(str(db), isolation_level=None)
+                    try:
+                        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                        conn.execute("BEGIN EXCLUSIVE")
+                        conn.execute("COMMIT")
+                        with self.assertRaisesRegex(self.helper.RetainedWALError, "appeared during inspection") as ctx:
+                            self.helper._unlink_stale_shm_under_exclusive_lock(ws, db, conn, shm_pin=None)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertTrue(shm.exists())
+                    finally:
+                        conn.close()
+
+                # 3. init_db_size=0 rollback journal with a truncated 2nd chained header sector
+                #    recovers on check_only, startup reconcile, and live open while rejecting
+                #    invalid/mismatched trailing bytes and pre-sync init_db_size=0 on populated DBs.
+                with self.subTest(case="zero-init-truncated-second-header"):
+                    sector_size = 512
+                    page_size = 4096
+                    magic = self.helper._ROLLBACK_JOURNAL_MAGIC
+                    hdr1 = magic + struct.pack(">IIIII", 0, 0x11223344, 0, sector_size, page_size)
+                    sector1 = hdr1 + (b"\x00" * (sector_size - len(hdr1)))
+                    hdr2_synced = magic + struct.pack(">IIIII", 0, 0x55667788, 0, sector_size, page_size)
+                    hdr2_eof_npage = magic + struct.pack(">IIIII", 0xFFFFFFFF, 0x55667788, 0, sector_size, page_size)
+                    hdr2_presync = (b"\x00" * 8) + struct.pack(">IIIII", 0, 0x99AABBCC, 0, sector_size, page_size)
+
+                    valid_second_prefixes = (
+                        ("magic-4b", hdr2_synced[:4]),
+                        ("presync-zero-8b", hdr2_presync[:8]),
+                        ("magic-npage0-12b", hdr2_synced[:12]),
+                        ("magic-npage-eof-12b", hdr2_eof_npage[:12]),
+                        ("init0-20b", hdr2_synced[:20]),
+                        ("sector-partial-page-26b", hdr2_synced[:26]),
+                    )
+                    for label, prefix in valid_second_prefixes:
+                        for mode in ("check-only", "startup", "live"):
+                            edb = ws / f"zinit-{label}-{mode}.db"
+                            ej = edb.with_name(edb.name + "-journal")
+                            edb.write_bytes(b"")
+                            ej.write_bytes(sector1 + prefix)
+                            if mode == "check-only":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [edb], check_only=True), [])
+                            elif mode == "startup":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [edb], check_only=False), [])
+                            else:
+                                self.assertFalse(self.helper.ensure_store_delete_for_nfs(edb))
+                            wc = sqlite3.connect(str(edb), isolation_level=None)
+                            try:
+                                wc.execute("PRAGMA journal_mode=DELETE")
+                                wc.execute("CREATE TABLE ok (x INT)")
+                                wc.execute("INSERT INTO ok VALUES (7)")
+                            finally:
+                                wc.close()
+                            _assert_delete_on_disk(self, edb)
+
+                    bad_second_prefixes = (
+                        ("arbitrary-text", b"notes"),
+                        ("bad-npage-1", magic + struct.pack(">I", 1)),
+                        ("nonzero-init-db-size", magic + struct.pack(">III", 0, 0x1234, 1)),
+                        ("wrong-sector-size", magic + struct.pack(">IIII", 0, 0x1234, 0, 1024)),
+                        ("wrong-page-size", (magic + struct.pack(">IIIII", 0, 0x1234, 0, sector_size, 8192))[:27]),
+                    )
+                    for bad_label, bad_prefix in bad_second_prefixes:
+                        bdb = ws / f"bad-zinit-{bad_label}.db"
+                        bj = bdb.with_name(bdb.name + "-journal")
+                        bdb.write_bytes(b"")
+                        payload = sector1 + bad_prefix
+                        bj.write_bytes(payload)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.reconcile_databases(ws, [bdb], check_only=False)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bj.read_bytes(), payload)
+
+                    # Pre-sync zero-magic init_db_size=0 journal (> 1 sector) beside a populated DB
+                    # must fail closed untouched.
+                    presync_hdr1 = (b"\x00" * 8) + struct.pack(">IIIII", 0, 0x11223344, 0, sector_size, page_size)
+                    presync_sector1 = presync_hdr1 + (b"\x00" * (sector_size - len(presync_hdr1)))
+                    pdb = ws / "bad-presync-zinit-populated.db"
+                    pj = pdb.with_name(pdb.name + "-journal")
+                    pdb.write_bytes(del_db_bytes)
+                    bad_pop_payload = presync_sector1 + hdr2_presync[:12]
+                    pj.write_bytes(bad_pop_payload)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.ensure_store_delete_for_nfs(pdb)
+                    assert_ambiguous_guidance(ctx.exception)
+                    self.assertEqual(pj.read_bytes(), bad_pop_payload)
 
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3840,7 +4161,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 real_unlink = compat_mod._unlink_stale_shm_under_exclusive_lock
                 real_connect_live = compat_mod._connect_live_sqlite
 
-                def spy_unlink(display_root, path, conn):
+                def spy_unlink(display_root, path, conn, *args, **kwargs):
                     # During live cleanup under BEGIN EXCLUSIVE, the connection must be tracked in
                     # sqlite_safe_read so concurrent raw header probes skip open()/close() and
                     # cannot cancel our POSIX exclusive lock on Linux.
@@ -3853,7 +4174,7 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                             observed["cleanup_offline_blocked"] = False
                     except safe_read.LiveConnectionError:
                         observed["cleanup_offline_blocked"] = True
-                    return real_unlink(display_root, path, conn)
+                    return real_unlink(display_root, path, conn, *args, **kwargs)
 
                 def spy_connect_live(target, *, tracking_path, **kwargs):
                     conn = real_connect_live(target, tracking_path=tracking_path, **kwargs)
