@@ -15,8 +15,10 @@ import (
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxbinding"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxcoordination"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
+	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
@@ -441,27 +443,58 @@ func (r platformInterceptReader) Get(ctx context.Context, key client.ObjectKey, 
 	return r.Reader.Get(ctx, key, object, options...)
 }
 
+type phaseDriftPlatformSource struct {
+	inner         *sandboxplatform.KubernetesSource
+	mutate        func(context.Context) error
+	snapshotCalls int
+	targetCalls   int
+	mutatedPhase  string
+	mutatedMethod string
+}
+
+func (s *phaseDriftPlatformSource) Snapshot(ctx context.Context) (sandboxplatform.Snapshot, error) {
+	s.snapshotCalls++
+	if s.snapshotCalls == 2 && s.mutatedPhase == "" {
+		s.mutatedPhase = "recheck"
+		s.mutatedMethod = "Snapshot"
+		if err := s.mutate(ctx); err != nil {
+			return sandboxplatform.Snapshot{}, err
+		}
+	}
+	return s.inner.Snapshot(ctx)
+}
+
+func (s *phaseDriftPlatformSource) SandboxTarget(ctx context.Context, spec api.SandboxSpec) (sandboxplatform.SandboxTarget, error) {
+	s.targetCalls++
+	if s.targetCalls == 2 && s.mutatedPhase == "" {
+		s.mutatedPhase = "recheck"
+		s.mutatedMethod = "SandboxTarget"
+		if err := s.mutate(ctx); err != nil {
+			return sandboxplatform.SandboxTarget{}, err
+		}
+	}
+	return s.inner.SandboxTarget(ctx, spec)
+}
+
 func TestPlatformAdmissionRechecksBeforeAuthorizing(t *testing.T) {
 	f, cm := newPlatformFixture(t)
-	reads := 0
-	reader := platformInterceptReader{Reader: f.client, before: func(_ context.Context, object client.Object) error {
-		if _, ok := object.(*corev1.ConfigMap); !ok {
-			return nil
-		}
-		reads++
-		if reads == 3 {
+	drift := &phaseDriftPlatformSource{
+		inner: f.handler.platformSource.(*sandboxplatform.KubernetesSource),
+		mutate: func(ctx context.Context) error {
 			cm.Annotations = map[string]string{"example.com/revision": "changed"}
-			return f.client.Update(context.Background(), cm)
-		}
-		return nil
-	}}
-	var err error
-	f.handler, err = NewHandler(reader, platformFixtureConfig())
-	if err != nil {
-		t.Fatal(err)
+			return f.client.Update(ctx, cm)
+		},
 	}
+	f.handler.platformSource = drift
 	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, f.team, nil, "administrator")), false, "dependencies")
+	if drift.snapshotCalls != 2 || drift.targetCalls != 0 || drift.mutatedPhase != "recheck" || drift.mutatedMethod != "Snapshot" {
+		t.Fatalf("unexpected Snapshot drift phase: calls=(snapshot:%d target:%d) mutated=(%s,%s)",
+			drift.snapshotCalls, drift.targetCalls, drift.mutatedPhase, drift.mutatedMethod)
+	}
 	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, f.team, nil, "administrator")), true, "")
+	if drift.snapshotCalls != 4 {
+		t.Fatalf("expected second Validate to run capture+recheck (4 total Snapshot calls), got %d", drift.snapshotCalls)
+	}
 }
 
 func TestPlatformAdmissionOutageDoesNotBlockIndependentRequests(t *testing.T) {
@@ -709,7 +742,8 @@ func TestPlatformAdmissionConcurrentRequestsDoNotShareSnapshots(t *testing.T) {
 	}
 }
 
-func TestPlatformAdmissionNamedPools(t *testing.T) {
+func newMixedPoolPlatformFixture(t *testing.T, kataAllowed []string) (fixture, *corev1.ConfigMap, sandboxplatform.Configuration) {
+	t.Helper()
 	f, cm := newPlatformFixture(t)
 	f.handler.config.NativeExecution = true
 	skillsOff := false
@@ -718,6 +752,9 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc.Version = "v2"
+	kataReg := doc.Registrations[api.SandboxKata]
+	kataReg.AllowedHomeStorageClasses = kataAllowed
+	doc.Registrations[api.SandboxKata] = kataReg
 	doc.RuntimeClasses["flex-site-a"] = sandboxplatform.RuntimePrerequisite{UID: "rc-flex-a", Handler: "runc"}
 	doc.StorageClasses["nfs-site-a"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-a", Provisioner: "nfs.csi.k8s.io"}
 	doc.StorageClasses["nfs-site-b"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-b", Provisioner: "nfs.csi.k8s.io"}
@@ -759,6 +796,13 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return f, cm, doc
+}
+
+func TestPlatformAdmissionNamedPools(t *testing.T) {
+	f, cm, doc := newMixedPoolPlatformFixture(t, nil)
+	flexPlatform := doc.Pools["flex-site-a"].Platform
+	flexCaps := doc.Pools["flex-site-a"].Registration.Capabilities
 	f.policy.Spec.Skills.Allowed = []string{"pdf-tools"}
 	if err := f.client.Update(context.Background(), f.policy); err != nil {
 		t.Fatal(err)
@@ -876,7 +920,7 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 		AllowedHomeStorageClasses: []string{"nfs-site-a"},
 		AllowedTeams:              []string{"flex-team-a", "flex-switch-team"},
 	}
-	raw, err = json.Marshal(doc)
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,120 +1006,52 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 
 func TestPlatformAdmissionUnreferencedSandboxIgnoresUnrelatedBrokenPins(t *testing.T) {
 	ctx := context.Background()
+	breakDeleted := func(t *testing.T, cl client.Client) {
+		t.Helper()
+		if err := cl.Delete(ctx, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	breakRecreated := func(t *testing.T, cl client.Client) {
+		t.Helper()
+		sc := &storagev1.StorageClass{}
+		if err := cl.Get(ctx, client.ObjectKey{Name: "nfs-site-b"}, sc); err != nil {
+			t.Fatal(err)
+		}
+		sc.UID = "sc-nfs-b-recreated"
+		if err := cl.Update(ctx, sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Default registration cases (with and without allowedHomeStorageClasses).
 	for _, scenario := range []struct {
 		name        string
 		kataAllowed []string
 		breakPin    func(t *testing.T, cl client.Client)
 	}{
-		{
-			name:        "unpooled without allowlist and deleted unrelated StorageClass",
-			kataAllowed: nil,
-			breakPin: func(t *testing.T, cl client.Client) {
-				t.Helper()
-				if err := cl.Delete(ctx, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b"}}); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
-		{
-			name:        "unpooled with allowlist and recreated unrelated StorageClass",
-			kataAllowed: []string{"test-home"},
-			breakPin: func(t *testing.T, cl client.Client) {
-				t.Helper()
-				sc := &storagev1.StorageClass{}
-				if err := cl.Get(ctx, client.ObjectKey{Name: "nfs-site-b"}, sc); err != nil {
-					t.Fatal(err)
-				}
-				sc.UID = "sc-nfs-b-recreated"
-				if err := cl.Update(ctx, sc); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
+		{name: "default without allowlist and deleted unrelated StorageClass", kataAllowed: nil, breakPin: breakDeleted},
+		{name: "default with allowlist and recreated unrelated StorageClass", kataAllowed: []string{"test-home"}, breakPin: breakRecreated},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			f, cm := newPlatformFixture(t)
-			f.handler.config.NativeExecution = true
-			skillsOff := false
-			var doc sandboxplatform.Configuration
-			if err := json.Unmarshal([]byte(cm.Data[sandboxplatform.ConfigurationKey]), &doc); err != nil {
-				t.Fatal(err)
-			}
-			doc.Version = "v2"
-			kataReg := doc.Registrations[api.SandboxKata]
-			kataReg.AllowedHomeStorageClasses = scenario.kataAllowed
-			doc.Registrations[api.SandboxKata] = kataReg
-			doc.RuntimeClasses["flex-site-a"] = sandboxplatform.RuntimePrerequisite{UID: "rc-flex-a", Handler: "runc"}
-			doc.StorageClasses["nfs-site-a"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-a", Provisioner: "nfs.csi.k8s.io"}
-			doc.StorageClasses["nfs-site-b"] = sandboxplatform.StoragePrerequisite{UID: "sc-nfs-b", Provisioner: "nfs.csi.k8s.io"}
-			flexPlatform := doc.Platforms[api.SandboxKata]
-			flexPlatform.Adapter = sandboxpolicy.AdapterRegistration{Name: sandboxpolicy.Cilium, Revision: "1.20.5", Available: true}
-			flexCaps := sandbox.Capabilities{
-				Profile: sandbox.ProfileNativeSingleStart, RuntimeClassName: "flex-site-a", Revision: "flex-rev",
-				HostResourceLimits: true, PerContainerResourceLimits: true, RequirePerContainerResourceLimits: true,
-				ReadOnlyRootFilesystem: true,
-				HomeAccessModes:        []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
-				IPFamilies:             []corev1.IPFamily{corev1.IPv4Protocol},
-				Protocols:              []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
-				GuestExternalNetwork:   true, DenyPrecedence: true, NodeTraffic: true, DNSIPRestrictions: true,
-				AuthenticatedIngress: true, DisabledIngress: true, SkillsStorage: &skillsOff,
-			}
-			doc.Pools = map[string]sandboxplatform.PoolConfiguration{
-				"flex-site-a": {
-					Type:                      api.SandboxContainer,
-					Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps},
-					Platform:                  flexPlatform,
-					AllowedHomeStorageClasses: []string{"nfs-site-a"},
-				},
-			}
-			raw, err := json.Marshal(doc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
-			if err := f.client.Update(ctx, cm); err != nil {
-				t.Fatal(err)
-			}
-			for _, obj := range []client.Object{
-				&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-flex-a"}, Handler: "runc"},
-				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-nfs-a"}, Provisioner: "nfs.csi.k8s.io"},
-				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b", UID: "sc-nfs-b"}, Provisioner: "nfs.csi.k8s.io"},
-			} {
-				if err := f.client.Create(ctx, obj); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			// Break the unrelated StorageClass pin nfs-site-b.
+			f, _, _ := newMixedPoolPlatformFixture(t, scenario.kataAllowed)
 			scenario.breakPin(t, f.client)
 
-			// 1. Unreferenced, unpooled Sandbox using healthy test-home is allowed.
 			healthyKata := f.box.DeepCopy()
 			healthyKata.Name, healthyKata.UID, healthyKata.ResourceVersion = "unreferenced-kata-healthy", "unreferenced-kata-uid", ""
 			healthyKata.Spec.Storage.Home.StorageClassName = "test-home"
 			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, healthyKata, nil, "administrator")), true, "")
 
-			// 2. Unreferenced, pooled Sandbox using healthy nfs-site-a is also allowed.
-			healthyFlex := f.box.DeepCopy()
-			healthyFlex.Name, healthyFlex.UID, healthyFlex.ResourceVersion = "unreferenced-flex-healthy", "unreferenced-flex-uid", ""
-			healthyFlex.Spec.Type = api.SandboxContainer
-			healthyFlex.Spec.Pool = "flex-site-a"
-			healthyFlex.Spec.Storage.Home.StorageClassName = "nfs-site-a"
-			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, healthyFlex, nil, "administrator")), true, "")
-
-			// 3. Disallowed StorageClass is still denied even while nfs-site-b is broken.
 			if len(scenario.kataAllowed) > 0 {
 				disallowedKata := healthyKata.DeepCopy()
 				disallowedKata.Name = "unreferenced-kata-disallowed"
 				disallowedKata.Spec.Storage.Home.StorageClassName = "nfs-site-a"
 				requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, disallowedKata, nil, "administrator")), false, `not allowed for runtime "kata"`)
 			} else {
-				// Without an allowlist, selecting the broken pin itself or an unapproved class is still rejected.
 				brokenChoice := healthyKata.DeepCopy()
 				brokenChoice.Name = "unreferenced-kata-broken-sc"
 				brokenChoice.Spec.Storage.Home.StorageClassName = "nfs-site-b"
-				resp := f.handler.Validate(ctx, requestFor(t, admissionv1.Create, brokenChoice, nil, "administrator"))
-				requireResponse(t, resp, false, "dependencies are unavailable")
+				requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, brokenChoice, nil, "administrator")), false, "dependencies are unavailable")
 
 				unapprovedChoice := healthyKata.DeepCopy()
 				unapprovedChoice.Name = "unreferenced-kata-unapproved-sc"
@@ -1083,45 +1059,189 @@ func TestPlatformAdmissionUnreferencedSandboxIgnoresUnrelatedBrokenPins(t *testi
 				requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, unapprovedChoice, nil, "administrator")), false, "is not approved")
 			}
 
-			// 4. Full snapshot checks remain enforced for referenced Sandboxes, Teams, and Agent execution.
-			resp := f.handler.Validate(ctx, requestFor(t, admissionv1.Update, f.box.DeepCopy(), f.box, "administrator"))
-			requireResponse(t, resp, false, "dependencies are unavailable")
-			resp = f.handler.Validate(ctx, requestFor(t, admissionv1.Create, f.team.DeepCopy(), nil, "administrator"))
-			requireResponse(t, resp, false, "dependencies are unavailable")
+			// Full snapshot checks remain enforced for referenced Sandboxes, Teams, and Agent execution.
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, f.box.DeepCopy(), f.box, "administrator")), false, "dependencies are unavailable")
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, f.team.DeepCopy(), nil, "administrator")), false, "dependencies are unavailable")
 			f.agent.Spec.Team, f.agent.Spec.SandboxRef = "", ""
-			resp = f.handler.DefaultAgent(ctx, requestFor(t, admissionv1.Create, f.agent, nil, "member"))
-			requireResponse(t, resp, false, "dependencies are unavailable")
+			requireResponse(t, f.handler.DefaultAgent(ctx, requestFor(t, admissionv1.Create, f.agent, nil, "member")), false, "dependencies are unavailable")
 
-			// 5. Shared handler never retains request-local target state.
 			if f.handler.sandboxTarget != nil || f.handler.sandboxTargetSpec != nil || f.handler.platformSnapshot != nil {
 				t.Fatal("request-local platform target state escaped to shared handler")
 			}
 		})
 	}
 
-	// Concurrent platform configuration drift during an unreferenced Sandbox write is caught by end-of-request recheck.
+	// Distinct named-pool case under a broken unrelated pin.
+	t.Run("named pool ignores broken unrelated StorageClass pin", func(t *testing.T) {
+		f, _, _ := newMixedPoolPlatformFixture(t, []string{"test-home"})
+		breakDeleted(t, f.client)
+
+		healthyFlex := f.box.DeepCopy()
+		healthyFlex.Name, healthyFlex.UID, healthyFlex.ResourceVersion = "unreferenced-flex-healthy", "unreferenced-flex-uid", ""
+		healthyFlex.Spec.Type = api.SandboxContainer
+		healthyFlex.Spec.Pool = "flex-site-a"
+		healthyFlex.Spec.Storage.Home.StorageClassName = "nfs-site-a"
+		requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, healthyFlex, nil, "administrator")), true, "")
+
+		disallowedFlex := healthyFlex.DeepCopy()
+		disallowedFlex.Name = "unreferenced-flex-disallowed"
+		disallowedFlex.Spec.Storage.Home.StorageClassName = "nfs-site-b"
+		requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, disallowedFlex, nil, "administrator")), false, "not allowed for pool")
+	})
+
+	// End-of-request recheck catches concurrent ConfigMap drift strictly in the recheck phase.
 	t.Run("rechecks selected target before authorizing", func(t *testing.T) {
 		f, cm := newPlatformFixture(t)
-		reads := 0
-		reader := platformInterceptReader{Reader: f.client, before: func(_ context.Context, object client.Object) error {
-			if _, ok := object.(*corev1.ConfigMap); !ok {
-				return nil
-			}
-			reads++
-			if reads == 3 {
+		drift := &phaseDriftPlatformSource{
+			inner: f.handler.platformSource.(*sandboxplatform.KubernetesSource),
+			mutate: func(ctx context.Context) error {
 				cm.Annotations = map[string]string{"example.com/revision": "changed"}
 				return f.client.Update(ctx, cm)
-			}
-			return nil
-		}}
-		var err error
-		f.handler, err = NewHandler(reader, platformFixtureConfig())
-		if err != nil {
-			t.Fatal(err)
+			},
 		}
+		f.handler.platformSource = drift
 		unreferenced := f.box.DeepCopy()
 		unreferenced.Name, unreferenced.UID, unreferenced.ResourceVersion = "unreferenced-drift", "unreferenced-drift-uid", ""
 		requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, unreferenced, nil, "administrator")), false, "dependencies")
+		if drift.targetCalls != 2 || drift.snapshotCalls != 0 || drift.mutatedPhase != "recheck" || drift.mutatedMethod != "SandboxTarget" {
+			t.Fatalf("unexpected SandboxTarget drift phase: calls=(snapshot:%d target:%d) mutated=(%s,%s)",
+				drift.snapshotCalls, drift.targetCalls, drift.mutatedPhase, drift.mutatedMethod)
+		}
 		requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Create, unreferenced, nil, "administrator")), true, "")
+		if drift.targetCalls != 4 {
+			t.Fatalf("expected second Validate to run capture+recheck (4 total SandboxTarget calls), got %d", drift.targetCalls)
+		}
 	})
+}
+
+func TestPlatformAdmissionTerminatingSandboxFinalizerRemovalAllowsRetiredStorage(t *testing.T) {
+	ctx := context.Background()
+	for _, retirement := range []struct {
+		name   string
+		retire func(t *testing.T, f fixture, cm *corev1.ConfigMap, doc sandboxplatform.Configuration)
+	}{
+		{
+			name: "retired StorageClass removed from platform.json",
+			retire: func(t *testing.T, f fixture, cm *corev1.ConfigMap, doc sandboxplatform.Configuration) {
+				t.Helper()
+				delete(doc.StorageClasses, "nfs-site-b")
+				raw, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cm.Data[sandboxplatform.ConfigurationKey] = string(raw)
+				if err := f.client.Update(ctx, cm); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "retired StorageClass deleted from cluster",
+			retire: func(t *testing.T, f fixture, _ *corev1.ConfigMap, _ sandboxplatform.Configuration) {
+				t.Helper()
+				if err := f.client.Delete(ctx, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-b"}}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(retirement.name, func(t *testing.T) {
+			f, cm, doc := newMixedPoolPlatformFixture(t, nil)
+			// Enable configuration coordination alongside the platform source.
+			state, err := sandboxcoordination.NewState("operator-test", "coordination")
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.UID = "coordination-uid"
+			if err := f.client.Create(ctx, state); err != nil {
+				t.Fatal(err)
+			}
+			cfg := platformFixtureConfig()
+			cfg.NativeExecution = true
+			cfg.CoordinationConfigMapName = state.Name
+			cfg.CoordinationConfigMapUID = string(state.UID)
+			handler, err := NewHandler(f.client, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.handler = handler
+			store := sandboxcoordination.Store{
+				Client: f.client, APIReader: f.client, Namespace: state.Namespace,
+				Identity: w.ObjectIdentity{Name: state.Name, UID: state.UID},
+			}
+
+			terminating := f.box.DeepCopy()
+			terminating.Name = "terminating-retired-sc"
+			terminating.UID = "terminating-retired-uid"
+			terminating.ResourceVersion = ""
+			terminating.Finalizers = []string{"example.com/custom-cleanup"}
+			terminating.Spec.Storage.Home.StorageClassName = "nfs-site-b"
+			if err := f.client.Create(ctx, terminating); err != nil {
+				t.Fatal(err)
+			}
+			// Acquire the deletion reservation before Delete (matching sandbox-config-change).
+			ticket, err := store.AcquireConfigurationDeletion(ctx, terminating)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ticket, err = store.BeginChange(ctx, ticket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.client.Delete(ctx, terminating); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.client.Get(ctx, client.ObjectKeyFromObject(terminating), terminating); err != nil {
+				t.Fatal(err)
+			}
+			if terminating.DeletionTimestamp.IsZero() {
+				t.Fatal("expected Sandbox with finalizer to remain terminating after Delete")
+			}
+
+			// Retire nfs-site-b after the Sandbox is already terminating.
+			retirement.retire(t, f, cm, doc)
+
+			cleaned := terminating.DeepCopy()
+			cleaned.Finalizers = nil
+
+			// 1. An outstanding coordination reservation on the terminating Sandbox still blocks finalizer removal.
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, cleaned, terminating, "administrator")), false, "CoordinationRequired")
+			if err := store.ReleaseChange(ctx, ticket); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Non-admin finalizer removal is still denied.
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, cleaned, terminating, "member")), false, "administrator")
+
+			// 3. Administrator removing ONLY the non-GC finalizer succeeds through AuthorizeConfigurationFinalization.
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, cleaned, terminating, "administrator")), true, "")
+
+			// 4. Adding a finalizer or mutating labels/spec on the terminating Sandbox still runs target validation and fails.
+			addedFinalizer := terminating.DeepCopy()
+			addedFinalizer.Finalizers = append(addedFinalizer.Finalizers, "example.com/extra")
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, addedFinalizer, terminating, "administrator")), false, "")
+
+			mutatedSpec := cleaned.DeepCopy()
+			mutatedSpec.Spec.Storage.Home.StorageClassName = "test-home"
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, mutatedSpec, terminating, "administrator")), false, "CoordinationRequired")
+
+			mutatedLabel := cleaned.DeepCopy()
+			mutatedLabel.Labels = map[string]string{"example.com/note": "changed"}
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, mutatedLabel, terminating, "administrator")), false, "")
+
+			// 5. Referencing Teams are still checked during finalizer removal (never bypassed).
+			refTeam := &api.Team{
+				ObjectMeta: metav1.ObjectMeta{Name: "ref-terminating-team", UID: "ref-terminating-team-uid"},
+				Spec: api.TeamSpec{
+					AgentPolicyRef:    f.policy.Name,
+					SandboxRefs:       []string{terminating.Name},
+					DefaultSandboxRef: terminating.Name,
+				},
+			}
+			if err := f.client.Create(ctx, refTeam); err != nil {
+				t.Fatal(err)
+			}
+			requireResponse(t, f.handler.Validate(ctx, requestFor(t, admissionv1.Update, cleaned, terminating, "administrator")), false, "")
+		})
+	}
 }
