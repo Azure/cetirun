@@ -2261,11 +2261,15 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     self.assertEqual(self.helper.reconcile_databases(ws, [big_target], check_only=False), [])
 
                     # Zero-tail page overwritten mid-page by a cross-page retry must also succeed.
+                    # Creating an empty table deterministically allocates a B-tree leaf page whose
+                    # bytes [8:4096] are strictly 0x00 across all SQLite versions and secure_delete modes.
                     zt_db = root / "zero-tail-reused.db"
                     cz = sqlite3.connect(str(zt_db), isolation_level=None)
                     try:
                         cz.execute("PRAGMA journal_mode=DELETE")
+                        cz.execute("PRAGMA secure_delete=ON")
                         cz.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                        cz.execute("CREATE TABLE empty_t (x INT)")
                         for i in range(1, 30):
                             cz.execute("INSERT INTO t VALUES (?, ?)", (i, "e" * 500))
                         cz.execute("DELETE FROM t WHERE id > 2")
