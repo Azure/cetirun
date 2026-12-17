@@ -955,7 +955,6 @@ func TestSandboxPoolCRDAndAdmissionAPIServer(t *testing.T) {
 			},
 			Platform:                  flexPlatform,
 			AllowedHomeStorageClasses: []string{scFlexA.Name},
-			AllowedTeams:              []string{"flex-team-a"},
 		},
 	}
 	raw, err := json.Marshal(doc)
@@ -1026,12 +1025,12 @@ func TestSandboxPoolCRDAndAdmissionAPIServer(t *testing.T) {
 		t.Fatalf("valid Flex Sandbox rejected: %v", err)
 	}
 
-	disallowedTeam := &api.Team{
+	otherTeam := &api.Team{
 		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-other"},
 		Spec:       api.TeamSpec{AgentPolicyRef: policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
 	}
-	if err := cl.Create(ctx, disallowedTeam); err == nil || !strings.Contains(err.Error(), "not permitted") {
-		t.Fatalf("expected allowedTeams rejection, got %v", err)
+	if err := cl.Create(ctx, otherTeam); err != nil {
+		t.Fatalf("valid Flex Team rejected: %v", err)
 	}
 
 	flexTeam := &api.Team{

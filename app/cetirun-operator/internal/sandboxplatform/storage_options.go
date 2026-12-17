@@ -36,7 +36,6 @@ type PoolStorageOption struct {
 	AllowedHomeStorageClasses []string
 	HomeAccessModes           []corev1.PersistentVolumeAccessMode
 	SkillsStorage             bool
-	AllowedTeams              []string
 }
 
 // StorageOptions is the current approved HOME storage inventory and the HOME
@@ -182,7 +181,6 @@ func poolStorageOptionsFromConfiguration(document Configuration, current map[str
 			AllowedHomeStorageClasses: allowed,
 			HomeAccessModes:           modes,
 			SkillsStorage:             entry.Registration.Capabilities.SkillsStorageSupported(),
-			AllowedTeams:              slices.Clone(entry.AllowedTeams),
 		})
 	}
 	return pools

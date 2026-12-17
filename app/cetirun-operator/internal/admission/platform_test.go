@@ -776,7 +776,6 @@ func newMixedPoolPlatformFixture(t *testing.T, kataAllowed []string) (fixture, *
 			Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps},
 			Platform:                  flexPlatform,
 			AllowedHomeStorageClasses: []string{"nfs-site-a"},
-			AllowedTeams:              []string{"flex-team-a"},
 		},
 	}
 	raw, err := json.Marshal(doc)
@@ -856,12 +855,12 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Team admission enforces allowedTeams and Team-level skillsStorage: false on create and post-Agent update.
-	wrongTeam := &api.Team{
+	// Team admission allows any Team to select a pool Sandbox and enforces Team-level skillsStorage: false on create and post-Agent update.
+	otherTeam := &api.Team{
 		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-b", UID: "flex-team-b-uid"},
 		Spec:       api.TeamSpec{AgentPolicyRef: f.policy.Name, SandboxRefs: []string{flexBox.Name}, DefaultSandboxRef: flexBox.Name},
 	}
-	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, wrongTeam, nil, "administrator")), false, "not permitted")
+	requireResponse(t, f.handler.Validate(context.Background(), requestFor(t, admissionv1.Create, otherTeam, nil, "administrator")), true, "")
 
 	flexTeam := &api.Team{
 		ObjectMeta: metav1.ObjectMeta{Name: "flex-team-a", UID: "flex-team-a-uid"},
@@ -911,14 +910,12 @@ func TestPlatformAdmissionNamedPools(t *testing.T) {
 		Registration:              sandbox.Registration{Available: true, Capabilities: skillsCaps},
 		Platform:                  flexPlatform,
 		AllowedHomeStorageClasses: []string{"nfs-site-a"},
-		AllowedTeams:              []string{"flex-team-a", "flex-switch-team"},
 	}
 	doc.Pools["flex-site-a"] = sandboxplatform.PoolConfiguration{
 		Type:                      api.SandboxContainer,
 		Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps},
 		Platform:                  flexPlatform,
 		AllowedHomeStorageClasses: []string{"nfs-site-a"},
-		AllowedTeams:              []string{"flex-team-a", "flex-switch-team"},
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {

@@ -62,13 +62,11 @@ type Registration struct {
 
 // PoolRegistration registers one named Sandbox pool for a single SandboxType.
 // AllowedHomeStorageClasses restricts reachable HOME StorageClasses for this
-// pool. AllowedTeams restricts Team workload placement only; it does not
-// authorize Portal user-to-Team selection.
+// pool.
 type PoolRegistration struct {
 	Type                      cetirunv1alpha1.SandboxType
 	Registration              Registration
 	AllowedHomeStorageClasses []string
-	AllowedTeams              []string
 }
 
 // Registry indexes default per-type registrations and optional named pools.
@@ -83,7 +81,6 @@ type LookupResult struct {
 	Registration              Registration
 	Pool                      string
 	AllowedHomeStorageClasses []string
-	AllowedTeams              []string
 	Found                     bool
 	TypeMismatch              bool
 }
@@ -110,7 +107,6 @@ func (r Registry) Lookup(kind cetirunv1alpha1.SandboxType, pool string) LookupRe
 		Registration:              entry.Registration,
 		Pool:                      pool,
 		AllowedHomeStorageClasses: entry.AllowedHomeStorageClasses,
-		AllowedTeams:              entry.AllowedTeams,
 		Found:                     true,
 	}
 }

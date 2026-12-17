@@ -269,7 +269,6 @@ func TestKubernetesSourceStorageOptionsNamedPools(t *testing.T) {
 				Registration:              sandbox.Registration{Available: true, Capabilities: flexCaps("flex-a")},
 				Platform:                  flexPlatform,
 				AllowedHomeStorageClasses: []string{"nfs-a", "nfs-missing"},
-				AllowedTeams:              []string{"team-a"},
 			},
 			"flex-b": {
 				Type:                      api.SandboxContainer,
@@ -291,8 +290,7 @@ func TestKubernetesSourceStorageOptionsNamedPools(t *testing.T) {
 	}
 	pool := options.Pools[0]
 	if pool.Name != "flex-a" || pool.Type != api.SandboxContainer || pool.SkillsStorage ||
-		!slices.Equal(pool.AllowedHomeStorageClasses, []string{"nfs-a"}) ||
-		!slices.Equal(pool.AllowedTeams, []string{"team-a"}) {
+		!slices.Equal(pool.AllowedHomeStorageClasses, []string{"nfs-a"}) {
 		t.Fatalf("unexpected pool storage option: %+v", pool)
 	}
 }

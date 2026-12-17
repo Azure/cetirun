@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
-"""CetiRun-scoped AKS Flex Node + Cilium verification and registration helper.
+"""CetiRun-scoped AKS Flex Node (Unbounded-Net + Cilium) verification and registration helper.
 
 Provides exactly four read-only or delegated verification subcommands:
-  - probe-environment: Stage 1 read-only cluster, network, MTU, label, kernel, and CSI checks.
+  - probe-environment: Stage 1 read-only cluster, Unbounded-Net, Cilium, MTU,
+    label, kernel, and CSI checks.
   - verify-governance: Stage 2 active governance orchestration delegating probe execution
     and witness receipts to scripts/sandbox-platform-qualify.py and
     scripts/native-network-check.py.
   - registration-draft: Generate a platform.json v2 draft from verified Stage 2 output
     and explicit object pins, always keeping Available=false and qualifiesExecution=false.
-  - status: Read-only version drift, socketLB, WireGuard/MTU, node membership, CIDR drift,
-    and CNI/Service ownership reporting.
+  - status: Read-only Unbounded/Cilium version drift, GatewayPool HA, BPF coexistence,
+    socketLB, node membership, CIDR drift, and CNI/Service ownership reporting.
 
-This helper never installs, upgrades, or uninstalls Cilium or CSI components, never mutates
-default Azure CLI subscriptions or kubeconfig contexts, and never qualifies execution.
+This helper never installs, upgrades, or uninstalls Unbounded-Net, Cilium, or CSI components,
+never mutates default Azure CLI subscriptions or kubeconfig contexts, and never qualifies execution.
 """
 
 import argparse
 import copy
+from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import ipaddress
 import json
@@ -112,8 +115,478 @@ SUPPORTED_NFS_SUBDIR_TOKENS = frozenset({
 })
 UNIQUE_NFS_SUBDIR_TOKENS = frozenset({
     "${pv.metadata.name}",
-    "${pvc.metadata.namespace}",
 })
+
+
+def _nfs_subdir_is_pv_unique(tokens):
+    """Return True iff placeholder tokens uniquely identify each PV (never namespace-only or claim-only)."""
+    tok_set = set(tokens or [])
+    return "${pv.metadata.name}" in tok_set or (
+        "${pvc.metadata.namespace}" in tok_set and "${pvc.metadata.name}" in tok_set
+    )
+
+
+def _validate_nfs_mount_options(mount_opts):
+    """Require NFSv4.1 + hard mount options and reject noresvport / soft for secure AUTH_SYS exports."""
+    if not isinstance(mount_opts, list) or len(mount_opts) == 0:
+        return "nfs-v41-and-hard-mount-options-required"
+    opt_tokens = [
+        tok.strip().lower()
+        for raw in mount_opts
+        if isinstance(raw, str)
+        for tok in raw.split(",")
+        if tok.strip()
+    ]
+    if not opt_tokens:
+        return "nfs-v41-and-hard-mount-options-required"
+    if "noresvport" in opt_tokens:
+        return "nfs-noresvport-conflicts-with-secure-export"
+    if "ro" in opt_tokens:
+        return "nfs-readonly-mount-option-unsupported"
+    if "soft" in opt_tokens or "softerr" in opt_tokens:
+        return "nfs-soft-mount-option-unsupported"
+    if "hard" not in opt_tokens:
+        return "nfs-hard-mount-option-required"
+    has_v41 = False
+    for tok in opt_tokens:
+        if tok.startswith("nfsvers=") or tok.startswith("vers="):
+            ver_val = tok.split("=", 1)[1]
+            if ver_val in ("4.1", "4.2"):
+                has_v41 = True
+            else:
+                return f"nfs-v41-mount-option-required:{tok}"
+    if not has_v41:
+        return "nfs-v41-mount-option-required"
+    return ""
+
+
+NFS_PROVISIONER_SECRET_PARAM_KEYS = frozenset({
+    "csi.storage.k8s.io/provisioner-secret-name",
+    "csi.storage.k8s.io/provisioner-secret-namespace",
+    "provisioner-secret-name",
+    "provisioner-secret-namespace",
+    "secretname",
+    "secretnamespace",
+})
+
+NFS_CSI_SECRET_OVERRIDE_PARAM_KEYS = frozenset({
+    "csi.storage.k8s.io/node-publish-secret-name",
+    "csi.storage.k8s.io/node-publish-secret-namespace",
+    "csi.storage.k8s.io/node-stage-secret-name",
+    "csi.storage.k8s.io/node-stage-secret-namespace",
+    "csi.storage.k8s.io/controller-publish-secret-name",
+    "csi.storage.k8s.io/controller-publish-secret-namespace",
+    "csi.storage.k8s.io/controller-expand-secret-name",
+    "csi.storage.k8s.io/controller-expand-secret-namespace",
+})
+
+# Exact case-insensitive parameter keys accepted by csi-driver-nfs v4.11.0 CreateVolume
+# (pkg/nfs/controllerserver.go; external-provisioner strips csi.storage.k8s.io/* before CreateVolume).
+SUPPORTED_NFS_CREATEVOLUME_PARAM_KEYS = frozenset({
+    "server",
+    "share",
+    "subdir",
+    "ondelete",
+    "mountpermissions",
+})
+
+
+def _validate_nfs_delete_options_override(params):
+    """Validate csi-driver-nfs StorageClass parameters forwarded to CreateVolume and reject secret overrides."""
+    if not isinstance(params, dict):
+        return "nfs-invalid-storageclass-parameters"
+    seen_lower = set()
+    for raw_k, raw_v in params.items():
+        if not isinstance(raw_k, str) or not raw_k.strip() or raw_k != raw_k.strip():
+            return f"nfs-unsupported-storageclass-parameter:{raw_k}"
+        k_low = raw_k.lower()
+        if k_low in seen_lower:
+            return f"storageclass-duplicate-case-insensitive-param:{k_low}"
+        seen_lower.add(k_low)
+        if k_low in NFS_PROVISIONER_SECRET_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
+            return f"nfs-provisioner-secret-delete-options-unverified:{k_low}"
+        if k_low in NFS_CSI_SECRET_OVERRIDE_PARAM_KEYS and raw_v is not None and str(raw_v).strip() != "":
+            return f"nfs-csi-secret-override-unverified:{k_low}"
+        if k_low == "csi.storage.k8s.io/fstype":
+            if not isinstance(raw_v, str) or raw_v != raw_v.strip() or raw_v.lower() not in ("", "nfs", "nfs4"):
+                return f"nfs-invalid-csi-fstype:{raw_v}"
+            continue
+        if k_low not in SUPPORTED_NFS_CREATEVOLUME_PARAM_KEYS:
+            return f"nfs-unsupported-storageclass-parameter:{k_low}"
+        if raw_v is None:
+            if k_low in ("server", "share"):
+                continue
+            return f"nfs-invalid-storageclass-parameter-value:{k_low}"
+        if not isinstance(raw_v, str):
+            return f"nfs-invalid-storageclass-parameter-value:{k_low}"
+        if k_low in ("server", "ondelete") and raw_v != "" and raw_v != raw_v.strip():
+            return f"nfs-parameter-whitespace-invalid:{k_low}"
+        if k_low == "mountpermissions" and raw_v != "":
+            if re.fullmatch(r"[0-7]+", raw_v) is None or int(raw_v, 8) > 0o7777:
+                return f"nfs-invalid-mountpermissions-octal-required:{raw_v}"
+    return ""
+
+
+# Unbounded-Net gatewayNodeHeartbeatInterval is 10s and staleAfter is 4 * 10s = 40s
+# (cmd/net/unbounded-net-node/main.go & site_watch_reconcile.go).
+GATEWAY_NODE_ROUTE_STALE_SECONDS = 40
+
+
+def _parse_rfc3339_utc(raw_ts):
+    """Parse a non-zero RFC3339 / ISO-8601 timestamp into a timezone-aware UTC datetime, or None."""
+    if not isinstance(raw_ts, str):
+        return None
+    s = raw_ts.strip()
+    if not s or s.startswith("0001-01-01"):
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.year <= 1:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_gateway_status_advertisement_record(status_obj, *, meta_obj=None):
+    """Extract structured route advertisement record from GatewayPoolNode.status or GatewayPool.status.nodes[].
+
+    In Unbounded v0.27.0 and v0.30.0, GatewayPoolNode.status publishes:
+      - lastUpdated: RFC3339 heartbeat timestamp (stale after 40s)
+      - routes: map[string]GatewayNodeRoute keyed by CIDR prefix, containing RoutedCidr, NodeCidr, and PodCidr entries
+    Returns None when no advertisement fields exist on status_obj (configuration-only companion).
+    """
+    if not isinstance(status_obj, dict):
+        return None
+    map_or_list_keys = ("routes", "advertisedRoutes", "advertisedCidrs", "advertisedCIDRs", "routedCidrs", "routedCIDRs")
+    has_route_key = any(k in status_obj for k in map_or_list_keys)
+    has_heartbeat = "lastUpdated" in status_obj and status_obj.get("lastUpdated") is not None
+    if not has_route_key and not has_heartbeat:
+        return None
+
+    gen_stale = False
+    if isinstance(meta_obj, dict) and type(meta_obj.get("generation")) is int and type(status_obj.get("observedGeneration")) is int:
+        if status_obj["observedGeneration"] < meta_obj["generation"]:
+            gen_stale = True
+
+    malformed = False
+    routes_out = []
+    requires_heartbeat = ("routes" in status_obj or "advertisedRoutes" in status_obj or has_heartbeat)
+
+    for ak in map_or_list_keys:
+        if ak not in status_obj:
+            continue
+        raw_val = status_obj.get(ak)
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, dict):
+            # Canonical Unbounded GatewayPoolNode.status.routes map keyed by CIDR
+            for cidr_k, route_v in raw_val.items():
+                if route_v is None:
+                    # MergePatch deletion tombstone
+                    continue
+                if not isinstance(cidr_k, str) or not cidr_k.strip() or not isinstance(route_v, dict):
+                    malformed = True
+                    continue
+                r_type = str(route_v.get("type") or "").strip()
+                if r_type and r_type.lower() != "routedcidr":
+                    # Ignore NodeCidr and PodCidr entries; only RoutedCidr advertises GatewayPool.spec.routedCidrs
+                    continue
+                flags_ok = (
+                    route_v.get("usable") is not False
+                    and route_v.get("ready") is not False
+                    and route_v.get("active") is not False
+                    and route_v.get("healthy") is not False
+                    and route_v.get("stale") is not True
+                )
+                has_paths_key = "paths" in route_v and route_v.get("paths") is not None
+                clean_paths = None
+                if has_paths_key:
+                    raw_paths = route_v.get("paths")
+                    if not isinstance(raw_paths, list):
+                        malformed = True
+                        continue
+                    clean_paths = []
+                    for p_seq in raw_paths:
+                        if not isinstance(p_seq, list):
+                            malformed = True
+                            break
+                        hops = []
+                        bad_hop = False
+                        for hop in p_seq:
+                            if not isinstance(hop, dict):
+                                bad_hop = True
+                                break
+                            hops.append({
+                                "type": str(hop.get("type") or "").strip(),
+                                "name": str(hop.get("name") or "").strip(),
+                            })
+                        if bad_hop:
+                            malformed = True
+                            break
+                        clean_paths.append(hops)
+                routes_out.append({
+                    "cidr": cidr_k.strip(),
+                    "usableFlagsOk": flags_ok,
+                    **({"paths": clean_paths} if clean_paths is not None else {}),
+                })
+        elif isinstance(raw_val, list):
+            for item in raw_val:
+                if isinstance(item, str) and item.strip():
+                    routes_out.append({"cidr": item.strip(), "usableFlagsOk": True})
+                elif isinstance(item, dict):
+                    r_type = str(item.get("type") or "").strip()
+                    if r_type and r_type.lower() != "routedcidr":
+                        continue
+                    c_val = item.get("cidr") or item.get("prefix") or item.get("destination") or ""
+                    if not isinstance(c_val, str) or not c_val.strip():
+                        malformed = True
+                        continue
+                    flags_ok = (
+                        item.get("usable") is not False
+                        and item.get("ready") is not False
+                        and item.get("active") is not False
+                        and item.get("advertised") is not False
+                        and item.get("healthy") is not False
+                        and item.get("stale") is not True
+                    )
+                    routes_out.append({"cidr": c_val.strip(), "usableFlagsOk": flags_ok})
+                else:
+                    malformed = True
+        else:
+            malformed = True
+
+    return {
+        "lastUpdated": status_obj.get("lastUpdated") if isinstance(status_obj.get("lastUpdated"), str) else None,
+        "requiresHeartbeat": requires_heartbeat,
+        "generationStale": gen_stale,
+        "malformed": malformed,
+        "routes": routes_out,
+    }
+
+
+def _route_usable_for_controller(route_rec, *, controller_sites=(), controller_ext_gws=(), required_hop_pool=None):
+    """Check route usability matching Unbounded FilterGatewayAdvertisedRoutes loop/path rules."""
+    if not isinstance(route_rec, dict) or route_rec.get("usableFlagsOk") is not True:
+        return False
+    if "paths" not in route_rec:
+        return True
+    paths = route_rec.get("paths")
+    if not isinstance(paths, list) or len(paths) == 0:
+        return False
+    ctrl_site_set = {str(s) for s in (controller_sites or ()) if s}
+    ctrl_ext_set = {str(g) for g in (controller_ext_gws or ()) if g}
+    for path in paths:
+        if not isinstance(path, list) or len(path) == 0:
+            continue
+        if any(not h.get("type") or not h.get("name") for h in path if isinstance(h, dict)):
+            continue
+        # Reject paths that loop through the controller's own Site
+        if ctrl_site_set and any(h.get("type") == "Site" and h.get("name") in ctrl_site_set for h in path):
+            continue
+        # Reject paths where a controller External GatewayPool appears as an intermediate hop
+        if ctrl_ext_set and any(h.get("type") == "GatewayPool" and h.get("name") in ctrl_ext_set for h in path[:-1]):
+            continue
+        if required_hop_pool and not any(
+            h.get("type") == "GatewayPool" and h.get("name") == required_hop_pool for h in path
+        ):
+            continue
+        # Reject self-cycles within the hop sequence
+        hop_pairs = [(h.get("type"), h.get("name")) for h in path]
+        if len(hop_pairs) != len(set(hop_pairs)):
+            continue
+        return True
+    return False
+
+
+def _evaluate_pool_member_advertisements(
+    gp_name,
+    gp,
+    serving_ready,
+    ref_now,
+    *,
+    controller_sites=(),
+    controller_ext_gws=(),
+    required_hop_pool=None,
+    stale_reason_prefix="internal-gateway-route-advertisement-stale",
+):
+    """Evaluate member route advertisement freshness and usability for a GatewayPool."""
+    adv_map = gp.get("advertisedRoutedCidrsByNode") if isinstance(gp.get("advertisedRoutedCidrsByNode"), dict) else {}
+    adv_observed = bool(adv_map) and any(m_nm in adv_map for m_nm in serving_ready)
+    if not adv_observed:
+        return False, [], []
+    pool_issues = []
+    active_nets = []
+    fresh_members = []
+    stale_members = []
+    for m_nm in serving_ready:
+        if m_nm not in adv_map:
+            continue
+        m_rec = adv_map.get(m_nm)
+        if isinstance(m_rec, list):
+            if any(not isinstance(c, str) for c in m_rec):
+                pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+                continue
+            m_rec = {
+                "requiresHeartbeat": False,
+                "generationStale": False,
+                "malformed": False,
+                "routes": [{"cidr": c.strip(), "usableFlagsOk": True} for c in m_rec],
+            }
+        elif not isinstance(m_rec, dict):
+            pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+            continue
+        if m_rec.get("malformed") is True:
+            pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+            continue
+        if m_rec.get("generationStale") is True:
+            stale_members.append(m_nm)
+            continue
+        if m_rec.get("requiresHeartbeat") is True:
+            dt_lu = _parse_rfc3339_utc(m_rec.get("lastUpdated"))
+            age_s = (ref_now - dt_lu).total_seconds() if dt_lu is not None else None
+            if dt_lu is None or age_s is None or age_s > GATEWAY_NODE_ROUTE_STALE_SECONDS or age_s < -5.0:
+                stale_members.append(m_nm)
+                continue
+        fresh_members.append(m_nm)
+        for rt_rec in (m_rec.get("routes") or []):
+            raw_adv = rt_rec.get("cidr", "") if isinstance(rt_rec, dict) else ""
+            a_net = parse_ipv4_cidr(raw_adv)
+            if a_net is None:
+                pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}:{raw_adv}")
+                continue
+            if _route_usable_for_controller(
+                rt_rec,
+                controller_sites=controller_sites,
+                controller_ext_gws=controller_ext_gws,
+                required_hop_pool=required_hop_pool,
+            ):
+                if a_net not in active_nets:
+                    active_nets.append(a_net)
+    if not fresh_members and stale_members:
+        pool_issues.append(f"{stale_reason_prefix}:{gp_name}:{','.join(sorted(stale_members))}")
+    return True, active_nets, pool_issues
+
+
+def _extract_gateway_member_advertisements(gp_item, gpn_doc, gp_name):
+    """Extract per-member route advertisement records from GatewayPool.status.nodes and GatewayPoolNode.status."""
+    by_node = {}
+    if isinstance(gp_item, dict) and isinstance(gp_item.get("status"), dict):
+        gp_meta = gp_item.get("metadata") if isinstance(gp_item.get("metadata"), dict) else None
+        for entry in (gp_item["status"].get("nodes") or []):
+            if not isinstance(entry, dict) or entry.get("ready") is False or entry.get("healthy") is False:
+                continue
+            n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
+            if not (isinstance(n_id, str) and n_id.strip()):
+                continue
+            rec = _extract_gateway_status_advertisement_record(entry, meta_obj=gp_meta)
+            if rec is not None:
+                by_node[n_id.strip()] = rec
+
+    if isinstance(gpn_doc, dict) and gp_name:
+        for item in gpn_doc.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if meta.get("deletionTimestamp"):
+                continue
+            status = item.get("status") if isinstance(item.get("status"), dict) else {}
+            if status.get("ready") is False or status.get("healthy") is False:
+                continue
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            item_pool = (
+                spec.get("gatewayPool")
+                or spec.get("gatewayPoolName")
+                or spec.get("pool")
+                or labels.get("net.unbounded-cloud.io/gateway-pool")
+                or ""
+            )
+            if not item_pool and isinstance(meta.get("ownerReferences"), list):
+                for owner in meta["ownerReferences"]:
+                    if isinstance(owner, dict) and owner.get("kind") == "GatewayPool" and owner.get("name"):
+                        item_pool = str(owner["name"])
+                        break
+            if str(item_pool).strip() != gp_name:
+                continue
+            node_name = (
+                spec.get("nodeName")
+                or spec.get("node")
+                or labels.get("net.unbounded-cloud.io/node")
+                or labels.get("kubernetes.io/hostname")
+                or ""
+            )
+            if not (isinstance(node_name, str) and node_name.strip()):
+                continue
+            rec = _extract_gateway_status_advertisement_record(status, meta_obj=meta)
+            if rec is not None:
+                by_node[node_name.strip()] = rec
+    return by_node
+
+
+def _extract_gateway_pool_node_companions(gpn_doc):
+    """Extract active GatewayPoolNode companion objects mapped as pool_name -> set of node names."""
+    by_pool = {}
+    if not isinstance(gpn_doc, dict):
+        return by_pool
+    for item in gpn_doc.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        if meta.get("deletionTimestamp"):
+            continue
+        status = item.get("status") if isinstance(item.get("status"), dict) else {}
+        if status.get("ready") is False or status.get("healthy") is False:
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+        gp_name = (
+            spec.get("gatewayPool")
+            or spec.get("gatewayPoolName")
+            or spec.get("pool")
+            or labels.get("net.unbounded-cloud.io/gateway-pool")
+            or ""
+        )
+        if not gp_name and isinstance(meta.get("ownerReferences"), list):
+            for owner in meta["ownerReferences"]:
+                if isinstance(owner, dict) and owner.get("kind") == "GatewayPool" and owner.get("name"):
+                    gp_name = str(owner["name"])
+                    break
+        node_name = (
+            spec.get("nodeName")
+            or spec.get("node")
+            or labels.get("net.unbounded-cloud.io/node")
+            or labels.get("kubernetes.io/hostname")
+            or ""
+        )
+        if isinstance(gp_name, str) and gp_name.strip() and isinstance(node_name, str) and node_name.strip():
+            by_pool.setdefault(gp_name.strip(), set()).add(node_name.strip())
+    return by_pool
+
+
+def _extract_non_masquerade_spec(spec_obj):
+    """Extract nonMasqueradeCidrs and masqueradeEnabled from an Unbounded Site or GatewayPool spec."""
+    if not isinstance(spec_obj, dict):
+        return [], True
+    raw_cidrs = []
+    for k in ("nonMasqueradeCidrs", "nonMasqueradeCIDRs"):
+        vals = spec_obj.get(k)
+        if isinstance(vals, list):
+            raw_cidrs.extend(c for c in vals if isinstance(c, str) and c.strip())
+    masq_obj = spec_obj.get("masquerade") if isinstance(spec_obj.get("masquerade"), dict) else {}
+    if not masq_obj and isinstance(spec_obj.get("masqueradeSettings"), dict):
+        masq_obj = spec_obj["masqueradeSettings"]
+    for k in ("nonMasqueradeCidrs", "nonMasqueradeCIDRs"):
+        vals = masq_obj.get(k)
+        if isinstance(vals, list):
+            raw_cidrs.extend(c for c in vals if isinstance(c, str) and c.strip())
+    masq_enabled = not (
+        spec_obj.get("enableMasquerade") is False
+        or masq_obj.get("enabled") is False
+    )
+    return list(dict.fromkeys(raw_cidrs)), masq_enabled
 
 # Go net/url.shouldEscape(c, encodePath) leaves unreserved chars plus "$&+,/:;=@" unescaped.
 GO_URL_PATH_SAFE = "/:@$&+,;=-._~"
@@ -139,12 +612,51 @@ REQUIRED_SMOKE_NETWORK_CHECKS = (
     "unchangedProbeIdentity",
 )
 
+UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH = {
+    "0.27.0": (1, 37, 1),
+    "0.30.0": (1, 37, 3),
+}
+CILIUM_OPERATOR_REQUIRED_BOOTSTRAP_TOLERATIONS = (
+    "node.kubernetes.io/not-ready",
+    "node.cilium.io/agent-not-ready",
+)
+UNBOUNDED_GATEWAY_TAINT_KEY = "net.unbounded-cloud.io/gateway-node"
+UNBOUNDED_WIREGUARD_PORT_RANGE = (51820, 51899)
+UNBOUNDED_WIREGUARD_OVERHEAD = 80
+DEFAULT_UNBOUNDED_HEALTHCHECK_PORT = 9997
+DEFAULT_UNBOUNDED_SAME_SITE_PORT = 51820
+FORBIDDEN_CILIUM_DEVICE_PREFIXES = (
+    "unbounded",
+    "wg",
+    "cilium",
+    "geneve",
+    "vxlan",
+)
+FORBIDDEN_CILIUM_DEVICE_EXACT = (
+    "lo",
+)
+TUNNEL_INTERFACE_SAMPLES = (
+    "unbounded0",
+    "unbounded1",
+    "unbounded_gw",
+    "unbounded-vxlan",
+    "wg0",
+    "wg1",
+    "wg51820",
+    "cilium_vxlan",
+    "cilium_host",
+    "lo",
+)
+
 PINNED_VERSION_MATRIX = {
     "aksMinor": "1.37",
     "aksMinMinor": [1, 37],
-    "aksAutoUpgradeChannels": ["none", "patch"],
+    "aksAutoUpgradeChannels": ["none"],
     "aksFlexNode": "0.4.0",
+    "unbounded": ["0.27.0", "0.30.0"],
     "cilium": "1.20.5",
+    "ciliumMTU": 1420,
+    "minUnderlayPathMTU": 1360,
     "managedIstioRevision": "asm-1-31",
     "managedIstioMinRevision": "asm-1-30",
     "managedIstioRedirection": "InitContainers",
@@ -155,8 +667,12 @@ PINNED_VERSION_MATRIX = {
 
 REQUIRED_FIREWALL_PATHS = (
     ("flex-to-aks-api", "TCP", 443),
-    ("aks-flex-vxlan", "UDP", 8472),
-    ("aks-flex-wireguard", "UDP", 51871),
+    ("aks-intra-site-wireguard-mesh", "UDP", "51820-51899"),
+    ("flex-intra-site-wireguard-mesh", "UDP", "51820-51899"),
+    ("aks-internal-unbounded-wireguard", "UDP", "51820-51899"),
+    ("flex-internal-unbounded-wireguard", "UDP", "51820-51899"),
+    ("flex-to-aks-unbounded-wireguard", "UDP", "51820-51899"),
+    ("unbounded-tunnel-healthcheck", "UDP", 9997),
     ("aks-flex-cilium-health", "TCP", 4240),
     ("aks-to-flex-konnectivity", "TCP", 10250),
     ("aks-flex-icmp", "ICMP", None),
@@ -166,7 +682,6 @@ REQUIRED_FIREWALL_PATHS = (
 
 REQUIRED_KERNEL_MODULES = (
     "wireguard",
-    "vxlan",
     "xt_owner",
     "iptable_nat",
     "xt_REDIRECT",
@@ -293,7 +808,6 @@ ALLOWED_POOL_KEYS = frozenset({
     "registration",
     "platform",
     "allowedHomeStorageClasses",
-    "allowedTeams",
 })
 
 MANDATORY_EXCLUSION_CIDRS = (
@@ -1081,13 +1595,577 @@ def _validate_flex_label_key(key):
     return key
 
 
-def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
-    """Collect a read-only cluster snapshot using explicit target flags and optional external measurements.
+def _node_matches_selector(labels, selector):
+    if not isinstance(labels, dict) or not isinstance(selector, dict) or not selector:
+        return False
+    return all(labels.get(k) == v for k, v in selector.items())
 
-    Kubernetes and Azure APIs remain authoritative for cluster identity, versions, AKS/Cilium
+
+def _node_is_ready(node_item):
+    status = node_item.get("status", {}) if isinstance(node_item, dict) and isinstance(node_item.get("status"), dict) else {}
+    conds = status.get("conditions", []) if isinstance(status.get("conditions"), list) else []
+    return any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+
+
+def _node_has_gateway_noschedule_taint(taints):
+    if not isinstance(taints, list):
+        return False
+    return any(
+        isinstance(t, dict)
+        and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY
+        and t.get("effect") == "NoSchedule"
+        and trimmed_nonempty(t.get("value", ""), 63)
+        for t in taints
+    )
+
+
+def _node_has_flex_worker_markers(labels, taints, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, runtime_classes=None):
+    if isinstance(labels, dict) and flex_label_key in labels:
+        return True
+    if isinstance(taints, list) and any(
+        isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in taints
+    ):
+        return True
+    if isinstance(runtime_classes, list) and isinstance(labels, dict):
+        for rc in runtime_classes:
+            if isinstance(rc, dict) and _node_matches_selector(labels, rc.get("nodeSelector", {})):
+                return True
+    return False
+
+
+NON_PUBLIC_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+
+
+def _is_public_routable_ipv4(ip_str, *, node_internal_ips=(), disallowed_nets=()):
+    """Return True iff ip_str is an IPv4 address outside LAN/RFC1918/CGNAT/link-local and cluster CIDRs."""
+    addr = parse_ipv4_address(ip_str)
+    if addr is None:
+        return False
+    if any(addr in net for net in NON_PUBLIC_IPV4_NETWORKS):
+        return False
+    if any(parse_ipv4_address(raw_int) == addr for raw_int in (node_internal_ips or ())):
+        return False
+    if any(isinstance(net, ipaddress.IPv4Network) and addr in net for net in (disallowed_nets or ())):
+        return False
+    return True
+
+
+def _collect_disallowed_lan_nets(*, sites=None, networks=None, aks=None):
+    nets = []
+    seen = set()
+
+    def _add(raw_val):
+        net = parse_ipv4_cidr(raw_val)
+        if net is not None and net not in seen:
+            seen.add(net)
+            nets.append(net)
+
+    if isinstance(sites, list):
+        for s_item in sites:
+            if not isinstance(s_item, dict):
+                continue
+            for key in ("nodeCidrs", "localCidrs", "podCidrs"):
+                for raw_c in (s_item.get(key) or []):
+                    _add(raw_c)
+    if isinstance(networks, dict):
+        for key in ("aksNodeCIDRs", "flexNodeCIDRs", "podCIDRs", "serviceCIDRs", "managementCIDRs"):
+            for raw_c in (networks.get(key) or []):
+                _add(raw_c)
+    if isinstance(aks, dict):
+        _add(aks.get("podCidr"))
+        _add(aks.get("serviceCidr"))
+    return nets
+
+
+def _parse_endpoint_ip_port(raw_ep, *, default_port=None):
+    """Parse an advertised gateway endpoint string or dict into (ip_str, port_int_or_None) or None."""
+    port_val = default_port if (type(default_port) is int and 1 <= default_port <= 65535) else None
+    raw_host = ""
+    if isinstance(raw_ep, str):
+        token = raw_ep.strip()
+        if ":" in token:
+            host_part, port_part = token.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+            parsed_p = int(port_part)
+            if not (1 <= parsed_p <= 65535):
+                return None
+            raw_host = host_part.strip()
+            port_val = parsed_p
+        else:
+            raw_host = token
+    elif isinstance(raw_ep, dict):
+        ep_field = raw_ep.get("endpoint")
+        if isinstance(ep_field, str) and ep_field.strip():
+            return _parse_endpoint_ip_port(ep_field, default_port=port_val)
+        raw_host = str(raw_ep.get("address") or raw_ep.get("ip") or raw_ep.get("host") or "").strip()
+        if ":" in raw_host:
+            host_part, port_part = raw_host.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+            parsed_p = int(port_part)
+            if not (1 <= parsed_p <= 65535):
+                return None
+            raw_host = host_part.strip()
+            port_val = parsed_p
+        for pk in ("gatewayWireguardPort", "wireguardPort", "port"):
+            if pk in raw_ep and raw_ep.get(pk) is not None:
+                pv = raw_ep.get(pk)
+                if type(pv) is int and 1 <= pv <= 65535:
+                    port_val = pv
+                else:
+                    return None
+                break
+    else:
+        return None
+    if not raw_host or parse_ipv4_address(raw_host) is None:
+        return None
+    return (raw_host, port_val)
+
+
+def _extract_gateway_pool_published_details(gp_item):
+    """Extract published gateway members, advertised endpoints, ports, and peer-advertised Sites from GatewayPool.status.nodes."""
+    if not isinstance(gp_item, dict):
+        return [], {}, {}, {}
+    gp_status = gp_item.get("status")
+    if not isinstance(gp_status, dict):
+        return [], {}, {}, {}
+    raw_nodes = gp_status.get("nodes")
+    if not isinstance(raw_nodes, list):
+        return [], {}, {}, {}
+    published = []
+    endpoints_by_node = {}
+    ports_by_node = {}
+    sites_by_node = {}
+    for entry in raw_nodes:
+        if isinstance(entry, str) and entry.strip():
+            published.append(entry.strip())
+        elif isinstance(entry, dict):
+            if entry.get("ready") is False or entry.get("healthy") is False:
+                continue
+            n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
+            if not (isinstance(n_id, str) and n_id.strip()):
+                continue
+            n_clean = n_id.strip()
+            published.append(n_clean)
+
+            entry_port = None
+            for pk in ("gatewayWireguardPort", "wireguardPort", "port"):
+                pv = entry.get(pk)
+                if type(pv) is int and 1 <= pv <= 65535:
+                    entry_port = pv
+                    break
+            if entry_port is not None:
+                ports_by_node[n_clean] = entry_port
+
+            adv_site = (
+                entry.get("site")
+                or entry.get("siteName")
+                or ((entry.get("labels") or {}).get("unbounded-cloud.io/site") if isinstance(entry.get("labels"), dict) else "")
+            )
+            if isinstance(adv_site, str) and adv_site.strip():
+                sites_by_node[n_clean] = adv_site.strip()
+
+            found_eps = []
+            seen_eps = set()
+
+            def _record_ep(parsed_pair):
+                if parsed_pair is None or parsed_pair in seen_eps:
+                    return
+                seen_eps.add(parsed_pair)
+                found_eps.append({"ip": parsed_pair[0], "port": parsed_pair[1]})
+
+            for list_key in ("externalIPs", "publicIPs"):
+                vals = entry.get(list_key)
+                if isinstance(vals, list):
+                    for v in vals:
+                        _record_ep(_parse_endpoint_ip_port(v, default_port=entry_port))
+            for single_key in ("externalIP", "publicIP", "endpoint", "address", "ip"):
+                sv = entry.get(single_key)
+                if sv is not None:
+                    _record_ep(_parse_endpoint_ip_port(sv, default_port=entry_port))
+            eps = entry.get("endpoints")
+            if isinstance(eps, list):
+                for ep in eps:
+                    _record_ep(_parse_endpoint_ip_port(ep, default_port=entry_port))
+            if found_eps:
+                endpoints_by_node[n_clean] = found_eps
+                if n_clean not in ports_by_node and type(found_eps[0].get("port")) is int:
+                    ports_by_node[n_clean] = found_eps[0]["port"]
+    return sorted(set(published)), endpoints_by_node, ports_by_node, sites_by_node
+
+
+def _extract_gateway_pool_published_internal_endpoints(gp_item, *, disallowed_nets=()):
+    """Extract per-member published internal IPv4 endpoints that same-Site peers dial from GatewayPool.status.nodes."""
+    if not isinstance(gp_item, dict):
+        return {}
+    gp_status = gp_item.get("status")
+    if not isinstance(gp_status, dict) or not isinstance(gp_status.get("nodes"), list):
+        return {}
+    internal_by_node = {}
+    for entry in gp_status["nodes"]:
+        if not isinstance(entry, dict) or entry.get("ready") is False or entry.get("healthy") is False:
+            continue
+        n_id = entry.get("name") or entry.get("nodeName") or entry.get("node")
+        if not (isinstance(n_id, str) and n_id.strip()):
+            continue
+        n_clean = n_id.strip()
+        entry_port = None
+        for pk in ("gatewayWireguardPort", "wireguardPort", "port"):
+            pv = entry.get(pk)
+            if type(pv) is int and 1 <= pv <= 65535:
+                entry_port = pv
+                break
+        found_int = []
+        seen_int = set()
+
+        def _record_int(parsed_pair):
+            if parsed_pair is None or parsed_pair in seen_int:
+                return
+            seen_int.add(parsed_pair)
+            found_int.append({"ip": parsed_pair[0], "port": parsed_pair[1]})
+
+        for list_key in ("internalIPs", "privateIPs", "localIPs", "internalEndpoints"):
+            vals = entry.get(list_key)
+            if isinstance(vals, list):
+                for v in vals:
+                    _record_int(_parse_endpoint_ip_port(v, default_port=entry_port))
+        for single_key in ("internalIP", "privateIP", "localIP", "internalEndpoint"):
+            sv = entry.get(single_key)
+            if sv is not None:
+                _record_int(_parse_endpoint_ip_port(sv, default_port=entry_port))
+        if not found_int:
+            for single_key in ("endpoint", "address", "ip"):
+                sv = entry.get(single_key)
+                if sv is not None:
+                    pair = _parse_endpoint_ip_port(sv, default_port=entry_port)
+                    if pair is not None and not _is_public_routable_ipv4(pair[0], disallowed_nets=disallowed_nets):
+                        _record_int(pair)
+            eps = entry.get("endpoints")
+            if isinstance(eps, list):
+                for ep in eps:
+                    pair = _parse_endpoint_ip_port(ep, default_port=entry_port)
+                    if pair is not None and not _is_public_routable_ipv4(pair[0], disallowed_nets=disallowed_nets):
+                        _record_int(pair)
+        if found_int:
+            internal_by_node[n_clean] = found_int
+    return internal_by_node
+
+
+def _extract_gateway_pool_published_endpoints(gp_item, *, disallowed_nets=()):
+    """Extract registered gateway node names and per-node public IPv4s from GatewayPool.status.nodes."""
+    published, endpoints_by_node, _, _ = _extract_gateway_pool_published_details(gp_item)
+    ext_ips_by_node = {}
+    for n_clean, eps in endpoints_by_node.items():
+        pub_ips = sorted({
+            ep["ip"]
+            for ep in eps
+            if isinstance(ep, dict)
+            and _is_public_routable_ipv4(ep.get("ip", ""), disallowed_nets=disallowed_nets)
+        })
+        if pub_ips:
+            ext_ips_by_node[n_clean] = pub_ips
+    return published, ext_ips_by_node
+
+
+def _resolve_member_selected_external_endpoints(nd, gp, *, disallowed_nets=()):
+    """Resolve the selected public endpoint(s) for an External GatewayPool member.
+
+    Returns (selected_public_endpoints, advertised_lan_only). When GatewayPool.status.nodes
+    advertises explicit endpoint addresses for a member, peers dial those advertised addresses;
+    do not fall back to Node.status.addresses[ExternalIP] if status.nodes advertised only LAN IPs.
+    """
+    n_name = nd.get("name", "") if isinstance(nd, dict) else ""
+    node_int_ips = (nd.get("internalIPs") or []) if isinstance(nd, dict) else []
+    pub_eps_map = gp.get("publishedEndpoints") if isinstance(gp, dict) and isinstance(gp.get("publishedEndpoints"), dict) else {}
+    pub_ips_map = gp.get("publishedExternalIPs") if isinstance(gp, dict) and isinstance(gp.get("publishedExternalIPs"), dict) else {}
+    pub_ports_map = gp.get("publishedPorts") if isinstance(gp, dict) and isinstance(gp.get("publishedPorts"), dict) else {}
+    adv_port = pub_ports_map.get(n_name) if type(pub_ports_map.get(n_name)) is int else None
+
+    if n_name in pub_eps_map and isinstance(pub_eps_map[n_name], list) and len(pub_eps_map[n_name]) > 0:
+        first_ep = pub_eps_map[n_name][0]
+        if isinstance(first_ep, dict) and _is_public_routable_ipv4(
+            first_ep.get("ip", ""), node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [
+                {
+                    "ip": first_ep["ip"],
+                    "port": first_ep.get("port") if type(first_ep.get("port")) is int else adv_port,
+                }
+            ], False
+        return [], True
+
+    if n_name in pub_ips_map and isinstance(pub_ips_map[n_name], list) and len(pub_ips_map[n_name]) > 0:
+        first_ip = pub_ips_map[n_name][0]
+        if isinstance(first_ip, str) and _is_public_routable_ipv4(
+            first_ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [{"ip": first_ip, "port": adv_port}], False
+        return [], True
+
+    node_ext_ips = (nd.get("externalIPs") or []) if isinstance(nd, dict) else []
+    for ip in node_ext_ips:
+        if isinstance(ip, str) and _is_public_routable_ipv4(
+            ip, node_internal_ips=node_int_ips, disallowed_nets=disallowed_nets
+        ):
+            return [{"ip": ip, "port": adv_port}], False
+    return [], False
+
+
+def _extract_gateway_pool_published_nodes(gp_item):
+    return _extract_gateway_pool_published_endpoints(gp_item)[0]
+
+
+def _extract_site_peering_records(site_peerings_doc):
+    """Extract SitePeering summary records preserving upstream default enabled=true."""
+    records = []
+    if not isinstance(site_peerings_doc, dict):
+        return records
+    for sp_item in site_peerings_doc.get("items", []):
+        if not isinstance(sp_item, dict):
+            continue
+        sp_spec = sp_item.get("spec", {}) if isinstance(sp_item.get("spec"), dict) else {}
+        sp_sites = [
+            s for s in (sp_spec.get("sites") or sp_spec.get("peerSites") or [])
+            if isinstance(s, str) and s
+        ]
+        for ep_key in ("localSite", "remoteSite", "sourceSite", "targetSite"):
+            ep_val = sp_spec.get(ep_key)
+            if isinstance(ep_val, str) and ep_val and ep_val not in sp_sites:
+                sp_sites.append(ep_val)
+        records.append({
+            "name": sp_item.get("metadata", {}).get("name", ""),
+            "enabled": sp_spec.get("enabled") is not False,
+            "sites": sp_sites,
+        })
+    return records
+
+
+def _parse_cm_bool_strict(cm_data, key, *, default_when_absent=None):
+    if not isinstance(cm_data, dict) or key not in cm_data:
+        return default_when_absent
+    raw = str(cm_data.get(key, "")).strip().lower()
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    return "invalid"
+
+
+def _strip_yaml_inline_comment(line):
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _parse_scalar_bool_token(raw):
+    if type(raw) is bool:
+        return raw
+    if not isinstance(raw, str):
+        return "invalid"
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        token = token[1:-1].strip()
+    lowered = token.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return "invalid"
+
+
+def _parse_unbounded_manage_same_site_pod_routes(cm_doc):
+    """Parse node.manageSameSitePodRoutes strictly from mounted data['config.yaml'] in unbounded-net-config."""
+    if not isinstance(cm_doc, dict) or not isinstance(cm_doc.get("data"), dict):
+        return None
+    cfg_text = cm_doc["data"].get("config.yaml")
+    if not isinstance(cfg_text, str):
+        return False
+    stripped_doc = cfg_text.strip()
+    if not stripped_doc:
+        return False
+    if stripped_doc.startswith("{"):
+        try:
+            parsed_json = json.loads(stripped_doc)
+        except ValueError:
+            return "invalid"
+        if not isinstance(parsed_json, dict):
+            return "invalid"
+        node_sec = parsed_json.get("node")
+        if node_sec is None:
+            return False
+        if not isinstance(node_sec, dict):
+            return "invalid"
+        if "manageSameSitePodRoutes" not in node_sec:
+            return False
+        return _parse_scalar_bool_token(node_sec.get("manageSameSitePodRoutes"))
+
+    observed_values = []
+    current_section = ""
+    node_child_indent = None
+    for raw_line in cfg_text.splitlines():
+        clean_line = _strip_yaml_inline_comment(raw_line).rstrip()
+        if not clean_line.strip() or clean_line.strip() in ("---", "..."):
+            continue
+        if clean_line[0] == "\t":
+            return "invalid"
+        indent = len(clean_line) - len(clean_line.lstrip(" "))
+        content = clean_line.strip()
+        if indent == 0:
+            m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+            current_section = m_top.group(1) if m_top else ""
+            node_child_indent = None
+            if m_top and m_top.group(1) == "node" and m_top.group(2).startswith("{") and m_top.group(2).endswith("}"):
+                try:
+                    inline_node = json.loads(m_top.group(2))
+                except ValueError:
+                    return "invalid"
+                if not isinstance(inline_node, dict):
+                    return "invalid"
+                if "manageSameSitePodRoutes" in inline_node:
+                    observed_values.append(_parse_scalar_bool_token(inline_node.get("manageSameSitePodRoutes")))
+            continue
+        if current_section == "node":
+            if node_child_indent is None:
+                node_child_indent = indent
+            if indent == node_child_indent:
+                m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+                if m_child and m_child.group(1) == "manageSameSitePodRoutes":
+                    observed_values.append(_parse_scalar_bool_token(m_child.group(2)))
+
+    if not observed_values:
+        # Upstream Unbounded defaults node.manageSameSitePodRoutes to false when omitted in config.yaml.
+        return False
+    if "invalid" in observed_values or len(set(observed_values)) > 1:
+        return "invalid"
+    return observed_values[0]
+
+
+def _parse_unbounded_node_numeric_setting(cm_doc, candidate_keys, default_port):
+    """Parse an integer port setting under `node` in data['config.yaml'] of unbounded-net-config."""
+    if not isinstance(cm_doc, dict) or not isinstance(cm_doc.get("data"), dict):
+        return default_port
+    cfg_text = cm_doc["data"].get("config.yaml")
+    if not isinstance(cfg_text, str) or not cfg_text.strip():
+        return default_port
+    stripped_doc = cfg_text.strip()
+    if stripped_doc.startswith("{"):
+        try:
+            parsed_json = json.loads(stripped_doc)
+        except ValueError:
+            return "invalid"
+        if not isinstance(parsed_json, dict):
+            return "invalid"
+        node_sec = parsed_json.get("node")
+        if node_sec is None:
+            return default_port
+        if not isinstance(node_sec, dict):
+            return "invalid"
+        for pk in candidate_keys:
+            if pk in node_sec and node_sec[pk] is not None:
+                pv = node_sec[pk]
+                if type(pv) is int and 1 <= pv <= 65535:
+                    return pv
+                return "invalid"
+        return default_port
+
+    observed_ports = []
+    current_section = ""
+    node_child_indent = None
+    for raw_line in cfg_text.splitlines():
+        clean_line = _strip_yaml_inline_comment(raw_line).rstrip()
+        if not clean_line.strip() or clean_line.strip() in ("---", "..."):
+            continue
+        if clean_line[0] == "\t":
+            return "invalid"
+        indent = len(clean_line) - len(clean_line.lstrip(" "))
+        content = clean_line.strip()
+        if indent == 0:
+            m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+            current_section = m_top.group(1) if m_top else ""
+            node_child_indent = None
+            if m_top and m_top.group(1) == "node" and m_top.group(2).startswith("{") and m_top.group(2).endswith("}"):
+                try:
+                    inline_node = json.loads(m_top.group(2))
+                except ValueError:
+                    return "invalid"
+                if isinstance(inline_node, dict):
+                    for pk in candidate_keys:
+                        if pk in inline_node and inline_node[pk] is not None:
+                            pv = inline_node[pk]
+                            observed_ports.append(pv if (type(pv) is int and 1 <= pv <= 65535) else "invalid")
+                            break
+            continue
+        if current_section == "node":
+            if node_child_indent is None:
+                node_child_indent = indent
+            if indent == node_child_indent:
+                m_child = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", content)
+                if m_child and m_child.group(1) in candidate_keys:
+                    tok = m_child.group(2).strip().strip("'\"")
+                    if tok.isdigit() and 1 <= int(tok) <= 65535:
+                        observed_ports.append(int(tok))
+                    else:
+                        observed_ports.append("invalid")
+    if not observed_ports:
+        return default_port
+    if "invalid" in observed_ports or len(set(observed_ports)) > 1:
+        return "invalid"
+    return observed_ports[0]
+
+
+def _parse_unbounded_same_site_wireguard_port(cm_doc):
+    """Parse configured node WireGuard mesh listen port from data['config.yaml'] (defaults to 51820)."""
+    return _parse_unbounded_node_numeric_setting(
+        cm_doc, ("sameSiteWireguardPort", "wireguardPort", "listenPort"), DEFAULT_UNBOUNDED_SAME_SITE_PORT
+    )
+
+
+def _parse_unbounded_node_healthcheck_port(cm_doc):
+    """Parse configured node tunnel health-check UDP port from data['config.yaml'] (defaults to 9997)."""
+    return _parse_unbounded_node_numeric_setting(
+        cm_doc, ("healthCheckPort", "healthCheckUdpPort"), DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+    )
+
+
+def _is_dedicated_flex_gateway_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, internal_gw_selectors=None):
+    meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+    labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
+    spec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
+    taints = spec.get("taints", []) if isinstance(spec.get("taints"), list) else []
+    if _node_has_flex_worker_markers(labels, taints, flex_label_key=flex_label_key):
+        return False
+    if any(_node_matches_selector(labels, sel) for sel in (internal_gw_selectors or [])):
+        return True
+    provider_id = str(spec.get("providerID", ""))
+    has_gw_taint = any(isinstance(t, dict) and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY for t in taints)
+    return has_gw_taint and not provider_id.lower().startswith("azure://")
+
+
+def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
+    """Collect a read-only cluster snapshot using explicit target flags and optional measurements.
+
+    Kubernetes and Azure APIs remain authoritative for cluster identity, versions, AKS/Unbounded/Cilium
     settings, nodes, RuntimeClasses, CSI drivers, and Pod/Service CIDRs. External host/network
-    measurements that Kubernetes/ARM do not expose (firewall reachability, connectivity profile,
-    measured underlay Path MTU, Flex host kernel modules / iptables-nft checks, observed Cilium
+    measurements that Kubernetes/ARM do not expose (firewall reachability, measured underlay Path MTU,
+    Flex host kernel modules / iptables-nft / unbounded0 BPF coexistence checks, observed Cilium
     health counters, and non-Azure Flex/management CIDRs) are merged from explicit measurements
     input without fabricating defaults.
     """
@@ -1105,6 +2183,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     daemonsets_doc = runner.kubectl_json(target, ["get", "daemonsets", "-n", "kube-system", "-o", "json"])
     deployments_doc = runner.kubectl_json(target, ["get", "deployments", "-n", "kube-system", "-o", "json"])
     runtime_classes_doc = runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
+    storage_classes_doc = runner.kubectl_get_absent_ok(target, ["get", "storageclasses", "-o", "json"]) or {}
     nfs_ctrl_pods_doc = (
         runner.kubectl_get_absent_ok(
             target, ["get", "pods", "-n", "kube-system", "-l", "app=csi-nfs-controller", "-o", "json"]
@@ -1122,6 +2201,52 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=cilium", "-o", "json"]
         )
         or {}
+    )
+    kp_pods_doc = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"]
+        )
+        or {}
+    )
+    unbounded_ds_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "daemonsets", "-n", "unbounded-system", "-o", "json"]) or {}
+    )
+    unbounded_deploy_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "deployments", "-n", "unbounded-system", "-o", "json"]) or {}
+    )
+    unbounded_pods_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "pods", "-n", "unbounded-system", "-o", "json"]) or {}
+    )
+    unbounded_cfg_cm = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "configmap", "unbounded-net-config", "-n", "unbounded-system", "-o", "json"]
+        )
+        or {}
+    )
+    sites_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    gw_pools_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "gatewaypools.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    gw_assign_doc = (
+        runner.kubectl_get_absent_ok(
+            target, ["get", "sitegatewaypoolassignments.net.unbounded-cloud.io", "-o", "json"]
+        )
+        or {}
+    )
+    gw_peerings_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "gatewaypoolpeerings.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    site_peerings_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "sitepeerings.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    gw_pool_nodes_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    gw_pool_nodes_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cetirun_cms_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
     )
 
     cilium_data = cilium_cm.get("data", {}) if isinstance(cilium_cm.get("data"), dict) else {}
@@ -1142,16 +2267,40 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         for item in deployments_doc.get("items", [])
         if isinstance(item, dict) and item.get("metadata", {}).get("name")
     }
+    unbounded_ds_by_name = {
+        item.get("metadata", {}).get("name", ""): item
+        for item in unbounded_ds_doc.get("items", [])
+        if isinstance(item, dict) and item.get("metadata", {}).get("name")
+    }
+    unbounded_deploy_by_name = {
+        item.get("metadata", {}).get("name", ""): item
+        for item in unbounded_deploy_doc.get("items", [])
+        if isinstance(item, dict) and item.get("metadata", {}).get("name")
+    }
     ds_names = set(ds_by_name)
     deploy_names = set(deploy_by_name)
+    unbounded_ds_names = set(unbounded_ds_by_name)
+    unbounded_deploy_names = set(unbounded_deploy_by_name)
     csi_names = sorted({
         item.get("metadata", {}).get("name", "")
         for item in csi_doc.get("items", [])
         if isinstance(item, dict) and item.get("metadata", {}).get("name")
     })
 
+    raw_gw_pools = [item for item in gw_pools_doc.get("items", []) if isinstance(item, dict)]
+    internal_gw_selectors = [
+        item.get("spec", {}).get("nodeSelector", {})
+        for item in raw_gw_pools
+        if isinstance(item.get("spec"), dict)
+        and item["spec"].get("type") == "Internal"
+        and isinstance(item["spec"].get("nodeSelector"), dict)
+        and item["spec"].get("nodeSelector")
+    ]
+
     flex_nodes = []
+    flex_gateway_nodes = []
     aks_nodes = []
+    all_node_records = []
     for item in nodes_doc.get("items", []):
         if not isinstance(item, dict):
             continue
@@ -1167,23 +2316,42 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             for addr in status.get("addresses", [])
             if isinstance(addr, dict) and addr.get("type") == "InternalIP" and isinstance(addr.get("address"), str)
         ]
+        external_ips = [
+            addr.get("address")
+            for addr in status.get("addresses", [])
+            if isinstance(addr, dict) and addr.get("type") == "ExternalIP" and isinstance(addr.get("address"), str) and addr.get("address").strip()
+        ]
+        pod_cidrs_raw = spec.get("podCIDRs") if isinstance(spec.get("podCIDRs"), list) else []
+        pod_cidr_val = (
+            spec.get("podCIDR", "")
+            if isinstance(spec.get("podCIDR"), str) and spec.get("podCIDR")
+            else (str(pod_cidrs_raw[0]) if pod_cidrs_raw and isinstance(pod_cidrs_raw[0], str) else "")
+        )
         record = {
             "name": meta.get("name", ""),
             "labels": labels,
             "annotations": annotations,
             "taints": taints,
             "providerID": spec.get("providerID", ""),
+            "podCIDR": pod_cidr_val,
+            "ready": _node_is_ready(item),
             "kernelVersion": node_info.get("kernelVersion", ""),
             "internalIPs": addresses,
+            "externalIPs": external_ips,
         }
-        is_flex = _is_flex_node_item(item, flex_label_key=flex_label_key)
-        if is_flex:
+        all_node_records.append(record)
+        if _is_dedicated_flex_gateway_node_item(
+            item, flex_label_key=flex_label_key, internal_gw_selectors=internal_gw_selectors
+        ):
+            flex_gateway_nodes.append(record)
+        elif _is_flex_node_item(item, flex_label_key=flex_label_key, internal_gw_selectors=internal_gw_selectors):
             record["eligibilityLabelKey"] = flex_label_key
             flex_nodes.append(record)
         else:
             aks_nodes.append(record)
 
     flex_node_names = {node["name"] for node in flex_nodes if node.get("name")}
+    flex_gw_node_names = {node["name"] for node in flex_gateway_nodes if node.get("name")}
     aks_system_nodes = {
         node["name"]
         for node in aks_nodes
@@ -1212,7 +2380,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         pod for pod in nfs_ctrl_pods_doc.get("items", []) if isinstance(pod, dict)
     ]
     nfs_controller_on_flex = any(
-        isinstance(pod.get("spec"), dict) and pod["spec"].get("nodeName") in flex_node_names
+        isinstance(pod.get("spec"), dict) and pod["spec"].get("nodeName") in (flex_node_names | flex_gw_node_names)
         for pod in nfs_ctrl_pods
     )
     nfs_controller_non_system = [
@@ -1254,16 +2422,21 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
 
     kpr_raw = str(cilium_data.get("kube-proxy-replacement", "")).lower()
     kpr_enabled = kpr_raw == "true"
+    has_unbounded_kp_ds = "unbounded-net-kube-proxy" in ds_names or any(
+        name == "unbounded-net-kube-proxy" or name.startswith("unbounded-net-kube-proxy-")
+        for name in unbounded_ds_names
+    )
     service_owners = []
     if kpr_enabled:
         service_owners.append("cilium-kube-proxy-replacement")
     if "kube-proxy" in ds_names:
         service_owners.append("kube-proxy")
-    if "unbounded-net-kube-proxy" in ds_names:
+    if has_unbounded_kp_ds:
         service_owners.append("unbounded-net-kube-proxy")
 
     aks_node_names = {node["name"] for node in aks_nodes if node.get("name")}
-    expected_cilium_nodes = aks_node_names | flex_node_names
+    expected_flex_service_nodes = flex_node_names | flex_gw_node_names
+    expected_cilium_nodes = aks_node_names | expected_flex_service_nodes
     cilium_pods = [pod for pod in cilium_pods_doc.get("items", []) if isinstance(pod, dict)]
     ready_cilium_nodes = {
         pod["spec"].get("nodeName")
@@ -1276,41 +2449,516 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     }
     missing_cilium_nodes = sorted(expected_cilium_nodes - ready_cilium_nodes)
     cilium_ready_on_all_nodes = bool(aks_node_names) and bool(flex_node_names) and len(missing_cilium_nodes) == 0
-    ready_cilium_flex = ready_cilium_nodes & flex_node_names
-    flex_service_owner_present = False
-    if flex_node_names:
-        if service_owners == ["cilium-kube-proxy-replacement"]:
-            flex_service_owner_present = ready_cilium_flex == flex_node_names
-        elif service_owners == ["kube-proxy"]:
-            kp_pods_doc = (
-                runner.kubectl_get_absent_ok(
-                    target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"]
-                )
-                or {}
-            )
-            kp_pods = [pod for pod in kp_pods_doc.get("items", []) if isinstance(pod, dict)]
-            ready_kp_flex = {
-                pod["spec"].get("nodeName")
-                for pod in kp_pods
-                if isinstance(pod.get("spec"), dict)
-                and pod["spec"].get("nodeName") in flex_node_names
-                and _pod_is_ready(pod)
-            }
-            flex_service_owner_present = ready_kp_flex == flex_node_names
 
-    unbounded_components = sorted(name for name in (ds_names | deploy_names) if "unbounded" in name)
+    kp_pods = [pod for pod in kp_pods_doc.get("items", []) if isinstance(pod, dict)]
+    active_kp_pods = [
+        pod for pod in kp_pods
+        if isinstance(pod.get("spec"), dict)
+        and pod["spec"].get("nodeName")
+        and not (isinstance(pod.get("metadata"), dict) and pod["metadata"].get("deletionTimestamp"))
+        and str((pod.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+    ]
+    scheduled_kp_nodes = {pod["spec"]["nodeName"] for pod in active_kp_pods}
+    ready_kp_nodes = {pod["spec"]["nodeName"] for pod in active_kp_pods if _pod_is_ready(pod)}
+
+    unbounded_pods = [pod for pod in unbounded_pods_doc.get("items", []) if isinstance(pod, dict)]
+    unbounded_kp_pods = [
+        pod for pod in unbounded_pods
+        if str(pod.get("metadata", {}).get("name", "")).startswith("unbounded-net-kube-proxy")
+        or str(pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name", "")).startswith("unbounded-net-kube-proxy")
+    ]
+    active_unb_kp_pods = [
+        pod for pod in unbounded_kp_pods
+        if isinstance(pod.get("spec"), dict)
+        and pod["spec"].get("nodeName")
+        and not (isinstance(pod.get("metadata"), dict) and pod["metadata"].get("deletionTimestamp"))
+        and str((pod.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+    ]
+    scheduled_unb_kp_nodes = {pod["spec"]["nodeName"] for pod in active_unb_kp_pods}
+    ready_unbounded_kp_nodes = {pod["spec"]["nodeName"] for pod in active_unb_kp_pods if _pod_is_ready(pod)}
+
+    overlapping_proxy_nodes = sorted(
+        (scheduled_kp_nodes & scheduled_unb_kp_nodes)
+        | (scheduled_kp_nodes & expected_flex_service_nodes)
+        | (scheduled_unb_kp_nodes & aks_node_names)
+    )
+    missing_aks_kp_nodes = sorted(aks_node_names - ready_kp_nodes)
+    missing_flex_unb_kp_nodes = sorted(expected_flex_service_nodes - ready_unbounded_kp_nodes)
+
+    kp_ds = ds_by_name.get("kube-proxy")
+    kp_ds_status = kp_ds.get("status", {}) if isinstance(kp_ds, dict) and isinstance(kp_ds.get("status"), dict) else {}
+    kp_desired = int(kp_ds_status.get("desiredNumberScheduled", 0) or 0)
+    kp_ready_cnt = int(kp_ds_status.get("numberReady", 0) or 0)
+    kp_unavail = int(kp_ds_status.get("numberUnavailable", 0) or 0)
+    aks_service_owner_present = (
+        "kube-proxy" in ds_names
+        and not kpr_enabled
+        and kp_desired > 0
+        and kp_ready_cnt == kp_desired
+        and kp_unavail == 0
+        and bool(aks_node_names)
+        and len(missing_aks_kp_nodes) == 0
+        and len(overlapping_proxy_nodes) == 0
+    )
+
+    flex_service_owner_present = bool(
+        flex_node_names
+        and has_unbounded_kp_ds
+        and not kpr_enabled
+        and len(missing_flex_unb_kp_nodes) == 0
+        and len(overlapping_proxy_nodes) == 0
+    )
+
+    unbounded_components = sorted(
+        name for name in (ds_names | deploy_names | unbounded_ds_names | unbounded_deploy_names) if "unbounded" in name
+    )
+
+    # Unbounded-Net workloads, Sites, GatewayPools, Assignments, and Peerings
+    unbounded_ctrl_deploy = unbounded_deploy_by_name.get("unbounded-net-controller")
+    unbounded_node_ds = unbounded_ds_by_name.get("unbounded-net-node")
+    unbounded_ctrl_meta = (
+        unbounded_ctrl_deploy.get("metadata", {})
+        if isinstance(unbounded_ctrl_deploy, dict) and isinstance(unbounded_ctrl_deploy.get("metadata"), dict)
+        else {}
+    )
+    unbounded_ctrl_status = (
+        unbounded_ctrl_deploy.get("status", {})
+        if isinstance(unbounded_ctrl_deploy, dict) and isinstance(unbounded_ctrl_deploy.get("status"), dict)
+        else {}
+    )
+    unbounded_ctrl_spec_rep = (
+        int(unbounded_ctrl_deploy.get("spec", {}).get("replicas", 1) or 1)
+        if isinstance(unbounded_ctrl_deploy, dict) and isinstance(unbounded_ctrl_deploy.get("spec"), dict)
+        else 0
+    )
+    unbounded_ctrl_avail = int(unbounded_ctrl_status.get("availableReplicas", 0) or 0)
+    unbounded_ctrl_updated = (
+        int(unbounded_ctrl_status.get("updatedReplicas", unbounded_ctrl_avail) or 0)
+        if "updatedReplicas" in unbounded_ctrl_status
+        else unbounded_ctrl_avail
+    )
+    unbounded_ctrl_gen_ok = (
+        "generation" not in unbounded_ctrl_meta
+        or "observedGeneration" not in unbounded_ctrl_status
+        or int(unbounded_ctrl_status.get("observedGeneration", 0) or 0) >= int(unbounded_ctrl_meta.get("generation", 0) or 0)
+    )
+    unbounded_ctrl_pods = [
+        pod for pod in unbounded_pods
+        if pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name") == "unbounded-net-controller"
+        or str(pod.get("metadata", {}).get("name", "")).startswith("unbounded-net-controller")
+    ]
+    active_unbounded_ctrl_pods = [
+        pod for pod in unbounded_ctrl_pods
+        if not (isinstance(pod.get("metadata"), dict) and pod["metadata"].get("deletionTimestamp"))
+        and str((pod.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+    ]
+    unbounded_ctrl_pods_ready = (
+        not unbounded_ctrl_pods
+        or (
+            len(active_unbounded_ctrl_pods) >= unbounded_ctrl_spec_rep
+            and all(_pod_is_ready(pod) for pod in active_unbounded_ctrl_pods)
+        )
+    )
+    unbounded_ctrl_ready = (
+        isinstance(unbounded_ctrl_deploy, dict)
+        and unbounded_ctrl_spec_rep >= 1
+        and unbounded_ctrl_gen_ok
+        and unbounded_ctrl_updated >= unbounded_ctrl_spec_rep
+        and unbounded_ctrl_avail >= unbounded_ctrl_spec_rep
+        and unbounded_ctrl_pods_ready
+    )
+    unbounded_node_meta = (
+        unbounded_node_ds.get("metadata", {})
+        if isinstance(unbounded_node_ds, dict) and isinstance(unbounded_node_ds.get("metadata"), dict)
+        else {}
+    )
+    unbounded_node_status = (
+        unbounded_node_ds.get("status", {})
+        if isinstance(unbounded_node_ds, dict) and isinstance(unbounded_node_ds.get("status"), dict)
+        else {}
+    )
+    unbounded_node_desired = int(unbounded_node_status.get("desiredNumberScheduled", 0) or 0)
+    unbounded_node_ready_cnt = int(unbounded_node_status.get("numberReady", 0) or 0)
+    unbounded_node_unavail = int(unbounded_node_status.get("numberUnavailable", 0) or 0)
+    unbounded_node_updated = (
+        int(unbounded_node_status.get("updatedNumberScheduled", unbounded_node_ready_cnt) or 0)
+        if "updatedNumberScheduled" in unbounded_node_status
+        else unbounded_node_ready_cnt
+    )
+    unbounded_node_gen_ok = (
+        "generation" not in unbounded_node_meta
+        or "observedGeneration" not in unbounded_node_status
+        or int(unbounded_node_status.get("observedGeneration", 0) or 0) >= int(unbounded_node_meta.get("generation", 0) or 0)
+    )
+    unbounded_node_pods = [
+        pod for pod in unbounded_pods
+        if pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name") == "unbounded-net-node"
+        or str(pod.get("metadata", {}).get("name", "")).startswith("unbounded-net-node")
+    ]
+    ready_unbounded_node_hosts = {
+        pod["spec"].get("nodeName")
+        for pod in unbounded_node_pods
+        if isinstance(pod.get("spec"), dict)
+        and not (isinstance(pod.get("metadata"), dict) and pod["metadata"].get("deletionTimestamp"))
+        and str((pod.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+        and _pod_is_ready(pod)
+        and pod["spec"].get("nodeName")
+    }
+    expected_unbounded_hosts = {n["name"] for n in all_node_records if n.get("name")}
+    unbounded_node_ds_ready = (
+        isinstance(unbounded_node_ds, dict)
+        and unbounded_node_desired > 0
+        and unbounded_node_gen_ok
+        and unbounded_node_updated >= unbounded_node_desired
+        and unbounded_node_unavail == 0
+        and unbounded_node_ready_cnt == unbounded_node_desired
+        and (not expected_unbounded_hosts or expected_unbounded_hosts.issubset(ready_unbounded_node_hosts))
+    )
+
+    sites_summary = []
+    for s_item in sites_doc.get("items", []):
+        if not isinstance(s_item, dict):
+            continue
+        s_name = s_item.get("metadata", {}).get("name", "")
+        s_spec = s_item.get("spec", {}) if isinstance(s_item.get("spec"), dict) else {}
+        s_hc_raw = s_spec.get("healthCheckSettings")
+        if s_hc_raw is None:
+            s_hc_enabled = True
+            s_hc_port = None
+        elif not isinstance(s_hc_raw, dict):
+            s_hc_enabled = "invalid"
+            s_hc_port = None
+        else:
+            s_hc_enabled = (
+                _parse_scalar_bool_token(s_hc_raw.get("enabled"))
+                if "enabled" in s_hc_raw and s_hc_raw.get("enabled") is not None
+                else True
+            )
+            raw_shp = s_hc_raw.get("port") if s_hc_raw.get("port") is not None else s_hc_raw.get("udpPort")
+            if raw_shp is None:
+                s_hc_port = None
+            elif type(raw_shp) is int and 1 <= raw_shp <= 65535:
+                s_hc_port = raw_shp
+            else:
+                s_hc_port = "invalid"
+        pca_list = s_spec.get("podCidrAssignments", []) if isinstance(s_spec.get("podCidrAssignments"), list) else []
+        s_non_masq, s_masq_en = _extract_non_masquerade_spec(s_spec)
+        sites_summary.append({
+            "name": s_name,
+            "manageCniPlugin": s_spec.get("manageCniPlugin"),
+            "tunnelProtocol": str(s_spec.get("tunnelProtocol") or ""),
+            "healthCheckEnabled": s_hc_enabled,
+            **({"healthCheckPort": s_hc_port} if s_hc_port is not None else {}),
+            "assignmentEnabled": bool(pca_list) and all(
+                isinstance(a, dict) and a.get("assignmentEnabled") is True for a in pca_list
+            ),
+            "nodeCidrs": [c for c in (s_spec.get("nodeCidrs") or []) if isinstance(c, str)],
+            "podCidrs": [
+                c
+                for a in pca_list
+                if isinstance(a, dict)
+                for c in (a.get("cidrBlocks") or [])
+                if isinstance(c, str)
+            ],
+            "localCidrs": [c for c in (s_spec.get("localCidrs") or []) if isinstance(c, str)],
+            **({"nonMasqueradeCidrs": s_non_masq} if s_non_masq else {}),
+            **({"masqueradeEnabled": False} if not s_masq_en else {}),
+        })
+
+    arm_system_pools = {
+        str(p.get("name") or "")
+        for p in agent_pools
+        if isinstance(p, dict) and str(p.get("mode") or "").lower() == "system"
+    }
+    arm_user_pools = {
+        str(p.get("name") or "")
+        for p in agent_pools
+        if isinstance(p, dict) and str(p.get("mode") or "").lower() == "user"
+    }
+
+    gpn_companions_by_pool = _extract_gateway_pool_node_companions(gw_pool_nodes_doc)
+    gw_pools_summary = []
+    for gp_item in raw_gw_pools:
+        gp_name = gp_item.get("metadata", {}).get("name", "")
+        gp_spec = gp_item.get("spec", {}) if isinstance(gp_item.get("spec"), dict) else {}
+        gp_sel = gp_spec.get("nodeSelector", {}) if isinstance(gp_spec.get("nodeSelector"), dict) else {}
+        hc = gp_spec.get("healthCheckSettings", {}) if isinstance(gp_spec.get("healthCheckSettings"), dict) else {}
+        matched = [n for n in all_node_records if _node_matches_selector(n.get("labels", {}), gp_sel)]
+        worker_overlap_nodes = sorted(
+            n["name"]
+            for n in matched
+            if n.get("name")
+            and _node_has_flex_worker_markers(
+                n.get("labels", {}),
+                n.get("taints", []),
+                flex_label_key=flex_label_key,
+                runtime_classes=runtime_classes,
+            )
+        )
+        untainted_gw_nodes = sorted(
+            n["name"]
+            for n in matched
+            if n.get("name") and not _node_has_gateway_noschedule_taint(n.get("taints", []))
+        )
+        system_pool_gw_nodes = sorted(
+            n["name"]
+            for n in matched
+            if n.get("name")
+            and (
+                str(n.get("labels", {}).get("kubernetes.azure.com/mode", "")).lower() == "system"
+                or str(n.get("labels", {}).get("kubernetes.azure.com/agentpool", "")) in arm_system_pools
+            )
+        )
+        published_gw_nodes, published_gw_eps, published_gw_ports, published_gw_sites = _extract_gateway_pool_published_details(
+            gp_item
+        )
+        live_disallowed_nets = _collect_disallowed_lan_nets(sites=sites_summary, aks=aks_network)
+        published_gw_int_eps = _extract_gateway_pool_published_internal_endpoints(
+            gp_item, disallowed_nets=live_disallowed_nets
+        )
+        hc_port_raw = hc.get("port") if hc.get("port") is not None else hc.get("udpPort")
+        hc_port = hc_port_raw if (type(hc_port_raw) is int and 1 <= hc_port_raw <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        published_gw_ext_ips = {}
+        node_int_by_name = {n["name"]: (n.get("internalIPs") or []) for n in all_node_records if n.get("name")}
+        for n_clean, eps in published_gw_eps.items():
+            pub_ips = sorted({
+                ep["ip"]
+                for ep in eps
+                if isinstance(ep, dict)
+                and _is_public_routable_ipv4(
+                    ep.get("ip", ""),
+                    node_internal_ips=node_int_by_name.get(n_clean, ()),
+                    disallowed_nets=live_disallowed_nets,
+                )
+            })
+            if pub_ips:
+                published_gw_ext_ips[n_clean] = pub_ips
+        companion_gw_nodes = sorted(gpn_companions_by_pool.get(gp_name, set()))
+        member_adv_routes = _extract_gateway_member_advertisements(gp_item, gw_pool_nodes_doc, gp_name)
+        confirmed_gw_set = set(published_gw_nodes) & set(companion_gw_nodes)
+        non_overlapping_tainted = [
+            n for n in matched
+            if n.get("name") not in set(worker_overlap_nodes)
+            and n.get("name") not in set(untainted_gw_nodes)
+        ]
+        ready_matched = [
+            n for n in non_overlapping_tainted
+            if n.get("ready") is True and n.get("name") in confirmed_gw_set
+        ]
+        gp_ep_ctx = {
+            "publishedEndpoints": published_gw_eps,
+            "publishedExternalIPs": published_gw_ext_ips,
+            "publishedPorts": published_gw_ports,
+        }
+        ready_pub_matched = [
+            n for n in ready_matched
+            if bool(_resolve_member_selected_external_endpoints(n, gp_ep_ctx, disallowed_nets=live_disallowed_nets)[0])
+            and str(n.get("providerID", "")).lower().startswith("azure://")
+            and n.get("name") not in set(system_pool_gw_nodes)
+            and (
+                str(n.get("labels", {}).get("kubernetes.azure.com/mode", "")).lower() == "user"
+                or str(n.get("labels", {}).get("kubernetes.azure.com/agentpool", "")) in arm_user_pools
+            )
+        ]
+        gp_non_masq, gp_masq_en = _extract_non_masquerade_spec(gp_spec)
+        gw_pools_summary.append({
+            "name": gp_name,
+            "type": gp_spec.get("type", ""),
+            "tunnelProtocol": gp_spec.get("tunnelProtocol", ""),
+            "healthCheckEnabled": hc.get("enabled") is True,
+            **({"healthCheckPort": hc_port} if hc.get("enabled") is True else {}),
+            "nodeSelector": gp_sel,
+            "routedCidrs": [c for c in (gp_spec.get("routedCidrs") or []) if isinstance(c, str)],
+            "matchedNodes": sorted(n["name"] for n in matched if n.get("name")),
+            "publishedNodes": published_gw_nodes,
+            "gatewayPoolNodes": companion_gw_nodes,
+            **({"advertisedRoutedCidrsByNode": member_adv_routes} if member_adv_routes else {}),
+            **({"publishedEndpoints": published_gw_eps} if published_gw_eps else {}),
+            **({"publishedInternalEndpoints": published_gw_int_eps} if published_gw_int_eps else {}),
+            **({"publishedExternalIPs": published_gw_ext_ips} if published_gw_ext_ips else {}),
+            **({"publishedPorts": published_gw_ports} if published_gw_ports else {}),
+            **({"publishedNodeSites": published_gw_sites} if published_gw_sites else {}),
+            "readyNodeCount": len(ready_matched),
+            "readyPublicIPNodeCount": len(ready_pub_matched),
+            **({"nonMasqueradeCidrs": gp_non_masq} if gp_non_masq else {}),
+            **({"masqueradeEnabled": False} if not gp_masq_en else {}),
+            **({"workerOverlapNodes": worker_overlap_nodes} if worker_overlap_nodes else {}),
+            **({"untaintedGatewayNodes": untainted_gw_nodes} if untainted_gw_nodes else {}),
+            **({"systemPoolNodes": system_pool_gw_nodes} if system_pool_gw_nodes else {}),
+        })
+
+    assignments_summary = []
+    for a_item in gw_assign_doc.get("items", []):
+        if not isinstance(a_item, dict):
+            continue
+        a_spec = a_item.get("spec", {}) if isinstance(a_item.get("spec"), dict) else {}
+        a_hc = a_spec.get("healthCheckSettings", {}) if isinstance(a_spec.get("healthCheckSettings"), dict) else {}
+        a_hc_port_raw = a_hc.get("port") if a_hc.get("port") is not None else a_hc.get("udpPort")
+        a_hc_port = (
+            a_hc_port_raw
+            if (type(a_hc_port_raw) is int and 1 <= a_hc_port_raw <= 65535)
+            else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        )
+        assignments_summary.append({
+            "name": a_item.get("metadata", {}).get("name", ""),
+            "enabled": a_spec.get("enabled") is not False,
+            "sites": [s for s in (a_spec.get("sites") or []) if isinstance(s, str)],
+            "gatewayPools": [g for g in (a_spec.get("gatewayPools") or []) if isinstance(g, str)],
+            "tunnelProtocol": str(a_spec.get("tunnelProtocol") or ""),
+            **({"healthCheckEnabled": a_hc.get("enabled") is True} if "enabled" in a_hc else {}),
+            **({"healthCheckPort": a_hc_port} if a_hc.get("enabled") is True or a_hc_port_raw is not None else {}),
+        })
+
+    peerings_summary = []
+    for p_item in gw_peerings_doc.get("items", []):
+        if not isinstance(p_item, dict):
+            continue
+        p_spec = p_item.get("spec", {}) if isinstance(p_item.get("spec"), dict) else {}
+        p_hc = p_spec.get("healthCheckSettings", {}) if isinstance(p_spec.get("healthCheckSettings"), dict) else {}
+        p_hc_port_raw = p_hc.get("port") if p_hc.get("port") is not None else p_hc.get("udpPort")
+        p_hc_port = (
+            p_hc_port_raw
+            if (type(p_hc_port_raw) is int and 1 <= p_hc_port_raw <= 65535)
+            else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        )
+        peerings_summary.append({
+            "name": p_item.get("metadata", {}).get("name", ""),
+            "enabled": p_spec.get("enabled") is not False,
+            "gatewayPools": [g for g in (p_spec.get("gatewayPools") or []) if isinstance(g, str)],
+            "tunnelProtocol": p_spec.get("tunnelProtocol", ""),
+            "healthCheckEnabled": p_hc.get("enabled") is True,
+            **({"healthCheckPort": p_hc_port} if p_hc.get("enabled") is True else {}),
+        })
+    site_peerings_summary = _extract_site_peering_records(site_peerings_doc)
+
+    missing_pod_cidr_nodes = sorted(
+        n["name"]
+        for n in all_node_records
+        if n.get("name") and parse_ipv4_cidr(n.get("podCIDR", "")) is None
+    )
+
+    flex_rc_selectors = [
+        rc.get("nodeSelector", {})
+        for rc in runtime_classes
+        if isinstance(rc, dict) and isinstance(rc.get("nodeSelector"), dict) and rc.get("nodeSelector")
+    ]
+    all_gw_selectors = [
+        gp.get("nodeSelector", {})
+        for gp in gw_pools_summary
+        if isinstance(gp.get("nodeSelector"), dict) and gp.get("nodeSelector")
+    ]
+    worker_shared_gateway_nodes = []
+    for n_rec in all_node_records:
+        n_name = n_rec.get("name", "")
+        if not n_name:
+            continue
+        n_labels = n_rec.get("labels", {}) if isinstance(n_rec.get("labels"), dict) else {}
+        n_taints = n_rec.get("taints", []) if isinstance(n_rec.get("taints"), list) else []
+        is_gw = any(_node_matches_selector(n_labels, sel) for sel in all_gw_selectors) or any(
+            isinstance(t, dict) and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY for t in n_taints
+        )
+        shares_worker = (
+            flex_label_key in n_labels
+            or any(_node_matches_selector(n_labels, r_sel) for r_sel in flex_rc_selectors)
+            or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in n_taints)
+        )
+        if is_gw and shares_worker:
+            worker_shared_gateway_nodes.append(n_name)
+    worker_shared_gateway_nodes = sorted(set(worker_shared_gateway_nodes))
+
+    all_storage_classes = []
+    nfs_storage_classes = []
+    for sc_item in storage_classes_doc.get("items", []):
+        if not isinstance(sc_item, dict):
+            continue
+        sc_meta = sc_item.get("metadata", {}) if isinstance(sc_item.get("metadata"), dict) else {}
+        sc_rec = {
+            "name": sc_meta.get("name", ""),
+            "provisioner": sc_item.get("provisioner", ""),
+            "reclaimPolicy": sc_item.get("reclaimPolicy", ""),
+            "parameters": sc_item.get("parameters", {}) if isinstance(sc_item.get("parameters"), dict) else {},
+            "mountOptions": sc_item.get("mountOptions", []) if isinstance(sc_item.get("mountOptions"), list) else [],
+            **({"labels": sc_meta["labels"]} if isinstance(sc_meta.get("labels"), dict) and sc_meta["labels"] else {}),
+        }
+        all_storage_classes.append(sc_rec)
+        if sc_item.get("provisioner") == "nfs.csi.k8s.io":
+            nfs_storage_classes.append(sc_rec)
+    ctrl_default_policy, ctrl_default_reason = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
+
+    # Obtain expected HOME StorageClasses independently of the observed StorageClass inventory:
+    # 1) CetiRun platform.json v2 ConfigMap in cetirun namespace when present,
+    # 2) canonical per-pool naming convention flex-nfs-<pool-suffix> for Flex worker pools.
+    expected_home_by_pool = {}
+    for cm_item in cetirun_cms_doc.get("items", []):
+        if not isinstance(cm_item, dict):
+            continue
+        cm_d = cm_item.get("data") if isinstance(cm_item.get("data"), dict) else {}
+        raw_plat = cm_d.get("platform.json")
+        if not isinstance(raw_plat, str) or not raw_plat.strip():
+            continue
+        try:
+            plat_doc = json.loads(raw_plat)
+        except ValueError:
+            continue
+        if not isinstance(plat_doc, dict) or plat_doc.get("version") != "v2":
+            continue
+        plat_pools = plat_doc.get("pools")
+        if not isinstance(plat_pools, dict):
+            continue
+        for p_key, p_cfg in plat_pools.items():
+            if not isinstance(p_cfg, dict) or p_cfg.get("type", "container") != "container":
+                continue
+            allowed_h = p_cfg.get("allowedHomeStorageClasses")
+            if isinstance(allowed_h, list) and allowed_h:
+                expected_home_by_pool[str(p_key)] = [str(s) for s in allowed_h if isinstance(s, str) and s]
+
+    observed_flex_pool_names = sorted({
+        str((nd.get("labels") or {}).get(flex_label_key, ""))
+        for nd in flex_nodes
+        if isinstance(nd, dict) and str((nd.get("labels") or {}).get(flex_label_key, ""))
+    })
+    for p_nm in observed_flex_pool_names:
+        if p_nm not in expected_home_by_pool:
+            expected_home_by_pool[p_nm] = [f"flex-nfs-{p_nm.removeprefix('flex-')}"]
 
     cilium_ds = ds_by_name.get("cilium")
+    cilium_op_deploy = deploy_by_name.get("cilium-operator")
+    cilium_op_spec = (
+        cilium_op_deploy.get("spec", {}).get("template", {}).get("spec", {})
+        if isinstance(cilium_op_deploy, dict)
+        and isinstance(cilium_op_deploy.get("spec"), dict)
+        and isinstance(cilium_op_deploy["spec"].get("template"), dict)
+        and isinstance(cilium_op_deploy["spec"]["template"].get("spec"), dict)
+        else {}
+    )
+    cilium_op_tolerations = (
+        cilium_op_spec.get("tolerations", []) if isinstance(cilium_op_spec.get("tolerations"), list) else []
+    )
+    cilium_op_node_selector = (
+        cilium_op_spec.get("nodeSelector", {}) if isinstance(cilium_op_spec.get("nodeSelector"), dict) else {}
+    )
+
     nfs_ctrl_deploy = deploy_by_name.get("csi-nfs-controller")
     nfs_node_ds = ds_by_name.get("csi-nfs-node")
     cilium_ver = _extract_version_from_workload(cilium_ds, container_hint="cilium")
     cilium_running_pods = _collect_running_pod_versions(cilium_pods, container_hint="cilium")
+    unbounded_ctrl_ver = _extract_version_from_workload(unbounded_ctrl_deploy, container_hint="unbounded")
+    unbounded_node_ver = _extract_version_from_workload(unbounded_node_ds, container_hint="unbounded")
+    unbounded_ver = (
+        unbounded_ctrl_ver
+        if (not unbounded_node_ver or unbounded_ctrl_ver == unbounded_node_ver)
+        else ""
+    ) or unbounded_node_ver
+    unbounded_running_pods = {
+        **_collect_running_pod_versions(unbounded_ctrl_pods, container_hint="unbounded"),
+        **_collect_running_pod_versions(unbounded_node_pods, container_hint="unbounded"),
+    }
     csi_nfs_ctrl_ver = _extract_version_from_workload(nfs_ctrl_deploy, container_hint="nfs")
     csi_nfs_node_ver = _extract_version_from_workload(nfs_node_ds, container_hint="nfs")
     csi_nfs_ctrl_running_pods = _collect_running_pod_versions(nfs_ctrl_pods, container_hint="nfs")
     csi_nfs_node_running_pods = _collect_running_pod_versions(nfs_node_pods, container_hint="nfs")
     csi_nfs_ver = csi_nfs_ctrl_ver or csi_nfs_node_ver
-    flex_versions_by_node = _extract_flex_node_versions(flex_nodes)
+    flex_versions_by_node = _extract_flex_node_versions([*flex_nodes, *flex_gateway_nodes])
     observed_flex_vers = {v for v in flex_versions_by_node.values() if v}
     flex_node_ver = (
         next(iter(observed_flex_vers))
@@ -1388,6 +3036,10 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         "versions": {
             "aksFlexNode": flex_node_ver,
             "aksFlexNodeByNode": flex_versions_by_node,
+            "unbounded": unbounded_ver,
+            "unboundedController": unbounded_ctrl_ver,
+            "unboundedNode": unbounded_node_ver,
+            "unboundedRunningPods": unbounded_running_pods,
             "cilium": cilium_ver,
             "ciliumRunningPods": cilium_running_pods,
             "csiDriverNfs": csi_nfs_ver,
@@ -1405,6 +3057,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
                 {
                     "name": pool.get("name", ""),
                     **({"type": pool.get("type", "")} if isinstance(pool.get("type"), str) and pool.get("type") else {}),
+                    "mode": str(pool.get("mode") or ""),
                     "localDNSMode": _pool_local_dns_mode(pool),
                 }
                 for pool in agent_pools
@@ -1416,28 +3069,48 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
                 "proxyRedirectionMechanism": istio_components.get("proxyRedirectionMechanism", ""),
             },
         },
+        "unbounded": {
+            "installed": bool(unbounded_components or sites_summary or gw_pools_summary),
+            "observedAt": gw_pool_nodes_observed_at,
+            "gatewayPoolNodesObservedAt": gw_pool_nodes_observed_at,
+            "version": unbounded_ver,
+            "controllerReady": unbounded_ctrl_ready,
+            "nodeDaemonSetReady": unbounded_node_ds_ready,
+            "manageSameSitePodRoutes": _parse_unbounded_manage_same_site_pod_routes(unbounded_cfg_cm),
+            "sameSiteWireguardPort": _parse_unbounded_same_site_wireguard_port(unbounded_cfg_cm),
+            "nodeHealthCheckPort": _parse_unbounded_node_healthcheck_port(unbounded_cfg_cm),
+            "sites": sites_summary,
+            "gatewayPools": gw_pools_summary,
+            "siteGatewayPoolAssignments": assignments_summary,
+            "gatewayPoolPeerings": peerings_summary,
+            **({"sitePeerings": site_peerings_summary} if site_peerings_summary else {}),
+            "missingPodCIDRNodes": missing_pod_cidr_nodes,
+            **({"workerSharedGatewayNodes": worker_shared_gateway_nodes} if worker_shared_gateway_nodes else {}),
+        },
         "cilium": {
             "version": cilium_ver,
             "configMap": cilium_data,
-            "clusterPoolIPv4CIDR": cilium_data.get("cluster-pool-ipv4-cidr", ""),
-            "bpfLbSockHostnsOnly": cilium_data.get("bpf-lb-sock-hostns-only", ""),
-            "kubeProxyReplacement": kpr_enabled,
-            "wireguardEnabled": str(cilium_data.get("enable-wireguard", "")).lower() == "true",
-            "strictModeEgress": str(
-                cilium_data.get(
-                    "enable-encryption-strict-mode-egress",
-                    cilium_data.get("enable-encryption-strict-mode", ""),
-                )
-            ).lower() == "true",
-            "strictModeEgressCIDR": str(
-                cilium_data.get(
-                    "encryption-strict-egress-cidr",
-                    cilium_data.get("encryption-strict-mode-cidr", ""),
-                )
+            "ipamMode": str(cilium_data.get("ipam", "")).strip().lower(),
+            "routingMode": str(cilium_data.get("routing-mode", "")).strip().lower(),
+            "ipv4NativeRoutingCIDR": str(
+                cilium_data.get("ipv4-native-routing-cidr")
+                or cilium_data.get("native-routing-cidr")
+                or ""
             ).strip(),
-            "strictModeIngress": str(
-                cilium_data.get("enable-encryption-strict-mode-ingress", "")
-            ).lower() == "true",
+            "ipv4Masquerade": _parse_cm_bool_strict(cilium_data, "enable-ipv4-masquerade"),
+            "tunnelProtocol": str(cilium_data.get("tunnel-protocol", "")).strip().lower(),
+            "devices": str(cilium_data.get("devices", "")).strip(),
+            "bpfLbSock": str(cilium_data.get("bpf-lb-sock", "")).strip().lower(),
+            "bpfLbSockHostnsOnly": str(cilium_data.get("bpf-lb-sock-hostns-only", "")).strip().lower(),
+            "kubeProxyReplacement": kpr_enabled,
+            "wireguardEnabled": _parse_cm_bool_strict(cilium_data, "enable-wireguard", default_when_absent=(False if cilium_data else None)),
+            "ipsecEnabled": _parse_cm_bool_strict(cilium_data, "enable-ipsec", default_when_absent=(False if cilium_data else None)),
+            "encryptNodeEnabled": _parse_cm_bool_strict(cilium_data, "encrypt-node", default_when_absent=(False if cilium_data else None)),
+            "bpfMasquerade": _parse_cm_bool_strict(cilium_data, "enable-bpf-masquerade"),
+            "hostLegacyRouting": _parse_cm_bool_strict(cilium_data, "enable-host-legacy-routing"),
+            "autoDirectNodeRoutes": _parse_cm_bool_strict(cilium_data, "auto-direct-node-routes"),
+            "operatorTolerations": cilium_op_tolerations,
+            "operatorNodeSelector": cilium_op_node_selector,
             "mtu": int(cilium_data["mtu"]) if str(cilium_data.get("mtu", "")).isdigit() else None,
             "unreachableNodes": unreachable_nodes,
             "controllersFailing": controllers_failing,
@@ -1447,7 +3120,15 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "kubeProxyReplacement": kpr_enabled,
             "serviceOwners": service_owners,
             "unboundedComponents": unbounded_components,
+            "aksServiceOwnerPresent": aks_service_owner_present,
             "flexServiceOwnerPresent": flex_service_owner_present,
+            "kubeProxyReadyNodes": sorted(ready_kp_nodes),
+            "kubeProxyScheduledNodes": sorted(scheduled_kp_nodes),
+            "unboundedKubeProxyReadyNodes": sorted(ready_unbounded_kp_nodes),
+            "unboundedKubeProxyScheduledNodes": sorted(scheduled_unb_kp_nodes),
+            **({"overlappingServiceProxyNodes": overlapping_proxy_nodes} if overlapping_proxy_nodes else {}),
+            **({"missingAksServiceProxyNodes": missing_aks_kp_nodes} if missing_aks_kp_nodes else {}),
+            **({"missingFlexServiceProxyNodes": missing_flex_unb_kp_nodes} if missing_flex_unb_kp_nodes else {}),
             "ciliumReadyOnAllNodes": cilium_ready_on_all_nodes,
             **({"missingCiliumNodes": missing_cilium_nodes} if missing_cilium_nodes else {}),
         },
@@ -1455,12 +3136,18 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             "drivers": csi_names,
             "nfsControllerOnFlex": nfs_controller_on_flex,
             "nfsControllerReadyOnSystem": nfs_controller_ready_on_system,
+            "nfsControllerDefaultOnDelete": ctrl_default_policy,
+            **({"nfsControllerDefaultOnDeleteReason": ctrl_default_reason} if ctrl_default_reason != "ok" else {}),
             "nfsNodeReadyOnFlex": nfs_node_ready_on_flex,
+            "nfsStorageClasses": nfs_storage_classes,
+            "storageClasses": all_storage_classes,
+            **({"expectedHomeStorageClassesByPool": expected_home_by_pool} if expected_home_by_pool else {}),
             **({"missingNfsNodeFlexNodes": missing_nfs_node_flex} if missing_nfs_node_flex else {}),
         },
         "nodes": {
             "aks": aks_nodes,
             "flex": flex_nodes,
+            **({"flexGateways": flex_gateway_nodes} if flex_gateway_nodes else {}),
         },
         "runtimeClasses": runtime_classes,
         "networks": {
@@ -1500,18 +3187,18 @@ def _merge_external_measurements(snapshot, measurements):
 
     if isinstance(measurements.get("firewall"), dict):
         snapshot["firewall"] = copy.deepcopy(measurements["firewall"])
-    if isinstance(measurements.get("connectivity"), dict):
-        snapshot["connectivity"] = copy.deepcopy(measurements["connectivity"])
     if "measuredPathMTU" in measurements:
         snapshot["measuredPathMTU"] = measurements["measuredPathMTU"]
 
     meas_versions = measurements.get("versions")
     if isinstance(meas_versions, dict):
-        for key in ("cilium", "csiDriverNfs"):
+        for key in ("unbounded", "cilium", "csiDriverNfs"):
             if not snapshot["versions"].get(key) and isinstance(meas_versions.get(key), str):
-                snapshot["versions"][key] = meas_versions[key]
+                snapshot["versions"][key] = meas_versions[key].lstrip("v")
                 if key == "cilium" and not snapshot["cilium"].get("version"):
-                    snapshot["cilium"]["version"] = meas_versions[key]
+                    snapshot["cilium"]["version"] = meas_versions[key].lstrip("v")
+                if key == "unbounded" and isinstance(snapshot.get("unbounded"), dict) and not snapshot["unbounded"].get("version"):
+                    snapshot["unbounded"]["version"] = meas_versions[key].lstrip("v")
         if isinstance(meas_versions.get("aksFlexNodeByNode"), dict):
             by_node = snapshot["versions"].setdefault("aksFlexNodeByNode", {})
             for node_name, ver in meas_versions["aksFlexNodeByNode"].items():
@@ -1542,9 +3229,13 @@ def _merge_external_measurements(snapshot, measurements):
 
     meas_hosts = measurements.get("flexHostReadiness")
     if isinstance(meas_hosts, list):
+        nodes_section = snapshot.get("nodes", {}) if isinstance(snapshot.get("nodes"), dict) else {}
         live_kernels = {
             node.get("name", ""): node.get("kernelVersion", "")
-            for node in snapshot.get("nodes", {}).get("flex", [])
+            for node in (
+                *(nodes_section.get("flex", []) if isinstance(nodes_section.get("flex"), list) else []),
+                *(nodes_section.get("flexGateways", []) if isinstance(nodes_section.get("flexGateways"), list) else []),
+            )
             if isinstance(node, dict) and node.get("name")
         }
         merged_hosts = []
@@ -1560,12 +3251,105 @@ def _merge_external_measurements(snapshot, measurements):
             merged_hosts.append(item)
         snapshot["flexHostReadiness"] = merged_hosts
 
+    meas_csi = measurements.get("csi")
+    if isinstance(meas_csi, dict):
+        if isinstance(meas_csi.get("expectedHomeStorageClassesByPool"), dict):
+            snapshot["csi"]["expectedHomeStorageClassesByPool"] = copy.deepcopy(
+                meas_csi["expectedHomeStorageClassesByPool"]
+            )
+        elif isinstance(meas_csi.get("expectedHomeStorageClasses"), list):
+            snapshot["csi"]["expectedHomeStorageClasses"] = copy.deepcopy(
+                meas_csi["expectedHomeStorageClasses"]
+            )
+    if isinstance(measurements.get("expectedHomeStorageClassesByPool"), dict):
+        snapshot["csi"]["expectedHomeStorageClassesByPool"] = copy.deepcopy(
+            measurements["expectedHomeStorageClassesByPool"]
+        )
+
     meas_cilium = measurements.get("cilium")
     if isinstance(meas_cilium, dict):
         if type(meas_cilium.get("unreachableNodes")) is int and meas_cilium["unreachableNodes"] >= 0:
             snapshot["cilium"]["unreachableNodes"] = meas_cilium["unreachableNodes"]
         if type(meas_cilium.get("controllersFailing")) is int and meas_cilium["controllersFailing"] >= 0:
             snapshot["cilium"]["controllersFailing"] = meas_cilium["controllersFailing"]
+        if isinstance(meas_cilium.get("bpfCoexistence"), dict):
+            snapshot["cilium"]["bpfCoexistence"] = copy.deepcopy(meas_cilium["bpfCoexistence"])
+        if type(meas_cilium.get("ciliumVxlanPresent")) is bool:
+            snapshot["cilium"]["ciliumVxlanPresent"] = meas_cilium["ciliumVxlanPresent"]
+
+
+def _glob_can_match_prefix(glob_pat, prefix):
+    """Return True iff glob_pat (using '*' wildcards) matches at least one string starting with prefix."""
+    p_len = len(prefix)
+    states = {(0, 0)}
+    visited = set()
+    queue = [(0, 0)]
+    while queue:
+        i, j = queue.pop()
+        if (i, j) in visited:
+            continue
+        visited.add((i, j))
+        states.add((i, j))
+        if i == len(glob_pat):
+            continue
+        ch = glob_pat[i]
+        if ch == "*":
+            # '*' matches zero characters
+            queue.append((i + 1, j))
+            # '*' matches one or more characters
+            if j < p_len:
+                queue.append((i, j + 1))
+        else:
+            if j < p_len:
+                if ch == prefix[j]:
+                    queue.append((i + 1, j + 1))
+            else:
+                # Prefix already satisfied; literal extends suffix
+                queue.append((i + 1, p_len))
+    return (len(glob_pat), p_len) in states
+
+
+def validate_cilium_devices(raw_devices):
+    """Verify Cilium devices restricts BPF to physical/VM NICs and excludes all forbidden tunnel interfaces."""
+    has_braces = False
+    if isinstance(raw_devices, list):
+        if not raw_devices or not all(isinstance(x, str) and x.strip() for x in raw_devices):
+            return False, [], "missing-cilium-devices"
+        tokens = [x.strip() for x in raw_devices]
+        has_braces = any("{" in tok or "}" in tok for tok in tokens)
+    elif isinstance(raw_devices, str) and raw_devices.strip():
+        inner = raw_devices.strip()
+        if "{" in inner or "}" in inner:
+            has_braces = True
+            if inner.startswith("{") and inner.endswith("}"):
+                inner = inner[1:-1].strip()
+            if "{" in inner or "}" in inner:
+                return False, [], "malformed-cilium-devices-pattern"
+        tokens = [tok.strip() for tok in re.split(r"[\s,]+", inner) if tok.strip()]
+    else:
+        return False, [], "missing-cilium-devices"
+
+    if not tokens:
+        return False, [], "missing-cilium-devices"
+    for tok in tokens:
+        if tok in ("*", "+", ".*"):
+            return False, tokens, "cilium-devices-wildcard-forbidden"
+        if any(ch in tok for ch in ("?", "[", "]", "(", ")", "|", "^", "$", "\\", "{", "}")):
+            return False, tokens, "malformed-cilium-devices-pattern"
+        glob_pat = tok.replace("+", "*")
+        for exact_forbidden in FORBIDDEN_CILIUM_DEVICE_EXACT:
+            if fnmatch.fnmatchcase(exact_forbidden, glob_pat):
+                return False, tokens, f"cilium-devices-matches-tunnel-interface:{exact_forbidden}"
+        for prefix in FORBIDDEN_CILIUM_DEVICE_PREFIXES:
+            if _glob_can_match_prefix(glob_pat, prefix):
+                matched_label = tok if ("*" not in glob_pat) else f"{prefix}*"
+                return False, tokens, f"cilium-devices-matches-tunnel-interface:{matched_label}"
+        for sample in TUNNEL_INTERFACE_SAMPLES:
+            if fnmatch.fnmatchcase(sample, glob_pat):
+                return False, tokens, f"cilium-devices-matches-tunnel-interface:{sample}"
+    if has_braces:
+        return False, tokens, "malformed-cilium-devices-braces"
+    return True, tokens, ""
 
 
 def _check_entry(name, status, reason, details=None):
@@ -1657,19 +3441,46 @@ def check_cni_service_ownership(
     elif len(active_cnis) > 1 or active_cnis[0] != "cilium":
         issues.append("conflicting-or-unsupported-cni-owner")
 
-    has_unbounded_kp = "unbounded-net-kube-proxy" in service_owners or "unbounded-net-kube-proxy" in unbounded
+    has_unbounded_kp = "unbounded-net-kube-proxy" in service_owners or any(
+        isinstance(c, str) and c.startswith("unbounded-net-kube-proxy") for c in unbounded
+    )
     if kpr and has_unbounded_kp:
         issues.append("conflicting-service-owners:kubeProxyReplacement+unbounded-net-kube-proxy")
     if kpr and "kube-proxy" in service_owners:
         issues.append("conflicting-service-owners:kubeProxyReplacement+kube-proxy")
+    if kpr:
+        issues.append("cilium-kube-proxy-replacement-unsupported")
+
+    non_kpr_owners = [o for o in service_owners if o != "cilium-kube-proxy-replacement"]
     if len(service_owners) == 0:
         issues.append("missing-service-forwarding-owner")
-    elif len(service_owners) > 1:
-        issues.append("multiple-service-forwarding-owners")
+    else:
+        if "kube-proxy" not in non_kpr_owners:
+            issues.append("missing-aks-kube-proxy-service-owner")
+        if "unbounded-net-kube-proxy" not in non_kpr_owners:
+            issues.append("missing-unbounded-net-kube-proxy-service-owner")
+        unknown_owners = [o for o in non_kpr_owners if o not in ("kube-proxy", "unbounded-net-kube-proxy")]
+        if unknown_owners:
+            issues.append("conflicting-service-forwarding-owners:" + ",".join(sorted(unknown_owners)))
+    if cni_ownership.get("aksServiceOwnerPresent") is False:
+        issues.append("missing-aks-service-forwarding-owner")
     if cni_ownership.get("flexServiceOwnerPresent") is not True:
         issues.append("missing-flex-service-forwarding-owner")
     if cilium_ready_flag is False:
         issues.append("cilium-not-ready-on-all-nodes")
+
+    overlapping_proxies = sorted({
+        n for n in (cni_ownership.get("overlappingServiceProxyNodes") or [])
+        if isinstance(n, str) and n
+    })
+    missing_aks_kp = sorted({
+        n for n in (cni_ownership.get("missingAksServiceProxyNodes") or [])
+        if isinstance(n, str) and n
+    })
+    missing_flex_kp = sorted({
+        n for n in (cni_ownership.get("missingFlexServiceProxyNodes") or [])
+        if isinstance(n, str) and n
+    })
 
     if expected_aks_nodes is not None or expected_flex_nodes is not None:
         aks_expected = sorted({n for n in (expected_aks_nodes or []) if isinstance(n, str) and n})
@@ -1677,6 +3488,35 @@ def check_cni_service_ownership(
         expected_all = sorted(set(aks_expected) | set(flex_expected))
         if not aks_expected:
             blocked_issues.append("no-aks-nodes-observed")
+        kp_ready_raw = cni_ownership.get("kubeProxyReadyNodes")
+        unb_kp_ready_raw = cni_ownership.get("unboundedKubeProxyReadyNodes")
+        if kp_ready_raw is None or unb_kp_ready_raw is None:
+            blocked_issues.append("missing-service-proxy-pod-locations")
+        elif not isinstance(kp_ready_raw, list) or not isinstance(unb_kp_ready_raw, list):
+            issues.append("service-proxy-pod-locations-invalid")
+        else:
+            kp_ready = {n for n in kp_ready_raw if isinstance(n, str) and n}
+            kp_sched_raw = cni_ownership.get("kubeProxyScheduledNodes")
+            kp_sched = (
+                {n for n in kp_sched_raw if isinstance(n, str) and n}
+                if isinstance(kp_sched_raw, list)
+                else set(kp_ready)
+            )
+            unb_ready = {n for n in unb_kp_ready_raw if isinstance(n, str) and n}
+            unb_sched_raw = cni_ownership.get("unboundedKubeProxyScheduledNodes")
+            unb_sched = (
+                {n for n in unb_sched_raw if isinstance(n, str) and n}
+                if isinstance(unb_sched_raw, list)
+                else set(unb_ready)
+            )
+            computed_overlaps = (
+                (kp_sched & unb_sched)
+                | (kp_sched & set(flex_expected))
+                | (unb_sched & set(aks_expected))
+            )
+            overlapping_proxies = sorted(set(overlapping_proxies) | computed_overlaps)
+            missing_aks_kp = sorted(set(missing_aks_kp) | (set(aks_expected) - kp_ready))
+            missing_flex_kp = sorted(set(missing_flex_kp) | (set(flex_expected) - unb_ready))
         if expected_all:
             if cilium_running_pods is None:
                 blocked_issues.append("missing-cilium-pod-readiness-evidence")
@@ -1693,11 +3533,21 @@ def check_cni_service_ownership(
                 if missing_cilium and "cilium-not-ready-on-all-nodes" not in issues:
                     issues.append("cilium-not-ready-on-all-nodes")
 
+    if overlapping_proxies and "overlapping-service-proxies-on-nodes" not in issues:
+        issues.append("overlapping-service-proxies-on-nodes")
+    if missing_aks_kp and "missing-aks-service-forwarding-owner" not in issues:
+        issues.append("missing-aks-service-forwarding-owner")
+    if missing_flex_kp and "missing-flex-service-forwarding-owner" not in issues:
+        issues.append("missing-flex-service-forwarding-owner")
+
     details = {
         "activeCNIs": active_cnis,
         "serviceOwners": service_owners,
         "kubeProxyReplacement": kpr,
         **({"missingCiliumNodes": missing_cilium} if missing_cilium else {}),
+        **({"overlappingServiceProxyNodes": overlapping_proxies} if overlapping_proxies else {}),
+        **({"missingAksServiceProxyNodes": missing_aks_kp} if missing_aks_kp else {}),
+        **({"missingFlexServiceProxyNodes": missing_flex_kp} if missing_flex_kp else {}),
     }
     if issues:
         return _check_entry("cni-service-ownership", "failed", ";".join(issues), details)
@@ -1706,7 +3556,7 @@ def check_cni_service_ownership(
     return _check_entry(
         "cni-service-ownership",
         "passed",
-        "single-cni-and-service-owner-verified",
+        "cilium-and-split-service-owners-verified",
         details,
     )
 
@@ -1847,65 +3697,2655 @@ def check_flex_taints(flex_nodes):
     )
 
 
-def recommend_profile_and_mtu(connectivity, path_mtu):
-    if not isinstance(connectivity, dict):
-        return None, None, None, _check_entry("path-mtu", "blocked", "missing-connectivity-topology")
+def validate_node_site_pod_cidrs(nodes, sites, *, global_pod_cidr_nets=None):
+    """Validate per-node PodCIDR Site containment and pairwise per-node PodCIDR non-overlap."""
+    result = {
+        "missingPodCIDRNodes": [],
+        "unmappedSiteNodes": [],
+        "outOfSiteNodePodCIDRs": [],
+        "outOfGlobalNodePodCIDRs": [],
+        "overlappingNodePodCIDRs": [],
+        "overlappingSiteCIDRs": [],
+    }
+    if not isinstance(nodes, dict) or not isinstance(sites, list):
+        return result
 
-    direct_l3 = connectivity.get("directPrivateL3")
-    boundary_vpn = connectivity.get("boundaryTunnel")
-    nat_only = connectivity.get("natOnlyWithoutVPN")
-    flags = [flag for flag in (direct_l3, boundary_vpn, nat_only) if flag is True]
-    if len(flags) != 1 or any(type(flag) is not bool for flag in (direct_l3, boundary_vpn, nat_only)):
-        return None, None, None, _check_entry(
-            "path-mtu", "blocked", "ambiguous-or-missing-connectivity-profile"
-        )
+    sites_by_name = {}
+    parsed_site_node_nets = {}
+    parsed_site_pod_nets = {}
+    for s_doc in sites:
+        if not isinstance(s_doc, dict) or not s_doc.get("name"):
+            continue
+        s_name = s_doc["name"]
+        sites_by_name[s_name] = s_doc
+        parsed_site_node_nets[s_name] = [
+            net for c in (s_doc.get("nodeCidrs") or []) if (net := parse_ipv4_cidr(c)) is not None
+        ]
+        parsed_site_pod_nets[s_name] = [
+            net for c in (s_doc.get("podCidrs") or []) if (net := parse_ipv4_cidr(c)) is not None
+        ]
 
-    if type(path_mtu) is not int or path_mtu < 1280 or path_mtu > 9000:
-        return None, None, None, _check_entry(
-            "path-mtu", "failed", "measured-path-mtu-missing-or-out-of-range"
-        )
+    site_names_sorted = sorted(sites_by_name)
+    for idx, left_s in enumerate(site_names_sorted):
+        for right_s in site_names_sorted[idx + 1 :]:
+            for ln in parsed_site_pod_nets.get(left_s, []):
+                for rn in parsed_site_pod_nets.get(right_s, []):
+                    if ln.overlaps(rn):
+                        result["overlappingSiteCIDRs"].append(f"podCidrs:{left_s}({ln})<->{right_s}({rn})")
+            for ln in parsed_site_node_nets.get(left_s, []):
+                for rn in parsed_site_node_nets.get(right_s, []):
+                    if ln.overlaps(rn):
+                        result["overlappingSiteCIDRs"].append(f"nodeCidrs:{left_s}({ln})<->{right_s}({rn})")
 
-    if direct_l3:
-        if path_mtu < 1350:
-            return "Profile A", path_mtu, True, _check_entry(
-                "path-mtu",
-                "failed",
-                "underlay-path-mtu-below-minimum-1350",
-                {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": path_mtu},
+    all_nodes = []
+    for group_key in ("aks", "flex", "flexGateways"):
+        grp = nodes.get(group_key, [])
+        if isinstance(grp, list):
+            for nd in grp:
+                if isinstance(nd, dict) and nd.get("name"):
+                    all_nodes.append(nd)
+
+    observed_node_cidrs = []
+    for nd in all_nodes:
+        n_name = nd["name"]
+        labels = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+        internal_ips = [
+            addr for raw in (nd.get("internalIPs") or []) if (addr := parse_ipv4_address(raw)) is not None
+        ]
+        ip_matched_sites = sorted({
+            s_name
+            for s_name, nets in parsed_site_node_nets.items()
+            if any(addr in net for addr in internal_ips for net in nets)
+        })
+        label_site = labels.get("unbounded-cloud.io/site", "") if isinstance(labels.get("unbounded-cloud.io/site"), str) else ""
+        resolved_site = ""
+        if label_site:
+            if label_site not in sites_by_name:
+                result["unmappedSiteNodes"].append(f"{n_name}:unknown-site-label:{label_site}")
+            elif ip_matched_sites and label_site not in ip_matched_sites:
+                result["unmappedSiteNodes"].append(f"{n_name}:site-label-ip-mismatch:{label_site}")
+            else:
+                resolved_site = label_site
+        elif len(ip_matched_sites) == 1:
+            resolved_site = ip_matched_sites[0]
+        elif len(ip_matched_sites) > 1:
+            result["unmappedSiteNodes"].append(f"{n_name}:ambiguous-site-ip:{','.join(ip_matched_sites)}")
+        else:
+            result["unmappedSiteNodes"].append(n_name)
+
+        n_pod_cidr = parse_ipv4_cidr(nd.get("podCIDR", ""))
+        if n_pod_cidr is None:
+            result["missingPodCIDRNodes"].append(n_name)
+            continue
+        observed_node_cidrs.append((n_name, n_pod_cidr))
+        if global_pod_cidr_nets and not any(n_pod_cidr.subnet_of(parent) for parent in global_pod_cidr_nets):
+            result["outOfGlobalNodePodCIDRs"].append({"node": n_name, "podCIDR": str(n_pod_cidr)})
+        if resolved_site:
+            s_pod_nets = parsed_site_pod_nets.get(resolved_site, [])
+            if not s_pod_nets or not any(n_pod_cidr.subnet_of(s_net) for s_net in s_pod_nets):
+                result["outOfSiteNodePodCIDRs"].append({
+                    "node": n_name,
+                    "site": resolved_site,
+                    "podCIDR": str(n_pod_cidr),
+                    "sitePodCidrs": sites_by_name[resolved_site].get("podCidrs", []),
+                })
+
+    observed_node_cidrs.sort(key=lambda pair: pair[0])
+    for idx, (left_n, left_cidr) in enumerate(observed_node_cidrs):
+        for right_n, right_cidr in observed_node_cidrs[idx + 1 :]:
+            if left_cidr.overlaps(right_cidr):
+                result["overlappingNodePodCIDRs"].append({
+                    "leftNode": left_n,
+                    "leftPodCIDR": str(left_cidr),
+                    "rightNode": right_n,
+                    "rightPodCIDR": str(right_cidr),
+                })
+
+    return result
+
+
+def _parse_wireguard_gateway_reachability_map(entry):
+    """Extract per-member WireGuard endpoint reachability observations from a firewall entry."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return None
+    if "port" in entry and entry.get("port") is not None:
+        return None
+    raw_gw = entry.get("gatewayEndpoints") if "gatewayEndpoints" in entry else entry.get("gatewayPorts")
+    if isinstance(raw_gw, dict):
+        return raw_gw
+    if isinstance(raw_gw, list):
+        out = {}
+        for item in raw_gw:
+            if not isinstance(item, dict) or not isinstance(item.get("node"), str) or not item["node"].strip():
+                return None
+            out[item["node"].strip()] = item
+        return out
+    return None
+
+
+def _published_gateway_port(gp, node_name):
+    """Return the published WireGuard UDP port for node_name in GatewayPool summary gp, or None."""
+    if not isinstance(gp, dict) or not isinstance(node_name, str) or not node_name:
+        return None
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    ports_map = gp.get("publishedPorts")
+    if isinstance(ports_map, dict):
+        p_val = ports_map.get(node_name)
+        if type(p_val) is int and wg_min <= p_val <= wg_max:
+            return p_val
+    eps_map = gp.get("publishedEndpoints")
+    if isinstance(eps_map, dict) and isinstance(eps_map.get(node_name), list) and eps_map[node_name]:
+        first_ep = eps_map[node_name][0]
+        if isinstance(first_ep, dict):
+            ep_port = first_ep.get("port")
+            if type(ep_port) is int and wg_min <= ep_port <= wg_max:
+                return ep_port
+    return None
+
+
+def _serving_gateway_names_for_pool(gp):
+    """Return serving member names for a GatewayPool summary record."""
+    if not isinstance(gp, dict):
+        return []
+    has_pub = isinstance(gp.get("publishedNodes"), list)
+    pub_set = {str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n}
+    has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+    gpn_set = {str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n}
+    if has_pub:
+        return sorted(pub_set & gpn_set) if has_gpn else sorted(pub_set)
+    return sorted(str(n) for n in (gp.get("matchedNodes") or []) if isinstance(n, str) and n)
+
+
+def _resolve_member_selected_internal_endpoint(nd_obj, gp, m_name):
+    """Resolve the internal IPv4 address and port that same-Site peers select for gateway member m_name."""
+    default_port = _published_gateway_port(gp, m_name)
+    pub_int_eps = (
+        gp.get("publishedInternalEndpoints")
+        if isinstance(gp, dict) and isinstance(gp.get("publishedInternalEndpoints"), dict)
+        else {}
+    )
+    if m_name in pub_int_eps and isinstance(pub_int_eps[m_name], list) and pub_int_eps[m_name]:
+        first_ep = pub_int_eps[m_name][0]
+        if isinstance(first_ep, dict) and parse_ipv4_address(first_ep.get("ip", "")) is not None:
+            ep_port = first_ep.get("port") if type(first_ep.get("port")) is int else default_port
+            return {"ip": first_ep["ip"], "port": ep_port}
+        return {"ip": None, "port": default_port}
+
+    pub_int_ips = (
+        gp.get("publishedInternalIPs")
+        if isinstance(gp, dict) and isinstance(gp.get("publishedInternalIPs"), dict)
+        else {}
+    )
+    if m_name in pub_int_ips and isinstance(pub_int_ips[m_name], list) and pub_int_ips[m_name]:
+        first_ip = pub_int_ips[m_name][0]
+        if isinstance(first_ip, str) and parse_ipv4_address(first_ip) is not None:
+            return {"ip": first_ip, "port": default_port}
+        return {"ip": None, "port": default_port}
+
+    int_ips = [
+        ip for ip in ((nd_obj.get("internalIPs") if isinstance(nd_obj, dict) else None) or [])
+        if isinstance(ip, str) and parse_ipv4_address(ip) is not None
+    ]
+    return {"ip": int_ips[0] if int_ips else None, "port": default_port}
+
+
+def _collect_local_gateway_leg_expectations(unbounded, nodes):
+    """Collect expected published internal IP and port per serving AKS (External) and Flex (Internal) gateway member."""
+    aks_local = {}
+    flex_local = {}
+    if not isinstance(unbounded, dict):
+        return aks_local, flex_local
+    nodes_by_name = {}
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if isinstance(nd, dict) and isinstance(nd.get("name"), str) and nd["name"]:
+                    nodes_by_name[nd["name"]] = nd
+    for gp in (unbounded.get("gatewayPools") or []):
+        if not isinstance(gp, dict):
+            continue
+        gp_type = gp.get("type", "")
+        target_map = aks_local if gp_type == "External" else (flex_local if gp_type == "Internal" else None)
+        if target_map is None:
+            continue
+        for m_name in _serving_gateway_names_for_pool(gp):
+            target_map[m_name] = _resolve_member_selected_internal_endpoint(
+                nodes_by_name.get(m_name, {}), gp, m_name
             )
-        # Cilium automatically subtracts VXLAN + WireGuard overhead; never subtract manually.
-        return "Profile A", path_mtu, True, _check_entry(
-            "path-mtu",
-            "passed",
-            "profile-a-direct-l3-underlay-mtu",
-            {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": path_mtu, "manualSubtractionApplied": False},
-        )
+    return aks_local, flex_local
 
-    if boundary_vpn:
-        if path_mtu < 1350:
-            return "Profile B", path_mtu, True, _check_entry(
-                "path-mtu",
-                "failed",
-                "underlay-path-mtu-below-minimum-1350",
-                {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": path_mtu},
+
+def _flex_local_gateway_hop_required(unbounded, nodes):
+    """Return False only when no Internal GatewayPool exists and all Flex Sites use confirmed direct External assignments."""
+    if not isinstance(unbounded, dict):
+        return True
+    gw_pools = [g for g in (unbounded.get("gatewayPools") or []) if isinstance(g, dict)]
+    if any(g.get("type") == "Internal" for g in gw_pools):
+        return True
+    ext_names = {g["name"] for g in gw_pools if g.get("type") == "External" and g.get("name")}
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    if len(sites) < 2 or not ext_names:
+        return True
+    aks_nodes = (nodes.get("aks") or []) if isinstance(nodes, dict) else []
+    sites_by_name = {s["name"]: s for s in sites}
+    aks_sites = set()
+    for nd in aks_nodes:
+        if not isinstance(nd, dict):
+            continue
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            aks_sites.add(lbl_s)
+            continue
+        for raw_ip in (nd.get("internalIPs") or []):
+            addr = parse_ipv4_address(raw_ip)
+            if addr is not None:
+                for s_nm, s_doc in sites_by_name.items():
+                    if any(
+                        addr in net
+                        for raw_c in (s_doc.get("nodeCidrs") or [])
+                        if (net := parse_ipv4_cidr(raw_c)) is not None
+                    ):
+                        aks_sites.add(s_nm)
+    if not aks_sites and "cluster" in sites_by_name:
+        aks_sites.add("cluster")
+    flex_sites = [s_nm for s_nm in sites_by_name if s_nm not in aks_sites]
+    if not flex_sites:
+        return True
+    direct_ext_sites = set()
+    for assign in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+            continue
+        if assign.get("tunnelProtocol") != "WireGuard":
+            continue
+        a_gps = {g for g in (assign.get("gatewayPools") or []) if isinstance(g, str)}
+        if a_gps & ext_names:
+            for s_nm in (assign.get("sites") or []):
+                if isinstance(s_nm, str):
+                    direct_ext_sites.add(s_nm)
+    return not set(flex_sites).issubset(direct_ext_sites)
+
+
+def _local_wireguard_leg_valid(entry, expected_members, *, applicable=True):
+    """Verify site-local WireGuard reachability and return path across all serving gateway members and ports."""
+    if not applicable:
+        return True
+    if not isinstance(entry, dict) or entry.get("reachable") is not True or not expected_members:
+        return False
+    gw_map = _parse_wireguard_gateway_reachability_map(entry)
+    if not isinstance(gw_map, dict) or not set(expected_members).issubset(set(gw_map)):
+        return False
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    for m_name, exp in expected_members.items():
+        obs = gw_map.get(m_name)
+        if not isinstance(obs, dict) or obs.get("reachable") is not True:
+            return False
+        if not (obs.get("returnReachable") is True or obs.get("bidirectional") is True):
+            return False
+        parsed = _parse_endpoint_ip_port(obs)
+        if parsed is None:
+            return False
+        probed_ip, probed_port = parsed
+        exp_ip = exp.get("ip")
+        exp_port = exp.get("port")
+        if exp_ip is None or type(exp_port) is not int or not (wg_min <= exp_port <= wg_max):
+            return False
+        if probed_ip != exp_ip or probed_port != exp_port:
+            return False
+    return True
+
+
+def _collect_expected_healthcheck_sessions(unbounded, nodes=None):
+    """Collect enabled inner-tunnel UDP health-check sessions keyed by (role, source, peer, port)."""
+    if not isinstance(unbounded, dict):
+        return None
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    gw_pools = [g for g in (unbounded.get("gatewayPools") or []) if isinstance(g, dict) and g.get("name")]
+    gw_pools_by_name = {g["name"]: g for g in gw_pools}
+
+    def _node_site_for_hc(nd, *, is_aks=False):
+        if not isinstance(nd, dict):
+            return ""
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            return lbl_s
+        matched = [
+            s_nm
+            for s_nm, s_doc in sites_by_name.items()
+            if any(
+                addr in net
+                for raw_ip in (nd.get("internalIPs") or [])
+                if (addr := parse_ipv4_address(raw_ip)) is not None
+                for raw_c in (s_doc.get("nodeCidrs") or [])
+                if (net := parse_ipv4_cidr(raw_c)) is not None
             )
-        return "Profile B", path_mtu, True, _check_entry(
-            "path-mtu",
-            "passed",
-            "profile-b-boundary-tunnel-underlay-mtu",
-            {"measuredPathMTU": path_mtu, "recommendedCiliumMTU": path_mtu, "manualSubtractionApplied": False},
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if is_aks and not matched and "cluster" in sites_by_name and not (sites_by_name["cluster"].get("nodeCidrs") or []):
+            return "cluster"
+        return ""
+
+    site_nodes_map = {}
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if not isinstance(nd, dict) or not nd.get("name"):
+                    continue
+                s_nm = _node_site_for_hc(nd, is_aks=(grp_key == "aks"))
+                if s_nm:
+                    site_nodes_map.setdefault(s_nm, set()).add(nd["name"])
+
+    sessions = []
+    same_pool_gw_pairs = set()
+
+    # 1. Same-pool gateway-to-gateway health sessions for multi-member GatewayPools
+    for gp in gw_pools:
+        if gp.get("healthCheckEnabled") is not True:
+            continue
+        hp = gp.get("healthCheckPort")
+        eff_hp = hp if (type(hp) is int and 1 <= hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        serving = sorted(set(_serving_gateway_names_for_pool(gp)))
+        for idx_a in range(len(serving)):
+            for idx_b in range(idx_a + 1, len(serving)):
+                m_a, m_b = serving[idx_a], serving[idx_b]
+                same_pool_gw_pairs.add((m_a, m_b))
+                sessions.append({
+                    "role": "gateway-pool",
+                    "source": m_a,
+                    "peer": m_b,
+                    "gatewayPool": gp["name"],
+                    "port": eff_hp,
+                })
+
+    # 2. Site-to-gateway health sessions per enabled SiteGatewayPoolAssignment (Site -> serving member)
+    seen_s2g = set()
+    for assign in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+            continue
+        if assign.get("healthCheckEnabled") is False:
+            continue
+        a_hp = assign.get("healthCheckPort")
+        for s_name in (assign.get("sites") or []):
+            if not isinstance(s_name, str) or not s_name or (sites_by_name and s_name not in sites_by_name):
+                continue
+            s_node_set = site_nodes_map.get(s_name, set())
+            for gp_name in (assign.get("gatewayPools") or []):
+                gp = gw_pools_by_name.get(gp_name)
+                if not isinstance(gp, dict):
+                    continue
+                if gp.get("healthCheckEnabled") is not True and assign.get("healthCheckEnabled") is not True:
+                    continue
+                gp_hp = gp.get("healthCheckPort")
+                eff_hp = (
+                    a_hp
+                    if (type(a_hp) is int and 1 <= a_hp <= 65535)
+                    else (gp_hp if (type(gp_hp) is int and 1 <= gp_hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+                )
+                for m_name in _serving_gateway_names_for_pool(gp):
+                    if s_node_set and not any(nd_nm != m_name for nd_nm in s_node_set):
+                        continue
+                    s2g_key = (s_name, m_name, gp_name, eff_hp)
+                    if s2g_key not in seen_s2g:
+                        seen_s2g.add(s2g_key)
+                        sessions.append({
+                            "role": "site-to-gateway",
+                            "source": s_name,
+                            "peer": m_name,
+                            "gatewayPool": gp_name,
+                            "port": eff_hp,
+                        })
+
+    # 3. Cross-pool gateway peering health sessions per enabled GatewayPoolPeering
+    seen_peerings = set()
+    for pr in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False or pr.get("healthCheckEnabled") is not True:
+            continue
+        p_hp = pr.get("healthCheckPort")
+        eff_hp = p_hp if (type(p_hp) is int and 1 <= p_hp <= 65535) else DEFAULT_UNBOUNDED_HEALTHCHECK_PORT
+        p_gps = [g for g in dict.fromkeys(pr.get("gatewayPools") or []) if isinstance(g, str) and g in gw_pools_by_name]
+        for idx_a in range(len(p_gps)):
+            for idx_b in range(idx_a + 1, len(p_gps)):
+                gp_a, gp_b = gw_pools_by_name[p_gps[idx_a]], gw_pools_by_name[p_gps[idx_b]]
+                if gp_a.get("type") == "External" and gp_b.get("type") == "Internal":
+                    src_gp, dst_gp = gp_b, gp_a
+                else:
+                    src_gp, dst_gp = gp_a, gp_b
+                for src_m in _serving_gateway_names_for_pool(src_gp):
+                    for dst_m in _serving_gateway_names_for_pool(dst_gp):
+                        pr_key = (min(src_m, dst_m), max(src_m, dst_m), eff_hp)
+                        if pr_key not in seen_peerings:
+                            seen_peerings.add(pr_key)
+                            sessions.append({
+                                "role": "peering",
+                                "source": src_m,
+                                "peer": dst_m,
+                                "peering": pr.get("name", ""),
+                                "port": eff_hp,
+                            })
+
+    # 4. Ordinary same-Site mesh health sessions per Site when manageSameSitePodRoutes is enabled
+    #    (respecting each Site's own healthCheckSettings without any snapshot-wide skip or gateway waiver).
+    if unbounded.get("manageSameSitePodRoutes") is True:
+        raw_node_hp = unbounded.get("nodeHealthCheckPort", DEFAULT_UNBOUNDED_HEALTHCHECK_PORT)
+        default_node_hp = raw_node_hp if (type(raw_node_hp) is int and 1 <= raw_node_hp <= 65535) else "invalid"
+        for s_name, n_set in sorted(site_nodes_map.items()):
+            s_doc = sites_by_name.get(s_name, {})
+            if "healthCheckEnabled" in s_doc and s_doc.get("healthCheckEnabled") is not None:
+                s_hc_en = s_doc.get("healthCheckEnabled")
+                if type(s_hc_en) is not bool:
+                    s_hc_en = "invalid"
+            elif isinstance(s_doc.get("healthCheckSettings"), dict) and "enabled" in s_doc["healthCheckSettings"]:
+                s_hc_en = _parse_scalar_bool_token(s_doc["healthCheckSettings"].get("enabled"))
+            else:
+                s_hc_en = True
+            if s_hc_en is False:
+                continue
+            raw_s_hp = s_doc.get("healthCheckPort")
+            if raw_s_hp is None and isinstance(s_doc.get("healthCheckSettings"), dict):
+                raw_s_hp = (
+                    s_doc["healthCheckSettings"].get("port")
+                    if s_doc["healthCheckSettings"].get("port") is not None
+                    else s_doc["healthCheckSettings"].get("udpPort")
+                )
+            if s_hc_en == "invalid":
+                eff_s_hp = "invalid"
+            elif raw_s_hp is None:
+                eff_s_hp = default_node_hp
+            elif type(raw_s_hp) is int and 1 <= raw_s_hp <= 65535:
+                eff_s_hp = raw_s_hp
+            else:
+                eff_s_hp = "invalid"
+
+            n_sorted = sorted(n_set)
+            if len(n_sorted) < 2:
+                if eff_s_hp == "invalid":
+                    sessions.append({"role": "same-site", "site": s_name, "source": s_name, "peer": s_name, "port": "invalid"})
+                continue
+            for idx_a in range(len(n_sorted)):
+                for idx_b in range(idx_a + 1, len(n_sorted)):
+                    n_a, n_b = n_sorted[idx_a], n_sorted[idx_b]
+                    if (n_a, n_b) in same_pool_gw_pairs:
+                        continue
+                    sessions.append({
+                        "role": "same-site",
+                        "site": s_name,
+                        "source": n_a,
+                        "peer": n_b,
+                        "port": eff_s_hp,
+                    })
+
+    return sessions
+
+
+def encode_same_site_mesh_coverage(nodes, verified_pairs, *, port=DEFAULT_UNBOUNDED_HEALTHCHECK_PORT):
+    """Encode exact per-peer bidirectional health-check coverage as a compact upper-triangular hex bitset."""
+    uniq_nodes = list(dict.fromkeys(str(n).strip() for n in (nodes or []) if isinstance(n, str) and str(n).strip()))
+    n_cnt = len(uniq_nodes)
+    num_pairs = (n_cnt * (n_cnt - 1)) // 2
+    pair_set = set()
+    for pr in (verified_pairs or ()):
+        if isinstance(pr, (list, tuple)) and len(pr) == 2:
+            a, b = str(pr[0]).strip(), str(pr[1]).strip()
+            if a and b and a != b:
+                pair_set.add((min(a, b), max(a, b)))
+    hex_digits = []
+    cur_nibble = 0
+    bit_pos = 0
+    for i in range(n_cnt):
+        for j in range(i + 1, n_cnt):
+            a, b = uniq_nodes[i], uniq_nodes[j]
+            bit_val = 1 if (min(a, b), max(a, b)) in pair_set else 0
+            cur_nibble = (cur_nibble << 1) | bit_val
+            bit_pos += 1
+            if bit_pos == 4:
+                hex_digits.append(f"{cur_nibble:x}")
+                cur_nibble = 0
+                bit_pos = 0
+    if bit_pos > 0:
+        cur_nibble <<= 4 - bit_pos
+        hex_digits.append(f"{cur_nibble:x}")
+    return {
+        "reachable": len(pair_set) >= num_pairs and num_pairs > 0,
+        "returnReachable": len(pair_set) >= num_pairs and num_pairs > 0,
+        "port": port,
+        "nodes": uniq_nodes,
+        "peerBitmapHex": "".join(hex_digits),
+    }
+
+
+def _decode_same_site_mesh_coverage(site_entry):
+    """Decode compact sameSiteMesh[site] entry -> (port, set_of_ordered_min_max_pairs) or (None, None)."""
+    if not isinstance(site_entry, dict):
+        return None, None
+    if site_entry.get("reachable") is False or site_entry.get("returnReachable") is False or site_entry.get("bidirectional") is False:
+        return None, None
+    port = site_entry.get("port")
+    if type(port) is not int or not (1 <= port <= 65535):
+        return None, None
+    raw_nodes = site_entry.get("nodes")
+    raw_hex = site_entry.get("peerBitmapHex")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) < 2 or not isinstance(raw_hex, str):
+        return None, None
+    clean_nodes = []
+    seen_n = set()
+    for n in raw_nodes:
+        if not isinstance(n, str) or not n.strip() or n.strip() in seen_n:
+            return None, None
+        clean_nodes.append(n.strip())
+        seen_n.add(n.strip())
+    n_cnt = len(clean_nodes)
+    num_pairs = (n_cnt * (n_cnt - 1)) // 2
+    expected_hex_len = (num_pairs + 3) // 4
+    if len(raw_hex) != expected_hex_len or re.fullmatch(r"[0-9a-fA-F]+", raw_hex) is None:
+        return None, None
+    trailing_unused = (expected_hex_len * 4) - num_pairs
+    if trailing_unused > 0:
+        last_nib = int(raw_hex[-1], 16)
+        if last_nib & ((1 << trailing_unused) - 1) != 0:
+            return None, None
+    covered_pairs = set()
+    pair_idx = 0
+    for i in range(n_cnt):
+        for j in range(i + 1, n_cnt):
+            nib = int(raw_hex[pair_idx // 4], 16)
+            bit_val = (nib >> (3 - (pair_idx % 4))) & 1
+            if bit_val == 1:
+                a, b = clean_nodes[i], clean_nodes[j]
+                covered_pairs.add((min(a, b), max(a, b)))
+            pair_idx += 1
+    return port, covered_pairs
+
+
+def _tunnel_healthcheck_valid(entry, *, expected_sessions=None):
+    """Require bidirectional inner-tunnel UDP health-check replies for every enabled source-peer relationship."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return False
+    if expected_sessions is None or not isinstance(expected_sessions, (list, tuple)):
+        return False
+    if not expected_sessions:
+        return entry.get("returnReachable") is True or entry.get("bidirectional") is True
+    raw_sessions = entry.get("sessions") if isinstance(entry.get("sessions"), list) else []
+    raw_compact_mesh = entry.get("sameSiteMesh") if isinstance(entry.get("sameSiteMesh"), dict) else {}
+    decoded_mesh_by_site = {}
+    for s_nm, s_mesh_entry in raw_compact_mesh.items():
+        m_port, m_pairs = _decode_same_site_mesh_coverage(s_mesh_entry)
+        if m_port is None or m_pairs is None:
+            return False
+        decoded_mesh_by_site[str(s_nm)] = (m_port, m_pairs)
+    if not raw_sessions and not decoded_mesh_by_site:
+        return False
+    for req in expected_sessions:
+        exp_port = req.get("port")
+        if type(exp_port) is not int or not (1 <= exp_port <= 65535):
+            return False
+        req_role = req["role"]
+        if req_role == "same-site" and req.get("site") in decoded_mesh_by_site:
+            m_port, m_pairs = decoded_mesh_by_site[req["site"]]
+            pair_key = (min(req["source"], req["peer"]), max(req["source"], req["peer"]))
+            if m_port == exp_port and pair_key in m_pairs:
+                continue
+        matched = False
+        for obs in raw_sessions:
+            if not isinstance(obs, dict) or obs.get("reachable") is not True:
+                continue
+            if not (obs.get("returnReachable") is True or obs.get("bidirectional") is True):
+                continue
+            obs_role = str(obs.get("role") or obs.get("kind") or obs.get("peerRole") or "").strip()
+            if obs_role != req_role:
+                continue
+            obs_src = str(obs.get("source") or obs.get("sourceSite") or obs.get("sourcePeer") or "").strip()
+            obs_peer = str(obs.get("peer") or obs.get("target") or obs.get("member") or "").strip()
+            if req_role == "site-to-gateway":
+                if obs_src != req["source"] or obs_peer != req["peer"]:
+                    continue
+                if obs.get("gatewayPool") and str(obs["gatewayPool"]).strip() != req.get("gatewayPool"):
+                    continue
+            else:
+                if obs_src == obs_peer or {obs_src, obs_peer} != {req["source"], req["peer"]}:
+                    continue
+                if req_role == "same-site" and obs.get("site") and str(obs["site"]).strip() != req.get("site"):
+                    continue
+            obs_port = obs.get("port")
+            if obs_port is None and isinstance(obs.get("endpoint"), str):
+                parsed = _parse_endpoint_ip_port(obs["endpoint"])
+                obs_port = parsed[1] if parsed is not None else "invalid"
+            if type(obs_port) is not int or obs_port != exp_port:
+                continue
+            matched = True
+            break
+        if not matched:
+            return False
+    if "port" in entry and entry.get("port") is not None:
+        top_p = entry.get("port")
+        if type(top_p) is not int or top_p not in {r["port"] for r in expected_sessions}:
+            return False
+    return True
+
+
+def _collect_populated_mesh_sites(unbounded, nodes):
+    """Return (populated_aks_sites, populated_flex_sites) containing Sites with >= 2 nodes."""
+    if not isinstance(unbounded, dict) or not isinstance(nodes, dict):
+        return [], []
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    if not sites_by_name:
+        return [], []
+
+    def _node_site(nd):
+        if not isinstance(nd, dict):
+            return ""
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            return lbl_s
+        matched = [
+            s_nm
+            for s_nm, s_doc in sites_by_name.items()
+            if any(
+                addr in net
+                for raw_ip in (nd.get("internalIPs") or [])
+                if (addr := parse_ipv4_address(raw_ip)) is not None
+                for raw_c in (s_doc.get("nodeCidrs") or [])
+                if (net := parse_ipv4_cidr(raw_c)) is not None
+            )
+        ]
+        return matched[0] if len(matched) == 1 else ""
+
+    aks_nodes = nodes.get("aks") or []
+    aks_counts = {}
+    for nd in aks_nodes:
+        s_nm = _node_site(nd)
+        if s_nm:
+            aks_counts[s_nm] = aks_counts.get(s_nm, 0) + 1
+    aks_site_set = set(aks_counts) or ({"cluster"} if "cluster" in sites_by_name else set())
+
+    flex_counts = {}
+    for grp_key in ("flex", "flexGateways"):
+        for nd in (nodes.get(grp_key) or []):
+            s_nm = _node_site(nd)
+            if s_nm and s_nm not in aks_site_set:
+                flex_counts[s_nm] = flex_counts.get(s_nm, 0) + 1
+
+    pop_aks = sorted(s for s, cnt in aks_counts.items() if cnt >= 2)
+    pop_flex = sorted(s for s, cnt in flex_counts.items() if cnt >= 2)
+    return pop_aks, pop_flex
+
+
+def _intra_site_wireguard_mesh_valid(entry, *, expected_sites=None, expected_port=DEFAULT_UNBOUNDED_SAME_SITE_PORT):
+    """Verify bidirectional intra-site WireGuard mesh for each populated multi-node Site; inapplicable for singletons."""
+    req_sites = list(expected_sites) if isinstance(expected_sites, (list, tuple, set)) else []
+    if not req_sites:
+        return True
+    if type(expected_port) is not int or not (1 <= expected_port <= 65535):
+        return False
+    if not isinstance(entry, dict) or entry.get("reachable") is not True:
+        return False
+    sites_map = entry.get("sites")
+    if not isinstance(sites_map, dict):
+        if len(req_sites) == 1 and str(entry.get("site") or "").strip() == req_sites[0]:
+            sites_map = {req_sites[0]: entry}
+        else:
+            return False
+    if not set(req_sites).issubset(set(sites_map)):
+        return False
+    for s_name in req_sites:
+        s_obs = sites_map.get(s_name)
+        if not isinstance(s_obs, dict) or s_obs.get("reachable") is not True:
+            return False
+        if not (s_obs.get("returnReachable") is True or s_obs.get("bidirectional") is True):
+            return False
+        if "port" in s_obs and s_obs.get("port") is not None:
+            p_val = s_obs.get("port")
+            if type(p_val) is not int or p_val != expected_port:
+                return False
+    if "port" in entry and entry.get("port") is not None:
+        top_p = entry.get("port")
+        if type(top_p) is not int or top_p != expected_port:
+            return False
+    return True
+
+
+def _build_required_cross_site_wireguard_legs(unbounded, nodes, *, disallowed_nets=()):
+    """Build required cross-site WireGuard legs bound to sourceSite, peerRole, sourcePeer, selected IP, and exact port.
+
+    - Direct Site -> External GatewayPool assignment: worker dials destination gateway's published port.
+    - Peered Internal -> External GatewayPool: source Internal gateway member dials its own assigned port.
+    """
+    if not isinstance(unbounded, dict):
+        return []
+    sites = [s for s in (unbounded.get("sites") or []) if isinstance(s, dict) and s.get("name")]
+    sites_by_name = {s["name"]: s for s in sites}
+    gw_pools = [g for g in (unbounded.get("gatewayPools") or []) if isinstance(g, dict) and g.get("name")]
+    ext_pools = {g["name"]: g for g in gw_pools if g.get("type") == "External"}
+    int_pools = {g["name"]: g for g in gw_pools if g.get("type") == "Internal"}
+    if not sites_by_name or not ext_pools:
+        return []
+
+    aks_nodes = (nodes.get("aks") or []) if isinstance(nodes, dict) else []
+    _, ext_selected_eps = _collect_serving_external_gateway_endpoints(
+        unbounded, aks_nodes, disallowed_nets=disallowed_nets
+    )
+
+    site_to_gws = {}
+    for assign in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+            continue
+        for s_name in (assign.get("sites") or []):
+            for g_name in (assign.get("gatewayPools") or []):
+                if isinstance(s_name, str) and isinstance(g_name, str):
+                    site_to_gws.setdefault(s_name, []).append(g_name)
+
+    int_to_ext_peers = {}
+    for pr in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False:
+            continue
+        p_gws = [g for g in (pr.get("gatewayPools") or []) if isinstance(g, str)]
+        exts = [g for g in p_gws if g in ext_pools]
+        for g in p_gws:
+            if g in int_pools and exts:
+                int_to_ext_peers.setdefault(g, set()).update(exts)
+
+    aks_sites = set()
+    for nd in aks_nodes:
+        if not isinstance(nd, dict):
+            continue
+        lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+        if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+            aks_sites.add(lbl_s)
+            continue
+        for raw_ip in (nd.get("internalIPs") or []):
+            addr = parse_ipv4_address(raw_ip)
+            if addr is None:
+                continue
+            for s_nm, s_doc in sites_by_name.items():
+                if any(
+                    addr in net
+                    for raw_c in (s_doc.get("nodeCidrs") or [])
+                    if (net := parse_ipv4_cidr(raw_c)) is not None
+                ):
+                    aks_sites.add(s_nm)
+    if not aks_sites and "cluster" in sites_by_name:
+        aks_sites.add("cluster")
+
+    flex_sites = sorted(s_nm for s_nm in sites_by_name if s_nm not in aks_sites)
+    required_legs = []
+    for s_name in flex_sites:
+        assigned_gps = sorted(set(site_to_gws.get(s_name, [])))
+        for gp_name in assigned_gps:
+            if gp_name in ext_pools:
+                ext_gp = ext_pools[gp_name]
+                for ext_node in _serving_gateway_names_for_pool(ext_gp):
+                    sel_list = ext_selected_eps.get(ext_node) or []
+                    dest_ip = sel_list[0]["ip"] if sel_list and isinstance(sel_list[0], dict) else None
+                    dest_port = _published_gateway_port(ext_gp, ext_node)
+                    required_legs.append({
+                        "sourceSite": s_name,
+                        "peerRole": "direct",
+                        "sourcePeer": s_name,
+                        "targetGatewayPool": gp_name,
+                        "targetNode": ext_node,
+                        "expectedIP": dest_ip,
+                        "expectedPort": dest_port,
+                    })
+            elif gp_name in int_pools:
+                int_gp = int_pools[gp_name]
+                src_members = _serving_gateway_names_for_pool(int_gp)
+                peered_exts = sorted(int_to_ext_peers.get(gp_name, set()))
+                for src_gw in src_members:
+                    src_port = _published_gateway_port(int_gp, src_gw)
+                    for ext_gp_name in peered_exts:
+                        ext_gp = ext_pools[ext_gp_name]
+                        for ext_node in _serving_gateway_names_for_pool(ext_gp):
+                            sel_list = ext_selected_eps.get(ext_node) or []
+                            dest_ip = sel_list[0]["ip"] if sel_list and isinstance(sel_list[0], dict) else None
+                            required_legs.append({
+                                "sourceSite": s_name,
+                                "peerRole": "peering",
+                                "sourcePeer": src_gw,
+                                "targetGatewayPool": ext_gp_name,
+                                "targetNode": ext_node,
+                                "expectedIP": dest_ip,
+                                "expectedPort": src_port,
+                            })
+    return required_legs
+
+
+def _verify_cross_site_wireguard_legs(entry, required_legs, *, disallowed_nets=()):
+    """Verify every required cross-site WireGuard leg against its bound sourceSite, peerRole, sourcePeer, IP, and port."""
+    if not isinstance(entry, dict) or entry.get("reachable") is not True or not required_legs:
+        return False, set(), list(required_legs or [])
+    if "port" in entry and entry.get("port") is not None:
+        return False, set(), list(required_legs)
+    raw_legs = entry.get("legs")
+    if not isinstance(raw_legs, list) or len(raw_legs) == 0:
+        return False, set(), list(required_legs)
+
+    wg_min, wg_max = UNBOUNDED_WIREGUARD_PORT_RANGE
+    unverified = []
+    verified_targets = set()
+    targets_with_unverified = set()
+
+    for req in required_legs:
+        t_node = req["targetNode"]
+        exp_ip = req.get("expectedIP")
+        exp_port = req.get("expectedPort")
+        if (
+            not isinstance(exp_ip, str)
+            or not _is_public_routable_ipv4(exp_ip, disallowed_nets=disallowed_nets)
+            or type(exp_port) is not int
+            or not (wg_min <= exp_port <= wg_max)
+        ):
+            unverified.append(req)
+            targets_with_unverified.add(t_node)
+            continue
+
+        matched_leg = False
+        for obs in raw_legs:
+            if not isinstance(obs, dict) or obs.get("reachable") is not True:
+                continue
+            if "returnReachable" in obs and obs.get("returnReachable") is not True:
+                continue
+            if "bidirectional" in obs and obs.get("bidirectional") is not True:
+                continue
+            obs_site = str(obs.get("sourceSite") or "").strip()
+            obs_role = str(obs.get("peerRole") or "").strip()
+            obs_target = str(obs.get("node") or obs.get("targetNode") or obs.get("targetGateway") or "").strip()
+            if obs_site != req["sourceSite"] or obs_role != req["peerRole"] or obs_target != t_node:
+                continue
+            if req["peerRole"] == "peering":
+                obs_peer = str(obs.get("sourcePeer") or obs.get("sourceGateway") or obs.get("peer") or "").strip()
+                if obs_peer != req["sourcePeer"]:
+                    continue
+            else:
+                raw_peer = obs.get("sourcePeer") or obs.get("peer")
+                if raw_peer is not None and str(raw_peer).strip() != req["sourceSite"]:
+                    continue
+            parsed = _parse_endpoint_ip_port(obs)
+            if parsed is None:
+                continue
+            probed_ip, probed_port = parsed
+            if probed_ip == exp_ip and probed_port == exp_port:
+                matched_leg = True
+                break
+
+        if matched_leg:
+            verified_targets.add(t_node)
+        else:
+            unverified.append(req)
+            targets_with_unverified.add(t_node)
+
+    fully_verified_targets = verified_targets - targets_with_unverified
+    return len(unverified) == 0, fully_verified_targets, unverified
+
+
+def _resolve_node_unbounded_site(node_rec, sites_by_name):
+    """Resolve the single Unbounded Site owning node_rec via label or internalIPs in Site.nodeCidrs."""
+    if not isinstance(node_rec, dict) or not isinstance(sites_by_name, dict):
+        return ""
+    labels = node_rec.get("labels", {}) if isinstance(node_rec.get("labels"), dict) else {}
+    label_site = labels.get("unbounded-cloud.io/site", "") if isinstance(labels.get("unbounded-cloud.io/site"), str) else ""
+    internal_ips = [
+        addr for raw in (node_rec.get("internalIPs") or []) if (addr := parse_ipv4_address(raw)) is not None
+    ]
+    ip_matched = sorted({
+        s_name
+        for s_name, s_doc in sites_by_name.items()
+        if isinstance(s_doc, dict)
+        and any(
+            addr in net
+            for addr in internal_ips
+            for raw_c in (s_doc.get("nodeCidrs") or [])
+            if (net := parse_ipv4_cidr(raw_c)) is not None
+        )
+    })
+    if label_site and label_site in sites_by_name:
+        if ip_matched and label_site not in ip_matched:
+            return ""
+        return label_site
+    if len(ip_matched) == 1:
+        return ip_matched[0]
+    return ""
+
+
+def check_unbounded_nfs_routing_and_storage(
+    unbounded,
+    nodes,
+    csi,
+    *,
+    networks=None,
+    runtime_classes=None,
+    flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL,
+    target_pool_storage_classes=None,
+):
+    """Validate dedicated Flex gateway separation, per-pool Site/gateway/peer NFS routing, and HOME StorageClasses."""
+    if not isinstance(unbounded, dict) or unbounded.get("installed") is not True:
+        return _check_entry("unbounded-nfs-storage", "failed", "unbounded-net-required-for-flex-nfs-routing")
+    if not isinstance(csi, dict):
+        return _check_entry("unbounded-nfs-storage", "blocked", "missing-csi-observation")
+
+    issues = []
+    nodes_dict = nodes if isinstance(nodes, dict) else {}
+    aks_list = nodes_dict.get("aks", []) if isinstance(nodes_dict.get("aks"), list) else []
+    flex_list = nodes_dict.get("flex", []) if isinstance(nodes_dict.get("flex"), list) else []
+    flex_gw_list = nodes_dict.get("flexGateways", []) if isinstance(nodes_dict.get("flexGateways"), list) else []
+    flex_worker_names = {n.get("name") for n in flex_list if isinstance(n, dict) and n.get("name")}
+
+    rc_list = runtime_classes if isinstance(runtime_classes, list) else []
+    rc_selectors = [
+        rc.get("nodeSelector", {})
+        for rc in rc_list
+        if isinstance(rc, dict) and isinstance(rc.get("nodeSelector"), dict) and rc.get("nodeSelector")
+    ]
+    gw_pools = unbounded.get("gatewayPools") if isinstance(unbounded.get("gatewayPools"), list) else []
+    gw_selectors = [
+        gp.get("nodeSelector", {})
+        for gp in gw_pools
+        if isinstance(gp, dict) and isinstance(gp.get("nodeSelector"), dict) and gp.get("nodeSelector")
+    ]
+    gw_matched_names = {
+        m
+        for gp in gw_pools
+        if isinstance(gp, dict)
+        for m in (gp.get("matchedNodes") or [])
+        if isinstance(m, str) and m
+    }
+
+    shared_gw_nodes = set(unbounded.get("workerSharedGatewayNodes") or [])
+    shared_gw_nodes.update(gw_matched_names & flex_worker_names)
+    for n_rec in (*aks_list, *flex_list, *flex_gw_list):
+        if not isinstance(n_rec, dict) or not n_rec.get("name"):
+            continue
+        n_name = n_rec["name"]
+        n_labels = n_rec.get("labels", {}) if isinstance(n_rec.get("labels"), dict) else {}
+        n_taints = n_rec.get("taints", []) if isinstance(n_rec.get("taints"), list) else []
+        is_gw = (
+            n_name in gw_matched_names
+            or any(_node_matches_selector(n_labels, sel) for sel in gw_selectors)
+            or any(isinstance(t, dict) and t.get("key") == UNBOUNDED_GATEWAY_TAINT_KEY for t in n_taints)
+        )
+        shares_worker = (
+            n_name in flex_worker_names
+            or flex_label_key in n_labels
+            or any(_node_matches_selector(n_labels, r_sel) for r_sel in rc_selectors)
+            or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in n_taints)
+        )
+        if is_gw and shares_worker:
+            shared_gw_nodes.add(n_name)
+    if shared_gw_nodes:
+        issues.append(
+            "flex-gateway-node-shares-worker-pool-label-or-taint:" + ",".join(sorted(shared_gw_nodes))
         )
 
-    return None, None, False, _check_entry(
-        "path-mtu",
-        "unsupported",
-        "nat-only-without-direct-l3-or-boundary-tunnel-unsupported",
-        {"measuredPathMTU": path_mtu, "supportedInV1": False},
+    sites_by_name = {
+        s.get("name"): s
+        for s in (unbounded.get("sites") or [])
+        if isinstance(s, dict) and isinstance(s.get("name"), str) and s.get("name")
+    }
+    all_nodes_combined = [
+        nd for nd in (*aks_list, *flex_list, *flex_gw_list)
+        if isinstance(nd, dict) and nd.get("name")
+    ]
+    external_gws = {}
+    internal_gws = {}
+    effective_gp_ready = {}
+    effective_gp_ready_pub = {}
+    gp_serving_ready_names = {}
+    claimed_gw_enrollment = {}  # node_name -> gp_name
+    for gp in gw_pools:
+        if not isinstance(gp, dict) or not gp.get("name"):
+            continue
+        gp_name = gp["name"]
+        gp_type = gp.get("type", "")
+        gp_sel = gp.get("nodeSelector") if isinstance(gp.get("nodeSelector"), dict) else {}
+        has_pub = isinstance(gp.get("publishedNodes"), list)
+        pub_set = {str(x) for x in (gp.get("publishedNodes") or []) if isinstance(x, str) and x}
+        has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+        gpn_set = {str(x) for x in (gp.get("gatewayPoolNodes") or []) if isinstance(x, str) and x}
+        pub_ext_ips_map = (
+            gp.get("publishedExternalIPs")
+            if isinstance(gp.get("publishedExternalIPs"), dict)
+            else {}
+        )
+        untainted_m = set(gp.get("untaintedGatewayNodes") or [])
+        sys_pool_m = set(gp.get("systemPoolNodes") or [])
+        overlap_m = set(gp.get("workerOverlapNodes") or [])
+        eff_ready = int(gp.get("readyNodeCount", 1 if gp_type == "Internal" else 2) or 0)
+        eff_pub = int(gp.get("readyPublicIPNodeCount", 2 if gp_type == "External" else 0) or 0)
+        if has_pub:
+            eff_ready = min(eff_ready, len(pub_set))
+            eff_pub = min(eff_pub, len(pub_set))
+        if has_gpn:
+            eff_ready = min(eff_ready, len(gpn_set))
+            eff_pub = min(eff_pub, len(gpn_set))
+
+        if all_nodes_combined and gp_sel:
+            sel_matched = [nd for nd in all_nodes_combined if _node_matches_selector(nd.get("labels", {}), gp_sel)]
+            for nd in sel_matched:
+                n_nm = nd["name"]
+                n_lb = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+                n_tt = nd.get("taints", []) if isinstance(nd.get("taints"), list) else []
+                if not _node_has_gateway_noschedule_taint(n_tt):
+                    untainted_m.add(n_nm)
+                if str(n_lb.get("kubernetes.azure.com/mode", "")).lower() == "system":
+                    sys_pool_m.add(n_nm)
+                if _node_has_flex_worker_markers(
+                    n_lb, n_tt, flex_label_key=flex_label_key, runtime_classes=rc_list
+                ):
+                    overlap_m.add(n_nm)
+                    shared_gw_nodes.add(n_nm)
+            cand_ready = [
+                nd for nd in sel_matched
+                if nd.get("ready") is True
+                and nd["name"] not in untainted_m
+                and nd["name"] not in overlap_m
+                and (not has_pub or nd["name"] in pub_set)
+                and (not has_gpn or nd["name"] in gpn_set)
+            ]
+            enrolled_ready = []
+            for nd in cand_ready:
+                prev_owner = claimed_gw_enrollment.get(nd["name"])
+                if prev_owner is not None and prev_owner != gp_name:
+                    issues.append(f"gatewaypool/{gp_name}:gateway-node-shared-across-pools:{nd['name']}")
+                else:
+                    claimed_gw_enrollment[nd["name"]] = gp_name
+                    enrolled_ready.append(nd)
+            if "readyNodeCount" in gp or has_pub or has_gpn:
+                eff_ready = min(eff_ready, len(enrolled_ready))
+            else:
+                eff_ready = len(enrolled_ready)
+            if gp_type == "External":
+                nfs_disallowed_nets = _collect_disallowed_lan_nets(
+                    sites=list(sites_by_name.values()), networks=networks
+                )
+                enrolled_pub = [
+                    nd for nd in enrolled_ready
+                    if bool(_resolve_member_selected_external_endpoints(nd, gp, disallowed_nets=nfs_disallowed_nets)[0])
+                    and str(nd.get("providerID", "")).lower().startswith("azure://")
+                    and nd["name"] not in sys_pool_m
+                ]
+                if "readyPublicIPNodeCount" in gp or has_pub or has_gpn:
+                    eff_pub = min(eff_pub, len(enrolled_pub))
+                else:
+                    eff_pub = len(enrolled_pub)
+
+        if overlap_m:
+            shared_gw_nodes.update(overlap_m)
+        if untainted_m:
+            issues.append(f"gatewaypool/{gp_name}:missing-gateway-noschedule-taint:{','.join(sorted(untainted_m))}")
+
+        effective_gp_ready[gp_name] = eff_ready
+        effective_gp_ready_pub[gp_name] = eff_pub
+        if all_nodes_combined and gp_sel:
+            gp_serving_ready_names[gp_name] = [nd["name"] for nd in enrolled_ready]
+        else:
+            base_srv = _serving_gateway_names_for_pool(gp)
+            gp_serving_ready_names[gp_name] = [m for m in base_srv if (not has_gpn or m in gpn_set)]
+        if gp_type == "External":
+            external_gws[gp_name] = gp
+            if gp.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"external-gateway-wireguard-tunnel-protocol-required:{gp_name}")
+            if sys_pool_m:
+                issues.append(
+                    f"gatewaypool/{gp_name}:external-gateway-must-use-dedicated-user-pool:{','.join(sorted(sys_pool_m))}"
+                )
+        elif gp_type == "Internal":
+            internal_gws[gp_name] = gp
+            if not gp_sel or any(not str(k).startswith(NODE_RESTRICTION_PREFIX) for k in gp_sel):
+                issues.append(f"internal-gateway-node-restriction-selector-required:{gp_name}")
+            if gp.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"internal-gateway-wireguard-tunnel-protocol-required:{gp_name}")
+            if eff_ready < 1:
+                issues.append(f"internal-gateway-no-ready-nodes:{gp_name}")
+
+    if shared_gw_nodes and not any(i.startswith("flex-gateway-node-shares-worker-pool-label-or-taint:") for i in issues):
+        issues.append(
+            "flex-gateway-node-shares-worker-pool-label-or-taint:" + ",".join(sorted(shared_gw_nodes))
+        )
+
+    # Build site <-> gateway pool maps and check overlapping site assignments
+    gw_to_sites = {}
+    site_to_gws = {}
+    for a_rec in (unbounded.get("siteGatewayPoolAssignments") or []):
+        if not isinstance(a_rec, dict) or a_rec.get("enabled", True) is False:
+            continue
+        a_name = a_rec.get("name", "<unnamed>")
+        a_proto_ok = a_rec.get("tunnelProtocol") == "WireGuard"
+        if not a_proto_ok:
+            issues.append(f"sitegatewaypoolassignment-wireguard-required:{a_name}")
+        for g_name in (a_rec.get("gatewayPools") or []):
+            for s_name in (a_rec.get("sites") or []):
+                site_to_gws.setdefault(s_name, []).append(g_name)
+                if a_proto_ok:
+                    gw_to_sites.setdefault(g_name, set()).add(s_name)
+
+    # Identify controller-side External GatewayPools serving the AKS system Site(s)
+    aks_sys_nodes = [
+        nd for nd in aks_list
+        if isinstance(nd, dict) and str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() == "system"
+    ]
+    controller_sites = {
+        s_resolved
+        for nd in (aks_sys_nodes or aks_list)
+        if (s_resolved := _resolve_node_unbounded_site(nd, sites_by_name))
+    }
+    if not controller_sites and "cluster" in sites_by_name:
+        controller_sites = {"cluster"}
+    controller_ext_gws = {
+        gp_name
+        for c_site in controller_sites
+        for gp_name in site_to_gws.get(c_site, [])
+        if gp_name in external_gws
+        and c_site in gw_to_sites.get(gp_name, set())
+        and external_gws[gp_name].get("tunnelProtocol") == "WireGuard"
+        and effective_gp_ready_pub.get(gp_name, 0) >= 2
+    }
+    if not controller_sites and external_gws:
+        # Fallback when synthetic Site records omit nodeCidrs for the cluster Site
+        controller_ext_gws = {
+            gp_name
+            for gp_name, gp_doc in external_gws.items()
+            if gp_doc.get("tunnelProtocol") == "WireGuard"
+            and effective_gp_ready_pub.get(gp_name, 0) >= 2
+        }
+
+    # Map each Internal GatewayPool to its WireGuard-peered External GatewayPools
+    internal_to_ext_peers = {}
+    for p_rec in (unbounded.get("gatewayPoolPeerings") or []):
+        if not isinstance(p_rec, dict) or p_rec.get("enabled", True) is False:
+            continue
+        p_name = p_rec.get("name", "<unnamed>")
+        p_proto = p_rec.get("tunnelProtocol")
+        if p_proto != "WireGuard":
+            issues.append(f"gatewaypoolpeering-wireguard-tunnel-protocol-required:{p_name}:{p_proto or 'missing'}")
+            continue
+        if "healthCheckEnabled" in p_rec and p_rec.get("healthCheckEnabled") is not True:
+            issues.append(f"gatewaypoolpeering-healthcheck-required:{p_name}")
+            continue
+        p_gws = p_rec.get("gatewayPools") or []
+        ext_in_p = {g for g in p_gws if g in external_gws}
+        for g in p_gws:
+            if g in internal_gws and ext_in_p:
+                internal_to_ext_peers.setdefault(g, set()).update(ext_in_p)
+
+    for s_name, gp_list in sorted(site_to_gws.items()):
+        uniq_gps = set(gp_list)
+        if any(g in internal_to_ext_peers for g in uniq_gps) and any(g in external_gws for g in uniq_gps):
+            issues.append(f"overlapping-site-gateway-pool-assignment:{s_name}")
+
+    # Validate each Internal GatewayPool's routedCidrs, localCidrs pairing, controller External peer, nonMasqueradeCidrs,
+    # and serving-member route advertisements when reported on GatewayPool.status.nodes or GatewayPoolNode.status.
+    site_configured_routes = {}  # site_name -> list of (r_net, combined_nm, adv_observed, active_adv_nets)
+    site_non_masq_nets = {}
+    for s_name, s_obj in sites_by_name.items():
+        nm_list = []
+        for raw_nm in (s_obj.get("nonMasqueradeCidrs") or s_obj.get("nonMasqueradeCIDRs") or []):
+            nm_net = parse_ipv4_cidr(raw_nm)
+            if nm_net is None:
+                issues.append(f"invalid-site-non-masquerade-cidr:{s_name}:{raw_nm}")
+            else:
+                nm_list.append(nm_net)
+        site_non_masq_nets[s_name] = nm_list
+
+    for gp_name, gp in sorted(internal_gws.items()):
+        raw_routed = gp.get("routedCidrs") or []
+        if not isinstance(raw_routed, list) or len(raw_routed) == 0:
+            continue
+        parsed_routed = []
+        for raw_c in raw_routed:
+            r_net = parse_ipv4_cidr(raw_c)
+            if r_net is None:
+                issues.append(f"invalid-internal-gateway-routed-cidr:{gp_name}:{raw_c}")
+            else:
+                parsed_routed.append(r_net)
+        gp_non_masq = []
+        for raw_nm in (gp.get("nonMasqueradeCidrs") or gp.get("nonMasqueradeCIDRs") or []):
+            nm_net = parse_ipv4_cidr(raw_nm)
+            if nm_net is None:
+                issues.append(f"invalid-gateway-non-masquerade-cidr:{gp_name}:{raw_nm}")
+            else:
+                gp_non_masq.append(nm_net)
+        ext_peers = internal_to_ext_peers.get(gp_name, set())
+        if not ext_peers:
+            issues.append(f"internal-gateway-routed-cidr-unpeered:{gp_name}")
+        elif not (ext_peers & controller_ext_gws):
+            issues.append(f"internal-gateway-missing-controller-external-peer:{gp_name}")
+        assigned_sites = sorted(gw_to_sites.get(gp_name, set()))
+        if not assigned_sites:
+            issues.append(f"internal-gateway-routed-cidr-unassigned-site:{gp_name}")
+            continue
+        gp_ready_ok = effective_gp_ready.get(gp_name, 0) >= 1 and gp.get("masqueradeEnabled") is not False
+        peered_to_ctrl = bool(ext_peers & controller_ext_gws)
+
+        serving_ready = gp_serving_ready_names.get(gp_name, [])
+        ref_now = (
+            _parse_rfc3339_utc(unbounded.get("gatewayPoolNodesObservedAt"))
+            or _parse_rfc3339_utc(unbounded.get("observedAt"))
+            or datetime.now(timezone.utc)
+        )
+        adv_observed, active_adv_nets, int_pool_issues = _evaluate_pool_member_advertisements(
+            gp_name,
+            gp,
+            serving_ready,
+            ref_now,
+            controller_sites=controller_sites,
+            controller_ext_gws=controller_ext_gws,
+            stale_reason_prefix="internal-gateway-route-advertisement-stale",
+        )
+        issues.extend(int_pool_issues)
+
+        # Also evaluate peered controller-facing External GatewayPool advertisements for routes learned from gp_name
+        ctrl_ext_observed = False
+        ctrl_ext_active_nets = []
+        for ext_gp_nm in sorted(ext_peers & controller_ext_gws):
+            ext_gp_obj = external_gws.get(ext_gp_nm)
+            if not isinstance(ext_gp_obj, dict):
+                continue
+            ext_srv_ready = gp_serving_ready_names.get(ext_gp_nm, [])
+            ext_obs, ext_nets, ext_issues = _evaluate_pool_member_advertisements(
+                ext_gp_nm,
+                ext_gp_obj,
+                ext_srv_ready,
+                ref_now,
+                controller_sites=controller_sites,
+                controller_ext_gws=controller_ext_gws,
+                required_hop_pool=gp_name,
+                stale_reason_prefix="controller-external-gateway-route-advertisement-stale",
+            )
+            issues.extend(ext_issues)
+            if ext_obs:
+                ctrl_ext_observed = True
+                for en in ext_nets:
+                    if en not in ctrl_ext_active_nets:
+                        ctrl_ext_active_nets.append(en)
+
+        for s_name in assigned_sites:
+            s_obj = sites_by_name.get(s_name)
+            s_masq_ok = isinstance(s_obj, dict) and s_obj.get("masqueradeEnabled") is not False
+            if not s_masq_ok or gp.get("masqueradeEnabled") is False:
+                issues.append(f"nfs-masquerade-disabled-on-site-or-gateway:{s_name}:{gp_name}")
+            local_nets = [
+                ln
+                for raw_ln in ((s_obj.get("localCidrs") or []) if isinstance(s_obj, dict) else [])
+                for ln in (parse_ipv4_cidr(raw_ln),)
+                if ln is not None
+            ]
+            combined_nm = [*site_non_masq_nets.get(s_name, []), *gp_non_masq]
+            for r_net in parsed_routed:
+                covered = any(r_net.subnet_of(l_net) for l_net in local_nets)
+                if not covered:
+                    issues.append(f"external-nfs-routed-cidr-missing-site-local-cidr:{s_name}:{r_net}")
+                if adv_observed and not any(r_net.subnet_of(a_net) or a_net.subnet_of(r_net) for a_net in active_adv_nets):
+                    issues.append(f"internal-gateway-routed-cidr-not-advertised:{gp_name}:{r_net}")
+                if ctrl_ext_observed and not any(
+                    r_net.subnet_of(a_net) or a_net.subnet_of(r_net) for a_net in ctrl_ext_active_nets
+                ):
+                    issues.append(f"controller-external-gateway-routed-cidr-not-advertised:{gp_name}:{r_net}")
+                if covered and peered_to_ctrl and gp_ready_ok and s_masq_ok:
+                    site_configured_routes.setdefault(s_name, []).append((
+                        r_net,
+                        combined_nm,
+                        adv_observed,
+                        list(active_adv_nets),
+                        ctrl_ext_observed,
+                        list(ctrl_ext_active_nets),
+                    ))
+
+    # Require a verified 'delete' controller default onDelete policy
+    ctrl_default = str(csi.get("nfsControllerDefaultOnDelete", "")).strip().lower()
+    ctrl_reason = str(csi.get("nfsControllerDefaultOnDeleteReason") or ctrl_default or "unverified")
+    if ctrl_default in ("retain", "archive"):
+        issues.append(f"csi-nfs-controller-default-ondelete-must-be-delete:{ctrl_default}")
+    elif ctrl_default != "delete":
+        issues.append(f"csi-nfs-controller-effective-ondelete-unverified:{ctrl_reason}")
+
+    service_nets = [
+        sn
+        for raw_sn in ((networks.get("serviceCIDRs") or []) if isinstance(networks, dict) else [])
+        for sn in (parse_ipv4_cidr(raw_sn),)
+        if sn is not None
+    ]
+
+    # Map Flex worker pools -> worker Site(s) using recorded eligibilityLabelKey when present
+    pool_to_workers = {}
+    for nd in flex_list:
+        if not isinstance(nd, dict) or not nd.get("name"):
+            continue
+        nl = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+        eff_label_key = (
+            nd["eligibilityLabelKey"]
+            if isinstance(nd.get("eligibilityLabelKey"), str) and nd["eligibilityLabelKey"]
+            else flex_label_key
+        )
+        p_val = nl.get(eff_label_key, "") if isinstance(nl.get(eff_label_key), str) else ""
+        if not p_val:
+            for rc in rc_list:
+                if isinstance(rc, dict) and _node_matches_selector(nl, rc.get("nodeSelector", {})):
+                    p_val = str(rc.get("name") or "")
+                    break
+        if p_val:
+            pool_to_workers.setdefault(p_val, []).append(nd)
+
+    pool_to_site = {}
+    for p_name, p_nodes in sorted(pool_to_workers.items()):
+        p_sites = {
+            s_res for nd in p_nodes if (s_res := _resolve_node_unbounded_site(nd, sites_by_name))
+        }
+        if len(p_sites) == 1:
+            pool_to_site[p_name] = next(iter(p_sites))
+        elif len(p_sites) > 1:
+            issues.append(f"flex-pool-workers-span-multiple-sites:{p_name}:{','.join(sorted(p_sites))}")
+        elif p_name in sites_by_name:
+            pool_to_site[p_name] = p_name
+
+    # Reject enabled SitePeerings connecting participating AKS controller Site(s) and qualified Flex Site(s)
+    site_peerings_list = unbounded.get("sitePeerings")
+    if isinstance(site_peerings_list, list) and len(site_peerings_list) > 0:
+        if isinstance(target_pool_storage_classes, dict) and target_pool_storage_classes:
+            participating_flex_sites = {
+                pool_to_site[p_k]
+                for p_k in target_pool_storage_classes
+                if p_k in pool_to_site and pool_to_site[p_k]
+            }
+        else:
+            participating_flex_sites = set(pool_to_site.values())
+        if not participating_flex_sites:
+            participating_flex_sites = {s_k for s_k in sites_by_name if s_k not in controller_sites}
+        for sp in site_peerings_list:
+            if not isinstance(sp, dict) or sp.get("enabled", True) is False:
+                continue
+            sp_name = sp.get("name", "<unnamed>")
+            sp_sites = {s for s in (sp.get("sites") or []) if isinstance(s, str) and s}
+            if bool(sp_sites & controller_sites) and bool(sp_sites & participating_flex_sites):
+                issues.append(
+                    f"sitepeering/{sp_name}:enabled-site-peering-bypasses-gatewaypool:{','.join(sorted(sp_sites))}"
+                )
+
+    # Build observed StorageClass inventory (all provisioners when available, else nfsStorageClasses)
+    raw_all_scs = csi.get("storageClasses")
+    raw_nfs_scs = csi.get("nfsStorageClasses") if isinstance(csi.get("nfsStorageClasses"), list) else []
+    observed_scs_by_name = {}
+    if isinstance(raw_all_scs, list):
+        for sc in raw_all_scs:
+            if isinstance(sc, dict) and sc.get("name"):
+                observed_scs_by_name[sc["name"]] = sc
+    for sc in raw_nfs_scs:
+        if isinstance(sc, dict) and sc.get("name") and sc["name"] not in observed_scs_by_name:
+            sc_copy = copy.deepcopy(sc)
+            sc_copy.setdefault("provisioner", "nfs.csi.k8s.io")
+            observed_scs_by_name[sc["name"]] = sc_copy
+
+    # Determine expected HOME StorageClasses per Flex pool independently of observed StorageClasses
+    # (never adopt an unrelated class on the same routed server when a pool's HOME class is absent).
+    pool_to_expected_scs = {}
+    if isinstance(target_pool_storage_classes, dict) and target_pool_storage_classes:
+        for p_name, sc_names in target_pool_storage_classes.items():
+            if isinstance(sc_names, list):
+                pool_to_expected_scs[p_name] = [str(x) for x in sc_names if isinstance(x, str) and x]
+    elif isinstance(csi.get("expectedHomeStorageClassesByPool"), dict) and csi["expectedHomeStorageClassesByPool"]:
+        for p_name, sc_names in csi["expectedHomeStorageClassesByPool"].items():
+            if isinstance(sc_names, list):
+                pool_to_expected_scs[p_name] = [str(x) for x in sc_names if isinstance(x, str) and x]
+        for p_name in sorted(pool_to_workers):
+            if p_name not in pool_to_expected_scs:
+                pool_to_expected_scs[p_name] = [f"flex-nfs-{p_name.removeprefix('flex-')}"]
+    elif isinstance(csi.get("expectedHomeStorageClasses"), list) and csi["expectedHomeStorageClasses"]:
+        exp_list = [str(x) for x in csi["expectedHomeStorageClasses"] if isinstance(x, str) and x]
+        if len(pool_to_workers) == 1:
+            pool_to_expected_scs[next(iter(pool_to_workers))] = exp_list
+        else:
+            for sc_n in exp_list:
+                matched_p = next(
+                    (
+                        p_n for p_n in sorted(pool_to_workers)
+                        if sc_n in (f"flex-nfs-{p_n}", f"flex-nfs-{p_n.removeprefix('flex-')}")
+                    ),
+                    "__explicit__",
+                )
+                pool_to_expected_scs.setdefault(matched_p, []).append(sc_n)
+    else:
+        for p_name in sorted(pool_to_workers):
+            pool_to_expected_scs[p_name] = [f"flex-nfs-{p_name.removeprefix('flex-')}"]
+
+    seen_exports = {}  # (srv_ip_str, norm_share) -> sc_name
+    validated_sc_count = 0
+    external_exports_checked = 0
+    external_exports_int_adv_verified = 0
+    external_exports_ctrl_adv_verified = 0
+    external_exports_full_adv_verified = 0
+    for p_name, sc_names in sorted(pool_to_expected_scs.items()):
+        if not sc_names:
+            issues.append(f"missing-home-storageclass-for-pool:{p_name}")
+            continue
+        p_site = pool_to_site.get(p_name, "")
+        p_routes = site_configured_routes.get(p_site, []) if p_site else [
+            r_tup for r_list in site_configured_routes.values() for r_tup in r_list
+        ]
+        p_non_masq = site_non_masq_nets.get(p_site, []) if p_site else []
+        for sc_name in sc_names:
+            sc = observed_scs_by_name.get(sc_name)
+            if not isinstance(sc, dict):
+                issues.append(f"missing-home-storageclass:{sc_name}")
+                continue
+            validated_sc_count += 1
+            prov = str(sc.get("provisioner") or "")
+            if prov != "nfs.csi.k8s.io":
+                issues.append(f"home-storageclass-invalid-provisioner:{sc_name}:{prov or 'missing'}")
+                continue
+            if sc.get("reclaimPolicy") != "Delete":
+                issues.append(f"storageclass-reclaim-policy-must-be-Delete:{sc_name}")
+            params = sc.get("parameters") if isinstance(sc.get("parameters"), dict) else {}
+            raw_od, dup_od = _nfs_param_ci(params, "ondelete")
+            if dup_od:
+                issues.append(f"{sc_name}:{dup_od}")
+            elif raw_od.lower() not in ("", "delete"):
+                issues.append(f"storageclass-nfs-ondelete-must-be-delete:{sc_name}:{raw_od.lower()}")
+            sub_dir, dup_sd = _nfs_param_ci(params, "subdir", strip=False)
+            if dup_sd:
+                issues.append(f"{sc_name}:{dup_sd}")
+            elif sub_dir != "":
+                if (
+                    not sub_dir.strip()
+                    or sub_dir != sub_dir.strip()
+                    or "#" in sub_dir
+                    or ".." in sub_dir.split("/")
+                    or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir)
+                ):
+                    issues.append(f"storageclass-invalid-nfs-subdir-template:{sc_name}")
+                else:
+                    tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
+                    if any(tok not in SUPPORTED_NFS_SUBDIR_TOKENS for tok in tokens) or not _nfs_subdir_is_pv_unique(tokens):
+                        issues.append(f"storageclass-invalid-or-nonunique-nfs-subdir:{sc_name}")
+            mount_err = _validate_nfs_mount_options(sc.get("mountOptions"))
+            if mount_err:
+                issues.append(f"storageclass-{mount_err}:{sc_name}")
+            del_opt_err = _validate_nfs_delete_options_override(params)
+            if del_opt_err:
+                issues.append(f"storageclass-{del_opt_err}:{sc_name}")
+
+            raw_srv, dup_srv = _nfs_param_ci(params, "server")
+            if dup_srv:
+                issues.append(f"{sc_name}:{dup_srv}")
+                srv_ip = None
+            elif not raw_srv:
+                issues.append(f"storageclass-nfs-server-required:{sc_name}")
+                srv_ip = None
+            else:
+                srv_ip = parse_ipv4_address(raw_srv)
+                if srv_ip is None:
+                    issues.append(
+                        f"storageclass-nfs-server-ipv4-required-for-routed-cidr-verification:{sc_name}:{raw_srv}"
+                    )
+
+            raw_share, dup_sh = _nfs_param_ci(params, "share", strip=False)
+            if dup_sh:
+                issues.append(f"{sc_name}:{dup_sh}")
+                norm_share = ""
+            elif (
+                not isinstance(raw_share, str)
+                or not raw_share
+                or raw_share != raw_share.strip()
+                or not raw_share.startswith("/")
+                or "#" in raw_share
+                or ".." in raw_share.split("/")
+            ):
+                issues.append(f"storageclass-nfs-share-required-or-invalid:{sc_name}")
+                norm_share = ""
+            else:
+                norm_share = posixpath.normpath(raw_share)
+
+            if srv_ip is not None and norm_share:
+                export_key = (str(srv_ip), norm_share)
+                prev_sc = seen_exports.get(export_key)
+                if prev_sc is not None and prev_sc != sc_name:
+                    issues.append(
+                        f"duplicate-nfs-export-server-share:{prev_sc},{sc_name}:{srv_ip}:{norm_share}"
+                    )
+                else:
+                    seen_exports[export_key] = sc_name
+
+            if srv_ip is not None:
+                in_service_cidr = any(srv_ip in s_net for s_net in service_nets)
+                if not in_service_cidr:
+                    external_exports_checked += 1
+                    matching_routes = [rt for rt in p_routes if srv_ip in rt[0]]
+                    if not matching_routes:
+                        if any(srv_ip in nm_net for nm_net in p_non_masq):
+                            issues.append(
+                                f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
+                            )
+                        issues.append(
+                            f"storageclass-external-nfs-server-missing-routed-and-local-cidrs:{sc_name}:{srv_ip}"
+                        )
+                    else:
+                        non_exempt_routes = [
+                            rt[0]
+                            for rt in matching_routes
+                            if not any(srv_ip in nm_net for nm_net in rt[1])
+                        ]
+                        if not non_exempt_routes or len(non_exempt_routes) != len(matching_routes):
+                            issues.append(
+                                f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
+                            )
+                        any_int_obs = any(rt[2] for rt in matching_routes)
+                        srv_int_ok = any(srv_ip in a_net for rt in matching_routes if rt[2] for a_net in rt[3])
+                        if any_int_obs and not srv_int_ok:
+                            issues.append(
+                                f"storageclass-external-nfs-server-not-advertised-by-serving-gateway:{sc_name}:{srv_ip}"
+                            )
+                        any_ctrl_obs = any(rt[4] for rt in matching_routes)
+                        srv_ctrl_ok = any(srv_ip in a_net for rt in matching_routes if rt[4] for a_net in rt[5])
+                        if any_ctrl_obs and not srv_ctrl_ok:
+                            issues.append(
+                                f"storageclass-external-nfs-server-not-advertised-by-controller-external-gateway:{sc_name}:{srv_ip}"
+                            )
+                        if srv_int_ok:
+                            external_exports_int_adv_verified += 1
+                        if srv_ctrl_ok:
+                            external_exports_ctrl_adv_verified += 1
+                        if srv_int_ok and srv_ctrl_ok:
+                            external_exports_full_adv_verified += 1
+
+    all_configured_routed = sorted({str(rt[0]) for r_list in site_configured_routes.values() for rt in r_list})
+    all_int_advertised = sorted({
+        str(a_net)
+        for r_list in site_configured_routes.values()
+        for rt in r_list
+        if rt[2]
+        for a_net in rt[3]
+    })
+    all_ctrl_advertised = sorted({
+        str(a_net)
+        for r_list in site_configured_routes.values()
+        for rt in r_list
+        if rt[4]
+        for a_net in rt[5]
+    })
+    int_adv_verified = (
+        external_exports_checked > 0 and external_exports_int_adv_verified == external_exports_checked
+    )
+    ctrl_adv_verified = (
+        external_exports_checked > 0 and external_exports_ctrl_adv_verified == external_exports_checked
+    )
+    route_adv_verified = (
+        external_exports_checked > 0 and external_exports_full_adv_verified == external_exports_checked
+    )
+    if issues:
+        return _check_entry("unbounded-nfs-storage", "failed", ";".join(issues))
+    if route_adv_verified:
+        passed_reason = "unbounded-nfs-routing-advertised-and-storageclasses-configured"
+    elif int_adv_verified:
+        passed_reason = "unbounded-nfs-internal-gateway-advertisement-verified-controller-route-unobserved"
+    else:
+        passed_reason = "unbounded-nfs-routing-and-storageclasses-configured"
+    return _check_entry(
+        "unbounded-nfs-storage",
+        "passed",
+        passed_reason,
+        {
+            "configuredRoutedCIDRs": all_configured_routed,
+            "advertisedRoutedCIDRs": sorted(set(all_int_advertised) & set(all_ctrl_advertised)) if route_adv_verified else [],
+            "internalGatewayAdvertisedRoutedCIDRs": all_int_advertised,
+            "controllerGatewayAdvertisedRoutedCIDRs": all_ctrl_advertised,
+            "internalGatewayAdvertisementVerified": int_adv_verified,
+            "controllerExternalGatewayAdvertisementVerified": ctrl_adv_verified,
+            "routeAdvertisementVerified": route_adv_verified,
+            "nfsStorageClassCount": validated_sc_count,
+        },
     )
 
 
-def evaluate_probe_environment(target, snapshot):
+def check_unbounded_underlay(
+    unbounded,
+    kubernetes_version="",
+    versions=None,
+    *,
+    nodes=None,
+    aks=None,
+    runtime_classes=None,
+    flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL,
+    global_pod_cidr_nets=None,
+    firewall=None,
+    networks=None,
+):
+    """Validate Unbounded-Net underlay, >= 2 HA User-pool External GatewayPool nodes, Sites, assignments, and PodCIDRs."""
+    if not isinstance(unbounded, dict):
+        return _check_entry("unbounded-underlay", "failed", "unbounded-net-required-in-v1")
+    if unbounded.get("installed") is not True:
+        return _check_entry(
+            "unbounded-underlay",
+            "failed",
+            "pure-cilium-without-unbounded-net-unsupported-in-v1",
+            {"supportedInV1": False},
+        )
+
+    issues = []
+    blocked_issues = []
+    if unbounded.get("controllerReady") is not True:
+        issues.append("unbounded-net-controller-not-ready")
+    if unbounded.get("nodeDaemonSetReady") is not True:
+        issues.append("unbounded-net-node-daemonset-not-ready")
+    same_site_routes = unbounded.get("manageSameSitePodRoutes")
+    if same_site_routes is not True:
+        issues.append(
+            f"unbounded-manage-same-site-pod-routes-must-be-true:{same_site_routes if same_site_routes is not None else 'missing'}"
+        )
+
+    sites = unbounded.get("sites")
+    gw_pools = unbounded.get("gatewayPools")
+    assignments = unbounded.get("siteGatewayPoolAssignments")
+    peerings = unbounded.get("gatewayPoolPeerings")
+    missing_pod_cidrs = list(unbounded.get("missingPodCIDRNodes") or [])
+
+    sites_by_name = {}
+    if not isinstance(sites, list) or len(sites) < 2:
+        issues.append("unbounded-sites-missing-or-incomplete")
+    else:
+        for site in sites:
+            if not isinstance(site, dict):
+                issues.append("invalid-unbounded-site-record")
+                continue
+            s_name = site.get("name", "<unnamed>")
+            sites_by_name[s_name] = site
+            if site.get("manageCniPlugin") is not False:
+                issues.append(f"site/{s_name}:manageCniPlugin-must-be-false")
+            if site.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"site/{s_name}:wireguard-tunnel-protocol-required")
+            if site.get("assignmentEnabled") is not True:
+                issues.append(f"site/{s_name}:assignmentEnabled-must-be-true")
+            if "healthCheckEnabled" in site and site.get("healthCheckEnabled") is not None and type(site.get("healthCheckEnabled")) is not bool:
+                issues.append(f"site/{s_name}:invalid-healthCheckSettings")
+            if "healthCheckPort" in site and site.get("healthCheckPort") is not None:
+                s_hp_v = site.get("healthCheckPort")
+                if type(s_hp_v) is not int or not (1 <= s_hp_v <= 65535):
+                    issues.append(f"site/{s_name}:invalid-healthCheckSettings-port")
+
+    all_nodes_list = []
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            grp = nodes.get(grp_key, [])
+            if isinstance(grp, list):
+                all_nodes_list.extend(nd for nd in grp if isinstance(nd, dict) and nd.get("name"))
+        flex_gw_grp = nodes.get("flexGateways", [])
+        if isinstance(flex_gw_grp, list):
+            for fg in flex_gw_grp:
+                if not isinstance(fg, dict) or not fg.get("name"):
+                    continue
+                if not _node_has_gateway_noschedule_taint(fg.get("taints", [])):
+                    issues.append(f"flex-gateway/{fg['name']}:missing-gateway-noschedule-taint")
+                if _node_has_flex_worker_markers(
+                    fg.get("labels", {}),
+                    fg.get("taints", []),
+                    flex_label_key=flex_label_key,
+                    runtime_classes=runtime_classes,
+                ):
+                    issues.append(f"flex-gateway/{fg['name']}:worker-gateway-node-overlap")
+
+    arm_system_pools = set()
+    arm_user_pools = set()
+    if isinstance(aks, dict) and isinstance(aks.get("agentPools"), list):
+        for p in aks["agentPools"]:
+            if isinstance(p, dict) and p.get("name"):
+                p_mode = str(p.get("mode") or "").lower()
+                if p_mode == "system":
+                    arm_system_pools.add(str(p["name"]))
+                elif p_mode == "user":
+                    arm_user_pools.add(str(p["name"]))
+
+    disallowed_lan_nets = _collect_disallowed_lan_nets(
+        sites=sites if isinstance(sites, list) else None,
+        networks=networks,
+        aks=aks,
+    )
+    wg_fw_entry = firewall.get("flex-to-aks-unbounded-wireguard") if isinstance(firewall, dict) else None
+    required_cross_legs = (
+        _build_required_cross_site_wireguard_legs(unbounded, nodes, disallowed_nets=disallowed_lan_nets)
+        if isinstance(firewall, dict)
+        else []
+    )
+    _, verified_remote_ext_nodes, _ = (
+        _verify_cross_site_wireguard_legs(wg_fw_entry, required_cross_legs, disallowed_nets=disallowed_lan_nets)
+        if isinstance(firewall, dict)
+        else (False, set(), [])
+    )
+    aks_local_gws, flex_local_gws = (
+        _collect_local_gateway_leg_expectations(unbounded, nodes)
+        if isinstance(firewall, dict)
+        else ({}, {})
+    )
+    if isinstance(firewall, dict):
+        if not _local_wireguard_leg_valid(
+            firewall.get("aks-internal-unbounded-wireguard"), aks_local_gws, applicable=True
+        ):
+            issues.append("aks-local-wireguard-gateway-legs-unverified")
+        if not _local_wireguard_leg_valid(
+            firewall.get("flex-internal-unbounded-wireguard"),
+            flex_local_gws,
+            applicable=_flex_local_gateway_hop_required(unbounded, nodes),
+        ):
+            issues.append("flex-local-wireguard-gateway-legs-unverified")
+        expected_hc_sessions = _collect_expected_healthcheck_sessions(unbounded, nodes)
+        if not _tunnel_healthcheck_valid(
+            firewall.get("unbounded-tunnel-healthcheck"), expected_sessions=expected_hc_sessions
+        ):
+            issues.append("unbounded-tunnel-healthcheck-unverified")
+        pop_aks_sites, pop_flex_sites = _collect_populated_mesh_sites(unbounded, nodes)
+        same_site_port = unbounded.get("sameSiteWireguardPort", DEFAULT_UNBOUNDED_SAME_SITE_PORT)
+        if not _intra_site_wireguard_mesh_valid(
+            firewall.get("aks-intra-site-wireguard-mesh"), expected_sites=pop_aks_sites, expected_port=same_site_port
+        ):
+            issues.append("aks-intra-site-wireguard-mesh-unverified")
+        if not _intra_site_wireguard_mesh_valid(
+            firewall.get("flex-intra-site-wireguard-mesh"), expected_sites=pop_flex_sites, expected_port=same_site_port
+        ):
+            issues.append("flex-intra-site-wireguard-mesh-unverified")
+    nodes_by_name = {nd["name"]: nd for nd in all_nodes_list if isinstance(nd, dict) and nd.get("name")}
+
+    external_pools = {}
+    internal_pools = {}
+    claimed_gateway_nodes = {}  # node_name -> gateway_pool_name
+    gp_matched_nodes_map = {}  # gp_name -> list[node_dict]
+    gp_enrolled_ready_map = {}  # gp_name -> list[node_dict]
+    gp_serving_nodes_map = {}  # gp_name -> list[node_dict]
+    gp_serving_names_map = {}  # gp_name -> list[str]
+    if not isinstance(gw_pools, list) or len(gw_pools) == 0:
+        issues.append("unbounded-gateway-pools-missing")
+    else:
+        for gp in gw_pools:
+            if not isinstance(gp, dict):
+                continue
+            gp_name = gp.get("name", "")
+            gp_type = gp.get("type", "")
+            gp_sel = gp.get("nodeSelector") if isinstance(gp.get("nodeSelector"), dict) else {}
+            if not gp_sel:
+                issues.append(f"gatewaypool/{gp_name}:missing-node-selector")
+
+            worker_overlaps = set(gp.get("workerOverlapNodes") or [])
+            untainted_gws = set(gp.get("untaintedGatewayNodes") or [])
+            system_pool_gws = set(gp.get("systemPoolNodes") or [])
+            has_published = isinstance(gp.get("publishedNodes"), list)
+            published_set = {
+                str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n
+            }
+            has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+            gpn_set = {
+                str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n
+            }
+            live_ready_cnt = int(gp.get("readyNodeCount", 0) or 0)
+            live_ready_pub_cnt = int(gp.get("readyPublicIPNodeCount", 0) or 0)
+            if has_published:
+                live_ready_cnt = min(live_ready_cnt, len(published_set))
+                live_ready_pub_cnt = min(live_ready_pub_cnt, len(published_set))
+            if has_gpn:
+                live_ready_cnt = min(live_ready_cnt, len(gpn_set))
+                live_ready_pub_cnt = min(live_ready_pub_cnt, len(gpn_set))
+
+            if all_nodes_list and gp_sel:
+                matched_nodes = [nd for nd in all_nodes_list if _node_matches_selector(nd.get("labels", {}), gp_sel)]
+                gp_matched_nodes_map[gp_name] = matched_nodes
+                for nd in matched_nodes:
+                    n_name = nd["name"]
+                    n_labels = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+                    n_taints = nd.get("taints", []) if isinstance(nd.get("taints"), list) else []
+                    if _node_has_flex_worker_markers(
+                        n_labels, n_taints, flex_label_key=flex_label_key, runtime_classes=runtime_classes
+                    ):
+                        worker_overlaps.add(n_name)
+                    if not _node_has_gateway_noschedule_taint(n_taints):
+                        untainted_gws.add(n_name)
+                    if (
+                        str(n_labels.get("kubernetes.azure.com/mode", "")).lower() == "system"
+                        or str(n_labels.get("kubernetes.azure.com/agentpool", "")) in arm_system_pools
+                    ):
+                        system_pool_gws.add(n_name)
+                valid_ready_matched = [
+                    nd for nd in matched_nodes
+                    if nd.get("ready") is True
+                    and nd["name"] not in worker_overlaps
+                    and nd["name"] not in untainted_gws
+                    and (not has_published or nd["name"] in published_set)
+                    and (not has_gpn or nd["name"] in gpn_set)
+                ]
+                enrolled_ready_matched = []
+                for nd in valid_ready_matched:
+                    prev_gp = claimed_gateway_nodes.get(nd["name"])
+                    if prev_gp is not None and prev_gp != gp_name:
+                        issues.append(f"gatewaypool/{gp_name}:gateway-node-shared-across-pools:{nd['name']}")
+                    else:
+                        claimed_gateway_nodes[nd["name"]] = gp_name
+                        enrolled_ready_matched.append(nd)
+                gp_enrolled_ready_map[gp_name] = enrolled_ready_matched
+                if has_published:
+                    serving_names = sorted(published_set & gpn_set) if has_gpn else sorted(published_set)
+                    gp_serving_names_map[gp_name] = serving_names
+                    gp_serving_nodes_map[gp_name] = [
+                        nodes_by_name[nm] for nm in serving_names if nm in nodes_by_name
+                    ]
+                else:
+                    gp_serving_nodes_map[gp_name] = list(enrolled_ready_matched)
+                    gp_serving_names_map[gp_name] = sorted(nd["name"] for nd in enrolled_ready_matched)
+                live_ready_cnt = min(live_ready_cnt, len(enrolled_ready_matched))
+                if gp_type == "External":
+                    lan_only_members = []
+                    unreachable_members = []
+                    valid_ready_user_pub = []
+                    for nd in enrolled_ready_matched:
+                        selected_eps, adv_lan_only = _resolve_member_selected_external_endpoints(
+                            nd, gp, disallowed_nets=disallowed_lan_nets
+                        )
+                        if adv_lan_only:
+                            lan_only_members.append(nd["name"])
+                            continue
+                        if not selected_eps:
+                            continue
+                        if not str(nd.get("providerID", "")).lower().startswith("azure://"):
+                            continue
+                        if nd["name"] in system_pool_gws:
+                            continue
+                        if not (
+                            str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() == "user"
+                            or str((nd.get("labels") or {}).get("kubernetes.azure.com/agentpool", "")) in arm_user_pools
+                        ):
+                            continue
+                        if isinstance(firewall, dict):
+                            if nd["name"] not in verified_remote_ext_nodes:
+                                unreachable_members.append(nd["name"])
+                                continue
+                        valid_ready_user_pub.append(nd)
+                    if lan_only_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-advertises-lan-only-endpoint:{','.join(sorted(lan_only_members))}"
+                        )
+                    if unreachable_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-selected-endpoint-unreachable:{','.join(sorted(unreachable_members))}"
+                        )
+                    live_ready_pub_cnt = min(live_ready_pub_cnt, len(valid_ready_user_pub))
+            elif has_published:
+                serving_names = sorted(published_set & gpn_set) if has_gpn else sorted(published_set)
+                gp_serving_names_map[gp_name] = serving_names
+                if gp_type == "External" and isinstance(firewall, dict) and serving_names:
+                    unreachable_members = [nm for nm in serving_names if nm not in verified_remote_ext_nodes]
+                    if unreachable_members:
+                        issues.append(
+                            f"gatewaypool/{gp_name}:external-gateway-selected-endpoint-unreachable:{','.join(sorted(unreachable_members))}"
+                        )
+                    live_ready_pub_cnt = min(live_ready_pub_cnt, len(serving_names) - len(unreachable_members))
+
+            if worker_overlaps:
+                issues.append(f"gatewaypool/{gp_name}:worker-gateway-node-overlap:{','.join(sorted(worker_overlaps))}")
+            if untainted_gws:
+                issues.append(f"gatewaypool/{gp_name}:missing-gateway-noschedule-taint:{','.join(sorted(untainted_gws))}")
+
+            if gp_type == "External":
+                external_pools[gp_name] = gp
+                if gp.get("tunnelProtocol") != "WireGuard":
+                    issues.append(f"gatewaypool/{gp_name}:wireguard-tunnel-protocol-required")
+                if gp.get("healthCheckEnabled") is not True:
+                    issues.append(f"gatewaypool/{gp_name}:healthCheckSettings-enabled-required")
+                if system_pool_gws:
+                    issues.append(
+                        f"gatewaypool/{gp_name}:external-gateway-must-use-dedicated-user-pool:{','.join(sorted(system_pool_gws))}"
+                    )
+                if live_ready_pub_cnt < 2:
+                    issues.append(f"gatewaypool/{gp_name}:requires-at-least-2-ready-public-ip-nodes")
+            elif gp_type == "Internal":
+                internal_pools[gp_name] = gp
+                if gp_sel and any(not str(k).startswith(NODE_RESTRICTION_PREFIX) for k in gp_sel):
+                    issues.append(f"gatewaypool/{gp_name}:node-restriction-selector-required")
+                if gp.get("tunnelProtocol") != "WireGuard":
+                    issues.append(f"gatewaypool/{gp_name}:wireguard-tunnel-protocol-required")
+                if gp.get("healthCheckEnabled") is not True:
+                    issues.append(f"gatewaypool/{gp_name}:healthCheckSettings-enabled-required")
+                if live_ready_cnt < 1:
+                    issues.append(f"gatewaypool/{gp_name}:no-ready-gateway-nodes")
+            else:
+                issues.append(f"gatewaypool/{gp_name}:unsupported-gateway-pool-type:{gp_type or 'missing'}")
+        if not external_pools:
+            issues.append("external-wireguard-gateway-pool-required")
+
+    peered_internal_pools = set()
+    if isinstance(peerings, list):
+        for peering in peerings:
+            if not isinstance(peering, dict) or peering.get("enabled", True) is False:
+                continue
+            p_name = peering.get("name", "<unnamed>")
+            p_pools = peering.get("gatewayPools", []) if isinstance(peering.get("gatewayPools"), list) else []
+            peering_valid = True
+            if peering.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"gatewaypoolpeering/{p_name}:wireguard-tunnel-protocol-required")
+                peering_valid = False
+            if peering.get("healthCheckEnabled") is not True:
+                issues.append(f"gatewaypoolpeering/{p_name}:healthCheckSettings-enabled-required")
+                peering_valid = False
+            unknown_peer_gws = [gp for gp in p_pools if gp not in external_pools and gp not in internal_pools]
+            if unknown_peer_gws:
+                issues.append(f"gatewaypoolpeering/{p_name}:unknown-gateway-pools:{','.join(sorted(unknown_peer_gws))}")
+                peering_valid = False
+            has_ext = any(gp in external_pools for gp in p_pools)
+            if peering_valid and has_ext:
+                for gp in p_pools:
+                    if gp in internal_pools:
+                        peered_internal_pools.add(gp)
+
+    site_to_gws = {}
+    if not isinstance(assignments, list) or len(assignments) == 0:
+        issues.append("site-gateway-pool-assignments-missing")
+    else:
+        for assign in assignments:
+            if not isinstance(assign, dict) or assign.get("enabled", True) is False:
+                continue
+            a_name = assign.get("name", "<unnamed>")
+            if assign.get("tunnelProtocol") != "WireGuard":
+                issues.append(f"sitegatewaypoolassignment/{a_name}:wireguard-tunnel-protocol-required")
+            if assign.get("healthCheckEnabled") is False:
+                issues.append(f"sitegatewaypoolassignment/{a_name}:healthCheckSettings-enabled-required")
+            a_sites = assign.get("sites") if isinstance(assign.get("sites"), list) else []
+            a_gps = assign.get("gatewayPools") if isinstance(assign.get("gatewayPools"), list) else []
+            if not a_sites or not a_gps:
+                issues.append(f"sitegatewaypoolassignment/{a_name}:empty-sites-or-gateway-pools")
+                continue
+            for s_name in a_sites:
+                if sites_by_name and s_name not in sites_by_name:
+                    issues.append(f"sitegatewaypoolassignment/{a_name}:unknown-site:{s_name}")
+                for gp_name in a_gps:
+                    if gp_name not in external_pools and gp_name not in internal_pools:
+                        issues.append(f"sitegatewaypoolassignment/{a_name}:unknown-gateway-pool:{gp_name}")
+                    site_to_gws.setdefault(s_name, []).append(gp_name)
+
+    # Reject enabled SitePeerings that bypass GatewayPool paths between qualified AKS and Flex Sites
+    site_peerings = unbounded.get("sitePeerings")
+    if isinstance(site_peerings, list) and len(site_peerings) > 0:
+        def _match_node_sites(node_items):
+            matched_s = set()
+            for nd in node_items:
+                if not isinstance(nd, dict):
+                    continue
+                lbl_s = (nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+                if isinstance(lbl_s, str) and lbl_s in sites_by_name:
+                    matched_s.add(lbl_s)
+                    continue
+                for raw_ip in (nd.get("internalIPs") or []):
+                    ip_obj = parse_ipv4_address(raw_ip)
+                    if ip_obj is None:
+                        continue
+                    for s_nm, s_dc in sites_by_name.items():
+                        if any(
+                            ip_obj in c_net
+                            for raw_c in (s_dc.get("nodeCidrs") or [])
+                            if (c_net := parse_ipv4_cidr(raw_c)) is not None
+                        ):
+                            matched_s.add(s_nm)
+            return matched_s
+
+        if isinstance(nodes, dict):
+            qual_aks_sites = _match_node_sites(nodes.get("aks") or [])
+            qual_flex_sites = _match_node_sites([*(nodes.get("flex") or []), *(nodes.get("flexGateways") or [])])
+        else:
+            qual_aks_sites = {s for s, gps in site_to_gws.items() if any(g in external_pools for g in gps)}
+            qual_flex_sites = {s for s, gps in site_to_gws.items() if any(g in internal_pools for g in gps)}
+        if not qual_aks_sites and "cluster" in sites_by_name:
+            qual_aks_sites = {"cluster"}
+
+        for sp in site_peerings:
+            if not isinstance(sp, dict) or sp.get("enabled", True) is False:
+                continue
+            sp_name = sp.get("name", "<unnamed>")
+            sp_sites = {s for s in (sp.get("sites") or []) if isinstance(s, str) and s}
+            if (bool(sp_sites & qual_aks_sites) and bool(sp_sites & qual_flex_sites)) or len(sp_sites & qual_flex_sites) >= 2:
+                issues.append(
+                    f"sitepeering/{sp_name}:enabled-site-peering-bypasses-gatewaypool:{','.join(sorted(sp_sites))}"
+                )
+
+    for s_name in sorted(sites_by_name):
+        if s_name not in site_to_gws:
+            issues.append(f"site/{s_name}:missing-enabled-gateway-pool-assignment")
+
+    for s_name, gp_list in sorted(site_to_gws.items()):
+        unique_gps = set(gp_list)
+        has_peered_internal = any(gp in peered_internal_pools for gp in unique_gps)
+        has_direct_external = any(gp in external_pools for gp in unique_gps)
+        if has_peered_internal and has_direct_external:
+            issues.append(f"overlapping-site-gateway-pool-assignment:{s_name}")
+        elif len(gp_list) != len(unique_gps):
+            issues.append(f"duplicate-site-gateway-pool-assignment:{s_name}")
+        if not has_direct_external and not has_peered_internal:
+            issues.append(f"site/{s_name}:missing-enabled-external-gateway-path")
+        site_doc = sites_by_name.get(s_name)
+        if isinstance(site_doc, dict):
+            site_local_nets = [
+                net for c in (site_doc.get("localCidrs") or []) if (net := parse_ipv4_cidr(c)) is not None
+            ]
+            for gp_name in sorted(unique_gps):
+                gp_obj = internal_pools.get(gp_name) or external_pools.get(gp_name)
+                gp_assigned_sites = {
+                    cand_site
+                    for cand_site, cand_gps in site_to_gws.items()
+                    if gp_name in cand_gps
+                }
+                if gp_name in internal_pools or len(gp_assigned_sites) == 1:
+                    pub_sites_map = (
+                        gp_obj.get("publishedNodeSites")
+                        if isinstance(gp_obj, dict) and isinstance(gp_obj.get("publishedNodeSites"), dict)
+                        else {}
+                    )
+                    for m_name in gp_serving_names_map.get(gp_name, []):
+                        adv_site = str(pub_sites_map.get(m_name) or "").strip()
+                        if adv_site and adv_site != s_name:
+                            issues.append(
+                                f"gatewaypool/{gp_name}:gateway-member-advertised-site-mismatch:{m_name}:{adv_site}!={s_name}"
+                            )
+                    if all_nodes_list and gp_name in gp_serving_nodes_map:
+                        for gw_nd in gp_serving_nodes_map[gp_name]:
+                            gw_lbl_site = (gw_nd.get("labels") or {}).get("unbounded-cloud.io/site", "")
+                            gw_ip_sites = sorted({
+                                cand_s
+                                for cand_s, cand_doc in sites_by_name.items()
+                                if isinstance(cand_doc, dict)
+                                and any(
+                                    addr in c_net
+                                    for raw_ip in (gw_nd.get("internalIPs") or [])
+                                    if (addr := parse_ipv4_address(raw_ip)) is not None
+                                    for raw_c in (cand_doc.get("nodeCidrs") or [])
+                                    if (c_net := parse_ipv4_cidr(raw_c)) is not None
+                                )
+                            })
+                            if gw_lbl_site:
+                                obs_gw_site = gw_lbl_site if (not gw_ip_sites or gw_lbl_site in gw_ip_sites) else ""
+                            elif len(gw_ip_sites) == 1:
+                                obs_gw_site = gw_ip_sites[0]
+                            else:
+                                obs_gw_site = ""
+                            if obs_gw_site != s_name:
+                                issues.append(
+                                    f"gatewaypool/{gp_name}:gateway-node-site-mismatch:{gw_nd['name']}:{obs_gw_site or 'unmapped'}!={s_name}"
+                                )
+                if gp_name in internal_pools:
+                    for rc_raw in (internal_pools[gp_name].get("routedCidrs") or []):
+                        rc_net = parse_ipv4_cidr(rc_raw)
+                        if rc_net is None:
+                            issues.append(f"gatewaypool/{gp_name}:invalid-routed-cidr:{rc_raw}")
+                        elif not any(rc_net.subnet_of(l_net) for l_net in site_local_nets):
+                            issues.append(f"site/{s_name}:localCidrs-missing-routed-cidr:{gp_name}:{rc_raw}")
+
+    if isinstance(nodes, dict) and sites_by_name:
+        pod_audit = validate_node_site_pod_cidrs(
+            nodes, sites, global_pod_cidr_nets=global_pod_cidr_nets
+        )
+        missing_pod_cidrs = sorted(set(missing_pod_cidrs) | set(pod_audit["missingPodCIDRNodes"]))
+        for unmapped in pod_audit["unmappedSiteNodes"]:
+            issues.append(f"node-unassigned-to-unbounded-site:{unmapped}")
+        for site_ov in pod_audit["overlappingSiteCIDRs"]:
+            issues.append(f"overlapping-unbounded-site-cidrs:{site_ov}")
+        for out_site in pod_audit["outOfSiteNodePodCIDRs"]:
+            issues.append(
+                f"node-pod-cidr-outside-site:{out_site['node']}:{out_site['podCIDR']}!in:{out_site['site']}"
+            )
+        for out_global in pod_audit["outOfGlobalNodePodCIDRs"]:
+            issues.append(f"node-pod-cidr-outside-cluster-podCIDRs:{out_global['node']}:{out_global['podCIDR']}")
+        for ov in pod_audit["overlappingNodePodCIDRs"]:
+            issues.append(
+                f"overlapping-node-pod-cidrs:{ov['leftNode']}({ov['leftPodCIDR']})<->{ov['rightNode']}({ov['rightPodCIDR']})"
+            )
+
+    if len(missing_pod_cidrs) > 0:
+        issues.append("nodes-missing-unbounded-pod-cidr:" + ",".join(sorted(str(n) for n in set(missing_pod_cidrs))))
+
+    # Verify observed supported Unbounded GA release and running-Pod bootstrap K8s patch ceiling
+    k8s_exact = parse_exact_semver(kubernetes_version)
+    k8s_sem = (k8s_exact[0], k8s_exact[1], k8s_exact[2]) if k8s_exact is not None else parse_semver(kubernetes_version)
+    pinned_unbounded_exact = {parse_exact_semver(v): v for v in PINNED_VERSION_MATRIX["unbounded"]}
+    tmpl_ver_raw = (
+        (versions.get("unbounded") if isinstance(versions, dict) else None)
+        or unbounded.get("version")
+        or ""
+    )
+    ctrl_tmpl_ver = versions.get("unboundedController", "") if isinstance(versions, dict) else ""
+    node_tmpl_ver = versions.get("unboundedNode", "") if isinstance(versions, dict) else ""
+    if ctrl_tmpl_ver and node_tmpl_ver and parse_exact_semver(ctrl_tmpl_ver) != parse_exact_semver(node_tmpl_ver):
+        issues.append(f"unbounded-template-version-skew:{ctrl_tmpl_ver}!={node_tmpl_ver}")
+
+    tmpl_exact = parse_exact_semver(tmpl_ver_raw)
+    running_pods = versions.get("unboundedRunningPods") if isinstance(versions, dict) else None
+    running_ceilings = []
+    running_exact_set = set()
+
+    if isinstance(versions, dict):
+        if not _validate_running_pod_map(running_pods) or len(running_pods) == 0:
+            blocked_issues.append("unbounded-running-pods-unobserved")
+        else:
+            for pod_name, info in sorted(running_pods.items()):
+                obs_ver = info.get("version", "") if isinstance(info, dict) else ""
+                pod_exact = parse_exact_semver(obs_ver)
+                if info.get("ready") is not True or pod_exact is None:
+                    blocked_issues.append(f"unbounded-pod-not-ready-or-version-unobserved:{pod_name}")
+                    continue
+                running_exact_set.add(pod_exact)
+                canonical_ver = pinned_unbounded_exact.get(pod_exact)
+                if canonical_ver is None or canonical_ver not in UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH:
+                    issues.append(f"unsupported-unbounded-running-pod-release:{pod_name}:{obs_ver}")
+                else:
+                    running_ceilings.append(UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH[canonical_ver])
+
+    if not tmpl_ver_raw or tmpl_exact is None:
+        blocked_issues.append("unbounded-version-unobserved-or-unparseable")
+    else:
+        canonical_tmpl = pinned_unbounded_exact.get(tmpl_exact)
+        if canonical_tmpl is None or canonical_tmpl not in UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH:
+            issues.append(f"unsupported-unbounded-release:{tmpl_ver_raw}")
+        elif not running_ceilings and not isinstance(versions, dict):
+            running_ceilings.append(UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH[canonical_tmpl])
+
+    if tmpl_exact is not None and running_exact_set and running_exact_set != {tmpl_exact}:
+        blocked_issues.append("unbounded-rollout-version-skew")
+
+    if k8s_sem is None:
+        blocked_issues.append("unparseable-kubernetes-version-for-unbounded-bootstrap-matrix")
+    elif running_ceilings:
+        effective_max_k8s = min(running_ceilings)
+        if k8s_sem > effective_max_k8s:
+            issues.append(
+                f"aks-patch-exceeds-unbounded-bootstrap-artifacts:{kubernetes_version}>{'.'.join(str(x) for x in effective_max_k8s)}"
+            )
+
+    if issues:
+        return _check_entry("unbounded-underlay", "failed", ";".join(issues))
+    if blocked_issues:
+        return _check_entry("unbounded-underlay", "blocked", ";".join(blocked_issues))
+    return _check_entry(
+        "unbounded-underlay",
+        "passed",
+        "unbounded-underlay-verified",
+        {
+            "externalGatewayPools": sorted(external_pools),
+            "internalGatewayPools": sorted(internal_pools),
+            "siteCount": len(sites) if isinstance(sites, list) else 0,
+        },
+    )
+
+
+def _recommended_cilium_inner_mtu(path_mtu):
+    """Compute safe inner Cilium Pod MTU from outer WAN Path MTU minus 80-byte WireGuard overhead."""
+    pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
+    min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
+    if type(path_mtu) is not int or path_mtu < min_path_mtu or path_mtu > 9000:
+        return None
+    return min(pinned_mtu, path_mtu - UNBOUNDED_WIREGUARD_OVERHEAD)
+
+
+def _collect_expected_pod_cidr_nets(snapshot):
+    nets = []
+    seen = set()
+
+    def _add(raw_val):
+        net = parse_ipv4_cidr(raw_val)
+        if net is not None and net not in seen:
+            seen.add(net)
+            nets.append(net)
+
+    if not isinstance(snapshot, dict):
+        return nets
+    networks = snapshot.get("networks")
+    if isinstance(networks, dict):
+        for raw_c in (networks.get("podCIDRs") or []):
+            _add(raw_c)
+    aks = snapshot.get("aks")
+    if isinstance(aks, dict):
+        _add(aks.get("podCidr"))
+    unbounded = snapshot.get("unbounded")
+    if isinstance(unbounded, dict):
+        for s_item in (unbounded.get("sites") or []):
+            if isinstance(s_item, dict):
+                for raw_c in (s_item.get("podCidrs") or []):
+                    _add(raw_c)
+    nodes = snapshot.get("nodes")
+    if isinstance(nodes, dict):
+        for grp_key in ("aks", "flex", "flexGateways"):
+            for nd in (nodes.get(grp_key) or []):
+                if isinstance(nd, dict):
+                    _add(nd.get("podCIDR"))
+    return nets
+
+
+def check_cilium_coexistence(
+    cilium, path_mtu, *, host_checks=None, live_flex_names=None, aks_nodes=None, pod_cidr_nets=None
+):
+    """Validate Cilium native-routing coexistence settings, underlay Path MTU, bootstrap tolerations, and BPF coexistence."""
+    if not isinstance(cilium, dict):
+        return _check_entry("cilium-coexistence", "blocked", "missing-cilium-observation")
+
+    issues = []
+    unknown_settings = []
+    cm = cilium.get("configMap") if isinstance(cilium.get("configMap"), dict) else None
+
+    ipam_mode = str(
+        cilium.get("ipamMode")
+        if cilium.get("ipamMode") is not None
+        else (cm.get("ipam", "") if cm is not None else "")
+    ).strip().lower()
+    if ipam_mode != "kubernetes":
+        issues.append(f"cilium-ipam-mode-must-be-kubernetes:{ipam_mode or 'missing'}")
+
+    routing_mode = str(
+        cilium.get("routingMode")
+        if cilium.get("routingMode") is not None
+        else (cm.get("routing-mode", "") if cm is not None else "")
+    ).strip().lower()
+    if not routing_mode:
+        unknown_settings.append("routingMode")
+    elif routing_mode != "native":
+        issues.append(f"cilium-routing-mode-must-be-native:{routing_mode}")
+
+    native_cidr_raw = str(
+        cilium.get("ipv4NativeRoutingCIDR")
+        if cilium.get("ipv4NativeRoutingCIDR") is not None
+        else (
+            (cm.get("ipv4-native-routing-cidr") or cm.get("native-routing-cidr") or "")
+            if cm is not None
+            else ""
+        )
+    ).strip()
+    native_cidr_net = parse_ipv4_cidr(native_cidr_raw) if native_cidr_raw else None
+    if not native_cidr_raw:
+        issues.append("cilium-ipv4-native-routing-cidr-missing")
+    elif native_cidr_net is None:
+        issues.append(f"cilium-ipv4-native-routing-cidr-invalid:{native_cidr_raw}")
+    elif pod_cidr_nets:
+        for expected_pod_net in pod_cidr_nets:
+            if isinstance(expected_pod_net, ipaddress.IPv4Network) and not expected_pod_net.subnet_of(native_cidr_net):
+                issues.append(
+                    f"cilium-ipv4-native-routing-cidr-does-not-cover-pod-cidr:{native_cidr_raw}!covers:{expected_pod_net}"
+                )
+
+    ipv4_masq_val = (
+        _parse_cm_bool_strict(cm, "enable-ipv4-masquerade")
+        if cm is not None and cilium.get("ipv4Masquerade") is None
+        else cilium.get("ipv4Masquerade")
+    )
+    if ipv4_masq_val == "invalid":
+        issues.append("cilium-ipv4-masquerade-invalid")
+    elif ipv4_masq_val is True:
+        issues.append("cilium-ipv4-masquerade-must-be-false")
+    elif ipv4_masq_val is not False:
+        unknown_settings.append("ipv4Masquerade")
+
+    dev_ok, dev_tokens, dev_err = validate_cilium_devices(
+        cilium.get("devices") if cilium.get("devices") is not None else (cm.get("devices") if cm is not None else None)
+    )
+    if not dev_ok:
+        issues.append(dev_err)
+
+    if cilium.get("kubeProxyReplacement") is not False:
+        issues.append("cilium-kube-proxy-replacement-must-be-false")
+
+    sock_raw = cilium.get("bpfLbSock") if cilium.get("bpfLbSock") is not None else (cm.get("bpf-lb-sock") if cm is not None else None)
+    sock_str = "false" if sock_raw is False else ("true" if sock_raw is True else str(sock_raw or "").strip().lower())
+    if sock_str != "false":
+        issues.append(f"cilium-socket-lb-must-be-false:{sock_str or 'missing'}")
+
+    wg_val = (
+        _parse_cm_bool_strict(cm, "enable-wireguard", default_when_absent=False)
+        if cm is not None and "enable-wireguard" in cm
+        else cilium.get("wireguardEnabled")
+    )
+    ipsec_val = (
+        _parse_cm_bool_strict(cm, "enable-ipsec", default_when_absent=False)
+        if cm is not None and "enable-ipsec" in cm
+        else cilium.get("ipsecEnabled")
+    )
+    enc_node_val = (
+        _parse_cm_bool_strict(cm, "encrypt-node", default_when_absent=False)
+        if cm is not None and "encrypt-node" in cm
+        else cilium.get("encryptNodeEnabled")
+    )
+    enc_overall = cilium.get("encryptionEnabled")
+    if wg_val == "invalid" or ipsec_val == "invalid" or enc_node_val == "invalid":
+        issues.append("cilium-encryption-invalid-setting")
+    else:
+        if wg_val is True:
+            issues.append("cilium-wireguard-must-be-disabled-with-unbounded-underlay")
+        if ipsec_val is True or enc_node_val is True or enc_overall is True:
+            issues.append("cilium-encryption-must-be-disabled-with-unbounded-underlay")
+        if cm is None and wg_val is None and ipsec_val is None and enc_overall is None:
+            unknown_settings.append("encryption")
+        elif cm is None and wg_val is False and ipsec_val is None and enc_overall is not False:
+            unknown_settings.append("ipsecEncryption")
+
+    masq_val = (
+        _parse_cm_bool_strict(cm, "enable-bpf-masquerade")
+        if cm is not None and cilium.get("bpfMasquerade") is None
+        else cilium.get("bpfMasquerade")
+    )
+    if masq_val == "invalid":
+        issues.append("cilium-bpf-masquerade-invalid")
+    elif masq_val is True:
+        issues.append("cilium-bpf-masquerade-must-be-false")
+    elif masq_val is not False:
+        unknown_settings.append("bpfMasquerade")
+
+    host_legacy_val = (
+        _parse_cm_bool_strict(cm, "enable-host-legacy-routing")
+        if cm is not None and cilium.get("hostLegacyRouting") is None
+        else cilium.get("hostLegacyRouting")
+    )
+    if host_legacy_val == "invalid":
+        issues.append("cilium-bpf-host-legacy-routing-invalid")
+    elif host_legacy_val is False:
+        issues.append("cilium-bpf-host-legacy-routing-must-be-true")
+    elif host_legacy_val is not True:
+        unknown_settings.append("hostLegacyRouting")
+
+    direct_routes_val = (
+        _parse_cm_bool_strict(cm, "auto-direct-node-routes")
+        if cm is not None and cilium.get("autoDirectNodeRoutes") is None
+        else cilium.get("autoDirectNodeRoutes")
+    )
+    if direct_routes_val == "invalid":
+        issues.append("cilium-auto-direct-node-routes-invalid")
+    elif direct_routes_val is True:
+        issues.append("cilium-auto-direct-node-routes-must-be-false")
+    elif direct_routes_val is not False:
+        unknown_settings.append("autoDirectNodeRoutes")
+
+    pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
+    min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
+    configured_mtu = cilium.get("mtu")
+    safe_inner_mtu = _recommended_cilium_inner_mtu(path_mtu)
+    if path_mtu is not None and safe_inner_mtu is None:
+        issues.append(f"underlay-path-mtu-below-{min_path_mtu}-or-missing:{path_mtu}")
+    if type(configured_mtu) is not int or configured_mtu < 1280:
+        issues.append(f"cilium-mtu-invalid-or-below-1280:{configured_mtu}")
+    elif configured_mtu > pinned_mtu:
+        issues.append(f"cilium-mtu-exceeds-{pinned_mtu}:{configured_mtu}")
+    elif safe_inner_mtu is not None and configured_mtu > safe_inner_mtu:
+        issues.append(f"cilium-mtu-exceeds-wireguard-inner-mtu:{configured_mtu}>{safe_inner_mtu}")
+
+    op_tols = cilium.get("operatorTolerations")
+    if not isinstance(op_tols, list):
+        issues.append("cilium-operator-tolerations-missing")
+    else:
+        for req_key in CILIUM_OPERATOR_REQUIRED_BOOTSTRAP_TOLERATIONS:
+            req_taint = {"key": req_key, "value": "", "effect": "NoSchedule"}
+            if not any(_toleration_matches_taint(t, req_taint) for t in op_tols if isinstance(t, dict)):
+                issues.append(f"cilium-operator-missing-bootstrap-toleration:{req_key}")
+        for cond_key in ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"):
+            noexec_taint = {"key": cond_key, "value": "", "effect": "NoExecute"}
+            for t in op_tols:
+                if not isinstance(t, dict):
+                    continue
+                if _toleration_matches_taint(t, noexec_taint):
+                    tol_secs = t.get("tolerationSeconds")
+                    if not (type(tol_secs) is int and tol_secs > 0):
+                        issues.append(f"cilium-operator-indefinite-noexecute-toleration:{cond_key}")
+                        break
+        sample_flex_taint = {"key": "cetirun.microsoft.com/flex", "value": "pool", "effect": "NoSchedule"}
+        sample_gw_taint = {"key": UNBOUNDED_GATEWAY_TAINT_KEY, "value": "true", "effect": "NoSchedule"}
+        if any(
+            isinstance(t, dict)
+            and (
+                t.get("key") == "cetirun.microsoft.com/flex"
+                or _toleration_matches_taint(t, sample_flex_taint)
+                or _toleration_matches_taint(t, sample_gw_taint)
+                or (t.get("operator") == "Exists" and not t.get("key"))
+            )
+            for t in op_tols
+        ):
+            issues.append("cilium-operator-must-not-tolerate-flex-or-gateway-nodes")
+
+    op_sel = cilium.get("operatorNodeSelector")
+    if not isinstance(op_sel, dict) or not op_sel:
+        issues.append("cilium-operator-node-selector-missing")
+    elif str(op_sel.get("kubernetes.azure.com/mode", "")).lower() != "system":
+        issues.append("cilium-operator-must-select-aks-system-pool")
+    elif isinstance(aks_nodes, list) and len(aks_nodes) > 0 and isinstance(op_tols, list):
+        eligible_sys_nodes = []
+        for nd in aks_nodes:
+            if not isinstance(nd, dict):
+                continue
+            n_labels = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
+            if str(n_labels.get("kubernetes.azure.com/mode", "")).lower() != "system":
+                continue
+            if not _node_matches_selector(n_labels, op_sel):
+                continue
+            n_taints = nd.get("taints", []) if isinstance(nd.get("taints"), list) else []
+            blocking_taints = [
+                t for t in n_taints
+                if isinstance(t, dict)
+                and t.get("effect") in ("NoSchedule", "NoExecute")
+                and not any(_toleration_matches_taint(tol, t) for tol in op_tols if isinstance(tol, dict))
+            ]
+            if not blocking_taints:
+                eligible_sys_nodes.append(nd.get("name", "<unnamed>"))
+        if not eligible_sys_nodes:
+            issues.append("cilium-operator-selector-admits-no-eligible-system-node")
+
+    if issues:
+        return _check_entry(
+            "cilium-coexistence",
+            "failed",
+            ";".join(issues),
+            {"devices": dev_tokens, "mtu": configured_mtu, "measuredPathMTU": path_mtu},
+        )
+    if unknown_settings:
+        return _check_entry(
+            "cilium-coexistence",
+            "blocked",
+            "cilium-settings-unobserved:" + ",".join(sorted(set(unknown_settings))),
+            {"devices": dev_tokens, "mtu": configured_mtu},
+        )
+    if path_mtu is None:
+        return _check_entry(
+            "cilium-coexistence",
+            "blocked",
+            "missing-underlay-path-mtu-measurement",
+            {"devices": dev_tokens, "mtu": configured_mtu},
+        )
+
+    # Verify per-node BPF coexistence on unbounded0 and node .1 reserved:host identity across all Flex nodes
+    # without filling missing nodes from cluster summaries, and reject any conflicting summary results.
+    expected_nodes = sorted({n for n in (live_flex_names or []) if isinstance(n, str) and n})
+    coexistence_summary = cilium.get("bpfCoexistence") if isinstance(cilium.get("bpfCoexistence"), dict) else None
+    bpf_failures = []
+    missing_bpf_nodes = []
+
+    if cilium.get("ciliumVxlanPresent") is True:
+        bpf_failures.append("summary:unexpected-cilium-vxlan-interface")
+    elif "ciliumVxlanPresent" in cilium and cilium.get("ciliumVxlanPresent") is not None and type(cilium.get("ciliumVxlanPresent")) is not bool:
+        bpf_failures.append("summary:invalid-bpf-coexistence-record")
+
+    if coexistence_summary is not None:
+        if (
+            coexistence_summary.get("unboundedEncapIntact") is False
+            or coexistence_summary.get("ciliumAttachedToTunnelDevices") is True
+        ):
+            bpf_failures.append("summary:bpf-displacement-on-unbounded0")
+        if coexistence_summary.get("nodeDotOneReservedHost") is False:
+            bpf_failures.append("summary:node-dot-one-not-reserved-host")
+        if coexistence_summary.get("ciliumVxlanPresent") is True:
+            bpf_failures.append("summary:unexpected-cilium-vxlan-interface")
+        elif (
+            "ciliumVxlanPresent" in coexistence_summary
+            and coexistence_summary.get("ciliumVxlanPresent") is not None
+            and type(coexistence_summary.get("ciliumVxlanPresent")) is not bool
+        ):
+            bpf_failures.append("summary:invalid-bpf-coexistence-record")
+        summary_nodes = coexistence_summary.get("nodes")
+        if isinstance(summary_nodes, dict):
+            for s_node, s_rec in sorted(summary_nodes.items()):
+                if not isinstance(s_rec, dict):
+                    bpf_failures.append(f"{s_node}:invalid-bpf-coexistence-record")
+                    continue
+                if s_rec.get("unboundedEncapIntact") is False or s_rec.get("ciliumAttachedToTunnelDevices") is True:
+                    bpf_failures.append(f"{s_node}:bpf-displacement-on-unbounded0")
+                if s_rec.get("nodeDotOneReservedHost") is False:
+                    bpf_failures.append(f"{s_node}:node-dot-one-not-reserved-host")
+                if (
+                    s_rec.get("ciliumVxlanPresent") is True
+                    or "cilium_vxlan" in (s_rec.get("interfaces") or [])
+                    or "cilium_vxlan" in (s_rec.get("tunnelInterfaces") or [])
+                ):
+                    bpf_failures.append(f"{s_node}:unexpected-cilium-vxlan-interface")
+                elif "ciliumVxlanPresent" in s_rec and type(s_rec.get("ciliumVxlanPresent")) is not bool:
+                    bpf_failures.append(f"{s_node}:invalid-bpf-coexistence-record")
+
+    if not expected_nodes:
+        if bpf_failures:
+            return _check_entry("cilium-coexistence", "failed", ";".join(bpf_failures))
+        return _check_entry(
+            "cilium-coexistence",
+            "blocked",
+            "missing-bpf-coexistence-or-reserved-host-observation",
+        )
+
+    records_by_node = {}
+    if isinstance(host_checks, list):
+        for h in host_checks:
+            if not isinstance(h, dict):
+                bpf_failures.append("invalid-bpf-coexistence-record")
+                continue
+            h_node = h.get("node")
+            if isinstance(h_node, str) and h_node:
+                records_by_node.setdefault(h_node, []).append(h)
+                if h.get("unboundedEncapIntact") is False or h.get("ciliumAttachedToTunnelDevices") is True:
+                    bpf_failures.append(f"{h_node}:bpf-displacement-on-unbounded0")
+                if h.get("nodeDotOneReservedHost") is False:
+                    bpf_failures.append(f"{h_node}:node-dot-one-not-reserved-host")
+                if (
+                    h.get("ciliumVxlanPresent") is True
+                    or "cilium_vxlan" in (h.get("interfaces") or [])
+                    or "cilium_vxlan" in (h.get("tunnelInterfaces") or [])
+                ):
+                    bpf_failures.append(f"{h_node}:unexpected-cilium-vxlan-interface")
+                elif "ciliumVxlanPresent" in h and type(h.get("ciliumVxlanPresent")) is not bool:
+                    bpf_failures.append(f"{h_node}:invalid-bpf-coexistence-record")
+    summary_nodes_map = (
+        coexistence_summary.get("nodes")
+        if isinstance(coexistence_summary, dict) and isinstance(coexistence_summary.get("nodes"), dict)
+        else {}
+    )
+
+    for n_name in expected_nodes:
+        h_list = records_by_node.get(n_name, [])
+        if len(h_list) > 1:
+            bpf_failures.append(f"{n_name}:duplicate-bpf-coexistence-observation")
+        h_rec = h_list[-1] if h_list else None
+        s_rec = summary_nodes_map.get(n_name) if isinstance(summary_nodes_map.get(n_name), dict) else None
+        if h_rec is not None and s_rec is not None:
+            for fld in (
+                "unboundedEncapIntact",
+                "ciliumAttachedToTunnelDevices",
+                "nodeDotOneReservedHost",
+                "ciliumVxlanPresent",
+            ):
+                if fld in h_rec and fld in s_rec and h_rec[fld] != s_rec[fld]:
+                    bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-observation:{fld}")
+        obs = h_rec if isinstance(h_rec, dict) else s_rec
+        if not isinstance(obs, dict):
+            missing_bpf_nodes.append(n_name)
+            continue
+        encap = obs.get("unboundedEncapIntact")
+        tunnel_attached = obs.get("ciliumAttachedToTunnelDevices")
+        dot_one = obs.get("nodeDotOneReservedHost")
+        vxlan_present = obs.get("ciliumVxlanPresent")
+        if (
+            type(encap) is not bool
+            or type(tunnel_attached) is not bool
+            or type(dot_one) is not bool
+            or type(vxlan_present) is not bool
+        ):
+            missing_bpf_nodes.append(n_name)
+            continue
+        if encap is not True or tunnel_attached is True:
+            bpf_failures.append(f"{n_name}:bpf-displacement-on-unbounded0")
+        if dot_one is not True:
+            bpf_failures.append(f"{n_name}:node-dot-one-not-reserved-host")
+        if vxlan_present is True:
+            bpf_failures.append(f"{n_name}:unexpected-cilium-vxlan-interface")
+        if coexistence_summary is not None:
+            if "unboundedEncapIntact" in coexistence_summary and coexistence_summary["unboundedEncapIntact"] != encap:
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:unboundedEncapIntact")
+            if (
+                "ciliumAttachedToTunnelDevices" in coexistence_summary
+                and coexistence_summary["ciliumAttachedToTunnelDevices"] != tunnel_attached
+            ):
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumAttachedToTunnelDevices")
+            if "nodeDotOneReservedHost" in coexistence_summary and coexistence_summary["nodeDotOneReservedHost"] != dot_one:
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:nodeDotOneReservedHost")
+            if "ciliumVxlanPresent" in coexistence_summary and coexistence_summary["ciliumVxlanPresent"] != vxlan_present:
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
+        if "ciliumVxlanPresent" in cilium and cilium.get("ciliumVxlanPresent") is not None and cilium["ciliumVxlanPresent"] != vxlan_present:
+            bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
+
+    if bpf_failures:
+        return _check_entry("cilium-coexistence", "failed", ";".join(sorted(set(bpf_failures))))
+    if missing_bpf_nodes:
+        return _check_entry(
+            "cilium-coexistence",
+            "blocked",
+            "missing-bpf-coexistence-or-reserved-host-observation",
+            {"missingNodes": missing_bpf_nodes},
+        )
+
+    return _check_entry(
+        "cilium-coexistence",
+        "passed",
+        "cilium-coexistence-verified",
+        {
+            "devices": dev_tokens,
+            "routingMode": routing_mode,
+            "ipv4NativeRoutingCIDR": native_cidr_raw,
+            "mtu": configured_mtu,
+            "measuredPathMTU": path_mtu,
+        },
+    )
+
+
+def _collect_serving_external_gateway_endpoints(unbounded, aks_nodes, *, disallowed_nets=()):
+    """Collect {node_name: selected_public_endpoints} across serving External GatewayPools."""
+    selected_map = {}
+    serving_names = set()
+    if not isinstance(unbounded, dict):
+        return [], {}
+    aks_by_name = {
+        nd["name"]: nd
+        for nd in (aks_nodes if isinstance(aks_nodes, list) else [])
+        if isinstance(nd, dict) and isinstance(nd.get("name"), str) and nd["name"]
+    }
+    for gp in (unbounded.get("gatewayPools") or []):
+        if not isinstance(gp, dict) or gp.get("type") != "External":
+            continue
+        has_pub = isinstance(gp.get("publishedNodes"), list)
+        pub_set = {str(n) for n in (gp.get("publishedNodes") or []) if isinstance(n, str) and n}
+        has_gpn = isinstance(gp.get("gatewayPoolNodes"), list)
+        gpn_set = {str(n) for n in (gp.get("gatewayPoolNodes") or []) if isinstance(n, str) and n}
+        if has_pub:
+            names = sorted(pub_set & gpn_set) if has_gpn else sorted(pub_set)
+        else:
+            names = sorted(str(n) for n in (gp.get("matchedNodes") or []) if isinstance(n, str) and n)
+        for nm in names:
+            serving_names.add(nm)
+            nd_obj = aks_by_name.get(nm)
+            if nd_obj is not None:
+                sel_eps, _ = _resolve_member_selected_external_endpoints(
+                    nd_obj, gp, disallowed_nets=disallowed_nets
+                )
+                selected_map[nm] = sel_eps
+            elif isinstance(gp.get("publishedEndpoints"), dict) and nm in gp["publishedEndpoints"]:
+                sel_eps, _ = _resolve_member_selected_external_endpoints(
+                    {"name": nm, "internalIPs": [], "externalIPs": []}, gp, disallowed_nets=disallowed_nets
+                )
+                selected_map[nm] = sel_eps
+    return sorted(serving_names), selected_map
+
+
+def _wireguard_firewall_entry_valid(entry, required_legs, *, disallowed_nets=()):
+    """Require source-Site and peer-role bound WireGuard leg reachability on each serving External gateway."""
+    ok, _, _ = _verify_cross_site_wireguard_legs(entry, required_legs, disallowed_nets=disallowed_nets)
+    return ok
+
+
+def evaluate_probe_environment(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Run all read-only Stage 1 environment checks against an observed cluster snapshot."""
+    flex_label_key = _validate_flex_label_key(flex_label_key)
     if not isinstance(snapshot, dict):
         raise FlexCiliumError("invalid-snapshot")
 
@@ -1933,7 +6373,7 @@ def evaluate_probe_environment(target, snapshot):
             "status": "failed" if checks[-1]["status"] == "failed" else "blocked",
             "qualifiesExecution": False,
             "readOnly": True,
-            "recommendedProfile": None,
+            "networkArchitecture": None,
             "recommendedCiliumMTU": None,
             "supportedInV1": False,
             "checks": checks,
@@ -1962,15 +6402,15 @@ def evaluate_probe_environment(target, snapshot):
     aks = snapshot.get("aks", {}) if isinstance(snapshot.get("aks"), dict) else {}
     cilium = snapshot.get("cilium", {}) if isinstance(snapshot.get("cilium"), dict) else {}
 
-    # 3. AKS auto-upgrade channel vs pinned matrix
+    # 3. AKS autoUpgradeChannel == "none" (preventing AKS patch drift ahead of Unbounded bootstrap artifacts)
     upgrade_channel = aks.get("autoUpgradeChannel")
     if not isinstance(upgrade_channel, str) or not upgrade_channel:
         checks.append(_check_entry("aks-auto-upgrade-channel", "blocked", "missing-auto-upgrade-channel"))
-    elif upgrade_channel.lower() not in PINNED_VERSION_MATRIX["aksAutoUpgradeChannels"]:
+    elif upgrade_channel.lower() != "none":
         checks.append(_check_entry(
             "aks-auto-upgrade-channel",
             "failed",
-            "auto-upgrade-channel-risks-minor-drift",
+            "aks-auto-upgrade-channel-must-be-none",
             {
                 "observed": upgrade_channel,
                 "allowed": PINNED_VERSION_MATRIX["aksAutoUpgradeChannels"],
@@ -1980,7 +6420,7 @@ def evaluate_probe_environment(target, snapshot):
         checks.append(_check_entry(
             "aks-auto-upgrade-channel",
             "passed",
-            "auto-upgrade-channel-within-pinned-matrix",
+            "aks-auto-upgrade-channel-none-verified",
             {"observed": upgrade_channel},
         ))
 
@@ -1996,50 +6436,74 @@ def evaluate_probe_environment(target, snapshot):
     else:
         checks.append(_check_entry("aks-network-plugin", "passed", "network-plugin-none-verified"))
 
-    # 5. networkProfile.podCidr == Cilium cluster-pool CIDR
-    aks_pod_cidr = parse_ipv4_cidr(aks.get("podCidr"))
-    cilium_pool_cidr = parse_ipv4_cidr(cilium.get("clusterPoolIPv4CIDR"))
-    if aks_pod_cidr is None or cilium_pool_cidr is None:
-        checks.append(_check_entry(
-            "pod-cidr-alignment",
-            "failed",
-            "missing-or-invalid-pod-cidr-or-cilium-cluster-pool",
-        ))
-    elif aks_pod_cidr != cilium_pool_cidr:
-        checks.append(_check_entry(
-            "pod-cidr-alignment",
-            "failed",
-            "aks-pod-cidr-cilium-cluster-pool-mismatch",
-            {"aksPodCidr": str(aks_pod_cidr), "ciliumClusterPoolCidr": str(cilium_pool_cidr)},
-        ))
-    else:
-        checks.append(_check_entry(
-            "pod-cidr-alignment",
-            "passed",
-            "pod-cidr-matches-cilium-cluster-pool",
-            {"cidr": str(aks_pod_cidr)},
-        ))
+    nodes = snapshot.get("nodes", {}) if isinstance(snapshot.get("nodes"), dict) else {}
+    aks_nodes = nodes.get("aks", []) if isinstance(nodes.get("aks"), list) else []
+    flex_nodes = nodes.get("flex", [])
+    flex_gw_nodes = nodes.get("flexGateways", []) if isinstance(nodes.get("flexGateways"), list) else []
+    live_flex_names = sorted({
+        node.get("name", "")
+        for node in (flex_nodes if isinstance(flex_nodes, list) else [])
+        if isinstance(node, dict) and node.get("name")
+    })
+    flex_gw_names = sorted({
+        node.get("name", "")
+        for node in flex_gw_nodes
+        if isinstance(node, dict) and node.get("name")
+    })
+    all_flex_host_names = sorted(set(live_flex_names) | set(flex_gw_names))
+    global_pod_nets = [
+        net
+        for raw_c in ((snapshot.get("networks") or {}).get("podCIDRs") or [])
+        if isinstance(snapshot.get("networks"), dict) and (net := parse_ipv4_cidr(raw_c)) is not None
+    ]
 
-    # 6. bpf-lb-sock-hostns-only == "true"
-    sock_hostns = cilium.get("bpfLbSockHostnsOnly")
-    if isinstance(sock_hostns, bool):
-        sock_hostns_str = "true" if sock_hostns else "false"
-    else:
-        sock_hostns_str = str(sock_hostns).lower() if sock_hostns is not None else ""
-    if sock_hostns_str != "true":
-        checks.append(_check_entry(
-            "cilium-socket-lb",
-            "failed",
-            "bpf-lb-sock-hostns-only-must-be-true",
-            {"observed": sock_hostns_str or "missing"},
-        ))
-    else:
-        checks.append(_check_entry(
-            "cilium-socket-lb",
-            "passed",
-            "bpf-lb-sock-hostns-only-enabled",
-            {"bpfLbSockHostnsOnly": "true"},
-        ))
+    def _external_gateway_node_names(unb_obj, aks_list):
+        ext_names = set()
+        if not isinstance(unb_obj, dict):
+            return sorted(ext_names)
+        for gp in (unb_obj.get("gatewayPools") or []):
+            if not isinstance(gp, dict) or gp.get("type") != "External":
+                continue
+            for m_n in (gp.get("matchedNodes") or []):
+                if isinstance(m_n, str) and m_n:
+                    ext_names.add(m_n)
+            gp_sel = gp.get("nodeSelector") if isinstance(gp.get("nodeSelector"), dict) else {}
+            if gp_sel:
+                for nd in aks_list:
+                    if isinstance(nd, dict) and nd.get("name") and _node_matches_selector(nd.get("labels", {}), gp_sel):
+                        ext_names.add(nd["name"])
+        return sorted(ext_names)
+
+    ext_gw_names = _external_gateway_node_names(snapshot.get("unbounded"), aks_nodes)
+    expected_bpf_nodes = sorted(set(all_flex_host_names) | set(ext_gw_names))
+
+    # 5. Unbounded-Net underlay (Sites, >= 2 Ready User-pool public-IP External GatewayPool nodes, non-overlapping assignments, per-Site PodCIDRs)
+    unbounded_check = check_unbounded_underlay(
+        snapshot.get("unbounded"),
+        kubernetes_version=k8s_raw,
+        versions=snapshot.get("versions"),
+        nodes=nodes,
+        aks=aks,
+        runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
+        global_pod_cidr_nets=global_pod_nets,
+        firewall=snapshot.get("firewall"),
+        networks=snapshot.get("networks"),
+    )
+    checks.append(unbounded_check)
+
+    # 6. Cilium coexistence (ipam=kubernetes, routing-mode=native, ipv4-native-routing-cidr, enable-ipv4-masquerade=false, devices, KPR=false, socketLB=false, MTU<=1420, operator tolerations/selector, unbounded0 BPF, .1 reserved:host, zero cilium_vxlan)
+    host_checks = snapshot.get("flexHostReadiness")
+    expected_pod_cidr_nets = _collect_expected_pod_cidr_nets(snapshot)
+    cilium_check = check_cilium_coexistence(
+        cilium,
+        snapshot.get("measuredPathMTU"),
+        host_checks=host_checks,
+        live_flex_names=expected_bpf_nodes,
+        aks_nodes=aks_nodes,
+        pod_cidr_nets=expected_pod_cidr_nets,
+    )
+    checks.append(cilium_check)
 
     # 7. AKS LocalDNS disabled on all AKS-managed pools (FlexNodes ARM pools have null localDnsProfile)
     pools = aks.get("agentPools")
@@ -2112,19 +6576,65 @@ def evaluate_probe_environment(target, snapshot):
                 {"proxyRedirectionMechanism": redirection, "revisions": revisions},
             ))
 
-    # 9. Bidirectional port/protocol firewall prerequisites (including TCP 2049 for Flex and AKS csi-nfs-controller)
+    # 9. Bidirectional port/protocol firewall prerequisites (intra-site mesh, site-local gateway hops, cross-site legs, and TCP 2049)
     firewall = snapshot.get("firewall")
+    probe_disallowed_nets = _collect_disallowed_lan_nets(
+        sites=((snapshot.get("unbounded") or {}).get("sites") if isinstance(snapshot.get("unbounded"), dict) else None),
+        networks=snapshot.get("networks"),
+        aks=aks,
+    )
+    required_cross_legs_probe = _build_required_cross_site_wireguard_legs(
+        snapshot.get("unbounded"), nodes, disallowed_nets=probe_disallowed_nets
+    )
+    probe_aks_local_gws, probe_flex_local_gws = _collect_local_gateway_leg_expectations(
+        snapshot.get("unbounded"), nodes
+    )
+    probe_flex_local_applicable = _flex_local_gateway_hop_required(snapshot.get("unbounded"), nodes)
+    probe_expected_hc_sessions = _collect_expected_healthcheck_sessions(snapshot.get("unbounded"), nodes)
+    probe_aks_mesh_sites, probe_flex_mesh_sites = _collect_populated_mesh_sites(
+        snapshot.get("unbounded"), nodes
+    )
+    probe_mesh_port = (
+        (snapshot.get("unbounded") or {}).get("sameSiteWireguardPort", DEFAULT_UNBOUNDED_SAME_SITE_PORT)
+        if isinstance(snapshot.get("unbounded"), dict)
+        else DEFAULT_UNBOUNDED_SAME_SITE_PORT
+    )
     if not isinstance(firewall, dict):
         checks.append(_check_entry("firewall-prerequisites", "blocked", "missing-firewall-probe-results"))
     else:
         failed_paths = []
         for path_name, proto, port in REQUIRED_FIREWALL_PATHS:
             entry = firewall.get(path_name)
-            reachable = (
-                entry is True
-                or (isinstance(entry, dict) and entry.get("reachable") is True)
-                or entry == "passed"
-            )
+            if path_name == "aks-intra-site-wireguard-mesh":
+                reachable = _intra_site_wireguard_mesh_valid(
+                    entry, expected_sites=probe_aks_mesh_sites, expected_port=probe_mesh_port
+                )
+            elif path_name == "flex-intra-site-wireguard-mesh":
+                reachable = _intra_site_wireguard_mesh_valid(
+                    entry, expected_sites=probe_flex_mesh_sites, expected_port=probe_mesh_port
+                )
+            elif path_name == "unbounded-tunnel-healthcheck":
+                reachable = _tunnel_healthcheck_valid(entry, expected_sessions=probe_expected_hc_sessions)
+            elif path_name == "aks-internal-unbounded-wireguard":
+                reachable = _local_wireguard_leg_valid(
+                    entry, probe_aks_local_gws, applicable=True
+                )
+            elif path_name == "flex-internal-unbounded-wireguard":
+                reachable = _local_wireguard_leg_valid(
+                    entry, probe_flex_local_gws, applicable=probe_flex_local_applicable
+                )
+            elif path_name == "flex-to-aks-unbounded-wireguard":
+                reachable = _wireguard_firewall_entry_valid(
+                    entry,
+                    required_cross_legs_probe,
+                    disallowed_nets=probe_disallowed_nets,
+                )
+            else:
+                reachable = (
+                    entry is True
+                    or (isinstance(entry, dict) and entry.get("reachable") is True)
+                    or entry == "passed"
+                )
             if not reachable:
                 label = f"{path_name}({proto}" + (f"/{port})" if port is not None else ")")
                 failed_paths.append(label)
@@ -2143,27 +6653,16 @@ def evaluate_probe_environment(target, snapshot):
                 {"verifiedCount": len(REQUIRED_FIREWALL_PATHS)},
             ))
 
-    # 10. Path MTU & Profile recommendation (never manually subtracts VXLAN/WG overhead)
-    profile, rec_mtu, supported_in_v1, mtu_check = recommend_profile_and_mtu(
-        snapshot.get("connectivity"), snapshot.get("measuredPathMTU")
-    )
-    checks.append(mtu_check)
-
-    # 11. NodeRestriction eligibility labels
-    nodes = snapshot.get("nodes", {}) if isinstance(snapshot.get("nodes"), dict) else {}
-    flex_nodes = nodes.get("flex", [])
+    # 10. NodeRestriction eligibility labels
     checks.append(check_node_restriction_labels(flex_nodes, snapshot.get("runtimeClasses")))
 
-    # 12. Flex NoSchedule taints
+    # 11. Flex NoSchedule taints
     checks.append(check_flex_taints(flex_nodes))
 
-    # 13. Host kernel/runtime readiness (wireguard, vxlan, NET_ADMIN-only iptables-nft, xt_owner, iptable_nat, xt_REDIRECT)
-    host_checks = snapshot.get("flexHostReadiness")
-    live_flex_names = sorted({
-        node.get("name", "")
-        for node in (flex_nodes if isinstance(flex_nodes, list) else [])
-        if isinstance(node, dict) and node.get("name")
-    })
+    # 12. Host kernel/runtime readiness on Flex hosts (AKS VMSS gateway nodes run AKS-managed OS images)
+    aks_node_name_set = {
+        nd.get("name") for nd in aks_nodes if isinstance(nd, dict) and isinstance(nd.get("name"), str) and nd.get("name")
+    }
     if not isinstance(host_checks, list) or len(host_checks) == 0:
         checks.append(_check_entry("host-kernel-runtime", "blocked", "missing-flex-host-readiness"))
     else:
@@ -2179,6 +6678,8 @@ def evaluate_probe_environment(target, snapshot):
                 if name in measured_nodes:
                     host_failures.append(f"{name}:duplicate-host-readiness")
                 measured_nodes.add(name)
+            if name in aks_node_name_set:
+                continue
             modules = host.get("kernelModules", {})
             if isinstance(modules, list):
                 present_modules = set(modules)
@@ -2196,7 +6697,7 @@ def evaluate_probe_environment(target, snapshot):
             kernel_ver = parse_semver(host.get("kernelVersion", ""))
             if kernel_ver is None or (kernel_ver[0], kernel_ver[1]) < min_kernel:
                 host_failures.append(f"{name}:kernel-below-7.0")
-        missing_flex_hosts = [n for n in live_flex_names if n not in measured_nodes]
+        missing_flex_hosts = [n for n in all_flex_host_names if n not in measured_nodes]
         if host_failures:
             checks.append(_check_entry(
                 "host-kernel-runtime",
@@ -2219,7 +6720,7 @@ def evaluate_probe_environment(target, snapshot):
                 {"hostCount": len(host_checks)},
             ))
 
-    # 14. Flex CSI drivers (nfs.csi.k8s.io)
+    # 13. Flex CSI drivers (nfs.csi.k8s.io) and Unbounded external NFS routing / dedicated gateway separation
     csi = snapshot.get("csi")
     if not isinstance(csi, dict):
         checks.append(_check_entry("flex-csi-drivers", "blocked", "missing-csi-observation"))
@@ -2259,7 +6760,18 @@ def evaluate_probe_environment(target, snapshot):
                 {"drivers": drivers},
             ))
 
-    # 15. Zero CIDR overlap across all 5 networks
+    checks.append(
+        check_unbounded_nfs_routing_and_storage(
+            snapshot.get("unbounded"),
+            nodes,
+            csi,
+            networks=snapshot.get("networks"),
+            runtime_classes=snapshot.get("runtimeClasses"),
+            flex_label_key=flex_label_key,
+        )
+    )
+
+    # 14. Zero CIDR overlap across all 5 networks
     cidr_ok, cidr_detail, _ = check_cidr_overlaps(snapshot.get("networks"))
     if not cidr_ok:
         status = "blocked" if cidr_detail and isinstance(cidr_detail[0], str) and cidr_detail[0].startswith("missing") else "failed"
@@ -2272,11 +6784,10 @@ def evaluate_probe_environment(target, snapshot):
     else:
         checks.append(_check_entry("cidr-overlap", "passed", "zero-cidr-overlap-across-five-networks"))
 
-    # 16. Single CNI, Service owner, and Ready Cilium coverage across all expected AKS and Flex nodes
-    aks_nodes = nodes.get("aks", [])
+    # 15. CNI, split Service ownership, and Ready Cilium coverage across all expected AKS and Flex nodes
     aks_node_names = sorted({
         node.get("name", "")
-        for node in (aks_nodes if isinstance(aks_nodes, list) else [])
+        for node in aks_nodes
         if isinstance(node, dict) and node.get("name")
     })
     versions = snapshot.get("versions", {}) if isinstance(snapshot.get("versions"), dict) else {}
@@ -2284,7 +6795,7 @@ def evaluate_probe_environment(target, snapshot):
         check_cni_service_ownership(
             snapshot.get("cniOwnership"),
             expected_aks_nodes=aks_node_names,
-            expected_flex_nodes=live_flex_names,
+            expected_flex_nodes=all_flex_host_names,
             cilium_running_pods=versions.get("ciliumRunningPods"),
         )
     )
@@ -2297,14 +6808,16 @@ def evaluate_probe_environment(target, snapshot):
     else:
         overall = "passed"
 
+    supported_in_v1 = unbounded_check["status"] == "passed" and cilium_check["status"] == "passed"
+    rec_cilium_mtu = _recommended_cilium_inner_mtu(snapshot.get("measuredPathMTU")) if supported_in_v1 else None
     return {
         "version": "v1",
         "command": "probe-environment",
         "status": overall,
         "qualifiesExecution": False,
         "readOnly": True,
-        "recommendedProfile": profile,
-        "recommendedCiliumMTU": rec_mtu,
+        "networkArchitecture": "unbounded-cilium-native" if supported_in_v1 else None,
+        "recommendedCiliumMTU": rec_cilium_mtu,
         "supportedInV1": bool(supported_in_v1),
         "checks": checks,
     }
@@ -2556,7 +7069,11 @@ def _smoke_network_checks_passed(
     return all(checks.get(key) is True for key in REQUIRED_SMOKE_NETWORK_CHECKS)
 
 
-def _is_flex_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
+def _is_flex_node_item(item, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL, internal_gw_selectors=None):
+    if _is_dedicated_flex_gateway_node_item(
+        item, flex_label_key=flex_label_key, internal_gw_selectors=internal_gw_selectors
+    ):
+        return False
     meta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
     labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
     spec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
@@ -2661,7 +7178,20 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
     results = {}
     if nodes_doc is None:
         nodes_doc = runner.kubectl_json(target, ["get", "nodes", "-o", "json"])
+    gw_pools_doc = (
+        runner.kubectl_get_absent_ok(target, ["get", "gatewaypools.net.unbounded-cloud.io", "-o", "json"]) or {}
+    )
+    internal_gw_selectors = [
+        item.get("spec", {}).get("nodeSelector", {})
+        for item in gw_pools_doc.get("items", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("spec"), dict)
+        and item["spec"].get("type") == "Internal"
+        and isinstance(item["spec"].get("nodeSelector"), dict)
+        and item["spec"].get("nodeSelector")
+    ]
     flex_nodes = set()
+    flex_gw_nodes = set()
     aks_nodes = set()
     for item in nodes_doc.get("items", []):
         if not isinstance(item, dict):
@@ -2669,7 +7199,11 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
         name = item.get("metadata", {}).get("name", "")
         if not name:
             continue
-        if _is_flex_node_item(item, flex_label_key=flex_label_key):
+        if _is_dedicated_flex_gateway_node_item(
+            item, flex_label_key=flex_label_key, internal_gw_selectors=internal_gw_selectors
+        ):
+            flex_gw_nodes.add(name)
+        elif _is_flex_node_item(item, flex_label_key=flex_label_key, internal_gw_selectors=internal_gw_selectors):
             flex_nodes.add(name)
         else:
             aks_nodes.add(name)
@@ -2687,6 +7221,7 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
     off_aks = []
     ready_on_aks_pods = []
     ready_on_aks_nodes = set()
+    non_aks_flex_hosts = flex_nodes | flex_gw_nodes
     for p in proxy_pods:
         meta = p.get("metadata", {}) if isinstance(p.get("metadata"), dict) else {}
         pname = meta.get("name", "<unnamed>")
@@ -2702,14 +7237,14 @@ def _check_live_cluster_baseline_cases(target, runner, *, flex_label_key=DEFAULT
             and phase not in ("Failed", "Succeeded")
             and any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
         )
-        if node_name in flex_nodes:
+        if node_name in non_aks_flex_hosts:
             on_flex.append(pod_id)
         if not is_ready:
             unready_proxy.append(pod_id)
-        elif node_name in aks_nodes and node_name not in flex_nodes:
+        elif node_name in aks_nodes and node_name not in non_aks_flex_hosts:
             ready_on_aks_pods.append(pod_id)
             ready_on_aks_nodes.add(node_name)
-        elif node_name not in flex_nodes:
+        elif node_name not in non_aks_flex_hosts:
             off_aks.append(pod_id)
 
     if on_flex:
@@ -4230,14 +8765,15 @@ def _discover_istio_revision(target, runner):
     return valid_revs[0]
 
 
-def _nfs_param_ci(params, target_lower):
+def _nfs_param_ci(params, target_lower, *, strip=True):
     """Read a case-insensitive csi-driver-nfs parameter, rejecting conflicting duplicate casings."""
     if not isinstance(params, dict):
         return "", ""
     matches = []
     for k, v in params.items():
         if isinstance(k, str) and k.lower() == target_lower:
-            matches.append((k, "" if v is None else str(v).strip()))
+            raw_v = "" if v is None else str(v)
+            matches.append((k, raw_v.strip() if strip else raw_v))
     if len(matches) > 1:
         return "", f"storageclass-duplicate-case-insensitive-param:{target_lower}"
     if not matches:
@@ -4353,18 +8889,49 @@ def _validate_nfs_storage_class_for_probe(sc_obj, existing_pvs_doc, storage_clas
     if ctrl_default != "delete":
         return f"storageclass-nfs-effective-ondelete-unverified:{ctrl_reason}"
 
-    sub_dir, subdir_dup_err = _nfs_param_ci(params, "subdir")
+    sub_dir, subdir_dup_err = _nfs_param_ci(params, "subdir", strip=False)
     if subdir_dup_err:
         return subdir_dup_err
-    if sub_dir:
-        if "#" in sub_dir or ".." in sub_dir.split("/") or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir):
+    if sub_dir != "":
+        if (
+            not sub_dir.strip()
+            or sub_dir != sub_dir.strip()
+            or "#" in sub_dir
+            or ".." in sub_dir.split("/")
+            or "${" in re.sub(r"\$\{[^}]+\}", "", sub_dir)
+        ):
             return "storageclass-invalid-nfs-subdir-template"
         tokens = re.findall(r"\$\{[^}]+\}", sub_dir)
         for tok in tokens:
             if tok not in SUPPORTED_NFS_SUBDIR_TOKENS:
                 return f"storageclass-unsupported-nfs-subdir-placeholder:{tok}"
-        if not any(tok in UNIQUE_NFS_SUBDIR_TOKENS for tok in tokens):
+        if not _nfs_subdir_is_pv_unique(tokens):
             return "storageclass-fixed-subdir-forbids-probe-isolation"
+    mount_err = _validate_nfs_mount_options(sc_obj.get("mountOptions"))
+    if mount_err:
+        return f"storageclass-{mount_err}"
+    del_opt_err = _validate_nfs_delete_options_override(params)
+    if del_opt_err:
+        return f"storageclass-{del_opt_err}"
+    raw_srv, srv_dup_err = _nfs_param_ci(params, "server")
+    if srv_dup_err:
+        return srv_dup_err
+    if not raw_srv:
+        return "storageclass-nfs-server-required"
+    if parse_ipv4_address(raw_srv) is None:
+        return f"storageclass-nfs-server-ipv4-required:{raw_srv}"
+    raw_share, share_dup_err = _nfs_param_ci(params, "share", strip=False)
+    if share_dup_err:
+        return share_dup_err
+    if (
+        not isinstance(raw_share, str)
+        or not raw_share
+        or raw_share != raw_share.strip()
+        or not raw_share.startswith("/")
+        or "#" in raw_share
+        or ".." in raw_share.split("/")
+    ):
+        return "storageclass-nfs-share-required-or-invalid"
     if isinstance(existing_pvs_doc, dict):
         for pv in existing_pvs_doc.get("items", []):
             if not isinstance(pv, dict):
@@ -5281,26 +9848,61 @@ def _run_live_stage2_probe_namespace(
             "mtlsObservations": mtls_observations,
         }
 
-        # large-payload-mtu-wireguard-recovery
+        # large-payload-mtu-wireguard-recovery (GatewayPool HA failover + independent ds/cilium & ds/unbounded-net-node restart BPF coexistence)
         transfer_ok = probe_out.get("largePayloadOK") is True
-        wg_rec_verified = (
-            isinstance(recovery_evidence, dict)
+        has_rec = isinstance(recovery_evidence, dict)
+        failover_verified = (
+            has_rec
             and recovery_evidence.get("interruptionObserved") is True
             and recovery_evidence.get("recovered") is True
             and recovery_evidence.get("encryptedVerified") is True
+            and recovery_evidence.get("gatewayFailoverVerified") is True
+            and recovery_evidence.get("zeroPolicyLeaks") is True
         )
-        wg_rec_failed = (
-            isinstance(recovery_evidence, dict)
-            and (recovery_evidence.get("recovered") is False or recovery_evidence.get("status") == "failed")
+        failover_failed = (
+            has_rec
+            and (
+                recovery_evidence.get("recovered") is False
+                or recovery_evidence.get("gatewayFailoverVerified") is False
+                or recovery_evidence.get("zeroPolicyLeaks") is False
+                or recovery_evidence.get("status") == "failed"
+            )
         )
+        restart_verified = (
+            has_rec
+            and recovery_evidence.get("ciliumRestartVerified") is True
+            and recovery_evidence.get("unboundedNodeRestartVerified") is True
+            and recovery_evidence.get("unboundedEncapPreserved") is True
+        )
+        restart_failed = (
+            has_rec
+            and (
+                recovery_evidence.get("ciliumRestartVerified") is False
+                or recovery_evidence.get("unboundedNodeRestartVerified") is False
+                or recovery_evidence.get("unboundedEncapPreserved") is False
+            )
+        )
+        failover_sub = "failed" if failover_failed else ("passed" if failover_verified else "not-run")
+        restart_sub = "failed" if restart_failed else ("passed" if restart_verified else "not-run")
         if not transfer_ok:
-            mtu_status, mtu_reason, rec_sub = "failed", "large-payload-transfer-failed", "not-run"
-        elif wg_rec_failed:
-            mtu_status, mtu_reason, rec_sub = "failed", "wireguard-recovery-failed", "failed"
-        elif wg_rec_verified:
-            mtu_status, mtu_reason, rec_sub = "passed", "large-payload-mtu-and-wireguard-recovery-verified", "passed"
+            mtu_status, mtu_reason = "failed", "large-payload-transfer-failed"
+        elif failover_failed or restart_failed:
+            mtu_status = "failed"
+            mtu_reason = (
+                "gateway-pool-failover-failed"
+                if failover_failed
+                else "daemonset-restart-bpf-coexistence-failed"
+            )
+        elif failover_verified and restart_verified:
+            mtu_status = "passed"
+            mtu_reason = "large-payload-mtu-gateway-failover-and-restart-coexistence-verified"
         else:
-            mtu_status, mtu_reason, rec_sub = "not-run", "wireguard-recovery-unverified", "not-run"
+            mtu_status = "not-run"
+            mtu_reason = (
+                "gateway-pool-failover-unverified"
+                if not failover_verified
+                else "daemonset-restart-bpf-coexistence-unverified"
+            )
         cases["large-payload-mtu-wireguard-recovery"] = {
             "status": mtu_status,
             "witnessReachable": bool(transfer_ok),
@@ -5308,7 +9910,8 @@ def _run_live_stage2_probe_namespace(
             "delegatedTo": "flex-cilium-stage2-probe",
             "subResults": {
                 "largePayloadTransfer": "passed" if transfer_ok else "failed",
-                "wireguardRecovery": rec_sub,
+                "gatewayFailover": failover_sub,
+                "daemonsetRestartCoexistence": restart_sub,
             },
         }
 
@@ -6103,8 +10706,12 @@ def _check_mandatory_case_consistency(
                     return ("not-run", "dns-observations-unverified-or-inconclusive")
     elif case_id == "large-payload-mtu-wireguard-recovery":
         sub = case_out.get("subResults", {})
-        if sub.get("largePayloadTransfer") != "passed" or sub.get("wireguardRecovery") != "passed":
-            return ("not-run", "wireguard-recovery-subresult-unverified")
+        if (
+            sub.get("largePayloadTransfer") != "passed"
+            or sub.get("gatewayFailover") != "passed"
+            or sub.get("daemonsetRestartCoexistence") != "passed"
+        ):
+            return ("not-run", "gateway-failover-or-restart-coexistence-subresult-unverified")
     elif case_id == "pool-scoped-nfs-provisioning":
         if expected_storage_provisioner != "nfs.csi.k8s.io":
             return ("failed", "storageclass-provisioner-must-be-nfs-csi")
@@ -6562,12 +11169,588 @@ def evaluate_verify_governance(
             sc_gate_err = _validate_nfs_storage_class_for_probe(
                 sc_obj, existing_pvs_doc, storage_class, nfs_ctrl_pods_doc=nfs_ctrl_pods_doc
             )
+            live_cilium_cm = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "configmap", "cilium-config", "-n", "kube-system", "-o", "json"]
+                )
+                or {}
+            )
+            live_cm_data = live_cilium_cm.get("data", {}) if isinstance(live_cilium_cm.get("data"), dict) else {}
+            live_unbounded_deploy = (
+                runner.kubectl_get_absent_ok(target, ["get", "deployments", "-n", "unbounded-system", "-o", "json"]) or {}
+            )
+            live_unbounded_ds = (
+                runner.kubectl_get_absent_ok(target, ["get", "daemonsets", "-n", "unbounded-system", "-o", "json"]) or {}
+            )
+            live_unbounded_pods_doc = (
+                runner.kubectl_get_absent_ok(target, ["get", "pods", "-n", "unbounded-system", "-o", "json"]) or {}
+            )
+            live_unbounded_cfg_cm = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "configmap", "unbounded-net-config", "-n", "unbounded-system", "-o", "json"]
+                )
+                or {}
+            )
+            live_sites_gate_doc = (
+                runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
+            )
+            live_manage_same_site = _parse_unbounded_manage_same_site_pod_routes(live_unbounded_cfg_cm)
+            live_unbounded_pods = [
+                p for p in live_unbounded_pods_doc.get("items", []) if isinstance(p, dict)
+            ]
+            unb_ctrl_dep = next(
+                (
+                    d for d in live_unbounded_deploy.get("items", [])
+                    if isinstance(d, dict) and d.get("metadata", {}).get("name") == "unbounded-net-controller"
+                ),
+                None,
+            )
+            unb_ctrl_spec_rep = (
+                int(unb_ctrl_dep.get("spec", {}).get("replicas", 1) or 1)
+                if isinstance(unb_ctrl_dep, dict) and isinstance(unb_ctrl_dep.get("spec"), dict)
+                else 0
+            )
+            unb_ctrl_st = (
+                unb_ctrl_dep.get("status", {})
+                if isinstance(unb_ctrl_dep, dict) and isinstance(unb_ctrl_dep.get("status"), dict)
+                else {}
+            )
+            unb_ctrl_avail = int(unb_ctrl_st.get("availableReplicas", 0) or 0)
+            unb_ctrl_updated = (
+                int(unb_ctrl_st.get("updatedReplicas", unb_ctrl_avail) or 0)
+                if "updatedReplicas" in unb_ctrl_st
+                else unb_ctrl_avail
+            )
+            unb_ctrl_meta = (
+                unb_ctrl_dep.get("metadata", {})
+                if isinstance(unb_ctrl_dep, dict) and isinstance(unb_ctrl_dep.get("metadata"), dict)
+                else {}
+            )
+            unb_ctrl_gen_ok = (
+                "generation" not in unb_ctrl_meta
+                or "observedGeneration" not in unb_ctrl_st
+                or int(unb_ctrl_st.get("observedGeneration", 0) or 0) >= int(unb_ctrl_meta.get("generation", 0) or 0)
+            )
+            ready_unb_ctrl_pods = [
+                p for p in live_unbounded_pods
+                if (
+                    p.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name") == "unbounded-net-controller"
+                    or str(p.get("metadata", {}).get("name", "")).startswith("unbounded-net-controller")
+                )
+                and not (isinstance(p.get("metadata"), dict) and p["metadata"].get("deletionTimestamp"))
+                and str((p.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+                and _pod_is_ready(p)
+            ]
+            unbounded_ctrl_live_ready = (
+                isinstance(unb_ctrl_dep, dict)
+                and unb_ctrl_spec_rep >= 1
+                and unb_ctrl_gen_ok
+                and unb_ctrl_updated >= unb_ctrl_spec_rep
+                and unb_ctrl_avail >= unb_ctrl_spec_rep
+                and len(ready_unb_ctrl_pods) >= unb_ctrl_spec_rep
+            )
+            unb_node_ds_live = next(
+                (
+                    d for d in live_unbounded_ds.get("items", [])
+                    if isinstance(d, dict) and d.get("metadata", {}).get("name") == "unbounded-net-node"
+                ),
+                None,
+            )
+            unb_node_meta_live = (
+                unb_node_ds_live.get("metadata", {})
+                if isinstance(unb_node_ds_live, dict) and isinstance(unb_node_ds_live.get("metadata"), dict)
+                else {}
+            )
+            unb_node_st = (
+                unb_node_ds_live.get("status", {})
+                if isinstance(unb_node_ds_live, dict) and isinstance(unb_node_ds_live.get("status"), dict)
+                else {}
+            )
+            unb_node_desired = int(unb_node_st.get("desiredNumberScheduled", 0) or 0)
+            unb_node_ready = int(unb_node_st.get("numberReady", 0) or 0)
+            unb_node_unavail = int(unb_node_st.get("numberUnavailable", 0) or 0)
+            unb_node_updated = (
+                int(unb_node_st.get("updatedNumberScheduled", unb_node_ready) or 0)
+                if "updatedNumberScheduled" in unb_node_st
+                else unb_node_ready
+            )
+            unb_node_gen_ok = (
+                "generation" not in unb_node_meta_live
+                or "observedGeneration" not in unb_node_st
+                or int(unb_node_st.get("observedGeneration", 0) or 0) >= int(unb_node_meta_live.get("generation", 0) or 0)
+            )
+            ready_cluster_nodes_live = {
+                nd.get("metadata", {}).get("name")
+                for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else [])
+                if isinstance(nd, dict)
+                and nd.get("metadata", {}).get("name")
+                and _node_is_ready(nd)
+            }
+            ready_unb_node_hosts_live = {
+                p.get("spec", {}).get("nodeName")
+                for p in live_unbounded_pods
+                if (
+                    p.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name") == "unbounded-net-node"
+                    or str(p.get("metadata", {}).get("name", "")).startswith("unbounded-net-node")
+                )
+                and isinstance(p.get("spec"), dict)
+                and p["spec"].get("nodeName")
+                and not (isinstance(p.get("metadata"), dict) and p["metadata"].get("deletionTimestamp"))
+                and str((p.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+                and _pod_is_ready(p)
+            }
+            unbounded_node_live_ready = (
+                isinstance(unb_node_ds_live, dict)
+                and unb_node_desired > 0
+                and unb_node_gen_ok
+                and unb_node_updated >= unb_node_desired
+                and unb_node_unavail == 0
+                and unb_node_ready == unb_node_desired
+                and bool(ready_cluster_nodes_live)
+                and ready_cluster_nodes_live.issubset(ready_unb_node_hosts_live)
+            )
+            dev_ok_live, _, dev_err_live = validate_cilium_devices(live_cm_data.get("devices", ""))
+            live_native_cidr_raw = str(
+                live_cm_data.get("ipv4-native-routing-cidr")
+                or live_cm_data.get("native-routing-cidr")
+                or ""
+            ).strip()
+            live_native_cidr_net = parse_ipv4_cidr(live_native_cidr_raw) if live_native_cidr_raw else None
+            live_gate_sites = [s for s in live_sites_gate_doc.get("items", []) if isinstance(s, dict)]
+            live_sites_wireguard_ok = len(live_gate_sites) >= 2 and all(
+                isinstance(s.get("spec"), dict)
+                and s["spec"].get("manageCniPlugin") is False
+                and s["spec"].get("tunnelProtocol") == "WireGuard"
+                for s in live_gate_sites
+            )
+            live_expected_pod_nets = []
+            aks_net_gate = aks.get("networkProfile", {}) if isinstance(aks, dict) and isinstance(aks.get("networkProfile"), dict) else {}
+            for raw_pc in [
+                *(aks_net_gate.get("podCidrs") if isinstance(aks_net_gate.get("podCidrs"), list) else []),
+                *([aks_net_gate["podCidr"]] if isinstance(aks_net_gate.get("podCidr"), str) else []),
+            ]:
+                if (p_net := parse_ipv4_cidr(raw_pc)) is not None:
+                    live_expected_pod_nets.append(p_net)
+            for s_it in live_gate_sites:
+                for pca in ((s_it.get("spec") or {}).get("podCidrAssignments") or []):
+                    if isinstance(pca, dict):
+                        for raw_cb in (pca.get("cidrBlocks") or []):
+                            if (p_net := parse_ipv4_cidr(raw_cb)) is not None:
+                                live_expected_pod_nets.append(p_net)
+            for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else []):
+                if isinstance(nd, dict) and isinstance(nd.get("spec"), dict):
+                    if (p_net := parse_ipv4_cidr(nd["spec"].get("podCIDR", ""))) is not None:
+                        live_expected_pod_nets.append(p_net)
+            live_mtu_raw = str(live_cm_data.get("mtu", "")).strip()
+            live_mtu_val = int(live_mtu_raw) if live_mtu_raw.isdigit() else None
+            coexistence_gate_err = ""
+            if not unbounded_ctrl_live_ready:
+                coexistence_gate_err = "unbounded-net-controller-not-ready"
+            elif not isinstance(unb_node_ds_live, dict):
+                coexistence_gate_err = "unbounded-net-node-daemonset-missing"
+            elif not unbounded_node_live_ready:
+                coexistence_gate_err = "unbounded-net-node-not-ready-on-all-nodes"
+            elif live_manage_same_site is not True:
+                coexistence_gate_err = "unbounded-manage-same-site-pod-routes-must-be-true"
+            elif not live_sites_wireguard_ok:
+                coexistence_gate_err = "unbounded-sites-wireguard-tunnel-protocol-required"
+            elif str(live_cm_data.get("ipam", "")).strip().lower() != "kubernetes":
+                coexistence_gate_err = "cilium-ipam-mode-must-be-kubernetes"
+            elif str(live_cm_data.get("routing-mode", "")).strip().lower() != "native":
+                coexistence_gate_err = "cilium-routing-mode-must-be-native"
+            elif live_native_cidr_net is None or not live_expected_pod_nets or any(
+                not p_net.subnet_of(live_native_cidr_net) for p_net in live_expected_pod_nets
+            ):
+                coexistence_gate_err = "cilium-ipv4-native-routing-cidr-invalid-or-missing"
+            elif str(live_cm_data.get("enable-ipv4-masquerade", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-ipv4-masquerade-must-be-false"
+            elif not dev_ok_live:
+                coexistence_gate_err = dev_err_live
+            elif str(live_cm_data.get("kube-proxy-replacement", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-kube-proxy-replacement-must-be-false"
+            elif str(live_cm_data.get("bpf-lb-sock", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-socket-lb-must-be-false"
+            elif any(
+                str(live_cm_data.get(enc_k, "false")).strip().lower() not in ("", "false")
+                for enc_k in ("enable-wireguard", "enable-ipsec", "encrypt-node")
+            ):
+                coexistence_gate_err = "cilium-encryption-must-be-disabled-with-unbounded-underlay"
+            elif str(live_cm_data.get("enable-bpf-masquerade", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-bpf-masquerade-must-be-false"
+            elif str(live_cm_data.get("enable-host-legacy-routing", "")).strip().lower() != "true":
+                coexistence_gate_err = "cilium-bpf-host-legacy-routing-must-be-true"
+            elif str(live_cm_data.get("auto-direct-node-routes", "")).strip().lower() != "false":
+                coexistence_gate_err = "cilium-auto-direct-node-routes-must-be-false"
+            elif live_mtu_val is None or live_mtu_val < 1280 or live_mtu_val > PINNED_VERSION_MATRIX["ciliumMTU"]:
+                coexistence_gate_err = "cilium-mtu-exceeds-1420-or-invalid"
+
+            # Verify csi-nfs-controller placement (all replicas strictly on AKS system nodes),
+            # dedicated Flex gateway separation (using live RuntimeClass selectors), and per-pool
+            # Unbounded Site -> Internal gateway -> controller External peer -> NFS export routing
+            # before allocating Stage 2 probe Pods or PVCs.
+            nfs_routing_gate_err = ""
+            if not sc_gate_err and not coexistence_gate_err:
+                live_sites_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "sites.unbounded-cloud.io", "-o", "json"]) or {}
+                )
+                live_gws_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "gatewaypools.net.unbounded-cloud.io", "-o", "json"]) or {}
+                )
+                live_assign_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "sitegatewaypoolassignments.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_peer_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "gatewaypoolpeerings.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_site_peerings_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "sitepeerings.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_rcs_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
+                )
+                live_all_scs_doc = (
+                    runner.kubectl_get_absent_ok(target, ["get", "storageclasses", "-o", "json"]) or {}
+                )
+                live_gpn_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_gpn_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                live_runtime_classes = []
+                seen_rc_names = set()
+                for rc_it in live_rcs_doc.get("items", []):
+                    if not isinstance(rc_it, dict):
+                        continue
+                    rc_nm = rc_it.get("metadata", {}).get("name", "")
+                    rc_sched = rc_it.get("scheduling", {}) if isinstance(rc_it.get("scheduling"), dict) else {}
+                    rc_sel = rc_sched.get("nodeSelector", {}) if isinstance(rc_sched.get("nodeSelector"), dict) else {}
+                    rc_tols = rc_sched.get("tolerations", []) if isinstance(rc_sched.get("tolerations"), list) else []
+                    is_flex_rc_live = (
+                        rc_nm == runtime_class
+                        or flex_label_key in rc_sel
+                        or any(isinstance(t, dict) and t.get("key") == "cetirun.microsoft.com/flex" for t in rc_tols)
+                    )
+                    if rc_nm and is_flex_rc_live:
+                        seen_rc_names.add(rc_nm)
+                        live_runtime_classes.append({
+                            "name": rc_nm,
+                            "handler": rc_it.get("handler", ""),
+                            "nodeSelector": rc_sel,
+                            "tolerations": rc_tols,
+                        })
+                if runtime_class not in seen_rc_names and isinstance(rc_obj, dict):
+                    rc_sched_single = rc_obj.get("scheduling", {}) if isinstance(rc_obj.get("scheduling"), dict) else {}
+                    live_runtime_classes.append({
+                        "name": runtime_class,
+                        "handler": rc_handler_live,
+                        "nodeSelector": rc_sched_single.get("nodeSelector", {}) if isinstance(rc_sched_single.get("nodeSelector"), dict) else {},
+                        "tolerations": rc_sched_single.get("tolerations", []) if isinstance(rc_sched_single.get("tolerations"), list) else [],
+                    })
+
+                live_int_sels = [
+                    item.get("spec", {}).get("nodeSelector", {})
+                    for item in live_gws_doc.get("items", [])
+                    if isinstance(item, dict)
+                    and isinstance(item.get("spec"), dict)
+                    and item["spec"].get("type") == "Internal"
+                    and isinstance(item["spec"].get("nodeSelector"), dict)
+                    and item["spec"].get("nodeSelector")
+                ]
+                live_aks_sys = set()
+                live_nodes_rec = {"aks": [], "flex": [], "flexGateways": []}
+                live_all_node_records = []
+                for n_it in nodes_doc.get("items", []):
+                    if not isinstance(n_it, dict):
+                        continue
+                    nm = n_it.get("metadata", {}).get("name", "")
+                    nl = n_it.get("metadata", {}).get("labels", {}) if isinstance(n_it.get("metadata", {}).get("labels"), dict) else {}
+                    n_spec = n_it.get("spec", {}) if isinstance(n_it.get("spec"), dict) else {}
+                    nt = n_spec.get("taints", []) if isinstance(n_spec.get("taints"), list) else []
+                    n_status = n_it.get("status", {}) if isinstance(n_it.get("status"), dict) else {}
+                    n_ips = [
+                        a.get("address")
+                        for a in (n_status.get("addresses", []) if isinstance(n_status.get("addresses"), list) else [])
+                        if isinstance(a, dict) and a.get("type") == "InternalIP" and isinstance(a.get("address"), str)
+                    ]
+                    n_ext_ips = [
+                        a.get("address")
+                        for a in (n_status.get("addresses", []) if isinstance(n_status.get("addresses"), list) else [])
+                        if isinstance(a, dict) and a.get("type") == "ExternalIP" and isinstance(a.get("address"), str) and a.get("address").strip()
+                    ]
+                    rec_n = {
+                        "name": nm,
+                        "labels": nl,
+                        "taints": nt,
+                        "providerID": n_spec.get("providerID", ""),
+                        "ready": _node_is_ready(n_it),
+                        "internalIPs": n_ips,
+                        "externalIPs": n_ext_ips,
+                    }
+                    live_all_node_records.append(rec_n)
+                    if _is_dedicated_flex_gateway_node_item(
+                        n_it, flex_label_key=flex_label_key, internal_gw_selectors=live_int_sels
+                    ):
+                        live_nodes_rec["flexGateways"].append(rec_n)
+                    elif _is_flex_node_item(
+                        n_it, flex_label_key=flex_label_key, internal_gw_selectors=live_int_sels
+                    ) or any(_node_matches_selector(nl, rc_item.get("nodeSelector", {})) for rc_item in live_runtime_classes if rc_item.get("name") == runtime_class):
+                        live_nodes_rec["flex"].append(rec_n)
+                    else:
+                        live_nodes_rec["aks"].append(rec_n)
+                        if nl.get("kubernetes.azure.com/mode") == "system":
+                            live_aks_sys.add(nm)
+
+                ctrl_pods_live = [
+                    p for p in nfs_ctrl_pods_doc.get("items", [])
+                    if isinstance(p, dict)
+                    and not (isinstance(p.get("metadata"), dict) and p["metadata"].get("deletionTimestamp"))
+                    and str((p.get("status") or {}).get("phase", "")) not in ("Succeeded", "Failed")
+                ]
+                if not ctrl_pods_live:
+                    nfs_routing_gate_err = "csi-nfs-controller-not-ready-on-aks-system-pool"
+                elif any(
+                    not (isinstance(p.get("spec"), dict) and p["spec"].get("nodeName") in live_aks_sys)
+                    for p in ctrl_pods_live
+                ):
+                    nfs_routing_gate_err = "csi-nfs-controller-must-run-on-aks-system-nodes"
+                elif not any(
+                    isinstance(p.get("spec"), dict)
+                    and p["spec"].get("nodeName") in live_aks_sys
+                    and _pod_is_ready(p)
+                    for p in ctrl_pods_live
+                ):
+                    nfs_routing_gate_err = "csi-nfs-controller-not-ready-on-aks-system-pool"
+                else:
+                    live_sites_summary = []
+                    for s in live_sites_doc.get("items", []):
+                        if not isinstance(s, dict):
+                            continue
+                        s_sp = s.get("spec") if isinstance(s.get("spec"), dict) else {}
+                        s_nm_list, s_m_en = _extract_non_masquerade_spec(s_sp)
+                        live_sites_summary.append({
+                            "name": s.get("metadata", {}).get("name", ""),
+                            "nodeCidrs": list(s_sp.get("nodeCidrs") or []),
+                            "localCidrs": list(s_sp.get("localCidrs") or []),
+                            **({"nonMasqueradeCidrs": s_nm_list} if s_nm_list else {}),
+                            **({"masqueradeEnabled": False} if not s_m_en else {}),
+                        })
+
+                    live_gpn_by_pool = _extract_gateway_pool_node_companions(live_gpn_doc)
+                    live_gws_summary = []
+                    for g in live_gws_doc.get("items", []):
+                        if not isinstance(g, dict):
+                            continue
+                        g_name = g.get("metadata", {}).get("name", "")
+                        g_sp = g.get("spec") if isinstance(g.get("spec"), dict) else {}
+                        g_sel = g_sp.get("nodeSelector") if isinstance(g_sp.get("nodeSelector"), dict) else {}
+                        g_hc = g_sp.get("healthCheckSettings") if isinstance(g_sp.get("healthCheckSettings"), dict) else {}
+                        g_nm_list, g_m_en = _extract_non_masquerade_spec(g_sp)
+                        g_pub_nodes, g_pub_eps, g_pub_ports, g_pub_sites = _extract_gateway_pool_published_details(g)
+                        g_disallowed_nets = _collect_disallowed_lan_nets(sites=live_sites_summary, aks=aks.get("networkProfile") if isinstance(aks, dict) else None)
+                        g_node_int_by_name = {nd["name"]: (nd.get("internalIPs") or []) for nd in live_all_node_records if nd.get("name")}
+                        g_pub_ext_ips = {}
+                        for g_nm, g_eps in g_pub_eps.items():
+                            g_ips = sorted({
+                                ep["ip"]
+                                for ep in g_eps
+                                if isinstance(ep, dict)
+                                and _is_public_routable_ipv4(
+                                    ep.get("ip", ""),
+                                    node_internal_ips=g_node_int_by_name.get(g_nm, ()),
+                                    disallowed_nets=g_disallowed_nets,
+                                )
+                            })
+                            if g_ips:
+                                g_pub_ext_ips[g_nm] = g_ips
+                        g_comp_nodes = sorted(live_gpn_by_pool.get(g_name, set()))
+                        g_adv_routes = _extract_gateway_member_advertisements(g, live_gpn_doc, g_name)
+                        g_confirmed_set = set(g_pub_nodes) & set(g_comp_nodes)
+                        g_matched = [nd for nd in live_all_node_records if _node_matches_selector(nd.get("labels", {}), g_sel)]
+                        g_worker_overlaps = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name")
+                            and _node_has_flex_worker_markers(
+                                nd.get("labels", {}),
+                                nd.get("taints", []),
+                                flex_label_key=flex_label_key,
+                                runtime_classes=live_runtime_classes,
+                            )
+                        )
+                        g_untainted = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name") and not _node_has_gateway_noschedule_taint(nd.get("taints", []))
+                        )
+                        g_sys_nodes = sorted(
+                            nd["name"]
+                            for nd in g_matched
+                            if nd.get("name") and str((nd.get("labels") or {}).get("kubernetes.azure.com/mode", "")).lower() == "system"
+                        )
+                        g_valid_ready = [
+                            nd for nd in g_matched
+                            if nd.get("ready") is True
+                            and nd["name"] not in set(g_worker_overlaps)
+                            and nd["name"] not in set(g_untainted)
+                            and nd["name"] in g_confirmed_set
+                        ]
+                        g_ep_ctx = {
+                            "publishedEndpoints": g_pub_eps,
+                            "publishedExternalIPs": g_pub_ext_ips,
+                            "publishedPorts": g_pub_ports,
+                        }
+                        g_ready_pub = [
+                            nd for nd in g_valid_ready
+                            if bool(_resolve_member_selected_external_endpoints(nd, g_ep_ctx, disallowed_nets=g_disallowed_nets)[0])
+                            and str(nd.get("providerID", "")).lower().startswith("azure://")
+                            and nd["name"] not in set(g_sys_nodes)
+                        ]
+                        live_gws_summary.append({
+                            "name": g_name,
+                            "type": g_sp.get("type", ""),
+                            "tunnelProtocol": g_sp.get("tunnelProtocol", ""),
+                            "healthCheckEnabled": g_hc.get("enabled") is True,
+                            "nodeSelector": g_sel,
+                            "routedCidrs": list(g_sp.get("routedCidrs") or []),
+                            "matchedNodes": sorted(nd["name"] for nd in g_matched if nd.get("name")),
+                            "publishedNodes": g_pub_nodes,
+                            "gatewayPoolNodes": g_comp_nodes,
+                            **({"advertisedRoutedCidrsByNode": g_adv_routes} if g_adv_routes else {}),
+                            **({"publishedEndpoints": g_pub_eps} if g_pub_eps else {}),
+                            **({"publishedExternalIPs": g_pub_ext_ips} if g_pub_ext_ips else {}),
+                            **({"publishedPorts": g_pub_ports} if g_pub_ports else {}),
+                            **({"publishedNodeSites": g_pub_sites} if g_pub_sites else {}),
+                            "readyNodeCount": len(g_valid_ready),
+                            "readyPublicIPNodeCount": len(g_ready_pub),
+                            **({"nonMasqueradeCidrs": g_nm_list} if g_nm_list else {}),
+                            **({"masqueradeEnabled": False} if not g_m_en else {}),
+                            **({"workerOverlapNodes": g_worker_overlaps} if g_worker_overlaps else {}),
+                            **({"untaintedGatewayNodes": g_untainted} if g_untainted else {}),
+                            **({"systemPoolNodes": g_sys_nodes} if g_sys_nodes else {}),
+                        })
+
+                    live_sp_records = _extract_site_peering_records(live_site_peerings_doc)
+                    live_unb_summary = {
+                        "installed": True,
+                        "observedAt": live_gpn_observed_at,
+                        "gatewayPoolNodesObservedAt": live_gpn_observed_at,
+                        "sites": live_sites_summary,
+                        "gatewayPools": live_gws_summary,
+                        "siteGatewayPoolAssignments": [
+                            {
+                                "name": a.get("metadata", {}).get("name", ""),
+                                "enabled": (a.get("spec") or {}).get("enabled") is not False,
+                                "sites": list((a.get("spec") or {}).get("sites") or []),
+                                "gatewayPools": list((a.get("spec") or {}).get("gatewayPools") or []),
+                                "tunnelProtocol": str((a.get("spec") or {}).get("tunnelProtocol") or ""),
+                            }
+                            for a in live_assign_doc.get("items", [])
+                            if isinstance(a, dict)
+                        ],
+                        "gatewayPoolPeerings": [
+                            {
+                                "name": pr.get("metadata", {}).get("name", ""),
+                                "enabled": (pr.get("spec") or {}).get("enabled") is not False,
+                                "gatewayPools": list((pr.get("spec") or {}).get("gatewayPools") or []),
+                                "tunnelProtocol": str((pr.get("spec") or {}).get("tunnelProtocol") or ""),
+                                "healthCheckEnabled": ((pr.get("spec") or {}).get("healthCheckSettings") or {}).get("enabled") is True,
+                            }
+                            for pr in live_peer_doc.get("items", [])
+                            if isinstance(pr, dict)
+                        ],
+                        **({"sitePeerings": live_sp_records} if live_sp_records else {}),
+                    }
+
+                    target_sc_rec = {
+                        "name": storage_class,
+                        "provisioner": sc_provisioner,
+                        "reclaimPolicy": sc_reclaim,
+                        "parameters": sc_obj.get("parameters", {}) if isinstance(sc_obj.get("parameters"), dict) else {},
+                        "mountOptions": sc_obj.get("mountOptions", []) if isinstance(sc_obj.get("mountOptions"), list) else [],
+                    }
+                    all_scs_live = [target_sc_rec]
+                    for sc_it in live_all_scs_doc.get("items", []):
+                        if not isinstance(sc_it, dict):
+                            continue
+                        sc_nm = sc_it.get("metadata", {}).get("name", "")
+                        if sc_nm and sc_nm != storage_class:
+                            all_scs_live.append({
+                                "name": sc_nm,
+                                "provisioner": sc_it.get("provisioner", ""),
+                                "reclaimPolicy": sc_it.get("reclaimPolicy", ""),
+                                "parameters": sc_it.get("parameters", {}) if isinstance(sc_it.get("parameters"), dict) else {},
+                                "mountOptions": sc_it.get("mountOptions", []) if isinstance(sc_it.get("mountOptions"), list) else [],
+                            })
+                    ctrl_def_live, ctrl_def_reason_live = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
+                    live_csi_summary = {
+                        "nfsControllerDefaultOnDelete": ctrl_def_live,
+                        **({"nfsControllerDefaultOnDeleteReason": ctrl_def_reason_live} if ctrl_def_reason_live != "ok" else {}),
+                        "storageClasses": all_scs_live,
+                        "nfsStorageClasses": [s for s in all_scs_live if s.get("provisioner") == "nfs.csi.k8s.io"],
+                    }
+
+                    target_rc_rec = next(
+                        (r for r in live_runtime_classes if r.get("name") == runtime_class),
+                        None,
+                    )
+                    target_pool_name = runtime_class
+                    if isinstance(target_rc_rec, dict):
+                        rc_sel_t = target_rc_rec.get("nodeSelector", {})
+                        if isinstance(rc_sel_t, dict) and isinstance(rc_sel_t.get(flex_label_key), str) and rc_sel_t[flex_label_key]:
+                            target_pool_name = rc_sel_t[flex_label_key]
+                    target_pool_sc_map = {target_pool_name: [storage_class]}
+                    # Include other Flex pools' canonical StorageClasses so cross-pool (server, share) collisions are caught too.
+                    for nd in live_nodes_rec["flex"]:
+                        other_p = (nd.get("labels") or {}).get(flex_label_key, "")
+                        if isinstance(other_p, str) and other_p and other_p not in target_pool_sc_map:
+                            short_other = other_p.removeprefix("flex-")
+                            other_scs = [
+                                s["name"]
+                                for s in all_scs_live
+                                if s["name"] in (f"flex-nfs-{other_p}", f"flex-nfs-{short_other}")
+                            ]
+                            if other_scs:
+                                target_pool_sc_map[other_p] = other_scs
+
+                    aks_net_prof = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}
+                    svc_cidrs_live = (
+                        aks_net_prof.get("serviceCidrs")
+                        if isinstance(aks_net_prof.get("serviceCidrs"), list)
+                        else ([aks_net_prof["serviceCidr"]] if aks_net_prof.get("serviceCidr") else [])
+                    )
+                    nfs_chk_live = check_unbounded_nfs_routing_and_storage(
+                        live_unb_summary,
+                        live_nodes_rec,
+                        live_csi_summary,
+                        networks={"serviceCIDRs": svc_cidrs_live},
+                        runtime_classes=live_runtime_classes,
+                        flex_label_key=flex_label_key,
+                        target_pool_storage_classes=target_pool_sc_map,
+                    )
+                    if nfs_chk_live["status"] != "passed":
+                        nfs_routing_gate_err = nfs_chk_live["reason"]
+
             if not preflight_ok:
                 preflight_gate_reason = "delegated-preflight-failed"
             elif rc_handler_live != runtime_handler or not valid_uid(rc_uid):
                 preflight_gate_reason = "runtimeclass-handler-or-uid-mismatch"
             elif sc_gate_err:
                 preflight_gate_reason = sc_gate_err
+            elif coexistence_gate_err:
+                preflight_gate_reason = coexistence_gate_err
+            elif nfs_routing_gate_err:
+                preflight_gate_reason = nfs_routing_gate_err
 
             # Read-only cluster checks for copilot-proxy placement and ADX-Mon Flex mounts.
             cluster_cases, aks_nodes, flex_nodes = _check_live_cluster_baseline_cases(
@@ -8056,13 +13239,6 @@ def validate_platform_v2_document(
         for sc_name in allowed_scs:
             if not isinstance(sc_name, str) or sc_name not in storage_classes:
                 raise FlexCiliumError("pool-storage-class-not-pinned")
-        if "allowedTeams" in pool_cfg:
-            teams = pool_cfg["allowedTeams"]
-            if not isinstance(teams, list) or len(set(teams)) != len(teams):
-                raise FlexCiliumError("pool-allowedTeams-must-be-unique-list")
-            for team in teams:
-                if not valid_dns_subdomain(team):
-                    raise FlexCiliumError("invalid-pool-allowed-team-name")
 
     total_objects = 1 + len(runtime_classes) + len(storage_classes) + len(role_names)
     if total_objects > MAX_PLATFORM_OBJECTS:
@@ -8665,6 +13841,8 @@ def generate_registration_draft(
         if enable_mtls:
             platform_obj["ingressMTLS"] = copy.deepcopy(ingress_mtls)
 
+        if "allowedTeams" in pool_spec:
+            raise FlexCiliumError("pool-allowedTeams-unsupported")
         pool_entry = {
             "type": "container",
             "registration": {
@@ -8674,11 +13852,6 @@ def generate_registration_draft(
             "platform": platform_obj,
             "allowedHomeStorageClasses": list(allowed_scs),
         }
-        if "allowedTeams" in pool_spec:
-            raw_teams = pool_spec["allowedTeams"]
-            if not isinstance(raw_teams, list):
-                raise FlexCiliumError("pool-allowedTeams-must-be-unique-list")
-            pool_entry["allowedTeams"] = list(raw_teams)
         pools_out[pool_name] = pool_entry
 
     # Include all pinned RuntimeClasses/StorageClasses referenced (plus any additional pins passed explicitly)
@@ -8728,8 +13901,9 @@ def _validate_running_pod_map(pod_map):
     return True
 
 
-def evaluate_status(target, snapshot):
+def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Report read-only version drift, WireGuard/MTU health, node membership, CIDR drift, and ownership."""
+    flex_label_key = _validate_flex_label_key(flex_label_key)
     if not isinstance(snapshot, dict):
         raise FlexCiliumError("invalid-snapshot")
 
@@ -8775,29 +13949,93 @@ def evaluate_status(target, snapshot):
     nodes = snapshot.get("nodes", {}) if isinstance(snapshot.get("nodes"), dict) else {}
     aks_nodes = nodes.get("aks", []) if isinstance(nodes.get("aks"), list) else []
     flex_nodes = nodes.get("flex", []) if isinstance(nodes.get("flex"), list) else []
+    flex_gw_nodes = nodes.get("flexGateways", []) if isinstance(nodes.get("flexGateways"), list) else []
     live_flex_names = sorted({
         node.get("name", "")
         for node in flex_nodes
         if isinstance(node, dict) and node.get("name")
     })
+    flex_gw_names = sorted({
+        node.get("name", "")
+        for node in flex_gw_nodes
+        if isinstance(node, dict) and node.get("name")
+    })
+    all_flex_host_names = sorted(set(live_flex_names) | set(flex_gw_names))
 
     flex_node_ver = versions.get("aksFlexNode", "")
     flex_by_node = versions.get("aksFlexNodeByNode")
     pinned_flex_sem = parse_exact_semver(PINNED_VERSION_MATRIX["aksFlexNode"])
     flex_version_drifted_nodes = []
-    if isinstance(flex_by_node, dict) and live_flex_names:
-        for node_name in live_flex_names:
+    if isinstance(flex_by_node, dict) and all_flex_host_names:
+        for node_name in all_flex_host_names:
             observed = flex_by_node.get(node_name, "")
             if parse_exact_semver(observed) != pinned_flex_sem:
                 flex_version_drifted_nodes.append({"node": node_name, "observed": observed or "missing"})
-        flex_drift = len(flex_version_drifted_nodes) > 0
-    else:
-        flex_drift = (parse_exact_semver(flex_node_ver) != pinned_flex_sem)
+        if not flex_node_ver and len(flex_version_drifted_nodes) == 0:
+            flex_node_ver = PINNED_VERSION_MATRIX["aksFlexNode"]
+    flex_drift = (
+        (bool(flex_node_ver or not (isinstance(flex_by_node, dict) and all_flex_host_names)) and parse_exact_semver(flex_node_ver) != pinned_flex_sem)
+        or len(flex_version_drifted_nodes) > 0
+    )
     if flex_drift:
         add_finding("versionDrift", "drift", "aks-flex-node-version-drift", {
             "observed": flex_node_ver or "missing",
             "pinned": PINNED_VERSION_MATRIX["aksFlexNode"],
             **({"nodes": flex_version_drifted_nodes} if flex_version_drifted_nodes else {}),
+        })
+
+    unbounded = snapshot.get("unbounded") if isinstance(snapshot.get("unbounded"), dict) else {}
+    unbounded_ver = versions.get("unbounded", unbounded.get("version", ""))
+    pinned_unbounded_exact = {parse_exact_semver(v): v for v in PINNED_VERSION_MATRIX["unbounded"]}
+    unbounded_running_pods = versions.get("unboundedRunningPods")
+    unbounded_drifted_pods = []
+    running_unb_ceilings = []
+    running_unb_exact_set = set()
+    if isinstance(unbounded_running_pods, dict):
+        for pod_name, info in sorted(unbounded_running_pods.items()):
+            obs_ver = info.get("version", "") if isinstance(info, dict) else ""
+            pod_exact = parse_exact_semver(obs_ver)
+            if pod_exact not in pinned_unbounded_exact:
+                unbounded_drifted_pods.append({
+                    "pod": pod_name,
+                    "node": info.get("node", "") if isinstance(info, dict) else "",
+                    "observed": obs_ver or "missing",
+                })
+            elif info.get("ready") is True:
+                running_unb_exact_set.add(pod_exact)
+                canon_v = pinned_unbounded_exact[pod_exact]
+                if canon_v in UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH:
+                    running_unb_ceilings.append(UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH[canon_v])
+    unbounded_ver_exact = parse_exact_semver(unbounded_ver)
+    ctrl_tmpl_ver = versions.get("unboundedController", "")
+    node_tmpl_ver = versions.get("unboundedNode", "")
+    tmpl_skew = bool(
+        ctrl_tmpl_ver and node_tmpl_ver and parse_exact_semver(ctrl_tmpl_ver) != parse_exact_semver(node_tmpl_ver)
+    )
+    rollout_skew = bool(unbounded_ver_exact is not None and running_unb_exact_set and running_unb_exact_set != {unbounded_ver_exact})
+    unbounded_drift = (
+        (unbounded_ver_exact not in pinned_unbounded_exact)
+        or len(unbounded_drifted_pods) > 0
+        or tmpl_skew
+        or rollout_skew
+    )
+    if unbounded_drift:
+        add_finding("versionDrift", "drift", "unbounded-version-drift", {
+            "observed": unbounded_ver or "missing",
+            "pinned": PINNED_VERSION_MATRIX["unbounded"],
+            **({"driftedPods": unbounded_drifted_pods} if unbounded_drifted_pods else {}),
+            **({"rolloutVersionSkew": True} if (tmpl_skew or rollout_skew) else {}),
+        })
+    effective_unb_ceiling = None
+    if running_unb_ceilings:
+        effective_unb_ceiling = min(running_unb_ceilings)
+    elif unbounded_ver_exact in pinned_unbounded_exact:
+        effective_unb_ceiling = UNBOUNDED_BOOTSTRAP_MAX_K8S_PATCH.get(pinned_unbounded_exact[unbounded_ver_exact])
+    if effective_unb_ceiling is not None and k8s_ver is not None and k8s_ver > effective_unb_ceiling:
+        add_finding("versionDrift", "error", "aks-patch-exceeds-unbounded-bootstrap-artifacts", {
+            "kubernetesVersion": k8s_raw,
+            "unboundedVersion": unbounded_ver,
+            "maxSupportedKubernetesPatch": ".".join(str(x) for x in effective_unb_ceiling),
         })
 
     cilium_ver = versions.get("cilium", cilium.get("version", ""))
@@ -8934,7 +14172,7 @@ def evaluate_status(target, snapshot):
             has_ready_ctrl_on_system = False
             for info in csi_ctrl_pods.values():
                 node_name = info["node"]
-                if node_name in set(live_flex_names):
+                if node_name in set(all_flex_host_names):
                     nfs_ctrl_on_flex = True
                 if node_name not in aks_system_names:
                     nfs_ctrl_ready_system = False
@@ -8953,7 +14191,7 @@ def evaluate_status(target, snapshot):
 
     missing_cilium_nodes = []
     cilium_readiness_ok = True
-    expected_cilium_nodes = sorted(set(live_flex_names) | set(aks_node_names))
+    expected_cilium_nodes = sorted(set(all_flex_host_names) | set(aks_node_names))
     if expected_cilium_nodes:
         if not _validate_running_pod_map(cilium_running_pods):
             cilium_readiness_ok = False
@@ -8986,14 +14224,16 @@ def evaluate_status(target, snapshot):
             name = host.get("node", "<unnamed>")
             if isinstance(name, str) and name and name != "<unnamed>":
                 measured_nodes.add(name)
+            if name in set(aks_node_names):
+                continue
             kver = parse_semver(host.get("kernelVersion", ""))
             if kver is None or (kver[0], kver[1]) < min_kernel:
                 kernel_drifted_nodes.append(name)
             if host.get("iptablesMode") != PINNED_VERSION_MATRIX["iptablesMode"] or host.get("iptablesNftNetAdminOnly") is not True:
                 iptables_drifted_nodes.append(name)
-        missing_host_readiness_nodes = [n for n in live_flex_names if n not in measured_nodes]
-    elif live_flex_names:
-        missing_host_readiness_nodes = list(live_flex_names)
+        missing_host_readiness_nodes = [n for n in all_flex_host_names if n not in measured_nodes]
+    elif all_flex_host_names:
+        missing_host_readiness_nodes = list(all_flex_host_names)
     if kernel_drifted_nodes:
         add_finding("versionDrift", "drift", "flex-host-kernel-below-7.0", {"nodes": sorted(kernel_drifted_nodes)})
     if iptables_drifted_nodes:
@@ -9003,64 +14243,99 @@ def evaluate_status(target, snapshot):
             "nodes": sorted(missing_host_readiness_nodes),
         })
 
-    # 2. bpf-lb-sock-hostns-only
-    sock_val = cilium.get("bpfLbSockHostnsOnly")
-    sock_str = "true" if sock_val is True else ("false" if sock_val is False else str(sock_val or "").lower())
-    socket_lb_ok = sock_str == "true"
+    # 2. socketLB (must remain disabled: bpf-lb-sock == "false")
+    sock_val = cilium.get("bpfLbSock")
+    sock_str = "false" if sock_val is False else ("true" if sock_val is True else str(sock_val or "").strip().lower())
+    socket_lb_ok = sock_str == "false"
     if not socket_lb_ok:
-        add_finding("socketLB", "error", "bpf-lb-sock-hostns-only-not-true", {"observed": sock_str or "missing"})
+        add_finding("socketLB", "error", "bpf-lb-sock-must-be-false", {"observed": sock_str or "missing"})
 
-    # 3. WireGuard strict mode & MTU health
-    aks_pod_cidr = parse_ipv4_cidr(aks.get("podCidr"))
-    cilium_pool_cidr = parse_ipv4_cidr(cilium.get("clusterPoolIPv4CIDR"))
-    expected_pod_cidr = aks_pod_cidr if aks_pod_cidr is not None else cilium_pool_cidr
+    cidr_ok, cidr_issues, parsed_nets = check_cidr_overlaps(snapshot.get("networks"))
+    pod_cidr_nets = parsed_nets.get("podCIDRs", [])
 
-    wg_enabled = cilium.get("wireguardEnabled") is True
-    strict_egress = cilium.get("strictModeEgress") is True
-    strict_ingress = cilium.get("strictModeIngress") is True
-    raw_strict_egress_cidr = cilium.get("strictModeEgressCIDR")
-    if not isinstance(raw_strict_egress_cidr, str) or not raw_strict_egress_cidr.strip():
-        cilium_cm = cilium.get("configMap") if isinstance(cilium.get("configMap"), dict) else {}
-        raw_strict_egress_cidr = str(
-            cilium_cm.get(
-                "encryption-strict-egress-cidr",
-                cilium_cm.get("encryption-strict-mode-cidr", ""),
-            )
-        ).strip()
-    else:
-        raw_strict_egress_cidr = raw_strict_egress_cidr.strip()
-    strict_egress_cidr_net = parse_ipv4_cidr(raw_strict_egress_cidr)
-    strict_egress_cidr_aligned = (
-        strict_egress_cidr_net is not None
-        and expected_pod_cidr is not None
-        and strict_egress_cidr_net == expected_pod_cidr
+    # 3. Unbounded-Net GatewayPool HA, BPF coexistence, and Cilium / MTU health
+    status_firewall = snapshot.get("firewall")
+    unb_check = check_unbounded_underlay(
+        snapshot.get("unbounded"),
+        kubernetes_version=k8s_raw,
+        versions=versions,
+        nodes=nodes,
+        aks=aks,
+        runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
+        global_pod_cidr_nets=pod_cidr_nets,
+        firewall=status_firewall,
+        networks=snapshot.get("networks"),
     )
-    configured_mtu = cilium.get("mtu")
+    unb_remote_reach_verified = isinstance(status_firewall, dict)
+    if unb_check["status"] != "passed":
+        add_finding("unboundedGatewayHA", "error", unb_check["reason"], unb_check.get("details"))
+    elif not unb_remote_reach_verified:
+        add_finding("unboundedGatewayHA", "error", "external-gateway-remote-reachability-unverified")
+
     measured_mtu = snapshot.get("measuredPathMTU")
-    mtu_match = type(configured_mtu) is int and type(measured_mtu) is int and configured_mtu == measured_mtu
+    configured_mtu = cilium.get("mtu")
+    pinned_mtu = PINNED_VERSION_MATRIX["ciliumMTU"]
+    min_path_mtu = PINNED_VERSION_MATRIX["minUnderlayPathMTU"]
+    expected_inner_mtu = _recommended_cilium_inner_mtu(measured_mtu)
+    mtu_compliant = (
+        expected_inner_mtu is not None
+        and configured_mtu == expected_inner_mtu
+    )
+    if expected_inner_mtu is None:
+        add_finding("wireguardAndMTU", "error", "underlay-path-mtu-below-1360-or-missing", {
+            "measuredPathMTU": measured_mtu,
+            "minimumRequired": min_path_mtu,
+        })
+    if (
+        type(configured_mtu) is not int
+        or configured_mtu < 1280
+        or configured_mtu > pinned_mtu
+        or (expected_inner_mtu is not None and configured_mtu > expected_inner_mtu)
+    ):
+        add_finding("wireguardAndMTU", "error", "cilium-mtu-exceeds-wireguard-inner-mtu-or-invalid", {
+            "configuredCiliumMTU": configured_mtu,
+            "recommendedCiliumMTU": expected_inner_mtu if expected_inner_mtu is not None else pinned_mtu,
+        })
+    elif expected_inner_mtu is not None and configured_mtu != expected_inner_mtu:
+        add_finding("wireguardAndMTU", "drift", "cilium-mtu-drifted-from-recommended-inner-mtu", {
+            "configuredCiliumMTU": configured_mtu,
+            "recommendedCiliumMTU": expected_inner_mtu,
+        })
+
+    ext_gw_status_names = sorted({
+        m_n
+        for gp in (unbounded.get("gatewayPools") or [])
+        if isinstance(gp, dict) and gp.get("type") == "External"
+        for m_n in [
+            *(gp.get("matchedNodes") or []),
+            *[
+                nd["name"]
+                for nd in aks_nodes
+                if isinstance(nd, dict)
+                and nd.get("name")
+                and isinstance(gp.get("nodeSelector"), dict)
+                and gp["nodeSelector"]
+                and _node_matches_selector(nd.get("labels", {}), gp["nodeSelector"])
+            ],
+        ]
+        if isinstance(m_n, str) and m_n
+    })
+    expected_bpf_status_nodes = sorted(set(all_flex_host_names) | set(ext_gw_status_names))
+    cilium_check = check_cilium_coexistence(
+        cilium,
+        measured_mtu,
+        host_checks=host_readiness,
+        live_flex_names=expected_bpf_status_nodes,
+        aks_nodes=aks_nodes,
+        pod_cidr_nets=_collect_expected_pod_cidr_nets(snapshot),
+    )
+    dev_ok, dev_tokens, _ = validate_cilium_devices(cilium.get("devices"))
+    if cilium_check["status"] != "passed":
+        add_finding("bpfCoexistence", "error", cilium_check["reason"], cilium_check.get("details"))
+
     unreachable_nodes = cilium.get("unreachableNodes")
     failing_controllers = cilium.get("controllersFailing")
-
-    if not wg_enabled:
-        add_finding("wireguardAndMTU", "error", "wireguard-encryption-disabled")
-    if not (strict_egress and strict_ingress):
-        add_finding("wireguardAndMTU", "error", "wireguard-strict-mode-incomplete", {
-            "strictModeEgress": strict_egress, "strictModeIngress": strict_ingress,
-        })
-    if strict_egress_cidr_net is None:
-        add_finding("wireguardAndMTU", "drift", "wireguard-strict-egress-cidr-missing-or-invalid", {
-            "observedStrictEgressCidr": raw_strict_egress_cidr or "missing",
-            "expectedPodCidr": str(expected_pod_cidr) if expected_pod_cidr is not None else (aks.get("podCidr") or "missing"),
-        })
-    elif expected_pod_cidr is not None and strict_egress_cidr_net != expected_pod_cidr:
-        add_finding("wireguardAndMTU", "drift", "wireguard-strict-egress-cidr-drift", {
-            "observedStrictEgressCidr": str(strict_egress_cidr_net),
-            "expectedPodCidr": str(expected_pod_cidr),
-        })
-    if not mtu_match:
-        add_finding("wireguardAndMTU", "drift", "cilium-mtu-differs-from-measured-underlay-path-mtu", {
-            "configuredCiliumMTU": configured_mtu, "measuredPathMTU": measured_mtu,
-        })
     if type(unreachable_nodes) is not int or unreachable_nodes < 0:
         add_finding("wireguardAndMTU", "error", "cilium-unreachable-nodes-unknown")
     elif unreachable_nodes > 0:
@@ -9078,21 +14353,53 @@ def evaluate_status(target, snapshot):
     if taint_check["status"] != "passed":
         add_finding("nodeMembership", "error", taint_check["reason"], taint_check.get("details"))
 
-    # 5. CIDR drift (podCidr alignment, 5-network overlap, unregistered Flex node IPs)
-    pod_cidr_aligned = aks_pod_cidr is not None and cilium_pool_cidr is not None and aks_pod_cidr == cilium_pool_cidr
-    if not pod_cidr_aligned:
-        add_finding("cidrDrift", "error", "pod-cidr-cilium-cluster-pool-drift", {
-            "aksPodCidr": aks.get("podCidr"), "ciliumClusterPoolCidr": cilium.get("clusterPoolIPv4CIDR"),
-        })
-
-    cidr_ok, cidr_issues, parsed_nets = check_cidr_overlaps(snapshot.get("networks"))
+    # 5. CIDR drift (Unbounded per-Site & per-node PodCIDR containment/non-overlap, 5-network overlap, unregistered Flex node IPs)
     if not cidr_ok:
         add_finding("cidrDrift", "error", "cidr-overlap-or-missing-inventory", {"issues": cidr_issues})
+
+    pod_audit = validate_node_site_pod_cidrs(
+        nodes,
+        unbounded.get("sites", []) if isinstance(unbounded.get("sites"), list) else [],
+        global_pod_cidr_nets=pod_cidr_nets,
+    )
+    missing_node_pod_cidrs = sorted(
+        set(unbounded.get("missingPodCIDRNodes") or []) | set(pod_audit["missingPodCIDRNodes"])
+    )
+    out_of_range_node_pod_cidrs = list(pod_audit["outOfGlobalNodePodCIDRs"])
+    out_of_site_node_pod_cidrs = list(pod_audit["outOfSiteNodePodCIDRs"])
+    overlapping_node_pod_cidrs = list(pod_audit["overlappingNodePodCIDRs"])
+    unmapped_site_nodes = list(pod_audit["unmappedSiteNodes"])
+    overlapping_site_cidrs = list(pod_audit["overlappingSiteCIDRs"])
+    pod_cidr_aligned = (
+        bool(pod_cidr_nets)
+        and len(missing_node_pod_cidrs) == 0
+        and len(out_of_range_node_pod_cidrs) == 0
+        and len(out_of_site_node_pod_cidrs) == 0
+        and len(overlapping_node_pod_cidrs) == 0
+        and len(unmapped_site_nodes) == 0
+        and len(overlapping_site_cidrs) == 0
+    )
+    if (
+        missing_node_pod_cidrs
+        or out_of_range_node_pod_cidrs
+        or out_of_site_node_pod_cidrs
+        or overlapping_node_pod_cidrs
+        or unmapped_site_nodes
+        or overlapping_site_cidrs
+    ):
+        add_finding("cidrDrift", "error", "unbounded-node-pod-cidr-drift", {
+            "missingPodCIDRNodes": missing_node_pod_cidrs,
+            "outOfRangeNodePodCIDRs": out_of_range_node_pod_cidrs,
+            **({"outOfSiteNodePodCIDRs": out_of_site_node_pod_cidrs} if out_of_site_node_pod_cidrs else {}),
+            **({"overlappingNodePodCIDRs": overlapping_node_pod_cidrs} if overlapping_node_pod_cidrs else {}),
+            **({"unmappedSiteNodes": unmapped_site_nodes} if unmapped_site_nodes else {}),
+            **({"overlappingSiteCIDRs": overlapping_site_cidrs} if overlapping_site_cidrs else {}),
+        })
 
     unregistered_flex_ips = []
     flex_cidrs = parsed_nets.get("flexNodeCIDRs", [])
     if flex_cidrs:
-        for node in flex_nodes:
+        for node in (*flex_nodes, *flex_gw_nodes):
             if not isinstance(node, dict):
                 continue
             for raw_ip in node.get("internalIPs", []):
@@ -9104,11 +14411,27 @@ def evaluate_status(target, snapshot):
             "nodes": unregistered_flex_ips,
         })
 
-    # 6. CNI and Service ownership
-    ownership_check = check_cni_service_ownership(snapshot.get("cniOwnership"))
+    # 6. CNI, Service ownership, and Unbounded NFS routing / dedicated gateway separation
+    ownership_check = check_cni_service_ownership(
+        snapshot.get("cniOwnership"),
+        expected_aks_nodes=aks_node_names,
+        expected_flex_nodes=all_flex_host_names,
+        cilium_running_pods=cilium_running_pods,
+    )
     if ownership_check["status"] != "passed":
         if not (not cilium_readiness_ok and ownership_check["reason"] == "cilium-not-ready-on-all-nodes"):
             add_finding("ownership", "error", ownership_check["reason"], ownership_check.get("details"))
+
+    nfs_routing_check = check_unbounded_nfs_routing_and_storage(
+        snapshot.get("unbounded"),
+        nodes,
+        csi,
+        networks=snapshot.get("networks"),
+        runtime_classes=snapshot.get("runtimeClasses"),
+        flex_label_key=flex_label_key,
+    )
+    if nfs_routing_check["status"] != "passed":
+        add_finding("csiCoverage", "error", nfs_routing_check["reason"], nfs_routing_check.get("details"))
 
     # 7. AKS pool LocalDNS prerequisite (must remain Disabled on every pool)
     agent_pools = aks.get("agentPools")
@@ -9167,6 +14490,8 @@ def evaluate_status(target, snapshot):
             "aksAutoUpgradeRisk": upgrade_risk,
             "aksFlexNode": flex_node_ver,
             "aksFlexNodeDrifted": flex_drift,
+            "unbounded": unbounded_ver,
+            "unboundedDrifted": unbounded_drift,
             "cilium": cilium_ver,
             "ciliumDrifted": cilium_drift,
             "managedIstioRevisions": istio_revs,
@@ -9178,18 +14503,33 @@ def evaluate_status(target, snapshot):
             "iptablesDriftedNodes": sorted(iptables_drifted_nodes),
         },
         "socketLB": {
-            "bpfLbSockHostnsOnly": sock_str or "missing",
+            "bpfLbSock": sock_str or "missing",
             "compliant": socket_lb_ok,
         },
+        "unboundedGatewayHA": {
+            "compliant": unb_check["status"] == "passed" and unb_remote_reach_verified,
+            "reason": unb_check["reason"] if unb_check["status"] != "passed" else (
+                "unbounded-underlay-verified" if unb_remote_reach_verified else "external-gateway-remote-reachability-unverified"
+            ),
+            "gatewayPools": copy.deepcopy(unbounded.get("gatewayPools", [])),
+        },
+        "bpfCoexistence": {
+            "devices": dev_tokens,
+            "devicesValid": dev_ok,
+            "compliant": cilium_check["status"] == "passed",
+            "reason": cilium_check["reason"],
+        },
         "wireguardAndMTU": {
-            "wireguardEnabled": wg_enabled,
-            "strictModeEgress": strict_egress,
-            "strictModeEgressCIDR": str(strict_egress_cidr_net) if strict_egress_cidr_net is not None else (raw_strict_egress_cidr or "missing"),
-            "strictModeEgressCIDRMatchesPodCIDR": strict_egress_cidr_aligned,
-            "strictModeIngress": strict_ingress,
+            "ciliumWireguardEnabled": cilium.get("wireguardEnabled") is True,
+            "ciliumEncryptionEnabled": bool(
+                cilium.get("wireguardEnabled") is True
+                or cilium.get("ipsecEnabled") is True
+                or cilium.get("encryptNodeEnabled") is True
+                or cilium.get("encryptionEnabled") is True
+            ),
             "configuredCiliumMTU": configured_mtu,
             "measuredPathMTU": measured_mtu,
-            "mtuMatchesUnderlay": mtu_match,
+            "mtuCompliant": mtu_compliant,
             "unreachableNodes": unreachable_nodes,
             "controllersFailing": failing_controllers,
         },
@@ -9207,7 +14547,19 @@ def evaluate_status(target, snapshot):
                 and nfs_ctrl_ready_system
                 and nfs_node_ready_flex
                 and len(missing_nfs_flex) == 0
+                and nfs_routing_check["status"] == "passed"
             ),
+            "unboundedNfsRoutingCompliant": nfs_routing_check["status"] == "passed",
+            "unboundedNfsRoutingReason": nfs_routing_check["reason"],
+            "configuredRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("configuredRoutedCIDRs", [])),
+            "advertisedRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("advertisedRoutedCIDRs", [])),
+            "internalGatewayAdvertisementVerified": bool(
+                (nfs_routing_check.get("details") or {}).get("internalGatewayAdvertisementVerified", False)
+            ),
+            "controllerExternalGatewayAdvertisementVerified": bool(
+                (nfs_routing_check.get("details") or {}).get("controllerExternalGatewayAdvertisementVerified", False)
+            ),
+            "routeAdvertisementVerified": bool((nfs_routing_check.get("details") or {}).get("routeAdvertisementVerified", False)),
         },
         "nodeMembership": {
             "aksNodeCount": len(aks_nodes),
@@ -9344,14 +14696,15 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
+            flex_label_key = _validate_flex_label_key(args.flex_label_key)
             if args.snapshot_file:
                 snapshot = read_json_file(args.snapshot_file)
             else:
                 measurements = read_json_file(args.measurements_file) if args.measurements_file else None
                 snapshot = collect_live_snapshot(
-                    target, active_runner, measurements=measurements, flex_label_key=args.flex_label_key
+                    target, active_runner, measurements=measurements, flex_label_key=flex_label_key
                 )
-            result = evaluate_probe_environment(target, snapshot)
+            result = evaluate_probe_environment(target, snapshot, flex_label_key=flex_label_key)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "passed" else 1
 
@@ -9501,14 +14854,15 @@ def main(argv=None, *, runner=None):
                 args.cluster_uid,
                 require_abs_kubeconfig=args.snapshot_file is None,
             )
+            flex_label_key = _validate_flex_label_key(args.flex_label_key)
             if args.snapshot_file:
                 snapshot = read_json_file(args.snapshot_file)
             else:
                 measurements = read_json_file(args.measurements_file) if args.measurements_file else None
                 snapshot = collect_live_snapshot(
-                    target, active_runner, measurements=measurements, flex_label_key=args.flex_label_key
+                    target, active_runner, measurements=measurements, flex_label_key=flex_label_key
                 )
-            result = evaluate_status(target, snapshot)
+            result = evaluate_status(target, snapshot, flex_label_key=flex_label_key)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "healthy" else 1
 

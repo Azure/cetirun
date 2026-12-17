@@ -115,18 +115,18 @@ func ValidateTeamRegistry(team *cetirunv1alpha1.Team, resources Resources, regis
 	if len(errs) != 0 {
 		return errs
 	}
-	return ValidateTeamConfigurationRegistry(team.Name, team.Spec, resources, registry)
+	return ValidateTeamConfigurationRegistry(team.Spec, resources, registry)
 }
 
 // ValidateTeamConfiguration also accepts a candidate Team that has not yet been
 // assigned a UID. Every referenced configuration must already be persisted.
 func ValidateTeamConfiguration(spec cetirunv1alpha1.TeamSpec, resources Resources, registrations map[cetirunv1alpha1.SandboxType]Registration) field.ErrorList {
-	return ValidateTeamConfigurationRegistry("", spec, resources, Registry{Types: registrations})
+	return ValidateTeamConfigurationRegistry(spec, resources, Registry{Types: registrations})
 }
 
 // ValidateTeamConfigurationRegistry validates a candidate Team configuration
 // against default per-type registrations and named pools.
-func ValidateTeamConfigurationRegistry(teamName string, spec cetirunv1alpha1.TeamSpec, resources Resources, registry Registry) field.ErrorList {
+func ValidateTeamConfigurationRegistry(spec cetirunv1alpha1.TeamSpec, resources Resources, registry Registry) field.ErrorList {
 	errs := validateTeamSpec(spec)
 	if len(errs) != 0 {
 		return errs
@@ -183,10 +183,6 @@ func ValidateTeamConfigurationRegistry(teamName string, spec cetirunv1alpha1.Tea
 			errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
 				fmt.Sprintf("Sandbox %q type %q does not match registered pool %q", name, box.Type, box.Pool)))
 			continue
-		}
-		if len(lookup.AllowedTeams) > 0 && (teamName == "" || !slices.Contains(lookup.AllowedTeams, teamName)) {
-			errs = append(errs, field.Forbidden(field.NewPath("spec", "sandboxRefs"),
-				fmt.Sprintf("Team %q is not permitted to use Sandbox %q pool %q", teamName, name, box.Pool)))
 		}
 		if !lookup.AllowsHomeStorageClass(box.Storage.Home.StorageClassName) {
 			if box.Pool != "" {

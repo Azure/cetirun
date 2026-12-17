@@ -23,14 +23,13 @@ type StorageClass struct {
 }
 
 // Pool describes one available named Sandbox pool's allowed HOME storage,
-// access modes, skills support, and optional Team placement allowlist.
+// access modes, and skills support.
 type Pool struct {
 	Name                      string                              `json:"name"`
 	Type                      api.SandboxType                     `json:"type"`
 	AllowedHomeStorageClasses []string                            `json:"allowedHomeStorageClasses"`
 	HomeAccessModes           []corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
 	SkillsStorage             bool                                `json:"skillsStorage"`
-	AllowedTeams              []string                            `json:"allowedTeams,omitempty"`
 }
 
 // Options contains approved HOME storage choices, runtime-declared HOME access
@@ -83,18 +82,12 @@ func (r Reader) StorageOptions(ctx context.Context) (Options, error) {
 			copy(allowed, pool.AllowedHomeStorageClasses)
 			modes := make([]corev1.PersistentVolumeAccessMode, len(pool.HomeAccessModes))
 			copy(modes, pool.HomeAccessModes)
-			var teams []string
-			if len(pool.AllowedTeams) != 0 {
-				teams = make([]string, len(pool.AllowedTeams))
-				copy(teams, pool.AllowedTeams)
-			}
 			result.Pools = append(result.Pools, Pool{
 				Name:                      pool.Name,
 				Type:                      pool.Type,
 				AllowedHomeStorageClasses: allowed,
 				HomeAccessModes:           modes,
 				SkillsStorage:             pool.SkillsStorage,
-				AllowedTeams:              teams,
 			})
 		}
 	}

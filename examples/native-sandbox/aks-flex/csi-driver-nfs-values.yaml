@@ -1,18 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 #
-# Pinned reference Helm values for csi-driver-nfs v4.11.0 on AKS Flex Node clusters.
+# Pinned reference Helm values for csi-driver-nfs v4.11.0 on AKS Flex Node
+# clusters.
 #
 # Security boundary:
-# - csi-nfs-controller stays on trusted AKS system nodes (never tolerate the Flex
-#   pool taint) because it holds cluster-wide PV/PVC RBAC.
-# - Each pool's NFSv4.1/4.2 server export must restrict IP access to ONLY that
-#   pool's Flex node IPs plus the AKS csi-nfs-controller source IPs.
+# - csi-nfs-controller stays strictly on trusted AKS system nodes (never tolerate
+#   Flex pool or Unbounded gateway taints) because it holds cluster-wide PV/PVC RBAC.
+# - AKS csi-nfs-controller reaches external Flex-LAN NFSv4.1 servers over
+#   Unbounded-Net via dedicated Flex Internal GatewayPool nodes (routedCidrs
+#   paired with Site.spec.localCidrs; see unbounded-net.yaml).
+# - Each pool's NFS export ACL (see nfs-exports.example) must admit ONLY that
+#   pool's Flex worker node IPs plus the dedicated Flex gateway LAN IPs
+#   (UNBOUNDED-MASQUERADE preserves privileged source ports < 1024, so standard
+#   Linux 'secure' exports work without 'insecure').
 
 controller:
   replicas: 2
   # Keep csi-nfs-controller on the AKS system pool (tolerate CriticalAddonsOnly;
-  # never add Flex taint tolerations here).
+  # never add Flex worker or Unbounded gateway taint tolerations here).
   tolerations:
     - key: CriticalAddonsOnly
       operator: Exists
@@ -21,7 +27,7 @@ controller:
     kubernetes.azure.com/mode: system
 
 node:
-  # Allow csi-nfs-node DaemonSet Pods onto tainted Flex worker pools.
+  # Allow csi-nfs-node DaemonSet Pods onto tainted Flex worker pools only.
   tolerations:
     - key: cetirun.microsoft.com/flex
       operator: Exists

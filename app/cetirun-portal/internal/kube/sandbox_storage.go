@@ -114,7 +114,6 @@ func cloneCatalogPools(pools []sandboxcatalog.Pool) []sandboxcatalog.Pool {
 			AllowedHomeStorageClasses: slices.Clone(pool.AllowedHomeStorageClasses),
 			HomeAccessModes:           slices.Clone(pool.HomeAccessModes),
 			SkillsStorage:             pool.SkillsStorage,
-			AllowedTeams:              slices.Clone(pool.AllowedTeams),
 		}
 	}
 	return out
