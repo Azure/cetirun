@@ -367,7 +367,7 @@ def _extract_gateway_status_advertisement_record(status_obj, *, meta_obj=None):
     }
 
 
-def _route_usable_for_controller(route_rec, *, controller_sites=(), controller_ext_gws=()):
+def _route_usable_for_controller(route_rec, *, controller_sites=(), controller_ext_gws=(), required_hop_pool=None):
     """Check route usability matching Unbounded FilterGatewayAdvertisedRoutes loop/path rules."""
     if not isinstance(route_rec, dict) or route_rec.get("usableFlagsOk") is not True:
         return False
@@ -389,12 +389,85 @@ def _route_usable_for_controller(route_rec, *, controller_sites=(), controller_e
         # Reject paths where a controller External GatewayPool appears as an intermediate hop
         if ctrl_ext_set and any(h.get("type") == "GatewayPool" and h.get("name") in ctrl_ext_set for h in path[:-1]):
             continue
+        if required_hop_pool and not any(
+            h.get("type") == "GatewayPool" and h.get("name") == required_hop_pool for h in path
+        ):
+            continue
         # Reject self-cycles within the hop sequence
         hop_pairs = [(h.get("type"), h.get("name")) for h in path]
         if len(hop_pairs) != len(set(hop_pairs)):
             continue
         return True
     return False
+
+
+def _evaluate_pool_member_advertisements(
+    gp_name,
+    gp,
+    serving_ready,
+    ref_now,
+    *,
+    controller_sites=(),
+    controller_ext_gws=(),
+    required_hop_pool=None,
+    stale_reason_prefix="internal-gateway-route-advertisement-stale",
+):
+    """Evaluate member route advertisement freshness and usability for a GatewayPool."""
+    adv_map = gp.get("advertisedRoutedCidrsByNode") if isinstance(gp.get("advertisedRoutedCidrsByNode"), dict) else {}
+    adv_observed = bool(adv_map) and any(m_nm in adv_map for m_nm in serving_ready)
+    if not adv_observed:
+        return False, [], []
+    pool_issues = []
+    active_nets = []
+    fresh_members = []
+    stale_members = []
+    for m_nm in serving_ready:
+        if m_nm not in adv_map:
+            continue
+        m_rec = adv_map.get(m_nm)
+        if isinstance(m_rec, list):
+            if any(not isinstance(c, str) for c in m_rec):
+                pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+                continue
+            m_rec = {
+                "requiresHeartbeat": False,
+                "generationStale": False,
+                "malformed": False,
+                "routes": [{"cidr": c.strip(), "usableFlagsOk": True} for c in m_rec],
+            }
+        elif not isinstance(m_rec, dict):
+            pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+            continue
+        if m_rec.get("malformed") is True:
+            pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
+            continue
+        if m_rec.get("generationStale") is True:
+            stale_members.append(m_nm)
+            continue
+        if m_rec.get("requiresHeartbeat") is True:
+            dt_lu = _parse_rfc3339_utc(m_rec.get("lastUpdated"))
+            age_s = (ref_now - dt_lu).total_seconds() if dt_lu is not None else None
+            if dt_lu is None or age_s is None or age_s > GATEWAY_NODE_ROUTE_STALE_SECONDS or age_s < -5.0:
+                stale_members.append(m_nm)
+                continue
+        fresh_members.append(m_nm)
+        for rt_rec in (m_rec.get("routes") or []):
+            raw_adv = rt_rec.get("cidr", "") if isinstance(rt_rec, dict) else ""
+            a_net = parse_ipv4_cidr(raw_adv)
+            if a_net is None:
+                pool_issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}:{raw_adv}")
+                continue
+            if _route_usable_for_controller(
+                rt_rec,
+                controller_sites=controller_sites,
+                controller_ext_gws=controller_ext_gws,
+                required_hop_pool=required_hop_pool,
+            ):
+                if a_net not in active_nets:
+                    active_nets.append(a_net)
+    if not fresh_members and stale_members:
+        pool_issues.append(f"{stale_reason_prefix}:{gp_name}:{','.join(sorted(stale_members))}")
+    return True, active_nets, pool_issues
 
 
 def _extract_gateway_member_advertisements(gp_item, gpn_doc, gp_name):
@@ -2172,6 +2245,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     gw_pool_nodes_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]) or {}
     )
+    gw_pool_nodes_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cetirun_cms_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
     )
@@ -2998,7 +3072,8 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         },
         "unbounded": {
             "installed": bool(unbounded_components or sites_summary or gw_pools_summary),
-            "observedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "observedAt": gw_pool_nodes_observed_at,
+            "gatewayPoolNodesObservedAt": gw_pool_nodes_observed_at,
             "version": unbounded_ver,
             "controllerReady": unbounded_ctrl_ready,
             "nodeDaemonSetReady": unbounded_node_ds_ready,
@@ -4843,60 +4918,46 @@ def check_unbounded_nfs_routing_and_storage(
         peered_to_ctrl = bool(ext_peers & controller_ext_gws)
 
         serving_ready = gp_serving_ready_names.get(gp_name, [])
-        adv_map = gp.get("advertisedRoutedCidrsByNode") if isinstance(gp.get("advertisedRoutedCidrsByNode"), dict) else {}
-        adv_observed = bool(adv_map) and any(m_nm in adv_map for m_nm in serving_ready)
-        ref_now = _parse_rfc3339_utc(unbounded.get("observedAt")) or datetime.now(timezone.utc)
-        active_adv_nets = []
-        fresh_members = []
-        stale_members = []
-        if adv_observed:
-            for m_nm in serving_ready:
-                if m_nm not in adv_map:
-                    continue
-                m_rec = adv_map.get(m_nm)
-                if isinstance(m_rec, list):
-                    if any(not isinstance(c, str) for c in m_rec):
-                        issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
-                        continue
-                    m_rec = {
-                        "requiresHeartbeat": False,
-                        "generationStale": False,
-                        "malformed": False,
-                        "routes": [{"cidr": c.strip(), "usableFlagsOk": True} for c in m_rec],
-                    }
-                elif not isinstance(m_rec, dict):
-                    issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
-                    continue
-                if m_rec.get("malformed") is True:
-                    issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}")
-                    continue
-                if m_rec.get("generationStale") is True:
-                    stale_members.append(m_nm)
-                    continue
-                if m_rec.get("requiresHeartbeat") is True:
-                    dt_lu = _parse_rfc3339_utc(m_rec.get("lastUpdated"))
-                    age_s = (ref_now - dt_lu).total_seconds() if dt_lu is not None else None
-                    if dt_lu is None or age_s is None or age_s > GATEWAY_NODE_ROUTE_STALE_SECONDS or age_s < -5.0:
-                        stale_members.append(m_nm)
-                        continue
-                fresh_members.append(m_nm)
-                for rt_rec in (m_rec.get("routes") or []):
-                    raw_adv = rt_rec.get("cidr", "") if isinstance(rt_rec, dict) else ""
-                    a_net = parse_ipv4_cidr(raw_adv)
-                    if a_net is None:
-                        issues.append(f"invalid-gateway-advertised-routed-cidr:{gp_name}:{m_nm}:{raw_adv}")
-                        continue
-                    if _route_usable_for_controller(
-                        rt_rec,
-                        controller_sites=controller_sites,
-                        controller_ext_gws=controller_ext_gws,
-                    ):
-                        if a_net not in active_adv_nets:
-                            active_adv_nets.append(a_net)
-            if not fresh_members and stale_members:
-                issues.append(
-                    f"internal-gateway-route-advertisement-stale:{gp_name}:{','.join(sorted(stale_members))}"
-                )
+        ref_now = (
+            _parse_rfc3339_utc(unbounded.get("gatewayPoolNodesObservedAt"))
+            or _parse_rfc3339_utc(unbounded.get("observedAt"))
+            or datetime.now(timezone.utc)
+        )
+        adv_observed, active_adv_nets, int_pool_issues = _evaluate_pool_member_advertisements(
+            gp_name,
+            gp,
+            serving_ready,
+            ref_now,
+            controller_sites=controller_sites,
+            controller_ext_gws=controller_ext_gws,
+            stale_reason_prefix="internal-gateway-route-advertisement-stale",
+        )
+        issues.extend(int_pool_issues)
+
+        # Also evaluate peered controller-facing External GatewayPool advertisements for routes learned from gp_name
+        ctrl_ext_observed = False
+        ctrl_ext_active_nets = []
+        for ext_gp_nm in sorted(ext_peers & controller_ext_gws):
+            ext_gp_obj = external_gws.get(ext_gp_nm)
+            if not isinstance(ext_gp_obj, dict):
+                continue
+            ext_srv_ready = gp_serving_ready_names.get(ext_gp_nm, [])
+            ext_obs, ext_nets, ext_issues = _evaluate_pool_member_advertisements(
+                ext_gp_nm,
+                ext_gp_obj,
+                ext_srv_ready,
+                ref_now,
+                controller_sites=controller_sites,
+                controller_ext_gws=controller_ext_gws,
+                required_hop_pool=gp_name,
+                stale_reason_prefix="controller-external-gateway-route-advertisement-stale",
+            )
+            issues.extend(ext_issues)
+            if ext_obs:
+                ctrl_ext_observed = True
+                for en in ext_nets:
+                    if en not in ctrl_ext_active_nets:
+                        ctrl_ext_active_nets.append(en)
 
         for s_name in assigned_sites:
             s_obj = sites_by_name.get(s_name)
@@ -4916,10 +4977,19 @@ def check_unbounded_nfs_routing_and_storage(
                     issues.append(f"external-nfs-routed-cidr-missing-site-local-cidr:{s_name}:{r_net}")
                 if adv_observed and not any(r_net.subnet_of(a_net) or a_net.subnet_of(r_net) for a_net in active_adv_nets):
                     issues.append(f"internal-gateway-routed-cidr-not-advertised:{gp_name}:{r_net}")
+                if ctrl_ext_observed and not any(
+                    r_net.subnet_of(a_net) or a_net.subnet_of(r_net) for a_net in ctrl_ext_active_nets
+                ):
+                    issues.append(f"controller-external-gateway-routed-cidr-not-advertised:{gp_name}:{r_net}")
                 if covered and peered_to_ctrl and gp_ready_ok and s_masq_ok:
-                    site_configured_routes.setdefault(s_name, []).append(
-                        (r_net, combined_nm, adv_observed, list(active_adv_nets))
-                    )
+                    site_configured_routes.setdefault(s_name, []).append((
+                        r_net,
+                        combined_nm,
+                        adv_observed,
+                        list(active_adv_nets),
+                        ctrl_ext_observed,
+                        list(ctrl_ext_active_nets),
+                    ))
 
     # Require a verified 'delete' controller default onDelete policy
     ctrl_default = str(csi.get("nfsControllerDefaultOnDelete", "")).strip().lower()
@@ -5040,7 +5110,9 @@ def check_unbounded_nfs_routing_and_storage(
     seen_exports = {}  # (srv_ip_str, norm_share) -> sc_name
     validated_sc_count = 0
     external_exports_checked = 0
-    external_exports_adv_verified = 0
+    external_exports_int_adv_verified = 0
+    external_exports_ctrl_adv_verified = 0
+    external_exports_full_adv_verified = 0
     for p_name, sc_names in sorted(pool_to_expected_scs.items()):
         if not sc_names:
             issues.append(f"missing-home-storageclass-for-pool:{p_name}")
@@ -5155,39 +5227,68 @@ def check_unbounded_nfs_routing_and_storage(
                             issues.append(
                                 f"storageclass-nfs-server-exempted-by-nonMasqueradeCIDRs:{sc_name}:{srv_ip}"
                             )
-                        any_adv_obs = any(rt[2] for rt in matching_routes)
-                        srv_adv_ok = any(srv_ip in a_net for rt in matching_routes if rt[2] for a_net in rt[3])
-                        if any_adv_obs and not srv_adv_ok:
+                        any_int_obs = any(rt[2] for rt in matching_routes)
+                        srv_int_ok = any(srv_ip in a_net for rt in matching_routes if rt[2] for a_net in rt[3])
+                        if any_int_obs and not srv_int_ok:
                             issues.append(
                                 f"storageclass-external-nfs-server-not-advertised-by-serving-gateway:{sc_name}:{srv_ip}"
                             )
-                        elif srv_adv_ok:
-                            external_exports_adv_verified += 1
+                        any_ctrl_obs = any(rt[4] for rt in matching_routes)
+                        srv_ctrl_ok = any(srv_ip in a_net for rt in matching_routes if rt[4] for a_net in rt[5])
+                        if any_ctrl_obs and not srv_ctrl_ok:
+                            issues.append(
+                                f"storageclass-external-nfs-server-not-advertised-by-controller-external-gateway:{sc_name}:{srv_ip}"
+                            )
+                        if srv_int_ok:
+                            external_exports_int_adv_verified += 1
+                        if srv_ctrl_ok:
+                            external_exports_ctrl_adv_verified += 1
+                        if srv_int_ok and srv_ctrl_ok:
+                            external_exports_full_adv_verified += 1
 
     all_configured_routed = sorted({str(rt[0]) for r_list in site_configured_routes.values() for rt in r_list})
-    all_advertised_routed = sorted({
+    all_int_advertised = sorted({
         str(a_net)
         for r_list in site_configured_routes.values()
         for rt in r_list
         if rt[2]
         for a_net in rt[3]
     })
+    all_ctrl_advertised = sorted({
+        str(a_net)
+        for r_list in site_configured_routes.values()
+        for rt in r_list
+        if rt[4]
+        for a_net in rt[5]
+    })
+    int_adv_verified = (
+        external_exports_checked > 0 and external_exports_int_adv_verified == external_exports_checked
+    )
+    ctrl_adv_verified = (
+        external_exports_checked > 0 and external_exports_ctrl_adv_verified == external_exports_checked
+    )
     route_adv_verified = (
-        external_exports_checked > 0 and external_exports_adv_verified == external_exports_checked
+        external_exports_checked > 0 and external_exports_full_adv_verified == external_exports_checked
     )
     if issues:
         return _check_entry("unbounded-nfs-storage", "failed", ";".join(issues))
+    if route_adv_verified:
+        passed_reason = "unbounded-nfs-routing-advertised-and-storageclasses-configured"
+    elif int_adv_verified:
+        passed_reason = "unbounded-nfs-internal-gateway-advertisement-verified-controller-route-unobserved"
+    else:
+        passed_reason = "unbounded-nfs-routing-and-storageclasses-configured"
     return _check_entry(
         "unbounded-nfs-storage",
         "passed",
-        (
-            "unbounded-nfs-routing-advertised-and-storageclasses-configured"
-            if route_adv_verified
-            else "unbounded-nfs-routing-and-storageclasses-configured"
-        ),
+        passed_reason,
         {
             "configuredRoutedCIDRs": all_configured_routed,
-            "advertisedRoutedCIDRs": all_advertised_routed,
+            "advertisedRoutedCIDRs": sorted(set(all_int_advertised) & set(all_ctrl_advertised)) if route_adv_verified else [],
+            "internalGatewayAdvertisedRoutedCIDRs": all_int_advertised,
+            "controllerGatewayAdvertisedRoutedCIDRs": all_ctrl_advertised,
+            "internalGatewayAdvertisementVerified": int_adv_verified,
+            "controllerExternalGatewayAdvertisementVerified": ctrl_adv_verified,
             "routeAdvertisementVerified": route_adv_verified,
             "nfsStorageClassCount": validated_sc_count,
         },
@@ -11314,18 +11415,19 @@ def evaluate_verify_governance(
                     )
                     or {}
                 )
-                live_gpn_doc = (
-                    runner.kubectl_get_absent_ok(
-                        target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]
-                    )
-                    or {}
-                )
                 live_rcs_doc = (
                     runner.kubectl_get_absent_ok(target, ["get", "runtimeclasses", "-o", "json"]) or {}
                 )
                 live_all_scs_doc = (
                     runner.kubectl_get_absent_ok(target, ["get", "storageclasses", "-o", "json"]) or {}
                 )
+                live_gpn_doc = (
+                    runner.kubectl_get_absent_ok(
+                        target, ["get", "gatewaypoolnodes.net.unbounded-cloud.io", "-o", "json"]
+                    )
+                    or {}
+                )
+                live_gpn_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 live_runtime_classes = []
                 seen_rc_names = set()
                 for rc_it in live_rcs_doc.get("items", []):
@@ -11542,7 +11644,8 @@ def evaluate_verify_governance(
                     live_sp_records = _extract_site_peering_records(live_site_peerings_doc)
                     live_unb_summary = {
                         "installed": True,
-                        "observedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "observedAt": live_gpn_observed_at,
+                        "gatewayPoolNodesObservedAt": live_gpn_observed_at,
                         "sites": live_sites_summary,
                         "gatewayPools": live_gws_summary,
                         "siteGatewayPoolAssignments": [
@@ -14439,6 +14542,12 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
             "unboundedNfsRoutingReason": nfs_routing_check["reason"],
             "configuredRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("configuredRoutedCIDRs", [])),
             "advertisedRoutedCIDRs": list((nfs_routing_check.get("details") or {}).get("advertisedRoutedCIDRs", [])),
+            "internalGatewayAdvertisementVerified": bool(
+                (nfs_routing_check.get("details") or {}).get("internalGatewayAdvertisementVerified", False)
+            ),
+            "controllerExternalGatewayAdvertisementVerified": bool(
+                (nfs_routing_check.get("details") or {}).get("controllerExternalGatewayAdvertisementVerified", False)
+            ),
             "routeAdvertisementVerified": bool((nfs_routing_check.get("details") or {}).get("routeAdvertisementVerified", False)),
         },
         "nodeMembership": {

@@ -3299,14 +3299,34 @@ def _make_healthy_live_runner(
                         else ["10.82.1.6/32"]
                     )
                     flex_gw_path = [[{"type": "Site", "name": "flex-site-a"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}]]
+                    extgw_learned_path = [[
+                        {"type": "Site", "name": "flex-site-a"},
+                        {"type": "GatewayPool", "name": "flex-gw-site-a"},
+                        {"type": "GatewayPool", "name": "extgw1"},
+                    ]]
+                    extgw_local_path = [[{"type": "Site", "name": "cluster"}, {"type": "GatewayPool", "name": "extgw1"}]]
+                    extgw_status = {
+                        "forwardingMTU": 1420,
+                        "lastUpdated": now_rfc3339,
+                        "routes": {
+                            "10.81.0.0/16": {"type": "NodeCidr", "paths": copy.deepcopy(extgw_local_path)},
+                            "10.83.0.0/17": {"type": "PodCidr", "paths": copy.deepcopy(extgw_local_path)},
+                            **{
+                                c: {"type": "RoutedCidr", "paths": copy.deepcopy(extgw_learned_path)}
+                                for c in eff_flex_routed
+                            },
+                        },
+                    }
                     default_gpn_items = [
                         {
                             "metadata": {"name": "extgw1-aks-extgw1-0"},
                             "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0", "site": "cluster"},
+                            "status": copy.deepcopy(extgw_status),
                         },
                         {
                             "metadata": {"name": "extgw1-aks-extgw1-1"},
                             "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1", "site": "cluster"},
+                            "status": copy.deepcopy(extgw_status),
                         },
                         {
                             "metadata": {"name": "flex-gw-site-a-flex-gw-a-01"},
@@ -11958,8 +11978,130 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
         status_good_adv = flex.evaluate_status(valid_target(), snap_good_adv)
         self.assertEqual(probe_good_adv["status"], "passed")
         self.assertEqual(status_good_adv["status"], "healthy")
+        self.assertTrue(status_good_adv["csiCoverage"]["internalGatewayAdvertisementVerified"])
+        self.assertTrue(status_good_adv["csiCoverage"]["controllerExternalGatewayAdvertisementVerified"])
         self.assertTrue(status_good_adv["csiCoverage"]["routeAdvertisementVerified"])
         self.assertEqual(status_good_adv["csiCoverage"]["advertisedRoutedCIDRs"], ["10.82.1.6/32"])
+
+        # Internal gateway advertising 10.82.1.6/32 while extgw1 companions omit status reports ONLY
+        # internalGatewayAdvertisementVerified=True (never routeAdvertisementVerified=True):
+        runner_int_only, _, _ = _make_healthy_live_runner(
+            gateway_pool_nodes_items=[
+                {"metadata": {"name": "extgw1-0"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"}},
+                {"metadata": {"name": "extgw1-1"}, "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"}},
+                {
+                    "metadata": {"name": "flex-gw-a-01"},
+                    "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                    "status": {
+                        "lastUpdated": fresh_ts,
+                        "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": good_paths}},
+                    },
+                },
+            ]
+        )
+        snap_int_only = flex.collect_live_snapshot(
+            valid_target(), runner_int_only, measurements=_synthetic_live_measurements()
+        )
+        st_int_only = flex.evaluate_status(valid_target(), snap_int_only)
+        self.assertEqual(st_int_only["status"], "healthy")
+        self.assertTrue(st_int_only["csiCoverage"]["internalGatewayAdvertisementVerified"])
+        self.assertFalse(st_int_only["csiCoverage"]["controllerExternalGatewayAdvertisementVerified"])
+        self.assertFalse(st_int_only["csiCoverage"]["routeAdvertisementVerified"])
+        self.assertEqual(
+            st_int_only["csiCoverage"]["unboundedNfsRoutingReason"],
+            "unbounded-nfs-internal-gateway-advertisement-verified-controller-route-unobserved",
+        )
+
+        # Internal gateway advertising 10.82.1.6/32 while extgw1 has NOT learned it yet fails closed everywhere:
+        runner_ext_unlearned, _, _ = _make_healthy_live_runner(
+            gateway_pool_nodes_items=[
+                {
+                    "metadata": {"name": "extgw1-0"},
+                    "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"},
+                    "status": {"lastUpdated": fresh_ts, "routes": {}},
+                },
+                {
+                    "metadata": {"name": "extgw1-1"},
+                    "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"},
+                    "status": {"lastUpdated": fresh_ts, "routes": {}},
+                },
+                {
+                    "metadata": {"name": "flex-gw-a-01"},
+                    "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                    "status": {
+                        "lastUpdated": fresh_ts,
+                        "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": good_paths}},
+                    },
+                },
+            ]
+        )
+        snap_ext_unlearned = flex.collect_live_snapshot(
+            valid_target(), runner_ext_unlearned, measurements=_synthetic_live_measurements()
+        )
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_ext_unlearned)["status"], "failed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_ext_unlearned)["status"], "drifted")
+        gov_ext_unlearned = flex.evaluate_verify_governance(
+            valid_target(),
+            runtime_class="flex-site-a",
+            runtime_handler="runc",
+            storage_class="flex-nfs-site-a",
+            probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False,
+            runner=runner_ext_unlearned,
+            poll_interval=0.0,
+        )
+        self.assertEqual(gov_ext_unlearned["status"], "failed")
+        self.assertEqual(runner_ext_unlearned._test_allocations, [])
+
+        # Arrival timestamp: even if reads AFTER gatewaypoolnodes take > 40s (65s), gatewayPoolNodesObservedAt
+        # preserves the arrival timestamp (5s after lastUpdated, vs 70s at function exit) so fresh heartbeats never look stale.
+        t0 = datetime(2026, 12, 16, 23, 0, 0, tzinfo=timezone.utc)
+        hb_ts = "2026-12-16T22:59:55Z"
+        ext_learned = [[{"type": "Site", "name": "flex-site-a"}, {"type": "GatewayPool", "name": "flex-gw-site-a"}, {"type": "GatewayPool", "name": "extgw1"}]]
+        runner_slow, _, _ = _make_healthy_live_runner(
+            gateway_pool_nodes_items=[
+                {
+                    "metadata": {"name": "extgw1-0"},
+                    "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-0"},
+                    "status": {"lastUpdated": hb_ts, "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": ext_learned}}},
+                },
+                {
+                    "metadata": {"name": "extgw1-1"},
+                    "spec": {"gatewayPool": "extgw1", "nodeName": "aks-extgw1-1"},
+                    "status": {"lastUpdated": hb_ts, "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": ext_learned}}},
+                },
+                {
+                    "metadata": {"name": "flex-gw-a-01"},
+                    "spec": {"gatewayPool": "flex-gw-site-a", "nodeName": "flex-gw-a-01"},
+                    "status": {"lastUpdated": hb_ts, "routes": {"10.82.1.6/32": {"type": "RoutedCidr", "paths": good_paths}}},
+                },
+            ]
+        )
+        clock_state = {"now": t0}
+        orig_kubectl_absent = runner_slow.kubectl_get_absent_ok
+
+        def _slow_trailing_kubectl(tgt, args, **kw):
+            res = orig_kubectl_absent(tgt, args, **kw)
+            if args[:2] == ["get", "configmaps"] and "-n" in args and "cetirun" in args:
+                clock_state["now"] = t0 + timedelta(seconds=65)
+            return res
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock_state["now"] if tz is None else clock_state["now"].astimezone(tz)
+
+        with patch.object(runner_slow, "kubectl_get_absent_ok", side_effect=_slow_trailing_kubectl), patch.object(
+            flex, "datetime", _FakeDatetime
+        ):
+            snap_slow_tail = flex.collect_live_snapshot(
+                valid_target(), runner_slow, measurements=_synthetic_live_measurements()
+            )
+            self.assertEqual(snap_slow_tail["unbounded"]["gatewayPoolNodesObservedAt"], "2026-12-16T23:00:00Z")
+            self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_slow_tail)["status"], "passed")
+            st_slow = flex.evaluate_status(valid_target(), snap_slow_tail)
+            self.assertEqual(st_slow["status"], "healthy")
+            self.assertTrue(st_slow["csiCoverage"]["routeAdvertisementVerified"])
 
         # 3. Non-octal mountPermissions (e.g. "rwxrwx---", "0o755", "0999") and unknown driver parameters fail closed,
         #    while valid octal mountPermissions ("0770") passes.
