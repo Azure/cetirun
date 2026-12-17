@@ -1502,6 +1502,253 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     )
                     _assert_delete_on_disk(self, wal_noshm)
 
+    def test_failed_shm_unlink_retains_wal_empty_journal_pair_and_presync_interrupted_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            # Seed crashed multi-frame WAL + populated frame-map -shm (zeroed WalIndexHdr).
+            src = root / "src-wal-retain.db"
+            c_src = sqlite3.connect(str(src), isolation_level=None)
+            try:
+                c_src.execute("PRAGMA journal_mode=WAL")
+                c_src.execute("PRAGMA wal_autocheckpoint=0")
+                c_src.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+                for i in range(10):
+                    c_src.execute("INSERT INTO items VALUES (?, ?)", (i, f"keep-{i}-" + ("w" * 1500)))
+                db_bytes = src.read_bytes()
+                wal_bytes = src.with_name(src.name + "-wal").read_bytes()
+                shm_bytes = src.with_name(src.name + "-shm").read_bytes()
+            finally:
+                c_src.close()
+            fmap_shm = (b"\x00" * 96) + shm_bytes[96:]
+
+            with mock.patch.dict(os.environ, env):
+                # 1. If -shm unlink fails (read-only directory permissions), BOTH startup and on-demand
+                #    conversion must NOT open/close a writable SQLite WAL connection that would checkpoint
+                #    and remove -wal; -wal frames remain intact so retry after fix recovers cleanly.
+                if os.geteuid() != 0:
+                    for path_name, convert_fn in (
+                        ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(p.parent, p)),
+                        ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                    ):
+                        with self.subTest(case=f"failed-shm-unlink-retains-wal-{path_name}"):
+                            sub = ws / f"ro-unlink-{path_name}"
+                            sub.mkdir()
+                            db = sub / "store.db"
+                            wal = sub / "store.db-wal"
+                            shm = sub / "store.db-shm"
+                            db.write_bytes(db_bytes)
+                            wal.write_bytes(wal_bytes)
+                            shm.write_bytes(fmap_shm)
+                            sub.chmod(0o555)
+                            try:
+                                with self.assertRaises(self.helper.RetainedWALError):
+                                    convert_fn(db)
+                                # Crucial invariant: -wal was NOT checkpointed/deleted when unlink failed!
+                                self.assertTrue(wal.exists())
+                                self.assertEqual(wal.read_bytes(), wal_bytes)
+                                self.assertTrue(shm.exists())
+                                self.assertEqual(shm.read_bytes(), fmap_shm)
+                            finally:
+                                sub.chmod(0o755)
+                            # Retry once directory is writable recovers all 10 rows to DELETE cleanly.
+                            convert_fn(db)
+                            _assert_delete_on_disk(self, db)
+                            chk = sqlite3.connect(str(db))
+                            try:
+                                self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 10)
+                            finally:
+                                chk.close()
+
+                # Also test root-independent failed -shm unlink via a live WAL reader in another process:
+                # -wal frames must remain untouched while blocked, then recover once the reader exits.
+                for path_name, convert_fn in (
+                    ("quiescent", lambda p: self.helper.convert_wal_database_to_delete(p.parent, p)),
+                    ("live", lambda p: self.assertTrue(self.helper.ensure_store_delete_for_nfs(p))),
+                ):
+                    with self.subTest(case=f"blocked-shm-unlink-retains-wal-{path_name}"):
+                        db = ws / f"reader-block-{path_name}.db"
+                        wal = db.with_name(db.name + "-wal")
+                        shm = db.with_name(db.name + "-shm")
+                        db.write_bytes(db_bytes)
+                        wal.write_bytes(wal_bytes)
+                        shm.write_bytes(fmap_shm)
+                        # Hold a shared fcntl lock on -shm from another process (simulating an active reader
+                        # blocking -shm unlink without opening SQLite on the interrupted header).
+                        holder = subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDONLY); "
+                                "fcntl.lockf(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()",
+                                os.fspath(shm),
+                            ],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            text=True,
+                        )
+                        try:
+                            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                            with self.assertRaisesRegex(self.helper.RetainedWALError, "in use by an active reader"):
+                                convert_fn(db)
+                            # -wal frames and -shm stay completely untouched when unlink fails.
+                            self.assertTrue(wal.exists())
+                            self.assertEqual(wal.read_bytes(), wal_bytes)
+                            self.assertTrue(shm.exists())
+                            self.assertEqual(shm.read_bytes(), fmap_shm)
+                        finally:
+                            holder.stdin.close()
+                            holder.wait(timeout=10)
+                        convert_fn(db)
+                        _assert_delete_on_disk(self, db)
+                        chk = sqlite3.connect(str(db))
+                        try:
+                            self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 10)
+                        finally:
+                            chk.close()
+
+                # 2. Empty 0-byte primary + empty 0-byte -journal pair is accepted on check_only,
+                #    startup reconcile, staged profile import, and live on-demand open, while
+                #    non-empty invalid companions and empty -wal/-shm still fail closed.
+                with self.subTest(case="empty-primary-with-empty-journal-pair"):
+                    for label in ("check-only", "startup", "live"):
+                        edb = ws / f"empty-pair-{label}.db"
+                        ej = edb.with_name(edb.name + "-journal")
+                        edb.write_bytes(b"")
+                        ej.write_bytes(b"")
+                        if label == "check-only":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [edb], check_only=True), [])
+                        elif label == "startup":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [edb], check_only=False), [])
+                        else:
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(edb))
+                        # Subsequent normal SQLite write works cleanly in DELETE mode.
+                        wc = sqlite3.connect(str(edb), isolation_level=None)
+                        try:
+                            wc.execute("PRAGMA journal_mode=DELETE")
+                            wc.execute("CREATE TABLE t (x INT)")
+                            wc.execute("INSERT INTO t VALUES (42)")
+                        finally:
+                            wc.close()
+                        _assert_delete_on_disk(self, edb)
+
+                    staged = root / "staged-empty-pair"
+                    staged.mkdir()
+                    (staged / "state.db").write_bytes(b"")
+                    (staged / "state.db-journal").write_bytes(b"")
+                    self.assertEqual(self.helper.prepare_imported_profile_for_nfs(staged), [])
+
+                    # Non-empty invalid companion or empty -wal/-shm beside 0-byte primary still fails closed.
+                    for bad_label, suffix, payload in (
+                        ("1b-journal", "-journal", b"x"),
+                        ("16z-journal", "-journal", b"\x00" * 16),
+                        ("28z-journal", "-journal", (b"\x00" * 28) + b"notes"),
+                        ("empty-wal", "-wal", b""),
+                        ("empty-shm", "-shm", b""),
+                    ):
+                        bad_e = ws / f"bad-empty-{bad_label}.db"
+                        bad_c = bad_e.with_name(bad_e.name + suffix)
+                        bad_e.write_bytes(b"")
+                        bad_c.write_bytes(payload)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.reconcile_databases(ws, [bad_e], check_only=False)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bad_c.read_bytes(), payload)
+
+                # 3. Populated DELETE-mode DB with interrupted pre-sync zero-magic -journal
+                #    recovers on check_only, startup reconcile, and live open while preserving
+                #    committed rows and rejecting forged/unrelated files untouched.
+                with self.subTest(case="populated-delete-presync-interrupted-journal"):
+                    pop_seed = root / "pop-presync-seed.db"
+                    cp = sqlite3.connect(str(pop_seed), isolation_level=None)
+                    try:
+                        cp.execute("PRAGMA journal_mode=DELETE")
+                        cp.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                        for i in range(4):
+                            cp.execute("INSERT INTO t VALUES (?, ?)", (i, f"committed-{i}-" + ("p" * 900)))
+                    finally:
+                        cp.close()
+                    pop_db_bytes = pop_seed.read_bytes()
+
+                    # Capture genuine active pre-sync zero-magic journal from SQLite.
+                    cp2 = sqlite3.connect(str(pop_seed), isolation_level=None)
+                    try:
+                        cp2.execute("BEGIN EXCLUSIVE")
+                        cp2.execute("UPDATE t SET body = 'uncommitted' WHERE id = 1")
+                        full_presync = pop_seed.with_name(pop_seed.name + "-journal").read_bytes()
+                        cp2.execute("ROLLBACK")
+                    finally:
+                        cp2.close()
+                    self.assertEqual(full_presync[:8], b"\x00" * 8)
+                    sector_size = struct.unpack_from(">I", full_presync, 20)[0]
+                    page_size = struct.unpack_from(">I", full_presync, 24)[0]
+
+                    valid_truncations = (
+                        ("mid-pgno-2b", full_presync[: sector_size + 2]),
+                        ("pgno-only-4b", full_presync[: sector_size + 4]),
+                        ("pgno-plus-partial-page", full_presync[: sector_size + 4 + 128]),
+                        ("full-page-plus-partial-cksum", full_presync[: sector_size + 4 + page_size + 2]),
+                    )
+                    for label, trunc_j in valid_truncations:
+                        for mode in ("check-only", "startup", "live"):
+                            tdb = ws / f"presync-{label}-{mode}.db"
+                            tj = tdb.with_name(tdb.name + "-journal")
+                            tdb.write_bytes(pop_db_bytes)
+                            tj.write_bytes(trunc_j)
+                            if mode == "check-only":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [tdb], check_only=True), [])
+                            elif mode == "startup":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [tdb], check_only=False), [])
+                            else:
+                                self.assertFalse(self.helper.ensure_store_delete_for_nfs(tdb))
+                            # Committed rows survive and a subsequent write cleans up the pre-sync journal.
+                            vc = sqlite3.connect(str(tdb), isolation_level=None)
+                            try:
+                                self.assertEqual(vc.execute("SELECT COUNT(*) FROM t").fetchone()[0], 4)
+                                vc.execute("INSERT INTO t VALUES (99, 'post-recovery')")
+                                self.assertEqual(vc.execute("SELECT COUNT(*) FROM t").fetchone()[0], 5)
+                            finally:
+                                vc.close()
+                            _assert_delete_on_disk(self, tdb)
+
+                    # Negative/forged pre-sync cases must fail closed untouched with preservation advice.
+                    bad_page_bytes = bytearray(full_presync[: sector_size + 4 + 64])
+                    bad_page_bytes[sector_size + 4] ^= 0xFF
+                    bad_pgno = bytearray(full_presync[: sector_size + 4])
+                    struct.pack_into(">I", bad_pgno, sector_size, 9999)
+                    bad_init_size = bytearray(full_presync[: sector_size + 4])
+                    struct.pack_into(">I", bad_init_size, 16, 999)
+                    bad_cksum = bytearray(full_presync[: sector_size + 4 + page_size + 2])
+                    bad_cksum[-1] ^= 0xFF
+                    bad_npage = bytearray(full_presync[: sector_size + 4])
+                    struct.pack_into(">I", bad_npage, 8, 1)
+
+                    for bad_label, bad_j in (
+                        ("mismatched-page-bytes", bytes(bad_page_bytes)),
+                        ("out-of-range-pgno", bytes(bad_pgno)),
+                        ("mismatched-init-db-size", bytes(bad_init_size)),
+                        ("mismatched-partial-cksum", bytes(bad_cksum)),
+                        ("nonzero-npage-presync", bytes(bad_npage)),
+                    ):
+                        bdb = ws / f"bad-presync-{bad_label}.db"
+                        bj = bdb.with_name(bdb.name + "-journal")
+                        bdb.write_bytes(pop_db_bytes)
+                        bj.write_bytes(bad_j)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.ensure_store_delete_for_nfs(bdb)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bj.read_bytes(), bad_j)
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3914,6 +4161,108 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         finally:
                             k2.close()
                         _assert_delete_on_disk(self, cached_board)
+
+                        # 6. repair_db() validates companions under _cross_process_init_lock BEFORE
+                        #    _probe_for_corruption opens SQLite writable or takes any backup.
+                        rep_board = kdir / "repair-guard.db"
+                        kr = kanban_connect_mod.connect(db_path=rep_board)
+                        try:
+                            kr.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('r1', 'keep', 'todo', 1700000101)"
+                            )
+                            kr.commit()
+                        finally:
+                            kr.close()
+                        # Unrelated workspace file AND sibling SQLite DB at <board>-journal must survive untouched.
+                        for label, payload in (
+                            ("unrelated-text", b"do-not-delete-my-workspace-file"),
+                            ("zero-prefixed-28", (b"\x00" * 28) + b"unrelated-binary-data"),
+                        ):
+                            rep_j = rep_board.with_name(rep_board.name + "-journal")
+                            rep_j.write_bytes(payload)
+                            try:
+                                with self.assertRaises(ValueError) as ctx:
+                                    kanban_connect_mod.repair_db(db_path=rep_board)
+                                msg = str(ctx.exception)
+                                self.assertIn("preserve", msg)
+                                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                                self.assertTrue(rep_j.exists(), f"repair_db removed {label} at -journal")
+                                self.assertEqual(rep_j.read_bytes(), payload)
+                                self.assertEqual(list(kdir.glob("repair-guard.db*.corrupt*")), [])
+                            finally:
+                                rep_j.unlink(missing_ok=True)
+
+                        # Sibling SQLite DB at <board>-journal on a local non-NFS board is also preserved by repair_db().
+                        local_dir = root / "local-repair-board"
+                        local_dir.mkdir()
+                        local_board = local_dir / "board.db"
+                        with mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["ext4_mountinfo"]):
+                            lk = kanban_connect_mod.connect(db_path=local_board)
+                            try:
+                                lk.execute("PRAGMA journal_mode=DELETE")
+                            finally:
+                                lk.close()
+                            local_j = local_board.with_name(local_board.name + "-journal")
+                            local_j.write_bytes(b"local-unrelated-file")
+                            with self.assertRaises(ValueError) as ctx:
+                                kanban_connect_mod.repair_db(db_path=local_board)
+                            self.assertIn("preserve", str(ctx.exception))
+                            self.assertEqual(local_j.read_bytes(), b"local-unrelated-file")
+                            local_j.unlink()
+                            self.assertEqual(kanban_connect_mod.repair_db(db_path=local_board).status, "ok")
+
+                        # Healthy board & retained WAL board on NFS HOME repair cleanly once no unrelated companions exist.
+                        self.assertEqual(kanban_connect_mod.repair_db(db_path=rep_board).status, "ok")
+                        wal_rep = kdir / "repair-wal.db"
+                        _seed_wal_db(wal_rep, "repair-wal-row")
+                        self.assertEqual(kanban_connect_mod.repair_db(db_path=wal_rep).status, "ok")
+                        _assert_delete_on_disk(self, wal_rep)
+
+                        # 7. Native connect() handles both empty 0-byte DB + empty 0-byte -journal AND
+                        #    populated DELETE DB + interrupted pre-sync zero-magic (512+4 B) -journal.
+                        empty_zero_board = kdir / "empty-zero-pair.db"
+                        empty_zero_board.write_bytes(b"")
+                        empty_zero_board.with_name(empty_zero_board.name + "-journal").write_bytes(b"")
+                        kez = kanban_connect_mod.connect(db_path=empty_zero_board)
+                        try:
+                            self.assertEqual(kez.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                        finally:
+                            kez.close()
+                        _assert_delete_on_disk(self, empty_zero_board)
+
+                        presync_board = kdir / "presync-interrupted.db"
+                        kp = kanban_connect_mod.connect(db_path=presync_board)
+                        try:
+                            kp.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('p1', 'committed', 'todo', 1700000102)"
+                            )
+                            kp.commit()
+                        finally:
+                            kp.close()
+                        kanban_connect_mod._INITIALIZED_PATHS.discard(str(presync_board.resolve()))
+                        raw_kp = sqlite3.connect(str(presync_board), isolation_level=None)
+                        try:
+                            raw_kp.execute("BEGIN EXCLUSIVE")
+                            raw_kp.execute("UPDATE tasks SET title = 'uncommitted' WHERE id = 'p1'")
+                            pj = presync_board.with_name(presync_board.name + "-journal").read_bytes()
+                            raw_kp.execute("ROLLBACK")
+                        finally:
+                            raw_kp.close()
+                        sec = struct.unpack_from(">I", pj, 20)[0]
+                        presync_board.with_name(presync_board.name + "-journal").write_bytes(pj[: sec + 4])
+                        kp2 = kanban_connect_mod.connect(db_path=presync_board)
+                        try:
+                            self.assertEqual(
+                                [(r[0], r[1]) for r in kp2.execute("SELECT id, title FROM tasks").fetchall()],
+                                [("p1", "committed")],
+                            )
+                            kp2.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('p2', 'after', 'todo', 1700000103)"
+                            )
+                            kp2.commit()
+                        finally:
+                            kp2.close()
+                        _assert_delete_on_disk(self, presync_board)
 
 
 if __name__ == "__main__":

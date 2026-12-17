@@ -78,6 +78,14 @@ KANBAN_CONNECT_REPLACEMENTS = (
         "        resolved = path.resolve()\n",
     ),
     (
+        "    with _cross_process_init_lock(resolved):\n"
+        "        messages, reason = _probe_for_corruption(resolved)\n",
+        "    with _cross_process_init_lock(resolved):\n"
+        "        from cetirun_compat.nfs_sqlite import prepare_store_for_repair\n"
+        "        prepare_store_for_repair(resolved)\n"
+        "        messages, reason = _probe_for_corruption(resolved)\n",
+    ),
+    (
         "    _refuse_dead_board_resurrection(path, board)\n"
         "    path.parent.mkdir(parents=True, exist_ok=True)\n"
         "\n"
