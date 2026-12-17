@@ -46,6 +46,8 @@ type Handler struct {
 	pools             map[string]sandbox.PoolRegistration
 	platformSource    sandboxplatform.Source
 	platformSnapshot  *sandboxplatform.Snapshot
+	sandboxTarget     *sandboxplatform.SandboxTarget
+	sandboxTargetSpec *api.SandboxSpec
 	nativeGrantChecks []nativePolicyGrantCheck
 	coordination      *sandboxcoordination.Store
 	requestTimeout    time.Duration
@@ -178,13 +180,9 @@ func (h *Handler) validate(ctx context.Context, request admission.Request) admis
 		if len(errs) != 0 {
 			return admission.Denied(errs.ToAggregate().Error())
 		}
-		if normalized.Pool != "" {
-			registry, err := h.platformRegistry(ctx)
-			if err != nil {
-				return dependencyError(ctx, err)
-			}
-			if errs := sandbox.ValidateSandboxPool(normalized, registry); len(errs) != 0 {
-				return admission.Denied(errs.ToAggregate().Error())
+		if !terminatingFinalizerRemovalOnly(request, candidate, old) {
+			if response := h.validateSandboxTarget(ctx, normalized); !response.Allowed {
+				return response
 			}
 		}
 		if response := h.checkReferencingTeams(ctx, candidate); !response.Allowed {
@@ -748,6 +746,31 @@ func garbageCollectorFinalizerUpdate(request admission.Request, object, old clie
 		removed = true
 	}
 	return removed && slices.Equal(object.GetFinalizers(), expectedFinalizers)
+}
+
+func terminatingFinalizerRemovalOnly(request admission.Request, object, old client.Object) bool {
+	if request.Operation != admissionv1.Update || old == nil || old.GetDeletionTimestamp().IsZero() || !rawMetadataOnly(request) {
+		return false
+	}
+	a := object.DeepCopyObject().(client.Object)
+	b := old.DeepCopyObject().(client.Object)
+	a.SetFinalizers(nil)
+	b.SetFinalizers(nil)
+	a.SetManagedFields(nil)
+	b.SetManagedFields(nil)
+	if !equality.Semantic.DeepEqual(a, b) {
+		return false
+	}
+	oldFinalizers, newFinalizers := old.GetFinalizers(), object.GetFinalizers()
+	if len(newFinalizers) >= len(oldFinalizers) {
+		return false
+	}
+	for i, finalizer := range newFinalizers {
+		if !slices.Contains(oldFinalizers, finalizer) || slices.Contains(newFinalizers[:i], finalizer) {
+			return false
+		}
+	}
+	return true
 }
 
 func controllerFinalizerUpdate(agent, old *api.Agent) bool {

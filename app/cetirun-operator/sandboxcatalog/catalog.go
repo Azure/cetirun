@@ -33,12 +33,14 @@ type Pool struct {
 }
 
 // Options contains approved HOME storage choices, runtime-declared HOME access
-// modes, and optional named pool options. Empty core collections are always
-// represented as empty collections.
+// modes, optional per-runtime default StorageClass allowlists, and optional
+// named pool options. Empty core collections are always represented as empty
+// collections.
 type Options struct {
-	StorageClasses  []StorageClass                                          `json:"storageClasses"`
-	HomeAccessModes map[api.SandboxType][]corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
-	Pools           []Pool                                                  `json:"pools,omitempty"`
+	StorageClasses            []StorageClass                                          `json:"storageClasses"`
+	HomeAccessModes           map[api.SandboxType][]corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
+	AllowedHomeStorageClasses map[api.SandboxType][]string                            `json:"allowedHomeStorageClasses,omitempty"`
+	Pools                     []Pool                                                  `json:"pools,omitempty"`
 }
 
 // Reader reads one explicit platform configuration ConfigMap.
@@ -64,6 +66,14 @@ func (r Reader) StorageOptions(ctx context.Context) (Options, error) {
 	for kind, modes := range options.HomeAccessModes {
 		result.HomeAccessModes[kind] = make([]corev1.PersistentVolumeAccessMode, len(modes))
 		copy(result.HomeAccessModes[kind], modes)
+	}
+	if len(options.AllowedHomeStorageClasses) != 0 {
+		result.AllowedHomeStorageClasses = make(map[api.SandboxType][]string, len(options.AllowedHomeStorageClasses))
+		for kind, classes := range options.AllowedHomeStorageClasses {
+			allowed := make([]string, len(classes))
+			copy(allowed, classes)
+			result.AllowedHomeStorageClasses[kind] = allowed
+		}
 	}
 	if len(options.Pools) != 0 {
 		result.Pools = make([]Pool, 0, len(options.Pools))

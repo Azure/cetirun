@@ -48,6 +48,7 @@ export interface SandboxStorageOptions {
   storageClasses: SandboxStorageClassOption[];
   defaultStorageClassName: string;
   homeAccessModes: Partial<Record<SandboxSpec["type"], SandboxHomeAccessMode[]>>;
+  allowedHomeStorageClasses?: Partial<Record<SandboxSpec["type"], string[]>>;
   pools?: SandboxPoolOption[];
 }
 export interface SandboxStorageTargetQuery {

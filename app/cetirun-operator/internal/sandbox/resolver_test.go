@@ -664,3 +664,33 @@ func TestNamedPoolResolutionCompatibilityAndSkillsEnforcement(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultRegistrationAllowedHomeStorageClasses(t *testing.T) {
+	input := resolverFixture()
+	reg := input.Registrations[cetirunv1alpha1.SandboxKata]
+	reg.AllowedHomeStorageClasses = []string{"aks-premium"}
+	input.Registrations[cetirunv1alpha1.SandboxKata] = reg
+	input.Resources.Sandboxes["standard"].Spec.Type = cetirunv1alpha1.SandboxKata
+	input.Resources.Sandboxes["standard"].Spec.Storage.Home.StorageClassName = "aks-premium"
+
+	if errs := ValidateSandboxTarget(input.Resources.Sandboxes["standard"].Spec, input.registry()); len(errs) != 0 {
+		t.Fatalf("allowed default StorageClass rejected: %v", errs)
+	}
+	if _, err := Resolve(input); err != nil {
+		t.Fatalf("Resolve failed for allowed default StorageClass: %v", err)
+	}
+
+	input.Resources.Sandboxes["standard"].Spec.Storage.Home.StorageClassName = "flex-nfs-a"
+	if errs := ValidateSandboxTarget(input.Resources.Sandboxes["standard"].Spec, input.registry()); len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), `not allowed for runtime "kata"`) {
+		t.Fatalf("expected runtime StorageClass rejection, got %v", errs)
+	}
+	if _, err := Resolve(input); err == nil || !strings.Contains(err.Error(), `not allowed for runtime "kata"`) {
+		t.Fatalf("expected Resolve rejection for disallowed default StorageClass, got %v", err)
+	}
+	report := TeamCompatibilityReportRegistry(input.Team, input.Resources, input.registry(), false)
+	if report.State != cetirunv1alpha1.CompatibilityIncompatible || !slices.ContainsFunc(report.Issues, func(issue cetirunv1alpha1.CompatibilityIssue) bool {
+		return issue.Code == "home_storage_class_unsupported"
+	}) {
+		t.Fatalf("expected home_storage_class_unsupported issue, got %+v", report)
+	}
+}

@@ -184,9 +184,14 @@ func ValidateTeamConfigurationRegistry(spec cetirunv1alpha1.TeamSpec, resources 
 				fmt.Sprintf("Sandbox %q type %q does not match registered pool %q", name, box.Type, box.Pool)))
 			continue
 		}
-		if box.Pool != "" && !slices.Contains(lookup.AllowedHomeStorageClasses, box.Storage.Home.StorageClassName) {
-			errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
-				fmt.Sprintf("Sandbox %q HOME StorageClass %q is not allowed for pool %q", name, box.Storage.Home.StorageClassName, box.Pool)))
+		if !lookup.AllowsHomeStorageClass(box.Storage.Home.StorageClassName) {
+			if box.Pool != "" {
+				errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
+					fmt.Sprintf("Sandbox %q HOME StorageClass %q is not allowed for pool %q", name, box.Storage.Home.StorageClassName, box.Pool)))
+			} else {
+				errs = append(errs, field.Invalid(field.NewPath("spec", "sandboxRefs"), name,
+					fmt.Sprintf("Sandbox %q HOME StorageClass %q is not allowed for runtime %q", name, box.Storage.Home.StorageClassName, box.Type)))
+			}
 		}
 		if !lookup.Registration.Capabilities.SkillsStorageSupported() {
 			if len(spec.Skills) > 0 {

@@ -40,10 +40,15 @@ type PoolStorageOption struct {
 
 // StorageOptions is the current approved HOME storage inventory and the HOME
 // modes declared by available Sandbox runtime registrations and named pools.
+// AllowedHomeStorageClasses carries optional per-runtime allowlists declared on
+// default registrations; omitted keys permit all approved StorageClasses, while
+// an empty slice for a present key fails closed when all configured classes are
+// currently unavailable.
 type StorageOptions struct {
-	StorageClasses  []StorageOption
-	HomeAccessModes map[api.SandboxType][]corev1.PersistentVolumeAccessMode
-	Pools           []PoolStorageOption
+	StorageClasses            []StorageOption
+	HomeAccessModes           map[api.SandboxType][]corev1.PersistentVolumeAccessMode
+	AllowedHomeStorageClasses map[api.SandboxType][]string
+	Pools                     []PoolStorageOption
 }
 
 // StorageOptions reads the selected platform configuration without discovering
@@ -83,6 +88,7 @@ func (s *KubernetesSource) StorageOptions(ctx context.Context) (StorageOptions, 
 			Name: name, Provisioner: storageClass.Provisioner, AllowVolumeExpansion: storageClass.AllowVolumeExpansion != nil && *storageClass.AllowVolumeExpansion,
 		})
 	}
+	options.AllowedHomeStorageClasses = defaultStorageOptionsFromConfiguration(document, current)
 	options.Pools = poolStorageOptionsFromConfiguration(document, current)
 	// Repeat the direct reads for each returned option so a result cannot combine
 	// a previously observed identity with a replacement made during this capture.
@@ -124,6 +130,27 @@ func storageOptionsFromConfiguration(document Configuration) StorageOptions {
 		options.HomeAccessModes[kind] = modes
 	}
 	return options
+}
+
+func defaultStorageOptionsFromConfiguration(document Configuration, current map[string]storagev1.StorageClass) map[api.SandboxType][]string {
+	var allowedByType map[api.SandboxType][]string
+	for _, kind := range []api.SandboxType{api.SandboxKata, api.SandboxGVisor, api.SandboxContainer} {
+		registration, exists := document.Registrations[kind]
+		if !exists || !registration.Available || len(registration.AllowedHomeStorageClasses) == 0 {
+			continue
+		}
+		if allowedByType == nil {
+			allowedByType = make(map[api.SandboxType][]string)
+		}
+		allowed := make([]string, 0, len(registration.AllowedHomeStorageClasses))
+		for _, storageClass := range registration.AllowedHomeStorageClasses {
+			if _, live := current[storageClass]; live {
+				allowed = append(allowed, storageClass)
+			}
+		}
+		allowedByType[kind] = allowed
+	}
+	return allowedByType
 }
 
 func poolStorageOptionsFromConfiguration(document Configuration, current map[string]storagev1.StorageClass) []PoolStorageOption {

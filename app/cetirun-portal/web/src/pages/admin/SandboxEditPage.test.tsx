@@ -451,3 +451,29 @@ it("dynamically filters HOME StorageClasses and access modes when switching betw
     }),
   })));
 });
+
+it("hides pool-only Flex NFS StorageClasses from default Kata when allowedHomeStorageClasses is configured", async () => {
+  vi.mocked(api.getSandboxStorageOptions).mockResolvedValue({
+    storageClasses: [
+      { name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true },
+      { name: "nfs-site-a", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+      { name: "nfs-site-b", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+    ],
+    defaultStorageClassName: "aks-premium",
+    homeAccessModes: { kata: ["ReadWriteOncePod"] },
+    allowedHomeStorageClasses: { kata: ["aks-premium"] },
+    pools: [{
+      name: "flex-site-a",
+      type: "container",
+      allowedHomeStorageClasses: ["nfs-site-a"],
+      homeAccessModes: ["ReadWriteOncePod"],
+      skillsStorage: false,
+    }],
+  });
+  renderPage("/admin/sandboxes/new");
+  const storageClassSelect = await screen.findByRole("combobox", { name: "HOME StorageClass" });
+  await waitFor(() => expect(storageClassSelect).toHaveValue("aks-premium"));
+  expect(screen.getByRole("option", { name: /aks-premium/ })).toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /nfs-site-a/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /nfs-site-b/ })).not.toBeInTheDocument();
+});

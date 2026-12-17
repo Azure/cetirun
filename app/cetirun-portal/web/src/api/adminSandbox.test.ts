@@ -94,9 +94,9 @@ describe("admin Sandbox defaults", () => {
       pools: [{
         name: "flex-site-a",
         type: "container" as const,
+        allowedHomeStorageClasses: ["aks-premium"],
         homeAccessModes: ["ReadWriteOncePod" as const],
-        storageClasses: ["aks-premium"],
-        defaultStorageClassName: "aks-premium",
+        skillsStorage: false,
       }],
     };
     expect(filterSandboxStorageOptions(options, "container", "")).toEqual({
@@ -104,6 +104,32 @@ describe("admin Sandbox defaults", () => {
       poolTypeMismatch: false,
       storageClasses: [],
       homeAccessModes: [],
+      defaultStorageClassName: "",
+    });
+  });
+
+  it("filters unpooled runtime StorageClasses by allowedHomeStorageClasses and fails closed when empty", () => {
+    const options = {
+      storageClasses: [
+        { name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true },
+        { name: "nfs-site-a", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+      ],
+      defaultStorageClassName: "aks-premium",
+      homeAccessModes: { kata: ["ReadWriteOncePod" as const] },
+      allowedHomeStorageClasses: { kata: ["aks-premium"] },
+    };
+    expect(filterSandboxStorageOptions(options, "kata", "")).toEqual({
+      registered: true,
+      poolTypeMismatch: false,
+      storageClasses: [{ name: "aks-premium", provisioner: "disk.csi.azure.com", allowVolumeExpansion: true }],
+      homeAccessModes: ["ReadWriteOncePod"],
+      defaultStorageClassName: "aks-premium",
+    });
+    expect(filterSandboxStorageOptions({ ...options, allowedHomeStorageClasses: { kata: [] } }, "kata", "")).toEqual({
+      registered: true,
+      poolTypeMismatch: false,
+      storageClasses: [],
+      homeAccessModes: ["ReadWriteOncePod"],
       defaultStorageClassName: "",
     });
   });

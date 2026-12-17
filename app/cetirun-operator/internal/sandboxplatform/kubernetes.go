@@ -78,80 +78,67 @@ type KubernetesSource struct {
 	Now       func() time.Time
 }
 
-var _ Source = (*KubernetesSource)(nil)
+var (
+	_ Source       = (*KubernetesSource)(nil)
+	_ TargetSource = (*KubernetesSource)(nil)
+)
+
+// SandboxTarget reads platform.json and verifies only the selected registration's
+// RuntimeClass pin (when registered) and the Sandbox's HOME StorageClass pin
+// (when allowed and approved), without requiring unrelated live RuntimeClass or
+// StorageClass pins. Consumers and execution paths must still use Snapshot.
+func (s *KubernetesSource) SandboxTarget(ctx context.Context, spec api.SandboxSpec) (SandboxTarget, error) {
+	empty := SandboxTarget{}
+	observedAt, cm, document, sources, err := s.readValidatedConfiguration(ctx)
+	if err != nil {
+		return empty, err
+	}
+	registry := document.Registry()
+	scName := spec.Storage.Home.StorageClassName
+	scPin, homeApproved := document.StorageClasses[scName]
+	if len(sandbox.ValidateSandboxTarget(spec, registry)) == 0 && homeApproved {
+		lookup := registry.Lookup(spec.Type, spec.Pool)
+		if lookup.Found && !lookup.TypeMismatch {
+			rcName := lookup.Registration.Capabilities.RuntimeClassName
+			if err := s.readRuntimeClassPin(ctx, rcName, document.RuntimeClasses[rcName], sources); err != nil {
+				return empty, err
+			}
+		}
+		if err := s.readStorageClassPin(ctx, scName, scPin, sources); err != nil {
+			return empty, err
+		}
+	}
+	references, err := s.verifyCapturedSources(ctx, cm, sources)
+	if err != nil {
+		return empty, err
+	}
+	return SandboxTarget{
+		ObservedAt:   observedAt,
+		Registry:     registry,
+		HomeApproved: homeApproved,
+		Sources:      references,
+	}, nil
+}
 
 func (s *KubernetesSource) Snapshot(ctx context.Context) (Snapshot, error) {
 	empty := Snapshot{}
-	if s == nil || s.APIReader == nil || len(validation.IsDNS1123Label(s.Namespace)) != 0 ||
-		len(validation.IsDNS1123Subdomain(s.Name)) != 0 {
-		return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "an authoritative reader and explicit valid configuration namespace/name are required")
-	}
-	observedAt := configurationNow(s.Now)
-	if observedAt.IsZero() {
-		return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "configuration observation time is required")
-	}
-	cm, err := s.readConfiguration(ctx)
+	observedAt, cm, document, sources, err := s.readValidatedConfiguration(ctx)
 	if err != nil {
-		return empty, err
-	}
-	document, err := decodeSandboxPlatformConfiguration(cm.Data[ConfigurationKey])
-	if err != nil {
-		return empty, err
-	}
-	sources := map[string]sandboxworkload.SourceReference{}
-	if err := addSandboxPlatformSource(sources, sandboxSource(cm, "v1", "ConfigMap")); err != nil {
 		return empty, err
 	}
 	for _, name := range slices.Sorted(maps.Keys(document.RuntimeClasses)) {
-		pin := document.RuntimeClasses[name]
-		object := &nodev1.RuntimeClass{}
-		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: name}, object); err != nil {
-			return empty, err
-		}
-		if object.UID != pin.UID || object.Handler != pin.Handler {
-			return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "RuntimeClass no longer matches its configured UID/handler")
-		}
-		if err := addSandboxPlatformSource(sources, sandboxSource(object, nodev1.SchemeGroupVersion.String(), "RuntimeClass")); err != nil {
+		if err := s.readRuntimeClassPin(ctx, name, document.RuntimeClasses[name], sources); err != nil {
 			return empty, err
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(document.StorageClasses)) {
-		pin := document.StorageClasses[name]
-		object := &storagev1.StorageClass{}
-		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: name}, object); err != nil {
-			return empty, err
-		}
-		if object.UID != pin.UID || object.Provisioner != pin.Provisioner {
-			return empty, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "StorageClass no longer matches its configured UID/provisioner")
-		}
-		if err := addSandboxPlatformSource(sources, sandboxSource(object, storagev1.SchemeGroupVersion.String(), "StorageClass")); err != nil {
+		if err := s.readStorageClassPin(ctx, name, document.StorageClasses[name], sources); err != nil {
 			return empty, err
 		}
 	}
-	// A second collect detects changes across the initial read interval. This is
-	// optimistic snapshot validation, not a lock or evidence for future execution.
-	references := make([]sandboxworkload.SourceReference, 0, len(sources))
-	for _, key := range slices.Sorted(maps.Keys(sources)) {
-		source := sources[key]
-		references = append(references, source)
-		if source.Kind == "ConfigMap" {
-			continue
-		}
-		object := &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: source.APIVersion, Kind: source.Kind}}
-		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Namespace: source.Namespace, Name: source.Name}, object); err != nil {
-			return empty, err
-		}
-		if sandboxSource(object, source.APIVersion, source.Kind) != source {
-			return empty, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform dependency changed during capture")
-		}
-	}
-	current, err := s.readConfiguration(ctx)
+	references, err := s.verifyCapturedSources(ctx, cm, sources)
 	if err != nil {
 		return empty, err
-	}
-	if current.UID != cm.UID || current.ResourceVersion != cm.ResourceVersion ||
-		current.Data[ConfigurationKey] != cm.Data[ConfigurationKey] {
-		return empty, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform configuration changed during capture")
 	}
 	encoded, err := json.Marshal(struct {
 		Version       string
@@ -175,6 +162,83 @@ func (s *KubernetesSource) Snapshot(ctx context.Context) (Snapshot, error) {
 		ObservedAt: observedAt, Registrations: document.Registrations, Platforms: document.Platforms,
 		Pools: document.Pools, RuntimeClasses: document.RuntimeClasses, StorageClasses: document.StorageClasses,
 	}, nil
+}
+
+func (s *KubernetesSource) readValidatedConfiguration(ctx context.Context) (time.Time, *corev1.ConfigMap, Configuration, map[string]sandboxworkload.SourceReference, error) {
+	var empty Configuration
+	if s == nil || s.APIReader == nil || len(validation.IsDNS1123Label(s.Namespace)) != 0 ||
+		len(validation.IsDNS1123Subdomain(s.Name)) != 0 {
+		return time.Time{}, nil, empty, nil, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "an authoritative reader and explicit valid configuration namespace/name are required")
+	}
+	observedAt := configurationNow(s.Now)
+	if observedAt.IsZero() {
+		return time.Time{}, nil, empty, nil, sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "configuration observation time is required")
+	}
+	cm, err := s.readConfiguration(ctx)
+	if err != nil {
+		return time.Time{}, nil, empty, nil, err
+	}
+	document, err := decodeSandboxPlatformConfiguration(cm.Data[ConfigurationKey])
+	if err != nil {
+		return time.Time{}, nil, empty, nil, err
+	}
+	sources := map[string]sandboxworkload.SourceReference{}
+	if err := addSandboxPlatformSource(sources, sandboxSource(cm, "v1", "ConfigMap")); err != nil {
+		return time.Time{}, nil, empty, nil, err
+	}
+	return observedAt, cm, document, sources, nil
+}
+
+func (s *KubernetesSource) readRuntimeClassPin(ctx context.Context, name string, pin RuntimePrerequisite, sources map[string]sandboxworkload.SourceReference) error {
+	object := &nodev1.RuntimeClass{}
+	if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: name}, object); err != nil {
+		return err
+	}
+	if object.UID != pin.UID || object.Handler != pin.Handler {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "RuntimeClass no longer matches its configured UID/handler")
+	}
+	return addSandboxPlatformSource(sources, sandboxSource(object, nodev1.SchemeGroupVersion.String(), "RuntimeClass"))
+}
+
+func (s *KubernetesSource) readStorageClassPin(ctx context.Context, name string, pin StoragePrerequisite, sources map[string]sandboxworkload.SourceReference) error {
+	object := &storagev1.StorageClass{}
+	if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Name: name}, object); err != nil {
+		return err
+	}
+	if object.UID != pin.UID || object.Provisioner != pin.Provisioner {
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "StorageClass no longer matches its configured UID/provisioner")
+	}
+	return addSandboxPlatformSource(sources, sandboxSource(object, storagev1.SchemeGroupVersion.String(), "StorageClass"))
+}
+
+// verifyCapturedSources performs the optimistic second-pass consistency check
+// shared by Snapshot and SandboxTarget so both detect changes across the
+// initial read interval identically.
+func (s *KubernetesSource) verifyCapturedSources(ctx context.Context, cm *corev1.ConfigMap, sources map[string]sandboxworkload.SourceReference) ([]sandboxworkload.SourceReference, error) {
+	references := make([]sandboxworkload.SourceReference, 0, len(sources))
+	for _, key := range slices.Sorted(maps.Keys(sources)) {
+		source := sources[key]
+		references = append(references, source)
+		if source.Kind == "ConfigMap" {
+			continue
+		}
+		object := &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: source.APIVersion, Kind: source.Kind}}
+		if err := readSandboxPlatformObject(ctx, s.APIReader, client.ObjectKey{Namespace: source.Namespace, Name: source.Name}, object); err != nil {
+			return nil, err
+		}
+		if sandboxSource(object, source.APIVersion, source.Kind) != source {
+			return nil, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform dependency changed during capture")
+		}
+	}
+	current, err := s.readConfiguration(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if current.UID != cm.UID || current.ResourceVersion != cm.ResourceVersion ||
+		current.Data[ConfigurationKey] != cm.Data[ConfigurationKey] {
+		return nil, sandboxpolicy.ControlFailure(ErrSourceChanged, "platform configuration changed during capture")
+	}
+	return references, nil
 }
 
 func (s *KubernetesSource) readConfiguration(ctx context.Context) (*corev1.ConfigMap, error) {
@@ -282,8 +346,16 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 	// A fixed order reports the same failure on every attempt.
 	for _, kind := range slices.Sorted(maps.Keys(document.Registrations)) {
 		registration := document.Registrations[kind]
+		if document.Version == "v1" && registration.AllowedHomeStorageClasses != nil {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "default registration allowedHomeStorageClasses requires platform version v2")
+		}
 		if err := validateSandboxPlatformRegistration(kind, registration, document.RuntimeClasses); err != nil {
 			return err
+		}
+		if registration.AllowedHomeStorageClasses != nil {
+			if err := validateAllowedHomeStorageClasses(registration.AllowedHomeStorageClasses, document.StorageClasses, "registration"); err != nil {
+				return err
+			}
 		}
 		platform, exists := document.Platforms[kind]
 		if !exists {
@@ -303,31 +375,44 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool names must be valid DNS labels")
 		}
 		pool := document.Pools[poolName]
+		if pool.Registration.AllowedHomeStorageClasses != nil {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool registrations must use pool allowedHomeStorageClasses")
+		}
 		if err := validateSandboxPlatformRegistration(pool.Type, pool.Registration, document.RuntimeClasses); err != nil {
 			return err
 		}
 		if err := validateSandboxPlatformRuntime(pool.Platform, pool.Registration.Capabilities, roleNames); err != nil {
 			return err
 		}
-		if len(pool.AllowedHomeStorageClasses) == 0 {
-			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require at least one approved HOME StorageClass")
-		}
-		seenStorage := make(map[string]struct{}, len(pool.AllowedHomeStorageClasses))
-		for _, storageClass := range pool.AllowedHomeStorageClasses {
-			if len(validation.IsDNS1123Subdomain(storageClass)) != 0 {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must be valid DNS subdomains")
-			}
-			if _, duplicate := seenStorage[storageClass]; duplicate {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClass names must not repeat")
-			}
-			if _, approved := document.StorageClasses[storageClass]; !approved {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClasses must be pinned in storageClasses")
-			}
-			seenStorage[storageClass] = struct{}{}
+		if err := validateAllowedHomeStorageClasses(pool.AllowedHomeStorageClasses, document.StorageClasses, "pool"); err != nil {
+			return err
 		}
 	}
 	if len(document.RuntimeClasses)+len(document.StorageClasses)+len(roleNames)+1 > maxSandboxPlatformObjects {
 		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "platform object inventory exceeds 128 objects")
+	}
+	return nil
+}
+
+func validateAllowedHomeStorageClasses(classes []string, approved map[string]StoragePrerequisite, target string) error {
+	if len(classes) == 0 {
+		if target == "pool" {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "named pools require at least one approved HOME StorageClass")
+		}
+		return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "registration allowedHomeStorageClasses requires at least one approved HOME StorageClass")
+	}
+	seenStorage := make(map[string]struct{}, len(classes))
+	for _, storageClass := range classes {
+		if len(validation.IsDNS1123Subdomain(storageClass)) != 0 {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClass names must be valid DNS subdomains")
+		}
+		if _, duplicate := seenStorage[storageClass]; duplicate {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClass names must not repeat")
+		}
+		if _, ok := approved[storageClass]; !ok {
+			return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, target+" HOME StorageClasses must be pinned in storageClasses")
+		}
+		seenStorage[storageClass] = struct{}{}
 	}
 	return nil
 }

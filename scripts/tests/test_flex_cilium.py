@@ -1488,6 +1488,54 @@ class ExampleAssetsTests(unittest.TestCase):
             ingress_ports = [p["port"] for p in pool["platform"]["topology"]["ingress"][0]["ports"]]
             self.assertEqual(ingress_ports, [18789, 7681, 8642, 9120])
 
+    def test_platform_v2_validator_supports_default_registration_allowed_storage_classes(self):
+        doc = copy.deepcopy(flex.read_json_file(EXAMPLES_DIR / "platform-v2.json.example"))
+        doc["runtimeClasses"]["kata-vm-isolation"] = {"UID": "00000000-0000-0000-0000-000000000099", "Handler": "kata"}
+        doc["storageClasses"]["managed-csi"] = {"UID": "00000000-0000-0000-0000-000000000098", "Provisioner": "disk.csi.azure.com"}
+        kata_plat = copy.deepcopy(next(iter(doc["pools"].values()))["platform"])
+        doc["registrations"]["kata"] = {
+            "Capabilities": {
+                "profile": "native-single-start",
+                "runtimeClassName": "kata-vm-isolation",
+                "revision": "rev",
+                "hostResourceLimits": True,
+                "readOnlyRootFilesystem": True,
+                "homeAccessModes": ["ReadWriteOncePod"],
+                "ipFamilies": ["IPv4"],
+                "protocols": ["TCP", "UDP"],
+                "guestExternalNetwork": True,
+                "denyPrecedence": True,
+                "nodeTraffic": True,
+                "dnsIPRestrictions": True,
+                "authenticatedIngress": True,
+                "disabledIngress": True,
+            },
+            "Available": False,
+            "allowedHomeStorageClasses": ["managed-csi"],
+        }
+        doc["platforms"]["kata"] = kata_plat
+        summary = flex.validate_platform_v2_document(doc, reject_fabricated_pins=False, require_unavailable=True)
+        self.assertTrue(summary["valid"])
+
+        _, sc_targets = flex.collect_pin_targets({"registrations": doc["registrations"], "pools": {}})
+        self.assertEqual(sc_targets, ["managed-csi"])
+
+        bad_empty = copy.deepcopy(doc)
+        bad_empty["registrations"]["kata"]["allowedHomeStorageClasses"] = []
+        with self.assertRaisesRegex(flex.FlexCiliumError, "registration-allowedHomeStorageClasses-must-be-unique-nonempty"):
+            flex.validate_platform_v2_document(bad_empty, reject_fabricated_pins=False, require_unavailable=True)
+
+        bad_unpinned = copy.deepcopy(doc)
+        bad_unpinned["registrations"]["kata"]["allowedHomeStorageClasses"] = ["missing-sc"]
+        with self.assertRaisesRegex(flex.FlexCiliumError, "registration-storage-class-not-pinned"):
+            flex.validate_platform_v2_document(bad_unpinned, reject_fabricated_pins=False, require_unavailable=True)
+
+        bad_nested = copy.deepcopy(doc)
+        first_pool = next(iter(bad_nested["pools"]))
+        bad_nested["pools"][first_pool]["registration"]["allowedHomeStorageClasses"] = ["managed-csi"]
+        with self.assertRaisesRegex(flex.FlexCiliumError, "registration-requires-exact-Capabilities-and-Available"):
+            flex.validate_platform_v2_document(bad_nested, reject_fabricated_pins=False, require_unavailable=True)
+
     def test_example_yaml_files_parse_and_match_v1_invariants(self):
         try:
             import yaml
