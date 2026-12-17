@@ -763,7 +763,6 @@ def sample_topology_input(*, include_egress_sni=False, include_ingress_mtls=Fals
         "revision": "flex-site-a-rev-1",
         "adapterRevision": "cilium-1.20.5-site-a",
         "allowedHomeStorageClasses": ["flex-nfs-site-a"],
-        "allowedTeams": ["team-site-a"],
         "topology": {
             "revision": "topology-site-a-rev-1",
             "managedPeersComplete": True,
@@ -1320,7 +1319,7 @@ class RegistrationDraftTests(unittest.TestCase):
         self.assertEqual(set(draft["runtimeClasses"]["flex-site-a"]), {"UID", "Handler"})
         self.assertEqual(set(draft["storageClasses"]["flex-nfs-site-a"]), {"UID", "Provisioner"})
         self.assertEqual(pool["allowedHomeStorageClasses"], ["flex-nfs-site-a"])
-        self.assertEqual(pool["allowedTeams"], ["team-site-a"])
+        self.assertNotIn("allowedTeams", pool)
 
     def test_optional_capability_gating_and_rwo_fallback(self):
         # RWOP failed -> fallback to ["ReadWriteOnce"]; blockedFQDNs/mutualTLS failed -> omitted
@@ -4873,18 +4872,16 @@ class Round3ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(rcs, ["flex-site-a", "kata-vm-isolation"])
         self.assertEqual(scs, ["flex-nfs-site-a"])
 
-        # Scalar string allowedTeams must be rejected instead of turned into single-letter entries.
+        # Pool allowedTeams is unsupported in both topology drafts and platform.json v2 documents.
         report = flex.evaluate_verify_governance(
             valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
             storage_class="flex-nfs-site-a", evidence=passing_governance_evidence(),
         )
-        bad_teams_topo = sample_topology_input()
-        bad_teams_topo["pools"]["flex-site-a"]["allowedTeams"] = "team-site-a"
-        with self.assertRaisesRegex(flex.FlexCiliumError, "pool-allowedTeams-must-be-unique-list"):
-            flex.generate_registration_draft(report, bad_teams_topo, sample_pins())
-        bad_teams_topo["pools"]["flex-site-a"]["allowedTeams"] = ""
-        with self.assertRaisesRegex(flex.FlexCiliumError, "pool-allowedTeams-must-be-unique-list"):
-            flex.generate_registration_draft(report, bad_teams_topo, sample_pins())
+        for bad_value in (["team-site-a"], [], "team-site-a"):
+            bad_teams_topo = sample_topology_input()
+            bad_teams_topo["pools"]["flex-site-a"]["allowedTeams"] = bad_value
+            with self.assertRaisesRegex(flex.FlexCiliumError, "pool-allowedTeams-unsupported"):
+                flex.generate_registration_draft(report, bad_teams_topo, sample_pins())
 
         # Topology cross-peer IP uniqueness and forbidden selectors on kubernetesAPI / peers.
         bad_shared_ip = sample_topology_input()
@@ -4942,8 +4939,13 @@ class Round3ReviewHardeningTests(unittest.TestCase):
 
         # Token cap (> 16384 JSON tokens) and indented byte cap (> 512 KiB) must be enforced on written representation.
         base_doc = flex.generate_registration_draft(report, sample_topology_input(), sample_pins())
+        doc_with_allowed_teams = copy.deepcopy(base_doc)
+        doc_with_allowed_teams["pools"]["flex-site-a"]["allowedTeams"] = ["team-site-a"]
+        with self.assertRaisesRegex(flex.FlexCiliumError, "unknown-pool-configuration-field"):
+            flex.validate_platform_v2_document(doc_with_allowed_teams)
+
         oversized_tokens = copy.deepcopy(base_doc)
-        oversized_tokens["pools"]["flex-site-a"]["allowedTeams"] = [f"t-{i}" for i in range(flex.MAX_JSON_TOKENS)]
+        oversized_tokens["pools"]["flex-site-a"]["allowedHomeStorageClasses"] = [f"s-{i}" for i in range(flex.MAX_JSON_TOKENS)]
         with self.assertRaisesRegex(flex.FlexCiliumError, "platform-document-exceeds-16k-json-tokens"):
             flex.validate_platform_v2_document(oversized_tokens)
 

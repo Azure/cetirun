@@ -258,17 +258,12 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 						},
 					},
 					AllowedHomeStorageClasses: []string{"nfs-site-a"},
-					AllowedTeams:              []string{"team-a"},
 				},
 			},
 		}
 	}
 
-	buildSource := func(doc sandboxplatform.Configuration) *sandboxplatform.KubernetesSource {
-		raw, err := json.Marshal(doc)
-		if err != nil {
-			t.Fatal(err)
-		}
+	buildRawSource := func(raw string) *sandboxplatform.KubernetesSource {
 		scheme := runtime.NewScheme()
 		for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, nodev1.AddToScheme, storagev1.AddToScheme} {
 			if err := add(scheme); err != nil {
@@ -277,7 +272,7 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 		}
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "platform-system", Name: "sandbox-platform", UID: "cm-uid", ResourceVersion: "1"},
-			Data:       map[string]string{sandboxplatform.ConfigurationKey: string(raw)},
+			Data:       map[string]string{sandboxplatform.ConfigurationKey: raw},
 		}
 		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "flex-site-a", UID: "rc-a-uid", ResourceVersion: "1"}, Handler: "runc"}
 		sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "nfs-site-a", UID: "sc-a-uid", ResourceVersion: "1"}, Provisioner: "nfs.csi.k8s.io"}
@@ -286,6 +281,13 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 			Namespace: cm.Namespace, Name: cm.Name,
 			Now: func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) },
 		}
+	}
+	buildSource := func(doc sandboxplatform.Configuration) *sandboxplatform.KubernetesSource {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buildRawSource(string(raw))
 	}
 
 	snapshot, err := buildSource(validPoolDoc()).Snapshot(context.Background())
@@ -334,11 +336,6 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 			p.AllowedHomeStorageClasses = []string{"nfs-site-a", "nfs-site-a"}
 			d.Pools["flex-site-a"] = p
 		}},
-		{"duplicate allowedTeams", func(d *sandboxplatform.Configuration) {
-			p := d.Pools["flex-site-a"]
-			p.AllowedTeams = []string{"team-a", "team-a"}
-			d.Pools["flex-site-a"] = p
-		}},
 		{"unpinned pool RuntimeClass", func(d *sandboxplatform.Configuration) {
 			p := d.Pools["flex-site-a"]
 			p.Registration.Capabilities.RuntimeClassName = "missing-rc"
@@ -380,5 +377,23 @@ func TestKubernetesSourceV2NamedPools(t *testing.T) {
 	nativeKataDoc.Pools["flex-site-a"] = kataPool
 	if _, err := buildSource(nativeKataDoc).Snapshot(context.Background()); err != nil {
 		t.Fatalf("native Kata pool with skillsStorage: false was rejected: %v", err)
+	}
+
+	// Legacy pool allowedTeams field must fail closed as an unknown field.
+	validRaw, err := json.Marshal(validPoolDoc())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawDoc map[string]any
+	if err := json.Unmarshal(validRaw, &rawDoc); err != nil {
+		t.Fatal(err)
+	}
+	rawDoc["pools"].(map[string]any)["flex-site-a"].(map[string]any)["allowedTeams"] = []string{"team-a"}
+	rawWithAllowedTeams, err := json.Marshal(rawDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildRawSource(string(rawWithAllowedTeams)).Snapshot(context.Background()); err == nil || !strings.Contains(err.Error(), "malformed, unknown or duplicate platform JSON fields") {
+		t.Fatalf("expected unknown pool field allowedTeams to fail decoding, got: %v", err)
 	}
 }

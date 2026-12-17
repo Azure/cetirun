@@ -31,14 +31,11 @@ type StoragePrerequisite struct {
 }
 
 // PoolConfiguration registers one named Sandbox pool in platform.json v2.
-// AllowedTeams constrains workload placement only and never authorizes Portal
-// user-to-Team selection.
 type PoolConfiguration struct {
 	Type                      api.SandboxType        `json:"type"`
 	Registration              sandbox.Registration   `json:"registration"`
 	Platform                  sandboxpolicy.Platform `json:"platform"`
 	AllowedHomeStorageClasses []string               `json:"allowedHomeStorageClasses"`
-	AllowedTeams              []string               `json:"allowedTeams,omitempty"`
 }
 
 // Snapshot is trusted platform support inventory, not CR status. Empty or stale
@@ -73,7 +70,6 @@ func (s Snapshot) Registry() sandbox.Registry {
 				Type:                      entry.Type,
 				Registration:              entry.Registration,
 				AllowedHomeStorageClasses: slices.Clone(entry.AllowedHomeStorageClasses),
-				AllowedTeams:              slices.Clone(entry.AllowedTeams),
 			}
 		}
 	}

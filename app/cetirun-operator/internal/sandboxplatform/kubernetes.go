@@ -48,8 +48,8 @@ const (
 // The four core maps are required and non-null; empty maps declare no support.
 // Version v1 accepts only kata, gvisor and container entries under registrations
 // and platforms. Version v2 additionally accepts optional named pools under
-// pools, each binding a SandboxType, registration, platform, allowed HOME
-// StorageClasses, and optional allowedTeams placement list.
+// pools, each binding a SandboxType, registration, platform, and allowed HOME
+// StorageClasses.
 // Unknown/duplicate fields, null values, excessive nesting and oversized input
 // are rejected. At most 128 distinct API objects, including the ConfigMap, may
 // participate in a snapshot.
@@ -324,16 +324,6 @@ func validateSandboxPlatformConfiguration(document Configuration) error {
 				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool HOME StorageClasses must be pinned in storageClasses")
 			}
 			seenStorage[storageClass] = struct{}{}
-		}
-		seenTeams := make(map[string]struct{}, len(pool.AllowedTeams))
-		for _, teamName := range pool.AllowedTeams {
-			if len(validation.IsDNS1123Subdomain(teamName)) != 0 {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool allowedTeams entries must be valid Team names")
-			}
-			if _, duplicate := seenTeams[teamName]; duplicate {
-				return sandboxpolicy.ControlFailure(sandboxpolicy.ErrUnavailable, "pool allowedTeams entries must not repeat")
-			}
-			seenTeams[teamName] = struct{}{}
 		}
 	}
 	if len(document.RuntimeClasses)+len(document.StorageClasses)+len(roleNames)+1 > maxSandboxPlatformObjects {

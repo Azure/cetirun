@@ -193,7 +193,6 @@ var compatibilityIssueMessages = map[string]string{
 	"runtime_not_registered":                "The Sandbox runtime is not registered by the platform.",
 	"pool_not_registered":                   "The Sandbox pool is not registered by the platform.",
 	"pool_type_mismatch":                    "The Sandbox type does not match the registered pool.",
-	"pool_team_not_allowed":                 "The Team is not permitted to use the selected Sandbox pool.",
 	"execution_profile_unsupported":         "The Sandbox execution profile is not enabled by this platform.",
 	"home_storage_class_unsupported":        "The Sandbox HOME StorageClass is not allowed for this pool.",
 	"home_access_mode_unsupported":          "The Sandbox HOME access mode is not supported by this platform.",
