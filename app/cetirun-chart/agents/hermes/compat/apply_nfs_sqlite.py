@@ -13,6 +13,18 @@ from pathlib import Path
 PROFILES_SHA256 = "9d3879d8bba807f03249b82595e8082116613c5e205cb902c67a825bece22e46"
 PROFILES_REPLACEMENTS = (
     (
+        '    "state.db", "state.db-wal", "state.db-shm", "sessions", "backups", "state-snapshots", "checkpoints",\n',
+        '    "state.db", "state.db-wal", "state.db-shm", "state.db-journal", "sessions", "backups", "state-snapshots", "checkpoints",\n',
+    ),
+    (
+        '    "state.db", "state.db-shm", "state.db-wal",\n'
+        '    "hermes_state.db",\n'
+        '    "response_store.db", "response_store.db-shm", "response_store.db-wal",\n',
+        '    "state.db", "state.db-shm", "state.db-wal", "state.db-journal",\n'
+        '    "hermes_state.db", "hermes_state.db-journal",\n'
+        '    "response_store.db", "response_store.db-shm", "response_store.db-wal", "response_store.db-journal",\n',
+    ),
+    (
         "        for child in final_source.iterdir():\n"
         "            if child.name in PM_RUNTIME_ROOT_DIRS:\n"
         "                if child.is_dir():\n"
@@ -107,9 +119,9 @@ KANBAN_CONNECT_REPLACEMENTS = (
     (
         "        _validate_sqlite_header(path)\n"
         "        _guard_existing_db_is_healthy(path)\n",
-        "        _validate_sqlite_header(path)\n"
         "        from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n"
         "        ensure_store_delete_for_nfs(path)\n"
+        "        _validate_sqlite_header(path)\n"
         "        _guard_existing_db_is_healthy(path)\n",
     ),
     (

@@ -1034,27 +1034,80 @@ def _is_truncated_zero_init_journal_header(partial: bytes, sector_size: int, pag
     return True
 
 
+_MAX_PRESYNC_FALLBACK_SCAN_PAGES = 4096
+
+
+def _matches_reused_presync_record(
+    db_fd: int,
+    init_db_size: int,
+    page_size: int,
+    pgno: int,
+    j_page: bytes,
+) -> bool:
+    """Verify record 1 of a full-length pre-sync (zero-magic) rollback journal against the
+    still-untouched primary DB.
+
+    Covers the SQLite cold-journal reuse retry sequence: Update 1 wrote record 1 (pgno_1,
+    page[pgno_1], cksum_1) before sync and stopped; Update 2 reused the file without
+    truncation, wrote a new pre-sync header with nonce_2, and stopped before replacing the
+    checksum (right after header write, after pgno_2, mid-page, or after full page write).
+    """
+    if len(j_page) != page_size or not (1 <= pgno <= init_db_size):
+        return False
+    p_page = _pread_exact(db_fd, (pgno - 1) * page_size, page_size)
+    if len(p_page) != page_size:
+        return False
+    if j_page == p_page:
+        return True
+    # Locate the first differing byte between j_page and primary page pgno.
+    mismatch_idx = 0
+    while mismatch_idx < page_size and j_page[mismatch_idx] == p_page[mismatch_idx]:
+        mismatch_idx += 1
+    tail_len = page_size - mismatch_idx
+    tail_bytes = j_page[mismatch_idx:]
+    allow_split = mismatch_idx > 0 and tail_len >= 16 and any(tail_bytes)
+    scan_limit = min(init_db_size, _MAX_PRESYNC_FALLBACK_SCAN_PAGES)
+    for cand_pgno in range(1, scan_limit + 1):
+        if cand_pgno == pgno:
+            continue
+        cand_page = _pread_exact(db_fd, (cand_pgno - 1) * page_size, page_size)
+        if len(cand_page) != page_size:
+            continue
+        if j_page == cand_page:
+            return True
+        if allow_split and tail_bytes == cand_page[mismatch_idx:]:
+            return True
+    return False
+
+
 def _verify_genuine_rollback_journal_fd(
     journal_fd: int,
     size: int,
     expected_page_size: int,
     *,
     primary_is_empty: bool = False,
+    require_synced_zero_init: bool = False,
     db_fd: int = -1,
     db_size: int = 0,
 ) -> tuple[bool, str]:
     """Confirm a -journal file is a genuine SQLite rollback journal (not a sibling DB or arbitrary file)."""
     if size == 0:
+        if require_synced_zero_init:
+            return False, "is not a recognized SQLite rollback journal"
         return True, ""
     hdr = _pread_exact(journal_fd, 0, min(size, _ROLLBACK_JOURNAL_HEADER_SIZE))
     if hdr[:16] == SQLITE_MAGIC:
         return False, "is a SQLite database, not a rollback journal"
     if size < _ROLLBACK_JOURNAL_HEADER_SIZE:
         return False, "is not a recognized SQLite rollback journal"
-    ok, parsed = _parse_rollback_journal_header(hdr, expected_page_size, primary_is_empty=primary_is_empty)
+    ok, parsed = _parse_rollback_journal_header(
+        hdr, expected_page_size, primary_is_empty=(primary_is_empty or require_synced_zero_init)
+    )
     if not ok or parsed is None:
         return False, "is not a recognized SQLite rollback journal"
     magic, n_page, nonce, init_db_size, sector_size, page_size = parsed
+    if require_synced_zero_init and (magic != _ROLLBACK_JOURNAL_MAGIC or n_page not in (0, 0xFFFFFFFF)):
+        return False, "is not a recognized SQLite rollback journal"
 
     # Header sector padding [28 .. min(size, sector_size)) is always strictly zero in SQLite.
     pad_len = min(size, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
@@ -1096,7 +1149,8 @@ def _verify_genuine_rollback_journal_fd(
         return True, ""
 
     # Non-empty primary with bytes beyond the first header sector: validate the first page record
-    # (pgno within [1, init_db_size] and exact SQLite pager_cksum), or a valid chained header sector.
+    # (pgno within [1, init_db_size] and exact SQLite pager_cksum), a reused pre-sync full-length
+    # record matching primary DB pages, or a valid chained header sector.
     record_size = 4 + page_size + 4
     if size >= sector_size + record_size:
         rec = _pread_exact(journal_fd, sector_size, record_size)
@@ -1104,6 +1158,15 @@ def _verify_genuine_rollback_journal_fd(
             pgno = struct.unpack_from(">I", rec, 0)[0]
             stored_cksum = struct.unpack_from(">I", rec, 4 + page_size)[0]
             if 1 <= pgno <= init_db_size and stored_cksum == _rollback_journal_page_cksum(rec[4 : 4 + page_size], nonce):
+                return True, ""
+            if (
+                magic == b"\x00" * 8
+                and n_page == 0
+                and db_fd >= 0
+                and db_size == init_db_size * page_size
+                and 1 <= pgno <= init_db_size
+                and _matches_reused_presync_record(db_fd, init_db_size, page_size, pgno, rec[4 : 4 + page_size])
+            ):
                 return True, ""
     if n_page == 0 and size >= sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE:
         next_hdr = _pread_exact(journal_fd, sector_size, _ROLLBACK_JOURNAL_HEADER_SIZE)
@@ -1432,6 +1495,7 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
             return fail(f"cannot inspect database header: {type(exc).__name__}")
 
         primary_is_empty = db_size == 0
+        primary_is_spilled_initial = False
         is_sqlite = False
         primary_is_wal = False
         primary_page_size = 0
@@ -1444,6 +1508,7 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                     "ok": True,
                     "is_sqlite": False,
                     "primary_is_empty": True,
+                    "primary_is_spilled_initial": False,
                     "primary_is_wal": False,
                     "primary_page_size": 0,
                     "journal_is_empty": False,
@@ -1452,24 +1517,30 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                     "shm_pin": None,
                 }
         elif len(db_header) < 20 or db_header[:16] != SQLITE_MAGIC:
-            if has_any_sidecar:
-                detail = (
-                    "orphan WAL sidecar files exist alongside invalid database file"
-                    if has_wal_or_shm
-                    else "orphan rollback journal file exists alongside invalid database file"
-                )
-                return fail(detail)
-            return {
-                "ok": True,
-                "is_sqlite": False,
-                "primary_is_empty": False,
-                "primary_is_wal": False,
-                "primary_page_size": 0,
-                "journal_is_empty": False,
-                "shm_is_interrupted": False,
-                "wal_pin": None,
-                "shm_pin": None,
-            }
+            if has_wal_or_shm:
+                return fail("orphan WAL sidecar files exist alongside invalid database file")
+            if journal_info is not None:
+                # A large first transaction can spill page 2+ before page 1 is written,
+                # leaving a non-empty primary with a zero-filled page 1 paired with a synced
+                # init_db_size=0 hot rollback journal. Defer rejection to step 2 so both the
+                # synced hot journal and the full zero-filled page 1 are verified together.
+                if not any(db_header):
+                    primary_is_spilled_initial = True
+                else:
+                    return fail("orphan rollback journal file exists alongside invalid database file")
+            else:
+                return {
+                    "ok": True,
+                    "is_sqlite": False,
+                    "primary_is_empty": False,
+                    "primary_is_spilled_initial": False,
+                    "primary_is_wal": False,
+                    "primary_page_size": 0,
+                    "journal_is_empty": False,
+                    "shm_is_interrupted": False,
+                    "wal_pin": None,
+                    "shm_pin": None,
+                }
         else:
             raw_ps = struct.unpack_from(">H", db_header, 16)[0]
             primary_page_size = 65536 if raw_ps == 1 else raw_ps
@@ -1480,6 +1551,7 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                     "ok": True,
                     "is_sqlite": False,
                     "primary_is_empty": False,
+                    "primary_is_spilled_initial": False,
                     "primary_is_wal": False,
                     "primary_page_size": 0,
                     "journal_is_empty": False,
@@ -1501,7 +1573,10 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                 if exc.errno == errno.ELOOP:
                     return fail(f"{journal_path.name} is a symlink")
                 return fail(f"cannot inspect {journal_path.name}: {type(exc).__name__}")
-            if j_fd >= 0:
+            if j_fd < 0:
+                if primary_is_spilled_initial:
+                    return fail("orphan rollback journal file exists alongside invalid database file")
+            else:
                 try:
                     j_stat = os.fstat(j_fd)
                     if not stat.S_ISREG(j_stat.st_mode):
@@ -1514,11 +1589,19 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
                         j_stat.st_size,
                         primary_page_size,
                         primary_is_empty=primary_is_empty,
+                        require_synced_zero_init=primary_is_spilled_initial,
                         db_fd=db_fd,
                         db_size=db_size,
                     )
                     if not ok:
                         return fail(f"{journal_path.name} {reason}")
+                    if primary_is_spilled_initial:
+                        j_ps_bytes = _pread_exact(j_fd, 24, 4)
+                        if len(j_ps_bytes) != 4:
+                            return fail("orphan rollback journal file exists alongside invalid database file")
+                        j_page_size = struct.unpack_from(">I", j_ps_bytes, 0)[0]
+                        if not _is_all_zero_range(db_fd, 0, min(db_size, j_page_size)):
+                            return fail("orphan rollback journal file exists alongside invalid database file")
                 except OSError as exc:
                     return fail(f"cannot inspect {journal_path.name}: {type(exc).__name__}")
                 finally:
@@ -1645,6 +1728,7 @@ def _inspect_sidecars_direct(payload: dict) -> dict:
         "ok": True,
         "is_sqlite": is_sqlite,
         "primary_is_empty": primary_is_empty,
+        "primary_is_spilled_initial": primary_is_spilled_initial,
         "primary_is_wal": primary_is_wal,
         "primary_page_size": primary_page_size,
         "journal_is_empty": journal_is_empty,
@@ -1953,6 +2037,7 @@ def _validate_existing_sidecars_before_open(
             "ok": True,
             "is_sqlite": True,
             "primary_is_empty": db_entry.st_size == 0,
+            "primary_is_spilled_initial": False,
             "primary_is_wal": False,
             "primary_page_size": 0,
             "shm_is_interrupted": False,
@@ -2023,9 +2108,10 @@ def _recover_empty_primary_rollback_journal(
     *,
     allow_active_lock: bool = False,
     journal_is_empty: bool = False,
+    expect_truncated_primary: bool = False,
 ) -> None:
-    """Recover an interrupted initial DELETE-mode transaction on a 0-byte primary database
-    under an exclusive lock once its -journal file has been verified genuine."""
+    """Recover an interrupted initial DELETE-mode transaction on a 0-byte or spilled-initial
+    primary database under an exclusive lock once its -journal file has been verified genuine."""
     conn: sqlite3.Connection | None = None
     try:
         rw_uri = f"file:{quote(str(path), safe='/')}?mode=rw"
@@ -2037,7 +2123,8 @@ def _recover_empty_primary_rollback_journal(
                 ambiguous_sidecar_recovery_message(display_root, path, "could not enter exclusive locking mode")
             )
         # Reading sqlite_master under EXCLUSIVE locking triggers SQLite's hot rollback journal
-        # recovery on the 0-byte primary and removes a rolled-back non-empty initial -journal.
+        # recovery on the initial primary, truncating spilled pages back to 0 bytes and removing
+        # the rolled-back non-empty initial -journal.
         conn.execute("SELECT 1 FROM sqlite_master").fetchall()
         conn.execute("PRAGMA locking_mode=NORMAL")
         conn.execute("SELECT 1").fetchone()
@@ -2073,6 +2160,20 @@ def _recover_empty_primary_rollback_journal(
             if not (journal_is_empty and stat.S_ISREG(j_entry.st_mode) and j_entry.st_size == 0):
                 raise RetainedWALError(
                     ambiguous_sidecar_recovery_message(display_root, path, "rollback journal remains after initial recovery")
+                )
+        if expect_truncated_primary:
+            p_entry = lstat_path(
+                display_root,
+                path,
+                context=f"cannot inspect {path.name}",
+                ambiguous_sidecar=True,
+                target_path=path,
+            )
+            if p_entry is None or not stat.S_ISREG(p_entry.st_mode) or p_entry.st_size != 0:
+                raise RetainedWALError(
+                    ambiguous_sidecar_recovery_message(
+                        display_root, path, "spilled initial database was not truncated back to zero pages"
+                    )
                 )
 
 
@@ -2235,12 +2336,22 @@ def _inspect_or_convert_live_store(
 
     inspection = _validate_existing_sidecars_before_open(display_root, target, always_read_primary=True)
     is_sqlite = bool(inspection.get("is_sqlite", True))
+    primary_is_spilled_initial = bool(inspection.get("primary_is_spilled_initial"))
     primary_is_wal = bool(inspection.get("primary_is_wal"))
     primary_page_size = int(inspection.get("primary_page_size") or 0)
     wal_pin = inspection.get("wal_pin")
     shm_pin = inspection.get("shm_pin")
     shm_is_interrupted = bool(inspection.get("shm_is_interrupted"))
 
+    if primary_is_spilled_initial:
+        if convert:
+            _recover_empty_primary_rollback_journal(
+                display_root,
+                target,
+                allow_active_lock=True,
+                journal_is_empty=False,
+            )
+        return False
     if not is_sqlite:
         return False
     if not primary_is_wal and not has_wal_sidecars:
@@ -2535,12 +2646,14 @@ def reconcile_databases(display_root: Path | None, paths: list[Path], *, check_o
         is_sqlite, header_is_wal, has_sidecars = sqlite_wal_status(display_root, candidate)
         if has_journal and not (is_sqlite and (header_is_wal or has_sidecars)):
             inspection = _validate_existing_sidecars_before_open(display_root, candidate, always_read_primary=True)
-            if inspection.get("primary_is_empty") and not check_only:
+            is_spilled = bool(inspection.get("primary_is_spilled_initial"))
+            if (inspection.get("primary_is_empty") or is_spilled) and not check_only:
                 _recover_empty_primary_rollback_journal(
                     display_root,
                     candidate,
                     allow_active_lock=False,
                     journal_is_empty=bool(inspection.get("journal_is_empty")),
+                    expect_truncated_primary=is_spilled,
                 )
         if is_sqlite and (header_is_wal or has_sidecars):
             retained.append((candidate, header_is_wal, has_sidecars, has_journal))
@@ -2589,7 +2702,14 @@ def prepare_store_for_repair(path: Path, *, display_root: Path | None = None) ->
     has_wal_sidecars = _check_sidecar_paths(root, target)
     has_journal = _check_rollback_journal_path(root, target)
     if has_wal_sidecars or has_journal:
-        _validate_existing_sidecars_before_open(root, target, always_read_primary=True)
+        inspection = _validate_existing_sidecars_before_open(root, target, always_read_primary=True)
+        if inspection.get("primary_is_spilled_initial"):
+            _recover_empty_primary_rollback_journal(
+                root,
+                target,
+                allow_active_lock=True,
+                journal_is_empty=False,
+            )
     return False
 
 

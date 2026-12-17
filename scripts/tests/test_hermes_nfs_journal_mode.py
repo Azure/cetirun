@@ -2070,6 +2070,238 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     assert_ambiguous_guidance(ctx.exception)
                     self.assertEqual(pj.read_bytes(), bad_pop_payload)
 
+    def test_reused_presync_journal_tail_and_spilled_initial_primary_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home_dir, _, env = self._make_home_fixture(root)
+            ws = home_dir / "workspace"
+            ws.mkdir(parents=True)
+
+            def assert_ambiguous_guidance(exc: BaseException) -> None:
+                msg = str(exc)
+                self.assertIn("preserve", msg)
+                self.assertIn("establish which store owns each file before opening any of them writable", msg)
+                self.assertNotIn("wal_checkpoint(TRUNCATE)", msg)
+                self.assertNotIn("journal_mode=DELETE", msg)
+
+            with mock.patch.dict(os.environ, env):
+                # 1. Reused cold pre-sync rollback journal on populated projects.db with full-length tail:
+                #    Update 1 wrote record 1 before sync and stopped; Update 2 reused the file without
+                #    truncation, wrote a new pre-sync header with nonce2, and stopped before replacing
+                #    the 4-byte checksum. All retry stop points recover cleanly while tampered/unrelated
+                #    files stay rejected untouched.
+                with self.subTest(case="reused-presync-journal-full-length-tail"):
+                    seed = root / "projects-seed.db"
+                    cs = sqlite3.connect(str(seed), isolation_level=None)
+                    try:
+                        cs.execute("PRAGMA journal_mode=DELETE")
+                        cs.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, payload TEXT)")
+                        for i in range(1, 20):
+                            cs.execute("INSERT INTO projects VALUES (?, ?, ?)", (i, f"proj-{i}", f"data-{i}-" + ("p" * 600)))
+                    finally:
+                        cs.close()
+                    orig_db = seed.read_bytes()
+
+                    # Capture real pre-sync record-1 journal from Update 1.
+                    c1 = sqlite3.connect(str(seed), isolation_level=None)
+                    try:
+                        c1.execute("BEGIN EXCLUSIVE")
+                        c1.execute("UPDATE projects SET name = 'update-1' WHERE id = 1")
+                        j1 = seed.with_name(seed.name + "-journal").read_bytes()
+                        c1.execute("ROLLBACK")
+                    finally:
+                        c1.close()
+                    self.assertEqual(j1[:8], b"\x00" * 8)
+                    nonce1 = struct.unpack_from(">I", j1, 12)[0]
+                    init_db_size = struct.unpack_from(">I", j1, 16)[0]
+                    sector_size = struct.unpack_from(">I", j1, 20)[0]
+                    page_size = struct.unpack_from(">I", j1, 24)[0]
+                    record_size = 4 + page_size + 4
+                    self.assertGreaterEqual(len(j1), sector_size + record_size)
+                    self.assertEqual(len(orig_db), init_db_size * page_size)
+                    self.assertGreaterEqual(init_db_size, 3)
+
+                    pgno1 = struct.unpack_from(">I", j1, sector_size)[0]
+                    alt_pgno = 1 if pgno1 != 1 else 2
+                    alt_page = orig_db[(alt_pgno - 1) * page_size : alt_pgno * page_size]
+                    pg1_page = orig_db[(pgno1 - 1) * page_size : pgno1 * page_size]
+                    self.assertNotEqual(alt_page, pg1_page)
+
+                    # Build Update 2's reused header with a distinct nonce2 and stale full-length tail.
+                    nonce2 = (nonce1 ^ 0x5A5A5A5A) & 0xFFFFFFFF
+                    self.assertNotEqual(nonce2, nonce1)
+                    j_after_nonce2 = bytearray(j1[: sector_size + record_size])
+                    struct.pack_into(">I", j_after_nonce2, 12, nonce2)
+                    # Confirm stale checksum genuinely mismatches nonce2 before testing recovery.
+                    stale_cksum = struct.unpack_from(">I", j_after_nonce2, sector_size + 4 + page_size)[0]
+                    expected_cksum2 = self.helper._rollback_journal_page_cksum(pg1_page, nonce2)
+                    self.assertNotEqual(stale_cksum, expected_cksum2)
+
+                    # Stop point (b): Update 2 wrote alt_pgno (4B), stopped before overwriting page bytes.
+                    j_after_alt_pgno = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", j_after_alt_pgno, sector_size, alt_pgno)
+
+                    # Stop point (c): Update 2 wrote alt_pgno + 128 bytes of alt_page over pg1_page.
+                    j_mid_alt_page = bytearray(j_after_alt_pgno)
+                    j_mid_alt_page[sector_size + 4 : sector_size + 4 + 128] = alt_page[:128]
+
+                    # Stop point (d): Update 2 wrote alt_pgno + full alt_page, stopped before replacing checksum.
+                    j_full_alt_page = bytearray(j_after_alt_pgno)
+                    j_full_alt_page[sector_size + 4 : sector_size + 4 + page_size] = alt_page
+
+                    # Stop point (e): Update 2 replaced only first 2 bytes of the 4-byte checksum.
+                    j_partial_cksum = bytearray(j_full_alt_page)
+                    ck2_bytes = struct.pack(">I", self.helper._rollback_journal_page_cksum(alt_page, nonce2))
+                    j_partial_cksum[sector_size + 4 + page_size : sector_size + 4 + page_size + 2] = ck2_bytes[:2]
+
+                    for label, reused_j in (
+                        ("after-new-nonce", bytes(j_after_nonce2)),
+                        ("after-alt-pgno", bytes(j_after_alt_pgno)),
+                        ("mid-alt-page", bytes(j_mid_alt_page)),
+                        ("full-alt-page-stale-cksum", bytes(j_full_alt_page)),
+                        ("partial-cksum-overwrite", bytes(j_partial_cksum)),
+                    ):
+                        for mode in ("check-only", "startup", "live"):
+                            pdb = ws / f"projects-{label}-{mode}.db"
+                            pj = pdb.with_name(pdb.name + "-journal")
+                            pdb.write_bytes(orig_db)
+                            pj.write_bytes(reused_j)
+                            if mode == "check-only":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [pdb], check_only=True), [])
+                            elif mode == "startup":
+                                self.assertEqual(self.helper.reconcile_databases(ws, [pdb], check_only=False), [])
+                            else:
+                                self.assertFalse(self.helper.ensure_store_delete_for_nfs(pdb))
+                            # Committed rows survive and a normal DELETE-mode write cleans up the cold journal.
+                            vc = sqlite3.connect(str(pdb), isolation_level=None)
+                            try:
+                                self.assertEqual(vc.execute("SELECT COUNT(*) FROM projects").fetchone()[0], 19)
+                                self.assertEqual(
+                                    vc.execute("SELECT name FROM projects WHERE id = 1").fetchone()[0], "proj-1"
+                                )
+                                vc.execute("UPDATE projects SET name = 'after-retry' WHERE id = 1")
+                                self.assertEqual(
+                                    vc.execute("SELECT name FROM projects WHERE id = 1").fetchone()[0], "after-retry"
+                                )
+                            finally:
+                                vc.close()
+                            _assert_delete_on_disk(self, pdb)
+
+                    # Tampered/unrelated full-length tails after a zero-magic header must still fail closed.
+                    bad_flipped = bytearray(j_after_nonce2)
+                    bad_flipped[sector_size + 4 + 17] ^= 0xFF
+                    bad_unrelated = bytearray(j_after_nonce2)
+                    bad_unrelated[sector_size + 4 : sector_size + 4 + page_size] = b"U" * page_size
+                    bad_pgno = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", bad_pgno, sector_size, init_db_size + 5)
+                    bad_init_size = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", bad_init_size, 16, init_db_size + 1)
+
+                    for bad_label, bad_j in (
+                        ("flipped-page-byte", bytes(bad_flipped)),
+                        ("unrelated-page-fill", bytes(bad_unrelated)),
+                        ("out-of-range-pgno", bytes(bad_pgno)),
+                        ("wrong-init-db-size", bytes(bad_init_size)),
+                    ):
+                        bdb = ws / f"bad-reused-{bad_label}.db"
+                        bj = bdb.with_name(bdb.name + "-journal")
+                        bdb.write_bytes(orig_db)
+                        bj.write_bytes(bad_j)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.reconcile_databases(ws, [bdb], check_only=False)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bj.read_bytes(), bad_j)
+
+                # 2. Large first transaction spilling page 2+ before page 1 is written leaves a non-empty
+                #    primary with a zero-filled page 1 paired with a synced init_db_size=0 hot journal.
+                #    Keep the real spilled primary bytes in the test and verify locked rollback across
+                #    check_only, startup reconcile, staged import, and live open.
+                with self.subTest(case="spilled-initial-primary-zero-header-recovery"):
+                    spill_seed = root / "spilled-first-txn.db"
+                    csp = sqlite3.connect(str(spill_seed), isolation_level=None)
+                    try:
+                        csp.execute("PRAGMA journal_mode=DELETE")
+                        csp.execute("PRAGMA cache_size=2")
+                        csp.execute("BEGIN EXCLUSIVE")
+                        csp.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)")
+                        for i in range(40):
+                            csp.execute("INSERT INTO big VALUES (?, ?)", (i, "s" * 3500))
+                        spilled_db_bytes = spill_seed.read_bytes()
+                        spilled_j_bytes = spill_seed.with_name(spill_seed.name + "-journal").read_bytes()
+                        csp.execute("ROLLBACK")
+                    finally:
+                        csp.close()
+                    spill_ps = struct.unpack_from(">I", spilled_j_bytes, 24)[0]
+                    self.assertGreater(len(spilled_db_bytes), spill_ps)
+                    self.assertEqual(spilled_db_bytes[:spill_ps], b"\x00" * spill_ps)
+                    self.assertTrue(any(spilled_db_bytes[spill_ps:]))
+                    self.assertEqual(spilled_j_bytes[:8], self.helper._ROLLBACK_JOURNAL_MAGIC)
+                    self.assertEqual(struct.unpack_from(">I", spilled_j_bytes, 16)[0], 0)
+
+                    # check_only validates without modifying disk.
+                    cdb = ws / "spilled-check-only.db"
+                    cj = cdb.with_name(cdb.name + "-journal")
+                    cdb.write_bytes(spilled_db_bytes)
+                    cj.write_bytes(spilled_j_bytes)
+                    self.assertEqual(self.helper.reconcile_databases(ws, [cdb], check_only=True), [])
+                    self.assertEqual(cdb.read_bytes(), spilled_db_bytes)
+                    self.assertEqual(cj.read_bytes(), spilled_j_bytes)
+
+                    # Startup reconcile & live open recover under exclusive lock, rolling primary back to 0 bytes.
+                    for mode in ("startup", "live"):
+                        sdb = ws / f"spilled-{mode}.db"
+                        sj = sdb.with_name(sdb.name + "-journal")
+                        sdb.write_bytes(spilled_db_bytes)
+                        sj.write_bytes(spilled_j_bytes)
+                        if mode == "startup":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [sdb], check_only=False), [])
+                        else:
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(sdb))
+                        self.assertEqual(sdb.stat().st_size, 0)
+                        self.assertFalse(sj.exists())
+                        # Subsequent normal SQLite write works cleanly in DELETE mode.
+                        wc = sqlite3.connect(str(sdb), isolation_level=None)
+                        try:
+                            wc.execute("PRAGMA journal_mode=DELETE")
+                            wc.execute("CREATE TABLE ok (x INT)")
+                            wc.execute("INSERT INTO ok VALUES (7)")
+                            self.assertEqual(wc.execute("SELECT x FROM ok").fetchall(), [(7,)])
+                        finally:
+                            wc.close()
+                        _assert_delete_on_disk(self, sdb)
+
+                    # Staged profile import also rolls back spilled initial primary cleanly.
+                    staged = root / "staged-spilled-profile"
+                    staged.mkdir()
+                    (staged / "state.db").write_bytes(spilled_db_bytes)
+                    (staged / "state.db-journal").write_bytes(spilled_j_bytes)
+                    self.assertEqual(self.helper.prepare_imported_profile_for_nfs(staged), [])
+                    self.assertEqual((staged / "state.db").stat().st_size, 0)
+                    self.assertFalse((staged / "state.db-journal").exists())
+
+                    # Negative cases: unrelated companions or non-zero page-1 bytes must fail closed untouched.
+                    presync_zero_j = (b"\x00" * 8) + spilled_j_bytes[8:]
+                    nonzero_p1_start = b"X" + spilled_db_bytes[1:]
+                    nonzero_p1_mid = spilled_db_bytes[:100] + b"Z" + spilled_db_bytes[101:]
+                    for bad_label, db_data, suffix, comp_data in (
+                        ("presync-zero-magic-journal", spilled_db_bytes, "-journal", presync_zero_j),
+                        ("empty-journal", spilled_db_bytes, "-journal", b""),
+                        ("unrelated-journal-text", spilled_db_bytes, "-journal", b"not-a-sqlite-journal"),
+                        ("orphan-wal", spilled_db_bytes, "-wal", b""),
+                        ("orphan-shm", spilled_db_bytes, "-shm", b""),
+                        ("nonzero-page1-offset0", nonzero_p1_start, "-journal", spilled_j_bytes),
+                        ("nonzero-page1-offset100", nonzero_p1_mid, "-journal", spilled_j_bytes),
+                    ):
+                        bdb = ws / f"bad-spilled-{bad_label}.db"
+                        bc = bdb.with_name(bdb.name + suffix)
+                        bdb.write_bytes(db_data)
+                        bc.write_bytes(comp_data)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.reconcile_databases(ws, [bdb], check_only=False)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(bdb.read_bytes(), db_data)
+                        self.assertEqual(bc.read_bytes(), comp_data)
+
     def test_governed_home_boundary_and_mount_device_retry_or_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -4424,10 +4656,13 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                             ce.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
                             for i in range(40):
                                 ce.execute("INSERT INTO t VALUES (?, ?)", (i, "x" * 2000))
+                            spilled_primary = seed_e.read_bytes()
                             init_j = seed_e.with_name(seed_e.name + "-journal").read_bytes()
                             ce.execute("ROLLBACK")
                         finally:
                             ce.close()
+                        self.assertGreater(len(spilled_primary), 4096)
+                        self.assertEqual(spilled_primary[:4096], b"\x00" * 4096)
                         empty_board = kdir / "empty-hot-board.db"
                         empty_board.write_bytes(b"")
                         empty_board.with_name(empty_board.name + "-journal").write_bytes(init_j)
@@ -4437,6 +4672,32 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         finally:
                             kempty.close()
                         _assert_delete_on_disk(self, empty_board)
+
+                        # Keep the actual spilled non-empty zero-header primary DB paired with its
+                        # synced init_db_size=0 hot journal and verify BOTH connect() and repair_db()
+                        # roll it back under lock without misclassifying it as corrupt.
+                        spilled_board = kdir / "spilled-hot-board.db"
+                        spilled_board.write_bytes(spilled_primary)
+                        spilled_board.with_name(spilled_board.name + "-journal").write_bytes(init_j)
+                        kspilled = kanban_connect_mod.connect(db_path=spilled_board)
+                        try:
+                            self.assertEqual(kspilled.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+                            kspilled.execute(
+                                "INSERT INTO tasks (id, title, status, created_at) VALUES ('sp1', 'recovered', 'todo', 1700000098)"
+                            )
+                            kspilled.commit()
+                        finally:
+                            kspilled.close()
+                        self.assertEqual(list(kdir.glob("spilled-hot-board.db*.corrupt*")), [])
+                        _assert_delete_on_disk(self, spilled_board)
+
+                        spilled_rep = kdir / "spilled-repair-board.db"
+                        spilled_rep.write_bytes(spilled_primary)
+                        spilled_rep.with_name(spilled_rep.name + "-journal").write_bytes(init_j)
+                        self.assertEqual(kanban_connect_mod.repair_db(db_path=spilled_rep).status, "ok")
+                        self.assertEqual(spilled_rep.stat().st_size, 0)
+                        self.assertFalse(spilled_rep.with_name(spilled_rep.name + "-journal").exists())
+                        self.assertEqual(list(kdir.glob("spilled-repair-board.db*.corrupt*")), [])
 
                         # Cached Kanban board externally replaced with WAL + complete -shm:
                         # is_wal_store_for_nfs detects WAL without opening SQLite/-shm, then connect()
@@ -4584,6 +4845,77 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                         finally:
                             kp2.close()
                         _assert_delete_on_disk(self, presync_board)
+
+    def test_profile_clone_all_excludes_state_db_journal_without_relaxing_orphan_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            profiles_mod = modules["profiles"]
+            state_wal_mod = modules["state_wal"]
+            apply_cfg = _load_module("cetirun_apply_config_clone_test", APPLY_HELPER)
+
+            hermes_dir = fx["home"] / ".hermes"
+            hermes_dir.mkdir(parents=True, exist_ok=True)
+            (hermes_dir / "config.yaml").write_text("model: default\n", encoding="utf-8")
+
+            # Seed default profile state.db in DELETE mode plus an interrupted state.db-journal.
+            state_db = hermes_dir / "state.db"
+            sc = sqlite3.connect(str(state_db), isolation_level=None)
+            try:
+                sc.execute("PRAGMA journal_mode=DELETE")
+                sc.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+                sc.execute("INSERT INTO sessions VALUES ('s1')")
+                sc.execute("BEGIN EXCLUSIVE")
+                sc.execute("INSERT INTO sessions VALUES ('s2-uncommitted')")
+                interrupted_journal = state_db.with_name("state.db-journal").read_bytes()
+                sc.execute("ROLLBACK")
+            finally:
+                sc.close()
+            state_db.with_name("state.db-journal").write_bytes(interrupted_journal)
+
+            # Also seed an unrelated existing profile to verify restart scan stays healthy.
+            unrelated = hermes_dir / "profiles" / "unrelated"
+            unrelated.mkdir(parents=True, exist_ok=True)
+            uc = sqlite3.connect(str(unrelated / "state.db"), isolation_level=None)
+            try:
+                uc.execute("PRAGMA journal_mode=DELETE")
+                uc.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+            finally:
+                uc.close()
+
+            self.assertIn("state.db-journal", profiles_mod._CLONE_ALL_HISTORY_EXCLUDE_ROOT)
+            self.assertIn("state.db-journal", profiles_mod._DEFAULT_EXPORT_EXCLUDE_ROOT)
+            self.assertIn("response_store.db-journal", profiles_mod._DEFAULT_EXPORT_EXCLUDE_ROOT)
+
+            env = {
+                "HOME": str(fx["home"]),
+                "HERMES_HOME": str(hermes_dir),
+                "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                "CETIRUN_HERMES_NFS_HOME": "true",
+            }
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                    mock.patch.dict(os.environ, env):
+                self._reset_caches()
+                cloned_dir = profiles_mod.create_profile("cloned-all", clone_from="default", clone_all=True)
+                self.assertFalse((cloned_dir / "state.db").exists())
+                self.assertFalse((cloned_dir / "state.db-wal").exists())
+                self.assertFalse((cloned_dir / "state.db-shm").exists())
+                self.assertFalse((cloned_dir / "state.db-journal").exists())
+
+                # Startup scan across default + cloned + unrelated profiles succeeds cleanly.
+                self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
+
+                # Orphan rollback journal check itself is NOT relaxed: a stray orphan state.db-journal
+                # in a profile without state.db still fails closed with preservation guidance.
+                (cloned_dir / "state.db-journal").write_bytes(interrupted_journal)
+                with self.assertRaisesRegex(apply_cfg.RetainedWALError, "orphan rollback journal"):
+                    apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False)
+                self.assertEqual((cloned_dir / "state.db-journal").read_bytes(), interrupted_journal)
 
 
 if __name__ == "__main__":
