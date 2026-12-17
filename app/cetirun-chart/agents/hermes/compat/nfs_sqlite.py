@@ -1004,9 +1004,15 @@ def _parse_rollback_journal_header(
     return True, (magic, n_page, nonce, init_db_size, sector_size, page_size)
 
 
-def _is_truncated_zero_init_journal_header(partial: bytes, sector_size: int, page_size: int) -> bool:
+def _is_truncated_chained_journal_header(
+    partial: bytes,
+    sector_size: int,
+    page_size: int,
+    *,
+    expected_init_db_size: int,
+) -> bool:
     """Return True iff partial (1..27 bytes) is a valid prefix of a chained SQLite
-    rollback journal header for an init_db_size=0 transaction."""
+    rollback journal header matching expected_init_db_size, sector_size, and page_size."""
     rem = len(partial)
     if rem <= 0 or rem >= _ROLLBACK_JOURNAL_HEADER_SIZE:
         return False
@@ -1021,7 +1027,7 @@ def _is_truncated_zero_init_journal_header(partial: bytes, sector_size: int, pag
             return False
     if rem > 16:
         init_prefix = partial[16:min(rem, 20)]
-        if any(init_prefix):
+        if init_prefix != struct.pack(">I", expected_init_db_size)[:len(init_prefix)]:
             return False
     if rem > 20:
         sector_prefix = partial[20:min(rem, 24)]
@@ -1034,49 +1040,62 @@ def _is_truncated_zero_init_journal_header(partial: bytes, sector_size: int, pag
     return True
 
 
-_MAX_PRESYNC_FALLBACK_SCAN_PAGES = 4096
+_PRESYNC_SCAN_CHUNK_BYTES = 1024 * 1024
 
 
-def _matches_reused_presync_record(
+def _matches_reused_presync_data(
     db_fd: int,
     init_db_size: int,
     page_size: int,
     pgno: int,
-    j_page: bytes,
+    j_data: bytes,
 ) -> bool:
-    """Verify record 1 of a full-length pre-sync (zero-magic) rollback journal against the
-    still-untouched primary DB.
+    """Verify record-1 page bytes (full page_size or short-EOF prefix) of a pre-sync
+    (zero-magic) rollback journal against the still-untouched primary DB.
 
-    Covers the SQLite cold-journal reuse retry sequence: Update 1 wrote record 1 (pgno_1,
-    page[pgno_1], cksum_1) before sync and stopped; Update 2 reused the file without
-    truncation, wrote a new pre-sync header with nonce_2, and stopped before replacing the
-    checksum (right after header write, after pgno_2, mid-page, or after full page write).
+    Covers both single-attempt pre-sync interruption and SQLite's cold-journal reuse retry
+    sequence (Update 1 wrote full or short record 1 before sync and stopped; Update 2 reused
+    the file without truncation, wrote a new pre-sync header with nonce_2, and stopped before
+    finishing record 1 or replacing the checksum). Streams through db_fd in 1 MiB chunks on
+    the rare cross-page fallback so large databases (> 4096 pages) are never truncated, and
+    handles zero-tail pages (such as freelist/empty leaf pages) without false rejections.
     """
-    if len(j_page) != page_size or not (1 <= pgno <= init_db_size):
+    data_len = len(j_data)
+    if data_len <= 0 or data_len > page_size or not (1 <= pgno <= init_db_size):
         return False
-    p_page = _pread_exact(db_fd, (pgno - 1) * page_size, page_size)
-    if len(p_page) != page_size:
+    p_data = _pread_exact(db_fd, (pgno - 1) * page_size, data_len)
+    if len(p_data) != data_len:
         return False
-    if j_page == p_page:
+    if j_data == p_data:
         return True
-    # Locate the first differing byte between j_page and primary page pgno.
+    if data_len < 16:
+        return False
+    # Locate the first differing byte between j_data and primary page pgno.
     mismatch_idx = 0
-    while mismatch_idx < page_size and j_page[mismatch_idx] == p_page[mismatch_idx]:
+    while mismatch_idx < data_len and j_data[mismatch_idx] == p_data[mismatch_idx]:
         mismatch_idx += 1
-    tail_len = page_size - mismatch_idx
-    tail_bytes = j_page[mismatch_idx:]
-    allow_split = mismatch_idx > 0 and tail_len >= 16 and any(tail_bytes)
-    scan_limit = min(init_db_size, _MAX_PRESYNC_FALLBACK_SCAN_PAGES)
-    for cand_pgno in range(1, scan_limit + 1):
-        if cand_pgno == pgno:
-            continue
-        cand_page = _pread_exact(db_fd, (cand_pgno - 1) * page_size, page_size)
-        if len(cand_page) != page_size:
-            continue
-        if j_page == cand_page:
-            return True
-        if allow_split and tail_bytes == cand_page[mismatch_idx:]:
-            return True
+    tail_len = data_len - mismatch_idx
+    tail_bytes = j_data[mismatch_idx:]
+    allow_split = mismatch_idx > 0 and tail_len >= 16
+    pages_per_chunk = max(1, _PRESYNC_SCAN_CHUNK_BYTES // page_size)
+    cand_start = 1
+    while cand_start <= init_db_size:
+        count = min(pages_per_chunk, init_db_size - cand_start + 1)
+        chunk = _pread_exact(db_fd, (cand_start - 1) * page_size, count * page_size)
+        if len(chunk) < page_size:
+            break
+        chunk_view = memoryview(chunk)
+        avail_pages = len(chunk) // page_size
+        for idx in range(avail_pages):
+            cand_pgno = cand_start + idx
+            if cand_pgno == pgno:
+                continue
+            off = idx * page_size
+            if chunk_view[off : off + data_len] == j_data:
+                return True
+            if allow_split and chunk_view[off + mismatch_idx : off + data_len] == tail_bytes:
+                return True
+        cand_start += avail_pages
     return False
 
 
@@ -1131,7 +1150,9 @@ def _verify_genuine_rollback_journal_fd(
             rem = size - offset
             if rem < _ROLLBACK_JOURNAL_HEADER_SIZE:
                 partial = _pread_exact(journal_fd, offset, rem)
-                if len(partial) == rem and _is_truncated_zero_init_journal_header(partial, sector_size, page_size):
+                if len(partial) == rem and _is_truncated_chained_journal_header(
+                    partial, sector_size, page_size, expected_init_db_size=0
+                ):
                     return True, ""
                 return False, "is not a recognized SQLite rollback journal"
             sub_hdr = _pread_exact(journal_fd, offset, _ROLLBACK_JOURNAL_HEADER_SIZE)
@@ -1165,20 +1186,29 @@ def _verify_genuine_rollback_journal_fd(
                 and db_fd >= 0
                 and db_size == init_db_size * page_size
                 and 1 <= pgno <= init_db_size
-                and _matches_reused_presync_record(db_fd, init_db_size, page_size, pgno, rec[4 : 4 + page_size])
+                and _matches_reused_presync_data(db_fd, init_db_size, page_size, pgno, rec[4 : 4 + page_size])
             ):
                 return True, ""
-    if n_page == 0 and size >= sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE:
-        next_hdr = _pread_exact(journal_fd, sector_size, _ROLLBACK_JOURNAL_HEADER_SIZE)
-        next_ok, next_parsed = _parse_rollback_journal_header(next_hdr, page_size, primary_is_empty=False)
-        if next_ok and next_parsed is not None and next_parsed[4] == sector_size and next_parsed[5] == page_size:
-            next_pad = min(size - sector_size, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
-            if next_pad <= 0 or _is_all_zero_range(journal_fd, sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE, next_pad):
+    if n_page == 0 and size > sector_size:
+        rem_next = size - sector_size
+        if rem_next < _ROLLBACK_JOURNAL_HEADER_SIZE:
+            partial_next = _pread_exact(journal_fd, sector_size, rem_next)
+            if len(partial_next) == rem_next and _is_truncated_chained_journal_header(
+                partial_next, sector_size, page_size, expected_init_db_size=init_db_size
+            ):
                 return True, ""
+        else:
+            next_hdr = _pread_exact(journal_fd, sector_size, _ROLLBACK_JOURNAL_HEADER_SIZE)
+            next_ok, next_parsed = _parse_rollback_journal_header(next_hdr, page_size, primary_is_empty=False)
+            if next_ok and next_parsed is not None and next_parsed[4] == sector_size and next_parsed[5] == page_size:
+                next_pad = min(rem_next, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
+                if next_pad <= 0 or _is_all_zero_range(journal_fd, sector_size + _ROLLBACK_JOURNAL_HEADER_SIZE, next_pad):
+                    return True, ""
     # Interrupted write of the first journal record (both synced magic and pre-sync zero magic):
     # SQLite writes pgno (4 B), original page (page_size B), then pager_cksum (4 B) before
-    # syncing magic. Because pre-sync never mutates the primary DB, every written page byte and
-    # checksum prefix byte must match the primary DB's original page pgno.
+    # syncing magic. Because pre-sync never mutates the primary DB, written page bytes match
+    # primary DB page(s) even when SQLite reuses an un-truncated short-EOF cold journal with
+    # a new header nonce.
     if sector_size < size < sector_size + record_size:
         if size < sector_size + 4:
             if magic == b"\x00" * 8 and (n_page != 0 or db_fd < 0 or db_size != init_db_size * page_size):
@@ -1201,16 +1231,11 @@ def _verify_genuine_rollback_journal_fd(
         if magic == b"\x00" * 8:
             if n_page != 0 or db_fd < 0 or db_size != init_db_size * page_size:
                 return False, "is not a recognized SQLite rollback journal"
-            j_data = _pread_exact(journal_fd, sector_size + 4, data_len) if data_len > 0 else b""
             if data_len > 0:
-                p_data = _pread_exact(db_fd, (pgno - 1) * page_size, data_len)
-                if len(j_data) != data_len or j_data != p_data:
-                    return False, "is not a recognized SQLite rollback journal"
-            if size > sector_size + 4 + page_size:
-                ck_len = size - (sector_size + 4 + page_size)
-                j_ck = _pread_exact(journal_fd, sector_size + 4 + page_size, ck_len)
-                expected_ck = struct.pack(">I", _rollback_journal_page_cksum(j_data, nonce))
-                if len(j_ck) != ck_len or j_ck != expected_ck[:ck_len]:
+                j_data = _pread_exact(journal_fd, sector_size + 4, data_len)
+                if len(j_data) != data_len or not _matches_reused_presync_data(
+                    db_fd, init_db_size, page_size, pgno, j_data
+                ):
                     return False, "is not a recognized SQLite rollback journal"
             return True, ""
         if magic == _ROLLBACK_JOURNAL_MAGIC:

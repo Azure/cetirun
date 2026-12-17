@@ -1729,8 +1729,8 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     struct.pack_into(">I", bad_pgno, sector_size, 9999)
                     bad_init_size = bytearray(full_presync[: sector_size + 4])
                     struct.pack_into(">I", bad_init_size, 16, 999)
-                    bad_cksum = bytearray(full_presync[: sector_size + 4 + page_size + 2])
-                    bad_cksum[-1] ^= 0xFF
+                    bad_synced_cksum = bytearray(self.helper._ROLLBACK_JOURNAL_MAGIC + full_presync[8 : sector_size + 4 + page_size + 2])
+                    bad_synced_cksum[-1] ^= 0xFF
                     bad_npage = bytearray(full_presync[: sector_size + 4])
                     struct.pack_into(">I", bad_npage, 8, 1)
 
@@ -1738,7 +1738,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         ("mismatched-page-bytes", bytes(bad_page_bytes)),
                         ("out-of-range-pgno", bytes(bad_pgno)),
                         ("mismatched-init-db-size", bytes(bad_init_size)),
-                        ("mismatched-partial-cksum", bytes(bad_cksum)),
+                        ("mismatched-synced-partial-cksum", bytes(bad_synced_cksum)),
                         ("nonzero-npage-presync", bytes(bad_npage)),
                     ):
                         bdb = ws / f"bad-presync-{bad_label}.db"
@@ -2154,12 +2154,25 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     ck2_bytes = struct.pack(">I", self.helper._rollback_journal_page_cksum(alt_page, nonce2))
                     j_partial_cksum[sector_size + 4 + page_size : sector_size + 4 + page_size + 2] = ck2_bytes[:2]
 
+                    # Stop point (f): Short-EOF cold journal (Update 1 stopped 2B into checksum,
+                    # Update 2 wrote nonce2 and stopped before overwriting those 2 checksum bytes).
+                    j_short_mid_cksum = bytearray(j1[: sector_size + 4 + page_size + 2])
+                    struct.pack_into(">I", j_short_mid_cksum, 12, nonce2)
+
+                    # Stop point (g): Short-EOF cold journal (Update 1 stopped 200B into page[pgno1],
+                    # Update 2 wrote nonce2 + alt_pgno and stopped before overwriting page bytes).
+                    j_short_alt_pgno = bytearray(j1[: sector_size + 4 + 200])
+                    struct.pack_into(">I", j_short_alt_pgno, 12, nonce2)
+                    struct.pack_into(">I", j_short_alt_pgno, sector_size, alt_pgno)
+
                     for label, reused_j in (
                         ("after-new-nonce", bytes(j_after_nonce2)),
                         ("after-alt-pgno", bytes(j_after_alt_pgno)),
                         ("mid-alt-page", bytes(j_mid_alt_page)),
                         ("full-alt-page-stale-cksum", bytes(j_full_alt_page)),
                         ("partial-cksum-overwrite", bytes(j_partial_cksum)),
+                        ("short-eof-mid-cksum", bytes(j_short_mid_cksum)),
+                        ("short-eof-alt-pgno", bytes(j_short_alt_pgno)),
                     ):
                         for mode in ("check-only", "startup", "live"):
                             pdb = ws / f"projects-{label}-{mode}.db"
@@ -2211,6 +2224,89 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             self.helper.reconcile_databases(ws, [bdb], check_only=False)
                         assert_ambiguous_guidance(ctx.exception)
                         self.assertEqual(bj.read_bytes(), bad_j)
+
+                    # Large DB (> 4096 pages): cross-page cold-journal fallback must stream past
+                    # page 4096 without truncating the scan.
+                    big_db = root / "big-reused-presync.db"
+                    cb = sqlite3.connect(str(big_db), isolation_level=None)
+                    try:
+                        cb.execute("PRAGMA page_size=512")
+                        cb.execute("PRAGMA journal_mode=DELETE")
+                        cb.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)")
+                        cb.execute("BEGIN")
+                        for i in range(4600):
+                            cb.execute("INSERT INTO big VALUES (?, ?)", (i, f"row-{i}-" + ("q" * 400)))
+                        cb.execute("COMMIT")
+                    finally:
+                        cb.close()
+                    big_orig = big_db.read_bytes()
+                    cb2 = sqlite3.connect(str(big_db), isolation_level=None)
+                    try:
+                        cb2.execute("BEGIN EXCLUSIVE")
+                        cb2.execute("UPDATE big SET body = ? WHERE id = 4599", ("z" * 400,))
+                        j_big = big_db.with_name(big_db.name + "-journal").read_bytes()
+                        cb2.execute("ROLLBACK")
+                    finally:
+                        cb2.close()
+                    b_sec = struct.unpack_from(">I", j_big, 20)[0]
+                    b_pgno1 = struct.unpack_from(">I", j_big, b_sec)[0]
+                    b_nonce1 = struct.unpack_from(">I", j_big, 12)[0]
+                    self.assertGreater(b_pgno1, 4096)
+                    j_big_reused = bytearray(j_big[: b_sec + 4 + 512 + 4])
+                    struct.pack_into(">I", j_big_reused, 12, (b_nonce1 ^ 0x55555555) & 0xFFFFFFFF)
+                    struct.pack_into(">I", j_big_reused, b_sec, 1)
+                    big_target = ws / "big-reused.db"
+                    big_target.write_bytes(big_orig)
+                    big_target.with_name(big_target.name + "-journal").write_bytes(bytes(j_big_reused))
+                    self.assertEqual(self.helper.reconcile_databases(ws, [big_target], check_only=False), [])
+
+                    # Zero-tail page overwritten mid-page by a cross-page retry must also succeed.
+                    zt_db = root / "zero-tail-reused.db"
+                    cz = sqlite3.connect(str(zt_db), isolation_level=None)
+                    try:
+                        cz.execute("PRAGMA journal_mode=DELETE")
+                        cz.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                        for i in range(1, 30):
+                            cz.execute("INSERT INTO t VALUES (?, ?)", (i, "e" * 500))
+                        cz.execute("DELETE FROM t WHERE id > 2")
+                    finally:
+                        cz.close()
+                    zt_orig = zt_db.read_bytes()
+                    zero_tail_pg = next(
+                        pno
+                        for pno in range(1, len(zt_orig) // 4096 + 1)
+                        if not any(zt_orig[(pno - 1) * 4096 + 200 : pno * 4096])
+                    )
+                    other_pg = 1 if zero_tail_pg != 1 else 2
+                    z_page = zt_orig[(zero_tail_pg - 1) * 4096 : zero_tail_pg * 4096]
+                    o_page = zt_orig[(other_pg - 1) * 4096 : other_pg * 4096]
+                    hdr_z = (b"\x00" * 8) + struct.pack(">IIIII", 0, 0x77778888, len(zt_orig) // 4096, 512, 4096)
+                    hdr_z += b"\x00" * (512 - len(hdr_z))
+                    rec_z = struct.pack(">I", other_pg) + (o_page[:200] + z_page[200:]) + struct.pack(">I", 0xDEADBEEF)
+                    zt_target = ws / "zero-tail-target.db"
+                    zt_target.write_bytes(zt_orig)
+                    zt_target.with_name(zt_target.name + "-journal").write_bytes(hdr_z + rec_z)
+                    self.assertEqual(self.helper.reconcile_databases(ws, [zt_target], check_only=False), [])
+
+                    # Populated DB (init_db_size > 0, n_page == 0) with truncated 2nd chained header (1..27B).
+                    s1_n0 = self.helper._ROLLBACK_JOURNAL_MAGIC + struct.pack(
+                        ">IIIII", 0, 0x11112222, init_db_size, sector_size, page_size
+                    )
+                    s1_n0 += b"\x00" * (sector_size - len(s1_n0))
+                    s2_valid = (b"\x00" * 8) + struct.pack(">III", 0, 0x33334444, init_db_size)
+                    for trunc_len in (4, 8, 12, 20):
+                        tdb = ws / f"pop-npage0-trunc-{trunc_len}.db"
+                        tdb.write_bytes(orig_db)
+                        tdb.with_name(tdb.name + "-journal").write_bytes(s1_n0 + s2_valid[:trunc_len])
+                        self.assertEqual(self.helper.reconcile_databases(ws, [tdb], check_only=True), [])
+                    # Mismatched init_db_size in truncated 2nd header still fails closed.
+                    bad_s2 = (b"\x00" * 8) + struct.pack(">III", 0, 0x33334444, init_db_size + 7)
+                    bad_tdb = ws / "bad-pop-npage0-trunc.db"
+                    bad_tdb.write_bytes(orig_db)
+                    bad_tdb.with_name(bad_tdb.name + "-journal").write_bytes(s1_n0 + bad_s2)
+                    with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                        self.helper.reconcile_databases(ws, [bad_tdb], check_only=False)
+                    assert_ambiguous_guidance(ctx.exception)
 
                 # 2. Large first transaction spilling page 2+ before page 1 is written leaves a non-empty
                 #    primary with a zero-filled page 1 paired with a synced init_db_size=0 hot journal.
@@ -2905,6 +3001,21 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
             file_path.write_text(patched_sources[rel], encoding="utf-8")
             return _load_module(mod_name, file_path)
 
+        state_wal = load_patched("cetirun_patched_hermes_state_wal", "hermes_state_wal.py", "patched_hermes_state_wal.py")
+        state_dbfile = load_patched(
+            "cetirun_patched_hermes_state_dbfile", "hermes_state_dbfile.py", "patched_hermes_state_dbfile.py"
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "cetirun_compat": compat_pkg,
+                "cetirun_compat.nfs_sqlite": compat_mod,
+                "hermes_state_wal": state_wal,
+                "hermes_state_dbfile": state_dbfile,
+            },
+        ):
+            state_mod = load_patched("cetirun_patched_hermes_state", "hermes_state.py", "patched_hermes_state.py")
+
         modules = {
             "compat_pkg": compat_pkg,
             "compat_mod": compat_mod,
@@ -2912,7 +3023,9 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
             "sqlite_util": load_patched("cetirun_patched_sqlite_util", "hermes_cli/sqlite_util.py", "patched_sqlite_util.py"),
             "plugin_storage": load_patched("cetirun_patched_plugin_storage", "plugins/plugin_storage.py", "patched_plugin_storage.py"),
             "kanban_connect": load_patched("cetirun_patched_kanban_connect", "hermes_cli/kanban_db_connect.py", "patched_kanban_db_connect.py"),
-            "state_wal": load_patched("cetirun_patched_hermes_state_wal", "hermes_state_wal.py", "patched_hermes_state_wal.py"),
+            "state_wal": state_wal,
+            "state_dbfile": state_dbfile,
+            "state": state_mod,
         }
         home = root / "home"
         hermes_dir = home / ".hermes"
@@ -2930,6 +3043,8 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
             "cetirun_compat.nfs_sqlite": modules["compat_mod"],
             "hermes_cli.sqlite_util": modules["sqlite_util"],
             "hermes_state_wal": modules["state_wal"],
+            "hermes_state_dbfile": modules["state_dbfile"],
+            "hermes_state": modules["state"],
         }
 
     def test_rendered_managed_overlay_enforces_delete_for_converted_and_runtime_profiles(self):
@@ -4916,6 +5031,82 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 with self.assertRaisesRegex(apply_cfg.RetainedWALError, "orphan rollback journal"):
                     apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False)
                 self.assertEqual((cloned_dir / "state.db-journal").read_bytes(), interrupted_journal)
+
+    def test_session_db_recovers_spilled_initial_and_quarantine_moves_journal_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fx = self._prepare_unreadable_managed_fixture(root)
+            modules = fx["modules"]
+            compat_mod = modules["compat_mod"]
+            state_mod = modules["state"]
+            state_dbfile_mod = modules["state_dbfile"]
+            state_wal_mod = modules["state_wal"]
+            apply_cfg = _load_module("cetirun_apply_config_session_quarantine_test", APPLY_HELPER)
+
+            # Seed real spilled first-transaction primary + synced init_db_size=0 hot journal.
+            seed = root / "spilled-state-seed.db"
+            cs = sqlite3.connect(str(seed), isolation_level=None)
+            try:
+                cs.execute("PRAGMA journal_mode=DELETE")
+                cs.execute("PRAGMA cache_size=2")
+                cs.execute("BEGIN EXCLUSIVE")
+                cs.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)")
+                for i in range(40):
+                    cs.execute("INSERT INTO big VALUES (?, ?)", (i, "s" * 3500))
+                spilled_db_bytes = seed.read_bytes()
+                spilled_j_bytes = seed.with_name(seed.name + "-journal").read_bytes()
+                cs.execute("ROLLBACK")
+            finally:
+                cs.close()
+            self.assertGreater(len(spilled_db_bytes), 4096)
+            self.assertEqual(spilled_db_bytes[:4096], b"\x00" * 4096)
+
+            hermes_dir = fx["home"] / ".hermes"
+            spilled_profile = hermes_dir / "profiles" / "runtime-spilled"
+            spilled_profile.mkdir(parents=True, exist_ok=True)
+            spilled_state = spilled_profile / "state.db"
+            spilled_state.write_bytes(spilled_db_bytes)
+            spilled_state.with_name("state.db-journal").write_bytes(spilled_j_bytes)
+
+            env = {
+                "HOME": str(fx["home"]),
+                "HERMES_HOME": str(spilled_profile),
+                "HERMES_MANAGED_DIR": str(fx["managed_dir"]),
+                "CETIRUN_HERMES_NFS_HOME": "true",
+            }
+            with mock.patch.object(self.hermes_state_wal, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.object(state_wal_mod, "is_sqlite_wal_reset_vulnerable", return_value=False), \
+                    mock.patch.dict(sys.modules, self._patched_sys_modules(modules)), \
+                    mock.patch.object(compat_mod, "_MOUNTINFO_PATH", fx["nfs_home_mountinfo"]), \
+                    mock.patch.dict(os.environ, env):
+                self._reset_caches()
+                sdb = state_mod.SessionDB(db_path=spilled_state)
+                try:
+                    sdb.create_session("after-spilled-recovery", source="cli")
+                    self.assertFalse(sdb._wal_active)
+                    self.assertIsNotNone(sdb.get_session("after-spilled-recovery"))
+                finally:
+                    sdb.close()
+                _assert_delete_on_disk(self, spilled_state)
+                self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
+
+                # Direct quarantine_invalid_state_db on a damaged state.db + state.db-journal moves
+                # BOTH state.db and state.db-journal together so no orphan state.db-journal remains.
+                corrupt_profile = hermes_dir / "profiles" / "corrupt-with-journal"
+                corrupt_profile.mkdir(parents=True, exist_ok=True)
+                corrupt_state = corrupt_profile / "state.db"
+                corrupt_journal = corrupt_state.with_name("state.db-journal")
+                corrupt_state.write_bytes(b"clobbered-page-zero-not-sqlite")
+                corrupt_journal.write_bytes(spilled_j_bytes)
+                moved = state_dbfile_mod.quarantine_invalid_state_db(corrupt_state)
+                self.assertIsNotNone(moved)
+                self.assertFalse(corrupt_state.exists())
+                self.assertFalse(corrupt_journal.exists())
+                self.assertTrue(moved.exists())
+                self.assertTrue(Path(str(moved) + "-journal").exists())
+                self.assertEqual(Path(str(moved) + "-journal").read_bytes(), spilled_j_bytes)
+                # Startup scan across all profiles stays clean (no orphan state.db-journal left behind).
+                self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
 
 
 if __name__ == "__main__":

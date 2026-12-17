@@ -198,11 +198,51 @@ STATE_WAL_REPLACEMENTS = (
     ),
 )
 
+STATE_SHA256 = "dd50e9091ce6b9ebd76d157661bf82aa135d9c6bfe56ec57aed02b3cf901c4f2"
+STATE_REPLACEMENTS = (
+    (
+        '                    preflight_db_writability(self.db_path, db_label="state.db")\n'
+        '                    self._handle_quarantine_if_invalid(already_locked=lock_acquired)\n',
+        '                    preflight_db_writability(self.db_path, db_label="state.db")\n'
+        '                    from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n'
+        '                    ensure_store_delete_for_nfs(self.db_path)\n'
+        '                    self._handle_quarantine_if_invalid(already_locked=lock_acquired)\n',
+    ),
+    (
+        '                preflight_db_writability(self.db_path, db_label="state.db")\n'
+        '                self._handle_quarantine_if_invalid(already_locked=False)\n',
+        '                preflight_db_writability(self.db_path, db_label="state.db")\n'
+        '                from cetirun_compat.nfs_sqlite import ensure_store_delete_for_nfs\n'
+        '                ensure_store_delete_for_nfs(self.db_path)\n'
+        '                self._handle_quarantine_if_invalid(already_locked=False)\n',
+    ),
+)
+
+STATE_DBFILE_SHA256 = "76351e8319a0697d7acda37cd4421ac81e7ab8b1fd6bdc6259101916a76db5b6"
+STATE_DBFILE_REPLACEMENTS = (
+    (
+        '        try:\n'
+        '            path.rename(dest)\n'
+        '        except OSError as exc:\n'
+        '            logger.error("Failed to quarantine invalid %s: %s", path, exc)\n'
+        '            return None\n'
+        '        for suffix in ("-wal", "-shm"):\n',
+        '        try:\n'
+        '            path.rename(dest)\n'
+        '        except OSError as exc:\n'
+        '            logger.error("Failed to quarantine invalid %s: %s", path, exc)\n'
+        '            return None\n'
+        '        for suffix in ("-wal", "-shm", "-journal"):\n',
+    ),
+)
+
 TARGETS = (
     ("hermes_cli/profiles.py", PROFILES_SHA256, PROFILES_REPLACEMENTS),
     ("plugins/plugin_storage.py", PLUGIN_STORAGE_SHA256, PLUGIN_STORAGE_REPLACEMENTS),
     ("hermes_cli/sqlite_util.py", SQLITE_UTIL_SHA256, SQLITE_UTIL_REPLACEMENTS),
     ("hermes_cli/kanban_db_connect.py", KANBAN_CONNECT_SHA256, KANBAN_CONNECT_REPLACEMENTS),
+    ("hermes_state.py", STATE_SHA256, STATE_REPLACEMENTS),
+    ("hermes_state_dbfile.py", STATE_DBFILE_SHA256, STATE_DBFILE_REPLACEMENTS),
     ("hermes_state_wal.py", STATE_WAL_SHA256, STATE_WAL_REPLACEMENTS),
 )
 
