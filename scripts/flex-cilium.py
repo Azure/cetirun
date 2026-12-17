@@ -2160,6 +2160,34 @@ def _is_dedicated_flex_gateway_node_item(item, *, flex_label_key=DEFAULT_FLEX_EL
     return has_gw_taint and not provider_id.lower().startswith("azure://")
 
 
+def _daemonset_pod_label_selector(daemonsets_doc, ds_name, default_selector):
+    """Return a kubectl -l selector string from a DaemonSet's spec.selector.matchLabels when exact."""
+    items = daemonsets_doc.get("items") if isinstance(daemonsets_doc, dict) else None
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if meta.get("name") != ds_name:
+                continue
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            selector = spec.get("selector") if isinstance(spec.get("selector"), dict) else {}
+            match_labels = selector.get("matchLabels")
+            match_exprs = selector.get("matchExpressions")
+            if (
+                isinstance(match_labels, dict)
+                and match_labels
+                and not match_exprs
+                and all(
+                    isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+                    for k, v in match_labels.items()
+                )
+            ):
+                return ",".join(f"{k}={v}" for k, v in sorted(match_labels.items()))
+            break
+    return default_selector
+
+
 def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Collect a read-only cluster snapshot using explicit target flags and optional measurements.
 
@@ -2203,12 +2231,23 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         )
         or {}
     )
+    kp_selector = _daemonset_pod_label_selector(daemonsets_doc, "kube-proxy", "k8s-app=kube-proxy")
     kp_pods_doc = (
         runner.kubectl_get_absent_ok(
-            target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"]
+            target, ["get", "pods", "-n", "kube-system", "-l", kp_selector, "-o", "json"]
         )
         or {}
     )
+    if kp_selector == "k8s-app=kube-proxy" and not kp_pods_doc.get("items") and any(
+        isinstance(item, dict) and (item.get("metadata") or {}).get("name") == "kube-proxy"
+        for item in (daemonsets_doc.get("items") or [])
+    ):
+        kp_pods_doc = (
+            runner.kubectl_get_absent_ok(
+                target, ["get", "pods", "-n", "kube-system", "-l", "component=kube-proxy", "-o", "json"]
+            )
+            or kp_pods_doc
+        )
     unbounded_ds_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "daemonsets", "-n", "unbounded-system", "-o", "json"]) or {}
     )
@@ -2247,8 +2286,21 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     )
     gw_pool_nodes_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cetirun_cms_doc = (
-        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
+        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun-system", "-o", "json"])
+        or {}
     )
+    if not any(
+        isinstance(cm_item, dict)
+        and isinstance(cm_item.get("data"), dict)
+        and isinstance(cm_item["data"].get("platform.json"), str)
+        and cm_item["data"]["platform.json"].strip()
+        for cm_item in cetirun_cms_doc.get("items", [])
+    ):
+        legacy_cms_doc = (
+            runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
+        )
+        if legacy_cms_doc.get("items"):
+            cetirun_cms_doc = legacy_cms_doc
 
     cilium_data = cilium_cm.get("data", {}) if isinstance(cilium_cm.get("data"), dict) else {}
     aks_network = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}

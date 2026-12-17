@@ -3133,7 +3133,7 @@ def _make_healthy_live_runner(
                     return completed(json.dumps({
                         "items": [{"metadata": {"name": "istio-asm-1-31", "labels": {"istio.io/rev": "asm-1-31"}}}],
                     }))
-                if "configmaps" in cmd and "cetirun" in cmd:
+                if "configmaps" in cmd and ("cetirun-system" in cmd or "cetirun" in cmd):
                     return completed(json.dumps({"items": copy.deepcopy(cetirun_platform_cm_items or [])}))
                 if "configmap" in cmd and "unbounded-net-config" in cmd:
                     if unbounded_manage_same_site_routes is None:
@@ -12141,6 +12141,62 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
         )
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_octal_ok)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_octal_ok)["status"], "healthy")
+
+    def test_aks_component_kube_proxy_selector_and_cetirun_system_platform_configmap(self):
+        # AKS v1.37+ kube-proxy DaemonSet uses matchLabels {component: kube-proxy, tier: node}
+        # rather than upstream kubeadm's k8s-app=kube-proxy, and CetiRun deploys platform.json
+        # into cetirun-system by default.
+        base_runner, _, _ = _make_healthy_live_runner()
+        orig_get_json = base_runner.kubectl_json
+        orig_absent_ok = base_runner.kubectl_get_absent_ok
+
+        schema_valid_plat = json.loads((EXAMPLES_DIR / "platform-v2.json.example").read_text(encoding="utf-8"))
+        schema_valid_plat["pools"] = {"flex-site-a": schema_valid_plat["pools"]["flex-site-a"]}
+        schema_valid_plat["pools"]["flex-site-a"]["allowedHomeStorageClasses"] = ["flex-nfs-site-a"]
+
+        def _aks_kubectl_json(tgt, args, **kw):
+            doc = orig_get_json(tgt, args, **kw)
+            if args[:4] == ["get", "daemonsets", "-n", "kube-system"] and isinstance(doc, dict):
+                doc = copy.deepcopy(doc)
+                for item in doc.get("items", []):
+                    if (item.get("metadata") or {}).get("name") == "kube-proxy":
+                        item["spec"] = {
+                            "selector": {"matchLabels": {"component": "kube-proxy", "tier": "node"}}
+                        }
+            return doc
+
+        def _aks_absent_ok(tgt, args, **kw):
+            if args[:4] == ["get", "pods", "-n", "kube-system"] and "-l" in args:
+                sel = args[args.index("-l") + 1]
+                if sel == "k8s-app=kube-proxy":
+                    return {"items": []}
+                if sel == "component=kube-proxy,tier=node":
+                    return orig_absent_ok(tgt, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"], **kw)
+            if args[:2] == ["get", "configmaps"] and "-n" in args:
+                ns = args[args.index("-n") + 1]
+                if ns == "cetirun-system":
+                    return {
+                        "items": [
+                            {
+                                "metadata": {"name": "cetirun-sandbox-platform", "namespace": "cetirun-system"},
+                                "data": {"platform.json": json.dumps(schema_valid_plat)},
+                            }
+                        ]
+                    }
+                if ns == "cetirun":
+                    return None
+            return orig_absent_ok(tgt, args, **kw)
+
+        with patch.object(base_runner, "kubectl_json", side_effect=_aks_kubectl_json), patch.object(
+            base_runner, "kubectl_get_absent_ok", side_effect=_aks_absent_ok
+        ):
+            snap_aks = flex.collect_live_snapshot(
+                valid_target(), base_runner, measurements=_synthetic_live_measurements()
+            )
+        self.assertTrue(snap_aks["cniOwnership"]["aksServiceOwnerPresent"])
+        self.assertEqual(snap_aks["csi"]["expectedHomeStorageClassesByPool"], {"flex-site-a": ["flex-nfs-site-a"]})
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_aks)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap_aks)["status"], "healthy")
 
 
 if __name__ == "__main__":
