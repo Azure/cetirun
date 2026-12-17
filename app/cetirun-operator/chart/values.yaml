@@ -99,7 +99,11 @@ cetiadmin:
     # A token audience that the API server accepts, and the API server
     # addresses after Service translation. When the environment file leaves
     # them out, make deploy reads them from the target and verifies the audience.
-    # It reads the addresses only when apiServer is the in-cluster Service.
+    # For direct chart installations, read the published service account issuer
+    # with `kubectl get --raw /.well-known/openid-configuration` (for example the
+    # OIDC issuer URL on OIDC-enabled AKS clusters) and verify that the API
+    # server accepts it. It reads the addresses only when apiServer is the
+    # in-cluster Service.
     apiAudience: ""
     caConfigMapName: kube-root-ca.crt
     apiEgressCIDRs: []
@@ -225,8 +229,10 @@ sandboxAdmission:
   # Admission does not inherit the Operator's acrDockerSecret or Agent pull credentials.
   chartPullSecretName: ""
   # -- Base64-encoded PEM CA bundle supplied by the platform issuer. Required
-  # when enforce=true. Helm checks encoding/framing, not certificate trust,
-  # expiry, CA constraints, or the serving certificate's subject names.
+  # when enforce=true or when CetiAdmin is enabled. Helm checks encoding/framing,
+  # not certificate trust, expiry, CA constraints, or the serving certificate's
+  # subject names. make deploy and the CetiAdmin check hook require basicConstraints
+  # CA:TRUE and keyUsage keyCertSign on each CA certificate in the bundle.
   caBundle: ""
   # -- Exact authenticated Kubernetes usernames/groups allowed to administer
   # configuration. At least one nonempty list is required even before enforce.
