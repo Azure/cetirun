@@ -1120,12 +1120,16 @@ class ExampleAssetsTests(unittest.TestCase):
             self.assertFalse(pool["registration"]["Available"])
             self.assertFalse(pool["registration"]["Capabilities"]["skillsStorage"])
             self.assertFalse(pool["platform"]["adapter"]["qualified"])
+            ingress_ports = [p["port"] for p in pool["platform"]["topology"]["ingress"][0]["ports"]]
+            self.assertEqual(ingress_ports, [18789, 7681, 8642, 9120])
 
     def test_example_yaml_files_parse_and_match_v1_invariants(self):
         try:
             import yaml
         except ImportError:
             self.skipTest("PyYAML not installed")
+        import shutil
+        import tomllib
 
         yaml_files = sorted(EXAMPLES_DIR.glob("*.yaml"))
         self.assertEqual(
@@ -1133,18 +1137,79 @@ class ExampleAssetsTests(unittest.TestCase):
             [
                 "cilium-values.yaml",
                 "csi-driver-nfs-values.yaml",
+                "observability-alert-rule.yaml",
                 "observability-values-overlay.yaml",
                 "runtimeclasses.yaml",
                 "sandbox-and-team.yaml",
+                "unbounded-net.yaml",
             ],
         )
 
+        # 1. Cilium values for Unbounded-Net single-layer WireGuard (kubernetes IPAM, native routing, no KPR, no socketLB, no Cilium WG)
         cilium_vals = yaml.safe_load((EXAMPLES_DIR / "cilium-values.yaml").read_text(encoding="utf-8"))
-        self.assertTrue(cilium_vals["socketLB"]["enabled"])
-        self.assertTrue(cilium_vals["socketLB"]["hostNamespaceOnly"])
-        self.assertTrue(cilium_vals["kubeProxyReplacement"])
-        self.assertTrue(cilium_vals["encryption"]["strictMode"]["egress"]["enabled"])
-        self.assertTrue(cilium_vals["encryption"]["strictMode"]["ingress"]["enabled"])
+        self.assertEqual(cilium_vals["ipam"]["mode"], "kubernetes")
+        self.assertNotIn("operator", cilium_vals["ipam"])
+        self.assertEqual(cilium_vals["routingMode"], "native")
+        self.assertNotIn("tunnelProtocol", cilium_vals)
+        self.assertEqual(cilium_vals["ipv4NativeRoutingCIDR"], "10.83.0.0/16")
+        self.assertIs(cilium_vals["enableIPv4Masquerade"], False)
+        native_routing_net = ipaddress.IPv4Network(cilium_vals["ipv4NativeRoutingCIDR"])
+        self.assertIsInstance(cilium_vals["devices"], list)
+        self.assertEqual(cilium_vals["devices"], ["eth+", "en+", "bond+"])
+        # Cilium 1.20.5 templates/cilium-configmap.yaml joins slice .Values.devices with spaces
+        # and cell/config.go splits on whitespace/commas without stripping braces.
+        rendered_cm_devices = " ".join(cilium_vals["devices"])
+        decoded_devices = [tok for tok in re.split(r"[\s,]+", rendered_cm_devices) if tok]
+        self.assertEqual(decoded_devices, ["eth+", "en+", "bond+"])
+        self.assertTrue(all("{" not in tok and "}" not in tok for tok in decoded_devices))
+        if shutil.which("helm"):
+            with tempfile.TemporaryDirectory() as chart_dir:
+                chart_path = Path(chart_dir)
+                (chart_path / "templates").mkdir(parents=True, exist_ok=True)
+                (chart_path / "Chart.yaml").write_text(
+                    "apiVersion: v2\nname: cilium-cm-stub\nversion: 1.20.5\n",
+                    encoding="utf-8",
+                )
+                (chart_path / "templates" / "cilium-configmap.yaml").write_text(
+                    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cilium-config\ndata:\n"
+                    "  routing-mode: {{ .Values.routingMode | quote }}\n"
+                    "  ipv4-native-routing-cidr: {{ .Values.ipv4NativeRoutingCIDR | quote }}\n"
+                    "  enable-ipv4-masquerade: {{ .Values.enableIPv4Masquerade | quote }}\n"
+                    '  {{- if kindIs "slice" .Values.devices }}\n'
+                    '  devices: {{ join " " .Values.devices | quote }}\n'
+                    "  {{- else if .Values.devices }}\n"
+                    "  devices: {{ .Values.devices | quote }}\n"
+                    "  {{- end }}\n",
+                    encoding="utf-8",
+                )
+                helm_cm = subprocess.run(
+                    [
+                        "helm",
+                        "template",
+                        "cilium",
+                        str(chart_path),
+                        "-f",
+                        str(EXAMPLES_DIR / "cilium-values.yaml"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(helm_cm.returncode, 0, helm_cm.stderr)
+                cm_doc = yaml.safe_load(helm_cm.stdout)
+                self.assertEqual(cm_doc["data"]["routing-mode"], "native")
+                self.assertEqual(cm_doc["data"]["ipv4-native-routing-cidr"], "10.83.0.0/16")
+                self.assertEqual(cm_doc["data"]["enable-ipv4-masquerade"], "false")
+                self.assertEqual(cm_doc["data"]["devices"], "eth+ en+ bond+")
+        self.assertIs(cilium_vals["kubeProxyReplacement"], False)
+        self.assertIs(cilium_vals["socketLB"]["enabled"], False)
+        self.assertIs(cilium_vals["encryption"]["enabled"], False)
+        self.assertIs(cilium_vals["bpf"]["masquerade"], False)
+        self.assertIs(cilium_vals["bpf"]["hostLegacyRouting"], True)
+        self.assertIs(cilium_vals["autoDirectNodeRoutes"], False)
+        self.assertIs(cilium_vals["directRoutingSkipUnreachable"], False)
+        self.assertEqual(cilium_vals["MTU"], 1420)
+        self.assertIs(cilium_vals["cni"]["exclusive"], False)
         self.assertEqual(cilium_vals["podAnnotations"]["adx-mon/scrape"], "true")
         self.assertEqual(cilium_vals["operator"]["replicas"], 2)
         self.assertEqual(cilium_vals["operator"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
@@ -1163,6 +1228,53 @@ class ExampleAssetsTests(unittest.TestCase):
             self.assertEqual(cilium_op_tols[no_schedule_key].get("effect"), "NoSchedule")
         self.assertNotIn("cetirun.microsoft.com/flex", cilium_op_tols)
 
+        # 2. Unbounded-Net manifests (Site, External/Internal GatewayPools, assignments, peerings)
+        unbounded_docs = [
+            d for d in yaml.safe_load_all((EXAMPLES_DIR / "unbounded-net.yaml").read_text(encoding="utf-8")) if d
+        ]
+        sites = {d["metadata"]["name"]: d for d in unbounded_docs if d["kind"] == "Site"}
+        gw_pools = {d["metadata"]["name"]: d for d in unbounded_docs if d["kind"] == "GatewayPool"}
+        assignments = [d for d in unbounded_docs if d["kind"] == "SiteGatewayPoolAssignment"]
+        peerings = [d for d in unbounded_docs if d["kind"] == "GatewayPoolPeering"]
+        self.assertEqual(set(sites), {"cluster", "flex-site-a", "flex-site-b"})
+        for site_doc in sites.values():
+            self.assertEqual(site_doc["apiVersion"], "unbounded-cloud.io/v1alpha3")
+            self.assertIs(site_doc["spec"]["manageCniPlugin"], False)
+            self.assertEqual(site_doc["spec"]["tunnelProtocol"], "WireGuard")
+            self.assertTrue(all(a["assignmentEnabled"] is True for a in site_doc["spec"]["podCidrAssignments"]))
+            for pca in site_doc["spec"]["podCidrAssignments"]:
+                for block in pca["cidrBlocks"]:
+                    self.assertTrue(ipaddress.IPv4Network(block).subnet_of(native_routing_net))
+        self.assertEqual(gw_pools["extgw1"]["spec"]["type"], "External")
+        self.assertEqual(gw_pools["extgw1"]["spec"]["tunnelProtocol"], "WireGuard")
+        self.assertIs(gw_pools["extgw1"]["spec"]["healthCheckSettings"]["enabled"], True)
+        self.assertTrue(all(a["spec"].get("tunnelProtocol") == "WireGuard" for a in assignments))
+        for site_suffix in ("site-a", "site-b"):
+            gw_name = f"flex-gw-{site_suffix}"
+            site_name = f"flex-{site_suffix}"
+            self.assertEqual(gw_pools[gw_name]["spec"]["type"], "Internal")
+            self.assertEqual(gw_pools[gw_name]["spec"]["tunnelProtocol"], "WireGuard")
+            self.assertIs(gw_pools[gw_name]["spec"]["healthCheckSettings"]["enabled"], True)
+            gw_sel = gw_pools[gw_name]["spec"]["nodeSelector"]
+            self.assertEqual(gw_sel, {"node-restriction.kubernetes.io/unbounded-gateway-pool": gw_name})
+            routed = set(gw_pools[gw_name]["spec"]["routedCidrs"])
+            self.assertTrue(routed)
+            self.assertTrue(routed.issubset(set(sites[site_name]["spec"]["localCidrs"])))
+            site_assigned_gws = {
+                gp
+                for a in assignments
+                if a["spec"].get("enabled") is True and site_name in a["spec"].get("sites", [])
+                for gp in a["spec"].get("gatewayPools", [])
+            }
+            self.assertEqual(site_assigned_gws, {gw_name})
+            self.assertTrue(
+                any(
+                    p["spec"].get("enabled") is True and set(p["spec"].get("gatewayPools", [])) == {"extgw1", gw_name}
+                    for p in peerings
+                )
+            )
+
+        # 3. csi-driver-nfs values, RuntimeClasses, Sandbox/AgentPolicy/Team
         csi_vals = yaml.safe_load((EXAMPLES_DIR / "csi-driver-nfs-values.yaml").read_text(encoding="utf-8"))
         self.assertEqual(csi_vals["controller"]["nodeSelector"]["kubernetes.azure.com/mode"], "system")
         self.assertTrue(any(t["key"] == "CriticalAddonsOnly" for t in csi_vals["controller"]["tolerations"]))
@@ -1183,12 +1295,134 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertEqual(kinds["Sandbox"]["spec"]["storage"]["home"]["accessMode"], "ReadWriteOnce")
         self.assertEqual(kinds["Team"]["spec"]["skills"], [])
 
-        obs_docs = list(yaml.safe_load_all((EXAMPLES_DIR / "observability-values-overlay.yaml").read_text(encoding="utf-8")))
-        self.assertEqual(len(obs_docs), 1)
-        self.assertEqual(obs_docs[0]["kind"], "AlertRule")
-        self.assertEqual(obs_docs[0]["apiVersion"], "adx-mon.azure.com/v1")
-        self.assertEqual(obs_docs[0]["metadata"]["name"], "flex-cilium-unhealthy")
-        self.assertIn("_endTime - 12m", obs_docs[0]["spec"]["query"])
+        # 4. cetirun-observability values overlay + Helm template validation
+        obs_chart = REPO_ROOT / "app" / "cetirun-observability" / "chart"
+        chart_defaults = yaml.safe_load((obs_chart / "values.yaml").read_text(encoding="utf-8"))
+        obs_overlay = yaml.safe_load((EXAMPLES_DIR / "observability-values-overlay.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("metrics", obs_overlay)
+        self.assertEqual(
+            obs_overlay["logs"]["platformNamespaces"],
+            [*chart_defaults["logs"]["platformNamespaces"], "unbounded-system"],
+        )
+        self.assertTrue(all(item["namespace"] == "kube-system" for item in obs_overlay["logs"]["platformPods"]))
+        if shutil.which("helm"):
+            helm_res = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "observability",
+                    str(obs_chart),
+                    "--namespace",
+                    "cetirun-system",
+                    "--set-string",
+                    "clusterName=example-flex-cluster",
+                    "--set-string",
+                    "adx.endpoint=https://example.westus.kusto.windows.net",
+                    "--set-string",
+                    "ingestor.clientId=66666666-6666-6666-6666-666666666666",
+                    "-f",
+                    str(EXAMPLES_DIR / "observability-values-overlay.yaml"),
+                ],
+                env={
+                    **os.environ,
+                    "KUBECONFIG": os.devnull,
+                    "HELM_REGISTRY_CONFIG": os.devnull,
+                    "HELM_REPOSITORY_CONFIG": os.devnull,
+                },
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(helm_res.returncode, 0, helm_res.stderr)
+            rendered_docs = [d for d in yaml.safe_load_all(helm_res.stdout) if d]
+            collector_cm = next(
+                d for d in rendered_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cetirun-adx-mon-collector"
+            )
+            routes = [
+                (t.get("namespace", ""), t.get("label-targets", {}), t["destination"])
+                for t in tomllib.loads(collector_cm["data"]["config.toml"])["host-log"][0]["static-pod-target"]
+            ]
+            self.assertIn(("unbounded-system", {}, "CetiRunLogs:Platform"), routes)
+            for pod_entry in obs_overlay["logs"]["platformPods"]:
+                self.assertIn((pod_entry["namespace"], pod_entry["labels"], "CetiRunLogs:Platform"), routes)
+
+        # 5. Companion AlertRule uses only metrics kept by cetirun-observability defaults
+        alert_docs = [
+            d for d in yaml.safe_load_all((EXAMPLES_DIR / "observability-alert-rule.yaml").read_text(encoding="utf-8")) if d
+        ]
+        self.assertEqual(len(alert_docs), 1)
+        self.assertEqual(alert_docs[0]["kind"], "AlertRule")
+        self.assertEqual(alert_docs[0]["apiVersion"], "adx-mon.azure.com/v1")
+        self.assertEqual(alert_docs[0]["metadata"]["name"], "flex-unbounded-cilium-unhealthy")
+        self.assertFalse(alert_docs[0]["metadata"]["name"].startswith("cetirun-"))
+        query = alert_docs[0]["spec"]["query"]
+        self.assertIn("_endTime - 12m", query)
+        self.assertIn("print Cluster = targetCluster", query)
+        self.assertIn("join kind=leftouter", query)
+        self.assertIn("coalesce(ReadyGateways, 0)", query)
+        # KQL datatable[...] row lists only accept scalar literals, never let-bound identifiers.
+        let_names = set(re.findall(r"\blet\s+([A-Za-z_]\w*)\s*=", query))
+        for dt_values in re.findall(r"\bdatatable\s*\([^)]*\)\s*\[([^\]]*)\]", query):
+            dt_idents = set(re.findall(r"\b([A-Za-z_]\w*)\b", dt_values)) - {
+                "true",
+                "false",
+                "null",
+                "datetime",
+                "timespan",
+                "real",
+                "long",
+                "int",
+                "dynamic",
+                "guid",
+            }
+            self.assertEqual(
+                dt_idents & let_names,
+                set(),
+                f"datatable literal list cannot reference let variables: {dt_idents & let_names}",
+            )
+        keep_res = [re.compile(p) for p in chart_defaults["metrics"]["keep"]]
+        drop_res = [re.compile(p) for p in chart_defaults["metrics"]["drop"]]
+        referenced_tables = set(re.findall(r"\b((?:Cilium|Kube)[A-Z]\w*)\b", query))
+        self.assertGreaterEqual(len(referenced_tables), 5)
+        for table in referenced_tables:
+            metric_name = re.sub(r"(?<!^)(?=[A-Z])", "_", table).lower()
+            self.assertTrue(
+                any(r.search(metric_name) for r in keep_res) and not any(r.search(metric_name) for r in drop_res),
+                f"{table} ({metric_name}) is not kept by cetirun-observability defaults",
+            )
+
+        # 6. README documents single-encapsulation Unbounded-Net + Cilium native routing exclusively
+        readme = (EXAMPLES_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("cluster-pool", readme)
+        self.assertNotIn("kubeProxyReplacement: true", readme)
+        self.assertNotIn("routingMode: tunnel", readme)
+        self.assertNotIn("UDP 8472", readme)
+        for required_phrase in (
+            "unbounded-net.yaml",
+            "yaml.safe_load",
+            "node.healthCheckPort",
+            "UDP 9997",
+            "routingMode: native",
+            "ipv4NativeRoutingCIDR",
+            "enableIPv4Masquerade: false",
+            "MTU: 1420",
+            "autoUpgradeProfile.upgradeChannel: none",
+            "CriticalAddonsOnly",
+            "unbounded-operator",
+            "gatewayWireguardPort",
+            "internal VNet IPs",
+            "internal LAN IPs",
+            "Azure/unbounded/issues/1308",
+            "cilium/cilium/issues/50366",
+            "localCidrs",
+            "node-restriction.kubernetes.io/unbounded-gateway-pool",
+            "--minify --flatten",
+            "externalTrafficPolicy: Local",
+            "alerter.endpoint",
+            "observability-values-overlay.yaml",
+            "observability-alert-rule.yaml",
+        ):
+            self.assertIn(required_phrase, readme)
 
 
 def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):

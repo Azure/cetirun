@@ -2,49 +2,55 @@
 # Licensed under the MIT License.
 #
 # Pinned reference Helm values for Cilium 1.20.5 on AKS Flex Node clusters
-# (Profile A: direct private L3; Profile B: customer-managed boundary VPN).
+# (Unbounded-Net single-layer WireGuard tunnels + Cilium native routing).
 #
-# Replace k8sServiceHost, Pod CIDRs, and MTU with the verified values for your
-# target cluster before running helm upgrade --install.
+# Install Unbounded-Net (unbounded-net.yaml + node.manageSameSitePodRoutes: true
+# in unbounded-system/unbounded-net-config) and confirm Node.spec.podCIDR is
+# assigned on every AKS and Flex node BEFORE installing Cilium.
 
 ipam:
-  mode: cluster-pool
-  operator:
-    # Must exactly match AKS networkProfile.podCidr for control-plane webhook reachability.
-    clusterPoolIPv4PodCIDRList:
-      - "10.83.0.0/16"
-    clusterPoolIPv4MaskSize: 24
+  # Consumes per-node PodCIDRs assigned by Unbounded-Net Sites.
+  mode: kubernetes
 
-routingMode: tunnel
-tunnelProtocol: vxlan
+# Single-layer encapsulation: Unbounded-Net owns both intra-site and cross-site
+# WireGuard tunnels (node.manageSameSitePodRoutes: true + Site.spec.tunnelProtocol: WireGuard);
+# Cilium provides Pod veth/IPAM and CiliumNetworkPolicy without VXLAN double-encapsulation.
+# Replace ipv4NativeRoutingCIDR with the cluster Pod CIDR supernet covering all Sites.
+routingMode: native
+ipv4NativeRoutingCIDR: "10.83.0.0/16"
+enableIPv4Masquerade: false
 
-kubeProxyReplacement: true
-# Replace with the target AKS cluster API server FQDN.
-k8sServiceHost: "aks-flex-example.hcp.example.com"
-k8sServicePort: 443
+# CRITICAL: restrict Cilium BPF attachment to physical/VM NICs only (YAML list).
+# Do NOT wrap in --set braces ("{eth+,en+,bond+}") inside a YAML values file,
+# and NEVER leave devices unset (which attaches tcx/ingress to unbounded0/geneve0/wg*
+# and displaces unbounded_encap).
+devices:
+  - "eth+"
+  - "en+"
+  - "bond+"
 
+# Unbounded-Net owns intra-site and cross-site WireGuard encryption; AKS kube-proxy
+# (on AKS) and unbounded-net-kube-proxy (on Flex) own Service forwarding.
+kubeProxyReplacement: false
 socketLB:
-  enabled: true
-  # Renders bpf-lb-sock-hostns-only: "true", required for AKS managed Istio
-  # sidecars (InitContainers + STRICT mTLS) and AKS Kata Pods.
-  hostNamespaceOnly: true
-
+  enabled: false
 encryption:
-  enabled: true
-  type: wireguard
-  strictMode:
-    egress:
-      enabled: true
-      # Must match clusterPoolIPv4PodCIDRList.
-      cidr: "10.83.0.0/16"
-      allowRemoteNodeIdentities: true
-    ingress:
-      enabled: true
+  enabled: false
 
-# Set MTU to the measured underlay Path MTU (for example 1500 for Profile A or
-# 1400 for a 1400-MTU Profile B boundary VPN). Cilium automatically subtracts
-# VXLAN (+50 B) and WireGuard (+80-95 B) overhead; do NOT subtract manually.
-MTU: 1500
+bpf:
+  masquerade: false
+  hostLegacyRouting: true
+
+autoDirectNodeRoutes: false
+directRoutingSkipUnreachable: false
+
+# Matches Unbounded WireGuard (forwardingMTU: 1420) directly with zero VXLAN
+# double-encapsulation overhead (yields Kata guest IP_MTU: 1420 / TCP MSS 1380).
+# Lower proportionally (underlay_MTU - 80) if cross-site WAN Path MTU < 1500.
+MTU: 1420
+
+cni:
+  exclusive: false
 
 prometheus:
   enabled: true
@@ -56,8 +62,9 @@ podAnnotations:
   adx-mon/path: "/metrics"
 
 operator:
-  # Keep cilium-operator on AKS system nodes (tolerate CriticalAddonsOnly;
-  # never add Flex NoSchedule tolerations).
+  # Keep cilium-operator on AKS system nodes (never add Flex NoSchedule tolerations),
+  # while retaining Kubernetes not-ready/unreachable/agent-not-ready bootstrap
+  # tolerations required for initial CRD registration on networkPlugin: none clusters.
   replicas: 2
   nodeSelector:
     kubernetes.io/os: linux

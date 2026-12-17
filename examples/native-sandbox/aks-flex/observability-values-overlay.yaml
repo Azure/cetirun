@@ -1,55 +1,37 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 #
-# ADX-Mon companion AlertRule manifest for AKS Flex Node + Cilium clusters.
+# Helm values overlay for app/cetirun-observability/chart on AKS Flex Node
+# clusters (Unbounded-Net + Cilium + csi-driver-nfs).
 #
-# Metrics collection: since Azure/cetirun#763, app/cetirun-observability/chart
-# already keeps the five Cilium metrics in its default metrics.keep list
-# (^cilium_(drop_count_total|endpoint_state|unreachable_nodes|
-# unreachable_health_endpoints|controllers_failing)$). Do not copy or replace
-# metrics.keep from older charts; the adx-mon/scrape: "true" pod annotations in
-# cilium-values.yaml are sufficient.
-#
-# Apply this manifest with kubectl after replacing clusterName, namespace, and
-# destination. Keep the non-cetirun-prefixed rule name (flex-cilium-unhealthy)
-# so make deploy never conflicts with chart-owned cetirun-* rules. The 12m query
-# window matches the chart default of two scrape intervals plus
-# alerter.ingestionDelay (adjust if your observability values override those).
-apiVersion: adx-mon.azure.com/v1
-kind: AlertRule
-metadata:
-  name: flex-cilium-unhealthy
-  namespace: cetirun-observability
-spec:
-  database: CetiRunMetrics
-  interval: 5m
-  # Replace with the configured ADX-Mon alerter destination and cluster name.
-  destination: "example-destination"
-  query: |
-    let targetCluster = "example-flex-cluster";
-    let none = datatable(Timestamp: datetime, Labels: dynamic, Value: real, Cluster: string, Host: string) [];
-    let unreachableNodes = union isfuzzy=true none, CiliumUnreachableNodes
-        | where Cluster == targetCluster and Timestamp > _endTime - 12m
-        | summarize arg_max(Timestamp, Value) by Cluster, Host
-        | where Value > 0
-        | project Cluster, Host, Reason = strcat("Cilium reports ", toint(Value), " unreachable nodes");
-    let failingControllers = union isfuzzy=true none, CiliumControllersFailing
-        | where Cluster == targetCluster and Timestamp > _endTime - 12m
-        | summarize arg_max(Timestamp, Value) by Cluster, Host
-        | where Value > 0
-        | project Cluster, Host, Reason = strcat("Cilium reports ", toint(Value), " failing controllers");
-    let unreadyDaemonSet = union isfuzzy=true none, KubeDaemonsetStatusNumberUnavailable
-        | where Cluster == targetCluster and Timestamp > _endTime - 12m
-            and tostring(Labels.namespace) == "kube-system"
-            and tostring(Labels.daemonset) == "cilium"
-        | summarize arg_max(Timestamp, Value) by Cluster
-        | where Value > 0
-        | project Cluster, Host = "cluster", Reason = strcat("Cilium DaemonSet has ", toint(Value), " unavailable agents");
-    union unreachableNodes, failingControllers, unreadyDaemonSet
-    | project Title = strcat("Cilium dataplane issue on ", Cluster, " (", Host, ")"),
-        Severity = 3,
-        Summary = Reason,
-        Description = "Inspect cilium_unreachable_nodes, cilium_controllers_failing, and cilium DaemonSet readiness in CetiRunMetrics.",
-        CorrelationId = strcat("flex-cilium-unhealthy/", Cluster, "/", Host),
-        Cluster,
-        Host
+# Notes:
+# - Metrics: app/cetirun-observability/chart already keeps the five Cilium health
+#   metrics in its default metrics.keep list and scrapes kubelets via $(HOSTIP)
+#   on NAT-isolated Flex nodes. Do not override metrics.keep with a copied list.
+# - Unbounded-Net logs: Unbounded Pods in unbounded-system carry labels under
+#   app.kubernetes.io/ only, which logs.platformPods rejects to protect Agent
+#   log isolation. Add unbounded-system to logs.platformNamespaces instead,
+#   explicitly repeating the chart's default platform namespaces because a list
+#   replaces defaults.
+# - kube-system logs: keep logs.platformPods strictly for Cilium and
+#   csi-driver-nfs Pods so kube-system konnectivity/API traffic is not ingested.
+
+logs:
+  platformNamespaces:
+    - cetirun-credentials
+    - cetirun-istio
+    - aks-istio-system
+    - unbounded-system
+  platformPods:
+    - namespace: kube-system
+      labels:
+        k8s-app: cilium
+    - namespace: kube-system
+      labels:
+        io.cilium/app: operator
+    - namespace: kube-system
+      labels:
+        app: csi-nfs-controller
+    - namespace: kube-system
+      labels:
+        app: csi-nfs-node

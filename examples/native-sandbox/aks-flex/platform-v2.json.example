@@ -101,12 +101,24 @@
               },
               "ports": [
                 {
-                  "port": 8080,
+                  "port": 18789,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 7681,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 8642,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 9120,
                   "protocol": "TCP"
                 }
               ],
               "trustedProxyCIDRs": [
-                "10.83.0.0/24"
+                "10.83.0.0/17"
               ]
             }
           ],
@@ -118,7 +130,8 @@
           ],
           "nodeCIDRs": [
             "10.81.0.0/16",
-            "10.82.1.0/24"
+            "10.82.1.0/24",
+            "10.82.2.0/24"
           ],
           "managementCIDRs": [
             "10.90.1.0/24"
@@ -233,12 +246,24 @@
               },
               "ports": [
                 {
-                  "port": 8080,
+                  "port": 18789,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 7681,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 8642,
+                  "protocol": "TCP"
+                },
+                {
+                  "port": 9120,
                   "protocol": "TCP"
                 }
               ],
               "trustedProxyCIDRs": [
-                "10.83.0.0/24"
+                "10.83.0.0/17"
               ]
             }
           ],
@@ -250,6 +275,7 @@
           ],
           "nodeCIDRs": [
             "10.81.0.0/16",
+            "10.82.1.0/24",
             "10.82.2.0/24"
           ],
           "managementCIDRs": [
