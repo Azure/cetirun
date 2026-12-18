@@ -54,12 +54,24 @@ type SandboxReconciler struct {
 	NativeExecution bool
 	APIReader       client.Reader
 	Source          SandboxConfigurationSource
+	PoolInspector   SandboxPoolInspector
 	Now             func() time.Time
 	MaxSnapshotAge  time.Duration
 	// PlatformRegistration is the ConfigMap of the platform registration that
 	// Source reads. A change of this ConfigMap queues every Sandbox. The zero
 	// value adds no watch.
 	PlatformRegistration types.NamespacedName
+}
+
+// PoolStatusReconciler periodically evaluates registered named Sandbox pools
+// and publishes ConfigMap/cetirun-sandbox-pool-status for the Portal.
+type PoolStatusReconciler struct {
+	client.Client
+	APIReader            client.Reader
+	PoolInspector        SandboxPoolInspector
+	PlatformRegistration types.NamespacedName
+	Now                  func() time.Time
+	RefreshInterval      time.Duration
 }
 
 type AgentPolicyReconciler struct {
@@ -109,6 +121,42 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		managed = managed.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.enqueueForPlatformRegistration))
 	}
 	return managed.Complete(r)
+}
+
+func (r *PoolStatusReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.PlatformRegistration.Name == "" || r.PoolInspector == nil {
+		return nil
+	}
+	if r.Client == nil {
+		r.Client = mgr.GetClient()
+	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("sandbox-pool-status").
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			if isPlatformRegistration(r.PlatformRegistration, object) {
+				return []reconcile.Request{{NamespacedName: r.PlatformRegistration}}
+			}
+			return nil
+		})).
+		Complete(r)
+}
+
+func (r *PoolStatusReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	interval := r.RefreshInterval
+	if interval <= 0 {
+		interval = configurationUnavailableRequeue
+	}
+	reader := configurationReader(r.APIReader, r.Client)
+	if err := sandboxplatform.SyncPoolStatusConfigMap(
+		ctx, r.Client, reader, r.PoolInspector, r.PlatformRegistration.Namespace, r.PlatformRegistration.Name, r.Now,
+	); err != nil {
+		log.FromContext(ctx).V(1).Info("Pool status refresh failed; retrying", "reason", err.Error())
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
 func (r *AgentPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -587,7 +635,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	before := object.DeepCopy()
-	condition, observedAt, observeErr := assessSandboxPrerequisites(ctx, reader, object, r.Source, r.MaxSnapshotAge, r.Now, r.NativeExecution)
+	condition, observedAt, observeErr := assessSandboxPrerequisitesWithPool(ctx, reader, object, r.Source, r.PoolInspector, r.MaxSnapshotAge, r.Now, r.NativeExecution)
 	now := configurationNow(r.Now)
 	if observeErr == nil && !observedAt.IsZero() {
 		if err := configurationSnapshotTime(observedAt, now, r.MaxSnapshotAge); err != nil {
@@ -673,6 +721,12 @@ func configurationUnavailableResult(ctx context.Context, kind string, condition 
 func assessSandboxPrerequisites(ctx context.Context, reader client.Reader, object *api.Sandbox,
 	source SandboxConfigurationSource, maxAge time.Duration, clock func() time.Time, nativeExecution bool,
 ) (metav1.Condition, time.Time, error) {
+	return assessSandboxPrerequisitesWithPool(ctx, reader, object, source, nil, maxAge, clock, nativeExecution)
+}
+
+func assessSandboxPrerequisitesWithPool(ctx context.Context, reader client.Reader, object *api.Sandbox,
+	source SandboxConfigurationSource, poolInspector SandboxPoolInspector, maxAge time.Duration, clock func() time.Time, nativeExecution bool,
+) (metav1.Condition, time.Time, error) {
 	if !object.DeletionTimestamp.IsZero() {
 		return configurationCondition(metav1.ConditionFalse, "Terminating", "Sandbox configuration is terminating."), time.Time{}, nil
 	}
@@ -732,6 +786,26 @@ func assessSandboxPrerequisites(ctx context.Context, reader client.Reader, objec
 	if storageClass.UID != expectedStorage.UID || storageClass.Provisioner != expectedStorage.Provisioner ||
 		!storageClass.DeletionTimestamp.IsZero() {
 		return configurationCondition(metav1.ConditionFalse, "ReferenceChanged", "StorageClass no longer matches the approved prerequisite."), snapshot.ObservedAt, nil
+	}
+	if poolInspector != nil && spec.Pool != "" {
+		if poolConfig, hasPool := snapshot.Pools[spec.Pool]; hasPool {
+			poolReadiness, inspectErr := poolInspector.InspectPool(ctx, spec.Pool, poolConfig, []string{spec.Storage.Home.StorageClassName})
+			if inspectErr != nil {
+				return configurationCondition(metav1.ConditionUnknown, "PrerequisitesUnavailable",
+					configurationErrorMessage("Current Sandbox pool readiness is unavailable", inspectErr, nil)), snapshot.ObservedAt, inspectErr
+			}
+			if !poolReadiness.Ready {
+				reason := poolReadiness.Reason
+				if reason == "" {
+					reason = "PoolUnavailable"
+				}
+				msg := poolReadiness.Message
+				if msg == "" {
+					msg = "Selected Sandbox pool is not ready."
+				}
+				return configurationCondition(metav1.ConditionFalse, reason, msg), snapshot.ObservedAt, nil
+			}
+		}
 	}
 	message := "Registered runtime, storage and control prerequisites are available; Agent enforcement is checked separately."
 	if registration.Capabilities.Profile == sandbox.ProfileNativeSingleStart {

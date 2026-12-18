@@ -10,7 +10,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    resourceNames: [{{ $storage.platformConfigMapName | quote }}]
+    resourceNames: [{{ $storage.platformConfigMapName | quote }}, "cetirun-sandbox-pool-status"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

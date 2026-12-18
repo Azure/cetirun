@@ -49,10 +49,15 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["get"]
-  # Recorded migrations require observation and finalization even when new starts are disabled.
+  # Recorded migrations require observation and finalization even when new starts are disabled;
+  # live named-pool readiness checks additionally list Nodes when sandboxSources is enabled.
   - apiGroups: [""]
     resources: ["nodes"]
+    {{- if .Values.sandboxSources.enabled }}
+    verbs: ["get", "list"]
+    {{- else }}
     verbs: ["get"]
+    {{- end }}
   - apiGroups: ["storage.k8s.io"]
     resources: ["csinodes", "csidrivers"]
     verbs: ["get"]

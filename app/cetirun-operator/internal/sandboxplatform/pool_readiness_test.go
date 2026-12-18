@@ -1,0 +1,476 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package sandboxplatform_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandbox"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxpolicy"
+)
+
+type flexPoolFixture struct {
+	poolConfig   sandboxplatform.PoolConfiguration
+	runtimeClass *nodev1.RuntimeClass
+	storageClass *storagev1.StorageClass
+	csiDriver    *storagev1.CSIDriver
+	node         *corev1.Node
+	csiNode      *storagev1.CSINode
+	ciliumCM     *corev1.ConfigMap
+	ciliumPod    *corev1.Pod
+	unboundedCM  *corev1.ConfigMap
+	unbNodePod   *corev1.Pod
+	unbProxyPod  *corev1.Pod
+}
+
+func newHealthyFlexPoolFixture() *flexPoolFixture {
+	skillsOff := false
+	reclaimDelete := corev1.PersistentVolumeReclaimDelete
+	return &flexPoolFixture{
+		poolConfig: sandboxplatform.PoolConfiguration{
+			Type: api.SandboxContainer,
+			Registration: sandbox.Registration{
+				Available: true,
+				Capabilities: sandbox.Capabilities{
+					Profile:                           sandbox.ProfileNativeSingleStart,
+					RuntimeClassName:                  "flex-pool-a",
+					Revision:                          "rev-1",
+					HostResourceLimits:                true,
+					PerContainerResourceLimits:        true,
+					RequirePerContainerResourceLimits: true,
+					ReadOnlyRootFilesystem:            true,
+					HomeAccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					IPFamilies:                        []corev1.IPFamily{corev1.IPv4Protocol},
+					Protocols:                         []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP},
+					GuestExternalNetwork:              true,
+					DenyPrecedence:                    true,
+					NodeTraffic:                       true,
+					DNSIPRestrictions:                 true,
+					BlockedPorts:                      true,
+					AuthenticatedIngress:              true,
+					DisabledIngress:                   true,
+					SkillsStorage:                     &skillsOff,
+				},
+			},
+			Platform: sandboxpolicy.Platform{
+				Adapter: sandboxpolicy.AdapterRegistration{
+					Name:      sandboxpolicy.Cilium,
+					Revision:  "cilium-1.20.5",
+					Available: true,
+				},
+				Topology: sandboxpolicy.Topology{
+					Revision:             "topo-1",
+					ManagedPeersComplete: true,
+					PodCIDRs:             []string{"10.83.0.0/16"},
+					ServiceCIDRs:         []string{"10.84.0.0/16"},
+					NodeCIDRs:            []string{"10.81.0.0/16", "10.82.1.0/24"},
+					ManagementCIDRs:      []string{"20.193.60.234/32"},
+					MetadataCIDRs:        []string{"169.254.169.254/32"},
+					DNSResolverIPs:       []string{"10.84.0.10"},
+					DNS: []sandboxpolicy.Peer{{
+						Name: "kube-dns", Namespace: "kube-system", UID: "dns-uid", IPs: []string{"10.84.0.10"},
+					}},
+					Gateway: []sandboxpolicy.Destination{{
+						Peer:  sandboxpolicy.Peer{Name: "gw", Namespace: "cetirun-system", UID: "gw-uid", IPs: []string{"10.84.9.10"}},
+						Ports: []api.AgentPolicyPort{{Port: 4000, Protocol: corev1.ProtocolTCP}},
+					}},
+					Ingress: []sandboxpolicy.Destination{{
+						Peer:  sandboxpolicy.Peer{Name: "ing", Namespace: "aks-istio-ingress", UID: "ing-uid", IPs: []string{"10.84.9.20"}},
+						Ports: []api.AgentPolicyPort{{Port: 8642, Protocol: corev1.ProtocolTCP}},
+					}},
+				},
+			},
+			AllowedHomeStorageClasses: []string{"flex-nfs-pool-a"},
+		},
+		runtimeClass: &nodev1.RuntimeClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "flex-pool-a", UID: "rc-flex-a-uid", ResourceVersion: "1"},
+			Handler:    "runc",
+			Scheduling: &nodev1.Scheduling{
+				NodeSelector: map[string]string{"node-restriction.kubernetes.io/cetirun-pool": "flex-pool-a"},
+				Tolerations: []corev1.Toleration{{
+					Key:      "cetirun.microsoft.com/flex",
+					Operator: corev1.TolerationOpEqual,
+					Value:    "flex-pool-a",
+					Effect:   corev1.TaintEffectNoSchedule,
+				}},
+			},
+		},
+		storageClass: &storagev1.StorageClass{
+			ObjectMeta:    metav1.ObjectMeta{Name: "flex-nfs-pool-a", UID: "sc-flex-a-uid", ResourceVersion: "1"},
+			Provisioner:   "nfs.csi.k8s.io",
+			ReclaimPolicy: &reclaimDelete,
+			Parameters: map[string]string{
+				"server":   "10.82.1.6",
+				"share":    "/srv/nfs/pool-a",
+				"subDir":   "${pv.metadata.name}",
+				"onDelete": "delete",
+			},
+			MountOptions: []string{"nfsvers=4.1", "hard", "timeo=600", "retrans=2"},
+		},
+		csiDriver: &storagev1.CSIDriver{
+			ObjectMeta: metav1.ObjectMeta{Name: "nfs.csi.k8s.io", UID: "csi-nfs-uid"},
+		},
+		node: &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "flex-pool-a-1",
+				Labels: map[string]string{"node-restriction.kubernetes.io/cetirun-pool": "flex-pool-a"},
+			},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{
+					Key:    "cetirun.microsoft.com/flex",
+					Value:  "flex-pool-a",
+					Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		csiNode: &storagev1.CSINode{
+			ObjectMeta: metav1.ObjectMeta{Name: "flex-pool-a-1"},
+			Spec: storagev1.CSINodeSpec{
+				Drivers: []storagev1.CSINodeDriver{{Name: "nfs.csi.k8s.io", NodeID: "flex-pool-a-1"}},
+			},
+		},
+		ciliumCM: &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium-config"},
+			Data: map[string]string{
+				"routing-mode":           "native",
+				"enable-ipv4-masquerade": "false",
+				"kube-proxy-replacement": "false",
+				"bpf-lb-sock":            "false",
+				"mtu":                    "1420",
+				"devices":                "eth+ en+ bond+",
+			},
+		},
+		ciliumPod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kube-system",
+				Name:      "cilium-flex-a-1",
+				Labels:    map[string]string{"k8s-app": "cilium"},
+			},
+			Spec: corev1.PodSpec{NodeName: "flex-pool-a-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		unboundedCM: &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "unbounded-system", Name: "unbounded-net-config"},
+			Data: map[string]string{
+				"config.yaml": "node:\n  manageSameSitePodRoutes: true\n",
+			},
+		},
+		unbNodePod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "unbounded-system",
+				Name:      "unbounded-net-node-flex-a-1",
+				Labels:    map[string]string{"app.kubernetes.io/name": "unbounded-net-node"},
+			},
+			Spec: corev1.PodSpec{NodeName: "flex-pool-a-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		unbProxyPod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "unbounded-system",
+				Name:      "unbounded-net-kube-proxy-flex-site-a-1",
+				Labels:    map[string]string{"app.kubernetes.io/name": "unbounded-net-kube-proxy-flex-site"},
+			},
+			Spec: corev1.PodSpec{NodeName: "flex-pool-a-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	}
+}
+
+func (f *flexPoolFixture) client(t *testing.T) client.Client {
+	t.Helper()
+	if len(f.ciliumPod.Status.Conditions) == 0 {
+		f.ciliumPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	}
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, nodev1.AddToScheme, storagev1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var objs []client.Object
+	if f.runtimeClass != nil {
+		objs = append(objs, f.runtimeClass)
+	}
+	if f.storageClass != nil {
+		objs = append(objs, f.storageClass)
+	}
+	if f.csiDriver != nil {
+		objs = append(objs, f.csiDriver)
+	}
+	if f.node != nil {
+		objs = append(objs, f.node)
+	}
+	if f.csiNode != nil {
+		objs = append(objs, f.csiNode)
+	}
+	if f.ciliumCM != nil {
+		objs = append(objs, f.ciliumCM)
+	}
+	if f.ciliumPod != nil {
+		objs = append(objs, f.ciliumPod)
+	}
+	if f.unboundedCM != nil {
+		objs = append(objs, f.unboundedCM)
+	}
+	if f.unbNodePod != nil {
+		objs = append(objs, f.unbNodePod)
+	}
+	if f.unbProxyPod != nil {
+		objs = append(objs, f.unbProxyPod)
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+}
+
+func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
+	ctx := context.Background()
+
+	fxOk := newHealthyFlexPoolFixture()
+	resOk, err := (&sandboxplatform.KubernetesPoolInspector{APIReader: fxOk.client(t)}).InspectPool(ctx, "flex-pool-a", fxOk.poolConfig, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !resOk.Ready || resOk.ReadyNodeCount != 1 || resOk.Reason != "PoolReady" {
+		t.Fatalf("healthy pool = %+v, want Ready=true ReadyNodeCount=1", resOk)
+	}
+
+	cases := []struct {
+		name       string
+		mutate     func(*flexPoolFixture)
+		wantReason string
+	}{
+		{
+			name:       "no matching nodes",
+			mutate:     func(f *flexPoolFixture) { f.node = nil },
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
+			name: "node NotReady",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+			},
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
+			name:       "node cordoned",
+			mutate:     func(f *flexPoolFixture) { f.node.Spec.Unschedulable = true },
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
+			name:       "node missing Flex NoSchedule taint",
+			mutate:     func(f *flexPoolFixture) { f.node.Spec.Taints = nil },
+			wantReason: "PoolIsolationInvalid",
+		},
+		{
+			name: "node shares Unbounded gateway label",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Labels["node-restriction.kubernetes.io/unbounded-gateway-pool"] = "flex-gw"
+			},
+			wantReason: "PoolIsolationInvalid",
+		},
+		{
+			name: "RuntimeClass missing node-restriction selector",
+			mutate: func(f *flexPoolFixture) {
+				f.runtimeClass.Scheduling.NodeSelector = map[string]string{"cetirun-pool": "flex-pool-a"}
+			},
+			wantReason: "InvalidRuntimeScheduling",
+		},
+		{
+			name:       "CSIDriver missing",
+			mutate:     func(f *flexPoolFixture) { f.csiDriver = nil },
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
+			name:       "CSINode missing nfs driver",
+			mutate:     func(f *flexPoolFixture) { f.csiNode.Spec.Drivers = nil },
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
+			name:       "NFS StorageClass missing hard mount option",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.MountOptions = []string{"nfsvers=4.1"} },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass uses noresvport",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.MountOptions = []string{"nfsvers=4.1", "hard", "noresvport"} },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass uses hostname server",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["server"] = "nfs.internal" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "Cilium tunnel routing mode",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["routing-mode"] = "tunnel" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium socketLB enabled",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["bpf-lb-sock"] = "true" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium devices matches tunnel prefix",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["devices"] = "eth+ u+" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium MTU exceeds 1420",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["mtu"] = "1500" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name: "Cilium Pod NotReady",
+			mutate: func(f *flexPoolFixture) {
+				f.ciliumPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+			},
+			wantReason: "CNIUnavailable",
+		},
+		{
+			name: "Unbounded manageSameSitePodRoutes disabled",
+			mutate: func(f *flexPoolFixture) {
+				f.unboundedCM.Data["config.yaml"] = "node:\n  manageSameSitePodRoutes: false\n"
+			},
+			wantReason: "UnderlayConfigurationInvalid",
+		},
+		{
+			name:       "Unbounded kube-proxy Pod missing on Flex node",
+			mutate:     func(f *flexPoolFixture) { f.unbProxyPod.Spec.NodeName = "other-node" },
+			wantReason: "UnderlayUnavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHealthyFlexPoolFixture()
+			fx.ciliumPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			tc.mutate(fx)
+			got, err := (&sandboxplatform.KubernetesPoolInspector{APIReader: fx.client(t)}).InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.Ready || got.Reason != tc.wantReason {
+				t.Fatalf("got %+v, want Ready=false Reason=%q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestSyncPoolStatusConfigMapAndStorageOptionsBinding(t *testing.T) {
+	ctx := context.Background()
+	fx := newHealthyFlexPoolFixture()
+	fx.ciliumPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+
+	doc := sandboxplatform.Configuration{
+		Version:       "v2",
+		Registrations: map[api.SandboxType]sandbox.Registration{},
+		Platforms:     map[api.SandboxType]sandboxpolicy.Platform{},
+		Pools: map[string]sandboxplatform.PoolConfiguration{
+			"flex-pool-a": fx.poolConfig,
+		},
+		RuntimeClasses: map[string]sandboxplatform.RuntimePrerequisite{
+			"flex-pool-a": {UID: fx.runtimeClass.UID, Handler: fx.runtimeClass.Handler},
+		},
+		StorageClasses: map[string]sandboxplatform.StoragePrerequisite{
+			"flex-nfs-pool-a": {UID: fx.storageClass.UID, Provisioner: fx.storageClass.Provisioner},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kube := fx.client(t)
+	platCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "cetirun-system",
+			Name:      "sandbox-platform",
+			UID:       types.UID("plat-cm-uid-1"),
+		},
+		Data: map[string]string{sandboxplatform.ConfigurationKey: string(raw)},
+	}
+	if err := kube.Create(ctx, platCM); err != nil {
+		t.Fatal(err)
+	}
+
+	inspector := &sandboxplatform.KubernetesPoolInspector{APIReader: kube}
+	t0 := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	if err := sandboxplatform.SyncPoolStatusConfigMap(ctx, kube, kube, inspector, "cetirun-system", "sandbox-platform", func() time.Time { return t0 }); err != nil {
+		t.Fatalf("SyncPoolStatusConfigMap failed: %v", err)
+	}
+
+	statusCM := &corev1.ConfigMap{}
+	if err := kube.Get(ctx, client.ObjectKey{Namespace: "cetirun-system", Name: sandboxplatform.PoolStatusConfigMapName}, statusCM); err != nil {
+		t.Fatalf("expected pool status ConfigMap: %v", err)
+	}
+	rvBefore := statusCM.ResourceVersion
+
+	// Idempotent re-sync with identical state must not rewrite the ConfigMap even when clock advances.
+	if err := sandboxplatform.SyncPoolStatusConfigMap(ctx, kube, kube, inspector, "cetirun-system", "sandbox-platform", func() time.Time { return t0.Add(time.Minute) }); err != nil {
+		t.Fatalf("second SyncPoolStatusConfigMap failed: %v", err)
+	}
+	if err := kube.Get(ctx, client.ObjectKey{Namespace: "cetirun-system", Name: sandboxplatform.PoolStatusConfigMapName}, statusCM); err != nil {
+		t.Fatal(err)
+	}
+	if statusCM.ResourceVersion != rvBefore {
+		t.Fatalf("unchanged pool status rewrote ConfigMap: rv %s -> %s", rvBefore, statusCM.ResourceVersion)
+	}
+
+	// StorageOptions surfaces bound Pool.Status.
+	src := &sandboxplatform.KubernetesSource{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform"}
+	opts, err := src.StorageOptions(ctx)
+	if err != nil {
+		t.Fatalf("StorageOptions failed: %v", err)
+	}
+	if len(opts.Pools) != 1 || opts.Pools[0].Status == nil || !opts.Pools[0].Status.Ready || opts.Pools[0].Status.ReadyNodeCount != 1 {
+		t.Fatalf("unexpected pool options: %+v", opts.Pools)
+	}
+
+	// Editing platform.json invalidates stale pool status until Operator syncs the new revision.
+	docEdited := doc
+	poolEdited := docEdited.Pools["flex-pool-a"]
+	poolEdited.Registration.Capabilities.Revision = "rev-2"
+	docEdited.Pools["flex-pool-a"] = poolEdited
+	rawEdited, err := json.Marshal(docEdited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platCM.Data[sandboxplatform.ConfigurationKey] = string(rawEdited)
+	if err := kube.Update(ctx, platCM); err != nil {
+		t.Fatal(err)
+	}
+	optsStale, err := src.StorageOptions(ctx)
+	if err != nil {
+		t.Fatalf("StorageOptions after edit failed: %v", err)
+	}
+	if len(optsStale.Pools) != 1 || optsStale.Pools[0].Status != nil {
+		t.Fatalf("expected stale pool status to be ignored before re-sync, got %+v", optsStale.Pools)
+	}
+}

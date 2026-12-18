@@ -22,14 +22,23 @@ type StorageClass struct {
 	AllowVolumeExpansion bool   `json:"allowVolumeExpansion"`
 }
 
+// PoolStatus describes the observed cluster readiness of a named Sandbox pool.
+type PoolStatus struct {
+	Ready          bool   `json:"ready"`
+	ReadyNodeCount int    `json:"readyNodeCount"`
+	Reason         string `json:"reason,omitempty"`
+	Message        string `json:"message,omitempty"`
+}
+
 // Pool describes one available named Sandbox pool's allowed HOME storage,
-// access modes, and skills support.
+// access modes, skills support, and optional observed cluster readiness.
 type Pool struct {
 	Name                      string                              `json:"name"`
 	Type                      api.SandboxType                     `json:"type"`
 	AllowedHomeStorageClasses []string                            `json:"allowedHomeStorageClasses"`
 	HomeAccessModes           []corev1.PersistentVolumeAccessMode `json:"homeAccessModes"`
 	SkillsStorage             bool                                `json:"skillsStorage"`
+	Status                    *PoolStatus                         `json:"status,omitempty"`
 }
 
 // Options contains approved HOME storage choices, runtime-declared HOME access
@@ -82,12 +91,22 @@ func (r Reader) StorageOptions(ctx context.Context) (Options, error) {
 			copy(allowed, pool.AllowedHomeStorageClasses)
 			modes := make([]corev1.PersistentVolumeAccessMode, len(pool.HomeAccessModes))
 			copy(modes, pool.HomeAccessModes)
+			var status *PoolStatus
+			if pool.Status != nil {
+				status = &PoolStatus{
+					Ready:          pool.Status.Ready,
+					ReadyNodeCount: pool.Status.ReadyNodeCount,
+					Reason:         pool.Status.Reason,
+					Message:        pool.Status.Message,
+				}
+			}
 			result.Pools = append(result.Pools, Pool{
 				Name:                      pool.Name,
 				Type:                      pool.Type,
 				AllowedHomeStorageClasses: allowed,
 				HomeAccessModes:           modes,
 				SkillsStorage:             pool.SkillsStorage,
+				Status:                    status,
 			})
 		}
 	}
