@@ -2123,12 +2123,17 @@ class NFSSQLiteCompatTests(unittest.TestCase):
 
                     pgno1 = struct.unpack_from(">I", j1, sector_size)[0]
                     alt_pgno = 1 if pgno1 != 1 else 2
+                    third_pgno = next(p for p in range(1, init_db_size + 1) if p not in (pgno1, alt_pgno))
                     alt_page = orig_db[(alt_pgno - 1) * page_size : alt_pgno * page_size]
                     pg1_page = orig_db[(pgno1 - 1) * page_size : pgno1 * page_size]
+                    third_page = orig_db[(third_pgno - 1) * page_size : third_pgno * page_size]
                     self.assertNotEqual(alt_page, pg1_page)
+                    self.assertNotEqual(third_page, alt_page)
+                    self.assertNotEqual(third_page, pg1_page)
 
                     # Build Update 2's reused header with a distinct nonce2 and stale full-length tail.
                     nonce2 = (nonce1 ^ 0x5A5A5A5A) & 0xFFFFFFFF
+                    nonce3 = (nonce1 ^ 0xA5A5A5A5) & 0xFFFFFFFF
                     self.assertNotEqual(nonce2, nonce1)
                     j_after_nonce2 = bytearray(j1[: sector_size + record_size])
                     struct.pack_into(">I", j_after_nonce2, 12, nonce2)
@@ -2165,6 +2170,45 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     struct.pack_into(">I", j_short_alt_pgno, 12, nonce2)
                     struct.pack_into(">I", j_short_alt_pgno, sector_size, alt_pgno)
 
+                    # Stop point (h): Short-EOF < 16B (Update 1 wrote 8B of pg1_page, Update 2
+                    # wrote nonce2 + alt_pgno and stopped before writing any bytes of alt_page).
+                    j_short_8b_alt_pgno = bytearray(j1[: sector_size + 4 + 8])
+                    struct.pack_into(">I", j_short_8b_alt_pgno, 12, nonce2)
+                    struct.pack_into(">I", j_short_8b_alt_pgno, sector_size, alt_pgno)
+
+                    # Stop point (i): Short-EOF 8B split across alt_page[:3] + pg1_page[3:8].
+                    j_short_8b_split = bytearray(j_short_8b_alt_pgno)
+                    j_short_8b_split[sector_size + 4 : sector_size + 4 + 3] = alt_page[:3]
+
+                    # Stop point (j): Full record retaining fewer than 16 differing bytes at the end.
+                    last_diff_idx = max(i for i in range(page_size) if alt_page[i] != pg1_page[i])
+                    split_near_end = max(1, last_diff_idx - 5)
+                    self.assertLess(page_size - split_near_end, 16)
+                    self.assertNotEqual(alt_page[split_near_end:], pg1_page[split_near_end:])
+                    j_tail_lt16 = bytearray(j_after_alt_pgno)
+                    j_tail_lt16[sector_size + 4 : sector_size + 4 + split_near_end] = alt_page[:split_near_end]
+
+                    # Stop point (k): 3rd attempt mixing 3 pages (third_page[:400] + alt_page[400:1500] + pg1_page[1500:]).
+                    j_third_3pages = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", j_third_3pages, 12, nonce3)
+                    struct.pack_into(">I", j_third_3pages, sector_size, third_pgno)
+                    j_third_3pages[sector_size + 4 : sector_size + 4 + 400] = third_page[:400]
+                    j_third_3pages[sector_size + 4 + 400 : sector_size + 4 + 1500] = alt_page[400:1500]
+
+                    # Stop point (l): 3rd attempt stopped after writing third_pgno (0B of third_page),
+                    # inheriting alt_page[:1500] + pg1_page[1500:].
+                    j_third_pgno_only_mix = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", j_third_pgno_only_mix, 12, nonce3)
+                    struct.pack_into(">I", j_third_pgno_only_mix, sector_size, third_pgno)
+                    j_third_pgno_only_mix[sector_size + 4 : sector_size + 4 + 1500] = alt_page[:1500]
+
+                    # Stop point (m): 3rd attempt returning to pgno1 over alt_page slice
+                    # (pg1_page[:100] + alt_page[100:500] + pg1_page[500:]).
+                    j_third_return_pg1 = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", j_third_return_pg1, 12, nonce3)
+                    struct.pack_into(">I", j_third_return_pg1, sector_size, pgno1)
+                    j_third_return_pg1[sector_size + 4 + 100 : sector_size + 4 + 500] = alt_page[100:500]
+
                     for label, reused_j in (
                         ("after-new-nonce", bytes(j_after_nonce2)),
                         ("after-alt-pgno", bytes(j_after_alt_pgno)),
@@ -2173,6 +2217,12 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         ("partial-cksum-overwrite", bytes(j_partial_cksum)),
                         ("short-eof-mid-cksum", bytes(j_short_mid_cksum)),
                         ("short-eof-alt-pgno", bytes(j_short_alt_pgno)),
+                        ("short-eof-8b-alt-pgno", bytes(j_short_8b_alt_pgno)),
+                        ("short-eof-8b-split", bytes(j_short_8b_split)),
+                        ("full-tail-lt-16b-diff", bytes(j_tail_lt16)),
+                        ("third-attempt-3-pages", bytes(j_third_3pages)),
+                        ("third-attempt-pgno-only-mix", bytes(j_third_pgno_only_mix)),
+                        ("third-attempt-return-pg1", bytes(j_third_return_pg1)),
                     ):
                         for mode in ("check-only", "startup", "live"):
                             pdb = ws / f"projects-{label}-{mode}.db"
@@ -2209,12 +2259,19 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     struct.pack_into(">I", bad_pgno, sector_size, init_db_size + 5)
                     bad_init_size = bytearray(j_after_nonce2)
                     struct.pack_into(">I", bad_init_size, 16, init_db_size + 1)
+                    bad_short_8b = bytearray(j_short_8b_alt_pgno)
+                    bad_short_8b[sector_size + 4 : sector_size + 4 + 8] = b"UNRELATE"
+                    bad_short_4b = bytearray(j1[: sector_size + 4 + 4])
+                    struct.pack_into(">I", bad_short_4b, 12, nonce2)
+                    bad_short_4b[sector_size + 4 : sector_size + 4 + 4] = b"XXXX"
 
                     for bad_label, bad_j in (
                         ("flipped-page-byte", bytes(bad_flipped)),
                         ("unrelated-page-fill", bytes(bad_unrelated)),
                         ("out-of-range-pgno", bytes(bad_pgno)),
                         ("wrong-init-db-size", bytes(bad_init_size)),
+                        ("short-8b-unrelated", bytes(bad_short_8b)),
+                        ("short-4b-unrelated", bytes(bad_short_4b)),
                     ):
                         bdb = ws / f"bad-reused-{bad_label}.db"
                         bj = bdb.with_name(bdb.name + "-journal")
@@ -2378,6 +2435,84 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     self.assertEqual(self.helper.prepare_imported_profile_for_nfs(staged), [])
                     self.assertEqual((staged / "state.db").stat().st_size, 0)
                     self.assertFalse((staged / "state.db-journal").exists())
+
+                    # Interrupted EXCLUSIVE rollback restartability:
+                    # (a) Our recovery sets PRAGMA journal_size_limit=0 so both 1-sector and 2-sector
+                    #     spilled journals are truncated to 0 bytes (never zero-header non-empty) if
+                    #     interrupted between SELECT 1 FROM sqlite_master and locking_mode=NORMAL/unlink.
+                    spill_sec = struct.unpack_from(">I", spilled_j_bytes, 20)[0]
+                    for j_label, j_variant in (
+                        ("1sector", spilled_j_bytes[:spill_sec]),
+                        ("2sector", spilled_j_bytes),
+                    ):
+                        idb = ws / f"spilled-interrupted-{j_label}.db"
+                        ij = idb.with_name(idb.name + "-journal")
+                        idb.write_bytes(spilled_db_bytes)
+                        ij.write_bytes(j_variant)
+                        observed_mid_state: list[tuple[int, int]] = []
+                        real_connect_live = self.helper._connect_live_sqlite
+
+                        class _InterruptBeforeNormalUnlock:
+                            def __init__(self, inner):
+                                self._inner = inner
+
+                            def execute(self, sql, *args, **kwargs):
+                                if sql.strip().upper() == "PRAGMA LOCKING_MODE=NORMAL":
+                                    observed_mid_state.append((idb.stat().st_size, ij.stat().st_size if ij.exists() else -1))
+                                    raise RuntimeError("simulated stop before locking_mode=NORMAL")
+                                return self._inner.execute(sql, *args, **kwargs)
+
+                            def close(self):
+                                return self._inner.close()
+
+                            def __getattr__(self, name):
+                                return getattr(self._inner, name)
+
+                        with mock.patch.object(
+                            self.helper,
+                            "_connect_live_sqlite",
+                            side_effect=lambda *a, **kw: _InterruptBeforeNormalUnlock(real_connect_live(*a, **kw)),
+                        ):
+                            with self.assertRaises(self.helper.RetainedWALError):
+                                self.helper.reconcile_databases(ws, [idb], check_only=False)
+                        # Journal was truncated to 0 bytes (never a non-empty zeroed header) before unlock.
+                        self.assertEqual(observed_mid_state, [(0, 0)])
+                        self.assertEqual(idb.stat().st_size, 0)
+                        # Next startup reconcile & live open restart cleanly regardless of whether close() unlinked ij.
+                        self.assertEqual(self.helper.reconcile_databases(ws, [idb], check_only=True), [])
+                        self.assertEqual(self.helper.reconcile_databases(ws, [idb], check_only=False), [])
+                        self.assertFalse(self.helper.ensure_store_delete_for_nfs(idb))
+
+                    # (b) An already-existing 2-sector journal whose first header sector was zeroed by
+                    #     an external default-limit EXCLUSIVE rollback (with intact 2nd init_db_size=0
+                    #     header sector) recovers cleanly and SQLite unlinks it, while arbitrary
+                    #     all-zero files of any size stay rejected untouched.
+                    self.assertGreaterEqual(len(spilled_j_bytes), spill_sec * 2)
+                    zeroed_2sec_j = (b"\x00" * 28) + spilled_j_bytes[28:]
+                    for z_mode in ("check-only", "startup", "live"):
+                        zdb = ws / f"zeroed-2sec-{z_mode}.db"
+                        zj = zdb.with_name(zdb.name + "-journal")
+                        zdb.write_bytes(b"")
+                        zj.write_bytes(zeroed_2sec_j)
+                        if z_mode == "check-only":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [zdb], check_only=True), [])
+                            self.assertEqual(zj.read_bytes(), zeroed_2sec_j)
+                        elif z_mode == "startup":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [zdb], check_only=False), [])
+                            self.assertFalse(zj.exists())
+                        else:
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(zdb))
+                            self.assertFalse(zj.exists())
+
+                    for zero_len in (28, 512, 1024, 4096):
+                        arb_db = ws / f"arbitrary-zero-{zero_len}.db"
+                        arb_j = arb_db.with_name(arb_db.name + "-journal")
+                        arb_db.write_bytes(b"")
+                        arb_j.write_bytes(b"\x00" * zero_len)
+                        with self.assertRaises(self.helper.RetainedWALError) as ctx:
+                            self.helper.reconcile_databases(ws, [arb_db], check_only=False)
+                        assert_ambiguous_guidance(ctx.exception)
+                        self.assertEqual(arb_j.read_bytes(), b"\x00" * zero_len)
 
                     # Negative cases: unrelated companions or non-zero page-1 bytes must fail closed untouched.
                     presync_zero_j = (b"\x00" * 8) + spilled_j_bytes[8:]
@@ -2579,6 +2714,9 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                 def execute(self, sql, *args, **kwargs):
                     self.statements.append(sql)
                     cur = mock.MagicMock()
+                    if sql == "PRAGMA journal_size_limit=0":
+                        cur.fetchone.return_value = (0,)
+                        return cur
                     if sql == "PRAGMA locking_mode=EXCLUSIVE":
                         cur.fetchone.return_value = ("exclusive",)
                         return cur
@@ -5095,14 +5233,24 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
 
                 # Direct quarantine_invalid_state_db on a damaged state.db + state.db-journal moves
-                # BOTH state.db and state.db-journal together so no orphan state.db-journal remains.
+                # sidecars BEFORE state.db so no crash point can ever strand an orphan state.db-journal.
                 corrupt_profile = hermes_dir / "profiles" / "corrupt-with-journal"
                 corrupt_profile.mkdir(parents=True, exist_ok=True)
                 corrupt_state = corrupt_profile / "state.db"
                 corrupt_journal = corrupt_state.with_name("state.db-journal")
                 corrupt_state.write_bytes(b"clobbered-page-zero-not-sqlite")
                 corrupt_journal.write_bytes(spilled_j_bytes)
-                moved = state_dbfile_mod.quarantine_invalid_state_db(corrupt_state)
+                rename_order: list[str] = []
+                real_path_rename = Path.rename
+
+                def _recording_rename(self_path: Path, target: Path):
+                    if self_path.parent == corrupt_profile:
+                        rename_order.append(self_path.name)
+                    return real_path_rename(self_path, target)
+
+                with mock.patch.object(Path, "rename", _recording_rename):
+                    moved = state_dbfile_mod.quarantine_invalid_state_db(corrupt_state)
+                self.assertEqual(rename_order, ["state.db-journal", "state.db"])
                 self.assertIsNotNone(moved)
                 self.assertFalse(corrupt_state.exists())
                 self.assertFalse(corrupt_journal.exists())
@@ -5111,6 +5259,76 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                 self.assertEqual(Path(str(moved) + "-journal").read_bytes(), spilled_j_bytes)
                 # Startup scan across all profiles stays clean (no orphan state.db-journal left behind).
                 self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
+
+                # Imported profile containing empty 0-byte state.db + empty 0-byte state.db-journal:
+                # simulate a hard stop RIGHT AFTER the journal rename and BEFORE state.db rename,
+                # plus a failed sidecar rename, and verify restart + next SessionDB open both succeed
+                # while an unrelated orphan state.db-journal still fails closed untouched.
+                imported_empty = hermes_dir / "profiles" / "imported-empty-pair"
+                imported_empty.mkdir(parents=True, exist_ok=True)
+                imp_state = imported_empty / "state.db"
+                imp_journal = imp_state.with_name("state.db-journal")
+                imp_state.write_bytes(b"")
+                imp_journal.write_bytes(b"")
+                self.assertEqual(compat_mod.prepare_imported_profile_for_nfs(imported_empty), [])
+
+                # (a) Failed sidecar rename must NOT rename state.db or leave an orphan state.db-journal.
+                def _fail_journal_rename(self_path: Path, target: Path):
+                    if self_path == imp_journal:
+                        raise PermissionError("simulated sidecar rename failure")
+                    return real_path_rename(self_path, target)
+
+                with mock.patch.object(Path, "rename", _fail_journal_rename):
+                    self.assertIsNone(state_dbfile_mod.quarantine_invalid_state_db(imp_state))
+                self.assertTrue(imp_state.exists())
+                self.assertTrue(imp_journal.exists())
+
+                # (b) Hard stop (simulated SIGKILL via BaseException) right before primary rename:
+                #     state.db-journal is already archived, state.db stays at live path (no orphan!),
+                #     startup reconcile succeeds, and the next SessionDB open completes cleanly.
+                class _SimulatedStopBeforePrimaryRename(BaseException):
+                    pass
+
+                def _stop_before_primary_rename(self_path: Path, target: Path):
+                    if self_path == imp_state:
+                        raise _SimulatedStopBeforePrimaryRename("simulated stop before state.db rename")
+                    return real_path_rename(self_path, target)
+
+                with mock.patch.object(Path, "rename", _stop_before_primary_rename):
+                    with self.assertRaises(_SimulatedStopBeforePrimaryRename):
+                        state_dbfile_mod.quarantine_invalid_state_db(imp_state)
+                self.assertTrue(imp_state.exists())
+                self.assertFalse(imp_journal.exists())
+                archived_journals = list(imported_empty.glob("state.db.zeroed-*.bak-journal"))
+                self.assertEqual(len(archived_journals), 1)
+                self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
+
+                with mock.patch.dict(os.environ, {**env, "HERMES_HOME": str(imported_empty)}):
+                    self._reset_caches()
+                    sdb_imp = state_mod.SessionDB(db_path=imp_state)
+                    try:
+                        sdb_imp.create_session("after-interrupted-quarantine", source="cli")
+                        self.assertFalse(sdb_imp._wal_active)
+                        self.assertIsNotNone(sdb_imp.get_session("after-interrupted-quarantine"))
+                    finally:
+                        sdb_imp.close()
+                _assert_delete_on_disk(self, imp_state)
+                self.assertTrue(archived_journals[0].exists())
+                self.assertEqual(len(list(imported_empty.glob("state.db.zeroed-*.bak"))), 1)
+                self.assertEqual(apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False), [])
+
+                # (c) Unrelated orphan state.db-journal (without state.db) still fails closed untouched.
+                orphan_profile = hermes_dir / "profiles" / "unrelated-orphan-journal"
+                orphan_profile.mkdir(parents=True, exist_ok=True)
+                orphan_j = orphan_profile / "state.db-journal"
+                orphan_j.write_bytes(b"")
+                with self.assertRaisesRegex(apply_cfg.RetainedWALError, "orphan rollback journal"):
+                    apply_cfg.reconcile_retained_wal_databases(hermes_dir, check_only=False)
+                with mock.patch.dict(os.environ, {**env, "HERMES_HOME": str(orphan_profile)}):
+                    self._reset_caches()
+                    with self.assertRaisesRegex(compat_mod.RetainedWALError, "orphan rollback journal"):
+                        state_mod.SessionDB(db_path=orphan_profile / "state.db")
+                self.assertTrue(orphan_j.exists())
 
 
 if __name__ == "__main__":

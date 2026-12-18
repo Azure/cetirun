@@ -221,18 +221,48 @@ STATE_REPLACEMENTS = (
 STATE_DBFILE_SHA256 = "76351e8319a0697d7acda37cd4421ac81e7ab8b1fd6bdc6259101916a76db5b6"
 STATE_DBFILE_REPLACEMENTS = (
     (
+        '        n = 0\n'
+        '        while dest.exists():\n'
+        '            n += 1\n'
+        '            dest = path.with_name(f"{stem}-{n}.bak")\n'
         '        try:\n'
         '            path.rename(dest)\n'
         '        except OSError as exc:\n'
         '            logger.error("Failed to quarantine invalid %s: %s", path, exc)\n'
         '            return None\n'
-        '        for suffix in ("-wal", "-shm"):\n',
+        '        for suffix in ("-wal", "-shm"):\n'
+        '            side = Path(str(path) + suffix)\n'
+        '            if side.exists():\n'
+        '                with contextlib.suppress(OSError):\n'
+        '                    side.rename(Path(str(dest) + suffix))\n'
+        '        return dest\n',
+        '        n = 0\n'
+        '        while dest.exists() or any(Path(str(dest) + s).exists() for s in ("-wal", "-shm", "-journal")):\n'
+        '            n += 1\n'
+        '            dest = path.with_name(f"{stem}-{n}.bak")\n'
+        '        moved_sides = []\n'
+        '        for suffix in ("-wal", "-shm", "-journal"):\n'
+        '            side = Path(str(path) + suffix)\n'
+        '            if side.exists():\n'
+        '                side_dest = Path(str(dest) + suffix)\n'
+        '                try:\n'
+        '                    side.rename(side_dest)\n'
+        '                    moved_sides.append((side, side_dest))\n'
+        '                except OSError as exc:\n'
+        '                    for orig_side, archived_side in reversed(moved_sides):\n'
+        '                        with contextlib.suppress(OSError):\n'
+        '                            archived_side.rename(orig_side)\n'
+        '                    logger.error("Failed to quarantine sidecar %s: %s", side, exc)\n'
+        '                    return None\n'
         '        try:\n'
         '            path.rename(dest)\n'
         '        except OSError as exc:\n'
+        '            for orig_side, archived_side in reversed(moved_sides):\n'
+        '                with contextlib.suppress(OSError):\n'
+        '                    archived_side.rename(orig_side)\n'
         '            logger.error("Failed to quarantine invalid %s: %s", path, exc)\n'
         '            return None\n'
-        '        for suffix in ("-wal", "-shm", "-journal"):\n',
+        '        return dest\n',
     ),
 )
 

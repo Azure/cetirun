@@ -1043,6 +1043,17 @@ def _is_truncated_chained_journal_header(
 _PRESYNC_SCAN_CHUNK_BYTES = 1024 * 1024
 
 
+def _longest_common_prefix(a: memoryview, b: memoryview, limit: int) -> int:
+    """Return the length of the longest common prefix of a[:limit] and b[:limit]."""
+    pos = 0
+    step = 64
+    while pos + step <= limit and a[pos : pos + step] == b[pos : pos + step]:
+        pos += step
+    while pos < limit and a[pos] == b[pos]:
+        pos += 1
+    return pos
+
+
 def _matches_reused_presync_data(
     db_fd: int,
     init_db_size: int,
@@ -1053,12 +1064,13 @@ def _matches_reused_presync_data(
     """Verify record-1 page bytes (full page_size or short-EOF prefix) of a pre-sync
     (zero-magic) rollback journal against the still-untouched primary DB.
 
-    Covers both single-attempt pre-sync interruption and SQLite's cold-journal reuse retry
-    sequence (Update 1 wrote full or short record 1 before sync and stopped; Update 2 reused
-    the file without truncation, wrote a new pre-sync header with nonce_2, and stopped before
-    finishing record 1 or replacing the checksum). Streams through db_fd in 1 MiB chunks on
-    the rare cross-page fallback so large databases (> 4096 pages) are never truncated, and
-    handles zero-tail pages (such as freelist/empty leaf pages) without false rejections.
+    Covers single-attempt pre-sync interruption as well as repeated SQLite cold-journal
+    reuse retries (including short writes < 16 bytes with a different page number, full
+    records retaining < 16 differing tail bytes, and 3rd+ attempts inheriting a mix of
+    multiple untouched primary pages). Uses greedy longest-reach page-aligned interval
+    covering streamed in 1 MiB chunks so large databases (> 4096 pages) are never truncated
+    and genuine zero-tail pages never cause false rejections, while rejecting unrelated
+    payloads and small in-page bit-flip tampers.
     """
     data_len = len(j_data)
     if data_len <= 0 or data_len > page_size or not (1 <= pgno <= init_db_size):
@@ -1068,34 +1080,123 @@ def _matches_reused_presync_data(
         return False
     if j_data == p_data:
         return True
-    if data_len < 16:
-        return False
-    # Locate the first differing byte between j_data and primary page pgno.
-    mismatch_idx = 0
-    while mismatch_idx < data_len and j_data[mismatch_idx] == p_data[mismatch_idx]:
-        mismatch_idx += 1
-    tail_len = data_len - mismatch_idx
-    tail_bytes = j_data[mismatch_idx:]
-    allow_split = mismatch_idx > 0 and tail_len >= 16
+
+    j_view = memoryview(j_data)
+    pos = _longest_common_prefix(j_view, memoryview(p_data), data_len)
+    last_used_end: dict[int, int] = {pgno: pos}
+    # Cap extra page segments by record length so tiny unrelated payloads cannot be
+    # assembled 1 byte at a time across many pages, while full records cover up to
+    # 5 consecutive interrupted pre-sync attempts (pgno + 4 prior pages).
+    max_extra_pages = min(4, max(1, data_len // 4))
     pages_per_chunk = max(1, _PRESYNC_SCAN_CHUNK_BYTES // page_size)
-    cand_start = 1
-    while cand_start <= init_db_size:
-        count = min(pages_per_chunk, init_db_size - cand_start + 1)
-        chunk = _pread_exact(db_fd, (cand_start - 1) * page_size, count * page_size)
-        if len(chunk) < page_size:
+
+    for _ in range(max_extra_pages):
+        first_byte = j_data[pos]
+        remaining_view = j_view[pos:data_len]
+        remaining_len = data_len - pos
+        best_end = pos
+        best_pgno = 0
+        cand_start = 1
+        while cand_start <= init_db_size:
+            count = min(pages_per_chunk, init_db_size - cand_start + 1)
+            chunk = _pread_exact(db_fd, (cand_start - 1) * page_size, count * page_size)
+            if len(chunk) < page_size:
+                break
+            chunk_view = memoryview(chunk)
+            avail_pages = len(chunk) // page_size
+            for idx in range(avail_pages):
+                cand_pgno = cand_start + idx
+                prev_end = last_used_end.get(cand_pgno)
+                if prev_end is not None and (pos - prev_end) < 16:
+                    continue
+                off = idx * page_size
+                if chunk[off + pos] != first_byte:
+                    continue
+                cand_rem = chunk_view[off + pos : off + data_len]
+                if cand_rem == remaining_view:
+                    return True
+                advance = 1 + _longest_common_prefix(
+                    chunk_view[off + pos + 1 : off + data_len],
+                    j_view[pos + 1 : data_len],
+                    remaining_len - 1,
+                )
+                cand_end = pos + advance
+                if cand_end > best_end:
+                    best_end = cand_end
+                    best_pgno = cand_pgno
+            cand_start += avail_pages
+        if best_end <= pos:
+            return False
+        last_used_end[best_pgno] = best_end
+        pos = best_end
+        if pos >= data_len:
+            return True
+    return False
+
+
+def _verify_init_zero_chained_sectors(
+    journal_fd: int,
+    size: int,
+    start_offset: int,
+    sector_size: int,
+    page_size: int,
+) -> bool:
+    """Verify every sector_size block in [start_offset, size) is a genuine init_db_size=0
+    SQLite rollback journal header sector (with zero padding) or a valid trailing truncated
+    chained header prefix."""
+    offset = start_offset
+    while offset < size:
+        rem = size - offset
+        if rem < _ROLLBACK_JOURNAL_HEADER_SIZE:
+            partial = _pread_exact(journal_fd, offset, rem)
+            return len(partial) == rem and _is_truncated_chained_journal_header(
+                partial, sector_size, page_size, expected_init_db_size=0
+            )
+        sub_hdr = _pread_exact(journal_fd, offset, _ROLLBACK_JOURNAL_HEADER_SIZE)
+        sub_ok, sub_parsed = _parse_rollback_journal_header(
+            sub_hdr, page_size, primary_is_empty=True
+        )
+        if not sub_ok or sub_parsed is None:
+            return False
+        if sub_parsed[1] not in (0, 0xFFFFFFFF) or sub_parsed[4] != sector_size or sub_parsed[5] != page_size:
+            return False
+        sub_pad = min(rem, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
+        if sub_pad > 0 and not _is_all_zero_range(journal_fd, offset + _ROLLBACK_JOURNAL_HEADER_SIZE, sub_pad):
+            return False
+        offset += sector_size
+    return True
+
+
+def _verify_zeroed_initial_chained_journal(
+    journal_fd: int,
+    size: int,
+    expected_page_size: int,
+) -> bool:
+    """Recognize a multi-sector init_db_size=0 journal whose first header sector was zeroed
+    by SQLite's zeroJournalHdr() under exclusive locking before unlink.
+
+    Requires at least one intact subsequent init_db_size=0 SQLite header sector with a valid
+    power-of-2 sector_size and matching page_size, so arbitrary all-zero files are never accepted.
+    """
+    for cand_sector in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536):
+        if size <= cand_sector:
             break
-        chunk_view = memoryview(chunk)
-        avail_pages = len(chunk) // page_size
-        for idx in range(avail_pages):
-            cand_pgno = cand_start + idx
-            if cand_pgno == pgno:
-                continue
-            off = idx * page_size
-            if chunk_view[off : off + data_len] == j_data:
-                return True
-            if allow_split and chunk_view[off + mismatch_idx : off + data_len] == tail_bytes:
-                return True
-        cand_start += avail_pages
+        if not _is_all_zero_range(journal_fd, 0, cand_sector):
+            continue
+        rem = size - cand_sector
+        if rem < _ROLLBACK_JOURNAL_HEADER_SIZE:
+            continue
+        sub_hdr = _pread_exact(journal_fd, cand_sector, _ROLLBACK_JOURNAL_HEADER_SIZE)
+        sub_ok, sub_parsed = _parse_rollback_journal_header(
+            sub_hdr, expected_page_size, primary_is_empty=True
+        )
+        if not sub_ok or sub_parsed is None:
+            continue
+        if sub_parsed[1] not in (0, 0xFFFFFFFF) or sub_parsed[4] != cand_sector:
+            continue
+        cand_page_size = sub_parsed[5]
+        if _verify_init_zero_chained_sectors(journal_fd, size, cand_sector, cand_sector, cand_page_size):
+            return True
     return False
 
 
@@ -1118,6 +1219,10 @@ def _verify_genuine_rollback_journal_fd(
     if hdr[:16] == SQLITE_MAGIC:
         return False, "is a SQLite database, not a rollback journal"
     if size < _ROLLBACK_JOURNAL_HEADER_SIZE:
+        return False, "is not a recognized SQLite rollback journal"
+    if primary_is_empty and not require_synced_zero_init and not any(hdr):
+        if _verify_zeroed_initial_chained_journal(journal_fd, size, expected_page_size):
+            return True, ""
         return False, "is not a recognized SQLite rollback journal"
     ok, parsed = _parse_rollback_journal_header(
         hdr, expected_page_size, primary_is_empty=(primary_is_empty or require_synced_zero_init)
@@ -1145,29 +1250,9 @@ def _verify_genuine_rollback_journal_fd(
     if init_db_size == 0:
         if magic == b"\x00" * 8 and not primary_is_empty:
             return False, "is not a recognized SQLite rollback journal"
-        offset = sector_size
-        while offset < size:
-            rem = size - offset
-            if rem < _ROLLBACK_JOURNAL_HEADER_SIZE:
-                partial = _pread_exact(journal_fd, offset, rem)
-                if len(partial) == rem and _is_truncated_chained_journal_header(
-                    partial, sector_size, page_size, expected_init_db_size=0
-                ):
-                    return True, ""
-                return False, "is not a recognized SQLite rollback journal"
-            sub_hdr = _pread_exact(journal_fd, offset, _ROLLBACK_JOURNAL_HEADER_SIZE)
-            sub_ok, sub_parsed = _parse_rollback_journal_header(
-                sub_hdr, page_size, primary_is_empty=True
-            )
-            if not sub_ok or sub_parsed is None:
-                return False, "is not a recognized SQLite rollback journal"
-            if sub_parsed[1] not in (0, 0xFFFFFFFF) or sub_parsed[4] != sector_size or sub_parsed[5] != page_size:
-                return False, "is not a recognized SQLite rollback journal"
-            sub_pad = min(rem, sector_size) - _ROLLBACK_JOURNAL_HEADER_SIZE
-            if sub_pad > 0 and not _is_all_zero_range(journal_fd, offset + _ROLLBACK_JOURNAL_HEADER_SIZE, sub_pad):
-                return False, "is not a recognized SQLite rollback journal"
-            offset += sector_size
-        return True, ""
+        if _verify_init_zero_chained_sectors(journal_fd, size, sector_size, sector_size, page_size):
+            return True, ""
+        return False, "is not a recognized SQLite rollback journal"
 
     # Non-empty primary with bytes beyond the first header sector: validate the first page record
     # (pgno within [1, init_db_size] and exact SQLite pager_cksum), a reused pre-sync full-length
@@ -2142,6 +2227,13 @@ def _recover_empty_primary_rollback_journal(
         rw_uri = f"file:{quote(str(path), safe='/')}?mode=rw"
         conn = _connect_live_sqlite(rw_uri, tracking_path=path, uri=True, timeout=0.0, isolation_level=None)
         conn.execute("PRAGMA busy_timeout=0")
+        # Force SQLite to truncate the journal to 0 bytes instead of zeroing a non-empty
+        # header under EXCLUSIVE locking, keeping rollback restartable at every syscall.
+        limit_row = conn.execute("PRAGMA journal_size_limit=0").fetchone()
+        if not limit_row or int(limit_row[0]) != 0:
+            raise RetainedWALError(
+                ambiguous_sidecar_recovery_message(display_root, path, "could not set journal_size_limit=0")
+            )
         lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
         if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
             raise RetainedWALError(
@@ -2403,6 +2495,9 @@ def _inspect_or_convert_live_store(
             conn = _connect_live_sqlite(rw_uri, tracking_path=target, uri=True, timeout=0.0, isolation_level=None)
             _disable_checkpoint_on_close(conn)
             conn.execute("PRAGMA busy_timeout=0")
+            limit_row = conn.execute("PRAGMA journal_size_limit=0").fetchone()
+            if not limit_row or int(limit_row[0]) != 0:
+                raise RetainedWALError(wal_recovery_message(display_root, target, "could not set journal_size_limit=0"))
             # Always enter WAL-without-shm (PRAGMA locking_mode=EXCLUSIVE) before reading WAL
             # state so retained WAL stores with or without -shm convert cleanly even on NFS
             # mounts that support POSIX DB locks but not WAL shared memory.
@@ -2591,6 +2686,9 @@ def convert_wal_database_to_delete(display_root: Path | None, path: Path) -> Non
         conn = _connect_live_sqlite(path, tracking_path=path, timeout=0.0, isolation_level=None)
         _disable_checkpoint_on_close(conn)
         conn.execute("PRAGMA busy_timeout=0")
+        limit_row = conn.execute("PRAGMA journal_size_limit=0").fetchone()
+        if not limit_row or int(limit_row[0]) != 0:
+            raise RetainedWALError(wal_recovery_message(display_root, path, "could not set journal_size_limit=0"))
         lock_row = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
         if not lock_row or str(lock_row[0]).strip().lower() != "exclusive":
             raise RetainedWALError(wal_recovery_message(display_root, path, "could not enter exclusive locking mode"))
