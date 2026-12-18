@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -2209,6 +2210,13 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                     struct.pack_into(">I", j_third_return_pg1, sector_size, pgno1)
                     j_third_return_pg1[sector_size + 4 + 100 : sector_size + 4 + 500] = alt_page[100:500]
 
+                    # Stop point (n): 3rd attempt returning to pgno1 with only an 8-byte slice of
+                    # alt_page exposed between pg1_page[:504] and pg1_page[512:].
+                    j_third_return_8b = bytearray(j_after_nonce2)
+                    struct.pack_into(">I", j_third_return_8b, 12, nonce3)
+                    struct.pack_into(">I", j_third_return_8b, sector_size, pgno1)
+                    j_third_return_8b[sector_size + 4 + 504 : sector_size + 4 + 512] = alt_page[504:512]
+
                     for label, reused_j in (
                         ("after-new-nonce", bytes(j_after_nonce2)),
                         ("after-alt-pgno", bytes(j_after_alt_pgno)),
@@ -2223,6 +2231,7 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                         ("third-attempt-3-pages", bytes(j_third_3pages)),
                         ("third-attempt-pgno-only-mix", bytes(j_third_pgno_only_mix)),
                         ("third-attempt-return-pg1", bytes(j_third_return_pg1)),
+                        ("third-attempt-return-pg1-8b-slice", bytes(j_third_return_8b)),
                     ):
                         for mode in ("check-only", "startup", "live"):
                             pdb = ws / f"projects-{label}-{mode}.db"
@@ -2281,6 +2290,62 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             self.helper.reconcile_databases(ws, [bdb], check_only=False)
                         assert_ambiguous_guidance(ctx.exception)
                         self.assertEqual(bj.read_bytes(), bad_j)
+
+                    # Exact A -> B -> A shared-prefix retry: two real primary pages A and B agree
+                    # through offset 503 and differ thereafter (no other matching page); Attempt 1
+                    # wrote A before checksum, Attempt 2 overwrote B[:512], Attempt 3 wrote pgno=A
+                    # and stopped. Must recover at check-only, startup, and live opens.
+                    aba_seed = root / "aba-shared-prefix-seed.db"
+                    caba = sqlite3.connect(str(aba_seed), isolation_level=None)
+                    try:
+                        caba.execute("PRAGMA page_size=4096")
+                        caba.execute("PRAGMA journal_mode=DELETE")
+                        caba.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)")
+                        # Two overflow pages agreeing byte-for-byte on [0:504) and differing on [504:4096).
+                        caba.execute("INSERT INTO blobs VALUES (1, ?)", (b"X" * 4000 + b"P" * 1076 + b"A" * 3500,))
+                        caba.execute("INSERT INTO blobs VALUES (2, ?)", (b"X" * 4000 + b"P" * 1076 + b"B" * 3500,))
+                    finally:
+                        caba.close()
+                    aba_orig = aba_seed.read_bytes()
+                    aba_pages = len(aba_orig) // 4096
+                    aba_pair = None
+                    for i in range(1, aba_pages + 1):
+                        pi = aba_orig[(i - 1) * 4096 : i * 4096]
+                        for j in range(i + 1, aba_pages + 1):
+                            pj = aba_orig[(j - 1) * 4096 : j * 4096]
+                            k = 0
+                            while k < 4096 and pi[k] == pj[k]:
+                                k += 1
+                            if k == 504:
+                                aba_pair = (i, j, pi, pj)
+                                break
+                        if aba_pair is not None:
+                            break
+                    self.assertIsNotNone(aba_pair, "expected two pages agreeing strictly through offset 503")
+                    pg_a, pg_b, page_a, page_b = aba_pair
+                    self.assertEqual(page_a[:504], page_b[:504])
+                    self.assertNotEqual(page_a[504:512], page_b[504:512])
+                    self.assertNotEqual(page_a[512:], page_b[512:])
+                    aba_hdr = (b"\x00" * 8) + struct.pack(">IIIII", 0, 0x99887766, aba_pages, 512, 4096)
+                    aba_hdr += b"\x00" * (512 - len(aba_hdr))
+                    aba_rec = struct.pack(">I", pg_a) + (page_b[:512] + page_a[512:]) + struct.pack(">I", 0xCAFEBABE)
+                    for aba_mode in ("check-only", "startup", "live"):
+                        adb = ws / f"aba-shared-prefix-{aba_mode}.db"
+                        adb.write_bytes(aba_orig)
+                        adb.with_name(adb.name + "-journal").write_bytes(aba_hdr + aba_rec)
+                        if aba_mode == "check-only":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [adb], check_only=True), [])
+                        elif aba_mode == "startup":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [adb], check_only=False), [])
+                        else:
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(adb))
+                        va = sqlite3.connect(str(adb), isolation_level=None)
+                        try:
+                            self.assertEqual(va.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 2)
+                            va.execute("INSERT INTO blobs VALUES (3, ?)", (b"ok",))
+                        finally:
+                            va.close()
+                        _assert_delete_on_disk(self, adb)
 
                     # Large DB (> 4096 pages): cross-page cold-journal fallback must stream past
                     # page 4096 without truncating the scan.
@@ -5279,6 +5344,59 @@ class NativeHermesNFSJournalModeTests(unittest.TestCase):
                     return real_path_rename(self_path, target)
 
                 with mock.patch.object(Path, "rename", _fail_journal_rename):
+                    self.assertIsNone(state_dbfile_mod.quarantine_invalid_state_db(imp_state))
+                self.assertTrue(imp_state.exists())
+                self.assertTrue(imp_journal.exists())
+
+                # (a2) NFS lookup error (ESTALE / EIO) while checking state.db-journal or the backup
+                #      destination must NOT be mistaken for confirmed absence (unlike Path.exists()),
+                #      must NOT rename state.db, and must leave both files intact so retry succeeds.
+                real_os_lstat = os.lstat
+                for err_no, err_msg in (
+                    (errno.ESTALE, "Stale file handle"),
+                    (errno.EIO, "Input/output error"),
+                ):
+                    def _fail_journal_lstat(p, *args, _err_no=err_no, _err_msg=err_msg, **kwargs):
+                        if Path(p) == imp_journal:
+                            raise OSError(_err_no, _err_msg)
+                        return real_os_lstat(p, *args, **kwargs)
+
+                    with mock.patch.object(state_dbfile_mod.os, "lstat", _fail_journal_lstat):
+                        self.assertIsNone(state_dbfile_mod.quarantine_invalid_state_db(imp_state))
+                    self.assertTrue(imp_state.exists())
+                    self.assertTrue(imp_journal.exists())
+                    self.assertEqual(list(imported_empty.glob("state.db.zeroed-*.bak*")), [])
+
+                # Also verify through live SessionDB open: ensure_store_delete_for_nfs passes, then
+                # ESTALE on state.db-journal lookup inside quarantine_invalid_state_db fails closed
+                # without moving state.db or creating an orphan journal.
+                with mock.patch.dict(os.environ, {**env, "HERMES_HOME": str(imported_empty)}):
+                    self._reset_caches()
+                    real_quarantine_fn = state_mod.quarantine_invalid_state_db
+
+                    def _fail_journal_lstat_in_quarantine(p, *args, **kwargs):
+                        if Path(p) == imp_journal:
+                            raise OSError(errno.ESTALE, "Stale file handle")
+                        return real_os_lstat(p, *args, **kwargs)
+
+                    def _wrapped_quarantine(*q_args, **q_kwargs):
+                        with mock.patch.object(state_dbfile_mod.os, "lstat", _fail_journal_lstat_in_quarantine):
+                            return real_quarantine_fn(*q_args, **q_kwargs)
+
+                    with mock.patch.object(state_mod, "quarantine_invalid_state_db", _wrapped_quarantine):
+                        with self.assertRaises(sqlite3.DatabaseError):
+                            state_mod.SessionDB(db_path=imp_state)
+                self.assertTrue(imp_state.exists())
+                self.assertTrue(imp_journal.exists())
+                self.assertEqual(list(imported_empty.glob("state.db.zeroed-*.bak*")), [])
+
+                # Lookup error on quarantine destination collision check must also abort safely.
+                def _fail_dest_lstat(p, *args, **kwargs):
+                    if Path(p).parent == imported_empty and ".bak" in Path(p).name:
+                        raise OSError(errno.ESTALE, "Stale file handle")
+                    return real_os_lstat(p, *args, **kwargs)
+
+                with mock.patch.object(state_dbfile_mod.os, "lstat", _fail_dest_lstat):
                     self.assertIsNone(state_dbfile_mod.quarantine_invalid_state_db(imp_state))
                 self.assertTrue(imp_state.exists())
                 self.assertTrue(imp_journal.exists())

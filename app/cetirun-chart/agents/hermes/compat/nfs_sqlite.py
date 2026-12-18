@@ -1082,20 +1082,28 @@ def _matches_reused_presync_data(
         return True
 
     j_view = memoryview(j_data)
-    pos = _longest_common_prefix(j_view, memoryview(p_data), data_len)
-    last_used_end: dict[int, int] = {pgno: pos}
-    # Cap extra page segments by record length so tiny unrelated payloads cannot be
+    # Start greedy interval covering from offset 0 without pre-crediting pgno, so if
+    # another page B shares a prefix with pgno (A) and extends further (e.g., A -> B -> A
+    # where A[:504] == B[:504] and j_data = B[:512] + A[512:]), B claims [0:512) first and
+    # A cleanly supplies [512:data_len). Track each intervening segment's full backward-
+    # extended contiguous match span so genuine A -> B -> A overlays can re-enter A while
+    # 1..3-byte in-page bit-flip tampers still fail closed.
+    pos = 0
+    last_used_end: dict[int, int] = {}
+    max_span_since: dict[int, int] = {}
+    # Cap total page segments by record length so tiny unrelated payloads cannot be
     # assembled 1 byte at a time across many pages, while full records cover up to
-    # 5 consecutive interrupted pre-sync attempts (pgno + 4 prior pages).
-    max_extra_pages = min(4, max(1, data_len // 4))
+    # 5 consecutive interrupted pre-sync attempts.
+    max_segments = min(5, max(2, 1 + (data_len // 4)))
     pages_per_chunk = max(1, _PRESYNC_SCAN_CHUNK_BYTES // page_size)
 
-    for _ in range(max_extra_pages):
+    for _ in range(max_segments):
         first_byte = j_data[pos]
         remaining_view = j_view[pos:data_len]
         remaining_len = data_len - pos
         best_end = pos
         best_pgno = 0
+        best_span = 0
         cand_start = 1
         while cand_start <= init_db_size:
             count = min(pages_per_chunk, init_db_size - cand_start + 1)
@@ -1106,8 +1114,7 @@ def _matches_reused_presync_data(
             avail_pages = len(chunk) // page_size
             for idx in range(avail_pages):
                 cand_pgno = cand_start + idx
-                prev_end = last_used_end.get(cand_pgno)
-                if prev_end is not None and (pos - prev_end) < 16:
+                if cand_pgno in last_used_end and max_span_since.get(cand_pgno, 0) < 4:
                     continue
                 off = idx * page_size
                 if chunk[off + pos] != first_byte:
@@ -1121,13 +1128,23 @@ def _matches_reused_presync_data(
                     remaining_len - 1,
                 )
                 cand_end = pos + advance
-                if cand_end > best_end:
-                    best_end = cand_end
-                    best_pgno = cand_pgno
+                if cand_end >= best_end and cand_end > pos:
+                    back = pos
+                    while back > 0 and chunk[off + back - 1] == j_data[back - 1]:
+                        back -= 1
+                    cand_span = cand_end - back
+                    if cand_end > best_end or cand_span > best_span:
+                        best_end = cand_end
+                        best_pgno = cand_pgno
+                        best_span = cand_span
             cand_start += avail_pages
         if best_end <= pos:
             return False
+        for prev_pgno in max_span_since:
+            if best_span > max_span_since[prev_pgno]:
+                max_span_since[prev_pgno] = best_span
         last_used_end[best_pgno] = best_end
+        max_span_since[best_pgno] = 0
         pos = best_end
         if pos >= data_len:
             return True
