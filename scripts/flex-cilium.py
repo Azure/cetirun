@@ -2159,6 +2159,70 @@ def _is_dedicated_flex_gateway_node_item(item, *, flex_label_key=DEFAULT_FLEX_EL
     return has_gw_taint and not provider_id.lower().startswith("azure://")
 
 
+def _daemonset_pod_label_selector(daemonsets_doc, ds_name):
+    """Classify a DaemonSet's pod selector as ('exact', selector_str), ('unspecified', None), or ('unsupported', None)."""
+    items = daemonsets_doc.get("items") if isinstance(daemonsets_doc, dict) else None
+    if not isinstance(items, list):
+        return ("unspecified", None)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        if meta.get("name") != ds_name:
+            continue
+        spec = item.get("spec")
+        if spec is None:
+            return ("unspecified", None)
+        if not isinstance(spec, dict):
+            return ("unsupported", None)
+        if "selector" not in spec or spec["selector"] is None:
+            return ("unspecified", None)
+        selector = spec["selector"]
+        if not isinstance(selector, dict) or not selector:
+            return ("unsupported", None)
+        if any(k not in ("matchLabels", "matchExpressions") for k in selector):
+            return ("unsupported", None)
+        match_exprs = selector.get("matchExpressions")
+        if match_exprs is not None and not (isinstance(match_exprs, list) and len(match_exprs) == 0):
+            return ("unsupported", None)
+        match_labels = selector.get("matchLabels")
+        if (
+            isinstance(match_labels, dict)
+            and match_labels
+            and all(
+                _valid_qualified_label_key(k)
+                and isinstance(v, str)
+                and 0 < len(v) <= 63
+                and LABEL_VALUE_RE.fullmatch(v) is not None
+                for k, v in match_labels.items()
+            )
+        ):
+            return ("exact", ",".join(f"{k}={v}" for k, v in sorted(match_labels.items())))
+        return ("unsupported", None)
+    return ("unspecified", None)
+
+
+def _has_platform_v2_configmap(cms_doc):
+    """Return True iff cms_doc contains at least one ConfigMap with a version=='v2' platform.json."""
+    items = cms_doc.get("items") if isinstance(cms_doc, dict) else None
+    if not isinstance(items, list):
+        return False
+    for cm_item in items:
+        if not isinstance(cm_item, dict):
+            continue
+        cm_d = cm_item.get("data") if isinstance(cm_item.get("data"), dict) else {}
+        raw_plat = cm_d.get("platform.json")
+        if not isinstance(raw_plat, str) or not raw_plat.strip():
+            continue
+        try:
+            plat_doc = json.loads(raw_plat)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(plat_doc, dict) and plat_doc.get("version") == "v2" and isinstance(plat_doc.get("pools"), dict):
+            return True
+    return False
+
+
 def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Collect a read-only cluster snapshot using explicit target flags and optional measurements.
 
@@ -2202,12 +2266,36 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         )
         or {}
     )
-    kp_pods_doc = (
-        runner.kubectl_get_absent_ok(
-            target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"]
+    kp_sel_mode, kp_selector = _daemonset_pod_label_selector(daemonsets_doc, "kube-proxy")
+    if kp_sel_mode == "exact":
+        kp_pods_doc = (
+            runner.kubectl_get_absent_ok(
+                target, ["get", "pods", "-n", "kube-system", "-l", kp_selector, "-o", "json"]
+            )
+            or {}
         )
-        or {}
-    )
+    elif kp_sel_mode == "unspecified":
+        kp_pods_doc = (
+            runner.kubectl_get_absent_ok(
+                target, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"]
+            )
+            or {}
+        )
+        ds_items = daemonsets_doc.get("items") if isinstance(daemonsets_doc, dict) else None
+        if not kp_pods_doc.get("items") and isinstance(ds_items, list) and any(
+            isinstance(item, dict)
+            and isinstance(item.get("metadata"), dict)
+            and item["metadata"].get("name") == "kube-proxy"
+            for item in ds_items
+        ):
+            kp_pods_doc = (
+                runner.kubectl_get_absent_ok(
+                    target, ["get", "pods", "-n", "kube-system", "-l", "component=kube-proxy", "-o", "json"]
+                )
+                or kp_pods_doc
+            )
+    else:
+        kp_pods_doc = {}
     unbounded_ds_doc = (
         runner.kubectl_get_absent_ok(target, ["get", "daemonsets", "-n", "unbounded-system", "-o", "json"]) or {}
     )
@@ -2246,8 +2334,15 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     )
     gw_pool_nodes_observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cetirun_cms_doc = (
-        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
+        runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun-system", "-o", "json"])
+        or {}
     )
+    if not _has_platform_v2_configmap(cetirun_cms_doc):
+        legacy_cms_doc = (
+            runner.kubectl_get_absent_ok(target, ["get", "configmaps", "-n", "cetirun", "-o", "json"]) or {}
+        )
+        if _has_platform_v2_configmap(legacy_cms_doc):
+            cetirun_cms_doc = legacy_cms_doc
 
     cilium_data = cilium_cm.get("data", {}) if isinstance(cilium_cm.get("data"), dict) else {}
     aks_network = aks.get("networkProfile", {}) if isinstance(aks.get("networkProfile"), dict) else {}
@@ -2886,10 +2981,11 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
     ctrl_default_policy, ctrl_default_reason = _inspect_nfs_controller_default_on_delete(nfs_ctrl_pods_doc)
 
     # Obtain expected HOME StorageClasses independently of the observed StorageClass inventory:
-    # 1) CetiRun platform.json v2 ConfigMap in cetirun namespace when present,
+    # 1) CetiRun platform.json v2 ConfigMap in cetirun-system (or legacy cetirun) namespace when present,
     # 2) canonical per-pool naming convention flex-nfs-<pool-suffix> for Flex worker pools.
     expected_home_by_pool = {}
-    for cm_item in cetirun_cms_doc.get("items", []):
+    cetirun_cm_items = cetirun_cms_doc.get("items") if isinstance(cetirun_cms_doc, dict) else None
+    for cm_item in (cetirun_cm_items if isinstance(cetirun_cm_items, list) else []):
         if not isinstance(cm_item, dict):
             continue
         cm_d = cm_item.get("data") if isinstance(cm_item.get("data"), dict) else {}
@@ -2898,7 +2994,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             continue
         try:
             plat_doc = json.loads(raw_plat)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(plat_doc, dict) or plat_doc.get("version") != "v2":
             continue
