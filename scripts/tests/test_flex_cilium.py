@@ -12198,6 +12198,68 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
         self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_aks)["status"], "passed")
         self.assertEqual(flex.evaluate_status(valid_target(), snap_aks)["status"], "healthy")
 
+        # 2. Explicit k8s-app=kube-proxy DaemonSet with zero matching Pods is NOT masked by a stray component=kube-proxy Pod,
+        #    and malformed/matchExpressions kube-proxy selectors fail closed.
+        for bad_selector in (
+            {"matchLabels": {"k8s-app": "kube-proxy"}},
+            {"matchLabels": {"component": "kube-proxy"}, "matchExpressions": [{"key": "tier", "operator": "In", "values": ["node"]}]},
+            {"matchLabels": {"-bad-flag": "kube-proxy"}},
+        ):
+            with self.subTest(bad_selector=bad_selector):
+                def _explicit_ds_json(tgt, args, **kw):
+                    doc = orig_get_json(tgt, args, **kw)
+                    if args[:4] == ["get", "daemonsets", "-n", "kube-system"] and isinstance(doc, dict):
+                        doc = copy.deepcopy(doc)
+                        for item in doc.get("items", []):
+                            if (item.get("metadata") or {}).get("name") == "kube-proxy":
+                                item["spec"] = {"selector": copy.deepcopy(bad_selector)}
+                    return doc
+
+                def _stray_component_pods(tgt, args, **kw):
+                    if args[:4] == ["get", "pods", "-n", "kube-system"] and "-l" in args:
+                        sel = args[args.index("-l") + 1]
+                        if sel == "k8s-app=kube-proxy":
+                            return {"items": []}
+                        if sel == "component=kube-proxy":
+                            return orig_absent_ok(tgt, ["get", "pods", "-n", "kube-system", "-l", "k8s-app=kube-proxy", "-o", "json"], **kw)
+                    return orig_absent_ok(tgt, args, **kw)
+
+                with patch.object(base_runner, "kubectl_json", side_effect=_explicit_ds_json), patch.object(
+                    base_runner, "kubectl_get_absent_ok", side_effect=_stray_component_pods
+                ):
+                    snap_bad_sel = flex.collect_live_snapshot(
+                        valid_target(), base_runner, measurements=_synthetic_live_measurements()
+                    )
+                self.assertFalse(snap_bad_sel["cniOwnership"]["aksServiceOwnerPresent"])
+                self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap_bad_sel)["status"], "failed")
+
+        # 3. Unrelated or v1 ConfigMap in cetirun-system falls back cleanly to a v2 platform.json in legacy cetirun namespace.
+        legacy_plat = copy.deepcopy(schema_valid_plat)
+        legacy_plat["pools"]["flex-site-a"]["allowedHomeStorageClasses"] = ["legacy-home-nfs-a"]
+
+        def _fallback_cm_absent_ok(tgt, args, **kw):
+            if args[:2] == ["get", "configmaps"] and "-n" in args:
+                ns = args[args.index("-n") + 1]
+                if ns == "cetirun-system":
+                    return {
+                        "items": [
+                            {"metadata": {"name": "cetiadmin-cfg"}, "data": {"platform.json": '{"version":"v1"}'}},
+                        ]
+                    }
+                if ns == "cetirun":
+                    return {
+                        "items": [
+                            {"metadata": {"name": "sandbox-platform"}, "data": {"platform.json": json.dumps(legacy_plat)}},
+                        ]
+                    }
+            return orig_absent_ok(tgt, args, **kw)
+
+        with patch.object(base_runner, "kubectl_get_absent_ok", side_effect=_fallback_cm_absent_ok):
+            snap_fb = flex.collect_live_snapshot(
+                valid_target(), base_runner, measurements=_synthetic_live_measurements()
+            )
+        self.assertEqual(snap_fb["csi"]["expectedHomeStorageClassesByPool"], {"flex-site-a": ["legacy-home-nfs-a"]})
+
 
 if __name__ == "__main__":
     unittest.main()
