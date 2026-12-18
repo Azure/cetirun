@@ -715,3 +715,47 @@ func TestCreateOptionsKataLessVsMixedCluster(t *testing.T) {
 		}
 	})
 }
+
+func TestCreateOptionsBlocksWhenSelectedTeamSandboxPoolNotReady(t *testing.T) {
+	team, policy := creationPolicy()
+	unreadyBox := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 2},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
+		Status: api.SandboxConfigurationStatus{
+			ObservedGeneration: 2,
+			Conditions: []metav1.Condition{{
+				Type:               api.ConditionReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: 2,
+				Reason:             "PoolNodesUnavailable",
+				Message:            "Pool flex-pool-a has no Ready nodes matching RuntimeClass flex-pool-a.",
+			}},
+		},
+	}
+	fc := newFakeClient(team, policy, unreadyBox, catalogConfigMap("gpt-6-mini"))
+	h := &InstanceHandler{Kube: kube.NewClient(fc), Config: gatewayConfig()}
+
+	blocked := readCreateOptions(t, h, team.Name)
+	if blocked.Blocked == nil || blocked.Blocked.Code != "sandbox_not_ready" {
+		t.Fatalf("expected sandbox_not_ready block, got %+v", blocked.Blocked)
+	}
+	wCreate := httptest.NewRecorder()
+	h.CreateInstance(wCreate, managementRequest(http.MethodPost, `{"instanceName":"flex-agent","team":"`+team.Name+`","agent":{"type":"hermes"}}`))
+	if wCreate.Code != http.StatusConflict || errorCode(t, wCreate) != "sandbox_not_ready" {
+		t.Fatalf("expected 409 sandbox_not_ready on CreateInstance, got %d %s", wCreate.Code, wCreate.Body.String())
+	}
+
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: unreadyBox.Name}, unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+	unreadyBox.Status.Conditions[0].Status = metav1.ConditionTrue
+	unreadyBox.Status.Conditions[0].Reason = "PrerequisitesReady"
+	unreadyBox.Status.Conditions[0].Message = "Ready"
+	if err := fc.Update(context.Background(), unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+	ready := readCreateOptions(t, h, team.Name)
+	if ready.Blocked != nil {
+		t.Fatalf("expected unblocked options when Sandbox is Ready=True, got %+v", ready.Blocked)
+	}
+}

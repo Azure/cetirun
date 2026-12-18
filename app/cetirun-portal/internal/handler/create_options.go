@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/auth"
 	"github.com/Azure/CetiRun/app/cetirun-portal/internal/kube"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // CreateOptionsResponse describes the selected Team's available creation
@@ -102,6 +104,30 @@ func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam 
 		return block("sandbox_team_required", "The selected Team has no Sandbox configured, and standard Kata execution is not available on this cluster. Select a Team configured with a Sandbox, or ask an administrator to bind a Sandbox and Agent Policy to this Team.")
 	}
 	if team != nil && team.Spec.PolicyConfigured() {
+		if sandboxRef != "" {
+			box, sandboxErr := h.Kube.GetSandbox(r.Context(), sandboxRef)
+			if sandboxErr != nil {
+				if !kube.IsNotFound(sandboxErr) {
+					return nil, &managementError{http.StatusServiceUnavailable, "sandbox_unavailable", "Unable to read the selected Team's Sandbox; retry after it is available"}
+				}
+			} else {
+				if !box.DeletionTimestamp.IsZero() {
+					return block("sandbox_unavailable", "The selected Team's Sandbox is being deleted")
+				}
+				for _, cond := range box.Status.Conditions {
+					if cond.Type == api.ConditionReady && cond.ObservedGeneration == box.Generation && cond.Status == metav1.ConditionFalse {
+						detail := strings.TrimSpace(cond.Message)
+						if detail == "" {
+							detail = cond.Reason
+						}
+						if cond.Reason != "" && cond.Message != "" {
+							detail = fmt.Sprintf("%s: %s", cond.Reason, cond.Message)
+						}
+						return block("sandbox_not_ready", fmt.Sprintf("The selected Team's Sandbox %s is not ready (%s)", box.Name, detail))
+					}
+				}
+			}
+		}
 		policy, err := h.Kube.GetAgentPolicy(r.Context(), team.Spec.AgentPolicyRef)
 		if err != nil {
 			if kube.IsNotFound(err) {

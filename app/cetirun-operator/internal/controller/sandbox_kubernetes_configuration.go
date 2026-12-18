@@ -12,11 +12,20 @@ import (
 const (
 	SandboxPlatformConfigurationKey      = sandboxplatform.ConfigurationKey
 	MaxSandboxPlatformConfigurationBytes = sandboxplatform.MaxConfigurationBytes
+	SandboxPoolStatusConfigMapName       = sandboxplatform.PoolStatusConfigMapName
 )
 
 type SandboxPlatformConfiguration = sandboxplatform.Configuration
 
 type SandboxPoolConfiguration = sandboxplatform.PoolConfiguration
+
+type SandboxPoolReadiness = sandboxplatform.PoolReadiness
+
+type SandboxPoolInspector = sandboxplatform.PoolInspector
+
+type SandboxPoolInspectorFunc = sandboxplatform.PoolInspectorFunc
+
+type KubernetesSandboxPoolInspector = sandboxplatform.KubernetesPoolInspector
 
 type KubernetesSandboxConfigurationSource = sandboxplatform.KubernetesSource
 

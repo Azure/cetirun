@@ -92,12 +92,15 @@ export function SandboxListPage() {
             {sandboxes.map((box) => <Fragment key={box.name}>
               <TableRow>
                 <TableCell>{box.name}</TableCell>
-                <TableCell>{box.type}</TableCell>
+                <TableCell>{box.pool ? `${box.type} (${box.pool})` : box.type}</TableCell>
                 <TableCell>{box.storage.home.size} ({box.storage.home.storageClassName})</TableCell>
                 <TableCell>
                   {box.deleting
                     ? <StatusLabel tone="informative">Deleting</StatusLabel>
                     : <StatusLabel tone={box.ready === "True" ? "success" : box.ready === "False" ? "danger" : "subtle"}>{box.ready}</StatusLabel>}
+                  {!box.deleting && box.ready === "False" && readinessDetails(box) && (
+                    <Text block size={200} style={{ marginTop: 4 }}>{readinessDetails(box)}</Text>
+                  )}
                 </TableCell>
                 <TableCell><div className="portal-row-actions">
                   <Button size="small" appearance="subtle" onClick={() => setExpanded(expanded === box.name ? null : box.name)} aria-expanded={expanded === box.name} aria-label={`Show Teams using ${box.name}`}>Teams</Button>

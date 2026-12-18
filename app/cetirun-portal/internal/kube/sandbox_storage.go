@@ -12,13 +12,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// SandboxTargetStorageOptions describes the approved HOME StorageClasses and
-// access modes registered for a specific (type, pool) Sandbox target.
+// SandboxTargetStorageOptions describes the approved HOME StorageClasses,
+// access modes, and optional observed pool readiness for a (type, pool) target.
 type SandboxTargetStorageOptions struct {
 	Registered       bool
 	PoolTypeMismatch bool
 	StorageClasses   []sandboxcatalog.StorageClass
 	HomeAccessModes  []corev1.PersistentVolumeAccessMode
+	PoolStatus       *sandboxcatalog.PoolStatus
 }
 
 // GetSandboxStorageOptions reads approved choices through the same strict
@@ -78,6 +79,10 @@ func FilterSandboxStorageOptions(options sandboxcatalog.Options, sandboxType api
 				}
 			}
 			target.HomeAccessModes = slices.Clone(entry.HomeAccessModes)
+			if entry.Status != nil {
+				copied := *entry.Status
+				target.PoolStatus = &copied
+			}
 			break
 		}
 	}
@@ -108,12 +113,18 @@ func cloneCatalogPools(pools []sandboxcatalog.Pool) []sandboxcatalog.Pool {
 	}
 	out := make([]sandboxcatalog.Pool, len(pools))
 	for i, pool := range pools {
+		var status *sandboxcatalog.PoolStatus
+		if pool.Status != nil {
+			copied := *pool.Status
+			status = &copied
+		}
 		out[i] = sandboxcatalog.Pool{
 			Name:                      pool.Name,
 			Type:                      pool.Type,
 			AllowedHomeStorageClasses: slices.Clone(pool.AllowedHomeStorageClasses),
 			HomeAccessModes:           slices.Clone(pool.HomeAccessModes),
 			SkillsStorage:             pool.SkillsStorage,
+			Status:                    status,
 		}
 	}
 	return out

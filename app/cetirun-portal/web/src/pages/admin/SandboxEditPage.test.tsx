@@ -477,3 +477,51 @@ it("hides pool-only Flex NFS StorageClasses from default Kata when allowedHomeSt
   expect(screen.queryByRole("option", { name: /nfs-site-a/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("option", { name: /nfs-site-b/ })).not.toBeInTheDocument();
 });
+
+it("displays live pool readiness status and warning banner for unready Flex pools", async () => {
+  vi.mocked(api.getSandboxStorageOptions).mockResolvedValue({
+    storageClasses: [
+      { name: "nfs-site-a", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+      { name: "nfs-site-b", provisioner: "nfs.csi.k8s.io", allowVolumeExpansion: false },
+    ],
+    defaultStorageClassName: "",
+    homeAccessModes: {},
+    pools: [
+      {
+        name: "flex-site-a",
+        type: "container",
+        allowedHomeStorageClasses: ["nfs-site-a"],
+        homeAccessModes: ["ReadWriteOnce"],
+        skillsStorage: false,
+        status: {
+          ready: false,
+          readyNodeCount: 0,
+          reason: "PoolNodesUnavailable",
+          message: "Pool flex-site-a has no Ready schedulable nodes.",
+        },
+      },
+      {
+        name: "flex-site-b",
+        type: "container",
+        allowedHomeStorageClasses: ["nfs-site-b"],
+        homeAccessModes: ["ReadWriteOnce"],
+        skillsStorage: false,
+        status: {
+          ready: true,
+          readyNodeCount: 2,
+          reason: "PoolReady",
+        },
+      },
+    ],
+  });
+  renderPage("/admin/sandboxes/new");
+  const poolSelect = await screen.findByRole("combobox", { name: "Pool" });
+  expect(screen.getByRole("option", { name: "flex-site-a (not ready)" })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "flex-site-b — 2 Ready nodes" })).toBeInTheDocument();
+
+  fireEvent.change(poolSelect, { target: { value: "flex-site-a" } });
+  expect(await screen.findByText(/Pool flex-site-a is not ready \(PoolNodesUnavailable: Pool flex-site-a has no Ready schedulable nodes\.\)/)).toBeInTheDocument();
+
+  fireEvent.change(poolSelect, { target: { value: "flex-site-b" } });
+  await waitFor(() => expect(screen.queryByText(/Pool flex-site-a is not ready/)).not.toBeInTheDocument());
+});
