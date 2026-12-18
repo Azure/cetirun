@@ -222,11 +222,17 @@ export function SandboxEditPage() {
             {namedPool && !pools.some((item) => item.name === namedPool) && (
               <option value={namedPool}>{namedPool}{runtimeOptionsReady ? " (not registered)" : ""}</option>
             )}
-            {pools.map((poolOption) => (
-              <option key={poolOption.name} value={poolOption.name}>
-                {poolOption.name}{poolOption.type !== form.type ? ` (${runtimeLabels[poolOption.type]})` : ""}
-              </option>
-            ))}
+            {pools.map((poolOption) => {
+              const typeSuffix = poolOption.type !== form.type ? ` (${runtimeLabels[poolOption.type]})` : "";
+              const statusSuffix = poolOption.status
+                ? (poolOption.status.ready ? ` — ${poolOption.status.readyNodeCount} Ready node${poolOption.status.readyNodeCount === 1 ? "" : "s"}` : " (not ready)")
+                : "";
+              return (
+                <option key={poolOption.name} value={poolOption.name}>
+                  {poolOption.name}{typeSuffix}{statusSuffix}
+                </option>
+              );
+            })}
           </Select>
         </Field>
       )}
@@ -239,6 +245,11 @@ export function SandboxEditPage() {
       {runtimeOptionsReady && !namedPool && registeredTypes.length > 0 && !hasDefaultForType && !pools.some((item) => item.type === form.type) && <MessageBar intent="warning">The {runtimeLabels[form.type]} runtime is not registered. Agents cannot start in this Sandbox until it is registered.</MessageBar>}
       {runtimeOptionsReady && !namedPool && !hasDefaultForType && pools.some((item) => item.type === form.type) && <MessageBar intent="info">Choose a registered pool for the {runtimeLabels[form.type]} runtime to load its approved HOME StorageClasses and access modes.</MessageBar>}
       {runtimeOptionsReady && namedPool && !selectedPool && <MessageBar intent="warning">The {namedPool} pool is not registered for the {runtimeLabels[form.type]} runtime. Agents cannot start in this Sandbox until it is registered.</MessageBar>}
+      {runtimeOptionsReady && namedPool && selectedPool?.status && !selectedPool.status.ready && (
+        <MessageBar intent="warning">
+          Pool {namedPool} is not ready{[selectedPool.status.reason, selectedPool.status.message].filter(Boolean).length > 0 ? ` (${[selectedPool.status.reason, selectedPool.status.message].filter(Boolean).join(": ")})` : ""}. Agents cannot start in this pool until its nodes and prerequisites are healthy.
+        </MessageBar>
+      )}
       {form.type === "container" && <MessageBar intent="warning">Ordinary containers share the node kernel and do not provide Kata VM isolation. AgentPolicy, HOME ownership and lifecycle controls still apply. Resource limits are per container; no VM overhead is added automatically.</MessageBar>}
       {!isCreate && <Text size={300}>Changing this configuration does not convert a running Agent to another runtime. Use a separate Sandbox and a new Agent for a different backend.</Text>}
       {(["agent", "helpers"] as const).map(container => <div key={container} style={{ display: "flex", flexDirection: "column", gap: 12 }}>

@@ -28,14 +28,15 @@ type StorageOption struct {
 	AllowVolumeExpansion bool
 }
 
-// PoolStorageOption describes one available named pool's HOME storage and
-// skills capabilities from the approved platform configuration.
+// PoolStorageOption describes one available named pool's HOME storage,
+// skills capabilities, and optional observed cluster readiness.
 type PoolStorageOption struct {
 	Name                      string
 	Type                      api.SandboxType
 	AllowedHomeStorageClasses []string
 	HomeAccessModes           []corev1.PersistentVolumeAccessMode
 	SkillsStorage             bool
+	Status                    *PoolReadiness
 }
 
 // StorageOptions is the current approved HOME storage inventory and the HOME
@@ -89,7 +90,8 @@ func (s *KubernetesSource) StorageOptions(ctx context.Context) (StorageOptions, 
 		})
 	}
 	options.AllowedHomeStorageClasses = defaultStorageOptionsFromConfiguration(document, current)
-	options.Pools = poolStorageOptionsFromConfiguration(document, current)
+	poolStatuses := readBoundPoolStatusMap(ctx, s.APIReader, s.Namespace, s.Name, configuration.UID, configuration.Data[ConfigurationKey])
+	options.Pools = poolStorageOptionsFromConfiguration(document, current, poolStatuses)
 	// Repeat the direct reads for each returned option so a result cannot combine
 	// a previously observed identity with a replacement made during this capture.
 	for _, option := range options.StorageClasses {
@@ -153,7 +155,7 @@ func defaultStorageOptionsFromConfiguration(document Configuration, current map[
 	return allowedByType
 }
 
-func poolStorageOptionsFromConfiguration(document Configuration, current map[string]storagev1.StorageClass) []PoolStorageOption {
+func poolStorageOptionsFromConfiguration(document Configuration, current map[string]storagev1.StorageClass, statuses map[string]PoolReadiness) []PoolStorageOption {
 	if len(document.Pools) == 0 {
 		return nil
 	}
@@ -175,12 +177,18 @@ func poolStorageOptionsFromConfiguration(document Configuration, current map[str
 				modes = append(modes, mode)
 			}
 		}
+		var statusPtr *PoolReadiness
+		if status, ok := statuses[name]; ok {
+			copied := status
+			statusPtr = &copied
+		}
 		pools = append(pools, PoolStorageOption{
 			Name:                      name,
 			Type:                      entry.Type,
 			AllowedHomeStorageClasses: allowed,
 			HomeAccessModes:           modes,
 			SkillsStorage:             entry.Registration.Capabilities.SkillsStorageSupported(),
+			Status:                    statusPtr,
 		})
 	}
 	return pools

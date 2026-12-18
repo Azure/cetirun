@@ -53,7 +53,7 @@ class PortalSandboxStorageChartTests(unittest.TestCase):
         self.assertEqual(environment["SANDBOX_STORAGE_DEFAULT_CLASS_NAME"], "managed-csi")
         role = next(item for item in documents if item["kind"] == "Role" and item["metadata"]["name"].endswith("sandbox-storage"))
         self.assertEqual(role["metadata"]["namespace"], "cetirun-system")
-        self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["sandbox-platform"], "verbs": ["get"]}])
+        self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["sandbox-platform", "cetirun-sandbox-pool-status"], "verbs": ["get"]}])
         cluster_role = next(item for item in documents if item["kind"] == "ClusterRole")
         storage_rule = next(item for item in cluster_role["rules"] if item["resources"] == ["storageclasses"])
         self.assertEqual(storage_rule["verbs"], ["get"])
@@ -76,6 +76,7 @@ class PortalSandboxStorageChartTests(unittest.TestCase):
             (("sandboxStorage.platformConfigMapName=sandbox-platform",), "must be configured together"),
             (("sandboxStorage.platformNamespace=Invalid", "sandboxStorage.platformConfigMapName=sandbox-platform"), "valid namespace"),
             (("sandboxStorage.platformNamespace=cetirun-system", "sandboxStorage.platformConfigMapName=invalid/name"), "valid ConfigMap"),
+            (("sandboxStorage.platformNamespace=cetirun-system", "sandboxStorage.platformConfigMapName=cetirun-sandbox-pool-status"), "reserved cetirun-sandbox-pool-status"),
             (("sandboxStorage.defaultStorageClassName=invalid/name",), "valid StorageClass"),
         ):
             with self.subTest(values=values):

@@ -37,12 +37,19 @@ export interface SandboxStorageClassOption {
   provisioner: string;
   allowVolumeExpansion: boolean;
 }
+export interface SandboxPoolStatus {
+  ready: boolean;
+  readyNodeCount: number;
+  reason?: string;
+  message?: string;
+}
 export interface SandboxPoolOption {
   name: string;
   type: SandboxSpec["type"];
   allowedHomeStorageClasses: string[];
   homeAccessModes: SandboxHomeAccessMode[];
   skillsStorage: boolean;
+  status?: SandboxPoolStatus;
 }
 export interface SandboxStorageOptions {
   storageClasses: SandboxStorageClassOption[];

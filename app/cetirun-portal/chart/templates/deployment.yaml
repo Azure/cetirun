@@ -41,6 +41,9 @@
 {{- if or (gt (len $sandboxStorage.platformConfigMapName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sandboxStorage.platformConfigMapName)) -}}
 {{- fail "sandboxStorage.platformConfigMapName must be a valid ConfigMap name" -}}
 {{- end -}}
+{{- if eq $sandboxStorage.platformConfigMapName "cetirun-sandbox-pool-status" -}}
+{{- fail "sandboxStorage.platformConfigMapName cannot use the reserved cetirun-sandbox-pool-status name" -}}
+{{- end -}}
 {{- end -}}
 {{- if and $sandboxStorage.defaultStorageClassName (or (gt (len $sandboxStorage.defaultStorageClassName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sandboxStorage.defaultStorageClassName))) -}}
 {{- fail "sandboxStorage.defaultStorageClassName must be a valid StorageClass name" -}}
