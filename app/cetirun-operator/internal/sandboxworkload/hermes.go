@@ -50,6 +50,27 @@ func (b *Bundle) validateHermesTemplate(spec corev1.PodSpec, apiPort *int32) err
 			return fmt.Errorf("Hermes gateway configuration differs from platform authority")
 		}
 	}
+	if b.input.HomeStorageProvisioner == NFSStorageProvisioner {
+		if env["CETIRUN_HERMES_NFS_HOME"].Value != "true" || env["CETIRUN_HERMES_NFS_HOME"].ValueFrom != nil {
+			return fmt.Errorf("Hermes NFS HOME requires CETIRUN_HERMES_NFS_HOME on the gateway container")
+		}
+		if !slices.ContainsFunc(spec.InitContainers, func(container corev1.Container) bool {
+			return container.Name == "init-home-data" && slices.Contains(container.Env, corev1.EnvVar{Name: "CETIRUN_HERMES_NFS_HOME", Value: "true"})
+		}) {
+			return fmt.Errorf("Hermes NFS HOME requires CETIRUN_HERMES_NFS_HOME on init-home-data")
+		}
+	} else {
+		if _, exists := env["CETIRUN_HERMES_NFS_HOME"]; exists {
+			return fmt.Errorf("non-NFS Hermes HOME must not set CETIRUN_HERMES_NFS_HOME")
+		}
+		if slices.ContainsFunc(spec.InitContainers, func(container corev1.Container) bool {
+			return container.Name == "init-home-data" && slices.ContainsFunc(container.Env, func(entry corev1.EnvVar) bool {
+				return entry.Name == "CETIRUN_HERMES_NFS_HOME"
+			})
+		}) {
+			return fmt.Errorf("non-NFS Hermes HOME must not set CETIRUN_HERMES_NFS_HOME on init-home-data")
+		}
+	}
 	publicURL, err := url.Parse(env["HERMES_WEBAPP_PUBLIC_URL"].Value)
 	if err != nil || publicURL.Scheme != "https" || publicURL.Host == "" || publicURL.Path != "/ui/"+b.input.AgentName || publicURL.User != nil || publicURL.RawQuery != "" || publicURL.Fragment != "" || env["HERMES_WEBAPP_PUBLIC_URL"].ValueFrom != nil {
 		return fmt.Errorf("Hermes Webapp requires its full platform HTTPS URL")

@@ -378,3 +378,75 @@ func TestExistingHOMEIsRetainedWithoutClaimTemplateMigration(t *testing.T) {
 		t.Fatal("rendering changed existing storage ownership or retention")
 	}
 }
+
+func TestHermesNFSJournalModeRendering(t *testing.T) {
+	baseValues := func() map[string]any {
+		return map[string]any{
+			"secrets":   map[string]any{"existingSecret": "runtime-secret"},
+			"aiGateway": map[string]any{"enabled": true, "keySecretName": "gateway-key", "keySecretKey": "api-key"},
+		}
+	}
+	makeInput := func(agentType, provisioner string) w.Input {
+		input := testfixture.New(agentType).Input
+		input.Reconciled = true
+		input.HomeStorageProvisioner = provisioner
+		input.GatewayKey = &w.ObjectIdentity{Name: "gateway-key", UID: "gateway-key-uid"}
+		input.AuthorizedSecrets = append(input.AuthorizedSecrets, input.GatewayKey.Name)
+		return input
+	}
+
+	// Hermes on nfs.csi.k8s.io gets database.journal_mode=delete while preserving other database keys.
+	bundle, err := w.Build(makeInput("hermes", w.NFSStorageProvisioner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := baseValues()
+	values["hermes"] = map[string]any{"config": map[string]any{"database": map[string]any{"busy_timeout": 5000}}}
+	applied, err := bundle.Apply(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hermesCfg := applied["hermes"].(map[string]any)["config"].(map[string]any)
+	dbCfg := hermesCfg["database"].(map[string]any)
+	if dbCfg["journal_mode"] != w.HermesNFSJournalMode || dbCfg["busy_timeout"] != float64(5000) {
+		t.Fatalf("hermes NFS database config = %#v, want journal_mode=delete and preserved busy_timeout", dbCfg)
+	}
+	if applied[w.ValuesKey].(map[string]any)["homeStorageNFS"] != true {
+		t.Fatalf("hermes NFS sandboxWorkload.homeStorageNFS = %#v, want true", applied[w.ValuesKey].(map[string]any)["homeStorageNFS"])
+	}
+
+	// Non-NFS Hermes (disk.csi.azure.com or empty) and OpenClaw on NFS remain unchanged.
+	for _, tc := range []struct {
+		name, agentType, provisioner string
+	}{
+		{"hermes-azure-disk", "hermes", "disk.csi.azure.com"},
+		{"hermes-empty-provisioner", "hermes", ""},
+		{"openclaw-nfs", "openclaw", w.NFSStorageProvisioner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := w.Build(makeInput(tc.agentType, tc.provisioner))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := b.Apply(baseValues())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, hasFlag := got[w.ValuesKey].(map[string]any)["homeStorageNFS"]; hasFlag {
+				t.Fatalf("unexpected sandboxWorkload.homeStorageNFS for %s: %#v", tc.name, got[w.ValuesKey])
+			}
+			if hermesSection, ok := got["hermes"].(map[string]any); ok {
+				if cfg, ok := hermesSection["config"].(map[string]any); ok {
+					if _, hasDB := cfg["database"]; hasDB {
+						t.Fatalf("unexpected database config for %s: %#v", tc.name, cfg["database"])
+					}
+				}
+			}
+		})
+	}
+
+	// Malformed whitespace provisioner is rejected.
+	if _, err := w.Build(makeInput("hermes", " nfs.csi.k8s.io ")); err == nil {
+		t.Fatal("provisioner with surrounding whitespace was accepted")
+	}
+}

@@ -87,6 +87,9 @@ func Build(input Input) (*Bundle, error) {
 	if err := validateHome(input); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(input.HomeStorageProvisioner) != input.HomeStorageProvisioner {
+		return nil, fmt.Errorf("HOME StorageClass provisioner must not contain leading or trailing whitespace")
+	}
 	if err := input.SkillsMode.ValidateIdentity(skillsIdentity(input.Skills)); err != nil {
 		return nil, err
 	}
