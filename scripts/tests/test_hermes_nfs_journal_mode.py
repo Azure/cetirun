@@ -2347,6 +2347,61 @@ class NFSSQLiteCompatTests(unittest.TestCase):
                             va.close()
                         _assert_delete_on_disk(self, adb)
 
+                    # Three-page A -> B -> A with distractor page C: interrupted writes leave a
+                    # 512-byte middle span from B between A[:100] and A[612:] where only the
+                    # final byte of B's span differs from A (offset 611), while committed page C
+                    # matches [611:613) (winning over B at offset 611) and only A supplies [613:].
+                    # Unconstrained greedy interval covering must still let A supply the suffix
+                    # across check-only, startup, and live opens without touching unverified files.
+                    abac_seed = root / "abac-distractor-seed.db"
+                    cabac = sqlite3.connect(str(abac_seed), isolation_level=None)
+                    try:
+                        cabac.execute("PRAGMA page_size=4096")
+                        cabac.execute("PRAGMA journal_mode=DELETE")
+                        cabac.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)")
+                        abac_pad = b"X" * 4576
+                        cabac.execute("INSERT INTO blobs VALUES (1, ?)", (abac_pad + b"Q" * 96 + b"M" * 511 + b"A" * 3485,))
+                        cabac.execute("INSERT INTO blobs VALUES (2, ?)", (abac_pad + b"R" * 96 + b"M" * 511 + b"B" * 3485,))
+                        cabac.execute("INSERT INTO blobs VALUES (3, ?)", (abac_pad + b"C" * 607 + b"BA" + b"C" * 3483,))
+                    finally:
+                        cabac.close()
+                    abac_orig = abac_seed.read_bytes()
+                    abac_pages = len(abac_orig) // 4096
+                    abac_map = {
+                        i: abac_orig[(i - 1) * 4096 : i * 4096] for i in range(1, abac_pages + 1)
+                    }
+                    p_a = next(i for i, d in abac_map.items() if d[100:611] == b"M" * 511 and d[611:613] == b"AA")
+                    p_b = next(i for i, d in abac_map.items() if d[100:611] == b"M" * 511 and d[611:613] == b"BB")
+                    p_c = next(i for i, d in abac_map.items() if d[610:614] == b"CBAC")
+                    abac_j_data = abac_map[p_a][:100] + abac_map[p_b][100:612] + abac_map[p_a][612:]
+                    self.assertEqual(abac_map[p_a][:611], abac_j_data[:611])
+                    self.assertEqual(abac_map[p_b][100:612], abac_j_data[100:612])
+                    self.assertEqual(abac_map[p_c][611:613], abac_j_data[611:613])
+                    self.assertEqual(
+                        [i for i, d in abac_map.items() if d[613:] == abac_j_data[613:]],
+                        [p_a],
+                    )
+                    abac_hdr = (b"\x00" * 8) + struct.pack(">IIIII", 0, 0x13572468, abac_pages, 512, 4096)
+                    abac_hdr += b"\x00" * (512 - len(abac_hdr))
+                    abac_rec = struct.pack(">I", p_a) + abac_j_data + struct.pack(">I", 0xBEEFCAFE)
+                    for abac_mode in ("check-only", "startup", "live"):
+                        cdb_abac = ws / f"abac-distractor-{abac_mode}.db"
+                        cdb_abac.write_bytes(abac_orig)
+                        cdb_abac.with_name(cdb_abac.name + "-journal").write_bytes(abac_hdr + abac_rec)
+                        if abac_mode == "check-only":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [cdb_abac], check_only=True), [])
+                        elif abac_mode == "startup":
+                            self.assertEqual(self.helper.reconcile_databases(ws, [cdb_abac], check_only=False), [])
+                        else:
+                            self.assertFalse(self.helper.ensure_store_delete_for_nfs(cdb_abac))
+                        vc_abac = sqlite3.connect(str(cdb_abac), isolation_level=None)
+                        try:
+                            self.assertEqual(vc_abac.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 3)
+                            vc_abac.execute("INSERT INTO blobs VALUES (4, ?)", (b"after-abac",))
+                        finally:
+                            vc_abac.close()
+                        _assert_delete_on_disk(self, cdb_abac)
+
                     # Large DB (> 4096 pages): cross-page cold-journal fallback must stream past
                     # page 4096 without truncating the scan.
                     big_db = root / "big-reused-presync.db"
