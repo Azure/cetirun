@@ -4933,7 +4933,7 @@ def check_unbounded_nfs_routing_and_storage(
         if gp_name in external_gws
         and c_site in gw_to_sites.get(gp_name, set())
         and external_gws[gp_name].get("tunnelProtocol") == "WireGuard"
-        and effective_gp_ready_pub.get(gp_name, 0) >= 2
+        and effective_gp_ready_pub.get(gp_name, 0) >= 1
     }
     if not controller_sites and external_gws:
         # Fallback when synthetic Site records omit nodeCidrs for the cluster Site
@@ -4941,7 +4941,7 @@ def check_unbounded_nfs_routing_and_storage(
             gp_name
             for gp_name, gp_doc in external_gws.items()
             if gp_doc.get("tunnelProtocol") == "WireGuard"
-            and effective_gp_ready_pub.get(gp_name, 0) >= 2
+            and effective_gp_ready_pub.get(gp_name, 0) >= 1
         }
 
     # Map each Internal GatewayPool to its WireGuard-peered External GatewayPools
@@ -5033,6 +5033,9 @@ def check_unbounded_nfs_routing_and_storage(
         ctrl_ext_observed = False
         ctrl_ext_active_nets = []
         for ext_gp_nm in sorted(ext_peers & controller_ext_gws):
+            ext_ready_pub = effective_gp_ready_pub.get(ext_gp_nm, 0)
+            if ext_ready_pub < 2:
+                issues.append(f"controller-external-gateway-ha-required:{ext_gp_nm}:{ext_ready_pub}<2")
             ext_gp_obj = external_gws.get(ext_gp_nm)
             if not isinstance(ext_gp_obj, dict):
                 continue
