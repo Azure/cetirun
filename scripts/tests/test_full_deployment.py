@@ -78,6 +78,19 @@ class SyntheticCluster(DEPLOY.Deployment):
             self.objects[(kind.lower(), namespace, name)] = {"name": name, "uid": f"uid-{name}"}
             if kind == "Secret":
                 self.keys.setdefault((namespace, name), set()).add(key)
+            elif kind == "StorageClass":
+                provisioner = "blob.csi.azure.com" if ("skills" in name or "marketplace" in name) else "disk.csi.azure.com"
+                self.live[("storageclass", "", name)] = {
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "StorageClass",
+                    "metadata": {"name": name, "uid": f"uid-{name}"},
+                    "provisioner": provisioner,
+                }
+                self.live[("csidriver", "", provisioner)] = {
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "CSIDriver",
+                    "metadata": {"name": provisioner, "uid": f"uid-{provisioner}"},
+                }
 
     def run(self, command, *, env=None, input_text=None, allowed_exits=()):
         self.commands.append(list(map(str, command)))
@@ -237,6 +250,8 @@ class SyntheticCluster(DEPLOY.Deployment):
                     return json.dumps([entry] if entry else [])
                 return json.dumps(entry) if entry else ""
             document = self.live.get((kind, namespace, name), {})
+            if kind == "storageclass" and ("storageclass", "", name) not in self.objects:
+                document = {}
             if output == "json" and document:
                 return json.dumps(document)
             for field in ("spec", "spec.selector", "spec.template.spec.serviceAccountName", "spec.template.metadata.labels",

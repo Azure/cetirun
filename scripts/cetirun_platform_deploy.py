@@ -511,6 +511,56 @@ def cetiadmin_deployment_defaults(config, operator):
     return fields
 
 
+NON_CSI_PROVISIONERS = frozenset({
+    "k8s.io/minikube-hostpath",
+    "rancher.io/local-path",
+})
+
+
+def platform_storage_class_requirements(document):
+    """Return (required_storage_classes, pins) for Available=true registrations/pools in platform.json.
+
+    Skips Available=false registrations and pools so an unrelated disabled or broken
+    StorageClass pin never blocks healthy deployment targets.
+    """
+    if not isinstance(document, dict):
+        return [], {}
+    required = set()
+    registrations = document.get("registrations")
+    if isinstance(registrations, dict):
+        for registration in registrations.values():
+            if not isinstance(registration, dict) or registration.get("Available") is not True:
+                continue
+            allowed = registration.get("allowedHomeStorageClasses")
+            if isinstance(allowed, list):
+                for name in allowed:
+                    if isinstance(name, str) and name.strip():
+                        required.add(name.strip())
+    pools = document.get("pools")
+    if isinstance(pools, dict):
+        for pool in pools.values():
+            if not isinstance(pool, dict):
+                continue
+            pool_reg = pool.get("registration")
+            if not isinstance(pool_reg, dict) or pool_reg.get("Available") is not True:
+                continue
+            allowed = pool.get("allowedHomeStorageClasses")
+            if isinstance(allowed, list):
+                for name in allowed:
+                    if isinstance(name, str) and name.strip():
+                        required.add(name.strip())
+    pins = {}
+    raw_pins = document.get("storageClasses")
+    if isinstance(raw_pins, dict):
+        for sc_name, pin in raw_pins.items():
+            if not isinstance(sc_name, str) or not sc_name.strip() or not isinstance(pin, dict):
+                continue
+            uid = str(pin.get("UID") or pin.get("uid") or "").strip()
+            provisioner = str(pin.get("Provisioner") or pin.get("provisioner") or "").strip()
+            pins[sc_name.strip()] = (uid, provisioner)
+    return sorted(required), pins
+
+
 def validate_cetiadmin(config, operator):
     """Validate deployment inputs without querying identities, credentials or APIs."""
     admin = mapping(operator.get("cetiadmin"), "cetiadmin")
@@ -2586,6 +2636,83 @@ class Deployment:
         name = ((chart.get("ingestor") or {}).get("tls") or {}).get("secretName")
         return name or f"{OBSERVABILITY_INGESTOR}-tls"
 
+    def json_resource(self, kind, name, namespace=""):
+        args = ["get", kind, name, "--ignore-not-found", "-o", "json"]
+        if namespace:
+            args += ["--namespace", namespace]
+        raw = self.kubectl(*args)
+        return json.loads(raw) if raw.strip() else None
+
+    def check_storage_classes(self):
+        """Read-only L1 preflight verifying required StorageClasses, CSIDrivers, NFS CSI readiness,
+        and Available=true platform.json (UID, provisioner) pins before Helm installation."""
+        c, p = self.config, self.values["platform"]
+        operator = p["cetirun-operator"]
+        required = {name for kind, _, name, _ in self.references() if kind == "StorageClass" and name}
+        portal_default = (p.get("cetirun-portal") or {}).get("sandboxStorage", {}).get("defaultStorageClassName", "")
+        if isinstance(portal_default, str) and portal_default.strip():
+            required.add(portal_default.strip())
+
+        pins = {}
+        sources = operator.get("sandboxSources") or {}
+        if sources.get("enabled") and sources.get("platformConfigMapName"):
+            cm = self.json_resource("configmap", sources["platformConfigMapName"], c["platform"]["namespace"])
+            raw_platform = ((cm or {}).get("data") or {}).get("platform.json") if isinstance(cm, dict) else None
+            if isinstance(raw_platform, str) and raw_platform.strip():
+                try:
+                    platform_doc = json.loads(raw_platform)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"platform.json in ConfigMap {c['platform']['namespace']}/{sources['platformConfigMapName']} is invalid JSON"
+                    ) from exc
+                platform_required, pins = platform_storage_class_requirements(platform_doc)
+                required.update(platform_required)
+
+        provisioners = set()
+        for sc_name in sorted(required):
+            sc_doc = self.json_resource("storageclass", sc_name)
+            if not isinstance(sc_doc, dict) or sc_doc.get("kind") != "StorageClass":
+                raise ValueError(f"Required StorageClass is missing: {sc_name}")
+            metadata = sc_doc.get("metadata") or {}
+            if metadata.get("deletionTimestamp"):
+                raise ValueError(f"Required StorageClass is terminating: {sc_name}")
+            provisioner = str(sc_doc.get("provisioner") or "").strip()
+            if not provisioner:
+                raise ValueError(f"Required StorageClass {sc_name} has no provisioner")
+            sc_uid = str(metadata.get("uid") or "").strip()
+            if sc_name in pins:
+                pinned_uid, pinned_prov = pins[sc_name]
+                if pinned_uid and sc_uid != pinned_uid:
+                    raise ValueError(
+                        f"StorageClass {sc_name} UID {sc_uid or '<empty>'} does not match platform.json pin {pinned_uid}"
+                    )
+                if pinned_prov and provisioner != pinned_prov:
+                    raise ValueError(
+                        f"StorageClass {sc_name} provisioner {provisioner} does not match platform.json pin {pinned_prov}"
+                    )
+            provisioners.add(provisioner)
+
+        for provisioner in sorted(provisioners):
+            if provisioner.startswith("kubernetes.io/") or provisioner in NON_CSI_PROVISIONERS:
+                continue
+            driver_doc = self.json_resource("csidriver", provisioner)
+            if not isinstance(driver_doc, dict) or driver_doc.get("kind") != "CSIDriver":
+                raise ValueError(f"Required CSIDriver is not registered: {provisioner}")
+            if (driver_doc.get("metadata") or {}).get("deletionTimestamp"):
+                raise ValueError(f"Required CSIDriver is terminating: {provisioner}")
+
+        if "nfs.csi.k8s.io" in provisioners:
+            ctrl = self.json_resource("deployment", "csi-nfs-controller", "kube-system")
+            ctrl_meta = (ctrl or {}).get("metadata") or {}
+            ctrl_ready = int(((ctrl or {}).get("status") or {}).get("readyReplicas") or 0)
+            if not isinstance(ctrl, dict) or ctrl.get("kind") != "Deployment" or ctrl_meta.get("deletionTimestamp") or ctrl_ready < 1:
+                raise ValueError("Required NFS CSI controller Deployment kube-system/csi-nfs-controller is not Ready")
+            node_ds = self.json_resource("daemonset", "csi-nfs-node", "kube-system")
+            node_meta = (node_ds or {}).get("metadata") or {}
+            node_ready = int(((node_ds or {}).get("status") or {}).get("numberReady") or 0)
+            if not isinstance(node_ds, dict) or node_ds.get("kind") != "DaemonSet" or node_meta.get("deletionTimestamp") or node_ready < 1:
+                raise ValueError("Required NFS CSI node DaemonSet kube-system/csi-nfs-node has no Ready replicas")
+
     def check_retained_postgresql(self):
         storage = self.config["platform"].get("postgresqlStorage")
         if not storage:
@@ -2903,6 +3030,7 @@ class Deployment:
                 raise ValueError("The admission coordination ConfigMap UID does not match the configured authority")
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
+        self.check_storage_classes()
         self.check_mesh_configuration()
         self.check_istio_redirection()
         if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
