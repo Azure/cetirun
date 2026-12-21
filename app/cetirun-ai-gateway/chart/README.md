@@ -3676,16 +3676,20 @@ the spend log only after it registers the request log callback.
 
 The entrypoint sets LiteLLM's `disable_spend_logs` in the proxy process, not in
 `general_settings`. As a result, the setting is not saved with a settings
-block, and it does not stay after a rollback. But a `disable_spend_logs` that
-is written in `general_settings` still wins. An image built before the request
-log continues to write the table.
+block, and it does not stay after a rollback. From 1.114, LiteLLM sets
+`disable_spend_logs` again from `general_settings` each time it applies them:
+when it loads its configuration, and when it applies settings that are saved
+in the database. If `general_settings` has no `disable_spend_logs`, LiteLLM
+turns the spend log back on, so the entrypoint turns it off again each time.
+But a `disable_spend_logs` that is written in `general_settings` still wins.
+An image built before the request log continues to write the table.
 
 In a measurement with the spend log off, 16 calls added no row. But the spend
 of the key, the Team, and the user each increased by exactly the cost of the
 calls. Budgets continued to work, and the daily totals counted all 16 calls.
 The console's usage pages read those totals and continue to work. Its request
-log pages, which read `LiteLLM_SpendLogs`, stay empty. LiteLLM reads the
-setting when the proxy starts.
+log pages, which read `LiteLLM_SpendLogs`, stay empty. The entrypoint reads
+`spendLogs.enabled` when the proxy starts.
 
 ### Content in Azure Data Explorer
 
