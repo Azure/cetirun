@@ -59,9 +59,15 @@ func (p *PreparedRelease) validateReconciledObject(object unstructured.Unstructu
 			}
 			stateful.Spec.Template.Annotations[api.AnnotationMigrationRequest] = request.RequestID
 		}
+		agent := input.Resolution.Sandbox.Resources.Agent
+		agentResources := corev1.ResourceRequirements{Requests: agent.Requests, Limits: agent.Limits}
 		helpers := input.Resolution.Sandbox.Resources.Helpers
 		helperResources := corev1.ResourceRequirements{Requests: helpers.Requests, Limits: helpers.Limits}
 		for index := range stateful.Spec.Template.Spec.InitContainers {
+			if stateful.Spec.Template.Spec.InitContainers[index].Name == "doctor" {
+				stateful.Spec.Template.Spec.InitContainers[index].Resources = *agentResources.DeepCopy()
+				continue
+			}
 			stateful.Spec.Template.Spec.InitContainers[index].Resources = *helperResources.DeepCopy()
 		}
 		for index := 1; index < len(stateful.Spec.Template.Spec.Containers); index++ {

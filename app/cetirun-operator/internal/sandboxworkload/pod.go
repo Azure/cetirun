@@ -111,7 +111,7 @@ func (b *Bundle) ValidateTemplate(template *corev1.PodTemplateSpec, image string
 
 func (b *Bundle) validateContainer(container corev1.Container, image string) error {
 	resources := b.helperResources()
-	if container.Name == "cetirun" {
+	if container.Name == "cetirun" || container.Name == "doctor" {
 		resources = b.agentResources()
 	}
 	if !equality.Semantic.DeepEqual(container.Resources, resources) ||
@@ -175,9 +175,13 @@ func (b *Bundle) validateContainer(container corev1.Container, image string) err
 			return fmt.Errorf("unapproved HOME initializer")
 		}
 	case "doctor":
-		if !b.matchesInitCommand(container.Command, []string{"openclaw", "doctor", "--fix", "--non-interactive", "--yes"}) ||
-			len(container.Args) != 0 {
+		usesScript := b.matchesInitCommand(container.Command, []string{"/bin/sh", "/etc/cetirun/openclaw-doctor.sh"})
+		usesLegacy := b.matchesInitCommand(container.Command, []string{"openclaw", "doctor", "--fix", "--non-interactive", "--yes"})
+		if (!usesScript && !usesLegacy) || len(container.Args) != 0 {
 			return fmt.Errorf("unapproved doctor helper")
+		}
+		if usesScript {
+			mounts = append(mounts, corev1.VolumeMount{Name: "config", MountPath: "/etc/cetirun", ReadOnly: true})
 		}
 	case "retire-copilot-sign-in", "retire-direct-model-auth":
 		if b.input.GatewayKey == nil || b.input.AgentType != "openclaw" ||

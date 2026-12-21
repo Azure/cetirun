@@ -124,20 +124,26 @@ OpenClaw init containers
     seccompProfile:
       type: RuntimeDefault
     {{- end }}
-  {{- with .Values.sandboxWorkload }}
+  {{- if .Values.sandboxWorkload }}
   resources:
-    {{- toYaml .helperResources | nindent 4 }}
+    {{- toYaml .Values.resources | nindent 4 }}
   {{- end }}
   {{- if .Values.sandboxWorkload }}
-  command: ["/usr/bin/tini", "-g", "--", "openclaw", "doctor", "--fix", "--non-interactive", "--yes"]
+  command: ["/usr/bin/tini", "-g", "--", "/bin/sh", "/etc/cetirun/openclaw-doctor.sh"]
   {{- else }}
-  command: ["openclaw", "doctor", "--fix", "--non-interactive", "--yes"]
+  command: ["/bin/sh", "/etc/cetirun/openclaw-doctor.sh"]
   {{- end }}
   env:
     - name: OPENCLAW_STATE_DIR
       value: "/home/vibe/.openclaw"
     - name: OPENCLAW_CONFIG_PATH
       value: "/home/vibe/.openclaw/openclaw.json"
+    - name: CETIRUN_INIT_IMAGE
+      value: {{ include "cetirun.image" . | quote }}
+    {{- if dig "marketplace" "selectionDigest" "" .Values.skills }}
+    - name: CETIRUN_SKILLS_DIGEST
+      value: {{ dig "marketplace" "selectionDigest" "" .Values.skills | quote }}
+    {{- end }}
     {{- if .Values.sandboxWorkload }}
     - name: NODE_DISABLE_COMPILE_CACHE
       value: "1"
@@ -147,6 +153,9 @@ OpenClaw init containers
       mountPath: /home/vibe
     - name: tmp
       mountPath: /tmp
+    - name: config
+      mountPath: /etc/cetirun
+      readOnly: true
     {{- if include "cetirun.memory.enabled" . }}
     {{- include "cetirun.memory.mounts" . | nindent 4 }}
     {{- include "cetirun.context.mount" . | nindent 4 }}
@@ -336,6 +345,8 @@ OpenClaw configmap data
     _Update this as you learn more about them._
   init-home.sh: |
 {{ .Files.Get "agents/openclaw/bootstrap/init-home.sh" | indent 4 }}
+  openclaw-doctor.sh: |
+{{ .Files.Get "agents/openclaw/bootstrap/openclaw-doctor.sh" | indent 4 }}
   {{- if .Values.sandboxWorkload }}
   health-probe.cjs: |
 {{ .Files.Get "agents/openclaw/bootstrap/health-probe.cjs" | indent 4 }}
