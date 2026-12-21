@@ -1,0 +1,319 @@
+---
+title: "Flex node operations on AKS"
+description: "Check site health, isolate a fault, test a pool and upgrade an AKS Flex installation."
+weight: 51
+---
+
+| Task | Start here |
+| --- | --- |
+| Inspect a running site | [Check the cluster](#check-the-cluster) and [Monitor the sites](#monitor-the-sites) |
+| Restore service | [Diagnose connection and storage failures](#diagnose-connection-and-storage-failures) |
+| Check a new or changed pool | [Check the pool](#check-the-pool) and [Run the full check](#run-the-full-check) |
+| Plan maintenance | [Upgrade AKS and the network](#upgrade-aks-and-the-network) or [Upgrade the platform registration](#upgrade-the-platform-registration) |
+| Create a cluster | [Flex node installation on AKS](../aks-flex/) and [Installation settings](#installation-settings) |
+
+## Check the cluster
+
+Use the private `KUBECONFIG` and `WORK` from the installation.
+Verify the subscription, cluster ID and `kube-system` UID against your records.
+These commands only read Azure and Kubernetes.
+
+```bash
+TARGET_CONTEXT=$(kubectl config current-context)
+CLUSTER_UID=$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')
+CLUSTER_ID=$(az aks show --subscription "$AZURE_SUBSCRIPTION_ID" -g "$RESOURCE_GROUP" -n "$AKS" --query id -o tsv)
+printf '%s\n' "$TARGET_CONTEXT" "$CLUSTER_UID" "$CLUSTER_ID" | cmp - "$WORK/cluster.txt"
+target=(--subscription "$AZURE_SUBSCRIPTION_ID" --cluster-id "$CLUSTER_ID" \
+  --kubeconfig "$KUBECONFIG" --context "$TARGET_CONTEXT" --cluster-uid "$CLUSTER_UID")
+kubectl get nodes -o wide
+kubectl get sites,gatewaypools,sitegatewaypoolassignments,gatewaypoolpeerings -o wide
+kubectl -n unbounded-system get deploy,ds,pods -o wide
+kubectl -n kube-system get deploy,ds,pods -o wide
+```
+
+Check `extgw1` for at least two public members. Check each internal pool separately.
+Only workers can have the `cetirun-pool` label. AKS runs `kube-proxy` on its nodes.
+Unbounded-Net runs `unbounded-net-kube-proxy` on Flex nodes.
+
+Use fresh [measurements](#collect-the-measurements). Expect `healthy`.
+
+```bash
+python3 -B scripts/flex-cilium.py status "${target[@]}" --measurements-file "$WORK/measurements.json"
+```
+
+## Monitor the sites
+
+ADX-Mon reads `status.hostIP` for `https://$(HOSTIP):10250`. Flex host names can fail to resolve behind NAT.
+Check `CetiRunLogs.Platform` for Unbounded-Net, Cilium and CSI logs.
+Run this query in `CetiRunMetrics` with your cluster name.
+
+```kusto
+union withsource=Signal CiliumUnreachableNodes, CiliumUnreachableHealthEndpoints,
+    CiliumControllersFailing, KubeletVolumeStatsAvailableBytes
+| where Cluster == "example-cluster" and Timestamp > ago(30m)
+| summarize arg_max(Timestamp, Value) by Host, Signal
+| order by Host asc, Signal asc
+```
+
+Check each host. A healthy node can have an unreachable Cilium endpoint.
+NFS reports free space for the **whole export**. Do not add values across claims.
+`Sandbox.spec.storage.home.size` does not enforce a quota.
+
+### Enable alerts
+
+1. Configure the receiver and identity under [Alerts](../observability/#alerts).
+   With `adxAlerter = true`, use `adxAlerterClientId` for `observability.alerter.clientId`.
+2. Verify `Viewer` on both databases. Deploy the updated environment.
+3. Set `metadata.namespace`, `targetCluster`, `gatewayNodePrefix` and `spec.destination` in the [alert rule]({{< repo "examples/native-sandbox/aks-flex/observability-alert-rule.yaml" >}}).
+4. Wait for the evaluator before you apply the rule.
+
+```bash
+kubectl -n cetirun-system rollout status deployment/cetirun-adx-mon-alerter
+kubectl apply -f "$WORK/observability-alert-rule.yaml"
+```
+
+The rule checks Cilium, unavailable workloads, node conditions and the number of ready AKS gateways.
+Confirm actual membership in `GatewayPool.status`.
+
+## Diagnose connection and storage failures
+
+| Symptom | Check first |
+| --- | --- |
+| `cilium-operator` stays `Pending` | Check the [bootstrap tolerations](#network-settings). |
+| An Unbounded-Net replica stays `Pending` | Keep two untainted, trusted AKS nodes outside `extgw1`. |
+| Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
+| Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
+| Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
+| HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. |
+| Missing metrics | Check TCP 9090 to the ingestor. Check `/metrics`, `/metrics/cadvisor` and `/metrics/resource` on the local kubelet. |
+| `proxy_attribution_required` | Check `externalTrafficPolicy: Local` and the registered proxy ranges. |
+| Standard creation without Kata | Check `cetirun-portal.features.standardRuntimeEnabled`. Disabling CetiAdmin alone leaves standard creation available. |
+
+### Recover the ADX deployment
+
+If `deploy-aks-cluster` and `deploy-adx-ingestor-identity` succeeded, check the failed `deploy-adx` operation.
+For an allocation failure, select another available SKU or approved region.
+Use a new, unique `ADX_NAME`. These commands apply to the default three databases without optional identities.
+
+```bash
+INGESTOR_ID=$(az deployment group show "${rg[@]}" -n deploy-adx-ingestor-identity \
+  --query properties.outputs.clientId.value -o tsv)
+test -n "$INGESTOR_ID"
+az deployment group create "${rg[@]}" -n restore-flex-adx \
+  --template-file infra/cluster/modules/adx.bicep \
+  --parameters clusterName="$ADX_NAME" location="$ADX_LOCATION" skuName="$ADX_SKU" ingestorClientId="$INGESTOR_ID" \
+  --query properties.outputs.clusterUri.value -o tsv
+```
+
+Use the returned URI and `INGESTOR_ID` in step 6. The failed parent deployment has no usable outputs.
+If the helper stopped before it connected, [connect to the cluster](../infrastructure/#connect-to-the-cluster).
+Check the [Container Insights settings](../infrastructure/#helper-side-effects) in `kube-system`.
+When AKS reports `Succeeded`, resume at `kubelogin convert-kubeconfig` in step 2. Skip the failed deployment's output query.
+
+### Restore a missing taint
+
+The ARM pool settings and the live Node can differ. Check both.
+If the dedicated gateway lacks its taint, suspend scheduling and check for unintended workloads.
+
+```bash
+kubectl cordon "$FLEX_GATEWAY"
+kubectl get pods -A --field-selector "spec.nodeName=$FLEX_GATEWAY"
+kubectl taint node "$FLEX_GATEWAY" net.unbounded-cloud.io/gateway-node=true:NoSchedule
+kubectl label node "$FLEX_GATEWAY" node-restriction.kubernetes.io/unbounded-gateway-pool=flex-gw-site-a
+kubectl get gatewaypools -o wide
+kubectl get node "$FLEX_GATEWAY" -o jsonpath='{.spec.taints}'
+```
+
+After you confirm membership and the taint, run `kubectl uncordon "$FLEX_GATEWAY"`.
+Resume with the worker label. Do not label the same gateway again.
+
+## Check the pool
+
+Use `target` from [Check the cluster](#check-the-cluster). The first command reads the cluster.
+The loop creates temporary resources. Use a digest-pinned Python image for `PROBE_IMAGE`.
+
+```bash
+python3 -B scripts/flex-cilium.py probe-environment "${target[@]}" --measurements-file "$WORK/measurements.json"
+for protocol in TCP UDP; do
+  python3 -B scripts/sandbox-platform-qualify.py network-smoke \
+    --kubeconfig "$KUBECONFIG" --context "$TARGET_CONTEXT" --cluster-uid "$CLUSTER_UID" \
+    --runtime-class flex-site-a --runtime-handler runc --storage-class flex-nfs-site-a \
+    --probe-image "$PROBE_IMAGE" --network-protocol "$protocol" --server-system-pool --allow-test-resources
+done
+```
+
+Require `passed` from the first command. Check all network results and `cleanupComplete` for both protocols.
+Mount a claim as UID and GID 1024. Write a file, replace the Pod and read the same file.
+Check DNS and a Service connection from that worker.
+
+### Run the full check
+
+Use an isolated test environment. The test creates temporary workloads, claims and policies.
+Check a ready [Copilot proxy](../ai-gateway/#github-copilot-proxies) on AKS and ADX-Mon collectors on Flex.
+Without a proxy, the placement test reports `not-run`.
+
+Record actual observations in both files. In `testedTarget` include `clusterUID`, `runtimeClassName` and `runtimeClassUID`.
+For isolation, also include `storageClassName` and `storageClassUID`.
+
+| File | Test and top-level fields |
+| --- | --- |
+| `isolation.json` | Another pool can reach the server but cannot mount this export. Record `otherPoolWitnessReachable` and `crossPoolDenied`. |
+| `recovery.json` | Interrupt a large transfer and check failover. Record `interruptionObserved`, `recovered`, `encryptedVerified`, `gatewayFailoverVerified` and `zeroPolicyLeaks`. |
+| Same recovery file | Restart each component separately. Record `ciliumRestartVerified`, `unboundedNodeRestartVerified` and `unboundedEncapPreserved`. |
+
+Use reachable test destinations in `IPv4:port` format. Set `MANAGEMENT` to a management endpoint.
+The deny rule covers `RESTRICTED`. Use a different external address for `OUTSIDE`.
+For Azure hosts, use `--site-type azure`. If Kata is present, omit `--no-kata-pool`.
+
+```bash
+python3 -B scripts/flex-cilium.py verify-governance "${target[@]}" \
+  --site-type non-azure --no-kata-pool --runtime-class flex-site-a \
+  --storage-class flex-nfs-site-a --probe-image "$PROBE_IMAGE" \
+  --management-target "$MANAGEMENT" --cidr-restricted-witness "$RESTRICTED" \
+  --cidr-outside-witness "$OUTSIDE" --recovery-evidence-file "$WORK/recovery.json" \
+  --isolation-evidence-file "$WORK/isolation.json" > "$WORK/report.json"
+```
+
+Require `passed` and verified cleanup. Report missing evidence separately. Keep unverified pools closed to users.
+For a draft after verification, run `registration-draft` with one `--report` per tested pair.
+
+```bash
+python3 -B scripts/flex-cilium.py registration-draft "${target[@]}" \
+  --report "$WORK/report.json" --topology-file "$WORK/topology.json" \
+  --output "$WORK/draft.json"
+```
+
+Each `topology.json` pool supplies `type`, `runtimeClassName`, `revision`, `adapterRevision`, `allowedHomeStorageClasses` and `topology`.
+The local draft keeps `registration.Available: false` and `platform.adapter.qualified: false`.
+
+## Upgrade AKS and the network
+
+1. Keep automatic upgrades disabled. Schedule a maintenance window.
+2. Verify `bootstrap-artifacts-k8s-v<patch>.tar.gz` in the installed [Unbounded release](https://github.com/Azure/unbounded/releases).
+3. If missing, first install a release that supports both patches with its matching `kubectl-unbounded`.
+4. Recheck WireGuard and `node.manageSameSitePodRoutes: true`.
+5. Upgrade AKS manually. Update each pool and host with the matching bootstrap artifacts.
+6. Repeat [Check the cluster](#check-the-cluster) after each pool.
+7. Verify failover on both sides, a new claim, existing HOME data, DNS and a model request.
+
+## Upgrade the platform registration
+
+> **Warning:** An invalid registration can stop Sandbox Agents.
+> Save the active ConfigMap and [make backups](../backup-restore/) first.
+
+1. Keep `platform.json` v1 and the existing Sandboxes during [the platform upgrade](../upgrade/).
+2. Wait for all Operator, admission and Portal replicas to accept v2.
+3. Test the existing Teams and Agents with v1.
+4. Preserve `registrations`, `platforms`, `runtimeClasses` and `storageClasses` when you add `pools` to v2.
+5. Check live UIDs and update changed revisions. With configuration coordination, suspend affected Agents first.
+6. Update the [platform ConfigMap](../policy-teams/#the-platform-registration) before you use `Sandbox.spec.pool`.
+7. Check existing Agents and [test the new Team](../aks-flex/#check-the-first-agent).
+
+For an older v2 file, check Team bindings before you remove `allowedTeams`.
+Remove it before installing readers that reject unknown fields.
+Before restoring v1 readers, resolve all named pool dependencies and restore compatible resources.
+A Helm rollback leaves the registration in place.
+
+## Installation settings
+
+### Register the features
+
+Use the subscription and region from the [installation](../aks-flex/).
+Check `AKSFlexNodePreview`, `PutMachinePreview` and `ManagedGatewayAPIPreview`.
+For each missing feature, set `FEATURE` to its name. Only the registration commands change the subscription.
+
+```bash
+az feature register --subscription "$AZURE_SUBSCRIPTION_ID" --namespace Microsoft.ContainerService --name "$FEATURE"
+az feature show --subscription "$AZURE_SUBSCRIPTION_ID" --namespace Microsoft.ContainerService --name "$FEATURE" --query properties.state
+```
+
+After all three show `Registered`, run `az provider register --subscription "$AZURE_SUBSCRIPTION_ID" -n Microsoft.ContainerService --wait`.
+
+### Network paths
+
+Allow return traffic on each path. Restrict each rule to the listed peers.
+The [network requirements]({{< repo "examples/native-sandbox/aks-flex/README.md" >}})
+give the full port list.
+
+| Path | Protocol and ports |
+| --- | --- |
+| Flex hosts to the AKS API | TCP 443 |
+| Between nodes within each site, including internal gateway addresses | UDP 51820–51899 in both directions |
+| Flex gateways to the public addresses of `extgw1` | UDP 51820–51899 |
+| Inside the tunnels | UDP 9997 for health checks, TCP 4240 and 10250, and ICMP |
+| Pods to CoreDNS, AI Gateway and ADX-Mon ingestor | TCP and UDP 53, TCP 4000 and TCP 9090 respectively |
+| Istio ingress to the registered Agent ports | TCP 18789, 7681, 8642 and 9120. Add 6080 for the desktop. |
+| AKS CSI controller through the gateways, and workers directly to NFS | TCP 2049 |
+
+### Network settings
+
+1. In `$WORK/unbounded-net.yaml`, remove site B, its assignments and its peering.
+2. Set `Site.spec.nodeCidrs` to the AKS subnet for `cluster` and the LAN range for `flex-site-a`.
+   Match `podCidrAssignments` to each site. Keep `manageCniPlugin: false` and `tunnelProtocol: WireGuard`.
+3. Assign `cluster` to `extgw1`. Replace any direct assignment from `flex-site-a` to `extgw1` with `flex-site-a` to `flex-gw-site-a`.
+4. Peer both pools over WireGuard. Keep `healthCheckSettings.enabled: true` on both pools and their peering.
+5. Put the NFS server `/32` in both `GatewayPool.spec.routedCidrs` on `flex-gw-site-a` and `Site.spec.localCidrs` on `flex-site-a`.
+6. In `$WORK/cilium-values.yaml`, set `ipv4NativeRoutingCIDR` to the entire Pod range.
+   Use these [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) for a path MTU of 1500.
+
+Keep `ipam.mode: kubernetes` and `routingMode: native`.
+Set `enableIPv4Masquerade`, `kubeProxyReplacement`, `socketLB.enabled` and `encryption.enabled` to `false`.
+Use `devices: ["eth+", "en+", "bond+"]` to keep Cilium off tunnel interfaces.
+Set `MTU: 1420` or subtract 80 bytes from a smaller path MTU.
+
+Retain `operator.tolerations` for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` with `effect: NoSchedule`.
+Keep `node.cilium.io/agent-not-ready` so `cilium-operator` can start before the CNI.
+
+### Host enrollment
+
+Use Linux `7.0` or later with `wireguard`, `xt_owner`, `iptable_nat`, `xt_REDIRECT` and `iptables-nft`.
+On the workstation, assign each identity the pool role. Set `POOL` to `flexgw` or `flexa`. Use the identity object ID for `HOST_PRINCIPAL_ID`.
+
+```bash
+az role assignment create --subscription "$AZURE_SUBSCRIPTION_ID" --role "Azure Kubernetes Service Flex Node Agent Role" \
+  --scope "$CLUSTER_ID/agentPools/$POOL" --assignee-principal-type ServicePrincipal \
+  --assignee-object-id "$HOST_PRINCIPAL_ID" -o none
+```
+
+On the host, download [bootstrap.sh](https://github.com/Azure/AKSFlexNode/blob/v0.4.0/scripts/bootstrap.sh).
+Set `AGENT_SHA256` from the [v0.4.0 checksums](https://github.com/Azure/AKSFlexNode/releases/tag/v0.4.0) for its architecture.
+Use the same `CLUSTER_ID` and `POOL`. For Azure Arc, run this command.
+
+```bash
+sudo bash bootstrap.sh --auth arc --fetch-bootstrap-data \
+  --cluster-resource-id "$CLUSTER_ID" --agent-pool-name "$POOL" \
+  --agent-version v0.4.0 --agent-sha256 "$AGENT_SHA256"
+```
+
+For an Azure VM with a managed identity, use `--auth msi`.
+For a host without Arc or a managed identity, use `--auth service-principal`.
+Specify `--sp-tenant-id`, `--sp-client-id` and `--sp-client-certificate-file`.
+Keep the certificate and private key in a root-owned file with mode `0600`.
+See [Joining nodes](https://github.com/Azure/AKSFlexNode/blob/v0.4.0/docs/usage/joining-nodes.md).
+
+### NFS routes
+
+The controller creates volume directories as root through the gateways. Workers mount them directly.
+The kubelet needs `no_root_squash` for `chown`.
+Keep the server outside `nonMasqueradeCIDRs`. Use the default IPv4 interface and a reserved port on each Flex gateway.
+
+Use `subDir: "${pv.metadata.name}"` and `nfsvers=4.1,hard,timeo=600,retrans=2`.
+Test volume creation and deletion through each standby member. Replies can take a different path.
+The [routing notes]({{< repo "examples/native-sandbox/aks-flex/README.md" >}}#customer-prerequisites-and-firewall-matrix)
+link to `Azure/unbounded#1308`.
+
+### Collect the measurements
+
+Use the [measurement examples]({{< repo "scripts/tests/test_flex_cilium.py" >}})
+for the JSON structure. Replace the synthetic records with observations
+from your site. Save them as `$WORK/measurements.json`.
+
+| Field | What to measure |
+| --- | --- |
+| `target.clusterUID` and `target.clusterId` | UID of the `kube-system` namespace and AKS resource ID |
+| `networks` | Node, Pod, Service, management and metadata ranges, including all Flex sites |
+| `firewall` | Check each path in [Network paths](#network-paths), including return traffic. Record the members, advertised ports, mesh pairs and health sessions. |
+| `measuredPathMTU` | The smallest measured path MTU between sites |
+| `flexHostReadiness` | For each Flex host, check the kernel modules and `iptables-nft` with only `NET_ADMIN`. Check tunnel programs and host addresses. |
+| `cilium` | Record `bpfCoexistence.nodes` for the AKS gateways, `unreachableNodes` and `controllersFailing`. |
+| `versions` | Supply the installed versions that the cluster cannot report. Use `aksFlexNodeByNode` for individual hosts. |

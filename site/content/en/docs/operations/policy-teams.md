@@ -51,6 +51,10 @@ For the Admin pages of the Portal, refer to
 
 ## The cluster
 
+For AKS Flex nodes, use [Flex node installation on AKS](../aks-flex/) for
+the cluster, HOME storage and named pool registration. The steps below
+use the default AKS template with Kata.
+
 - **Kubernetes 1.37 or later.** `make deploy` and the operator chart refuse an
   older cluster. The [cluster template](../infrastructure/) defaults to `1.37`,
   and its deployment helper rejects older overrides before any Azure writes.

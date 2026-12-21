@@ -24,6 +24,7 @@ import textwrap
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+CLUSTER_TEMPLATE = ROOT / "infra/cluster/main.bicep"
 DEPLOY = ROOT / "infra" / "cluster" / "deploy.sh"
 SETTINGS_FILE = ROOT / "infra" / "cluster" / "container-azm-ms-agentconfig.yaml"
 VALIDATOR = ROOT / "scripts" / "validate-cluster-kubernetes.py"
@@ -193,7 +194,7 @@ class ClusterDeployTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("preflight passed: 1.37", result.stdout)
         self.assertTrue(calls[0].startswith("bicep build-params "), calls)
-        self.assertIn(f"--bicep-file {ROOT / 'infra/cluster/main.bicep'}", calls[0])
+        self.assertIn(f"--bicep-file {CLUSTER_TEMPLATE}", calls[0])
         self.assertIn("--no-restore", calls[0])
         self.assertIn("--stdout", calls[0])
 
@@ -313,6 +314,20 @@ class ClusterDeployTests(unittest.TestCase):
     def test_compiler_failure_stops_before_writes(self):
         self.assert_preflight_blocked(*self.run_deploy(bicep_fails=True))
 
+    def test_flex_requires_a_patch_and_defers_mesh_setup_until_the_cni_is_ready(self):
+        params = {"aksFlex": {"value": True}}
+        result, calls = self.run_deploy(parameters=params)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exact Kubernetes patch", result.stderr)
+        self.assertFalse(any(c.startswith(("az ", "kubectl ")) for c in calls))
+
+        params["kubernetesVersion"] = {"value": "1.37.3"}
+        result, calls = self.run_deploy(parameters=params, replace_parameters=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("snapshot-version 1.37.3", calls)
+        self.assertTrue(any(c.startswith("kubectl create -f") for c in calls))
+        self.assertFalse(any("--enable-gateway-api" in c or "aks-istio" in c for c in calls))
+
     def test_reference_cannot_silently_select_the_default(self):
         self.assert_preflight_blocked(*self.run_deploy(parameters={"kubernetesVersion": {"reference": {}}}))
 
@@ -384,20 +399,24 @@ class ClusterDeployTests(unittest.TestCase):
         self.assertFalse([c for c in calls if c.startswith("az aks update") and "--help" not in c], calls)
 
 
+def cluster_parameters(directory):
+    return textwrap.dedent(f"""\
+        using '{os.path.relpath(CLUSTER_TEMPLATE, directory)}'
+        param resourceGroupName = 'example-rg'
+        param location = 'westus3'
+        param clusterName = 'example-cluster'
+        param dnsPrefix = 'example-cluster'
+        param nodeResourceGroup = 'example-rg-nodes'
+        """)
+
+
 @unittest.skipUnless(shutil.which("bicep"), "Bicep CLI is required for compilation regression tests")
 class CompiledVersionTests(unittest.TestCase):
     def test_real_template_default_and_computed_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             temp = pathlib.Path(directory)
-            template = ROOT / "infra/cluster/main.bicep"
             params = temp / "example.bicepparam"
-            required = f"using '{os.path.relpath(template, temp)}'\n" + textwrap.dedent("""\
-                param resourceGroupName = 'example-rg'
-                param location = 'westus3'
-                param clusterName = 'example-cluster'
-                param dnsPrefix = 'example-cluster'
-                param nodeResourceGroup = 'example-rg-nodes'
-                """)
+            required = cluster_parameters(temp)
             for extra, expected in (
                 ("", "1.37"),
                 ("var selected = '1.34.12'\nparam kubernetesVersion = selected\n", None),
@@ -406,7 +425,7 @@ class CompiledVersionTests(unittest.TestCase):
                 with self.subTest(extra=extra):
                     params.write_text(required + extra, encoding="utf-8")
                     result = subprocess.run(
-                        [sys.executable, "-B", str(VALIDATOR), "--template", str(template),
+                        [sys.executable, "-B", str(VALIDATOR), "--template", str(CLUSTER_TEMPLATE),
                          "--parameters", str(params)], capture_output=True, text=True, check=False,
                     )
                     if expected is None:
@@ -426,19 +445,55 @@ def template_resources(node):
 
 @unittest.skipUnless(shutil.which("bicep"), "Bicep CLI is required for compilation regression tests")
 class CompiledMonitoringTests(unittest.TestCase):
+    def cluster_properties(self, extra=""):
+        with tempfile.TemporaryDirectory() as directory:
+            params = pathlib.Path(directory) / "cluster.bicepparam"
+            params.write_text(cluster_parameters(directory) + "param adxMode = 'none'\n" + extra, encoding="utf-8")
+            subprocess.run(["bicep", "snapshot", str(params), "--mode", "overwrite", "--resource-group", "example-rg"],
+                           check=True, text=True)
+            snapshot = json.loads(params.with_suffix(".snapshot.json").read_text())
+        self.assertFalse(snapshot["diagnostics"])
+        return next(item["properties"] for item in snapshot["predictedResources"]
+                    if item["type"] == "Microsoft.ContainerService/managedClusters")
+
     def test_every_pool_uses_coredns_without_node_local_redirection(self):
-        compiled = subprocess.run(["bicep", "build", str(ROOT / "infra/cluster/modules/aks-cluster.bicep"),
-                                   "--stdout", "--no-restore"], capture_output=True, text=True, check=True)
-        cluster = next(resource for resource in template_resources(json.loads(compiled.stdout))
-                       if resource["type"] == "Microsoft.ContainerService/managedClusters")
-        pools = cluster["properties"]["agentPoolProfiles"]
+        cluster = self.cluster_properties()
+        self.assertEqual(cluster["networkProfile"]["networkPluginMode"], "overlay")
+        self.assertEqual(cluster["networkProfile"]["networkDataplane"], "cilium")
+        self.assertEqual(cluster["serviceMeshProfile"]["mode"], "Istio")
+        self.assertEqual(cluster["autoUpgradeProfile"]["upgradeChannel"], "patch")
+        pools = cluster["agentPoolProfiles"]
         self.assertEqual({pool["name"] for pool in pools}, {"system", "agent", "agent2"})
         for pool in pools:
             with self.subTest(pool=pool["name"]):
                 self.assertEqual(pool["localDNSProfile"], {"mode": "Disabled"})
+                if pool["mode"] == "User":
+                    self.assertEqual(pool["workloadRuntime"], "KataVmIsolation")
+
+    def test_flex_cluster_reserves_public_gateways_and_defers_the_cni_and_mesh(self):
+        cluster = self.cluster_properties("param aksFlex = true\nparam kubernetesVersion = '1.37.3'\n")
+        network = cluster["networkProfile"]
+        self.assertEqual(network["networkPlugin"], "none")
+        self.assertFalse({"networkPluginMode", "networkDataplane", "networkPolicy"} & network.keys())
+        self.assertEqual(cluster["serviceMeshProfile"]["mode"], "Disabled")
+        self.assertEqual(cluster["autoUpgradeProfile"], {"upgradeChannel": "none", "nodeOSUpgradeChannel": "None"})
+        pools = {pool["name"]: pool for pool in cluster["agentPoolProfiles"]}
+        self.assertEqual(set(pools), {"system", "extgw1"})
+        for pool in pools.values():
+            self.assertEqual(pool["localDNSProfile"]["mode"], "Disabled")
+            self.assertNotIn("workloadRuntime", pool)
+        self.assertEqual(pools["system"]["nodeTaints"], [])
+        gateway = pools["extgw1"]
+        self.assertEqual(pools["system"]["vmSize"], "Standard_D8s_v6")
+        self.assertEqual(gateway["vmSize"], "Standard_D4ds_v6")
+        self.assertTrue(gateway["enableNodePublicIP"])
+        self.assertGreaterEqual(gateway["count"], 2)
+        self.assertEqual(gateway["nodeLabels"]["net.unbounded-cloud.io/gateway"], "aks-public")
+        self.assertIn({"protocol": "UDP", "portStart": 51820, "portEnd": 51899},
+                      gateway["networkProfile"]["allowedHostPorts"])
 
     def test_azure_monitor_is_off_and_azure_data_explorer_is_the_default(self):
-        compiled = subprocess.run(["bicep", "build", str(ROOT / "infra/cluster/main.bicep"), "--stdout", "--no-restore"],
+        compiled = subprocess.run(["bicep", "build", str(CLUSTER_TEMPLATE), "--stdout", "--no-restore"],
                                   capture_output=True, text=True, check=True)
         template = json.loads(compiled.stdout)
         self.assertEqual(template["parameters"]["adxMode"]["defaultValue"], "create")
@@ -848,7 +903,7 @@ class AdxScriptTests(unittest.TestCase):
 class CompiledObservabilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        compiled = subprocess.run(["bicep", "build", str(ROOT / "infra/cluster/main.bicep"), "--stdout", "--no-restore"],
+        compiled = subprocess.run(["bicep", "build", str(CLUSTER_TEMPLATE), "--stdout", "--no-restore"],
                                   capture_output=True, text=True, check=True)
         cls.template = json.loads(compiled.stdout)
 

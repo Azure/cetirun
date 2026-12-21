@@ -36,6 +36,13 @@ def main(argv=None):
         match = STABLE_VERSION.fullmatch(version) if isinstance(version, str) else None
         if match is None or tuple(map(int, match.group(1, 2))) < MINIMUM_VERSION:
             raise ValueError("unsupported Kubernetes version")
+        flex = parameters["parameters"].get("aksFlex", {"value": False})["value"]
+        if type(flex) is not bool:
+            raise ValueError("unresolved AKS Flex selection")
+        if flex and match[3] is None:
+            print("Error: AKS Flex requires an exact Kubernetes patch with matching "
+                  "Unbounded bootstrap artifacts.", file=sys.stderr)
+            return 1
         if args.output_dir is not None:
             write_snapshots(args.output_dir, template, parameters)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):

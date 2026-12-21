@@ -21,11 +21,10 @@ Sources: [controller values]({{< repo "app/cetirun-operator/internal/controller/
 [agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}), and
 [StatefulSet storage]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}).
 
-If `skills.shared` is enabled or a team supplies `skillStorage`, shared skills
-use a separate static PV/PVC. The agent mounts this PV/PVC read-only. The
-defaults for shared skills stay `azureblob-nfs-premium`, `ReadWriteMany`, and
-`100Gi`. The agent chart disables `skills.shared` by default, but
-`make deploy` enables it for all Agents. Refer to
+With `skills.shared` or a Team's `skillStorage`, a standard Agent mounts a separate static PV/PVC read-only.
+The defaults are `azureblob-nfs-premium`, `ReadWriteMany`, and `100Gi`.
+The optional `sharedSkills` block of `make deploy` enables `skills.shared`, which defaults to `false`.
+Flex pools use `skillsStorage: false`. Compare [Flex HOME storage](../aks-flex/#configure-home-on-nfs) with
 [Shared skills storage for `make deploy`](#shared-skills-storage-for-make-deploy).
 
 ## Home provisioning
