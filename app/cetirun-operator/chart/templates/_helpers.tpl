@@ -98,9 +98,6 @@ Otherwise: repository:tag
 {{- if not (and .Values.sandboxAdmission.enabled .Values.sandboxAdmission.enforce .Values.sandboxAdmission.podsEnabled) -}}
 {{- fail "sandboxSources.enabled requires enforced Sandbox configuration and Pod admission" -}}
 {{- end -}}
-{{- if eq $sources.platformConfigMapName "cetirun-sandbox-pool-status" -}}
-{{- fail "sandboxSources.platformConfigMapName cannot use the reserved cetirun-sandbox-pool-status name" -}}
-{{- end -}}
 {{- range $field := list "platformConfigMapName" "homeClaimName" "skillsClaimName" -}}
 {{- $name := get $sources $field -}}
 {{- if not (kindIs "string" $name) -}}
@@ -110,6 +107,9 @@ Otherwise: repository:tag
 {{- if and (not $optionalSkills) (or (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name))) -}}
 {{- fail (printf "sandboxSources.%s must be a valid resource name" $field) -}}
 {{- end -}}
+{{- end -}}
+{{- if eq $sources.platformConfigMapName "cetirun-sandbox-pool-status" -}}
+{{- fail "sandboxSources.platformConfigMapName cannot use the reserved cetirun-sandbox-pool-status name" -}}
 {{- end -}}
 {{- if eq $sources.homeClaimName $sources.skillsClaimName -}}
 {{- fail "sandboxSources HOME and skills must use distinct claims" -}}
