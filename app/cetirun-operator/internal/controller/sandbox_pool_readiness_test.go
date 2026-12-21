@@ -12,8 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -67,6 +67,14 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 		MountOptions: []string{"nfsvers=4.1", "hard"},
 	}
 	csiDriver := &storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: "nfs.csi.k8s.io"}}
+	nfsCtrlPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "csi-nfs-controller-1", Labels: map[string]string{"app": "csi-nfs-controller"}},
+		Spec:       corev1.PodSpec{NodeName: "aks-system-1"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
 	ciliumCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium-config"},
 		Data: map[string]string{
@@ -187,7 +195,7 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&api.Sandbox{}).
-		WithObjects(rc, sc, csiDriver, ciliumCM, platCM, box).
+		WithObjects(rc, sc, csiDriver, nfsCtrlPod, ciliumCM, platCM, box).
 		Build()
 
 	now := func() time.Time { return time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC) }

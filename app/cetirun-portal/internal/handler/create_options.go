@@ -160,25 +160,25 @@ func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam 
 	if team != nil && team.Spec.PolicyConfigured() && sandboxRef != "" {
 		box, sandboxErr := h.Kube.GetSandbox(r.Context(), sandboxRef)
 		if sandboxErr != nil {
-			if !kube.IsNotFound(sandboxErr) {
-				return nil, &managementError{http.StatusServiceUnavailable, "sandbox_unavailable", "Unable to read the selected Team's Sandbox; retry after it is available"}
+			if kube.IsNotFound(sandboxErr) {
+				return block("sandbox_not_found", fmt.Sprintf("The selected Team's Sandbox %s does not exist", sandboxRef))
 			}
-		} else {
-			if !box.DeletionTimestamp.IsZero() {
-				return block("sandbox_unavailable", "The selected Team's Sandbox is being deleted")
-			}
-			for _, cond := range box.Status.Conditions {
-				if cond.Type == api.ConditionReady && cond.ObservedGeneration == box.Generation &&
-					(cond.Status == metav1.ConditionFalse || cond.Status == metav1.ConditionUnknown) {
-					detail := strings.TrimSpace(cond.Message)
-					if detail == "" {
-						detail = cond.Reason
-					}
-					if cond.Reason != "" && cond.Message != "" {
-						detail = fmt.Sprintf("%s: %s", cond.Reason, cond.Message)
-					}
-					return block("sandbox_not_ready", fmt.Sprintf("The selected Team's Sandbox %s is not ready (%s)", box.Name, detail))
+			return nil, &managementError{http.StatusServiceUnavailable, "sandbox_unavailable", "Unable to read the selected Team's Sandbox; retry after it is available"}
+		}
+		if !box.DeletionTimestamp.IsZero() {
+			return block("sandbox_unavailable", "The selected Team's Sandbox is being deleted")
+		}
+		for _, cond := range box.Status.Conditions {
+			if cond.Type == api.ConditionReady && cond.ObservedGeneration == box.Generation &&
+				(cond.Status == metav1.ConditionFalse || cond.Status == metav1.ConditionUnknown) {
+				detail := strings.TrimSpace(cond.Message)
+				if detail == "" {
+					detail = cond.Reason
 				}
+				if cond.Reason != "" && cond.Message != "" {
+					detail = fmt.Sprintf("%s: %s", cond.Reason, cond.Message)
+				}
+				return block("sandbox_not_ready", fmt.Sprintf("The selected Team's Sandbox %s is not ready (%s)", box.Name, detail))
 			}
 		}
 	}

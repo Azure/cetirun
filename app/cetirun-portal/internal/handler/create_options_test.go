@@ -78,7 +78,11 @@ func creationPolicy() (*api.Team, *api.AgentPolicy) {
 }
 
 func creationPolicyHandler(team *api.Team, policy *api.AgentPolicy) (*InstanceHandler, client.Client) {
-	fc := newFakeClient(team, policy, catalogConfigMap("gpt-6", "gpt-6-mini"))
+	objs := []client.Object{team, policy, catalogConfigMap("gpt-6", "gpt-6-mini")}
+	if team != nil && strings.TrimSpace(team.Spec.DefaultSandboxRef) != "" {
+		objs = append(objs, &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: strings.TrimSpace(team.Spec.DefaultSandboxRef)}})
+	}
+	fc := newFakeClient(objs...)
 	cfg := gatewayConfig()
 	cfg.AllowedAgentTypes = []string{"hermes", "openclaw", "custom"}
 	cfg.AgentIdentityEnabled = true
@@ -183,7 +187,7 @@ func TestCreateRejectsPolicyViolationsWithoutWrites(t *testing.T) {
 			if tc.change != nil {
 				tc.change(h, team, policy)
 			}
-			fc := newFakeClient(team, policy, catalogConfigMap("gpt-6", "gpt-6-mini"))
+			fc := newFakeClient(team, policy, &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox"}}, catalogConfigMap("gpt-6", "gpt-6-mini"))
 			h.Kube = kube.NewClient(fc)
 			w := httptest.NewRecorder()
 			h.CreateInstance(w, managementRequest(http.MethodPost, `{"instanceName":"research","team":"policy-team",`+tc.body+`}`))
@@ -393,6 +397,9 @@ func TestRegistryCreationRetryRechecksPolicy(t *testing.T) {
 	if err := fc.Create(context.Background(), policy); err != nil {
 		t.Fatal(err)
 	}
+	if err := fc.Create(context.Background(), &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox"}}); err != nil {
+		t.Fatal(err)
+	}
 	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
 	h.Config.AIGatewayEnabled = true
 	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
@@ -440,6 +447,9 @@ func TestRegistryRetryValidatesPersistedSourcesRatherThanNewDefaults(t *testing.
 		t.Fatal(err)
 	}
 	if err := fc.Create(context.Background(), policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox"}}); err != nil {
 		t.Fatal(err)
 	}
 	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
@@ -551,7 +561,11 @@ func TestCreateOptionsKataLessVsMixedCluster(t *testing.T) {
 				h.Config.SandboxStoragePlatformNamespace = "cetirun-system"
 				h.Config.SandboxStoragePlatformConfigMapName = "sandbox-platform"
 				objects := append(
-					[]client.Object{sandboxTeam.DeepCopy(), legacyTeam.DeepCopy(), policy.DeepCopy(), catalogConfigMap("gpt-6", "gpt-6-mini")},
+					[]client.Object{
+						sandboxTeam.DeepCopy(), legacyTeam.DeepCopy(), policy.DeepCopy(),
+						&api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox"}},
+						catalogConfigMap("gpt-6", "gpt-6-mini"),
+					},
 					platformConfigObjects(poolSpec.kind, poolSpec.rc)...,
 				)
 				fc := newFakeClient(objects...)
@@ -792,6 +806,20 @@ func TestCreateOptionsBlocksWhenSelectedTeamSandboxPoolNotReady(t *testing.T) {
 	if !unknownOpts.AgentIdentity.CustomAllowed {
 		t.Fatalf("expected CustomAllowed=true to be computed before sandbox_not_ready block, got %+v", unknownOpts.AgentIdentity)
 	}
+
+	// Deleting the referenced Sandbox fails closed with sandbox_not_found.
+	if err := fc.Delete(context.Background(), unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+	missingOpts := readCreateOptions(t, h, team.Name)
+	if missingOpts.Blocked == nil || missingOpts.Blocked.Code != "sandbox_not_found" {
+		t.Fatalf("expected sandbox_not_found when Sandbox CR does not exist, got %+v", missingOpts.Blocked)
+	}
+	wMissing := httptest.NewRecorder()
+	h.CreateInstance(wMissing, managementRequest(http.MethodPost, `{"instanceName":"flex-missing","team":"`+team.Name+`","agent":{"type":"hermes"}}`))
+	if wMissing.Code != http.StatusConflict || errorCode(t, wMissing) != "sandbox_not_found" {
+		t.Fatalf("expected 409 sandbox_not_found on CreateInstance, got %d %s", wMissing.Code, wMissing.Body.String())
+	}
 }
 
 func TestRegistryRetryRevalidatesPersistedPolicyEvenWhenSandboxBecomesUnready(t *testing.T) {
@@ -809,6 +837,13 @@ func TestRegistryRetryRevalidatesPersistedPolicyEvenWhenSandboxBecomesUnready(t 
 		t.Fatal(err)
 	}
 	if err := fc.Create(context.Background(), policy); err != nil {
+		t.Fatal(err)
+	}
+	box := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
+	}
+	if err := fc.Create(context.Background(), box); err != nil {
 		t.Fatal(err)
 	}
 	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
@@ -830,21 +865,20 @@ func TestRegistryRetryRevalidatesPersistedPolicyEvenWhenSandboxBecomesUnready(t 
 	if err := fc.Update(context.Background(), currentPolicy); err != nil {
 		t.Fatal(err)
 	}
-	unreadyBox := &api.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
-		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
-		Status: api.SandboxConfigurationStatus{
-			ObservedGeneration: 1,
-			Conditions: []metav1.Condition{{
-				Type:               api.ConditionReady,
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: 1,
-				Reason:             "PoolNodesUnavailable",
-				Message:            "Pool has 0 Ready nodes.",
-			}},
-		},
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: box.Name}, box); err != nil {
+		t.Fatal(err)
 	}
-	if err := fc.Create(context.Background(), unreadyBox); err != nil {
+	box.Status = api.SandboxConfigurationStatus{
+		ObservedGeneration: 1,
+		Conditions: []metav1.Condition{{
+			Type:               api.ConditionReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: 1,
+			Reason:             "PoolNodesUnavailable",
+			Message:            "Pool has 0 Ready nodes.",
+		}},
+	}
+	if err := fc.Update(context.Background(), box); err != nil {
 		t.Fatal(err)
 	}
 
@@ -880,6 +914,13 @@ func TestCustomIdentityRegistryRetrySucceedsWhenSandboxBecomesUnready(t *testing
 	if err := fc.Create(context.Background(), policy); err != nil {
 		t.Fatal(err)
 	}
+	box := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
+	}
+	if err := fc.Create(context.Background(), box); err != nil {
+		t.Fatal(err)
+	}
 	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
 	h.Config.AIGatewayEnabled = true
 	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
@@ -898,21 +939,20 @@ func TestCustomIdentityRegistryRetrySucceedsWhenSandboxBecomesUnready(t *testing
 		t.Fatalf("expected initial partial registry create 503, got %d %s", w1.Code, w1.Body.String())
 	}
 
-	unreadyBox := &api.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
-		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
-		Status: api.SandboxConfigurationStatus{
-			ObservedGeneration: 1,
-			Conditions: []metav1.Condition{{
-				Type:               api.ConditionReady,
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: 1,
-				Reason:             "PoolNodesUnavailable",
-				Message:            "Pool has 0 Ready nodes.",
-			}},
-		},
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: box.Name}, box); err != nil {
+		t.Fatal(err)
 	}
-	if err := fc.Create(context.Background(), unreadyBox); err != nil {
+	box.Status = api.SandboxConfigurationStatus{
+		ObservedGeneration: 1,
+		Conditions: []metav1.Condition{{
+			Type:               api.ConditionReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: 1,
+			Reason:             "PoolNodesUnavailable",
+			Message:            "Pool has 0 Ready nodes.",
+		}},
+	}
+	if err := fc.Update(context.Background(), box); err != nil {
 		t.Fatal(err)
 	}
 

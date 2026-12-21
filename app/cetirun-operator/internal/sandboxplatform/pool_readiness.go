@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -45,19 +46,28 @@ const (
 	PoolStatusHeartbeatInterval = time.Minute
 	MaxPoolStatusStaleness      = 3 * time.Minute
 
-	nodeRestrictionLabelPrefix   = "node-restriction.kubernetes.io/"
-	flexTaintKey                 = "cetirun.microsoft.com/flex"
-	unboundedGatewayTaintKey     = "net.unbounded-cloud.io/gateway-node"
-	unboundedGatewayLabelKey     = "net.unbounded-cloud.io/gateway"
-	unboundedGatewayPoolLabelKey = "node-restriction.kubernetes.io/unbounded-gateway-pool"
-	nfsCSIProvisioner            = "nfs.csi.k8s.io"
-	ciliumConfigNamespace        = "kube-system"
-	ciliumConfigName             = "cilium-config"
-	unboundedConfigNamespace     = "unbounded-system"
-	unboundedConfigName          = "unbounded-net-config"
+	nodeRestrictionLabelPrefix = "node-restriction.kubernetes.io/"
+	flexTaintKey               = "cetirun.microsoft.com/flex"
+	nfsCSIProvisioner          = "nfs.csi.k8s.io"
+	nfsCSIControllerAppLabel   = "csi-nfs-controller"
+	ciliumConfigNamespace      = "kube-system"
+	ciliumConfigName           = "cilium-config"
+	unboundedConfigNamespace   = "unbounded-system"
+	unboundedConfigName        = "unbounded-net-config"
 )
 
 var (
+	forbiddenUnboundedGatewayLabelKeys = []string{
+		"net.unbounded-cloud.io/gateway",
+		"unbounded-cloud.io/gateway",
+		"net.unbounded-cloud.io/gateway-pool",
+		"unbounded-cloud.io/gateway-pool",
+		"node-restriction.kubernetes.io/unbounded-gateway-pool",
+	}
+	forbiddenUnboundedGatewayTaintKeys = []string{
+		"net.unbounded-cloud.io/gateway-node",
+		"unbounded-cloud.io/gateway-node",
+	}
 	forbiddenCiliumDevicePrefixes = []string{
 		"unbounded",
 		"wg",
@@ -286,6 +296,20 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 				Ready:   false,
 				Reason:  "StorageDriverUnavailable",
 				Message: fmt.Sprintf("CSIDriver %s required by pool %s is terminating.", driverName, poolName),
+			}, nil
+		}
+	}
+
+	if requiredDrivers[nfsCSIProvisioner] {
+		nfsCtrlPods := &corev1.PodList{}
+		if err := i.APIReader.List(ctx, nfsCtrlPods, client.InNamespace(ciliumConfigNamespace), client.MatchingLabels{"app": nfsCSIControllerAppLabel}); err != nil {
+			return PoolReadiness{}, fmt.Errorf("list %s Pods: %w", nfsCSIControllerAppLabel, err)
+		}
+		if len(readyPodNodeSet(nfsCtrlPods.Items, nil)) == 0 {
+			return PoolReadiness{
+				Ready:   false,
+				Reason:  "StorageDriverUnavailable",
+				Message: fmt.Sprintf("No Ready %s Pod in %s for pool %s.", nfsCSIControllerAppLabel, ciliumConfigNamespace, poolName),
 			}, nil
 		}
 	}
@@ -609,14 +633,15 @@ func validateFlexRuntimeClassScheduling(rc *nodev1.RuntimeClass) string {
 }
 
 func validateFlexPoolNodeIsolation(node *corev1.Node, tolerations []corev1.Toleration) string {
-	if strings.TrimSpace(node.Labels[unboundedGatewayLabelKey]) != "" ||
-		strings.TrimSpace(node.Labels[unboundedGatewayPoolLabelKey]) != "" {
-		return "node carries an Unbounded-Net gateway selector label"
+	for _, k := range forbiddenUnboundedGatewayLabelKeys {
+		if strings.TrimSpace(node.Labels[k]) != "" {
+			return "node carries an Unbounded-Net gateway selector label"
+		}
 	}
 	hasMatchingFlexTaint := false
 	for _, taint := range node.Spec.Taints {
-		if taint.Key == unboundedGatewayTaintKey {
-			return "node carries the dedicated gateway taint net.unbounded-cloud.io/gateway-node"
+		if slices.Contains(forbiddenUnboundedGatewayTaintKeys, taint.Key) {
+			return fmt.Sprintf("node carries the dedicated gateway taint %s", taint.Key)
 		}
 		if taint.Key == flexTaintKey && taint.Effect == corev1.TaintEffectNoSchedule && tolerationsMatchTaint(tolerations, taint) {
 			hasMatchingFlexTaint = true
@@ -697,7 +722,7 @@ func nodeSchedulableWithTolerations(node *corev1.Node, effectiveTolerations []co
 }
 
 func hasUnboundedKeyPrefix(key string) bool {
-	return key == unboundedGatewayPoolLabelKey ||
+	return slices.Contains(forbiddenUnboundedGatewayLabelKeys, key) ||
 		strings.HasPrefix(key, "unbounded-cloud.io/") ||
 		strings.HasPrefix(key, "net.unbounded-cloud.io/")
 }
@@ -855,43 +880,91 @@ func validateFlexCiliumConfig(data map[string]string) string {
 	if !strings.EqualFold(strings.TrimSpace(data["kube-proxy-replacement"]), "false") {
 		return "kube-proxy-replacement must be false"
 	}
-	if strings.EqualFold(strings.TrimSpace(data["bpf-lb-sock"]), "true") {
-		return "bpf-lb-sock must not be true"
+	if !strings.EqualFold(strings.TrimSpace(data["bpf-lb-sock"]), "false") {
+		return "bpf-lb-sock must be false"
 	}
-	if strings.EqualFold(strings.TrimSpace(data["enable-wireguard"]), "true") ||
-		strings.EqualFold(strings.TrimSpace(data["enable-ipsec"]), "true") {
-		return "Cilium encryption must be disabled when using Unbounded-Net tunnels"
-	}
-	if rawMTU := strings.TrimSpace(data["mtu"]); rawMTU != "" {
-		mtu, err := strconv.Atoi(rawMTU)
-		if err != nil || mtu < 1280 || mtu > 1420 {
-			return "mtu must be between 1280 and 1420"
+	for _, encKey := range []string{"enable-wireguard", "enable-ipsec", "encrypt-node"} {
+		if raw, exists := data[encKey]; exists {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed != "" && !strings.EqualFold(trimmed, "false") {
+				return fmt.Sprintf("Cilium encryption setting %s must be disabled when using Unbounded-Net tunnels", encKey)
+			}
 		}
+	}
+	rawMTU := strings.TrimSpace(data["mtu"])
+	if rawMTU == "" {
+		return "mtu must be explicitly set between 1280 and 1420"
+	}
+	mtu, err := strconv.Atoi(rawMTU)
+	if err != nil || mtu < 1280 || mtu > 1420 {
+		return "mtu must be between 1280 and 1420"
 	}
 	rawDevices := strings.TrimSpace(data["devices"])
 	if rawDevices == "" {
 		return "devices must explicitly list physical NIC patterns"
 	}
+	if strings.ContainsAny(rawDevices, "{}") {
+		return "devices must not contain braces"
+	}
 	tokens := strings.FieldsFunc(rawDevices, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '{' || r == '}'
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
 	})
 	if len(tokens) == 0 {
 		return "devices must explicitly list physical NIC patterns"
 	}
 	for _, tok := range tokens {
 		trimmed := strings.ToLower(strings.TrimSpace(tok))
-		hasWildcard := strings.HasSuffix(trimmed, "+") || strings.HasSuffix(trimmed, "*")
-		clean := strings.TrimRight(trimmed, "+*")
-		if clean == "" || clean == "lo" {
+		if trimmed == "" || trimmed == "*" || trimmed == "+" || trimmed == ".*" {
+			return fmt.Sprintf("devices pattern %q is not permitted", tok)
+		}
+		if strings.ContainsAny(trimmed, "?[]()|^$\\{}") {
+			return fmt.Sprintf("devices pattern %q contains unsupported metacharacters", tok)
+		}
+		globPat := strings.ReplaceAll(trimmed, "+", "*")
+		if matchedLo, matchErr := path.Match(globPat, "lo"); matchErr != nil || matchedLo {
 			return fmt.Sprintf("devices pattern %q is not permitted", tok)
 		}
 		for _, forbidden := range forbiddenCiliumDevicePrefixes {
-			if strings.HasPrefix(clean, forbidden) || (hasWildcard && strings.HasPrefix(forbidden, clean)) {
+			if globCanMatchPrefix(globPat, forbidden) {
 				return fmt.Sprintf("devices pattern %q must not match tunnel interface prefix %q", tok, forbidden)
 			}
 		}
 	}
 	return ""
+}
+
+// globCanMatchPrefix reports whether globPat (using '*' wildcards) can match
+// at least one interface name starting with prefix.
+func globCanMatchPrefix(globPat, prefix string) bool {
+	pLen := len(prefix)
+	type state struct{ i, j int }
+	visited := make(map[state]bool)
+	queue := []state{{0, 0}}
+	for len(queue) > 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if cur.i == len(globPat) {
+			continue
+		}
+		ch := globPat[cur.i]
+		if ch == '*' {
+			queue = append(queue, state{cur.i + 1, cur.j})
+			if cur.j < pLen {
+				queue = append(queue, state{cur.i, cur.j + 1})
+			}
+		} else if cur.j < pLen {
+			if ch == prefix[cur.j] {
+				queue = append(queue, state{cur.i + 1, cur.j + 1})
+			}
+		} else {
+			queue = append(queue, state{cur.i + 1, pLen})
+		}
+	}
+	return visited[state{len(globPat), pLen}]
 }
 
 func validateUnboundedConfig(data map[string]string) string {

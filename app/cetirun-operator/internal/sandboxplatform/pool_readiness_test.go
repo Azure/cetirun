@@ -29,6 +29,7 @@ type flexPoolFixture struct {
 	runtimeClass *nodev1.RuntimeClass
 	storageClass *storagev1.StorageClass
 	csiDriver    *storagev1.CSIDriver
+	nfsCtrlPod   *corev1.Pod
 	node         *corev1.Node
 	csiNode      *storagev1.CSINode
 	ciliumCM     *corev1.ConfigMap
@@ -124,6 +125,18 @@ func newHealthyFlexPoolFixture() *flexPoolFixture {
 		},
 		csiDriver: &storagev1.CSIDriver{
 			ObjectMeta: metav1.ObjectMeta{Name: "nfs.csi.k8s.io", UID: "csi-nfs-uid"},
+		},
+		nfsCtrlPod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kube-system",
+				Name:      "csi-nfs-controller-1",
+				Labels:    map[string]string{"app": "csi-nfs-controller"},
+			},
+			Spec: corev1.PodSpec{NodeName: "aks-system-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
 		},
 		node: &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
@@ -224,6 +237,9 @@ func (f *flexPoolFixture) client(t *testing.T) client.Client {
 	if f.csiDriver != nil {
 		objs = append(objs, f.csiDriver)
 	}
+	if f.nfsCtrlPod != nil {
+		objs = append(objs, f.nfsCtrlPod)
+	}
 	if f.node != nil {
 		objs = append(objs, f.node)
 	}
@@ -313,6 +329,20 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "PoolIsolationInvalid",
 		},
 		{
+			name: "node carries net.unbounded-cloud.io/gateway-pool label",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Labels["net.unbounded-cloud.io/gateway-pool"] = "ext-gw"
+			},
+			wantReason: "PoolIsolationInvalid",
+		},
+		{
+			name: "node carries unbounded-cloud.io/gateway-pool label",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Labels["unbounded-cloud.io/gateway-pool"] = "int-gw"
+			},
+			wantReason: "PoolIsolationInvalid",
+		},
+		{
 			name: "node shares Unbounded gateway label",
 			mutate: func(f *flexPoolFixture) {
 				f.node.Labels["node-restriction.kubernetes.io/unbounded-gateway-pool"] = "flex-gw"
@@ -389,6 +419,11 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "InvalidStorageConfiguration",
 		},
 		{
+			name:       "csi-nfs-controller has no Ready Pod",
+			mutate:     func(f *flexPoolFixture) { f.nfsCtrlPod = nil },
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
 			name:       "Cilium tunnel routing mode",
 			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["routing-mode"] = "tunnel" },
 			wantReason: "CNIConfigurationInvalid",
@@ -399,8 +434,18 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "CNIConfigurationInvalid",
 		},
 		{
+			name:       "Cilium encrypt-node enabled",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["encrypt-node"] = "true" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
 			name:       "Cilium socketLB enabled",
 			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["bpf-lb-sock"] = "true" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium socketLB omitted",
+			mutate:     func(f *flexPoolFixture) { delete(f.ciliumCM.Data, "bpf-lb-sock") },
 			wantReason: "CNIConfigurationInvalid",
 		},
 		{
@@ -409,8 +454,23 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "CNIConfigurationInvalid",
 		},
 		{
+			name:       "Cilium devices internal wildcard matches wg",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["devices"] = "eth+ w*0" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium brace-wrapped devices rejected",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["devices"] = "{eth+,en+,bond+}" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
 			name:       "Cilium MTU exceeds 1420",
 			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["mtu"] = "1500" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium MTU omitted",
+			mutate:     func(f *flexPoolFixture) { delete(f.ciliumCM.Data, "mtu") },
 			wantReason: "CNIConfigurationInvalid",
 		},
 		{
