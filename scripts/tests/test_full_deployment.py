@@ -74,10 +74,23 @@ class SyntheticCluster(DEPLOY.Deployment):
         self.api_review_error = 'token audiences ["{audience}"] is invalid for the target audiences'
 
     def seed_references(self):
+        platform_cm = (self.values.get("platform", {}).get("cetirun-operator", {}).get("sandboxSources", {})
+                       .get("platformConfigMapName", ""))
+        platform_ns = self.config.get("platform", {}).get("namespace", "")
         for kind, namespace, name, key in self.references():
             self.objects[(kind.lower(), namespace, name)] = {"name": name, "uid": f"uid-{name}"}
             if kind == "Secret":
                 self.keys.setdefault((namespace, name), set()).add(key)
+            elif kind == "ConfigMap" and platform_cm and (namespace, name) == (platform_ns, platform_cm):
+                self.live[("configmap", namespace, name)] = {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{name}"},
+                    "data": {"platform.json": json.dumps({
+                        "version": "v1", "registrations": {}, "platforms": {},
+                        "runtimeClasses": {}, "storageClasses": {},
+                    })},
+                }
             elif kind == "StorageClass":
                 provisioner = "blob.csi.azure.com" if ("skills" in name or "marketplace" in name) else "disk.csi.azure.com"
                 self.live[("storageclass", "", name)] = {
@@ -251,6 +264,8 @@ class SyntheticCluster(DEPLOY.Deployment):
                 return json.dumps(entry) if entry else ""
             document = self.live.get((kind, namespace, name), {})
             if kind == "storageclass" and ("storageclass", "", name) not in self.objects:
+                document = {}
+            if kind == "configmap" and ("configmap", namespace, name) not in self.objects:
                 document = {}
             if output == "json" and document:
                 return json.dumps(document)

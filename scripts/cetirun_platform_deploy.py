@@ -516,50 +516,131 @@ NON_CSI_PROVISIONERS = frozenset({
     "k8s.io/minikube-hostpath",
     "rancher.io/local-path",
 })
+PLATFORM_JSON_MAX_BYTES = 512 * 1024
+LABEL_VALUE = re.compile(r"^(?:[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$")
+
+
+def parse_strict_json_object(raw, label):
+    """Parse a JSON object while rejecting duplicate object keys, matching Go strictjson."""
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{label} contains duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=reject_duplicates)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} is invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return parsed
+
+
+def _validate_allowed_home_storage_classes(allowed, label):
+    if not isinstance(allowed, list) or len(allowed) == 0:
+        raise ValueError(f"{label} requires at least one approved HOME StorageClass")
+    seen = set()
+    names = []
+    for name in allowed:
+        if not isinstance(name, str) or not re.fullmatch(DNS_SUBDOMAIN, name):
+            raise ValueError(f"{label} contains an invalid StorageClass name")
+        if name in seen:
+            raise ValueError(f"{label} contains duplicate StorageClass {name}")
+        seen.add(name)
+        names.append(name)
+    return names
 
 
 def platform_storage_class_requirements(document):
-    """Return (required_storage_classes, pins) for Available=true registrations/pools in platform.json.
+    """Return (required_storage_classes, required_pins) for Available=true registrations/pools in platform.json.
 
-    Skips Available=false registrations and pools so an unrelated disabled or broken
-    StorageClass pin never blocks healthy deployment targets.
+    Aligns with Go sandboxplatform/sandbox LookupResult.AllowsHomeStorageClass:
+    - Validates the platform.json v1/v2 inventory envelope (allowing valid empty inventories).
+    - An Available=true default registration omitting allowedHomeStorageClasses can use any
+      approved class in storageClasses, so all approved classes are included.
+    - Available=true default registrations with explicit allowedHomeStorageClasses and
+      Available=true named pools stay scoped to their own listed classes.
+    - Available=false registrations and pools are skipped so disabled targets do not block
+      healthy deployments.
+    - Every required Sandbox StorageClass must carry a complete (UID, Provisioner) pin in
+      storageClasses.
     """
     if not isinstance(document, dict):
-        return [], {}
-    required = set()
-    registrations = document.get("registrations")
-    if isinstance(registrations, dict):
-        for registration in registrations.values():
-            if not isinstance(registration, dict) or registration.get("Available") is not True:
-                continue
-            allowed = registration.get("allowedHomeStorageClasses")
-            if isinstance(allowed, list):
-                for name in allowed:
-                    if isinstance(name, str) and name.strip():
-                        required.add(name.strip())
+        raise ValueError("platform.json must be a JSON object")
+    version = document.get("version")
+    if version not in ("v1", "v2"):
+        raise ValueError("platform.json requires version v1 or v2")
+    for field in ("registrations", "platforms", "runtimeClasses", "storageClasses"):
+        if not isinstance(document.get(field), dict):
+            raise ValueError(f"platform.json requires {field} object")
     pools = document.get("pools")
+    if version == "v1" and pools is not None:
+        raise ValueError("platform.json named pools require platform version v2")
+    if pools is not None and not isinstance(pools, dict):
+        raise ValueError("platform.json pools must be an object")
+
+    raw_pins = document["storageClasses"]
+    for sc_name in raw_pins:
+        if not isinstance(sc_name, str) or not re.fullmatch(DNS_SUBDOMAIN, sc_name):
+            raise ValueError(f"platform.json storageClasses contains invalid StorageClass name {sc_name!r}")
+
+    required = set()
+    unrestricted_default_available = False
+    for kind, registration in document["registrations"].items():
+        if not isinstance(registration, dict):
+            raise ValueError(f"platform.json registration {kind!r} must be an object")
+        has_allowed = "allowedHomeStorageClasses" in registration
+        if version == "v1" and has_allowed:
+            raise ValueError("platform.json default registration allowedHomeStorageClasses requires platform version v2")
+        if registration.get("Available") is not True:
+            continue
+        if not has_allowed:
+            unrestricted_default_available = True
+        else:
+            required.update(_validate_allowed_home_storage_classes(
+                registration["allowedHomeStorageClasses"],
+                f"platform.json registration {kind} allowedHomeStorageClasses",
+            ))
+
     if isinstance(pools, dict):
-        for pool in pools.values():
+        for pool_name, pool in pools.items():
             if not isinstance(pool, dict):
-                continue
+                raise ValueError(f"platform.json pool {pool_name!r} must be an object")
             pool_reg = pool.get("registration")
-            if not isinstance(pool_reg, dict) or pool_reg.get("Available") is not True:
+            if not isinstance(pool_reg, dict):
+                raise ValueError(f"platform.json pool {pool_name!r} requires a registration object")
+            if "allowedHomeStorageClasses" in pool_reg and pool_reg["allowedHomeStorageClasses"] is not None:
+                raise ValueError(f"platform.json pool {pool_name!r} registration must use pool allowedHomeStorageClasses")
+            if pool_reg.get("Available") is not True:
                 continue
-            allowed = pool.get("allowedHomeStorageClasses")
-            if isinstance(allowed, list):
-                for name in allowed:
-                    if isinstance(name, str) and name.strip():
-                        required.add(name.strip())
-    pins = {}
-    raw_pins = document.get("storageClasses")
-    if isinstance(raw_pins, dict):
-        for sc_name, pin in raw_pins.items():
-            if not isinstance(sc_name, str) or not sc_name.strip() or not isinstance(pin, dict):
-                continue
-            uid = str(pin.get("UID") or pin.get("uid") or "").strip()
-            provisioner = str(pin.get("Provisioner") or pin.get("provisioner") or "").strip()
-            pins[sc_name.strip()] = (uid, provisioner)
-    return sorted(required), pins
+            required.update(_validate_allowed_home_storage_classes(
+                pool.get("allowedHomeStorageClasses"),
+                f"platform.json pool {pool_name} allowedHomeStorageClasses",
+            ))
+
+    if unrestricted_default_available:
+        required.update(raw_pins.keys())
+
+    required_pins = {}
+    for sc_name in sorted(required):
+        pin = raw_pins.get(sc_name)
+        if not isinstance(pin, dict):
+            raise ValueError(f"Required Sandbox StorageClass {sc_name} is missing its pin in platform.json storageClasses")
+        unknown = set(pin) - {"UID", "Provisioner"}
+        if unknown:
+            raise ValueError(f"platform.json storageClasses.{sc_name} contains unsupported fields: {', '.join(sorted(unknown))}")
+        uid = pin.get("UID")
+        provisioner = pin.get("Provisioner")
+        if (not isinstance(uid, str) or not uid or uid != uid.strip() or not LABEL_VALUE.fullmatch(uid)
+                or not isinstance(provisioner, str) or not provisioner or provisioner != provisioner.strip()):
+            raise ValueError(
+                f"Required Sandbox StorageClass {sc_name} in platform.json requires non-empty UID and Provisioner pins"
+            )
+        required_pins[sc_name] = (uid, provisioner)
+    return sorted(required), required_pins
 
 
 def validate_cetiadmin(config, operator):
@@ -2654,20 +2735,34 @@ class Deployment:
         if isinstance(portal_default, str) and portal_default.strip():
             required.add(portal_default.strip())
 
-        pins = {}
+        sandbox_pins = {}
         sources = operator.get("sandboxSources") or {}
-        if sources.get("enabled") and sources.get("platformConfigMapName"):
-            cm = self.json_resource("configmap", sources["platformConfigMapName"], c["platform"]["namespace"])
-            raw_platform = ((cm or {}).get("data") or {}).get("platform.json") if isinstance(cm, dict) else None
-            if isinstance(raw_platform, str) and raw_platform.strip():
-                try:
-                    platform_doc = json.loads(raw_platform)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(
-                        f"platform.json in ConfigMap {c['platform']['namespace']}/{sources['platformConfigMapName']} is invalid JSON"
-                    ) from exc
-                platform_required, pins = platform_storage_class_requirements(platform_doc)
-                required.update(platform_required)
+        if sources.get("enabled"):
+            cm_ns = c["platform"]["namespace"]
+            cm_name = str(sources.get("platformConfigMapName") or "").strip()
+            if not cm_name:
+                raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
+            cm = self.json_resource("configmap", cm_name, cm_ns)
+            if not isinstance(cm, dict) or cm.get("kind") != "ConfigMap":
+                raise ValueError(f"Required Sandbox platform ConfigMap is missing: {cm_ns}/{cm_name}")
+            cm_meta = cm.get("metadata") or {}
+            if cm_meta.get("deletionTimestamp"):
+                raise ValueError(f"Required Sandbox platform ConfigMap is terminating: {cm_ns}/{cm_name}")
+            if not str(cm_meta.get("uid") or "").strip():
+                raise ValueError(f"Required Sandbox platform ConfigMap has no UID: {cm_ns}/{cm_name}")
+            binary_data = cm.get("binaryData") or {}
+            data = cm.get("data")
+            if (isinstance(binary_data, dict) and "platform.json" in binary_data) or not isinstance(data, dict) or "platform.json" not in data:
+                raise ValueError(f"ConfigMap {cm_ns}/{cm_name} must supply platform.json as text data")
+            raw_platform = data["platform.json"]
+            if (not isinstance(raw_platform, str) or not raw_platform.strip()
+                    or len(raw_platform.encode("utf-8")) > PLATFORM_JSON_MAX_BYTES):
+                raise ValueError(
+                    f"platform.json in ConfigMap {cm_ns}/{cm_name} must be nonempty UTF-8 JSON of at most 512 KiB"
+                )
+            platform_doc = parse_strict_json_object(raw_platform, f"platform.json in ConfigMap {cm_ns}/{cm_name}")
+            platform_required, sandbox_pins = platform_storage_class_requirements(platform_doc)
+            required.update(platform_required)
 
         provisioners = set()
         for sc_name in sorted(required):
@@ -2681,13 +2776,13 @@ class Deployment:
             if not provisioner:
                 raise ValueError(f"Required StorageClass {sc_name} has no provisioner")
             sc_uid = str(metadata.get("uid") or "").strip()
-            if sc_name in pins:
-                pinned_uid, pinned_prov = pins[sc_name]
-                if pinned_uid and sc_uid != pinned_uid:
+            if sc_name in sandbox_pins:
+                pinned_uid, pinned_prov = sandbox_pins[sc_name]
+                if sc_uid != pinned_uid:
                     raise ValueError(
                         f"StorageClass {sc_name} UID {sc_uid or '<empty>'} does not match platform.json pin {pinned_uid}"
                     )
-                if pinned_prov and provisioner != pinned_prov:
+                if provisioner != pinned_prov:
                     raise ValueError(
                         f"StorageClass {sc_name} provisioner {provisioner} does not match platform.json pin {pinned_prov}"
                     )

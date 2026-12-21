@@ -495,6 +495,8 @@ class StorageClassPreflightTests(DeploymentFixture, unittest.TestCase):
                 "kata": {"Available": True, "allowedHomeStorageClasses": ["kata-home-sc"]},
                 "disabled-type": {"Available": False, "allowedHomeStorageClasses": ["missing-disabled-reg-sc"]},
             },
+            "platforms": {},
+            "runtimeClasses": {},
             "pools": {
                 "flex-site-a": {
                     "type": "container",
@@ -546,6 +548,160 @@ class StorageClassPreflightTests(DeploymentFixture, unittest.TestCase):
         deployment.live[("storageclass", "", "flex-nfs-site-a")]["provisioner"] = "disk.csi.azure.com"
         with self.assertRaisesRegex(ValueError, "provisioner disk.csi.azure.com does not match platform.json pin nfs.csi.k8s.io"):
             deployment.preflight()
+
+    def _sandbox_enabled_deployment(self, name):
+        config = copy.deepcopy(self.config)
+        operator = config["platform"]["values"]["cetirun-operator"]
+        operator["sandboxAdmission"]["podsEnabled"] = True
+        operator["sandboxSources"] = {
+            "enabled": True,
+            "nativeExecution": True,
+            "bootstrapOwnedPrerequisites": True,
+            "platformConfigMapName": "sandbox-platform",
+        }
+        return self.deployment(config, name=name), config["platform"]["namespace"]
+
+    def _set_platform_cm(self, deployment, namespace, *, data=None, binary_data=None, terminating=False):
+        meta = {"name": "sandbox-platform", "namespace": namespace, "uid": "uid-sandbox-platform"}
+        if terminating:
+            meta["deletionTimestamp"] = "2026-12-21T00:00:00Z"
+        cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta}
+        if data is not None:
+            cm["data"] = data
+        if binary_data is not None:
+            cm["binaryData"] = binary_data
+        deployment.objects[("configmap", namespace, "sandbox-platform")] = dict(meta)
+        deployment.live[("configmap", namespace, "sandbox-platform")] = cm
+
+    def test_unrestricted_available_default_registration_requires_all_approved_storage_classes(self):
+        deployment, pns = self._sandbox_enabled_deployment("sc-unrestricted-default")
+        # An Available=true default registration omitting allowedHomeStorageClasses can use any
+        # approved StorageClass in storageClasses (LookupResult.AllowsHomeStorageClass).
+        # Even when no other deployment input names "kata-only-pinned-sc", deleting or recreating
+        # it must fail preflight.
+        unrestricted_doc = {
+            "version": "v1",
+            "registrations": {"kata": {"Available": True}},
+            "platforms": {},
+            "runtimeClasses": {},
+            "storageClasses": {
+                "kata-only-pinned-sc": {"UID": "uid-kata-only", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(unrestricted_doc)})
+
+        # Deleted approved StorageClass fails closed.
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: kata-only-pinned-sc"):
+            deployment.preflight()
+
+        # Recreated approved StorageClass with new UID fails closed.
+        self._seed_sc(deployment, "kata-only-pinned-sc", uid="uid-recreated", provisioner="disk.csi.azure.com")
+        with self.assertRaisesRegex(ValueError, "UID uid-recreated does not match platform.json pin uid-kata-only"):
+            deployment.preflight()
+
+        # Matching live StorageClass passes (and unrelated deployment refs need no platform.json pins).
+        self._seed_sc(deployment, "kata-only-pinned-sc", uid="uid-kata-only", provisioner="disk.csi.azure.com")
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+        # Contrast: an Available=true default registration with an EXPLICIT allowedHomeStorageClasses
+        # stays scoped strictly to its own listed class and ignores an unrelated missing class.
+        scoped_doc = {
+            "version": "v2",
+            "registrations": {"kata": {"Available": True, "allowedHomeStorageClasses": ["kata-only-pinned-sc"]}},
+            "platforms": {},
+            "runtimeClasses": {},
+            "pools": {
+                "disabled-pool": {
+                    "type": "container",
+                    "registration": {"Available": False},
+                    "allowedHomeStorageClasses": ["unrelated-missing-sc"],
+                },
+            },
+            "storageClasses": {
+                "kata-only-pinned-sc": {"UID": "uid-kata-only", "Provisioner": "disk.csi.azure.com"},
+                "unrelated-missing-sc": {"UID": "uid-unrelated", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(scoped_doc)})
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+    def test_enabled_sandbox_sources_require_readable_platform_json_and_complete_sandbox_pins(self):
+        deployment, pns = self._sandbox_enabled_deployment("sc-strict-platform-cm")
+
+        # 1. Valid empty inventories (v1 and v2) pass without requiring platform.json pins for
+        #    unrelated deployment StorageClass references (example-home, example-database, example-skills).
+        for empty_doc in (
+            {"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}},
+            {"version": "v2", "registrations": {}, "platforms": {}, "pools": {}, "runtimeClasses": {}, "storageClasses": {}},
+        ):
+            with self.subTest(empty_version=empty_doc["version"]):
+                self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(empty_doc)})
+                deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # 2. Terminating ConfigMap, missing/blank/binary/malformed/incomplete platform.json all fail closed.
+        empty_v1 = json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}})
+        self._set_platform_cm(deployment, pns, data={"platform.json": empty_v1}, terminating=True)
+        with self.assertRaisesRegex(ValueError, "Required Sandbox platform ConfigMap is terminating"):
+            deployment.preflight()
+
+        bad_cm_cases = (
+            ("missing-key", {"other.json": "{}"}, None, "must supply platform.json as text data"),
+            ("blank-text", {"platform.json": "   \n"}, None, "must be nonempty UTF-8 JSON"),
+            ("binary-data", {"platform.json": empty_v1}, {"platform.json": "e30="}, "must supply platform.json as text data"),
+            ("invalid-json", {"platform.json": "{not-json"}, None, "is invalid JSON"),
+            ("duplicate-key", {"platform.json": '{"version":"v1","version":"v1","registrations":{},"platforms":{},"runtimeClasses":{},"storageClasses":{}}'}, None, "duplicate JSON key"),
+            ("missing-storageClasses-map", {"platform.json": json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}})}, None, "requires storageClasses object"),
+            ("v1-with-pools", {"platform.json": json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "pools": {}, "runtimeClasses": {}, "storageClasses": {}})}, None, "named pools require platform version v2"),
+            ("empty-explicit-allowlist", {"platform.json": json.dumps({"version": "v2", "registrations": {"kata": {"Available": True, "allowedHomeStorageClasses": []}}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}})}, None, "requires at least one approved HOME StorageClass"),
+        )
+        for label, cm_data, cm_bin, pattern in bad_cm_cases:
+            with self.subTest(bad_cm=label):
+                self._set_platform_cm(deployment, pns, data=cm_data, binary_data=cm_bin)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # 3. Explicitly listed HOME StorageClass with a healthy live StorageClass + CSIDriver still
+        #    fails closed when missing from storageClasses or missing UID or Provisioner pin.
+        self._seed_sc(deployment, "healthy-pool-sc", uid="uid-healthy-pool", provisioner="disk.csi.azure.com")
+        base_pool_doc = {
+            "version": "v2",
+            "registrations": {},
+            "platforms": {},
+            "runtimeClasses": {},
+            "pools": {
+                "pool-a": {
+                    "type": "container",
+                    "registration": {"Available": True},
+                    "allowedHomeStorageClasses": ["healthy-pool-sc"],
+                },
+            },
+            "storageClasses": {},
+        }
+        for pin_label, storage_classes, pattern in (
+            ("missing-pin-entry", {}, "missing its pin in platform.json storageClasses"),
+            ("missing-uid", {"healthy-pool-sc": {"Provisioner": "disk.csi.azure.com"}}, "requires non-empty UID and Provisioner pins"),
+            ("missing-provisioner", {"healthy-pool-sc": {"UID": "uid-healthy-pool"}}, "requires non-empty UID and Provisioner pins"),
+            ("blank-uid", {"healthy-pool-sc": {"UID": " ", "Provisioner": "disk.csi.azure.com"}}, "requires non-empty UID and Provisioner pins"),
+            ("unknown-pin-field", {"healthy-pool-sc": {"UID": "uid-healthy-pool", "Provisioner": "disk.csi.azure.com", "extra": "x"}}, "unsupported fields"),
+        ):
+            with self.subTest(bad_pin=pin_label):
+                doc = copy.deepcopy(base_pool_doc)
+                doc["storageClasses"] = storage_classes
+                self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(doc)})
+                with self.assertRaisesRegex(ValueError, pattern):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # Complete pin + healthy live StorageClass passes.
+        good_doc = copy.deepcopy(base_pool_doc)
+        good_doc["storageClasses"] = {"healthy-pool-sc": {"UID": "uid-healthy-pool", "Provisioner": "disk.csi.azure.com"}}
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(good_doc)})
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
 
 
 if __name__ == "__main__":
