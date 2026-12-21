@@ -43,8 +43,8 @@ python3 -B scripts/flex-cilium.py status "${target[@]}" --measurements-file "$WO
 
 ## Monitor the sites
 
-ADX-Mon reads `status.hostIP` for `https://$(HOSTIP):10250`. Flex host names can fail to resolve behind NAT.
 Check `CetiRunLogs.Platform` for Unbounded-Net, Cilium and CSI logs.
+To [count Agents by Sandbox type and pool](../observability/#attribution), run the `SandboxInventoryHistory()` example in `CetiRunLogs`.
 Run this query in `CetiRunMetrics` with your cluster name.
 
 ```kusto
@@ -56,8 +56,11 @@ union withsource=Signal CiliumUnreachableNodes, CiliumUnreachableHealthEndpoints
 ```
 
 Check each host. A healthy node can have an unreachable Cilium endpoint.
+ADX-Mon uses `https://$(HOSTIP):10250` because Flex host names can fail to resolve behind NAT.
+
 NFS reports free space for the **whole export**. Do not add values across claims.
-`Sandbox.spec.storage.home.size` does not enforce a quota.
+After a restart, old plugin captures can occupy space in HOME for an hour or more.
+In tests with OpenClaw 2026.9.6, removal took 50 to 60 seconds, longer than the 30-second shutdown grace period.
 
 ### Enable alerts
 
@@ -84,8 +87,9 @@ Confirm actual membership in `GatewayPool.status`.
 | Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
 | Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
 | Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
-| HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. |
-| Missing metrics | Check TCP 9090 to the ingestor. Check `/metrics`, `/metrics/cadvisor` and `/metrics/resource` on the local kubelet. |
+| HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. Check [disk capacity and concurrent starts](../aks-flex/#configure-home-on-nfs). |
+| Missing metrics | Check TCP 9090 to the ingestor. Check TCP 10250 to the local kubelet at `status.hostIP` for `/metrics`, `/metrics/cadvisor` and `/metrics/resource`. |
+| The Portal rejects a Team with `invalid_team_binding` | If any allowed Sandbox shows **No Team skills**, clear `spec.skills` and remove `spec.skillStorage` from the Team. For Team skills, use a separate Team with only compatible Sandboxes, such as AKS Kata Sandboxes. |
 | `proxy_attribution_required` | Check `externalTrafficPolicy: Local` and the registered proxy ranges. |
 | Standard creation without Kata | Check `cetirun-portal.features.standardRuntimeEnabled`. Disabling CetiAdmin alone leaves standard creation available. |
 
@@ -241,6 +245,7 @@ give the full port list.
 | Between nodes within each site, including internal gateway addresses | UDP 51820–51899 in both directions |
 | Flex gateways to the public addresses of `extgw1` | UDP 51820–51899 |
 | Inside the tunnels | UDP 9997 for health checks, TCP 4240 and 10250, and ICMP |
+| Each ADX-Mon collector Pod to the kubelet at its own node's IPv4 address (`status.hostIP`) | Allow TCP 10250 on the host firewall |
 | Pods to CoreDNS, AI Gateway and ADX-Mon ingestor | TCP and UDP 53, TCP 4000 and TCP 9090 respectively |
 | Istio ingress to the registered Agent ports | TCP 18789, 7681, 8642 and 9120. Add 6080 for the desktop. |
 | AKS CSI controller through the gateways, and workers directly to NFS | TCP 2049 |
@@ -299,6 +304,7 @@ Keep the server outside `nonMasqueradeCIDRs`. Use the default IPv4 interface and
 
 Use `subDir: "${pv.metadata.name}"` and `nfsvers=4.1,hard,timeo=600,retrans=2`.
 Test volume creation and deletion through each standby member. Replies can take a different path.
+If a new connection times out, NFS retries can restore the controller mount.
 The [routing notes]({{< repo "examples/native-sandbox/aks-flex/README.md" >}}#customer-prerequisites-and-firewall-matrix)
 link to `Azure/unbounded#1308`.
 

@@ -36,6 +36,7 @@ cp app/cetirun-platform/ci/deployment-example.yaml "$DEPLOY_CONFIG"
 sub=(--subscription "$AZURE_SUBSCRIPTION_ID")
 rg=("${sub[@]}" -g "$RESOURCE_GROUP")
 aks=("${rg[@]}" -n "$AKS")
+ISTIO_REVISION=asm-1-31
 az aks get-versions "${sub[@]}" -l "$LOCATION" -o table
 az aks mesh get-revisions "${sub[@]}" -l "$LOCATION" -o table
 ```
@@ -44,8 +45,10 @@ az aks mesh get-revisions "${sub[@]}" -l "$LOCATION" -o table
 | --- | --- |
 | AKS | Select a regional 1.37 patch with a matching `bootstrap-artifacts-k8s-v<patch>.tar.gz` in [Unbounded v0.30.0](https://github.com/Azure/unbounded/releases/tag/v0.30.0). Use the same `kubectl-unbounded` version. |
 | Capacity | Two untainted `Standard_D8s_v6` system nodes and two `Standard_D4ds_v6` public nodes for `extgw1`. Allow for growth and public IPs. |
-| Subscription | [Register the features](../aks-flex-operations/#register-the-features). Check the [ADX SKU](../infrastructure/#azure-data-explorer) and the Istio revision. |
-| Remote site | Separate workers and dedicated Flex gateways. Use at least two gateways per site for high availability. The NFS server stays outside Kubernetes. |
+| Istio | `flex-cilium.py status` requires `asm-1-31`. If the region does not list `$ISTIO_REVISION` for the selected AKS version, select another region. |
+| Subscription | [Register the features](../aks-flex-operations/#register-the-features). Check the [ADX SKU](../infrastructure/#azure-data-explorer). |
+| Remote site | Use separate workers and dedicated Flex gateways. Keep the NFS server outside Kubernetes. |
+| High availability | Use at least two gateways per site. With two gateways on each side, new connections from the AKS CSI controller to NFS can time out. Test the [NFS routes](../aks-flex-operations/#nfs-routes). |
 | Routing | Reserve disjoint node, Pod, Service and management ranges. Allow the [network paths](../aks-flex-operations/#network-paths) and replies. |
 
 ## 2. Create AKS and Azure Data Explorer
@@ -144,7 +147,7 @@ helm upgrade --install cilium cilium --repo https://helm.cilium.io/ -n kube-syst
 kubectl wait --for=condition=Ready nodes --all --timeout=5m
 kubectl -n unbounded-system rollout status ds/unbounded-net-node
 az aks update "${aks[@]}" --enable-gateway-api --yes
-az aks mesh enable "${aks[@]}" --revision asm-1-31 --proxy-redirection-mechanism InitContainers
+az aks mesh enable "${aks[@]}" --revision "$ISTIO_REVISION" --proxy-redirection-mechanism InitContainers
 test "$(az aks show "${aks[@]}" --query serviceMeshProfile.istio.components.proxyRedirectionMechanism -o tsv)" = InitContainers
 az aks mesh enable-ingress-gateway "${aks[@]}" --ingress-gateway-type external
 kubectl -n aks-istio-ingress wait --for=create svc/aks-istio-ingressgateway-external --timeout=5m
@@ -189,6 +192,15 @@ kubectl get gatewaypools -o wide
 > **Warning:** With `no_root_squash`, each permitted host has root access.
 > Allow only this pool's worker IPs and dedicated Flex gateway LAN IPs, including standby members.
 
+Reserve **about 4 GB per running OpenClaw Agent** on the export in addition to user data.
+OpenClaw 2026.9.6 keeps about 3.5 GB in `~/.openclaw/tmp/plugin-captures` while the gateway runs.
+`Sandbox.spec.storage.home.size` does not enforce a quota on NFS.
+
+In one AKS Flex test with this version, each start wrote about 4 GB and created about 40,000 files.
+On a dedicated data disk, the Agent took about 6 minutes to become ready.
+On the OS disk with host caching, the gateway exceeded the 10-minute startup probe limit.
+Start Agents that share an export in batches. Wait for each batch to report `Ready` before you start the next one.
+
 1. Mount a dedicated data disk at `/srv/nfs`. For `sync` exports on Azure VMs, use `--caching None`.
 2. Create one [export]({{< repo "examples/native-sandbox/aks-flex/nfs-exports.example" >}}) per pool with `sync`, `secure` and `no_root_squash`.
    On Linux, create `/etc/exports.d` if necessary. Save the rules in a `.exports` file and run `exportfs -ra`.
@@ -218,7 +230,7 @@ Complete these steps before the first deployment. Keep credentials outside the e
 | 4 | [The admission certificate](../policy-teams/#the-admission-certificate) | The TLS Secret, CA bundle and admission administrators from `kubectl auth whoami` |
 | 5 | [Select the release artifacts](../../getting-started/platform/#publish-the-images-and-charts) | Matching registry, version, commit and approved image digests |
 | 6 | [Create the AI Gateway Secrets](../../getting-started/platform/#5-create-the-ai-gateway-secrets) | Provider credentials, AI Gateway keys and Valkey password |
-| 7 | [Write the environment file](../../getting-started/platform/#6-write-the-environment-file) | Replace every example value in `$WORK/environment.yaml`. Use the actual Istio revision and resource names. |
+| 7 | [Write the environment file](../../getting-started/platform/#6-write-the-environment-file) | Replace every example value in `$WORK/environment.yaml`. Set `istio.revision` to the value of `$ISTIO_REVISION`. Use the actual resource names. |
 
 Set `observability.adx.endpoint` and `observability.ingestorClientId` from `adx` and `ingestor` in step 2.
 Read the [target values](../infrastructure/#connect-to-the-cluster) from `$KUBECONFIG`. Set `target.kubeconfig` to its absolute path.
@@ -233,15 +245,19 @@ Without Kata, merge these settings under `platform.values` **before the first de
 | `cetirun-portal.features.standardRuntimeEnabled` | `false`. New Agents require a Team with a Sandbox. |
 | `cetirun-portal.admins.objectIDs` | Verified Entra object IDs of the Portal administrators |
 
+If the cluster also has Kata nodes, you can keep [CetiAdmin](../cetiadmin/#access) enabled.
+For Flex Agents, CetiAdmin reports network and storage problems to the pool or storage administrator.
+Admission blocks PVC expansion by CetiAdmin for Agents in named pools and for claims that use `nfs.csi.k8s.io`.
+
 Omit the optional `sharedSkills` block without shared Blob NFS. It supplies standard Agents.
-Each Flex pool uses `skillsStorage: false`, even with Kata elsewhere.
-Keep `Team.spec.skills` empty. Omit `Team.spec.skillStorage` and `Agent.spec.skillOverrides.add`.
+Each Flex pool uses `skillsStorage: false`. If a Team allows a Flex Sandbox, leave `Team.spec.skills` empty and omit `Team.spec.skillStorage`.
+For its Agents, omit `Agent.spec.skillOverrides.add`.
 
 Merge the [log settings]({{< repo "examples/native-sandbox/aks-flex/observability-values-overlay.yaml" >}}) under `platform.values.cetirun-observability`.
 Keep the default namespaces and add `unbounded-system` to `logs.platformNamespaces`.
 Use `logs.platformPods` for Cilium and NFS CSI in `kube-system`. Keep `metrics.keep` and the Cilium scrape annotations.
 
-Run the offline plan. Verify the target, three releases and disabled CetiAdmin before deployment.
+Run the offline plan. Check the target and the three releases. Without Kata, check that you disabled CetiAdmin.
 
 ```bash
 make deploy-plan DEPLOY_CONFIG="$DEPLOY_CONFIG"
