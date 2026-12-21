@@ -122,11 +122,7 @@ func assertContainerWorkload(t *testing.T, f *nativeSandboxFixture, mode corev1.
 			t.Fatal("container Agent lost its requests and per-container limits")
 		}
 		for _, container := range append(spec.Containers[1:], spec.InitContainers...) {
-			want := helperResources
-			if container.Name == "doctor" {
-				want = agentResources
-			}
-			if !equality.Semantic.DeepEqual(container.Resources, want) {
+			if !equality.Semantic.DeepEqual(container.Resources, helperResources) {
 				t.Fatalf("helper %s lost its independent resource limits", container.Name)
 			}
 		}

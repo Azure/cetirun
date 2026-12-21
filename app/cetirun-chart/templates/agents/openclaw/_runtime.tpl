@@ -124,9 +124,9 @@ OpenClaw init containers
     seccompProfile:
       type: RuntimeDefault
     {{- end }}
-  {{- if .Values.sandboxWorkload }}
+  {{- with .Values.sandboxWorkload }}
   resources:
-    {{- toYaml .Values.resources | nindent 4 }}
+    {{- toYaml .helperResources | nindent 4 }}
   {{- end }}
   {{- if .Values.sandboxWorkload }}
   command: ["/usr/bin/tini", "-g", "--", "/bin/sh", "/etc/cetirun/openclaw-doctor.sh"]

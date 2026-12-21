@@ -170,7 +170,7 @@ func Build(input Input) (*Bundle, error) {
 		spec.InitContainers = append(spec.InitContainers, corev1.Container{Resources: b.helperResources()})
 	}
 	if input.Helpers.Doctor {
-		spec.InitContainers = append(spec.InitContainers, corev1.Container{Resources: b.agentResources()})
+		spec.InitContainers = append(spec.InitContainers, corev1.Container{Resources: b.helperResources()})
 	}
 	if input.GatewayKey != nil && input.AgentType != "custom" {
 		spec.InitContainers = append(spec.InitContainers,

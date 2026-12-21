@@ -216,16 +216,12 @@ class NativeGatewayChartTests(unittest.TestCase):
             "init-home-data": ["/bin/sh", "/etc/cetirun/init-home.sh"],
             "doctor": ["/bin/sh", "/etc/cetirun/openclaw-doctor.sh"],
         }
-        expected_resources = {
-            "init-home-data": values["sandboxWorkload"]["helperResources"],
-            "doctor": values["resources"],
-        }
         self.assertEqual({container["name"] for container in pod["initContainers"]}, set(expected))
         for container in pod["initContainers"]:
             with self.subTest(container=container["name"]):
                 self.assertEqual(container["command"], ["/usr/bin/tini", "-g", "--", *expected[container["name"]]])
                 self.assertFalse(container.get("args"))
-                self.assertEqual(container["resources"], expected_resources[container["name"]])
+                self.assertEqual(container["resources"], values["sandboxWorkload"]["helperResources"])
                 self.assertEqual(container["securityContext"], values["sandboxWorkload"]["securityContext"])
                 self.assertIn(
                     {"name": "config", "mountPath": "/etc/cetirun", "readOnly": True},

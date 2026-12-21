@@ -92,18 +92,12 @@ func TestReconciledSandboxHelperResources(t *testing.T) {
 					t.Errorf("reconciled OpenClaw must retain the chart-default %s init container despite disabled legacy helper selection", name)
 				}
 			}
-			agent := input.Resolution.Sandbox.Resources.Agent
-			wantAgent := corev1.ResourceRequirements{Requests: agent.Requests, Limits: agent.Limits}
 			helpers := input.Resolution.Sandbox.Resources.Helpers
-			wantHelper := corev1.ResourceRequirements{Requests: helpers.Requests, Limits: helpers.Limits}
+			want := corev1.ResourceRequirements{Requests: helpers.Requests, Limits: helpers.Limits}
 			for _, containers := range [][]corev1.Container{template.Spec.InitContainers, template.Spec.Containers[1:]} {
 				for _, container := range containers {
-					want := wantHelper
-					if container.Name == "doctor" {
-						want = wantAgent
-					}
 					if !equality.Semantic.DeepEqual(container.Resources, want) {
-						t.Errorf("%s resources = %v, want %v", container.Name, container.Resources, want)
+						t.Errorf("%s resources = %v, want Sandbox helper resources %v", container.Name, container.Resources, want)
 					}
 				}
 			}
