@@ -12310,6 +12310,45 @@ class UnboundedNfsStorageAndGatewayIsolationTests(unittest.TestCase):
             )
         self.assertEqual(snap_fb["csi"]["expectedHomeStorageClassesByPool"], {"flex-site-a": ["legacy-home-nfs-a"]})
 
+    def test_single_ready_external_gateway_reports_ha_required_without_false_missing_routed_cidrs(self):
+        # 1. With 1 ready public-IP AKS External GatewayPool node (EXTGW_COUNT=1 or 1 of 2 HA nodes
+        #    temporarily down) and valid routedCidrs/localCidrs, nfs-csi-assets must fail closed on
+        #    HA (< 2) without emitting false missing-controller-external-peer or
+        #    storageclass-external-nfs-server-missing-routed-and-local-cidrs errors.
+        snap_single = healthy_snapshot()
+        snap_single["unbounded"]["gatewayPools"][0]["readyPublicIPNodeCount"] = 1
+        snap_single["unbounded"]["gatewayPools"][0]["readyNodeCount"] = 1
+        res_single = flex.evaluate_probe_environment(valid_target(), snap_single)
+        self.assertEqual(res_single["status"], "failed")
+        chk_unb = next(c for c in res_single["checks"] if c["check"] == "unbounded-underlay")
+        self.assertIn("requires-at-least-2-ready-public-ip-nodes", chk_unb["reason"])
+        chk_csi = next(c for c in res_single["checks"] if c["check"] == "unbounded-nfs-storage")
+        self.assertEqual(chk_csi["status"], "failed")
+        self.assertIn("controller-external-gateway-ha-required:extgw1:1<2", chk_csi["reason"])
+        self.assertNotIn("internal-gateway-missing-controller-external-peer", chk_csi["reason"])
+        self.assertNotIn("storageclass-external-nfs-server-missing-routed-and-local-cidrs", chk_csi["reason"])
+
+        # 2. Even with 1 ready external gateway, real missing routedCidrs/localCidrs or unadvertised
+        #    routes on extgw1 are still caught alongside controller-external-gateway-ha-required.
+        snap_single_bad_ip = copy.deepcopy(snap_single)
+        snap_single_bad_ip["csi"]["nfsStorageClasses"][0]["parameters"]["server"] = "10.82.1.99"
+        res_bad_ip = flex.evaluate_probe_environment(valid_target(), snap_single_bad_ip)
+        chk_csi_bad_ip = next(c for c in res_bad_ip["checks"] if c["check"] == "unbounded-nfs-storage")
+        self.assertIn("controller-external-gateway-ha-required:extgw1:1<2", chk_csi_bad_ip["reason"])
+        self.assertIn(
+            "storageclass-external-nfs-server-missing-routed-and-local-cidrs:flex-nfs-site-a:10.82.1.99",
+            chk_csi_bad_ip["reason"],
+        )
+
+        # 3. With 0 ready public-IP external gateways, missing controller external peer still fires.
+        snap_zero = healthy_snapshot()
+        snap_zero["unbounded"]["gatewayPools"][0]["readyPublicIPNodeCount"] = 0
+        snap_zero["unbounded"]["gatewayPools"][0]["readyNodeCount"] = 0
+        res_zero = flex.evaluate_probe_environment(valid_target(), snap_zero)
+        chk_csi_zero = next(c for c in res_zero["checks"] if c["check"] == "unbounded-nfs-storage")
+        self.assertEqual(chk_csi_zero["status"], "failed")
+        self.assertIn("internal-gateway-missing-controller-external-peer:flex-gw-site-a", chk_csi_zero["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
