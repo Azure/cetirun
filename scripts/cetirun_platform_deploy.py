@@ -511,6 +511,7 @@ def cetiadmin_deployment_defaults(config, operator):
     return fields
 
 
+NFS_CSI_PROVISIONER = "nfs.csi.k8s.io"
 NON_CSI_PROVISIONERS = frozenset({
     "k8s.io/minikube-hostpath",
     "rancher.io/local-path",
@@ -2693,7 +2694,7 @@ class Deployment:
             provisioners.add(provisioner)
 
         for provisioner in sorted(provisioners):
-            if provisioner.startswith("kubernetes.io/") or provisioner in NON_CSI_PROVISIONERS:
+            if provisioner.partition("/")[0] == "kubernetes.io" or provisioner in NON_CSI_PROVISIONERS:
                 continue
             driver_doc = self.json_resource("csidriver", provisioner)
             if not isinstance(driver_doc, dict) or driver_doc.get("kind") != "CSIDriver":
@@ -2701,7 +2702,7 @@ class Deployment:
             if (driver_doc.get("metadata") or {}).get("deletionTimestamp"):
                 raise ValueError(f"Required CSIDriver is terminating: {provisioner}")
 
-        if "nfs.csi.k8s.io" in provisioners:
+        if any(p == NFS_CSI_PROVISIONER for p in provisioners):
             ctrl = self.json_resource("deployment", "csi-nfs-controller", "kube-system")
             ctrl_meta = (ctrl or {}).get("metadata") or {}
             ctrl_ready = int(((ctrl or {}).get("status") or {}).get("readyReplicas") or 0)
