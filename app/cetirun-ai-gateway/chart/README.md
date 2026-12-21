@@ -552,12 +552,16 @@ it removes the effort from a deployment whose model does not reason. So a
 deployment that lists levels in `reasoning_effort_levels` gets one of them,
 also for a model that the price table says does not reason.
 
-LiteLLM sends a Chat Completions request with function tools to a model of the
-GPT-5.4 series or later through its Responses API when the request asks for an
-effort that makes the model reason. An OpenAI-compatible endpoint of your own
-might not serve the Responses API. So when a level in place of `none` makes
-LiteLLM change the API of such a request, and LiteLLM sends the request with
-`none` or without an effort through Chat Completions, the guard removes `none`.
+For GPT-5.4 and later on OpenAI and Azure OpenAI, LiteLLM routes Chat
+Completions requests with function tools through the Responses API when the
+requested effort enables reasoning. Without an explicit effort, LiteLLM
+1.114.2 keeps GPT-5.4 and GPT-5.5 on Chat Completions. For GPT-5.6 and later,
+it uses Responses if the model's default effort is not `none`.
+
+An OpenAI-compatible endpoint of your own might only serve Chat Completions.
+If replacing `none` with a supported effort would switch a request to the
+Responses API, the guard removes `none` when omitting the effort keeps the
+request on Chat Completions.
 The model then reasons at its default effort. To get the level instead, list
 `/v1/responses` in the deployment's `model_info.supported_endpoints`. The guard
 judges the API with the effort that LiteLLM resolves before it decides. For
@@ -881,12 +885,10 @@ For newer reasoning models, Azure refuses function tools on
 > Function tools with reasoning_effort are not supported for this model in
 > /v1/chat/completions.
 
-For a deployment with the name of such a model, LiteLLM knows this and sends
-chat requests with tools to `/responses` instead. For other names, refer to the
-text below. The requests of an agent almost always carry tools. As a result, in
-practice every agent turn goes through the Responses API, and `api_version`
-decides if that endpoint exists. A measurement directly against one deployment
-gave these results:
+LiteLLM uses the deployment name, tools and reasoning effort to decide whether
+to send a chat request to `/responses`. The `api_version` determines whether
+that endpoint exists. A measurement directly against one deployment gave
+these results:
 
 | `api_version` | Chat | Chat with tools | Responses | Responses with tools |
 | --- | --- | --- | --- | --- |
@@ -977,7 +979,7 @@ and ran against mock deployments in place of separate Azure OpenAI resources.
 The clients were an OpenClaw-like client and OpenClaw itself. Where noted, the
 tests also ran against Azure OpenAI. The figures in tables were measured on
 LiteLLM 1.101.0, and the text gives the changes in 1.105.1 where they apply.
-The image now runs 1.110.1. Measurements that name an earlier release were not
+The image now runs 1.114.2. Measurements that name an earlier release were not
 repeated for this upgrade, unless the text says so.
 
 ### Choosing a deployment
@@ -3674,16 +3676,20 @@ the spend log only after it registers the request log callback.
 
 The entrypoint sets LiteLLM's `disable_spend_logs` in the proxy process, not in
 `general_settings`. As a result, the setting is not saved with a settings
-block, and it does not stay after a rollback. But a `disable_spend_logs` that
-is written in `general_settings` still wins. An image built before the request
-log continues to write the table.
+block, and it does not stay after a rollback. From 1.114, LiteLLM sets
+`disable_spend_logs` again from `general_settings` each time it applies them:
+when it loads its configuration, and when it applies settings that are saved
+in the database. If `general_settings` has no `disable_spend_logs`, LiteLLM
+turns the spend log back on, so the entrypoint turns it off again each time.
+But a `disable_spend_logs` that is written in `general_settings` still wins.
+An image built before the request log continues to write the table.
 
 In a measurement with the spend log off, 16 calls added no row. But the spend
 of the key, the Team, and the user each increased by exactly the cost of the
 calls. Budgets continued to work, and the daily totals counted all 16 calls.
 The console's usage pages read those totals and continue to work. Its request
-log pages, which read `LiteLLM_SpendLogs`, stay empty. LiteLLM reads the
-setting when the proxy starts.
+log pages, which read `LiteLLM_SpendLogs`, stay empty. The entrypoint reads
+`spendLogs.enabled` when the proxy starts.
 
 ### Content in Azure Data Explorer
 
@@ -3871,10 +3877,10 @@ is applicable only to a single replica.
 
 The AI Gateway runs `cetirun-ai-gateway`. This image is built from
 `app/cetirun-ai-gateway` and published with the other CetiRun images. It is
-open-source LiteLLM, 1.110.1, installed as pinned packages on the Azure Linux
+open-source LiteLLM, 1.114.2, installed as pinned packages on the Azure Linux
 Python base from MCR. It runs as the non-root user 65532.
 
-LiteLLM 1.110.1 includes Entra ID authentication for Azure AI decision models
+LiteLLM supports Entra ID authentication for Azure AI decision models
 on `/v1/decisions` and `/v1/systemone`. With
 `enable_azure_ad_token_refresh: true`, these models can use the Gateway's
 Azure identity without an upstream API key. Model access groups and the
@@ -3887,9 +3893,9 @@ Decisions-only guard still apply.
   forwarding server are omitted. The two Python 3.12 backports keep their
   existing CetiRun pins.
 
-  LiteLLM 1.110.1 permits filelock 4.x; the lockfile selects 4.2.4, which includes
-  the security fixes released in 4.2.1. The build fails if the enterprise
-  package is present or if `pip check` finds an unmet dependency.
+  The lockfile pins filelock 4.3.2, which includes the security fixes released
+  in 4.2.1. The build fails if the enterprise package is present or if
+  `pip check` finds an unmet dependency.
 
   Each pin lists the sha256 hashes of the files that PyPI has for that version.
   The build installs with `--require-hashes`, so it fails if an index serves a
@@ -3905,7 +3911,7 @@ Decisions-only guard still apply.
   also registered.
 
 To move to a new LiteLLM release, export its frozen `uv.lock` with the uv version
-used by its Dockerfile. For 1.110.1 this is uv 0.11.7, with the `proxy`,
+used by its Dockerfile. For 1.114.2 this is uv 0.11.7, with the `proxy`,
 `proxy-runtime`, `extra_proxy`, `semantic-router`, `saml` and `bedrock-realtime`
 extras and no default groups. Select Linux/Python 3.12 entries, pin the LiteLLM
 and proxy-extras workspace packages to their release versions, and keep the

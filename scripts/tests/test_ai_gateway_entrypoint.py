@@ -124,12 +124,16 @@ class GatewayModeTest(unittest.TestCase):
     def setUp(self):
         self.entrypoint = load_entrypoint()
         self.events = []
+        self.bound = []
         self.handler = object()
         self.guard = object()
         test = self
 
         class RunServer:
             def main(self, args, prog_name):
+                # LiteLLM binds its general settings when it loads its configuration, by the
+                # function's name in proxy_server.
+                test.proxy_server._bind_general_settings_store({})
                 test.events.append(("run", list(args), prog_name, test.proxy_server.disable_spend_logs))
                 raise SystemExit(0)
 
@@ -138,6 +142,14 @@ class GatewayModeTest(unittest.TestCase):
             add_litellm_callback=lambda callback: self.events.append(("callback", callback)))
         self.proxy_server = types.ModuleType("litellm.proxy.proxy_server")
         self.proxy_server.disable_spend_logs = False
+
+        def bind_general_settings(settings):
+            # Like LiteLLM 1.114: each binding sets disable_spend_logs from the settings, false
+            # where they have none.
+            self.bound.append(settings)
+            self.proxy_server.disable_spend_logs = settings.get("disable_spend_logs") is True
+
+        self.proxy_server._bind_general_settings_store = bind_general_settings
         proxy_cli = types.ModuleType("litellm.proxy.proxy_cli")
         proxy_cli.run_server = RunServer()
         proxy = types.ModuleType("litellm.proxy")
@@ -195,6 +207,32 @@ class GatewayModeTest(unittest.TestCase):
         self.assertEqual(self.events, [
             ("callback", self.guard), ("callback", self.handler), ("heartbeat",), ("run", self.ARGS, "litellm", True)])
 
+    def test_the_spend_log_stays_off_each_time_litellm_binds_its_general_settings(self):
+        self.start({"CETIRUN_REQUEST_LOG": "true", "CETIRUN_SPEND_LOGS": "false"})
+        # General settings saved in the database, applied while the proxy runs.
+        self.proxy_server._bind_general_settings_store({"store_model_in_db": True})
+        self.assertEqual(self.bound, [{}, {"store_model_in_db": True}])
+        self.assertTrue(self.proxy_server.disable_spend_logs)
+
+    def test_a_disable_spend_logs_in_general_settings_still_wins(self):
+        self.start({"CETIRUN_REQUEST_LOG": "true", "CETIRUN_SPEND_LOGS": "false"})
+        self.proxy_server._bind_general_settings_store({"disable_spend_logs": False})
+        self.assertFalse(self.proxy_server.disable_spend_logs)
+        self.proxy_server._bind_general_settings_store({"disable_spend_logs": True})
+        self.assertTrue(self.proxy_server.disable_spend_logs)
+        # Removed from general_settings again, the chart's setting applies.
+        self.proxy_server._bind_general_settings_store({"disable_spend_logs": False})
+        self.proxy_server._bind_general_settings_store({})
+        self.assertTrue(self.proxy_server.disable_spend_logs)
+
+    def test_the_settings_binding_is_left_alone_while_the_spend_log_stays_on(self):
+        bind = self.proxy_server._bind_general_settings_store
+        for environ in ({}, {"CETIRUN_SPEND_LOGS": "false"}, {"CETIRUN_REQUEST_LOG": "true"}):
+            with self.subTest(environ=environ):
+                self.start(environ)
+                self.assertIs(self.proxy_server._bind_general_settings_store, bind)
+                self.assertFalse(self.proxy_server.disable_spend_logs)
+
     def test_workers_that_would_load_litellm_again_are_refused(self):
         cases = [
             ({}, ["--port", "4000", "--num_workers", "2"]),
@@ -231,6 +269,13 @@ class GatewayModeTest(unittest.TestCase):
         del self.proxy_server.disable_spend_logs
         code = self.start({"CETIRUN_REQUEST_LOG": "true", "CETIRUN_SPEND_LOGS": "false"})
         self.assertIn("disable_spend_logs", str(code))
+        self.assertEqual(self.events, [("callback", self.guard), ("callback", self.handler)])
+
+    def test_a_litellm_without_the_settings_binding_does_not_start(self):
+        # Without the binding to wrap, the spend log could not be kept off.
+        del self.proxy_server._bind_general_settings_store
+        code = self.start({"CETIRUN_REQUEST_LOG": "true", "CETIRUN_SPEND_LOGS": "false"})
+        self.assertIn("_bind_general_settings_store", str(code))
         self.assertEqual(self.events, [("callback", self.guard), ("callback", self.handler)])
 
     def test_other_arguments_start_the_gateway(self):

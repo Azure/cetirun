@@ -528,7 +528,7 @@ RESPONSES_STREAMING_MODULE = "litellm.responses.streaming_iterator"
 RESPONSES_SAMPLING_PARAMETERS = ("temperature", "top_p")
 # LiteLLM's modules that pick a provider's configuration of the Responses API
 # for a call, or make the call through Chat Completions instead
-# (_will_bridge_to_chat_completions), and map the parameters of a call with a
+# (will_bridge_to_chat_completions), and map the parameters of a call with a
 # configuration (_provider_mapped_params).
 RESPONSES_MAIN_MODULE = "litellm.responses.main"
 RESPONSES_UTILS_MODULE = "litellm.responses.utils"
@@ -543,11 +543,10 @@ CHAT_COMPLETIONS = "chat_completions"
 ADDITIONAL_DROPS = "additional_drop_params"
 NESTED_PATHS_MODULE = "litellm.litellm_core_utils.dot_notation_indexing"
 # The call types of LiteLLM's Messages API, its module that tells to which API
-# it sends such a call (messages_target), and its answer for a call that it
-# sends through the Messages API itself.
+# it sends such a call (messages_target), and the targets that translate it.
 MESSAGES_CALL_TYPES = frozenset(("aanthropic_messages", "anthropic_messages"))
 MESSAGES_DISPATCH_MODULE = "litellm.messages.dispatch"
-NATIVE_MESSAGES = "messages"
+TRANSLATED_MESSAGES = frozenset((CHAT_COMPLETIONS, "responses"))
 # The argument of a call that names a stored credential (litellm_credential_name), LiteLLM's module that finds such a
 # credential (CredentialAccessor), and its module that fills a call's arguments from it (with_named_credential).
 CREDENTIAL_NAME = "litellm_credential_name"
@@ -1968,7 +1967,7 @@ def exercise_credentials_answer():
             return answer
 
         async def post_call_response_headers_hook(self, **kwargs):
-            return None
+            return {}
 
     processor = processing.ProxyBaseLLMRequestProcessing(data={"model": EXERCISE_MODEL})
     try:
@@ -2018,7 +2017,8 @@ def exercise_reasoning_rules():
     gpt-6-sol takes it on the Responses API, and on a Chat Completions call that LiteLLM sends through that API, as one
     with a function tool, and xhigh as its strongest level on another. LiteLLM sends a call with a function tool to
     gpt-5.4 on an OpenAI-compatible endpoint of its own through its Responses API with low, not with none or without
-    an effort, and on OpenAI's endpoint also without one; where gpt-5.4 declares low and high, a default of default at
+    an effort. On OpenAI's endpoint, a call without an effort stays on Chat Completions for gpt-5.4 and goes through
+    the Responses API for gpt-5.6. Where gpt-5.4 declares low and high, a default of default at
     the top is no effort for that answer, as LiteLLM resolves it first, so the effort of extra_body decides; and one
     with an effort and a reasoning summary in extra_body,
     or at its top, which LiteLLM packs into extra_body, unless the call's additional_drop_params remove extra_body or
@@ -2048,7 +2048,6 @@ def exercise_reasoning_rules():
     rounded = {"litellm_params": {"model": "openai/gpt-5"},
                "model_info": {DECLARED_EFFORTS: ["low", "high"], "reasoning_effort_rounding": "down"}}
     compatible = {"litellm_params": {"model": "openai/gpt-5.4", "api_base": EXERCISE_OPENAI}, "model_info": {}}
-    own = {"litellm_params": {"model": "openai/gpt-5.4"}, "model_info": {}}
     try:
         nearest = importlib.import_module(EFFORT_STRENGTH_MODULE).nearest_declared_reasoning_effort
         loaded = importlib.import_module(COST_MAP_MODULE).GetModelCostMap.loaded_model_cost_map()
@@ -2145,7 +2144,8 @@ def exercise_reasoning_rules():
                                          "extra_body": {"reasoning_effort": effort}},
                                         {**compatible, "model_info": {DECLARED_EFFORTS: ["low", "high"]}})
                  for effort in ("none", "low")] == [False, True]
-            and chat_ends_in_responses({"tools": tool}, own)
+            and [chat_ends_in_responses({"tools": tool}, {"litellm_params": {"model": model}})
+                 for model in ("openai/gpt-5.4", "openai/gpt-5.6")] == [False, True]
             and [chat_ends_in_responses({"reasoning_effort": "low", "extra_body": {"reasoningSummary": "auto"}, **drops},
                                         compatible)
                  for drops in ({}, {ADDITIONAL_DROPS: ["extra_body"]}, {ADDITIONAL_DROPS: ["extra_body.reasoningSummary"]},
@@ -3108,7 +3108,7 @@ def messages_translated(deployment):
     except Exception:  # noqa: BLE001
         return False
     target = getattr(target, "value", target)
-    return isinstance(target, str) and target != NATIVE_MESSAGES
+    return isinstance(target, str) and target in TRANSLATED_MESSAGES
 
 
 def effort_level(value):
@@ -3423,7 +3423,7 @@ def responses_route(request_kwargs, deployment):
     LiteLLM's own choice, for the provider and the model that it resolves for the call (responses_dispatch): it makes
     the call through Chat Completions when it has no configuration of the Responses API for the provider, or when the
     deployment asks for that (use_chat_completions_api, or a model under openai/chat_completions/)
-    (_will_bridge_to_chat_completions). For such a call, it calls the deployment hook again with the call's type of
+    (will_bridge_to_chat_completions). For such a call, it calls the deployment hook again with the call's type of
     Chat Completions. Otherwise its configuration's mapper judges the model by that name
     (_resolve_responses_api_provider_config).
     """
@@ -3436,7 +3436,7 @@ def responses_route(request_kwargs, deployment):
     chat = bool(request_kwargs.get(USE_CHAT_COMPLETIONS)) if isinstance(request_kwargs, dict) else False
     try:
         responses_api = importlib.import_module(RESPONSES_MAIN_MODULE)
-        if responses_api._will_bridge_to_chat_completions(params["model"], provider, chat, info, api_base):
+        if responses_api.will_bridge_to_chat_completions(params["model"], provider, chat, info, api_base):
             return CHAT_COMPLETIONS
         config = responses_api._resolve_responses_api_provider_config(name, provider, info, api_base)
     except Exception:  # noqa: BLE001  # LiteLLM fails the call on the same error
@@ -3499,7 +3499,7 @@ def responses_mapped(request_kwargs, deployment, overlaid=False, sampling=None, 
             return dict(utils.ResponsesAPIRequestUtils.get_optional_params_responses_api(
                 model=name, responses_api_provider_config=config, response_api_optional_params=dict(params),
                 allowed_openai_params=sorted(allowed), drop_params=True, declared_reasoning_efforts=declared))
-        return dict(utils._provider_mapped_params(config, params, name, True, declared))
+        return dict(utils._provider_mapped_params(config, params, name, True, declared, allowed))
     except Exception:  # noqa: BLE001
         return None
 
@@ -3891,14 +3891,17 @@ def chat_ends_in_responses(request_kwargs, deployment):
     if found is None:
         return False
     model, provider, api_base = found
+    model_info = deployment.get("model_info")
+    base_model = params.get("base_model") or (model_info.get("base_model") if isinstance(model_info, dict) else None)
     try:
         bridge = importlib.import_module(BRIDGE_CHECK_MODULE)
         summary = importlib.import_module(PARAM_HELPER_MODULE).peek_reasoning_summary_aliases(kept)
+        effort = bridge.bridge_reasoning_effort(resolved_chat_reasoning(kwargs, deployment)[0], kept.get("extra_body"),
+                                                 custom_llm_provider=provider, api_base=api_base)
         info, _ = bridge.responses_api_bridge_check(
             model=model, custom_llm_provider=provider, tools=kwargs.get("tools"),
-            reasoning_effort=bridge.bridge_reasoning_effort(resolved_chat_reasoning(kwargs, deployment)[0],
-                                                            kept.get("extra_body")),
-            reasoning_summary=summary, api_base=api_base, deployment_model_info=deployment.get("model_info"))
+            reasoning_effort=effort, reasoning_summary=summary, api_base=api_base,
+            deployment_model_info=model_info, base_model=base_model if isinstance(base_model, str) else None)
         return isinstance(info, dict) and info.get("mode") == "responses"
     except Exception:  # noqa: BLE001
         return False
@@ -3972,11 +3975,11 @@ def deployment_efforts(deployment, responses=False, request_kwargs=None):
 
 def effort_rounding(deployment):
     """How LiteLLM rounds a level onto the levels that the deployment declares: its own reasoning_effort_rounding, else
-    LiteLLM's (litellm.reasoning_effort_rounding), else up, as LiteLLM reads them (_deployment_rounding). Up for a
-    deployment without a declaration, and for a LiteLLM without the setting."""
+    LiteLLM's (litellm.reasoning_effort_rounding), else up. Up for a deployment without a declaration, and for a
+    LiteLLM without the setting."""
     if deployment_declaration(deployment) is None:
         return "up"
-    rounding = effort_capability("_deployment_rounding")
+    rounding = effort_capability("deployment_reasoning_effort_rounding")
     try:
         found = rounding(deployment.get("model_info")) if rounding is not None else "up"
     except Exception:  # noqa: BLE001

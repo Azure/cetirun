@@ -218,6 +218,33 @@ def worker_count(args, environ):
         return 1  # LiteLLM rejects it itself
 
 
+def turn_spend_logs_off(proxy_server):
+    """Turn LiteLLM's own row per call off, and keep it off.
+
+    LiteLLM 1.114 sets proxy_server.disable_spend_logs from general_settings
+    each time it binds them: when it loads its configuration, when it applies
+    general settings saved in its database, and when they are changed through
+    its API. Where general_settings has no disable_spend_logs, the binding sets
+    it to false, so a value set once before the proxy starts does not last.
+    The binding is wrapped instead: after each one, the spend log is off again,
+    unless general_settings sets disable_spend_logs, which still wins.
+    LiteLLM calls the binding by its name in proxy_server, so it calls the
+    wrapper.
+    """
+    for name in ("disable_spend_logs", "_bind_general_settings_store"):
+        if not hasattr(proxy_server, name):
+            sys.exit(f"this LiteLLM has no proxy_server.{name}; the spend log cannot be turned off")
+    bind = proxy_server._bind_general_settings_store
+
+    def bind_keeping_spend_logs_off(settings):
+        bind(settings)
+        if settings.get("disable_spend_logs") is None:
+            proxy_server.disable_spend_logs = True
+
+    proxy_server._bind_general_settings_store = bind_keeping_spend_logs_off
+    proxy_server.disable_spend_logs = True
+
+
 def gateway(args, environ=None):
     """Start the LiteLLM proxy with the guard, and the request log when the chart asks for it.
 
@@ -248,8 +275,8 @@ def gateway(args, environ=None):
 
     LiteLLM's own row per call is turned off only here, once the request log
     callback is registered, never on its own: no configuration leaves a Gateway
-    without a record of each call. LiteLLM reads the setting when it loads its
-    configuration and keeps this value unless general_settings sets one.
+    without a record of each call. It stays off each time LiteLLM binds its
+    general_settings, unless they set disable_spend_logs (turn_spend_logs_off).
 
     The callbacks are registered in this process, so the proxy has to run in
     it: one uvicorn server, as LiteLLM starts by default.
@@ -278,9 +305,7 @@ def gateway(args, environ=None):
         if spend_logs_off:
             from litellm.proxy import proxy_server
 
-            if not hasattr(proxy_server, "disable_spend_logs"):
-                sys.exit("this LiteLLM has no proxy_server.disable_spend_logs; the spend log cannot be turned off")
-            proxy_server.disable_spend_logs = True
+            turn_spend_logs_off(proxy_server)
             print("LiteLLM's spend log is off; the request log records each call", flush=True)
     elif spend_logs_off:
         print(f"{SPEND_LOGS_ENV}=false is ignored without {REQUEST_LOG_ENV}=true: "
