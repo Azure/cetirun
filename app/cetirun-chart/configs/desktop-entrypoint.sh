@@ -31,6 +31,81 @@ else
   NOVNC_LOG_FLAG=""
 fi
 
+# Resolve Chrome profile location. On NFS HOME mounts, keep Chromium's SQLite WAL
+# profile databases and SingletonLock off NFS by placing them in the container's
+# local tmp-desktop emptyDir with a bounded disk cache, while preserving HOME
+# persistence on non-NFS block storage.
+DESKTOP_HOME_DIR=${DESKTOP_HOME_DIR:-/home/vibe}
+MOUNTINFO_PATH=${CETIRUN_MOUNTINFO_PATH:-/proc/self/mountinfo}
+CHROME_USER_DATA_DIR="${DESKTOP_HOME_DIR%/}/.config/google-chrome/openclaw"
+CHROME_CACHE_ARGS=
+CHROME_ENV_LINE=
+
+desktop_home_is_nfs() {
+  if [ "${CETIRUN_DESKTOP_HOME_NFS:-}" = "true" ]; then
+    return 0
+  fi
+  if [ "${CETIRUN_DESKTOP_HOME_NFS:-}" = "false" ]; then
+    return 1
+  fi
+  [ -r "${MOUNTINFO_PATH}" ] || return 1
+  local target="${CHROME_USER_DATA_DIR}"
+  if command -v realpath >/dev/null 2>&1; then
+    target=$(realpath -m "${target}" 2>/dev/null || printf '%s' "${target}")
+  fi
+  target="${target%/}"
+  [ -n "${target}" ] || target="/"
+  local fs_type
+  fs_type=$(
+    set -f
+    best_len=0
+    best_fs=""
+    while IFS= read -r line; do
+      # mountinfo: id parent major:minor root mount_point opts [optional...] - fstype source superopts
+      set -- $line
+      [ "$#" -ge 9 ] || continue
+      mp="$5"
+      mp="${mp//\\040/ }"
+      mp="${mp//\\011/$'\t'}"
+      mp="${mp//\\012/$'\n'}"
+      mp="${mp//\\134/\\}"
+      shift 6
+      fstype=""
+      while [ "$#" -gt 1 ]; do
+        if [ "$1" = "-" ]; then
+          fstype="$2"
+          break
+        fi
+        shift
+      done
+      [ -n "${fstype}" ] || continue
+      if [ "${mp}" = "/" ] || [ "${target}" = "${mp}" ] || [ "${target#"${mp}/"}" != "${target}" ]; then
+        if [ "${#mp}" -ge "${best_len}" ]; then
+          best_len="${#mp}"
+          best_fs="${fstype}"
+        fi
+      fi
+    done < "${MOUNTINFO_PATH}"
+    printf '%s' "${best_fs}"
+  )
+  case "${fs_type}" in
+    nfs|nfs4) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if desktop_home_is_nfs; then
+  CHROME_SCRATCH_DIR=${CETIRUN_CHROME_SCRATCH_DIR:-/tmp}
+  CHROME_USER_DATA_DIR="${CHROME_SCRATCH_DIR%/}/chrome-user-data"
+  CHROME_CACHE_DIR="${CHROME_SCRATCH_DIR%/}/chrome-cache"
+  CHROME_CONFIG_DIR="${CHROME_SCRATCH_DIR%/}/chrome-config"
+  CHROME_CACHE_ARGS="--disk-cache-dir=${CHROME_CACHE_DIR} --disk-cache-size=67108864"
+  CHROME_ENV_LINE="environment=XDG_CACHE_HOME=\"${CHROME_CACHE_DIR}\",XDG_CONFIG_HOME=\"${CHROME_CONFIG_DIR}\""
+  rm -rf "${CHROME_USER_DATA_DIR}" "${CHROME_CACHE_DIR}" "${CHROME_CONFIG_DIR}"
+  mkdir -p "${CHROME_USER_DATA_DIR}" "${CHROME_CACHE_DIR}" "${CHROME_CONFIG_DIR}"
+  chmod 700 "${CHROME_USER_DATA_DIR}" "${CHROME_CACHE_DIR}" "${CHROME_CONFIG_DIR}"
+fi
+
 # noVNC ships without an index.html, so accessing the root URL returns a directory listing.
 # /usr/share/novnc is owned by root and not writable at runtime, so we copy the files to
 # /tmp/novnc/desktop/ (writable) and create a redirect index.html there.
@@ -114,7 +189,8 @@ stderr_logfile=${VNC_LOG}
 stderr_logfile_maxbytes=${VNC_LOG_MAXBYTES}
 
 [program:chrome]
-command=google-chrome --no-sandbox --disable-gpu --no-first-run --disable-dev-shm-usage --start-maximized --remote-debugging-port=18800 ${CHROME_BIND_ARGS} --no-zygote --disable-sync --user-data-dir=/home/vibe/.config/google-chrome/openclaw
+command=google-chrome --no-sandbox --disable-gpu --no-first-run --disable-dev-shm-usage --start-maximized --remote-debugging-port=18800 ${CHROME_BIND_ARGS} --no-zygote --disable-sync --user-data-dir=${CHROME_USER_DATA_DIR} ${CHROME_CACHE_ARGS}
+${CHROME_ENV_LINE}
 priority=35
 autorestart=true
 startretries=5
