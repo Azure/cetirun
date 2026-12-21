@@ -111,8 +111,13 @@ func (b *Bundle) ValidateTemplate(template *corev1.PodTemplateSpec, image string
 
 func (b *Bundle) validateContainer(container corev1.Container, image string) error {
 	resources := b.helperResources()
-	if container.Name == "cetirun" || container.Name == "doctor" {
+	if container.Name == "cetirun" {
 		resources = b.agentResources()
+	} else if container.Name == "doctor" {
+		if b.matchesInitCommand(container.Command, []string{"/bin/sh", "/etc/cetirun/openclaw-doctor.sh"}) ||
+			equality.Semantic.DeepEqual(container.Resources, b.agentResources()) {
+			resources = b.agentResources()
+		}
 	}
 	if !equality.Semantic.DeepEqual(container.Resources, resources) ||
 		!equality.Semantic.DeepEqual(container.SecurityContext, b.SecurityContext()) ||
