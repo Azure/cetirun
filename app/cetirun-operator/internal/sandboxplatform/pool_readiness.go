@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/netip"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,13 +57,17 @@ const (
 	unboundedConfigName          = "unbounded-net-config"
 )
 
-var forbiddenCiliumDevicePrefixes = []string{
-	"unbounded",
-	"wg",
-	"cilium",
-	"vxlan",
-	"geneve",
-}
+var (
+	forbiddenCiliumDevicePrefixes = []string{
+		"unbounded",
+		"wg",
+		"cilium",
+		"vxlan",
+		"geneve",
+	}
+	octalDigitsRe    = regexp.MustCompile(`^[0-7]+$`)
+	nfsPlaceholderRe = regexp.MustCompile(`\$\{[^}]+\}`)
+)
 
 // PoolReadiness describes the observed in-cluster readiness of a named Sandbox pool.
 type PoolReadiness struct {
@@ -145,11 +150,12 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 		if err := i.APIReader.List(ctx, nodes); err != nil {
 			return PoolReadiness{}, fmt.Errorf("list Nodes for pool %s: %w", poolName, err)
 		}
+		effectiveTols := effectiveSandboxPodTolerations(rc.Scheduling.Tolerations)
 		readyNodes := 0
 		for idx := range nodes.Items {
 			node := &nodes.Items[idx]
-			if node.DeletionTimestamp.IsZero() && !node.Spec.Unschedulable &&
-				labelsMatchSelector(node.Labels, rc.Scheduling.NodeSelector) && nodeIsReady(node) {
+			if labelsMatchSelector(node.Labels, rc.Scheduling.NodeSelector) &&
+				nodeSchedulableWithTolerations(node, effectiveTols) {
 				readyNodes++
 			}
 		}
@@ -199,7 +205,8 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 		}, nil
 	}
 
-	var readyNodes []*corev1.Node
+	effectiveTols := effectiveSandboxPodTolerations(rc.Scheduling.Tolerations)
+	var eligibleNodeNames []string
 	for _, node := range matchedNodes {
 		if msg := validateFlexPoolNodeIsolation(node, rc.Scheduling.Tolerations); msg != "" {
 			return PoolReadiness{
@@ -208,21 +215,17 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 				Message: fmt.Sprintf("Pool %s node %s violates Flex isolation: %s", poolName, node.Name, msg),
 			}, nil
 		}
-		if !node.Spec.Unschedulable && nodeIsReady(node) {
-			readyNodes = append(readyNodes, node)
+		if nodeSchedulableWithTolerations(node, effectiveTols) {
+			eligibleNodeNames = append(eligibleNodeNames, node.Name)
 		}
 	}
-	if len(readyNodes) == 0 {
+	slices.Sort(eligibleNodeNames)
+	if len(eligibleNodeNames) == 0 {
 		return PoolReadiness{
 			Ready:   false,
 			Reason:  "PoolNodesUnavailable",
 			Message: fmt.Sprintf("Pool %s has 0 Ready schedulable nodes (%d matched).", poolName, len(matchedNodes)),
 		}, nil
-	}
-
-	usableNodeNames := make(map[string]bool, len(readyNodes))
-	for _, node := range readyNodes {
-		usableNodeNames[node.Name] = true
 	}
 
 	classesToCheck := storageClassNames
@@ -265,7 +268,8 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 		requiredDrivers[sc.Provisioner] = true
 	}
 
-	for driverName := range requiredDrivers {
+	sortedDrivers := slices.Sorted(maps.Keys(requiredDrivers))
+	for _, driverName := range sortedDrivers {
 		driver := &storagev1.CSIDriver{}
 		if err := i.APIReader.Get(ctx, client.ObjectKey{Name: driverName}, driver); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -286,33 +290,39 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 		}
 	}
 
-	if len(requiredDrivers) > 0 {
-		for nodeName := range usableNodeNames {
+	if len(sortedDrivers) > 0 {
+		for _, nodeName := range eligibleNodeNames {
 			csiNode := &storagev1.CSINode{}
 			if err := i.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, csiNode); err != nil {
 				if apierrors.IsNotFound(err) {
-					delete(usableNodeNames, nodeName)
-					continue
+					return PoolReadiness{
+						Ready:   false,
+						Reason:  "StorageDriverUnavailable",
+						Message: fmt.Sprintf("Eligible node %s in pool %s has no CSINode registration for %s.", nodeName, poolName, strings.Join(sortedDrivers, ", ")),
+					}, nil
 				}
 				return PoolReadiness{}, fmt.Errorf("read CSINode %s: %w", nodeName, err)
+			}
+			if !csiNode.DeletionTimestamp.IsZero() {
+				return PoolReadiness{
+					Ready:   false,
+					Reason:  "StorageDriverUnavailable",
+					Message: fmt.Sprintf("CSINode %s in pool %s is terminating.", nodeName, poolName),
+				}, nil
 			}
 			registered := make(map[string]bool, len(csiNode.Spec.Drivers))
 			for _, drv := range csiNode.Spec.Drivers {
 				registered[drv.Name] = true
 			}
-			for req := range requiredDrivers {
+			for _, req := range sortedDrivers {
 				if !registered[req] {
-					delete(usableNodeNames, nodeName)
-					break
+					return PoolReadiness{
+						Ready:   false,
+						Reason:  "StorageDriverUnavailable",
+						Message: fmt.Sprintf("Eligible node %s in pool %s has not registered CSI driver %s.", nodeName, poolName, req),
+					}, nil
 				}
 			}
-		}
-		if len(usableNodeNames) == 0 {
-			return PoolReadiness{
-				Ready:   false,
-				Reason:  "StorageDriverUnavailable",
-				Message: fmt.Sprintf("No Ready node in pool %s has registered required CSI driver(s) (%s).", poolName, strings.Join(slices.Sorted(maps.Keys(requiredDrivers)), ", ")),
-			}, nil
 		}
 	}
 
@@ -328,6 +338,13 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 			}
 			return PoolReadiness{}, fmt.Errorf("read %s/%s: %w", ciliumConfigNamespace, ciliumConfigName, err)
 		}
+		if !ciliumCM.DeletionTimestamp.IsZero() {
+			return PoolReadiness{
+				Ready:   false,
+				Reason:  "CNIUnavailable",
+				Message: fmt.Sprintf("ConfigMap %s/%s is terminating.", ciliumConfigNamespace, ciliumConfigName),
+			}, nil
+		}
 		if msg := validateFlexCiliumConfig(ciliumCM.Data); msg != "" {
 			return PoolReadiness{
 				Ready:   false,
@@ -340,26 +357,44 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 			return PoolReadiness{}, fmt.Errorf("list Cilium Pods: %w", err)
 		}
 		readyCiliumNodes := readyPodNodeSet(ciliumPods.Items, nil)
-		for nodeName := range usableNodeNames {
+		for _, nodeName := range eligibleNodeNames {
 			if !readyCiliumNodes[nodeName] {
-				delete(usableNodeNames, nodeName)
+				return PoolReadiness{
+					Ready:   false,
+					Reason:  "CNIUnavailable",
+					Message: fmt.Sprintf("Eligible node %s in pool %s does not have a Ready Cilium agent Pod.", nodeName, poolName),
+				}, nil
 			}
-		}
-		if len(usableNodeNames) == 0 {
-			return PoolReadiness{
-				Ready:   false,
-				Reason:  "CNIUnavailable",
-				Message: fmt.Sprintf("No Ready node in pool %s has a Ready Cilium agent Pod.", poolName),
-			}, nil
 		}
 	}
 
 	unboundedCM := &corev1.ConfigMap{}
+	unboundedCMFound := true
 	if err := i.APIReader.Get(ctx, client.ObjectKey{Namespace: unboundedConfigNamespace, Name: unboundedConfigName}, unboundedCM); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return PoolReadiness{}, fmt.Errorf("read %s/%s: %w", unboundedConfigNamespace, unboundedConfigName, err)
 		}
-	} else {
+		unboundedCMFound = false
+	}
+	unboundedPods := &corev1.PodList{}
+	if err := i.APIReader.List(ctx, unboundedPods, client.InNamespace(unboundedConfigNamespace)); err != nil {
+		return PoolReadiness{}, fmt.Errorf("list Unbounded-Net Pods: %w", err)
+	}
+	if unboundedCMFound || len(unboundedPods.Items) > 0 || clusterNodesHaveUnboundedFootprint(nodes.Items) {
+		if !unboundedCMFound {
+			return PoolReadiness{
+				Ready:   false,
+				Reason:  "UnderlayConfigurationInvalid",
+				Message: fmt.Sprintf("ConfigMap %s/%s is missing for an observed Unbounded-Net installation.", unboundedConfigNamespace, unboundedConfigName),
+			}, nil
+		}
+		if !unboundedCM.DeletionTimestamp.IsZero() {
+			return PoolReadiness{
+				Ready:   false,
+				Reason:  "UnderlayConfigurationInvalid",
+				Message: fmt.Sprintf("ConfigMap %s/%s is terminating.", unboundedConfigNamespace, unboundedConfigName),
+			}, nil
+		}
 		if msg := validateUnboundedConfig(unboundedCM.Data); msg != "" {
 			return PoolReadiness{
 				Ready:   false,
@@ -367,35 +402,28 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 				Message: fmt.Sprintf("Unbounded-Net configuration for pool %s is invalid: %s", poolName, msg),
 			}, nil
 		}
-		unboundedPods := &corev1.PodList{}
-		if err := i.APIReader.List(ctx, unboundedPods, client.InNamespace(unboundedConfigNamespace)); err != nil {
-			return PoolReadiness{}, fmt.Errorf("list Unbounded-Net Pods: %w", err)
-		}
 		readyUnbNode := readyPodNodeSet(unboundedPods.Items, func(pod *corev1.Pod) bool {
 			return pod.Labels["app.kubernetes.io/name"] == "unbounded-net-node" || strings.HasPrefix(pod.Name, "unbounded-net-node")
 		})
 		readyUnbProxy := readyPodNodeSet(unboundedPods.Items, func(pod *corev1.Pod) bool {
 			return strings.HasPrefix(pod.Labels["app.kubernetes.io/name"], "unbounded-net-kube-proxy") || strings.HasPrefix(pod.Name, "unbounded-net-kube-proxy")
 		})
-		for nodeName := range usableNodeNames {
+		for _, nodeName := range eligibleNodeNames {
 			if !readyUnbNode[nodeName] || !readyUnbProxy[nodeName] {
-				delete(usableNodeNames, nodeName)
+				return PoolReadiness{
+					Ready:   false,
+					Reason:  "UnderlayUnavailable",
+					Message: fmt.Sprintf("Eligible node %s in pool %s does not have Ready Unbounded-Net node and service-proxy Pods.", nodeName, poolName),
+				}, nil
 			}
-		}
-		if len(usableNodeNames) == 0 {
-			return PoolReadiness{
-				Ready:   false,
-				Reason:  "UnderlayUnavailable",
-				Message: fmt.Sprintf("No Ready node in pool %s has Ready Unbounded-Net node and service-proxy Pods.", poolName),
-			}, nil
 		}
 	}
 
 	return PoolReadiness{
 		Ready:          true,
-		ReadyNodeCount: len(usableNodeNames),
+		ReadyNodeCount: len(eligibleNodeNames),
 		Reason:         "PoolReady",
-		Message:        fmt.Sprintf("Pool %s has %d Ready node(s) with verified runtime, CSI, and CNI prerequisites.", poolName, len(usableNodeNames)),
+		Message:        fmt.Sprintf("Pool %s has %d Ready node(s) with verified runtime, CSI, and CNI prerequisites.", poolName, len(eligibleNodeNames)),
 	}, nil
 }
 
@@ -606,6 +634,9 @@ func tolerationsMatchTaint(tolerations []corev1.Toleration, taint corev1.Taint) 
 		if op == "" {
 			op = corev1.TolerationOpEqual
 		}
+		if tol.Key == "" && op != corev1.TolerationOpExists {
+			continue
+		}
 		if tol.Effect != "" && tol.Effect != taint.Effect {
 			continue
 		}
@@ -619,40 +650,192 @@ func tolerationsMatchTaint(tolerations []corev1.Toleration, taint corev1.Taint) 
 	return false
 }
 
+// effectiveSandboxPodTolerations combines RuntimeClass scheduling tolerations with
+// the Kubernetes admission defaults applied to non-BestEffort Sandbox Pods
+// (DefaultTolerationSeconds NoExecute defaults and TaintToleration memory-pressure NoSchedule).
+func effectiveSandboxPodTolerations(rcTolerations []corev1.Toleration) []corev1.Toleration {
+	out := slices.Clone(rcTolerations)
+	addDefault := func(expected corev1.Toleration) {
+		for _, tol := range out {
+			op := tol.Operator
+			if op == "" {
+				op = corev1.TolerationOpEqual
+			}
+			if op == corev1.TolerationOpExists && tol.Key == "" && (tol.Effect == "" || tol.Effect == expected.Effect) {
+				return
+			}
+			if tol.Key == expected.Key && (tol.Effect == expected.Effect || tol.Effect == "") {
+				return
+			}
+		}
+		out = append(out, expected)
+	}
+	addDefault(corev1.Toleration{
+		Key: "node.kubernetes.io/not-ready", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+	})
+	addDefault(corev1.Toleration{
+		Key: "node.kubernetes.io/unreachable", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+	})
+	addDefault(corev1.Toleration{
+		Key: "node.kubernetes.io/memory-pressure", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+	})
+	return out
+}
+
+func nodeSchedulableWithTolerations(node *corev1.Node, effectiveTolerations []corev1.Toleration) bool {
+	if node == nil || !node.DeletionTimestamp.IsZero() || node.Spec.Unschedulable || !nodeIsReady(node) {
+		return false
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute {
+			if !tolerationsMatchTaint(effectiveTolerations, taint) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasUnboundedKeyPrefix(key string) bool {
+	return key == unboundedGatewayPoolLabelKey ||
+		strings.HasPrefix(key, "unbounded-cloud.io/") ||
+		strings.HasPrefix(key, "net.unbounded-cloud.io/")
+}
+
+func clusterNodesHaveUnboundedFootprint(nodes []corev1.Node) bool {
+	for idx := range nodes {
+		node := &nodes[idx]
+		if !node.DeletionTimestamp.IsZero() {
+			continue
+		}
+		for k := range node.Labels {
+			if hasUnboundedKeyPrefix(k) {
+				return true
+			}
+		}
+		for k := range node.Annotations {
+			if hasUnboundedKeyPrefix(k) {
+				return true
+			}
+		}
+		for _, taint := range node.Spec.Taints {
+			if hasUnboundedKeyPrefix(taint.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validateFlexNFSStorageClass(sc *storagev1.StorageClass) string {
 	if sc.ReclaimPolicy == nil || *sc.ReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
 		return "reclaimPolicy must be Delete"
 	}
-	if !strings.EqualFold(strings.TrimSpace(sc.Parameters["onDelete"]), "delete") {
-		return "parameters.onDelete must be delete"
+	paramsByLower := make(map[string]string, len(sc.Parameters))
+	for rawK, rawV := range sc.Parameters {
+		if strings.TrimSpace(rawK) == "" || rawK != strings.TrimSpace(rawK) {
+			return fmt.Sprintf("unsupported StorageClass parameter %q", rawK)
+		}
+		kLow := strings.ToLower(rawK)
+		if _, dup := paramsByLower[kLow]; dup {
+			return fmt.Sprintf("duplicate case-insensitive parameter %q", kLow)
+		}
+		if kLow == "csi.storage.k8s.io/fstype" {
+			if rawV != strings.TrimSpace(rawV) {
+				return "invalid csi.storage.k8s.io/fstype whitespace"
+			}
+			switch strings.ToLower(rawV) {
+			case "", "nfs", "nfs4":
+				paramsByLower[kLow] = rawV
+				continue
+			default:
+				return fmt.Sprintf("invalid csi.storage.k8s.io/fstype %q", rawV)
+			}
+		}
+		switch kLow {
+		case "server", "share", "subdir", "ondelete", "mountpermissions":
+		default:
+			return fmt.Sprintf("unsupported StorageClass parameter %q", rawK)
+		}
+		if (kLow == "server" || kLow == "ondelete") && rawV != "" && rawV != strings.TrimSpace(rawV) {
+			return fmt.Sprintf("parameter %q must not contain leading or trailing whitespace", rawK)
+		}
+		if kLow == "mountpermissions" && rawV != "" {
+			val, err := strconv.ParseUint(rawV, 8, 32)
+			if !octalDigitsRe.MatchString(rawV) || err != nil || val > 0o7777 {
+				return fmt.Sprintf("parameters.mountPermissions %q must be an octal mode <= 07777", rawV)
+			}
+		}
+		paramsByLower[kLow] = rawV
 	}
-	server := strings.TrimSpace(sc.Parameters["server"])
+
+	onDelete := strings.TrimSpace(paramsByLower["ondelete"])
+	if onDelete != "" && !strings.EqualFold(onDelete, "delete") {
+		return "parameters.onDelete must be delete (or omitted to inherit delete)"
+	}
+
+	server := strings.TrimSpace(paramsByLower["server"])
 	addr, err := netip.ParseAddr(server)
 	if err != nil || !addr.Is4() {
 		return "parameters.server must be a literal IPv4 address"
 	}
-	if strings.TrimSpace(sc.Parameters["share"]) == "" {
-		return "parameters.share is required"
+
+	share := paramsByLower["share"]
+	if share == "" || share != strings.TrimSpace(share) || !strings.HasPrefix(share, "/") ||
+		strings.Contains(share, "#") || slices.Contains(strings.Split(share, "/"), "..") {
+		return "parameters.share must be an absolute path without '#' or '..'"
 	}
-	subDir := strings.ToLower(strings.TrimSpace(sc.Parameters["subDir"]))
-	hasUniqueSubDir := strings.Contains(subDir, "${pv.metadata.name}") ||
-		strings.Contains(subDir, "${pvc.metadata.uid}") ||
-		(strings.Contains(subDir, "${pvc.metadata.namespace}") && strings.Contains(subDir, "${pvc.metadata.name}"))
-	if !hasUniqueSubDir {
-		return "parameters.subDir must isolate each volume (for example ${pv.metadata.name})"
+
+	if subDir := paramsByLower["subdir"]; subDir != "" {
+		if strings.TrimSpace(subDir) == "" || subDir != strings.TrimSpace(subDir) ||
+			strings.Contains(subDir, "#") || slices.Contains(strings.Split(subDir, "/"), "..") ||
+			strings.Contains(nfsPlaceholderRe.ReplaceAllString(subDir, ""), "${") {
+			return "parameters.subDir template is malformed"
+		}
+		tokens := nfsPlaceholderRe.FindAllString(subDir, -1)
+		for _, tok := range tokens {
+			switch tok {
+			case "${pv.metadata.name}", "${pvc.metadata.namespace}", "${pvc.metadata.name}":
+			default:
+				return fmt.Sprintf("unsupported parameters.subDir placeholder %q", tok)
+			}
+		}
+		hasPVName := slices.Contains(tokens, "${pv.metadata.name}")
+		hasNSAndClaim := slices.Contains(tokens, "${pvc.metadata.namespace}") && slices.Contains(tokens, "${pvc.metadata.name}")
+		if !hasPVName && !hasNSAndClaim {
+			return "parameters.subDir must uniquely isolate each volume using ${pv.metadata.name} or ${pvc.metadata.namespace}/${pvc.metadata.name}"
+		}
+	}
+
+	var optTokens []string
+	for _, rawOpt := range sc.MountOptions {
+		for _, tok := range strings.Split(rawOpt, ",") {
+			if trimmed := strings.TrimSpace(strings.ToLower(tok)); trimmed != "" {
+				optTokens = append(optTokens, trimmed)
+			}
+		}
+	}
+	if len(optTokens) == 0 {
+		return "mountOptions must include nfsvers=4.1 and hard"
 	}
 	hasNFSv41 := false
 	hasHard := false
-	for _, rawOpt := range sc.MountOptions {
-		for _, opt := range strings.Split(rawOpt, ",") {
-			opt = strings.TrimSpace(strings.ToLower(opt))
-			switch opt {
-			case "nfsvers=4.1", "vers=4.1":
+	for _, opt := range optTokens {
+		switch {
+		case opt == "noresvport":
+			return "mountOptions must not enable noresvport"
+		case opt == "ro":
+			return "mountOptions must not set ro"
+		case opt == "soft" || opt == "softerr":
+			return "mountOptions must not use soft mounts"
+		case opt == "hard":
+			hasHard = true
+		case strings.HasPrefix(opt, "nfsvers=") || strings.HasPrefix(opt, "vers="):
+			ver := strings.SplitN(opt, "=", 2)[1]
+			if ver == "4.1" || ver == "4.2" {
 				hasNFSv41 = true
-			case "hard":
-				hasHard = true
-			case "noresvport":
-				return "mountOptions must not enable noresvport"
+			} else {
+				return fmt.Sprintf("mountOptions requires NFSv4.1+, got %q", opt)
 			}
 		}
 	}
@@ -735,7 +918,8 @@ func labelsMatchSelector(labels, selector map[string]string) bool {
 		return false
 	}
 	for k, v := range selector {
-		if labels[k] != v {
+		val, exists := labels[k]
+		if !exists || val != v {
 			return false
 		}
 	}

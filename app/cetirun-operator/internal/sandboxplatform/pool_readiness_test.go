@@ -283,6 +283,31 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "PoolNodesUnavailable",
 		},
 		{
+			name: "node has untolerated maintenance NoSchedule taint",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Spec.Taints = append(f.node.Spec.Taints, corev1.Taint{
+					Key: "maintenance", Value: "true", Effect: corev1.TaintEffectNoSchedule,
+				})
+			},
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
+			name: "node has untolerated NoExecute taint",
+			mutate: func(f *flexPoolFixture) {
+				f.node.Spec.Taints = append(f.node.Spec.Taints, corev1.Taint{
+					Key: "drain", Value: "true", Effect: corev1.TaintEffectNoExecute,
+				})
+			},
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
+			name: "selector key with empty value missing on node",
+			mutate: func(f *flexPoolFixture) {
+				f.runtimeClass.Scheduling.NodeSelector["extra-flag"] = ""
+			},
+			wantReason: "PoolNodesUnavailable",
+		},
+		{
 			name:       "node missing Flex NoSchedule taint",
 			mutate:     func(f *flexPoolFixture) { f.node.Spec.Taints = nil },
 			wantReason: "PoolIsolationInvalid",
@@ -332,6 +357,38 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "InvalidStorageConfiguration",
 		},
 		{
+			name:       "NFS StorageClass unsupported pvc.metadata.uid subDir",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["subDir"] = "${pvc.metadata.uid}" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass uppercase PV.METADATA.NAME subDir",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["subDir"] = "${PV.METADATA.NAME}" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass non-octal mountPermissions",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["mountPermissions"] = "0788" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass extra parameters.mountOptions",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["mountOptions"] = "nfsvers=4.1,hard" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "NFS StorageClass duplicate case-folded onDelete keys",
+			mutate: func(f *flexPoolFixture) {
+				f.storageClass.Parameters["ondelete"] = "delete"
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name:       "NFS StorageClass soft mountOption",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.MountOptions = []string{"nfsvers=4.1", "hard", "soft"} },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
 			name:       "Cilium tunnel routing mode",
 			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["routing-mode"] = "tunnel" },
 			wantReason: "CNIConfigurationInvalid",
@@ -375,6 +432,24 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			mutate:     func(f *flexPoolFixture) { f.unbProxyPod.Spec.NodeName = "other-node" },
 			wantReason: "UnderlayUnavailable",
 		},
+		{
+			name: "Unbounded config removed while Unbounded node Pod remains",
+			mutate: func(f *flexPoolFixture) {
+				f.unboundedCM = nil
+				f.unbProxyPod.Spec.NodeName = "other-node"
+			},
+			wantReason: "UnderlayConfigurationInvalid",
+		},
+		{
+			name: "Unbounded config removed while Flex node retains Unbounded label",
+			mutate: func(f *flexPoolFixture) {
+				f.unboundedCM = nil
+				f.unbNodePod = nil
+				f.unbProxyPod = nil
+				f.node.Labels["net.unbounded-cloud.io/site"] = "flex-site"
+			},
+			wantReason: "UnderlayConfigurationInvalid",
+		},
 	}
 
 	for _, tc := range cases {
@@ -390,6 +465,152 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 				t.Fatalf("got %+v, want Ready=false Reason=%q", got, tc.wantReason)
 			}
 		})
+	}
+
+	// Positive edge cases: omitted/empty subDir, lowercase ondelete, octal mountPermissions,
+	// empty-value selector key present on node, admission-default taints, PreferNoSchedule taint,
+	// and genuinely absent Unbounded-Net installation.
+	positiveCases := []struct {
+		name   string
+		mutate func(*flexPoolFixture)
+	}{
+		{
+			name:   "omitted subDir uses csi-driver-nfs PV-name default",
+			mutate: func(f *flexPoolFixture) { delete(f.storageClass.Parameters, "subDir") },
+		},
+		{
+			name:   "empty subDir uses csi-driver-nfs PV-name default",
+			mutate: func(f *flexPoolFixture) { f.storageClass.Parameters["subDir"] = "" },
+		},
+		{
+			name: "namespace+name subDir, lowercase ondelete, octal mountPermissions, and nfs4 fstype",
+			mutate: func(f *flexPoolFixture) {
+				delete(f.storageClass.Parameters, "onDelete")
+				f.storageClass.Parameters["ondelete"] = "delete"
+				f.storageClass.Parameters["subDir"] = "${pvc.metadata.namespace}/${pvc.metadata.name}"
+				f.storageClass.Parameters["mountPermissions"] = "0770"
+				f.storageClass.Parameters["csi.storage.k8s.io/fstype"] = "nfs4"
+			},
+		},
+		{
+			name: "selector key with empty value present on node plus PreferNoSchedule and admission-default taints",
+			mutate: func(f *flexPoolFixture) {
+				f.runtimeClass.Scheduling.NodeSelector["extra-flag"] = ""
+				f.node.Labels["extra-flag"] = ""
+				f.node.Spec.Taints = append(f.node.Spec.Taints,
+					corev1.Taint{Key: "spot", Value: "true", Effect: corev1.TaintEffectPreferNoSchedule},
+					corev1.Taint{Key: "node.kubernetes.io/memory-pressure", Effect: corev1.TaintEffectNoSchedule},
+					corev1.Taint{Key: "node.kubernetes.io/unreachable", Effect: corev1.TaintEffectNoExecute},
+				)
+			},
+		},
+		{
+			name: "genuinely absent Unbounded-Net installation",
+			mutate: func(f *flexPoolFixture) {
+				f.unboundedCM = nil
+				f.unbNodePod = nil
+				f.unbProxyPod = nil
+			},
+		},
+	}
+	for _, tc := range positiveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHealthyFlexPoolFixture()
+			tc.mutate(fx)
+			got, err := (&sandboxplatform.KubernetesPoolInspector{APIReader: fx.client(t)}).InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !got.Ready || got.ReadyNodeCount != 1 {
+				t.Fatalf("got %+v, want Ready=true ReadyNodeCount=1", got)
+			}
+		})
+	}
+}
+
+func TestMultiWorkerPoolRequiresEveryEligibleWorkerHealthyWhileSkippingCordonedOrNotReadyPeers(t *testing.T) {
+	ctx := context.Background()
+	fx := newHealthyFlexPoolFixture()
+	kube := fx.client(t)
+
+	peer := fx.node.DeepCopy()
+	peer.Name = "flex-pool-a-2"
+	peer.ResourceVersion = ""
+	if err := kube.Create(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second eligible worker missing CSINode fails the pool (Pods could land on flex-pool-a-2 and fail mount).
+	inspector := &sandboxplatform.KubernetesPoolInspector{APIReader: kube}
+	gotMissingCSI, err := inspector.InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMissingCSI.Ready || gotMissingCSI.Reason != "StorageDriverUnavailable" {
+		t.Fatalf("expected StorageDriverUnavailable when 1 of 2 eligible workers lacks CSI, got %+v", gotMissingCSI)
+	}
+
+	// Cordoning flex-pool-a-2 excludes it from eligible scheduling targets, leaving flex-pool-a-1 Ready (count=1).
+	peer.Spec.Unschedulable = true
+	if err := kube.Update(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	gotCordonedPeer, err := inspector.InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotCordonedPeer.Ready || gotCordonedPeer.ReadyNodeCount != 1 {
+		t.Fatalf("expected ReadyNodeCount=1 when broken peer is cordoned, got %+v", gotCordonedPeer)
+	}
+
+	// A NotReady uncordoned peer is also excluded from per-worker checks, leaving flex-pool-a-1 Ready (count=1).
+	peer.Spec.Unschedulable = false
+	if err := kube.Update(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	peer.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	if err := kube.Status().Update(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	gotNotReadyPeer, err := inspector.InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotNotReadyPeer.Ready || gotNotReadyPeer.ReadyNodeCount != 1 {
+		t.Fatalf("expected ReadyNodeCount=1 when broken peer is NotReady, got %+v", gotNotReadyPeer)
+	}
+
+	// Mark flex-pool-a-2 Ready again and add its CSINode, Cilium, and Unbounded Pods -> ReadyNodeCount=2.
+	peer.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	if err := kube.Status().Update(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	peerCSI := fx.csiNode.DeepCopy()
+	peerCSI.Name = "flex-pool-a-2"
+	peerCSI.ResourceVersion = ""
+	peerCilium := fx.ciliumPod.DeepCopy()
+	peerCilium.Name = "cilium-flex-a-2"
+	peerCilium.ResourceVersion = ""
+	peerCilium.Spec.NodeName = "flex-pool-a-2"
+	peerUnbNode := fx.unbNodePod.DeepCopy()
+	peerUnbNode.Name = "unbounded-net-node-flex-a-2"
+	peerUnbNode.ResourceVersion = ""
+	peerUnbNode.Spec.NodeName = "flex-pool-a-2"
+	peerUnbProxy := fx.unbProxyPod.DeepCopy()
+	peerUnbProxy.Name = "unbounded-net-kube-proxy-flex-site-a-2"
+	peerUnbProxy.ResourceVersion = ""
+	peerUnbProxy.Spec.NodeName = "flex-pool-a-2"
+	for _, obj := range []client.Object{peerCSI, peerCilium, peerUnbNode, peerUnbProxy} {
+		if err := kube.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotBothReady, err := inspector.InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotBothReady.Ready || gotBothReady.ReadyNodeCount != 2 {
+		t.Fatalf("expected ReadyNodeCount=2 when both eligible workers are healthy, got %+v", gotBothReady)
 	}
 }
 

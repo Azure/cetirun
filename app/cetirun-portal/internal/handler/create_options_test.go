@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -757,5 +758,187 @@ func TestCreateOptionsBlocksWhenSelectedTeamSandboxPoolNotReady(t *testing.T) {
 	ready := readCreateOptions(t, h, team.Name)
 	if ready.Blocked != nil {
 		t.Fatalf("expected unblocked options when Sandbox is Ready=True, got %+v", ready.Blocked)
+	}
+
+	// Ready=Unknown also blocks new creates while keeping policy-filtered options intact
+	// (including CustomAllowed for permitted Custom Agent Identity retries).
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: policy.Name}, policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeHermes, api.AgentTypeCustom}
+	policy.Spec.AgentIdentity = api.AgentPolicyAgentIdentity{
+		Allowed:            true,
+		CredentialServices: []string{"azure-resource-manager"},
+	}
+	if err := fc.Update(context.Background(), policy); err != nil {
+		t.Fatal(err)
+	}
+	h.Config.AgentIdentityEnabled = true
+	h.Config.AgentToolsEnabled = true
+	h.Config.AgentToolsRuntimeTypes = []string{"custom"}
+
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: unreadyBox.Name}, unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+	unreadyBox.Status.Conditions[0].Status = metav1.ConditionUnknown
+	unreadyBox.Status.Conditions[0].Reason = "PrerequisitesUnavailable"
+	if err := fc.Update(context.Background(), unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+	unknownOpts := readCreateOptions(t, h, team.Name)
+	if unknownOpts.Blocked == nil || unknownOpts.Blocked.Code != "sandbox_not_ready" {
+		t.Fatalf("expected sandbox_not_ready on Ready=Unknown, got %+v", unknownOpts.Blocked)
+	}
+	if !unknownOpts.AgentIdentity.CustomAllowed {
+		t.Fatalf("expected CustomAllowed=true to be computed before sandbox_not_ready block, got %+v", unknownOpts.AgentIdentity)
+	}
+}
+
+func TestRegistryRetryRevalidatesPersistedPolicyEvenWhenSandboxBecomesUnready(t *testing.T) {
+	failing := true
+	h, fc := registryHandler(t, &failing)
+	team, policy := creationPolicy()
+	team.Name = "aks"
+	policy.Spec.ModelAccess.Copilot.Allowed = true
+	existingTeam, err := h.Kube.GetTeam(context.Background(), "aks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingTeam.Spec = team.Spec
+	if err := fc.Update(context.Background(), existingTeam); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), policy); err != nil {
+		t.Fatal(err)
+	}
+	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
+	h.Config.AIGatewayEnabled = true
+	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
+	configured, _ := creationPolicyHandler(team, policy)
+	h.Config.SandboxRuntimes = configured.Config.SandboxRuntimes
+	original := createdPartialRegistryForPolicy(t, h)
+	if !original.Spec.GitHubCopilotEnabled() {
+		t.Fatal("fixture must persist Copilot on")
+	}
+
+	// Revoke Copilot AND mark the bound Sandbox Ready=False before the matched retry.
+	currentPolicy, err := h.Kube.GetAgentPolicy(context.Background(), policy.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentPolicy.Spec.ModelAccess.Copilot.Allowed = false
+	if err := fc.Update(context.Background(), currentPolicy); err != nil {
+		t.Fatal(err)
+	}
+	unreadyBox := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
+		Status: api.SandboxConfigurationStatus{
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{{
+				Type:               api.ConditionReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: 1,
+				Reason:             "PoolNodesUnavailable",
+				Message:            "Pool has 0 Ready nodes.",
+			}},
+		},
+	}
+	if err := fc.Create(context.Background(), unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+
+	failing = false
+	w := httptest.NewRecorder()
+	h.CreateInstance(w, registryRequest(http.MethodPost, registryCreateBody, nil))
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "invalid_model_access" {
+		t.Fatalf("persisted-source retry with Ready=False Sandbox: %d %s", w.Code, w.Body.String())
+	}
+	if h.Kube.RegistryAuthConfigured(context.Background(), original) {
+		t.Fatal("retry wrote credentials for a now-forbidden persisted source when Sandbox was Ready=False")
+	}
+}
+
+func TestCustomIdentityRegistryRetrySucceedsWhenSandboxBecomesUnready(t *testing.T) {
+	failing := true
+	h, fc := registryHandler(t, &failing)
+	team, policy := creationPolicy()
+	team.Name = "aks"
+	policy.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeCustom}
+	policy.Spec.AgentIdentity = api.AgentPolicyAgentIdentity{
+		Allowed:            true,
+		CredentialServices: []string{"azure-resource-manager"},
+	}
+	existingTeam, err := h.Kube.GetTeam(context.Background(), "aks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingTeam.Spec = team.Spec
+	if err := fc.Update(context.Background(), existingTeam); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Create(context.Background(), policy); err != nil {
+		t.Fatal(err)
+	}
+	replaceTestCatalog(t, fc, catalogConfigMap("gpt-6-mini"))
+	h.Config.AIGatewayEnabled = true
+	h.Config.AIGatewayCatalogNamespace = "cetirun-system"
+	h.Config.AgentIdentityEnabled = true
+	h.Config.AgentToolsEnabled = true
+	h.Config.AgentToolsRuntimeTypes = []string{"custom"}
+
+	customBody := `{"instanceName":"research","agent":{"type":"custom","image":"` + managementImage + `"},"team":"aks","agentIdentityEnabled":true,"registryAuth":{"username":"registry-user","password":"synthetic-write-only-token"}}`
+	firstReq := withAgentIdentityClaims(
+		registryRequest(http.MethodPost, customBody, nil),
+		"alice", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+	)
+	w1 := httptest.NewRecorder()
+	h.CreateInstance(w1, firstReq)
+	if w1.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected initial partial registry create 503, got %d %s", w1.Code, w1.Body.String())
+	}
+
+	unreadyBox := &api.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Generation: 1},
+		Spec:       api.SandboxSpec{Type: api.SandboxContainer, Pool: "flex-pool-a"},
+		Status: api.SandboxConfigurationStatus{
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{{
+				Type:               api.ConditionReady,
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: 1,
+				Reason:             "PoolNodesUnavailable",
+				Message:            "Pool has 0 Ready nodes.",
+			}},
+		},
+	}
+	if err := fc.Create(context.Background(), unreadyBox); err != nil {
+		t.Fatal(err)
+	}
+
+	// Matched retry on Custom + AgentIdentity succeeds despite Ready=False Sandbox.
+	failing = false
+	retryReq := withAgentIdentityClaims(
+		registryRequest(http.MethodPost, customBody, nil),
+		"alice", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+	)
+	w2 := httptest.NewRecorder()
+	h.CreateInstance(w2, retryReq)
+	if w2.Code != http.StatusOK && w2.Code != http.StatusCreated {
+		t.Fatalf("permitted Custom identity retry failed when Sandbox was Ready=False: %d %s", w2.Code, w2.Body.String())
+	}
+
+	// A brand-new create with Custom + AgentIdentity is blocked by sandbox_not_ready (409), not unsupported_custom_feature (400).
+	h.Config.MaxInstancesPerUser = 5
+	newBody := strings.Replace(customBody, `"instanceName":"research"`, `"instanceName":"second"`, 1)
+	newReq := withAgentIdentityClaims(
+		registryRequest(http.MethodPost, newBody, nil),
+		"alice", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+	)
+	newReq.Header.Set("Idempotency-Key", "synthetic-create-request-0002")
+	w3 := httptest.NewRecorder()
+	h.CreateInstance(w3, newReq)
+	if w3.Code != http.StatusConflict || errorCode(t, w3) != "sandbox_not_ready" {
+		t.Fatalf("expected 409 sandbox_not_ready for new Custom identity create, got %d %s", w3.Code, w3.Body.String())
 	}
 }
