@@ -98,7 +98,7 @@ export function SandboxListPage() {
                   {box.deleting
                     ? <StatusLabel tone="informative">Deleting</StatusLabel>
                     : <StatusLabel tone={box.ready === "True" ? "success" : box.ready === "False" ? "danger" : "subtle"}>{box.ready}</StatusLabel>}
-                  {!box.deleting && box.ready === "False" && readinessDetails(box) && (
+                  {!box.deleting && box.ready === "False" && expanded !== box.name && readinessDetails(box) && (
                     <Text block size={200} style={{ marginTop: 4 }}>{readinessDetails(box)}</Text>
                   )}
                 </TableCell>

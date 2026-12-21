@@ -37,10 +37,12 @@ const (
 	// PoolStatusConfigMapName is the Operator-published ConfigMap exposing live
 	// named-pool readiness to the Portal without granting cluster-wide Node or
 	// kube-system RBAC to the Portal ServiceAccount.
-	PoolStatusConfigMapName = "cetirun-sandbox-pool-status"
-	PoolStatusKey           = "pool-status.json"
-	PoolStatusVersion       = "v1"
-	MaxPoolStatusBytes      = 256 * 1024
+	PoolStatusConfigMapName     = "cetirun-sandbox-pool-status"
+	PoolStatusKey               = "pool-status.json"
+	PoolStatusVersion           = "v1"
+	MaxPoolStatusBytes          = 256 * 1024
+	PoolStatusHeartbeatInterval = time.Minute
+	MaxPoolStatusStaleness      = 3 * time.Minute
 
 	nodeRestrictionLabelPrefix   = "node-restriction.kubernetes.io/"
 	flexTaintKey                 = "cetirun.microsoft.com/flex"
@@ -435,12 +437,13 @@ func SyncPoolStatusConfigMap(ctx context.Context, writer client.Client, apiReade
 		poolsStatus[name] = readiness
 	}
 
+	observedNow := configurationNow(now)
 	desired := PoolStatusDocument{
 		Version:               PoolStatusVersion,
 		PlatformConfigMapName: platformConfigMapName,
 		PlatformConfigMapUID:  cm.UID,
 		PlatformContentSHA256: sha256Hex(rawPlatform),
-		ObservedAt:            metav1.NewTime(configurationNow(now)),
+		ObservedAt:            metav1.NewTime(observedNow),
 		Pools:                 poolsStatus,
 	}
 
@@ -451,10 +454,13 @@ func SyncPoolStatusConfigMap(ctx context.Context, writer client.Client, apiReade
 	}
 	if err == nil {
 		if current, decErr := decodePoolStatusDocument(existing.Data[PoolStatusKey]); decErr == nil {
+			age := observedNow.Sub(current.ObservedAt.Time)
 			if current.Version == desired.Version &&
 				current.PlatformConfigMapName == desired.PlatformConfigMapName &&
 				current.PlatformConfigMapUID == desired.PlatformConfigMapUID &&
 				current.PlatformContentSHA256 == desired.PlatformContentSHA256 &&
+				!current.ObservedAt.IsZero() &&
+				age >= 0 && age < PoolStatusHeartbeatInterval &&
 				reflect.DeepEqual(current.Pools, desired.Pools) {
 				return nil
 			}
@@ -493,7 +499,7 @@ func SyncPoolStatusConfigMap(ctx context.Context, writer client.Client, apiReade
 	return nil
 }
 
-func readBoundPoolStatusMap(ctx context.Context, reader client.Reader, namespace, platformName string, platformUID types.UID, rawPlatform string) map[string]PoolReadiness {
+func readBoundPoolStatusMap(ctx context.Context, reader client.Reader, namespace, platformName string, platformUID types.UID, rawPlatform string, now func() time.Time) map[string]PoolReadiness {
 	if reader == nil || platformName == PoolStatusConfigMapName {
 		return nil
 	}
@@ -511,8 +517,16 @@ func readBoundPoolStatusMap(ctx context.Context, reader client.Reader, namespace
 	if doc.Version != PoolStatusVersion ||
 		doc.PlatformConfigMapName != platformName ||
 		doc.PlatformConfigMapUID != platformUID ||
-		doc.PlatformContentSHA256 != sha256Hex(rawPlatform) {
+		doc.PlatformContentSHA256 != sha256Hex(rawPlatform) ||
+		doc.ObservedAt.IsZero() {
 		return nil
+	}
+	observedNow := configurationNow(now)
+	if !observedNow.IsZero() {
+		age := observedNow.Sub(doc.ObservedAt.Time)
+		if age > MaxPoolStatusStaleness || age < -time.Minute {
+			return nil
+		}
 	}
 	return doc.Pools
 }
@@ -620,6 +634,13 @@ func validateFlexNFSStorageClass(sc *storagev1.StorageClass) string {
 	if strings.TrimSpace(sc.Parameters["share"]) == "" {
 		return "parameters.share is required"
 	}
+	subDir := strings.ToLower(strings.TrimSpace(sc.Parameters["subDir"]))
+	hasUniqueSubDir := strings.Contains(subDir, "${pv.metadata.name}") ||
+		strings.Contains(subDir, "${pvc.metadata.uid}") ||
+		(strings.Contains(subDir, "${pvc.metadata.namespace}") && strings.Contains(subDir, "${pvc.metadata.name}"))
+	if !hasUniqueSubDir {
+		return "parameters.subDir must isolate each volume (for example ${pv.metadata.name})"
+	}
 	hasNFSv41 := false
 	hasHard := false
 	for _, rawOpt := range sc.MountOptions {
@@ -653,6 +674,10 @@ func validateFlexCiliumConfig(data map[string]string) string {
 	}
 	if strings.EqualFold(strings.TrimSpace(data["bpf-lb-sock"]), "true") {
 		return "bpf-lb-sock must not be true"
+	}
+	if strings.EqualFold(strings.TrimSpace(data["enable-wireguard"]), "true") ||
+		strings.EqualFold(strings.TrimSpace(data["enable-ipsec"]), "true") {
+		return "Cilium encryption must be disabled when using Unbounded-Net tunnels"
 	}
 	if rawMTU := strings.TrimSpace(data["mtu"]); rawMTU != "" {
 		mtu, err := strconv.Atoi(rawMTU)

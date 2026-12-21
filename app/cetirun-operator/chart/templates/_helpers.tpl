@@ -74,7 +74,7 @@ Otherwise: repository:tag
 {{- if not (and $sources.enabled (eq $sources.placementConfigMapName .Values.sandboxAdmission.placementConfigMapName)) -}}
 {{- fail "sandboxSources.placementConfigMapName requires enabled sources and the same admission placement registry" -}}
 {{- end -}}
-{{- if or (eq $sources.placementConfigMapName $sources.platformConfigMapName) (eq $sources.placementConfigMapName $sources.skillsCatalogConfigMapName) (gt (len $sources.placementConfigMapName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sources.placementConfigMapName)) -}}
+{{- if or (eq $sources.placementConfigMapName $sources.platformConfigMapName) (eq $sources.placementConfigMapName $sources.skillsCatalogConfigMapName) (eq $sources.placementConfigMapName "cetirun-sandbox-pool-status") (gt (len $sources.placementConfigMapName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sources.placementConfigMapName)) -}}
 {{- fail "sandboxSources.placementConfigMapName must be a separate valid ConfigMap name" -}}
 {{- end -}}
 {{- end -}}
@@ -85,7 +85,7 @@ Otherwise: repository:tag
 {{- if not (and $sources.enabled $sources.bootstrapOwnedPrerequisites) -}}
 {{- fail "sandboxSources.skillsCatalogConfigMapName requires enabled owned bootstrap" -}}
 {{- end -}}
-{{- if or (eq $sources.skillsCatalogConfigMapName $sources.platformConfigMapName) (gt (len $sources.skillsCatalogConfigMapName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sources.skillsCatalogConfigMapName)) -}}
+{{- if or (eq $sources.skillsCatalogConfigMapName $sources.platformConfigMapName) (eq $sources.skillsCatalogConfigMapName "cetirun-sandbox-pool-status") (gt (len $sources.skillsCatalogConfigMapName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sources.skillsCatalogConfigMapName)) -}}
 {{- fail "sandboxSources.skillsCatalogConfigMapName must be a separate valid ConfigMap name" -}}
 {{- end -}}
 {{- end -}}
@@ -97,6 +97,9 @@ Otherwise: repository:tag
 {{- end -}}
 {{- if not (and .Values.sandboxAdmission.enabled .Values.sandboxAdmission.enforce .Values.sandboxAdmission.podsEnabled) -}}
 {{- fail "sandboxSources.enabled requires enforced Sandbox configuration and Pod admission" -}}
+{{- end -}}
+{{- if eq $sources.platformConfigMapName "cetirun-sandbox-pool-status" -}}
+{{- fail "sandboxSources.platformConfigMapName cannot use the reserved cetirun-sandbox-pool-status name" -}}
 {{- end -}}
 {{- range $field := list "platformConfigMapName" "homeClaimName" "skillsClaimName" -}}
 {{- $name := get $sources $field -}}

@@ -229,7 +229,7 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "PoolNodesUnavailable" {
 		t.Fatalf("Sandbox Ready condition = %+v, want False/PoolNodesUnavailable", cond)
 	}
-	catOpts, err := (sandboxcatalog.Reader{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform"}).StorageOptions(ctx)
+	catOpts, err := (sandboxcatalog.Reader{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform", Now: now}).StorageOptions(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "PrerequisitesReady" {
 		t.Fatalf("Sandbox Ready condition after node join = %+v, want True/PrerequisitesReady", cond)
 	}
-	catOpts, err = (sandboxcatalog.Reader{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform"}).StorageOptions(ctx)
+	catOpts, err = (sandboxcatalog.Reader{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform", Now: now}).StorageOptions(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -115,7 +115,8 @@ func (h *InstanceHandler) resolveCreationOptions(r *http.Request, requestedTeam 
 					return block("sandbox_unavailable", "The selected Team's Sandbox is being deleted")
 				}
 				for _, cond := range box.Status.Conditions {
-					if cond.Type == api.ConditionReady && cond.ObservedGeneration == box.Generation && cond.Status == metav1.ConditionFalse {
+					if cond.Type == api.ConditionReady && cond.ObservedGeneration == box.Generation &&
+						(cond.Status == metav1.ConditionFalse || cond.Status == metav1.ConditionUnknown) {
 						detail := strings.TrimSpace(cond.Message)
 						if detail == "" {
 							detail = cond.Reason

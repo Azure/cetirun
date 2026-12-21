@@ -7,6 +7,7 @@ package sandboxcatalog
 
 import (
 	"context"
+	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxplatform"
@@ -57,11 +58,12 @@ type Reader struct {
 	APIReader client.Reader
 	Namespace string
 	Name      string
+	Now       func() time.Time
 }
 
 // StorageOptions returns the currently usable approved StorageClasses.
 func (r Reader) StorageOptions(ctx context.Context) (Options, error) {
-	options, err := (&sandboxplatform.KubernetesSource{APIReader: r.APIReader, Namespace: r.Namespace, Name: r.Name}).StorageOptions(ctx)
+	options, err := (&sandboxplatform.KubernetesSource{APIReader: r.APIReader, Namespace: r.Namespace, Name: r.Name, Now: r.Now}).StorageOptions(ctx)
 	if err != nil {
 		return Options{StorageClasses: []StorageClass{}, HomeAccessModes: map[api.SandboxType][]corev1.PersistentVolumeAccessMode{}}, err
 	}

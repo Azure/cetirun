@@ -450,6 +450,7 @@ class SandboxAdmissionChartTests(unittest.TestCase):
             ("another-registry", "sandbox-placement", True),
             ("sandbox-placement", "sandbox-placement", False),
             ("sandbox-platform", "sandbox-platform", True),
+            ("cetirun-sandbox-pool-status", "cetirun-sandbox-pool-status", True),
         ):
             with self.subTest(admission_name=admission_name, selected=selected, enabled=enabled):
                 self.assert_rejected(
@@ -458,6 +459,11 @@ class SandboxAdmissionChartTests(unittest.TestCase):
                     values={"sandboxSources": {"enabled": enabled, "platformConfigMapName": "sandbox-platform",
                                               "placementConfigMapName": selected}},
                 )
+        self.assert_rejected(
+            self.enforced_values(podsEnabled=True),
+            "cetirun-sandbox-pool-status",
+            values={"sandboxSources": {"enabled": True, "platformConfigMapName": "cetirun-sandbox-pool-status"}},
+        )
 
     def test_kubernetes_sources_skills_catalog_adds_only_controller_setting_and_pv_get(self):
         admission = self.enforced_values(podsEnabled=True)

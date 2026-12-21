@@ -327,8 +327,18 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			wantReason: "InvalidStorageConfiguration",
 		},
 		{
+			name:       "NFS StorageClass missing unique subDir",
+			mutate:     func(f *flexPoolFixture) { f.storageClass.Parameters["subDir"] = "${pvc.metadata.namespace}" },
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
 			name:       "Cilium tunnel routing mode",
 			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["routing-mode"] = "tunnel" },
+			wantReason: "CNIConfigurationInvalid",
+		},
+		{
+			name:       "Cilium WireGuard encryption enabled",
+			mutate:     func(f *flexPoolFixture) { f.ciliumCM.Data["enable-wireguard"] = "true" },
 			wantReason: "CNIConfigurationInvalid",
 		},
 		{
@@ -432,25 +442,56 @@ func TestSyncPoolStatusConfigMapAndStorageOptionsBinding(t *testing.T) {
 	}
 	rvBefore := statusCM.ResourceVersion
 
-	// Idempotent re-sync with identical state must not rewrite the ConfigMap even when clock advances.
-	if err := sandboxplatform.SyncPoolStatusConfigMap(ctx, kube, kube, inspector, "cetirun-system", "sandbox-platform", func() time.Time { return t0.Add(time.Minute) }); err != nil {
+	// Idempotent re-sync within the 60s heartbeat window must not rewrite the ConfigMap.
+	if err := sandboxplatform.SyncPoolStatusConfigMap(ctx, kube, kube, inspector, "cetirun-system", "sandbox-platform", func() time.Time { return t0.Add(30 * time.Second) }); err != nil {
 		t.Fatalf("second SyncPoolStatusConfigMap failed: %v", err)
 	}
 	if err := kube.Get(ctx, client.ObjectKey{Namespace: "cetirun-system", Name: sandboxplatform.PoolStatusConfigMapName}, statusCM); err != nil {
 		t.Fatal(err)
 	}
 	if statusCM.ResourceVersion != rvBefore {
-		t.Fatalf("unchanged pool status rewrote ConfigMap: rv %s -> %s", rvBefore, statusCM.ResourceVersion)
+		t.Fatalf("sub-minute unchanged pool status rewrote ConfigMap: rv %s -> %s", rvBefore, statusCM.ResourceVersion)
 	}
 
-	// StorageOptions surfaces bound Pool.Status.
-	src := &sandboxplatform.KubernetesSource{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform"}
+	// StorageOptions surfaces bound Pool.Status when fresh, and drops it once stale (> 3m).
+	src := &sandboxplatform.KubernetesSource{
+		APIReader: kube,
+		Namespace: "cetirun-system",
+		Name:      "sandbox-platform",
+		Now:       func() time.Time { return t0.Add(30 * time.Second) },
+	}
 	opts, err := src.StorageOptions(ctx)
 	if err != nil {
 		t.Fatalf("StorageOptions failed: %v", err)
 	}
 	if len(opts.Pools) != 1 || opts.Pools[0].Status == nil || !opts.Pools[0].Status.Ready || opts.Pools[0].Status.ReadyNodeCount != 1 {
 		t.Fatalf("unexpected pool options: %+v", opts.Pools)
+	}
+
+	srcExpired := &sandboxplatform.KubernetesSource{
+		APIReader: kube,
+		Namespace: "cetirun-system",
+		Name:      "sandbox-platform",
+		Now:       func() time.Time { return t0.Add(4 * time.Minute) },
+	}
+	optsExpired, err := srcExpired.StorageOptions(ctx)
+	if err != nil {
+		t.Fatalf("StorageOptions expired check failed: %v", err)
+	}
+	if len(optsExpired.Pools) != 1 || optsExpired.Pools[0].Status != nil {
+		t.Fatalf("expected stale (>3m) pool status to be dropped, got %+v", optsExpired.Pools)
+	}
+
+	// Heartbeat re-sync after >= 60s refreshes ObservedAt so active Operators keep status fresh.
+	if err := sandboxplatform.SyncPoolStatusConfigMap(ctx, kube, kube, inspector, "cetirun-system", "sandbox-platform", func() time.Time { return t0.Add(2 * time.Minute) }); err != nil {
+		t.Fatalf("heartbeat SyncPoolStatusConfigMap failed: %v", err)
+	}
+	optsRefreshed, err := srcExpired.StorageOptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(optsRefreshed.Pools) != 1 || optsRefreshed.Pools[0].Status == nil || !optsRefreshed.Pools[0].Status.Ready {
+		t.Fatalf("expected refreshed heartbeat status to be valid at t0+4m, got %+v", optsRefreshed.Pools)
 	}
 
 	// Editing platform.json invalidates stale pool status until Operator syncs the new revision.

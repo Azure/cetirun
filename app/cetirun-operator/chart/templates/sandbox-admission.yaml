@@ -15,7 +15,7 @@
 {{- if not (and $admission.enabled $admission.enforce $admission.podsEnabled (eq $admission.validationMode "strict")) -}}
 {{- fail "sandboxAdmission coordination requires strict, enabled and enforced configuration and Pod admission" -}}
 {{- end -}}
-{{- if or (eq $coordinationName "") (gt (len $coordinationName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $coordinationName)) (eq $coordinationName $placementName) (eq $coordinationName .Values.sandboxSources.platformConfigMapName) (eq $coordinationName .Values.sandboxSources.skillsCatalogConfigMapName) -}}
+{{- if or (eq $coordinationName "") (gt (len $coordinationName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $coordinationName)) (eq $coordinationName $placementName) (eq $coordinationName .Values.sandboxSources.platformConfigMapName) (eq $coordinationName .Values.sandboxSources.skillsCatalogConfigMapName) (eq $coordinationName "cetirun-sandbox-pool-status") -}}
 {{- fail "sandboxAdmission.coordinationConfigMapName must be a separate valid ConfigMap name" -}}
 {{- end -}}
 {{- if or (eq $coordinationUID "") (gt (len $coordinationUID) 128) (not (regexMatch "^[!-~]+$" $coordinationUID)) -}}

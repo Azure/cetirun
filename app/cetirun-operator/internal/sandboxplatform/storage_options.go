@@ -58,7 +58,7 @@ type StorageOptions struct {
 func (s *KubernetesSource) StorageOptions(ctx context.Context) (StorageOptions, error) {
 	empty := StorageOptions{StorageClasses: []StorageOption{}, HomeAccessModes: map[api.SandboxType][]corev1.PersistentVolumeAccessMode{}}
 	if s == nil || s.APIReader == nil || len(validation.IsDNS1123Label(s.Namespace)) != 0 ||
-		len(validation.IsDNS1123Subdomain(s.Name)) != 0 {
+		len(validation.IsDNS1123Subdomain(s.Name)) != 0 || s.Name == PoolStatusConfigMapName {
 		return empty, fmt.Errorf("%w: an authoritative reader and explicit valid configuration namespace/name are required", sandboxpolicy.ErrUnavailable)
 	}
 	configuration, err := s.readConfiguration(ctx)
@@ -90,7 +90,7 @@ func (s *KubernetesSource) StorageOptions(ctx context.Context) (StorageOptions, 
 		})
 	}
 	options.AllowedHomeStorageClasses = defaultStorageOptionsFromConfiguration(document, current)
-	poolStatuses := readBoundPoolStatusMap(ctx, s.APIReader, s.Namespace, s.Name, configuration.UID, configuration.Data[ConfigurationKey])
+	poolStatuses := readBoundPoolStatusMap(ctx, s.APIReader, s.Namespace, s.Name, configuration.UID, configuration.Data[ConfigurationKey], s.Now)
 	options.Pools = poolStorageOptionsFromConfiguration(document, current, poolStatuses)
 	// Repeat the direct reads for each returned option so a result cannot combine
 	// a previously observed identity with a replacement made during this capture.
