@@ -329,23 +329,73 @@ root. Pool exports therefore require `no_root_squash` (see
   as `noresvport` is not set and the NFS IP is not in `nonMasqueradeCIDRs`).
   Never include another Flex pool's worker IPs or share one export directory
   across pools.
-- When exporting `/srv/nfs` with `sync`, place `/srv/nfs` on a **dedicated data
-  disk with host caching `None`** (for example, Premium SSD v2 `--caching None`,
-  ~2–3 ms commit RTT) rather than a `ReadWrite`-cached VM OS disk (~17–19 ms
-  commit RTT even at high IOPS), which otherwise slows concurrent OpenClaw cold
-  starts (`init-home-data` / `doctor`) past the startup probe.
+- Keep `sync` and use a **dedicated data disk with host caching `None`**.
+  In [the NFS tests](https://github.com/Azure/cetirun/issues/814), commits took
+  2–3 ms on Premium SSD v2 with `--caching None` and 17–19 ms on the cached OS disk.
+  Slow storage delays both initialization and gateway startup.
+  The gateway startup probe does not include `init-home-data` or `doctor`.
 - Ubuntu 24.04 `nfs-kernel-server` defaults to `manage-gids=y`; custom test Pods
   mounting an export should set `runAsGroup: 1024` alongside `runAsUser: 1024`
   and `fsGroup: 1024` (matching CetiRun Agent containers).
 - `csi-driver-nfs` does not enforce `Sandbox.spec.storage.home.size` and reports
   whole-export capacity in `kubelet_volume_stats_*`.
-- Hermes renders `database.journal_mode: delete` on `nfs.csi.k8s.io` HOME
-  volumes because SQLite WAL is unsafe on Linux NFS.
+- For a Hermes Sandbox on `nfs.csi.k8s.io`, use an Operator, Agent chart and
+  image with NFS support. The Operator selects `database.journal_mode: delete`.
+  Do not remove SQLite recovery files (`-journal`, `-wal` or `-shm`) to force a start.
 - Stock `UNBOUNDED-MASQUERADE` applies on each gateway host's default IPv4
   interface: ensure every eligible `flex-gw-*` member (including any standby)
   routes the pool's NFS export out that masqueraded interface, or configure
   equivalent scoped SNAT on a separate storage NIC so the export ACL stays
   narrow to the pool's worker IPs and dedicated `flex-gw-*` IPs.
+
+### Check NFS capacity before restarts
+
+Allow about 4 GB per running OpenClaw 2026.9.6 Agent in addition to user data.
+The gateway writes plugin captures at every start. If shutdown interrupts
+cleanup, the old captures can overlap with the new ones. Allow space for
+both. Repeated restarts can leave more copies. Check free space once per
+export, not once per PVC.
+
+Check both server and disk throughput before a platform upgrade.
+In [a six-Pod test](https://github.com/Azure/cetirun/issues/814#issuecomment-7933598996),
+the disk reached its 125 MB/s limit for 7–10 minutes. All six gateways
+passed their startup probes. This result is not a limit on Agent count.
+
+A platform upgrade can restart many Agents without changing their pinned
+Agent charts. Charts with `openclaw-doctor.sh` can skip `doctor` when the
+inputs match the last successful run. This does not skip the gateway's writes.
+Create Agents and [upgrade their charts](../../../site/content/en/docs/operations/agent-lifecycle.md#pin-and-update-a-chart)
+in batches. Wait for each batch to become ready before starting the next.
+
+### Check the pool before starting Agents
+
+The deployment [storage checks](../../../site/content/en/docs/operations/troubleshooting.md#preflight-messages)
+do not mount a volume. A ready NFS DaemonSet replica does not prove that each
+eligible worker has registered the driver.
+
+After you create the example Sandbox, check its current `Ready` condition.
+Replace `flex-site-a` with your Sandbox name.
+
+```bash
+kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+  get sandboxes.cetirun.microsoft.com flex-site-a \
+  -o jsonpath='{.metadata.generation}{"\n"}{range .status.conditions[?(@.type=="Ready")]}{.observedGeneration}{" "}{.status}{" "}{.reason}{"\n"}{end}'
+```
+
+Wait for matching generations and `True`. If the condition is missing or
+out of date, check the Operator.
+
+- For `False` with `RuntimeUnavailable`, first check the registration in
+  `platform.json` for the pool in `Sandbox.spec.pool`.
+  [The example](platform-v2.json.example) sets
+  `pools.flex-site-a.registration.Available` to `false`.
+  The Portal omits disabled pools from the choices for a new Sandbox.
+- For `Unknown` with `PrerequisitesUnavailable`, check all RuntimeClass and
+  StorageClass pins in `platform.json`, including those for other pools.
+
+Use the [pool diagnostics](../../../site/content/en/docs/operations/portal-administration.md#check-a-named-pool)
+to investigate pool warnings.
+Still verify the mount and policy on the intended workers.
 
 ## Observability (`cetirun-observability` values overlay and `AlertRule`)
 
@@ -413,10 +463,9 @@ and policy objects (requiring cluster write permissions) before cleaning them up
    ```
 
 2. **Stage 2 active governance verification (`verify-governance`) and `registration-draft`:**
-   `--recovery-evidence` checks cross-tunnel interruption recovery for the large
-   payload probe; verify active/standby `GatewayPool` failover and independent
-   Unbounded-Net / Cilium component restarts as separate operational
-   prerequisites before promoting a pool (`Available: true`, `qualified: true`).
+   Use `--recovery-evidence-file` to report recovery after an interrupted
+   large transfer across the tunnel. Include the results of `GatewayPool`
+   failover and separate restarts of Unbounded-Net and Cilium.
 
    ```bash
    python3 -B scripts/flex-cilium.py verify-governance \
@@ -431,6 +480,12 @@ and policy objects (requiring cluster write permissions) before cleaning them up
      --recovery-evidence-file "$RECOVERY_EVIDENCE_JSON" \
      --isolation-evidence-file "$ISOLATION_EVIDENCE_JSON"
    ```
+
+   `registration-draft` leaves `registration.Available` set to `false`.
+   After you verify the controls and the cluster pins, set
+   `registration.Available: true` only for the approved pool.
+   Keep `platform.adapter.qualified: false`. The Operator rejects `true`
+   for the `native-single-start` profile.
 
 ## Rolling upgrade order (`platform.json` v1 -> v2) and Kata-less clusters
 

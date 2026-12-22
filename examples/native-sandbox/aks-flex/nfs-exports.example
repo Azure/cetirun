@@ -30,8 +30,9 @@
 # 6. When exporting /srv/nfs with 'sync', place /srv/nfs on a dedicated data disk
 #    with host caching disabled (for example, Azure Premium SSD v2 --caching None,
 #    ~2-3 ms commit RTT) rather than a ReadWrite-cached VM OS disk (~17-19 ms
-#    commit RTT even at high IOPS), which otherwise slows concurrent OpenClaw
-#    cold starts (init-home-data / doctor) past the startup probe.
+#    commit RTT even at high IOPS). Slow NFS I/O can delay init-home-data
+#    and doctor, but neither uses the OpenClaw gateway's startup probe budget.
+#    Slow I/O after the gateway container starts can cause probe failures.
 
 # --- Site A NFS server (10.82.1.6): pool flex-site-a ---
 # Worker node(s): 10.82.1.11/32
