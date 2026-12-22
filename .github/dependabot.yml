@@ -45,6 +45,18 @@ updates:
       # cannot update github.com/google/cel-go. Keep the version that
       # k8s.io/apiserver requires; it moves with the Kubernetes modules.
       - dependency-name: "github.com/google/cel-go"
+      # A new Kubernetes minor version needs the controller-runtime minor
+      # version built for it and a change to the k8s.io/kube-openapi replace
+      # in the go.mod files. Upgrade them together by hand. Patch updates
+      # continue.
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "sigs.k8s.io/controller-runtime"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
     groups:
       go-modules:
         patterns:
