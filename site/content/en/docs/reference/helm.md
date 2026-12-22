@@ -312,11 +312,20 @@ and logging is `info`. When the desktop is enabled (the default), the gateway
 attaches to its headed CDP browser. Without the desktop, the gateway defaults to
 headless browser mode.
 
-The chart enables the OpenClaw doctor init step through
-`openclaw.doctor.enabled`. This step runs
-`openclaw doctor --fix --non-interactive --yes` on the persistent home. This is
-a startup mutation, not a read-only diagnostic. The `doctor.enabled` alias must
-also be true for the step to run. Hermes does not run this init container.
+The OpenClaw doctor init container requires both `openclaw.doctor.enabled` and
+its alias `doctor.enabled`. On the first start, it runs
+`openclaw doctor --fix --non-interactive --yes`. This command can change the
+persistent HOME. Hermes does not run this init container.
+
+After a successful run, the container writes `~/.openclaw/.cetirun-doctor-stamp`.
+It records the image reference, hashes of the configuration and extension
+listing, and the Marketplace selection digest.
+If these inputs match on restart, the container skips the command.
+To force another run, delete `~/.openclaw/.cetirun-doctor-stamp` before the next Pod initialization.
+
+At each start, the HOME initializer applies the chart's `plugins.allow` list.
+It keeps the browser permission that doctor added unless the configuration
+disables or denies the browser plugin.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:
@@ -610,8 +619,9 @@ For all values and their defaults, see
 Reconciled (`v2`) native lifetimes use the helper settings of the agent
 chart, not `sandboxSources.helpers`. The chart sets both
 `openclaw.doctor.enabled` and its `doctor.enabled` alias to `true` by default.
-As a result, OpenClaw runs doctor at each Pod initialization, also with
-`sandboxSources.helpers.doctor: false`. Hermes does not run doctor.
+The init container checks the [doctor stamp](#agent-configuration-and-health)
+at each Pod initialization, even with `sandboxSources.helpers.doctor: false`.
+Hermes does not run doctor.
 
 For these lifetimes, `Sandbox.spec.resources.helpers` supplies the resources of
 every init container and Agent sidecar. This includes doctor and the credential

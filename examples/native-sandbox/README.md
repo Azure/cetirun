@@ -302,8 +302,10 @@ sandboxAdmission:
 
 The legacy `sandboxSources.helpers` flags do not control reconciled (`v2`)
 native lifetimes. Those lifetimes use the helper settings of the agent chart.
-By default, OpenClaw doctor runs on each Pod initialization, even if
-`sandboxSources.helpers.doctor` is `false`.
+By default, the OpenClaw doctor init container checks the saved inputs at each
+Pod initialization, even if `sandboxSources.helpers.doctor` is `false`.
+It skips the command if the inputs match the last successful run.
+To force another run, delete `~/.openclaw/.cetirun-doctor-stamp` before the next Pod initialization.
 
 This is an **overlay**, not a complete installation configuration. Supply the
 target's admission TLS/administrator/coordination settings, domain, registry,

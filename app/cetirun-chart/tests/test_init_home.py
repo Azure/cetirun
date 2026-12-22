@@ -1507,7 +1507,35 @@ class OpenClawDoctorStampTests(unittest.TestCase):
             self.assertEqual(len(calls.read_text().splitlines()), 10)
             self.assertTrue(stamp.is_file())
 
-    def test_init_home_preserves_doctor_browser_allow_and_last_touched_version(self):
+    def test_real_extensions_ignore_parent_mtime_but_include_hidden_plugins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "home/.openclaw"
+            extensions = state_dir / "extensions"
+            extensions.mkdir(parents=True)
+            (state_dir / "openclaw.json").write_text("{}")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "openclaw"
+            stub.write_text('#!/bin/sh\necho doctor >> "$DOCTOR_CALLS"\n')
+            stub.chmod(0o755)
+            calls = root / "doctor-calls.log"
+
+            def start(expected_calls):
+                result = self._run_doctor(root, state_dir, bin_dir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(calls.read_text().splitlines()), expected_calls)
+
+            start(1)
+            # Replacing openclaw.json changes this directory's mtime, not the extensions.
+            os.utime(state_dir, (946684800, 946684800))
+            start(1)
+            (extensions / ".custom-plugin").mkdir()
+            start(2)
+            (state_dir / ".cetirun-doctor-stamp").unlink()
+            start(3)
+
+    def test_init_home_replaces_stale_plugin_permissions_and_preserves_doctor_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agent = make_agent("openclaw", root)
@@ -1515,23 +1543,37 @@ class OpenClawDoctorStampTests(unittest.TestCase):
             saved = read_config(agent)
             saved["meta"] = {"lastTouchedVersion": "2026.9.6"}
             saved["plugins"] = {
-                "allow": ["github", "acpx", "browser", "msteams"],
-                "entries": {"github": {"enabled": True}, "browser": {"enabled": True}},
+                "allow": ["github", "acpx", "brave", "slack", "browser", "msteams"],
+                "entries": {name: {"enabled": True} for name in ("github", "acpx", "brave", "slack", "browser")},
             }
             agent["config_file"].write_text(json.dumps(saved))
             source_file = agent["config"] / "openclaw.json"
             source = json.loads(source_file.read_text())
             source["meta"] = {"lastTouchedVersion": "0.2.4"}
             source["plugins"] = {
-                "allow": ["github", "acpx"],
-                "entries": {"github": {"enabled": True}},
+                "allow": ["github", "perplexity"],
+                "entries": {"github": {"enabled": True}, "perplexity": {"enabled": True}},
             }
             source_file.write_text(json.dumps(source))
             result = run(agent)
             self.assertEqual(result.returncode, 0, result.stderr)
             merged = read_config(agent)
             self.assertEqual(merged["meta"]["lastTouchedVersion"], "2026.9.6")
-            self.assertIn("browser", merged["plugins"]["allow"])
-            self.assertNotIn("msteams", merged["plugins"]["allow"])
+            self.assertEqual(merged["plugins"]["allow"], ["github", "perplexity", "browser"])
+            self.assertTrue(merged["plugins"]["entries"]["browser"]["enabled"])
+            for name in ("acpx", "brave", "slack"):
+                self.assertFalse(merged["plugins"]["entries"][name]["enabled"])
+            self.assertEqual(run(agent).returncode, 0)
+            self.assertEqual(read_config(agent), merged)
+
+            source["browser"] = {"enabled": False}
+            source["plugins"]["allow"].append("acpx")
+            source["plugins"]["entries"]["acpx"] = {"enabled": True}
+            source_file.write_text(json.dumps(source))
+            self.assertEqual(run(agent).returncode, 0)
+            updated = read_config(agent)["plugins"]
+            self.assertEqual(updated["allow"], ["github", "perplexity", "acpx"])
+            self.assertTrue(updated["entries"]["acpx"]["enabled"])
+            self.assertNotIn("browser", updated["entries"])
 
 

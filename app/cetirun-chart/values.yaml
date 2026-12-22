@@ -332,7 +332,7 @@ openclaw:
     pullPolicy: Always
     tag: ""
     digest: ""
-  # -- Run `openclaw doctor --fix` as an init container on every pod start.
+  # -- Enable the doctor init container. It skips `openclaw doctor --fix` when inputs match the last successful run.
   doctor:
     enabled: true
   # -- Sign the owner in to the Control UI with their Portal sign-in, and approve

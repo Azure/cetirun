@@ -823,7 +823,7 @@
                     "properties": {
                         "enabled": {
                             "type": "boolean",
-                            "description": "Run openclaw doctor --fix on pod start",
+                            "description": "Enable the doctor init container. It skips openclaw doctor --fix when inputs match the last successful run.",
                             "default": true
                         }
                     }

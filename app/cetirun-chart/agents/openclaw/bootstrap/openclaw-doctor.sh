@@ -24,7 +24,9 @@ compute_fingerprint() {
   [ -n "${config_sha}" ] || return 1
   ext_sig=""
   if [ -d "${STATE_DIR}/extensions" ]; then
-    ext_out=$(LC_ALL=C ls -la "${STATE_DIR}/extensions/" 2>/dev/null | sha256sum) || return 1
+    # Include hidden extensions, but not the parent that init-home updates on every start.
+    listing=$(LC_ALL=C ls -lA "${STATE_DIR}/extensions/") || return 1
+    ext_out=$(printf '%s\n' "${listing}" | sha256sum) || return 1
     ext_sig=${ext_out%% *}
   fi
   printf 'v1\nimage=%s\nconfig=%s\nextensions=%s\nskills=%s\n' \

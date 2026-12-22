@@ -86,9 +86,28 @@ agent_apply_config() (
         (. ; [$inputs[] | getpath($path) | select(. != null)] as $lists
           | if ($lists | length) == 0 then .
             elif all($lists[]; type == "array" and all(.[]; type == "string")) then
-              setpath($path; reduce ($lists | add)[] as $entry ([]; if index($entry) == null then . + [$entry] else . end))
+              # The chart replaces plugin permissions. Only search paths are additive.
+              (if $path == ["plugins", "allow"] then $lists[-1] else ($lists | add) end) as $entries
+              | setpath($path; reduce $entries[] as $entry ([]; if index($entry) == null then . + [$entry] else . end))
             else error("invalid plugin or skills list") end)
     | if (.plugins.allow | type) == "array" then .plugins.allow |= map(select(. != "msteams")) else . end
+    | if ($source.plugins.allow | type == "array" and length > 0) then
+        # Keep only the browser permission that doctor adds on an enabled browser.
+        if .browser.enabled != false and .plugins.enabled != false and .plugins.entries.browser.enabled != false
+          and ((.plugins.deny // []) | index("browser") == null)
+          and (($inputs[0].plugins.allow // []) | index("browser") != null)
+          and (.plugins.allow | index("browser") == null)
+        then .plugins.allow += ["browser"]
+        elif .browser.enabled == false and $source.plugins.entries.browser == null
+          and .plugins.entries.browser == {"enabled": true}
+        then del(.plugins.entries.browser)
+        else . end
+        # Doctor can re-add a removed integration to the allowlist from its saved entry.
+        | reduce (["acpx", "brave", "perplexity", "telegram", "slack", "discord", "feishu"] - .plugins.allow)[] as $id
+            (. ; if .plugins.entries[$id] != null and $source.plugins.entries[$id] == null then
+                   .plugins.entries[$id].enabled = false
+                 else . end)
+      else . end
     | if ($inputs | length) > 1 and ($inputs[0].meta.lastTouchedVersion | type) == "string" then
         .meta.lastTouchedVersion = $inputs[0].meta.lastTouchedVersion
       else . end

@@ -948,7 +948,7 @@ def reasoning_values():
 @unittest.skipUnless(shutil.which("helm") and os.environ.get("CETIRUN_OPENCLAW_BIN"),
                      "set CETIRUN_OPENCLAW_BIN to an OpenClaw 2026.9.6 executable")
 class OpenClawDoctorKeepsGatewayModelNamesTests(unittest.TestCase):
-    """Runs OpenClaw's own doctor on the rendered configuration, as the chart does at each start."""
+    """Run OpenClaw's own doctor on the rendered configuration."""
 
     def doctor(self, config):
         with tempfile.TemporaryDirectory() as home:
