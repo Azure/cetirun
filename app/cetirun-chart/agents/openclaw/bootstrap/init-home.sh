@@ -16,10 +16,10 @@ LEGACY_HOME_MARKER=.openclaw/.initialized
 . "$CETIRUN_CONFIG_DIR/init-home-common.sh"
 
 agent_check_requirements() {
-  for tool in jq ln readlink; do
+  for tool in jq ln readlink python3; do
     command -v "$tool" >/dev/null 2>&1 || { init_error "InitToolsMissing: $tool"; return 1; }
   done
-  [ -f "$CETIRUN_CONFIG_DIR/openclaw.json" ] || {
+  [ -f "$CETIRUN_CONFIG_DIR/openclaw.json" ] && [ -f "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" ] || {
     init_error "OpenClawInputMissing"
     return 1
   }
@@ -53,6 +53,11 @@ agent_apply_config() (
   set -e
   dest=$(home_path .openclaw/openclaw.json)
   source=$CETIRUN_CONFIG_DIR/openclaw.json
+  state=$(home_path .openclaw/.cetirun-plugins.json)
+  pending=$(home_path .openclaw/.cetirun-plugins.pending)
+  for record in "$state" "$pending"; do
+    [ ! -e "$record" ] || [ -f "$record" ] || { init_error "OpenClawPluginStateInvalid"; exit 1; }
+  done
   jq -e 'type == "object"' "$source" >/dev/null 2>&1 ||
     { init_error "OpenClawConfigInvalid"; exit 1; }
   if [ -e "$dest" ]; then
@@ -86,28 +91,10 @@ agent_apply_config() (
         (. ; [$inputs[] | getpath($path) | select(. != null)] as $lists
           | if ($lists | length) == 0 then .
             elif all($lists[]; type == "array" and all(.[]; type == "string")) then
-              # The chart replaces plugin permissions. Only search paths are additive.
-              (if $path == ["plugins", "allow"] then $lists[-1] else ($lists | add) end) as $entries
+              (if $path == ["plugins", "allow"] then ($lists | reverse | add) else ($lists | add) end) as $entries
               | setpath($path; reduce $entries[] as $entry ([]; if index($entry) == null then . + [$entry] else . end))
             else error("invalid plugin or skills list") end)
     | if (.plugins.allow | type) == "array" then .plugins.allow |= map(select(. != "msteams")) else . end
-    | if ($source.plugins.allow | type == "array" and length > 0) then
-        # Keep only the browser permission that doctor adds on an enabled browser.
-        if .browser.enabled != false and .plugins.enabled != false and .plugins.entries.browser.enabled != false
-          and ((.plugins.deny // []) | index("browser") == null)
-          and (($inputs[0].plugins.allow // []) | index("browser") != null)
-          and (.plugins.allow | index("browser") == null)
-        then .plugins.allow += ["browser"]
-        elif .browser.enabled == false and $source.plugins.entries.browser == null
-          and .plugins.entries.browser == {"enabled": true}
-        then del(.plugins.entries.browser)
-        else . end
-        # Doctor can re-add a removed integration to the allowlist from its saved entry.
-        | reduce (["acpx", "brave", "perplexity", "telegram", "slack", "discord", "feishu"] - .plugins.allow)[] as $id
-            (. ; if .plugins.entries[$id] != null and $source.plugins.entries[$id] == null then
-                   .plugins.entries[$id].enabled = false
-                 else . end)
-      else . end
     | if ($inputs | length) > 1 and ($inputs[0].meta.lastTouchedVersion | type) == "string" then
         .meta.lastTouchedVersion = $inputs[0].meta.lastTouchedVersion
       else . end
@@ -148,8 +135,12 @@ agent_apply_config() (
     jq -s --argjson native_gateway "$native_gateway" "$filter" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
+  record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" 2>/dev/null) ||
+    { init_error "OpenClawPluginApplyFailed: preserving existing configuration"; exit 1; }
+  if [ -n "$record" ]; then home_write_marker .openclaw/.cetirun-plugins.pending "$record"; fi
   chmod 600 "$temp"
   mv -f "$temp" "$dest"
+  if [ -n "$record" ]; then mv -f "$pending" "$state"; fi
   health_record=$(home_path .openclaw/logs/config-health.json)
   if [ -f "$health_record" ]; then rm -f "$health_record"; fi
   # Without the session log plugin, nothing that it wrote stays to be copied

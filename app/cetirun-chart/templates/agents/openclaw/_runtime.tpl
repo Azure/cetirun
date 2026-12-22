@@ -345,6 +345,8 @@ OpenClaw configmap data
     _Update this as you learn more about them._
   init-home.sh: |
 {{ .Files.Get "agents/openclaw/bootstrap/init-home.sh" | indent 4 }}
+  openclaw-plugins.py: |
+{{ .Files.Get "agents/openclaw/bootstrap/openclaw-plugins.py" | indent 4 }}
   openclaw-doctor.sh: |
 {{ .Files.Get "agents/openclaw/bootstrap/openclaw-doctor.sh" | indent 4 }}
   {{- if .Values.sandboxWorkload }}
