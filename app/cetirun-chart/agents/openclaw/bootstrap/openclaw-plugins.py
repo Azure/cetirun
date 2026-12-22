@@ -46,16 +46,17 @@ def web_search(config):
     return ((config.get("tools") or {}).get("web") or {}).get("search") or {}
 
 
-def web_search_key(entry):
-    return ((entry.get("config") or {}).get("webSearch") or {}).get("apiKey")
+def has_search_key(entry):
+    search = (entry.get("config") or {}).get("webSearch") or {}
+    return bool(search.get("apiKey"))
 
 
 def activation_fingerprint(name, entry):
-    # A new HOME search key is an independent selection. Editing a search mode
-    # or an ACPX option does not change who wrote the enabled flag.
+    # Adding a HOME key selects a provider. Its value and unrelated options
+    # (search mode, ACPX timeout) are not ownership signals.
     fields = {"enabled": entry.get("enabled")}
     if name in SEARCH:
-        fields["apiKey"] = web_search_key(entry)
+        fields["searchConfigured"] = has_search_key(entry)
     return fingerprint(fields)
 
 
@@ -64,7 +65,7 @@ def native_selections(source, chart_entries):
     # provider, key or channel settings retained by the recursive HOME merge.
     provider = web_search(source).get("provider")
     channels = source.get("channels") or {}
-    selected = {name for name in SEARCH if name == provider or web_search_key(chart_entries.get(name, {}))}
+    selected = {name for name in SEARCH if name == provider or has_search_key(chart_entries.get(name, {}))}
     selected.update(name for name in CHANNELS if channels.get(name))
     selected.update(name for name in INTEGRATIONS if chart_entries.get(name, {}).get("enabled") is True)
     return selected

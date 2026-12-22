@@ -369,7 +369,7 @@ def test_openclaw_chart_toggle_over_a_personal_entry(standalone_openclaw, owner_
 
 @pytest.mark.parametrize("name", ["telegram", "brave", "perplexity"])
 def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_openclaw, name):
-    _, values, start = standalone_openclaw
+    agent, values, start = standalone_openclaw
     config = values["openclaw"]["config"]
     secrets = values["secrets"]
     del secrets["existingSecret"]
@@ -388,6 +388,13 @@ def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_opencla
     assert switched["entries"][name]["enabled"] is True
     assert switched["allow"].count(name) == 1
     assert start() == switched
+    if name != "telegram":
+        state = agent["config_file"].with_name(".cetirun-plugins.json")
+        ownership = json.loads(state.read_text())["entries"]
+        native["entries"][name]["config"]["webSearch"]["apiKey"] = "sk-dummy-rotated"
+        switched = start()
+        assert switched["entries"][name]["config"]["webSearch"]["apiKey"] == "sk-dummy-rotated"
+        assert json.loads(state.read_text())["entries"] == ownership
 
     del config[field]
     retired = start()
