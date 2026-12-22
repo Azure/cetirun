@@ -323,9 +323,9 @@ listing, and the Marketplace selection digest.
 If these inputs match on restart, the container skips the command.
 To force another run, delete `~/.openclaw/.cetirun-doctor-stamp` before the next Pod initialization.
 
-The HOME initializer records the permissions and plugin switches that the
-chart controls in `~/.openclaw/.cetirun-plugins.json`. It stores names and
-hashes, not keys. If you remove an integration, the initializer keeps
+The HOME initializer records the permissions, plugin switches and search provider
+that the chart controls in `~/.openclaw/.cetirun-plugins.json`. It stores names
+and hashes, not keys. If you remove an integration, the initializer keeps
 permissions that the owner granted before the chart selected it.
 
 When you select an integration again, the initializer can enable a plugin
@@ -338,6 +338,15 @@ With `secrets.existingSecret`, select `brave` or `perplexity` in
 a configured search key in `plugins.entries.<provider>.config.webSearch`
 or a channel in `channels` under `openclaw.config`. It uses the current
 chart settings, not old selections in HOME.
+
+When you remove a chart selection, the initializer restores the previous HOME
+provider or clears the selection for automatic detection. It keeps a provider
+that the owner selected instead. If an older record does not identify the
+chart selection, the initializer keeps the HOME selection.
+
+After the chart disables a provider without a search key, the owner can add a
+key in HOME to enable it again. An old chart key does not enable the plugin.
+Explicit opt-outs and denials still apply.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:

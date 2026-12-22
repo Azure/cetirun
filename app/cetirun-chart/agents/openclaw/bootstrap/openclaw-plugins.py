@@ -24,11 +24,19 @@ def read_record(path):
         record = json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
-    if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2):
+    if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2, 3):
         raise ValueError("invalid plugin record")
     fields = {"version", "allow", "entries", "configSHA256"}
-    if record["version"] == 2:
+    if record["version"] >= 2:
         fields.add("disabled")
+    if record["version"] == 3:
+        fields.add("selector")
+        selector = record.get("selector")
+        if selector is not None and (
+                not isinstance(selector, dict) or set(selector) != {"chart", "home"}
+                or selector["chart"] not in SEARCH
+                or (selector["home"] is not None and not isinstance(selector["home"], str))):
+            raise ValueError("invalid search selector record")
     if (set(record) != fields
             or not isinstance(record["allow"], list)
             or not all(isinstance(name, str) for name in record["allow"])
@@ -44,6 +52,27 @@ def read_record(path):
 
 def web_search(config):
     return ((config.get("tools") or {}).get("web") or {}).get("search") or {}
+
+
+def reconcile_selector(config, source, saved, previous):
+    # The recursive merge keeps an omitted selector. Only undo our last
+    # selection if the owner has not replaced it in HOME.
+    desired = web_search(source)
+    owner = web_search(saved).get("provider")
+    prior = previous.get("selector")
+    if prior and owner == prior["chart"]:
+        owner = prior["home"]
+        if "provider" not in desired:
+            search = web_search(config)
+            if owner is None:
+                search.pop("provider", None)
+            else:
+                search["provider"] = owner
+    if desired.get("provider") in SEARCH:
+        if owner is not None and not isinstance(owner, str):
+            raise ValueError("invalid HOME search provider")
+        return {"chart": desired["provider"], "home": owner}, None
+    return None, owner if prior and "provider" not in desired else None
 
 
 def has_search_key(entry):
@@ -76,10 +105,11 @@ def reconcile(config, source, saved, previous):
     chart_entries = desired.get("entries") or {}
     native = native_selections(source, chart_entries)
     requested = set(desired.get("allow") or []) | native
-    if not requested and not any(name in chart_entries for name in INTEGRATIONS):
+    if not requested and not previous.get("selector") and not any(name in chart_entries for name in INTEGRATIONS):
         # Without an authoritative list, retain HOME permissions as before.
         return previous
 
+    selector, restored_provider = reconcile_selector(config, source, saved, previous)
     plugins = config.setdefault("plugins", {})
     entries = plugins.get("entries") or {}
     allowed = plugins.get("allow") or []
@@ -102,14 +132,19 @@ def reconcile(config, source, saved, previous):
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))
         owner_disabled = old.get("enabled") is False and not chart_disabled
-        if owner_entry:
+        # A saved chart key is not an owner selection. Require evidence that
+        # our disable had no key before the owner supplied one.
+        new_key = (name in SEARCH and chart_disabled and has_search_key(old)
+                   and previous["entries"].get(name) == activation_fingerprint(name, {"enabled": False}))
+        owner_selected = (name in SEARCH and name == restored_provider) or new_key
+        if owner_entry or owner_selected:
             personal.add(name)
 
         explicit = chart_entries.get(name, {}).get("enabled")
         blocked = (owner_disabled or plugins.get("enabled") is False or name in denied or explicit is False
                    or (name in SEARCH and web_search(config).get("enabled") is False)
                    or (name in CHANNELS and ((config.get("channels") or {}).get(name) or {}).get("enabled") is False))
-        selected = name in requested
+        selected = name in requested or owner_selected
         if blocked and not (name in personal and name in saved_grants):
             retired.add(name)
         if selected and not blocked and name not in allowed:
@@ -127,7 +162,10 @@ def reconcile(config, source, saved, previous):
         entry["enabled"] = not blocked and (selected or name in personal_grants)
         if not entry["enabled"]:
             disabled.append(name)
-        if not owner_entry:
+        if new_key and blocked:
+            # A temporary denial must not make the owner's key a chart key.
+            managed[name] = previous["entries"][name]
+        elif not owner_entry and not owner_selected:
             managed[name] = activation_fingerprint(name, entry)
 
     if entries:
@@ -140,7 +178,7 @@ def reconcile(config, source, saved, previous):
             del entries["browser"]
     plugins["allow"] = [name for name in allowed if name not in retired]
     grants = sorted(requested.intersection(plugins["allow"]) - personal)
-    return {"version": 2, "allow": grants, "entries": managed, "disabled": disabled}
+    return {"version": 3, "allow": grants, "entries": managed, "disabled": disabled, "selector": selector}
 
 
 def main(source, dest, staged, state, pending):
@@ -148,7 +186,7 @@ def main(source, dest, staged, state, pending):
         original = dest.read_bytes()
     except FileNotFoundError:
         original = None
-    previous = read_record(state) or {"version": 2, "allow": [], "entries": {}, "disabled": []}
+    previous = read_record(state) or {"version": 3, "allow": [], "entries": {}, "disabled": [], "selector": None}
     # A crash between the two renames must not turn a user opt-out into our own.
     candidate = read_record(pending)
     if candidate is not None:
@@ -162,7 +200,7 @@ def main(source, dest, staged, state, pending):
     record = reconcile(config, json.loads(source.read_bytes()), saved, previous)
     content = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
     staged.write_bytes(content)
-    if any(previous.get(key) != record[key] for key in ("version", "allow", "entries", "disabled")):
+    if any(previous.get(key) != record.get(key) for key in ("version", "allow", "entries", "disabled", "selector")):
         record["configSHA256"] = hashlib.sha256(content).hexdigest()
         print(json.dumps(record, separators=(",", ":")))
 

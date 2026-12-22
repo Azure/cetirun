@@ -327,6 +327,85 @@ def test_openclaw_web_search_survives_secret_switch_and_reselection(standalone_o
         assert restored["entries"][provider]["enabled"] is True
 
 
+@pytest.mark.parametrize("provider,fallback", [("brave", "perplexity"), ("perplexity", "brave")])
+def test_openclaw_withdraws_only_the_chart_search_selector(standalone_openclaw, provider, fallback):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["plugins"] = {"entries": {fallback: {"config": {"webSearch": {"apiKey": "sk-dummy"}}}}}
+    assert start()["entries"][fallback]["enabled"] is True
+    search = {"provider": provider, "maxResults": 3}
+    config["tools"] = {"web": {"search": search}}
+    assert start()["entries"][provider]["enabled"] is True
+    del search["provider"]
+
+    retired = start()
+    assert read_config(agent)["tools"]["web"]["search"] == {"maxResults": 3}
+    assert provider not in retired["allow"]
+    assert retired["entries"][provider]["enabled"] is False
+    assert retired["allow"].count(fallback) == 1
+    assert retired["entries"][fallback]["enabled"] is True
+    assert start() == retired
+
+
+def test_openclaw_search_selector_preserves_owner_choices_and_replacements(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    start()
+    saved = read_config(agent)
+    saved["tools"]["web"] = {"search": {"provider": "perplexity"}}
+    agent["config_file"].write_text(json.dumps(saved))
+    config = values["openclaw"]["config"]
+    for provider in ("perplexity", "brave"):
+        config["tools"] = {"web": {"search": {"provider": provider}}}
+        start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == provider
+    del config["tools"]
+    for _ in range(2):
+        plugins = start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == "perplexity"
+        assert plugins["entries"]["perplexity"]["enabled"] is True
+        assert "perplexity" in plugins["allow"]
+
+    config["tools"] = {"web": {"search": {"provider": "brave"}}}
+    start()
+    saved = read_config(agent)
+    saved["tools"]["web"]["search"] = {"provider": "gemini", "enabled": False}
+    agent["config_file"].write_text(json.dumps(saved))
+    del config["tools"]
+    start()
+    assert read_config(agent)["tools"]["web"]["search"] == {"provider": "gemini", "enabled": False}
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("deny_first", [False, True])
+def test_openclaw_owner_can_add_a_search_key_after_chart_withdrawal(standalone_openclaw, provider, deny_first):
+    agent, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets["openclawGatewayToken"] = "lint-token"
+    secrets[provider + "ApiKey"] = "sk-dummy"
+    assert start()["entries"][provider]["enabled"] is True
+    del secrets[provider + "ApiKey"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"] = {"webSearch": {"apiKey": "sk-dummy-home"}}
+    agent["config_file"].write_text(json.dumps(saved))
+
+    if deny_first:
+        plugins = values["openclaw"]["config"]["plugins"] = {"deny": [provider]}
+        denied = start()
+        assert denied["entries"][provider]["enabled"] is False
+        assert provider not in denied["allow"]
+        plugins["deny"] = []
+    restored = start()
+    assert restored["entries"][provider]["enabled"] is True
+    assert restored["allow"].count(provider) == 1
+    assert start() == restored
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+
+
 def test_openclaw_settings_edit_does_not_turn_chart_disable_into_owner_opt_out(standalone_openclaw):
     agent, values, start = standalone_openclaw
     secrets = values["secrets"]
@@ -400,6 +479,7 @@ def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_opencla
     retired = start()
     assert name not in retired["allow"]
     assert retired["entries"][name]["enabled"] is False
+    assert start() == retired
     config[field] = native
     assert start() == switched
     config.setdefault("plugins", {})["deny"] = [name]
