@@ -323,18 +323,21 @@ listing, and the Marketplace selection digest.
 If these inputs match on restart, the container skips the command.
 To force another run, delete `~/.openclaw/.cetirun-doctor-stamp` before the next Pod initialization.
 
-The HOME initializer records the plugin permissions that the chart adds in
-`~/.openclaw/.cetirun-plugins.json`. It stores plugin names and hashes, not keys.
-If the chart removes an integration, the initializer disables its unchanged
-entry. If you select the integration again, the initializer can enable it again.
+The HOME initializer records the permissions and plugin switches that the
+chart controls in `~/.openclaw/.cetirun-plugins.json`. It stores names and
+hashes, not keys. If you remove an integration, the initializer keeps
+permissions that the owner granted before the chart selected it.
 
-The initializer keeps the owner's plugin entries and permissions, including
-those in a HOME without a record. It also keeps the browser permission that
-doctor adds unless you disable or deny the browser plugin.
+When you select an integration again, the initializer can enable a plugin
+that it disabled. Changes to other plugin settings do not affect this check.
+Plugins that the owner disabled or denied stay off. The initializer keeps
+the browser permission that doctor adds unless you disable or deny the browser plugin.
 
 With `secrets.existingSecret`, select `brave` or `perplexity` in
-`openclaw.config.tools.web.search.provider`. The initializer uses the current
-chart selection. It respects explicit plugin denials and disabled entries in HOME.
+`openclaw.config.tools.web.search.provider`. The initializer also recognizes
+a configured search key in `plugins.entries.<provider>.config.webSearch`
+or a channel in `channels` under `openclaw.config`. It uses the current
+chart settings, not old selections in HOME.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:
@@ -353,7 +356,12 @@ values:
 
 - `openclaw.acpx.permissionMode: approve-reads` approves only read requests.
 - `openclaw.acpx.permissionMode: deny-all` refuses all tool requests.
-- `openclaw.acpx.enabled: false` disables the plugin.
+- `openclaw.acpx.enabled: false` stops the chart from enabling the plugin.
+
+An older HOME has no plugin record. The initializer treats its existing
+entries and permissions as the owner's. In this case, `openclaw.acpx.enabled: false`
+alone can leave ACPX enabled. To disable ACPX, set both
+`openclaw.acpx.enabled: false` and `openclaw.config.plugins.entries.acpx.enabled: false`.
 
 For the Agents that the operator manages, set these values in the operator's
 deployment-wide `cetirun.helmValues`. Before you use the plugin, also examine
