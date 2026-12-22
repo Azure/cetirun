@@ -63,6 +63,9 @@ stages do not write to the cluster.
 | `Release <release> has an unfinished operation` | A Helm operation stopped before it finished, or another writer uses the release now | [An unfinished release operation](#an-unfinished-release-operation) |
 | `Refusing to adopt <kind> <namespace>/<name> from another owner` | Another Helm release or a manual command created the object | Read the `meta.helm.sh/release-name` annotation of the object |
 | `Required Secret reference is missing: <namespace>/<name>` or `Required Secret key is missing: <namespace>/<name>:<key>` | A Secret or a key that the environment file names does not exist | `kubectl get secret <name> -n <namespace>`. Do not print the values |
+| `StorageClass ... does not match platform.json pin ...` | The UID or provisioner differs from the approved value | Compare the live class with [the platform registration](../policy-teams/#the-platform-registration). Verify the storage before you approve a replacement. |
+| `Required CSIDriver is not registered: ...` | A class or a static volume needs a missing driver | Check `kubectl get csidriver`. Static volumes for shared skills and the Skill Marketplace need `blob.csi.azure.com` regardless of the class provisioner. |
+| `Required NFS CSI controller ... is not Ready` or `Required NFS CSI node ... has no Ready replicas` | The controller Deployment or node DaemonSet has no ready replica or is terminating | Check `kubectl -n kube-system get deployment/csi-nfs-controller daemonset/csi-nfs-node`. Then [check the named pool](../portal-administration/#check-a-named-pool). |
 | `Retained Secret <namespace>/<name> is missing; refusing regeneration` or `Retained PostgreSQL data has no password Secret; refusing to generate a replacement` | A Secret that a release generated was deleted. For the second message, the database volume of the AI Gateway still exists | Restore the Secret. Refer to [Make and restore backups](../backup-restore/) |
 | `openssl verify failed with exit ...`, `openssl x509 failed with exit 1`, `The ingress certificate does not cover the configured domain`, or `The ingress certificate is not yet valid` | A certificate check failed. `openssl verify` covers the admission, MCP, and Agent Identity Broker certificates, and its message does not name the certificate. The other messages are about `cetirun-tls` | Examine each certificate, as [Certificates and credentials](../certificates/) shows |
 | `docker buildx imagetools inspect <image> failed with exit 1` or `helm show chart oci://<registry>/helm/<chart> --version <version> failed with exit 1` | The image or the chart is not in the registry, or the workstation cannot read the registry | Run the same command |
@@ -254,12 +257,14 @@ reported observation; it does not approve a grant or verify live enforcement.
 | --- | --- |
 | No status or repeated reconciliation errors | Operator rollout, logs, CRD version, and RBAC |
 | `HelmDeployed` is false | OCI chart and version, operator registry credentials, values validation, admission or RBAC failures, and upgrade hooks |
-| PVC pending or mount failure | StorageClass, Blob CSI, subnet rules, and mount events |
+| `sandbox_not_ready` for a Team on Flex | [Check the named pool](../portal-administration/#check-a-named-pool) and the current Sandbox condition. |
+| PVC pending or mount failure | Check the StorageClass, CSI driver, subnet rules and mount events. For NFS, check the controller and worker routes to the export. |
 | Pod cannot be scheduled | RuntimeClass existence and scheduling, node taints, and total resource requests and capacity |
 | Image pull failure | Actual image reference or digest, node registry permissions, and the namespace-local pull Secret |
 | Secret key does not exist, or container configuration error | Gateway Secret key names, agent type, and controller enrichment. Do not print the values. |
 | Pod stays in `Init`, and the `istio-validation` init container fails | The managed Istio traffic redirection of the cluster is not `InitContainers`. Refer to [Cluster requirements](../../getting-started/platform/#cluster-requirements) |
 | Init container fails | `init-home-data` permissions and mounts, OpenClaw `doctor`, or npm `init-skills` registry and package access |
+| OpenClaw starts slowly on NFS | Check init container times separately from gateway startup. The startup probe starts after initialization. Check disk latency, throughput and free space on the export. |
 | `HomeSeedStateUnknown` or `HomeSeedImageUnconfirmed` | The HOME and initialization records that exist, and the source image of the interrupted copy. Do not clear the PVC or delete records to retry. |
 | Native configuration apply fails | JSON/YAML or environment-file syntax, destination permissions and symlinks. The initializer keeps the files that failed. |
 | `PodReady` is false | StatefulSet rollout generation, ready and updated replicas, probes, and desktop dependencies |

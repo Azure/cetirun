@@ -329,23 +329,63 @@ root. Pool exports therefore require `no_root_squash` (see
   as `noresvport` is not set and the NFS IP is not in `nonMasqueradeCIDRs`).
   Never include another Flex pool's worker IPs or share one export directory
   across pools.
-- When exporting `/srv/nfs` with `sync`, place `/srv/nfs` on a **dedicated data
-  disk with host caching `None`** (for example, Premium SSD v2 `--caching None`,
-  ~2–3 ms commit RTT) rather than a `ReadWrite`-cached VM OS disk (~17–19 ms
-  commit RTT even at high IOPS), which otherwise slows concurrent OpenClaw cold
-  starts (`init-home-data` / `doctor`) past the startup probe.
+- Keep `sync` and use a **dedicated data disk with host caching `None`**.
+  In [the NFS tests](https://github.com/Azure/cetirun/issues/814), commits took
+  2–3 ms on Premium SSD v2 with `--caching None` and 17–19 ms on the cached OS disk.
+  Slow storage delays both initialization and gateway startup.
+  The gateway startup probe does not include `init-home-data` or `doctor`.
 - Ubuntu 24.04 `nfs-kernel-server` defaults to `manage-gids=y`; custom test Pods
   mounting an export should set `runAsGroup: 1024` alongside `runAsUser: 1024`
   and `fsGroup: 1024` (matching CetiRun Agent containers).
 - `csi-driver-nfs` does not enforce `Sandbox.spec.storage.home.size` and reports
   whole-export capacity in `kubelet_volume_stats_*`.
-- Hermes renders `database.journal_mode: delete` on `nfs.csi.k8s.io` HOME
-  volumes because SQLite WAL is unsafe on Linux NFS.
+- For a Hermes Sandbox on `nfs.csi.k8s.io`, use an Operator, Agent chart and
+  image with NFS support. The Operator selects `database.journal_mode: delete`.
+  Do not remove SQLite recovery files to force a start.
 - Stock `UNBOUNDED-MASQUERADE` applies on each gateway host's default IPv4
   interface: ensure every eligible `flex-gw-*` member (including any standby)
   routes the pool's NFS export out that masqueraded interface, or configure
   equivalent scoped SNAT on a separate storage NIC so the export ACL stays
   narrow to the pool's worker IPs and dedicated `flex-gw-*` IPs.
+
+### Check NFS capacity before restarts
+
+Allow about 4 GB per running OpenClaw 2026.9.6 Agent in addition to user data.
+The gateway writes plugin captures at every start. If shutdown interrupts
+cleanup, the old captures can overlap with the new ones. Allow space for
+both. Repeated restarts can leave more copies. Check free space once per
+export, not once per PVC.
+
+Check both server and disk throughput before a platform upgrade.
+In [a six-Pod test](https://github.com/Azure/cetirun/issues/814#issuecomment-7933598996),
+the disk reached its 125 MB/s limit for 7–10 minutes. All six gateways
+passed their startup probes. This result is not a limit on Agent count.
+
+A platform upgrade can restart many Agents without changing their pinned
+Agent charts. Charts with `openclaw-doctor.sh` can skip `doctor` when the
+inputs match the last successful run. This does not skip the gateway's writes.
+Create Agents and [upgrade their charts](../../../site/content/en/docs/operations/agent-lifecycle.md#pin-and-update-a-chart)
+in batches. Wait for each batch to become ready before starting the next.
+
+### Check the pool before starting Agents
+
+The deployment [storage checks](../../../site/content/en/docs/operations/troubleshooting.md#preflight-messages)
+do not mount a volume. A ready NFS DaemonSet replica does not prove that each
+eligible worker has registered the driver.
+
+After you create the example Sandbox, check its current `Ready` condition.
+Replace `flex-site-a` with your Sandbox name.
+
+```bash
+kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+  get sandboxes.cetirun.microsoft.com flex-site-a \
+  -o jsonpath='{.metadata.generation}{"\n"}{range .status.conditions[?(@.type=="Ready")]}{.observedGeneration}{" "}{.status}{" "}{.reason}{"\n"}{end}'
+```
+
+Wait for matching generations and `True`. If the condition is missing or
+`Unknown`, check the Operator and the platform registration.
+For `False`, use the [pool diagnostics](../../../site/content/en/docs/operations/portal-administration.md#check-a-named-pool).
+Still verify the mount and policy on the intended workers.
 
 ## Observability (`cetirun-observability` values overlay and `AlertRule`)
 
