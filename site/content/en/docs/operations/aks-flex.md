@@ -194,12 +194,23 @@ kubectl get gatewaypools -o wide
 
 Reserve **about 4 GB per running OpenClaw Agent** on the export in addition to user data.
 OpenClaw 2026.9.6 keeps about 3.5 GB in `~/.openclaw/tmp/plugin-captures` while the gateway runs.
+Allow space for a second copy per Agent during restarts. [Old captures](../aks-flex-operations/#check-nfs-space-before-restarts) can remain for about an hour.
 `Sandbox.spec.storage.home.size` does not enforce a quota on NFS.
 
-In one AKS Flex test with this version, each start wrote about 4 GB and created about 40,000 files.
-On a dedicated data disk, the Agent took about 6 minutes to become ready.
-On the OS disk with host caching, the gateway exceeded the 10-minute startup probe limit.
-Start Agents that share an export in batches. Wait for each batch to report `Ready` before you start the next one.
+A [platform upgrade](../upgrade/#upgrade-the-platform) restarts running Agents. All Agents that share an export can restart at about the same time.
+Size the data disk and the NFS VM for this load. Check the VM's uncached disk throughput.
+For Premium SSD v2, the VM limits are 124 MB/s for `Standard_D2s_v6` and 248 MB/s for `Standard_D4s_v6`.
+If the disk limits throughput, use `az disk update` with `--disk-mbps-read-write` to increase the disk limit.
+
+| AKS Flex test with OpenClaw 2026.9.6 | Observed result |
+| --- | --- |
+| Agent start on a dedicated data disk | The Agent wrote about 4 GB, created about 40,000 files and reached `Ready` in about 6 minutes. |
+| Agent start on the OS disk with host caching | The gateway exceeded the 10-minute startup probe limit. |
+| Six simultaneous restarts in test Pods | The Premium SSD v2 disk sustained its 125 MB/s limit for 7 to 10 minutes. Each gateway passed the startup probe within about 4 minutes. |
+
+The startup probe covers only the gateway. The `doctor` init container runs before the probe starts.
+Create Agents and [upgrade their charts](../upgrade/#upgrade-the-agents) in batches.
+Wait for each batch to report `Ready` before you start the next one.
 
 1. Mount a dedicated data disk at `/srv/nfs`. For `sync` exports on Azure VMs, use `--caching None`.
 2. Create one [export]({{< repo "examples/native-sandbox/aks-flex/nfs-exports.example" >}}) per pool with `sync`, `secure` and `no_root_squash`.

@@ -58,9 +58,20 @@ union withsource=Signal CiliumUnreachableNodes, CiliumUnreachableHealthEndpoints
 Check each host. A healthy node can have an unreachable Cilium endpoint.
 ADX-Mon uses `https://$(HOSTIP):10250` because Flex host names can fail to resolve behind NAT.
 
+### Check NFS space before restarts
+
 NFS reports free space for the **whole export**. Do not add values across claims.
-After a restart, old plugin captures can occupy space in HOME for an hour or more.
-In tests with OpenClaw 2026.9.6, removal took 50 to 60 seconds, longer than the 30-second shutdown grace period.
+Before a [platform upgrade](../upgrade/#upgrade-the-platform), check [NFS capacity and throughput](../aks-flex/#configure-home-on-nfs) for simultaneous restarts.
+
+After a restart, HOME can contain two copies of the OpenClaw plugin captures for about an hour.
+`supervisord` sends `SIGKILL` if the gateway still runs 10 seconds after `SIGTERM`.
+In NFS tests, the gateway needed 1 to 2 minutes to remove its captures.
+OpenClaw 2026.9.6 removes unused captures more than an hour old when `doctor` or the gateway starts.
+The gateway repeats this check every hour.
+
+During a platform upgrade, Agents keep their pinned chart and OpenClaw image.
+Charts with `openclaw-doctor.sh` can skip `doctor` if the image, configuration, extensions and skill selection match the last successful run.
+The gateway still writes its captures on every start.
 
 ### Enable alerts
 
