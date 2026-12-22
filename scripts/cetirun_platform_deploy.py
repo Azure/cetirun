@@ -512,6 +512,7 @@ def cetiadmin_deployment_defaults(config, operator):
 
 
 NFS_CSI_PROVISIONER = "nfs.csi.k8s.io"
+BLOB_CSI_DRIVER = "blob.csi.azure.com"
 NON_CSI_PROVISIONERS = frozenset({
     "k8s.io/minikube-hostpath",
     "rancher.io/local-path",
@@ -521,7 +522,7 @@ LABEL_VALUE = re.compile(r"^(?:[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?
 
 
 def parse_strict_json_object(raw, label):
-    """Parse a JSON object while rejecting duplicate object keys, matching Go strictjson."""
+    """Reject duplicate keys and explicit nulls, as the Operator does for platform.json."""
     def reject_duplicates(pairs):
         result = {}
         for key, value in pairs:
@@ -532,11 +533,29 @@ def parse_strict_json_object(raw, label):
 
     try:
         parsed = json.loads(raw, object_pairs_hook=reject_duplicates)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"{label} is invalid JSON") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be a JSON object")
+    pending = [parsed]
+    while pending:
+        item = pending.pop()
+        if item is None:
+            raise ValueError(f"{label} must not contain null values")
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
     return parsed
+
+
+def _registration_available(registration, label):
+    if not isinstance(registration, dict):
+        raise ValueError(f"{label} must be an object")
+    available = registration.get("Available", False)
+    if type(available) is not bool:
+        raise ValueError(f"{label} Available must be a boolean")
+    return available
 
 
 def _validate_allowed_home_storage_classes(allowed, label):
@@ -563,8 +582,7 @@ def platform_storage_class_requirements(document):
       approved class in storageClasses, so all approved classes are included.
     - Available=true default registrations with explicit allowedHomeStorageClasses and
       Available=true named pools stay scoped to their own listed classes.
-    - Available=false registrations and pools are skipped so disabled targets do not block
-      healthy deployments.
+    - Omitted or false availability never requires a live class lookup for that target.
     - Every required Sandbox StorageClass must carry a complete (UID, Provisioner) pin in
       storageClasses.
     """
@@ -573,13 +591,16 @@ def platform_storage_class_requirements(document):
     version = document.get("version")
     if version not in ("v1", "v2"):
         raise ValueError("platform.json requires version v1 or v2")
-    for field in ("registrations", "platforms", "runtimeClasses", "storageClasses"):
+    maps = ("registrations", "platforms", "runtimeClasses", "storageClasses")
+    if set(document) - {"version", "pools", *maps}:
+        raise ValueError("platform.json contains unsupported fields")
+    for field in maps:
         if not isinstance(document.get(field), dict):
             raise ValueError(f"platform.json requires {field} object")
-    pools = document.get("pools")
-    if version == "v1" and pools is not None:
+    if version == "v1" and "pools" in document:
         raise ValueError("platform.json named pools require platform version v2")
-    if pools is not None and not isinstance(pools, dict):
+    pools = document.get("pools", {})
+    if not isinstance(pools, dict):
         raise ValueError("platform.json pools must be an object")
 
     raw_pins = document["storageClasses"]
@@ -590,36 +611,30 @@ def platform_storage_class_requirements(document):
     required = set()
     unrestricted_default_available = False
     for kind, registration in document["registrations"].items():
-        if not isinstance(registration, dict):
-            raise ValueError(f"platform.json registration {kind!r} must be an object")
-        has_allowed = "allowedHomeStorageClasses" in registration
-        if version == "v1" and has_allowed:
-            raise ValueError("platform.json default registration allowedHomeStorageClasses requires platform version v2")
-        if registration.get("Available") is not True:
+        label = f"platform.json registration {kind!r}"
+        available = _registration_available(registration, label)
+        if "allowedHomeStorageClasses" not in registration:
+            unrestricted_default_available |= available
             continue
-        if not has_allowed:
-            unrestricted_default_available = True
-        else:
-            required.update(_validate_allowed_home_storage_classes(
-                registration["allowedHomeStorageClasses"],
-                f"platform.json registration {kind} allowedHomeStorageClasses",
-            ))
+        if version == "v1":
+            raise ValueError("platform.json default registration allowedHomeStorageClasses requires platform version v2")
+        allowed = _validate_allowed_home_storage_classes(
+            registration["allowedHomeStorageClasses"], f"{label} allowedHomeStorageClasses")
+        if available:
+            required.update(allowed)
 
-    if isinstance(pools, dict):
-        for pool_name, pool in pools.items():
-            if not isinstance(pool, dict):
-                raise ValueError(f"platform.json pool {pool_name!r} must be an object")
-            pool_reg = pool.get("registration")
-            if not isinstance(pool_reg, dict):
-                raise ValueError(f"platform.json pool {pool_name!r} requires a registration object")
-            if "allowedHomeStorageClasses" in pool_reg and pool_reg["allowedHomeStorageClasses"] is not None:
-                raise ValueError(f"platform.json pool {pool_name!r} registration must use pool allowedHomeStorageClasses")
-            if pool_reg.get("Available") is not True:
-                continue
-            required.update(_validate_allowed_home_storage_classes(
-                pool.get("allowedHomeStorageClasses"),
-                f"platform.json pool {pool_name} allowedHomeStorageClasses",
-            ))
+    for pool_name, pool in pools.items():
+        label = f"platform.json pool {pool_name!r}"
+        if not isinstance(pool, dict):
+            raise ValueError(f"{label} must be an object")
+        registration = pool.get("registration")
+        available = _registration_available(registration, f"{label} registration")
+        if "allowedHomeStorageClasses" in registration:
+            raise ValueError(f"{label} registration must use pool allowedHomeStorageClasses")
+        allowed = _validate_allowed_home_storage_classes(
+            pool.get("allowedHomeStorageClasses"), f"{label} allowedHomeStorageClasses")
+        if available:
+            required.update(allowed)
 
     if unrestricted_default_available:
         required.update(raw_pins.keys())
@@ -991,19 +1006,22 @@ def bundled_postgresql_enabled(gateway):
     return gateway.get("enabled", True) and gateway["postgresql"]["bundled"]["enabled"]
 
 
+def active_sandbox_sources(operator):
+    sources = mapping(operator.get("sandboxSources", {}), "cetirun-operator.sandboxSources")
+    return sources if operator.get("enabled", True) and sources.get("enabled") is True else {}
+
+
 def configure_portal_sandbox_storage(config, values):
     """Align Portal sandboxStorage with the Operator's selected platform source."""
     pns = config["platform"]["namespace"]
     platform = values["platform"]
-    operator = platform["cetirun-operator"]
-    operator_enabled = operator["enabled"]
-    sources = mapping(operator.get("sandboxSources", {}), "cetirun-operator.sandboxSources")
+    sources = active_sandbox_sources(platform["cetirun-operator"])
     standalone = "portal" in values
 
     def validate_target(block, requested, prefix, *, active):
         storage_values = mapping(block.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
         requested_storage = mapping(requested.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
-        if active and operator_enabled and sources.get("enabled") is True:
+        if active and sources:
             source_name = sources.get("platformConfigMapName")
             if not isinstance(source_name, str) or not source_name:
                 raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
@@ -2193,9 +2211,10 @@ class Deployment:
         ):
             for key in keys:
                 refs.add(("Secret", namespace, name, key))
+        sources = active_sandbox_sources(operator)
         for field in ("platformConfigMapName", "skillsCatalogConfigMapName", "placementConfigMapName"):
-            if operator["sandboxSources"].get(field):
-                refs.add(("ConfigMap", c["platform"]["namespace"], operator["sandboxSources"][field], ""))
+            if sources.get(field):
+                refs.add(("ConfigMap", c["platform"]["namespace"], sources[field], ""))
         for field in ("coordinationConfigMapName", "placementConfigMapName"):
             if operator["sandboxAdmission"].get(field):
                 refs.add(("ConfigMap", c["platform"]["namespace"], operator["sandboxAdmission"][field], ""))
@@ -2731,13 +2750,15 @@ class Deployment:
         c, p = self.config, self.values["platform"]
         operator = p["cetirun-operator"]
         required = {name for kind, _, name, _ in self.references() if kind == "StorageClass" and name}
-        portal_default = (p.get("cetirun-portal") or {}).get("sandboxStorage", {}).get("defaultStorageClassName", "")
-        if isinstance(portal_default, str) and portal_default.strip():
-            required.add(portal_default.strip())
+        portal = self.values.get("portal", p.get("cetirun-portal", {}))
+        if "portal" in self.values or portal.get("enabled", True) is not False:
+            portal_default = get_value(portal, "sandboxStorage.defaultStorageClassName")
+            if isinstance(portal_default, str) and portal_default.strip():
+                required.add(portal_default.strip())
 
         sandbox_pins = {}
-        sources = operator.get("sandboxSources") or {}
-        if sources.get("enabled"):
+        sources = active_sandbox_sources(operator)
+        if sources:
             cm_ns = c["platform"]["namespace"]
             cm_name = str(sources.get("platformConfigMapName") or "").strip()
             if not cm_name:
@@ -2764,7 +2785,12 @@ class Deployment:
             platform_required, sandbox_pins = platform_storage_class_requirements(platform_doc)
             required.update(platform_required)
 
+        # Static skills PVs select Blob CSI independently of the StorageClass provisioner.
         provisioners = set()
+        skills = get_value(operator, "cetirun.helmValues.skills") or {}
+        if operator.get("enabled", True) and (operator["skillMarketplace"].get("enabled")
+                or (skills.get("shared") and not skills.get("existingClaim"))):
+            provisioners.add(BLOB_CSI_DRIVER)
         for sc_name in sorted(required):
             sc_doc = self.json_resource("storageclass", sc_name)
             if not isinstance(sc_doc, dict) or sc_doc.get("kind") != "StorageClass":

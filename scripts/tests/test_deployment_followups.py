@@ -573,6 +573,69 @@ class StorageClassPreflightTests(DeploymentFixture, unittest.TestCase):
         deployment.objects[("configmap", namespace, "sandbox-platform")] = dict(meta)
         deployment.live[("configmap", namespace, "sandbox-platform")] = cm
 
+    def test_only_the_active_portal_default_is_checked(self):
+        deployment, _ = self._sandbox_enabled_deployment("sc-portal")
+        umbrella = deployment.values["platform"]["cetirun-portal"]
+        umbrella["sandboxStorage"]["defaultStorageClassName"] = "bundled-home"
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: bundled-home"):
+            deployment.check_storage_classes()
+
+        umbrella["enabled"] = False
+        deployment.check_storage_classes()
+        deployment.values["portal"] = {"sandboxStorage": {"defaultStorageClassName": "standalone-home"}}
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: standalone-home"):
+            deployment.check_storage_classes()
+        self._seed_sc(deployment, "standalone-home")
+        deployment.check_storage_classes()
+        self.assertFalse(deployment.writes)
+
+    def test_disabled_operator_does_not_require_sandbox_sources(self):
+        deployment, namespace = self._sandbox_enabled_deployment("sc-disabled-operator")
+        deployment.values["platform"]["cetirun-operator"]["enabled"] = False
+        deployment.live.pop(("configmap", namespace, "sandbox-platform"))
+        deployment.check_storage_classes()
+        self.assertNotIn(("ConfigMap", namespace, "sandbox-platform", ""), deployment.references())
+        self.assertFalse(deployment.writes)
+
+    def test_malformed_selectors_fail_before_writes_without_probing_disabled_classes(self):
+        deployment, namespace = self._sandbox_enabled_deployment("sc-selectors")
+        document = {
+            "version": "v2", "platforms": {}, "runtimeClasses": {},
+            "registrations": {
+                "kata": {"Available": True, "allowedHomeStorageClasses": ["example-home"]},
+                "gvisor": {"allowedHomeStorageClasses": ["disabled-home"]},
+            },
+            "storageClasses": {
+                "example-home": {"UID": "uid-example-home", "Provisioner": "disk.csi.azure.com"},
+                "disabled-home": {"UID": "uid-disabled", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        deployment.fail = "get storageclass disabled-home"
+        self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(document)})
+        deployment.preflight()
+        document["pools"] = {"flex": {"type": "container", "registration": {"Available": False},
+                                      "allowedHomeStorageClasses": ["disabled-home"]}}
+        self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(document)})
+        deployment.preflight()
+
+        for path, value, error in (
+            ("unexpected", {}, "unsupported fields"),
+            ("pools", None, "null"),
+            ("registrations.gvisor.Available", "true", "Available must be a boolean"),
+            ("registrations.gvisor.Available", None, "null"),
+            ("pools.flex.registration.Available", 1, "Available must be a boolean"),
+            ("pools.flex.registration.Available", None, "null"),
+            ("pools.flex.registration.allowedHomeStorageClasses", None, "null"),
+            ("registrations.gvisor.Capabilities.homeAccessModes", [None], "null"),
+        ):
+            with self.subTest(path=path, value=value):
+                malformed = copy.deepcopy(document)
+                DEPLOY.set_value(malformed, path, value)
+                self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(malformed)})
+                with self.assertRaisesRegex(ValueError, error):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
     def test_unrestricted_available_default_registration_requires_all_approved_storage_classes(self):
         deployment, pns = self._sandbox_enabled_deployment("sc-unrestricted-default")
         # An Available=true default registration omitting allowedHomeStorageClasses can use any

@@ -73,7 +73,7 @@ The file contains these inputs:
 | `broker` | Separate credential namespace/release and Broker Chart values, for example, references to TLS Secrets that exist and references to provider credential Secrets. The helper stops if a provider Secret that the file names does not exist. Remove the providers that you do not register |
 | `platform` | Platform release/namespace and umbrella values, for example, admission, provider credentials, model deployments, and qualified Custom images |
 | `platform.values.cetirun-operator.cetiadmin` | CetiAdmin owner assignment, initial budget, exact API access, optional migration source, and runtime options |
-| `sharedSkills` | Optional. The shared Skills storage fields that exist in the agent chart: storage class, resource group, account, and container. With the block, the helper sets `skills.shared: true` for all Agents. It checks only that the StorageClass exists, so provision the Blob NFS account and container first. Without the block, the helper sets `skills.shared: false`, and the cluster needs no Blob NFS storage for shared skills. Refer to [Storage](../../site/content/en/docs/operations/storage.md#shared-skills-storage-for-make-deploy) |
+| `sharedSkills` | Optional. The shared Skills storage fields that exist in the agent chart: storage class, resource group, account, and container. With the block, the helper sets `skills.shared: true` for all Agents. It checks the StorageClass and Blob CSI driver, not the storage account or container. Provision both first. Without the block, the helper sets `skills.shared: false`, and the cluster needs no Blob NFS storage for shared skills. Refer to [Storage](../../site/content/en/docs/operations/storage.md#shared-skills-storage-for-make-deploy) |
 | `skillMarketplace` | Optional. The Git repository of the [Skill Marketplace](#skill-marketplace), its credentials Secret, and its Blob NFS container |
 | `observability` | The ADX-Mon collection of logs, events, and metrics: the name of this CetiRun cluster in every row, the query URI of the Kusto cluster, its logs, metrics, and Agent logs databases, and the client ID of the ingestor's managed identity. Optional blocks turn on the alerter, the AI Gateway's content database, and the Portal's usage identity. See [Monitoring and logs](../../site/content/en/docs/operations/observability.md) |
 
@@ -235,6 +235,13 @@ run the command. Before its first persistent write, the command examines
 release ownership, the necessary Secret key names, storage references, and
 image/chart availability. It refuses to adopt unmanaged objects or resources
 from another Helm release.
+
+Preflight checks the required StorageClasses and CSI drivers, including the
+default class of the active Portal. For `nfs.csi.k8s.io`, it also checks the
+controller and node workloads. When the Operator and Sandbox sources are
+enabled, it checks the storage selectors in `platform.json`. It compares the
+UID and provisioner of each class required by an available registration or
+pool with the values in that file.
 
 The kubectl client must be within one minor version of the API server (which
 must be Kubernetes 1.37 or newer). Preflight reports an incompatible client
@@ -1000,8 +1007,8 @@ skillMarketplace:
 With `auth: ssh`, use an `ssh://` URL or the `user@host:path` form. The URL
 must not contain credentials. For `auth: token`, the Secret in
 `platform.namespace` has the key `token`. For `auth: ssh`, it has the keys
-`ssh-privatekey` and `known_hosts`. Before its first write, the command makes
-sure that these keys and the StorageClass exist.
+`ssh-privatekey` and `known_hosts`. Before its first write, the command checks
+these keys, the StorageClass, and the `blob.csi.azure.com` driver of the static volume.
 
 The command refuses the block if the native Sandbox sources are off. It also
 refuses it if the Operator uses a published skills catalog, or if the storage

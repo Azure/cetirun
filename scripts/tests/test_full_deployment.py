@@ -1780,6 +1780,22 @@ class SkillMarketplaceTests(DeploymentFixture, unittest.TestCase):
         self.assertTrue(upgrades[0] < operator_rollouts[0] < upgrades[1] < operator_rollouts[1])
 
     @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
+    def test_static_skills_volumes_require_blob_csi_independently_of_the_class(self):
+        marketplace = self.marketplace_config()
+        del marketplace["sharedSkills"]
+        for config, name in ((marketplace, "example-marketplace"), (self.config, "example-skills")):
+            with self.subTest(storage=name):
+                deployment = self.deployment(config, name)
+                deployment.live[("storageclass", "", name)]["provisioner"] = "disk.csi.azure.com"
+                blob = ("csidriver", "", "blob.csi.azure.com")
+                driver = deployment.live.pop(blob)
+                with self.assertRaisesRegex(ValueError, "Required CSIDriver is not registered: blob.csi.azure.com"):
+                    deployment.execute()
+                self.assertFalse(deployment.writes)
+                deployment.live[blob] = driver
+                deployment.preflight()
+
+    @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
     def test_preflight_checks_the_repository_secret_keys_and_the_storage_class(self):
         for auth, url, secret, keys in (("token", MARKETPLACE["repository"]["url"], "skills-repository", ("token",)),
                                         ("ssh", SSH_URL, "skills-deploy-key", ("ssh-privatekey", "known_hosts")),
