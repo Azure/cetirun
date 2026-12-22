@@ -772,7 +772,7 @@ func validateNFSControllerDefaultOnDelete(pod *corev1.Pod) string {
 	var nfs *corev1.Container
 	for idx := range pod.Spec.Containers {
 		container := &pod.Spec.Containers[idx]
-		if container.Name == "nfs" || strings.Contains(container.Image, "nfsplugin") || strings.Contains(container.Image, "csi-driver-nfs") {
+		if isNFSDriverContainer(container) {
 			if nfs != nil {
 				return "multiple possible NFS driver containers; default onDelete policy is unverified"
 			}
@@ -793,6 +793,22 @@ func validateNFSControllerDefaultOnDelete(pod *corev1.Pod) string {
 		tokens = append(tokens, nfs.Command[1:]...)
 	}
 	tokens = append(tokens, nfs.Args...)
+	return validateNFSDriverFlags(tokens)
+}
+
+func isNFSDriverContainer(container *corev1.Container) bool {
+	if container.Name == "nfs" || (len(container.Command) > 0 && path.Base(container.Command[0]) == "nfsplugin") {
+		return true
+	}
+	image, _, _ := strings.Cut(container.Image, "@")
+	name, _, _ := strings.Cut(path.Base(image), ":")
+	return name == "nfsplugin" || name == "csi-driver-nfs"
+}
+
+// validateNFSDriverFlags follows Go's flag boundaries for csi-driver-nfs
+// v4.11.0 and its klog flags. Unknown flags are unverified: whether they take
+// a separate value affects which later arguments are interpreted as flags.
+func validateNFSDriverFlags(tokens []string) string {
 	const flagName = "default-ondelete-policy"
 	seen := false
 	for idx := 0; idx < len(tokens); idx++ {
@@ -800,25 +816,50 @@ func validateNFSControllerDefaultOnDelete(pod *corev1.Pod) string {
 		if token == "--" {
 			break
 		}
-		// Kubernetes expands environment references before starting the process.
-		// A dynamic flag name (or entire argument) could set the policy even if
-		// its unexpanded Pod-spec value does not contain the flag name.
+		// A dynamic flag name or positional argument can expand into a policy
+		// flag. References in the value of a known non-policy flag are safe:
+		// Kubernetes expands each command or argument as one argv element.
 		if strings.Contains(strings.SplitN(token, "=", 2)[0], "$(") {
 			return "dynamic NFS driver argument; default onDelete policy is unverified"
 		}
-		var value string
-		switch {
-		case token == "-"+flagName || token == "--"+flagName:
-			if idx+1 >= len(tokens) || strings.HasPrefix(tokens[idx+1], "-") {
-				return "default-ondelete-policy flag has no verifiable value"
+		if len(token) < 2 || token[0] != '-' {
+			break // Go stops at the first positional argument, including "-".
+		}
+		name := token[1:]
+		if name[0] == '-' {
+			name = name[1:]
+		}
+		if name == "" || name[0] == '-' || name[0] == '=' {
+			return "invalid NFS driver flag; default onDelete policy is unverified"
+		}
+		name, value, hasValue := strings.Cut(name, "=")
+		var boolFlag bool
+		switch name {
+		case "remove-archived-volume-path", "use-tar-command-in-snapshot",
+			"logtostderr", "alsologtostderr", "add_dir_header", "skip_headers", "one_output", "skip_log_headers":
+			boolFlag = true
+		case flagName, "endpoint", "nodeid", "drivername", "mount-permissions", "working-mount-dir",
+			"vol-stats-cache-expire-in-minutes", "v", "vmodule", "stderrthreshold", "log_dir", "log_file",
+			"log_file_max_size", "log_backtrace_at":
+		default:
+			return fmt.Sprintf("unrecognized NFS driver flag %q; default onDelete policy is unverified", name)
+		}
+		if boolFlag {
+			if hasValue && !strings.Contains(value, "$(") {
+				if _, err := strconv.ParseBool(value); err != nil {
+					return fmt.Sprintf("invalid boolean NFS driver flag %q; default onDelete policy is unverified", name)
+				}
+			}
+			continue
+		}
+		if !hasValue {
+			if idx+1 >= len(tokens) {
+				return fmt.Sprintf("NFS driver flag %q has no value; default onDelete policy is unverified", name)
 			}
 			idx++
-			value = tokens[idx]
-		case strings.HasPrefix(token, "-"+flagName+"="):
-			value = strings.TrimPrefix(token, "-"+flagName+"=")
-		case strings.HasPrefix(token, "--"+flagName+"="):
-			value = strings.TrimPrefix(token, "--"+flagName+"=")
-		default:
+			value = tokens[idx] // A value may itself start with '-' or equal "--".
+		}
+		if name != flagName {
 			continue
 		}
 		if seen {
