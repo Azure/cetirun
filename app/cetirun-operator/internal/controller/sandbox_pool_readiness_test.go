@@ -69,7 +69,10 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 	csiDriver := &storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: "nfs.csi.k8s.io"}}
 	nfsCtrlPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "csi-nfs-controller-1", Labels: map[string]string{"app": "csi-nfs-controller"}},
-		Spec:       corev1.PodSpec{NodeName: "aks-system-1"},
+		Spec: corev1.PodSpec{
+			NodeName:   "aks-system-1",
+			Containers: []corev1.Container{{Name: "nfs", Image: "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}},
+		},
 		Status: corev1.PodStatus{
 			Phase:      corev1.PodRunning,
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
@@ -295,5 +298,35 @@ func TestSandboxReconcilerAndCatalogReflectLiveFlexPoolReadiness(t *testing.T) {
 	}
 	if len(catOpts.Pools) != 1 || catOpts.Pools[0].Status == nil || !catOpts.Pools[0].Status.Ready || catOpts.Pools[0].Status.ReadyNodeCount != 1 {
 		t.Fatalf("catalog pools after node join = %+v, want Status.Ready=true ReadyNodeCount=1", catOpts.Pools)
+	}
+
+	// 3. A Ready controller with an unsafe default must block the pool even when
+	// the StorageClass explicitly sets onDelete=delete.
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(nfsCtrlPod), nfsCtrlPod); err != nil {
+		t.Fatal(err)
+	}
+	nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+	if err := kube.Update(ctx, nfsCtrlPod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "flex-box"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statusReconciler.Reconcile(ctx, ctrl.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, client.ObjectKey{Name: "flex-box"}, gotBox); err != nil {
+		t.Fatal(err)
+	}
+	cond = apimeta.FindStatusCondition(gotBox.Status.Conditions, api.ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "InvalidStorageConfiguration" {
+		t.Fatalf("Sandbox Ready condition after NFS policy change = %+v, want False/InvalidStorageConfiguration", cond)
+	}
+	catOpts, err = (sandboxcatalog.Reader{APIReader: kube, Namespace: "cetirun-system", Name: "sandbox-platform", Now: now}).StorageOptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catOpts.Pools) != 1 || catOpts.Pools[0].Status == nil || catOpts.Pools[0].Status.Ready || catOpts.Pools[0].Status.Reason != "InvalidStorageConfiguration" {
+		t.Fatalf("catalog pools after NFS policy change = %+v, want Status.Ready=false Reason=InvalidStorageConfiguration", catOpts.Pools)
 	}
 }
