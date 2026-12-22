@@ -1694,6 +1694,15 @@ class ExampleAssetsTests(unittest.TestCase):
         self.assertTrue(any(t["key"] == "CriticalAddonsOnly" for t in csi_vals["controller"]["tolerations"]))
         self.assertFalse(any(t["key"] == "cetirun.microsoft.com/flex" for t in csi_vals["controller"]["tolerations"]))
         self.assertTrue(any(t["key"] == "cetirun.microsoft.com/flex" for t in csi_vals["node"]["tolerations"]))
+        controller = csi_vals["controller"]
+        affinity = controller.get("affinity", {})
+        required = "requiredDuringSchedulingIgnoredDuringExecution"
+        # The pinned chart omits the entire affinity block without nodeSelectorTerms.
+        self.assertTrue(affinity.get("nodeAffinity", {}).get(required, {}).get("nodeSelectorTerms"))
+        self.assertIn({
+            "topologyKey": "kubernetes.io/hostname",
+            "labelSelector": {"matchLabels": {"app": controller.get("name", "csi-nfs-controller")}},
+        }, affinity.get("podAntiAffinity", {}).get(required, []))
 
         rc_docs = list(yaml.safe_load_all((EXAMPLES_DIR / "runtimeclasses.yaml").read_text(encoding="utf-8")))
         self.assertEqual(len(rc_docs), 2)
