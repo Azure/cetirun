@@ -412,5 +412,360 @@ class InfrastructureAdmissionTests(DeploymentFixture, unittest.TestCase):
         self.assertFalse(deployment.writes)
 
 
+class StorageClassPreflightTests(DeploymentFixture, unittest.TestCase):
+    def _seed_sc(self, deployment, name, *, uid=None, provisioner="disk.csi.azure.com", terminating=False, register_driver=True):
+        sc_uid = uid or f"uid-{name}"
+        meta = {"name": name, "uid": sc_uid}
+        if terminating:
+            meta["deletionTimestamp"] = "2026-12-20T00:00:00Z"
+        deployment.objects[("storageclass", "", name)] = dict(meta)
+        deployment.live[("storageclass", "", name)] = {
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": dict(meta),
+            "provisioner": provisioner,
+        }
+        if register_driver:
+            deployment.live[("csidriver", "", provisioner)] = {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "CSIDriver",
+                "metadata": {"name": provisioner, "uid": f"uid-{provisioner}"},
+            }
+
+    def _seed_nfs_csi(self, deployment, *, controller_ready=1, node_ready=2):
+        deployment.live[("deployment", "kube-system", "csi-nfs-controller")] = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "csi-nfs-controller", "namespace": "kube-system", "uid": "uid-nfs-ctrl"},
+            "status": {"readyReplicas": controller_ready},
+        }
+        deployment.live[("daemonset", "kube-system", "csi-nfs-node")] = {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": "csi-nfs-node", "namespace": "kube-system", "uid": "uid-nfs-node"},
+            "status": {"numberReady": node_ready},
+        }
+
+    def test_terminating_storageclass_and_missing_or_terminating_csidriver_fail_closed(self):
+        deployment = self.deployment(name="sc-terminating")
+        deployment.live[("storageclass", "", "example-home")]["metadata"]["deletionTimestamp"] = "2026-12-20T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is terminating: example-home"):
+            deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+        deployment.live[("storageclass", "", "example-home")]["metadata"].pop("deletionTimestamp")
+        deployment.live.pop(("csidriver", "", "disk.csi.azure.com"))
+        with self.assertRaisesRegex(ValueError, "Required CSIDriver is not registered: disk.csi.azure.com"):
+            deployment.preflight()
+
+        deployment.live[("csidriver", "", "disk.csi.azure.com")] = {
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "CSIDriver",
+            "metadata": {"name": "disk.csi.azure.com", "uid": "uid-disk", "deletionTimestamp": "2026-12-20T00:00:00Z"},
+        }
+        with self.assertRaisesRegex(ValueError, "Required CSIDriver is terminating: disk.csi.azure.com"):
+            deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+    def test_platform_json_available_pools_registrations_pins_and_nfs_csi_readiness(self):
+        config = copy.deepcopy(self.config)
+        config.pop("sharedSkills", None)
+        operator = config["platform"]["values"]["cetirun-operator"]
+        operator["sandboxAdmission"]["podsEnabled"] = True
+        operator["sandboxSources"] = {
+            "enabled": True,
+            "nativeExecution": True,
+            "bootstrapOwnedPrerequisites": True,
+            "platformConfigMapName": "sandbox-platform",
+        }
+        config["platform"]["values"].setdefault("cetirun-portal", {})["sandboxStorage"] = {
+            "defaultStorageClassName": "portal-default-sc",
+        }
+        deployment = self.deployment(config, name="sc-platform-nfs")
+        self._seed_sc(deployment, "portal-default-sc", uid="uid-portal-default", provisioner="disk.csi.azure.com")
+        self._seed_sc(deployment, "flex-nfs-site-a", uid="uid-flex-nfs-a", provisioner="nfs.csi.k8s.io")
+        self._seed_sc(deployment, "kata-home-sc", uid="uid-kata-home", provisioner="disk.csi.azure.com")
+
+        # Include an Available=false pool pointing at a missing/broken StorageClass pin to verify
+        # disabled pools never block healthy targets (#813 alignment), plus Available=true default
+        # registration and Available=true Flex NFS pool.
+        platform_doc = {
+            "version": "v2",
+            "registrations": {
+                "kata": {"Available": True, "allowedHomeStorageClasses": ["kata-home-sc"]},
+                "disabled-type": {"Available": False, "allowedHomeStorageClasses": ["missing-disabled-reg-sc"]},
+            },
+            "platforms": {},
+            "runtimeClasses": {},
+            "pools": {
+                "flex-site-a": {
+                    "type": "container",
+                    "registration": {"Available": True},
+                    "allowedHomeStorageClasses": ["flex-nfs-site-a"],
+                },
+                "flex-site-b": {
+                    "type": "container",
+                    "registration": {"Available": False},
+                    "allowedHomeStorageClasses": ["missing-disabled-pool-sc"],
+                },
+            },
+            "storageClasses": {
+                "flex-nfs-site-a": {"UID": "uid-flex-nfs-a", "Provisioner": "nfs.csi.k8s.io"},
+                "kata-home-sc": {"UID": "uid-kata-home", "Provisioner": "disk.csi.azure.com"},
+                "missing-disabled-pool-sc": {"UID": "bad-uid", "Provisioner": "nfs.csi.k8s.io"},
+            },
+        }
+        pns = config["platform"]["namespace"]
+        deployment.live[("configmap", pns, "sandbox-platform")] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "sandbox-platform", "namespace": pns, "uid": "uid-sandbox-platform"},
+            "data": {"platform.json": json.dumps(platform_doc)},
+        }
+
+        # Missing NFS CSI controller fails closed before install.
+        with self.assertRaisesRegex(ValueError, "csi-nfs-controller is not Ready"):
+            deployment.preflight()
+
+        # Ready controller + 0-ready node DaemonSet fails closed.
+        self._seed_nfs_csi(deployment, controller_ready=1, node_ready=0)
+        with self.assertRaisesRegex(ValueError, "csi-nfs-node has no Ready replicas"):
+            deployment.preflight()
+
+        # Both NFS CSI workloads Ready -> preflight succeeds even with no sharedSkills & disabled broken pool!
+        self._seed_nfs_csi(deployment, controller_ready=1, node_ready=2)
+        deployment.preflight()
+        self.assertNotIn(("storageclass", "", "example-skills"), deployment.objects)
+        self.assertFalse(deployment.writes)
+
+        # UID pin drift on an Available=true StorageClass fails closed.
+        deployment.live[("storageclass", "", "flex-nfs-site-a")]["metadata"]["uid"] = "drifted-uid"
+        with self.assertRaisesRegex(ValueError, "UID drifted-uid does not match platform.json pin uid-flex-nfs-a"):
+            deployment.preflight()
+
+        # Provisioner pin drift fails closed.
+        deployment.live[("storageclass", "", "flex-nfs-site-a")]["metadata"]["uid"] = "uid-flex-nfs-a"
+        deployment.live[("storageclass", "", "flex-nfs-site-a")]["provisioner"] = "disk.csi.azure.com"
+        with self.assertRaisesRegex(ValueError, "provisioner disk.csi.azure.com does not match platform.json pin nfs.csi.k8s.io"):
+            deployment.preflight()
+
+    def _sandbox_enabled_deployment(self, name):
+        config = copy.deepcopy(self.config)
+        operator = config["platform"]["values"]["cetirun-operator"]
+        operator["sandboxAdmission"]["podsEnabled"] = True
+        operator["sandboxSources"] = {
+            "enabled": True,
+            "nativeExecution": True,
+            "bootstrapOwnedPrerequisites": True,
+            "platformConfigMapName": "sandbox-platform",
+        }
+        return self.deployment(config, name=name), config["platform"]["namespace"]
+
+    def _set_platform_cm(self, deployment, namespace, *, data=None, binary_data=None, terminating=False):
+        meta = {"name": "sandbox-platform", "namespace": namespace, "uid": "uid-sandbox-platform"}
+        if terminating:
+            meta["deletionTimestamp"] = "2026-12-21T00:00:00Z"
+        cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta}
+        if data is not None:
+            cm["data"] = data
+        if binary_data is not None:
+            cm["binaryData"] = binary_data
+        deployment.objects[("configmap", namespace, "sandbox-platform")] = dict(meta)
+        deployment.live[("configmap", namespace, "sandbox-platform")] = cm
+
+    def test_only_the_active_portal_default_is_checked(self):
+        deployment, _ = self._sandbox_enabled_deployment("sc-portal")
+        umbrella = deployment.values["platform"]["cetirun-portal"]
+        umbrella["sandboxStorage"]["defaultStorageClassName"] = "bundled-home"
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: bundled-home"):
+            deployment.check_storage_classes()
+
+        umbrella["enabled"] = False
+        deployment.check_storage_classes()
+        deployment.values["portal"] = {"sandboxStorage": {"defaultStorageClassName": "standalone-home"}}
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: standalone-home"):
+            deployment.check_storage_classes()
+        self._seed_sc(deployment, "standalone-home")
+        deployment.check_storage_classes()
+        self.assertFalse(deployment.writes)
+
+    def test_disabled_operator_does_not_require_sandbox_sources(self):
+        deployment, namespace = self._sandbox_enabled_deployment("sc-disabled-operator")
+        deployment.values["platform"]["cetirun-operator"]["enabled"] = False
+        deployment.live.pop(("configmap", namespace, "sandbox-platform"))
+        deployment.check_storage_classes()
+        self.assertNotIn(("ConfigMap", namespace, "sandbox-platform", ""), deployment.references())
+        self.assertFalse(deployment.writes)
+
+    def test_malformed_selectors_fail_before_writes_without_probing_disabled_classes(self):
+        deployment, namespace = self._sandbox_enabled_deployment("sc-selectors")
+        document = {
+            "version": "v2", "platforms": {}, "runtimeClasses": {},
+            "registrations": {
+                "kata": {"Available": True, "allowedHomeStorageClasses": ["example-home"]},
+                "gvisor": {"allowedHomeStorageClasses": ["disabled-home"]},
+            },
+            "storageClasses": {
+                "example-home": {"UID": "uid-example-home", "Provisioner": "disk.csi.azure.com"},
+                "disabled-home": {"UID": "uid-disabled", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        deployment.fail = "get storageclass disabled-home"
+        self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(document)})
+        deployment.preflight()
+        document["pools"] = {"flex": {"type": "container", "registration": {"Available": False},
+                                      "allowedHomeStorageClasses": ["disabled-home"]}}
+        self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(document)})
+        deployment.preflight()
+
+        for path, value, error in (
+            ("unexpected", {}, "unsupported fields"),
+            ("pools", None, "null"),
+            ("registrations.gvisor.Available", "true", "Available must be a boolean"),
+            ("registrations.gvisor.Available", None, "null"),
+            ("pools.flex.registration.Available", 1, "Available must be a boolean"),
+            ("pools.flex.registration.Available", None, "null"),
+            ("pools.flex.registration.allowedHomeStorageClasses", None, "null"),
+            ("registrations.gvisor.Capabilities.homeAccessModes", [None], "null"),
+        ):
+            with self.subTest(path=path, value=value):
+                malformed = copy.deepcopy(document)
+                DEPLOY.set_value(malformed, path, value)
+                self._set_platform_cm(deployment, namespace, data={"platform.json": json.dumps(malformed)})
+                with self.assertRaisesRegex(ValueError, error):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+    def test_unrestricted_available_default_registration_requires_all_approved_storage_classes(self):
+        deployment, pns = self._sandbox_enabled_deployment("sc-unrestricted-default")
+        # An Available=true default registration omitting allowedHomeStorageClasses can use any
+        # approved StorageClass in storageClasses (LookupResult.AllowsHomeStorageClass).
+        # Even when no other deployment input names "kata-only-pinned-sc", deleting or recreating
+        # it must fail preflight.
+        unrestricted_doc = {
+            "version": "v1",
+            "registrations": {"kata": {"Available": True}},
+            "platforms": {},
+            "runtimeClasses": {},
+            "storageClasses": {
+                "kata-only-pinned-sc": {"UID": "uid-kata-only", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(unrestricted_doc)})
+
+        # Deleted approved StorageClass fails closed.
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is missing: kata-only-pinned-sc"):
+            deployment.preflight()
+
+        # Recreated approved StorageClass with new UID fails closed.
+        self._seed_sc(deployment, "kata-only-pinned-sc", uid="uid-recreated", provisioner="disk.csi.azure.com")
+        with self.assertRaisesRegex(ValueError, "UID uid-recreated does not match platform.json pin uid-kata-only"):
+            deployment.preflight()
+
+        # Matching live StorageClass passes (and unrelated deployment refs need no platform.json pins).
+        self._seed_sc(deployment, "kata-only-pinned-sc", uid="uid-kata-only", provisioner="disk.csi.azure.com")
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+        # Contrast: an Available=true default registration with an EXPLICIT allowedHomeStorageClasses
+        # stays scoped strictly to its own listed class and ignores an unrelated missing class.
+        scoped_doc = {
+            "version": "v2",
+            "registrations": {"kata": {"Available": True, "allowedHomeStorageClasses": ["kata-only-pinned-sc"]}},
+            "platforms": {},
+            "runtimeClasses": {},
+            "pools": {
+                "disabled-pool": {
+                    "type": "container",
+                    "registration": {"Available": False},
+                    "allowedHomeStorageClasses": ["unrelated-missing-sc"],
+                },
+            },
+            "storageClasses": {
+                "kata-only-pinned-sc": {"UID": "uid-kata-only", "Provisioner": "disk.csi.azure.com"},
+                "unrelated-missing-sc": {"UID": "uid-unrelated", "Provisioner": "disk.csi.azure.com"},
+            },
+        }
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(scoped_doc)})
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+    def test_enabled_sandbox_sources_require_readable_platform_json_and_complete_sandbox_pins(self):
+        deployment, pns = self._sandbox_enabled_deployment("sc-strict-platform-cm")
+
+        # 1. Valid empty inventories (v1 and v2) pass without requiring platform.json pins for
+        #    unrelated deployment StorageClass references (example-home, example-database, example-skills).
+        for empty_doc in (
+            {"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}},
+            {"version": "v2", "registrations": {}, "platforms": {}, "pools": {}, "runtimeClasses": {}, "storageClasses": {}},
+        ):
+            with self.subTest(empty_version=empty_doc["version"]):
+                self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(empty_doc)})
+                deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # 2. Terminating ConfigMap, missing/blank/binary/malformed/incomplete platform.json all fail closed.
+        empty_v1 = json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}})
+        self._set_platform_cm(deployment, pns, data={"platform.json": empty_v1}, terminating=True)
+        with self.assertRaisesRegex(ValueError, "Required Sandbox platform ConfigMap is terminating"):
+            deployment.preflight()
+
+        bad_cm_cases = (
+            ("missing-key", {"other.json": "{}"}, None, "must supply platform.json as text data"),
+            ("blank-text", {"platform.json": "   \n"}, None, "must be nonempty UTF-8 JSON"),
+            ("binary-data", {"platform.json": empty_v1}, {"platform.json": "e30="}, "must supply platform.json as text data"),
+            ("invalid-json", {"platform.json": "{not-json"}, None, "is invalid JSON"),
+            ("duplicate-key", {"platform.json": '{"version":"v1","version":"v1","registrations":{},"platforms":{},"runtimeClasses":{},"storageClasses":{}}'}, None, "duplicate JSON key"),
+            ("missing-storageClasses-map", {"platform.json": json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "runtimeClasses": {}})}, None, "requires storageClasses object"),
+            ("v1-with-pools", {"platform.json": json.dumps({"version": "v1", "registrations": {}, "platforms": {}, "pools": {}, "runtimeClasses": {}, "storageClasses": {}})}, None, "named pools require platform version v2"),
+            ("empty-explicit-allowlist", {"platform.json": json.dumps({"version": "v2", "registrations": {"kata": {"Available": True, "allowedHomeStorageClasses": []}}, "platforms": {}, "runtimeClasses": {}, "storageClasses": {}})}, None, "requires at least one approved HOME StorageClass"),
+        )
+        for label, cm_data, cm_bin, pattern in bad_cm_cases:
+            with self.subTest(bad_cm=label):
+                self._set_platform_cm(deployment, pns, data=cm_data, binary_data=cm_bin)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # 3. Explicitly listed HOME StorageClass with a healthy live StorageClass + CSIDriver still
+        #    fails closed when missing from storageClasses or missing UID or Provisioner pin.
+        self._seed_sc(deployment, "healthy-pool-sc", uid="uid-healthy-pool", provisioner="disk.csi.azure.com")
+        base_pool_doc = {
+            "version": "v2",
+            "registrations": {},
+            "platforms": {},
+            "runtimeClasses": {},
+            "pools": {
+                "pool-a": {
+                    "type": "container",
+                    "registration": {"Available": True},
+                    "allowedHomeStorageClasses": ["healthy-pool-sc"],
+                },
+            },
+            "storageClasses": {},
+        }
+        for pin_label, storage_classes, pattern in (
+            ("missing-pin-entry", {}, "missing its pin in platform.json storageClasses"),
+            ("missing-uid", {"healthy-pool-sc": {"Provisioner": "disk.csi.azure.com"}}, "requires non-empty UID and Provisioner pins"),
+            ("missing-provisioner", {"healthy-pool-sc": {"UID": "uid-healthy-pool"}}, "requires non-empty UID and Provisioner pins"),
+            ("blank-uid", {"healthy-pool-sc": {"UID": " ", "Provisioner": "disk.csi.azure.com"}}, "requires non-empty UID and Provisioner pins"),
+            ("unknown-pin-field", {"healthy-pool-sc": {"UID": "uid-healthy-pool", "Provisioner": "disk.csi.azure.com", "extra": "x"}}, "unsupported fields"),
+        ):
+            with self.subTest(bad_pin=pin_label):
+                doc = copy.deepcopy(base_pool_doc)
+                doc["storageClasses"] = storage_classes
+                self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(doc)})
+                with self.assertRaisesRegex(ValueError, pattern):
+                    deployment.preflight()
+                self.assertFalse(deployment.writes)
+
+        # Complete pin + healthy live StorageClass passes.
+        good_doc = copy.deepcopy(base_pool_doc)
+        good_doc["storageClasses"] = {"healthy-pool-sc": {"UID": "uid-healthy-pool", "Provisioner": "disk.csi.azure.com"}}
+        self._set_platform_cm(deployment, pns, data={"platform.json": json.dumps(good_doc)})
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
+
 if __name__ == "__main__":
     unittest.main()

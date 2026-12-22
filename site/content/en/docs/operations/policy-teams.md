@@ -515,8 +515,11 @@ platform:
       sandboxRuntimeDefaultsFromController: true
 ```
 
-Before it writes, `make deploy` makes sure that the `sandbox-platform`
-ConfigMap exists. A Sandbox Agent runs the operator's agent chart and the
+Before it writes, `make deploy` checks the storage selectors in the `sandbox-platform`
+ConfigMap. Each available registration or pool must use StorageClasses whose
+UIDs and provisioners match the pins in `platform.json`.
+
+A Sandbox Agent runs the operator's agent chart and the
 OpenClaw or Hermes image of the same release.
 
 ## Check the setup

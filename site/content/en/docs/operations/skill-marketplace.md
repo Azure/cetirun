@@ -449,8 +449,8 @@ To move the releases to other storage, change the `storage` fields and run
 
 - It refuses the block when Sandbox execution is off, or when
   `sandboxSources.skillsCatalogConfigMapName` is set.
-- Before it writes, it makes sure that the Secret has the keys that `auth`
-  needs, and that the StorageClass exists.
+- Before it writes, it checks the Secret keys that `auth` needs and the StorageClass.
+  It also checks that the cluster has the `blob.csi.azure.com` driver for the worker's static volume.
 - It sets the switches `cetirun-operator.skillMarketplace.enabled` and
   `cetirun-portal.skillMarketplace.enabled`, and the repository and storage
   values of the block below `cetirun-operator.skillMarketplace`. It sets the

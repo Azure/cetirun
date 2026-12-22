@@ -220,8 +220,8 @@ The top-level `sharedSkills` block of the environment file is optional. With
 the block, `make deploy` sets `skills.shared: true`, and each standard Agent
 mounts a static Blob NFS volume. Without the block, no Agent mounts the volume.
 
-> **Warning:** `make deploy` checks only that the StorageClass exists. It
-> does not check the storage account or the container. If they do not exist,
+> **Warning:** `make deploy` checks the StorageClass and the `blob.csi.azure.com`
+> driver of the static volume. It does not check the storage account or the container. If they do not exist,
 > the shared skills volume cannot mount, and the Agent Pods stay in
 > `ContainerCreating`. Provision the storage before the first `make deploy`.
 

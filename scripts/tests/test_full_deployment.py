@@ -74,10 +74,36 @@ class SyntheticCluster(DEPLOY.Deployment):
         self.api_review_error = 'token audiences ["{audience}"] is invalid for the target audiences'
 
     def seed_references(self):
+        platform_cm = (self.values.get("platform", {}).get("cetirun-operator", {}).get("sandboxSources", {})
+                       .get("platformConfigMapName", ""))
+        platform_ns = self.config.get("platform", {}).get("namespace", "")
         for kind, namespace, name, key in self.references():
             self.objects[(kind.lower(), namespace, name)] = {"name": name, "uid": f"uid-{name}"}
             if kind == "Secret":
                 self.keys.setdefault((namespace, name), set()).add(key)
+            elif kind == "ConfigMap" and platform_cm and (namespace, name) == (platform_ns, platform_cm):
+                self.live[("configmap", namespace, name)] = {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{name}"},
+                    "data": {"platform.json": json.dumps({
+                        "version": "v1", "registrations": {}, "platforms": {},
+                        "runtimeClasses": {}, "storageClasses": {},
+                    })},
+                }
+            elif kind == "StorageClass":
+                provisioner = "blob.csi.azure.com" if ("skills" in name or "marketplace" in name) else "disk.csi.azure.com"
+                self.live[("storageclass", "", name)] = {
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "StorageClass",
+                    "metadata": {"name": name, "uid": f"uid-{name}"},
+                    "provisioner": provisioner,
+                }
+                self.live[("csidriver", "", provisioner)] = {
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "CSIDriver",
+                    "metadata": {"name": provisioner, "uid": f"uid-{provisioner}"},
+                }
 
     def run(self, command, *, env=None, input_text=None, allowed_exits=()):
         self.commands.append(list(map(str, command)))
@@ -237,6 +263,10 @@ class SyntheticCluster(DEPLOY.Deployment):
                     return json.dumps([entry] if entry else [])
                 return json.dumps(entry) if entry else ""
             document = self.live.get((kind, namespace, name), {})
+            if kind == "storageclass" and ("storageclass", "", name) not in self.objects:
+                document = {}
+            if kind == "configmap" and ("configmap", namespace, name) not in self.objects:
+                document = {}
             if output == "json" and document:
                 return json.dumps(document)
             for field in ("spec", "spec.selector", "spec.template.spec.serviceAccountName", "spec.template.metadata.labels",
@@ -1748,6 +1778,22 @@ class SkillMarketplaceTests(DeploymentFixture, unittest.TestCase):
                              if "deployment/cetirun-operator" in command]
         self.assertEqual(len(operator_rollouts), 2)
         self.assertTrue(upgrades[0] < operator_rollouts[0] < upgrades[1] < operator_rollouts[1])
+
+    @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
+    def test_static_skills_volumes_require_blob_csi_independently_of_the_class(self):
+        marketplace = self.marketplace_config()
+        del marketplace["sharedSkills"]
+        for config, name in ((marketplace, "example-marketplace"), (self.config, "example-skills")):
+            with self.subTest(storage=name):
+                deployment = self.deployment(config, name)
+                deployment.live[("storageclass", "", name)]["provisioner"] = "disk.csi.azure.com"
+                blob = ("csidriver", "", "blob.csi.azure.com")
+                driver = deployment.live.pop(blob)
+                with self.assertRaisesRegex(ValueError, "Required CSIDriver is not registered: blob.csi.azure.com"):
+                    deployment.execute()
+                self.assertFalse(deployment.writes)
+                deployment.live[blob] = driver
+                deployment.preflight()
 
     @unittest.skipUnless(shutil.which("helm"), "requires existing Helm for real local chart rendering")
     def test_preflight_checks_the_repository_secret_keys_and_the_storage_class(self):

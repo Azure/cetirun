@@ -511,6 +511,153 @@ def cetiadmin_deployment_defaults(config, operator):
     return fields
 
 
+NFS_CSI_PROVISIONER = "nfs.csi.k8s.io"
+BLOB_CSI_DRIVER = "blob.csi.azure.com"
+NON_CSI_PROVISIONERS = frozenset({
+    "k8s.io/minikube-hostpath",
+    "rancher.io/local-path",
+})
+PLATFORM_JSON_MAX_BYTES = 512 * 1024
+LABEL_VALUE = re.compile(r"^(?:[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$")
+
+
+def parse_strict_json_object(raw, label):
+    """Reject duplicate keys and explicit nulls, as the Operator does for platform.json."""
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{label} contains duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=reject_duplicates)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"{label} is invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    pending = [parsed]
+    while pending:
+        item = pending.pop()
+        if item is None:
+            raise ValueError(f"{label} must not contain null values")
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return parsed
+
+
+def _registration_available(registration, label):
+    if not isinstance(registration, dict):
+        raise ValueError(f"{label} must be an object")
+    available = registration.get("Available", False)
+    if type(available) is not bool:
+        raise ValueError(f"{label} Available must be a boolean")
+    return available
+
+
+def _validate_allowed_home_storage_classes(allowed, label):
+    if not isinstance(allowed, list) or len(allowed) == 0:
+        raise ValueError(f"{label} requires at least one approved HOME StorageClass")
+    seen = set()
+    names = []
+    for name in allowed:
+        if not isinstance(name, str) or not re.fullmatch(DNS_SUBDOMAIN, name):
+            raise ValueError(f"{label} contains an invalid StorageClass name")
+        if name in seen:
+            raise ValueError(f"{label} contains duplicate StorageClass {name}")
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def platform_storage_class_requirements(document):
+    """Return (required_storage_classes, required_pins) for Available=true registrations/pools in platform.json.
+
+    Aligns with Go sandboxplatform/sandbox LookupResult.AllowsHomeStorageClass:
+    - Validates the platform.json v1/v2 inventory envelope (allowing valid empty inventories).
+    - An Available=true default registration omitting allowedHomeStorageClasses can use any
+      approved class in storageClasses, so all approved classes are included.
+    - Available=true default registrations with explicit allowedHomeStorageClasses and
+      Available=true named pools stay scoped to their own listed classes.
+    - Omitted or false availability never requires a live class lookup for that target.
+    - Every required Sandbox StorageClass must carry a complete (UID, Provisioner) pin in
+      storageClasses.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("platform.json must be a JSON object")
+    version = document.get("version")
+    if version not in ("v1", "v2"):
+        raise ValueError("platform.json requires version v1 or v2")
+    maps = ("registrations", "platforms", "runtimeClasses", "storageClasses")
+    if set(document) - {"version", "pools", *maps}:
+        raise ValueError("platform.json contains unsupported fields")
+    for field in maps:
+        if not isinstance(document.get(field), dict):
+            raise ValueError(f"platform.json requires {field} object")
+    if version == "v1" and "pools" in document:
+        raise ValueError("platform.json named pools require platform version v2")
+    pools = document.get("pools", {})
+    if not isinstance(pools, dict):
+        raise ValueError("platform.json pools must be an object")
+
+    raw_pins = document["storageClasses"]
+    for sc_name in raw_pins:
+        if not isinstance(sc_name, str) or not re.fullmatch(DNS_SUBDOMAIN, sc_name):
+            raise ValueError(f"platform.json storageClasses contains invalid StorageClass name {sc_name!r}")
+
+    required = set()
+    unrestricted_default_available = False
+    for kind, registration in document["registrations"].items():
+        label = f"platform.json registration {kind!r}"
+        available = _registration_available(registration, label)
+        if "allowedHomeStorageClasses" not in registration:
+            unrestricted_default_available |= available
+            continue
+        if version == "v1":
+            raise ValueError("platform.json default registration allowedHomeStorageClasses requires platform version v2")
+        allowed = _validate_allowed_home_storage_classes(
+            registration["allowedHomeStorageClasses"], f"{label} allowedHomeStorageClasses")
+        if available:
+            required.update(allowed)
+
+    for pool_name, pool in pools.items():
+        label = f"platform.json pool {pool_name!r}"
+        if not isinstance(pool, dict):
+            raise ValueError(f"{label} must be an object")
+        registration = pool.get("registration")
+        available = _registration_available(registration, f"{label} registration")
+        if "allowedHomeStorageClasses" in registration:
+            raise ValueError(f"{label} registration must use pool allowedHomeStorageClasses")
+        allowed = _validate_allowed_home_storage_classes(
+            pool.get("allowedHomeStorageClasses"), f"{label} allowedHomeStorageClasses")
+        if available:
+            required.update(allowed)
+
+    if unrestricted_default_available:
+        required.update(raw_pins.keys())
+
+    required_pins = {}
+    for sc_name in sorted(required):
+        pin = raw_pins.get(sc_name)
+        if not isinstance(pin, dict):
+            raise ValueError(f"Required Sandbox StorageClass {sc_name} is missing its pin in platform.json storageClasses")
+        unknown = set(pin) - {"UID", "Provisioner"}
+        if unknown:
+            raise ValueError(f"platform.json storageClasses.{sc_name} contains unsupported fields: {', '.join(sorted(unknown))}")
+        uid = pin.get("UID")
+        provisioner = pin.get("Provisioner")
+        if (not isinstance(uid, str) or not uid or uid != uid.strip() or not LABEL_VALUE.fullmatch(uid)
+                or not isinstance(provisioner, str) or not provisioner or provisioner != provisioner.strip()):
+            raise ValueError(
+                f"Required Sandbox StorageClass {sc_name} in platform.json requires non-empty UID and Provisioner pins"
+            )
+        required_pins[sc_name] = (uid, provisioner)
+    return sorted(required), required_pins
+
+
 def validate_cetiadmin(config, operator):
     """Validate deployment inputs without querying identities, credentials or APIs."""
     admin = mapping(operator.get("cetiadmin"), "cetiadmin")
@@ -859,19 +1006,22 @@ def bundled_postgresql_enabled(gateway):
     return gateway.get("enabled", True) and gateway["postgresql"]["bundled"]["enabled"]
 
 
+def active_sandbox_sources(operator):
+    sources = mapping(operator.get("sandboxSources", {}), "cetirun-operator.sandboxSources")
+    return sources if operator.get("enabled", True) and sources.get("enabled") is True else {}
+
+
 def configure_portal_sandbox_storage(config, values):
     """Align Portal sandboxStorage with the Operator's selected platform source."""
     pns = config["platform"]["namespace"]
     platform = values["platform"]
-    operator = platform["cetirun-operator"]
-    operator_enabled = operator["enabled"]
-    sources = mapping(operator.get("sandboxSources", {}), "cetirun-operator.sandboxSources")
+    sources = active_sandbox_sources(platform["cetirun-operator"])
     standalone = "portal" in values
 
     def validate_target(block, requested, prefix, *, active):
         storage_values = mapping(block.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
         requested_storage = mapping(requested.get("sandboxStorage", {}), f"{prefix}.sandboxStorage")
-        if active and operator_enabled and sources.get("enabled") is True:
+        if active and sources:
             source_name = sources.get("platformConfigMapName")
             if not isinstance(source_name, str) or not source_name:
                 raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
@@ -2061,9 +2211,10 @@ class Deployment:
         ):
             for key in keys:
                 refs.add(("Secret", namespace, name, key))
+        sources = active_sandbox_sources(operator)
         for field in ("platformConfigMapName", "skillsCatalogConfigMapName", "placementConfigMapName"):
-            if operator["sandboxSources"].get(field):
-                refs.add(("ConfigMap", c["platform"]["namespace"], operator["sandboxSources"][field], ""))
+            if sources.get(field):
+                refs.add(("ConfigMap", c["platform"]["namespace"], sources[field], ""))
         for field in ("coordinationConfigMapName", "placementConfigMapName"):
             if operator["sandboxAdmission"].get(field):
                 refs.add(("ConfigMap", c["platform"]["namespace"], operator["sandboxAdmission"][field], ""))
@@ -2586,6 +2737,104 @@ class Deployment:
         name = ((chart.get("ingestor") or {}).get("tls") or {}).get("secretName")
         return name or f"{OBSERVABILITY_INGESTOR}-tls"
 
+    def json_resource(self, kind, name, namespace=""):
+        args = ["get", kind, name, "--ignore-not-found", "-o", "json"]
+        if namespace:
+            args += ["--namespace", namespace]
+        raw = self.kubectl(*args)
+        return json.loads(raw) if raw.strip() else None
+
+    def check_storage_classes(self):
+        """Read-only L1 preflight verifying required StorageClasses, CSIDrivers, NFS CSI readiness,
+        and Available=true platform.json (UID, provisioner) pins before Helm installation."""
+        c, p = self.config, self.values["platform"]
+        operator = p["cetirun-operator"]
+        required = {name for kind, _, name, _ in self.references() if kind == "StorageClass" and name}
+        portal = self.values.get("portal", p.get("cetirun-portal", {}))
+        if "portal" in self.values or portal.get("enabled", True) is not False:
+            portal_default = get_value(portal, "sandboxStorage.defaultStorageClassName")
+            if isinstance(portal_default, str) and portal_default.strip():
+                required.add(portal_default.strip())
+
+        sandbox_pins = {}
+        sources = active_sandbox_sources(operator)
+        if sources:
+            cm_ns = c["platform"]["namespace"]
+            cm_name = str(sources.get("platformConfigMapName") or "").strip()
+            if not cm_name:
+                raise ValueError("enabled cetirun-operator.sandboxSources requires platformConfigMapName")
+            cm = self.json_resource("configmap", cm_name, cm_ns)
+            if not isinstance(cm, dict) or cm.get("kind") != "ConfigMap":
+                raise ValueError(f"Required Sandbox platform ConfigMap is missing: {cm_ns}/{cm_name}")
+            cm_meta = cm.get("metadata") or {}
+            if cm_meta.get("deletionTimestamp"):
+                raise ValueError(f"Required Sandbox platform ConfigMap is terminating: {cm_ns}/{cm_name}")
+            if not str(cm_meta.get("uid") or "").strip():
+                raise ValueError(f"Required Sandbox platform ConfigMap has no UID: {cm_ns}/{cm_name}")
+            binary_data = cm.get("binaryData") or {}
+            data = cm.get("data")
+            if (isinstance(binary_data, dict) and "platform.json" in binary_data) or not isinstance(data, dict) or "platform.json" not in data:
+                raise ValueError(f"ConfigMap {cm_ns}/{cm_name} must supply platform.json as text data")
+            raw_platform = data["platform.json"]
+            if (not isinstance(raw_platform, str) or not raw_platform.strip()
+                    or len(raw_platform.encode("utf-8")) > PLATFORM_JSON_MAX_BYTES):
+                raise ValueError(
+                    f"platform.json in ConfigMap {cm_ns}/{cm_name} must be nonempty UTF-8 JSON of at most 512 KiB"
+                )
+            platform_doc = parse_strict_json_object(raw_platform, f"platform.json in ConfigMap {cm_ns}/{cm_name}")
+            platform_required, sandbox_pins = platform_storage_class_requirements(platform_doc)
+            required.update(platform_required)
+
+        # Static skills PVs select Blob CSI independently of the StorageClass provisioner.
+        provisioners = set()
+        skills = get_value(operator, "cetirun.helmValues.skills") or {}
+        if operator.get("enabled", True) and (operator["skillMarketplace"].get("enabled")
+                or (skills.get("shared") and not skills.get("existingClaim"))):
+            provisioners.add(BLOB_CSI_DRIVER)
+        for sc_name in sorted(required):
+            sc_doc = self.json_resource("storageclass", sc_name)
+            if not isinstance(sc_doc, dict) or sc_doc.get("kind") != "StorageClass":
+                raise ValueError(f"Required StorageClass is missing: {sc_name}")
+            metadata = sc_doc.get("metadata") or {}
+            if metadata.get("deletionTimestamp"):
+                raise ValueError(f"Required StorageClass is terminating: {sc_name}")
+            provisioner = str(sc_doc.get("provisioner") or "").strip()
+            if not provisioner:
+                raise ValueError(f"Required StorageClass {sc_name} has no provisioner")
+            sc_uid = str(metadata.get("uid") or "").strip()
+            if sc_name in sandbox_pins:
+                pinned_uid, pinned_prov = sandbox_pins[sc_name]
+                if sc_uid != pinned_uid:
+                    raise ValueError(
+                        f"StorageClass {sc_name} UID {sc_uid or '<empty>'} does not match platform.json pin {pinned_uid}"
+                    )
+                if provisioner != pinned_prov:
+                    raise ValueError(
+                        f"StorageClass {sc_name} provisioner {provisioner} does not match platform.json pin {pinned_prov}"
+                    )
+            provisioners.add(provisioner)
+
+        for provisioner in sorted(provisioners):
+            if provisioner.partition("/")[0] == "kubernetes.io" or provisioner in NON_CSI_PROVISIONERS:
+                continue
+            driver_doc = self.json_resource("csidriver", provisioner)
+            if not isinstance(driver_doc, dict) or driver_doc.get("kind") != "CSIDriver":
+                raise ValueError(f"Required CSIDriver is not registered: {provisioner}")
+            if (driver_doc.get("metadata") or {}).get("deletionTimestamp"):
+                raise ValueError(f"Required CSIDriver is terminating: {provisioner}")
+
+        if any(p == NFS_CSI_PROVISIONER for p in provisioners):
+            ctrl = self.json_resource("deployment", "csi-nfs-controller", "kube-system")
+            ctrl_meta = (ctrl or {}).get("metadata") or {}
+            ctrl_ready = int(((ctrl or {}).get("status") or {}).get("readyReplicas") or 0)
+            if not isinstance(ctrl, dict) or ctrl.get("kind") != "Deployment" or ctrl_meta.get("deletionTimestamp") or ctrl_ready < 1:
+                raise ValueError("Required NFS CSI controller Deployment kube-system/csi-nfs-controller is not Ready")
+            node_ds = self.json_resource("daemonset", "csi-nfs-node", "kube-system")
+            node_meta = (node_ds or {}).get("metadata") or {}
+            node_ready = int(((node_ds or {}).get("status") or {}).get("numberReady") or 0)
+            if not isinstance(node_ds, dict) or node_ds.get("kind") != "DaemonSet" or node_meta.get("deletionTimestamp") or node_ready < 1:
+                raise ValueError("Required NFS CSI node DaemonSet kube-system/csi-nfs-node has no Ready replicas")
+
     def check_retained_postgresql(self):
         storage = self.config["platform"].get("postgresqlStorage")
         if not storage:
@@ -2903,6 +3152,7 @@ class Deployment:
                 raise ValueError("The admission coordination ConfigMap UID does not match the configured authority")
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
+        self.check_storage_classes()
         self.check_mesh_configuration()
         self.check_istio_redirection()
         if c["istio"].get("mode", "manage") == "external" and "istio" not in self.existing_releases:
