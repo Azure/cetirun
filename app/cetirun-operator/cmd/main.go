@@ -423,10 +423,24 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Agent")
 		os.Exit(1)
 	}
+	var poolInspector controller.SandboxPoolInspector
+	if platformRegistration.Name != "" {
+		poolInspector = &controller.KubernetesSandboxPoolInspector{APIReader: mgr.GetAPIReader()}
+	}
 	if err := (&controller.SandboxReconciler{
-		Source: sandboxSource, PlatformRegistration: platformRegistration, NativeExecution: sandboxSourcesConfig.NativeExecution,
+		Source:               sandboxSource,
+		PoolInspector:        poolInspector,
+		PlatformRegistration: platformRegistration,
+		NativeExecution:      sandboxSourcesConfig.NativeExecution,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Sandbox")
+		os.Exit(1)
+	}
+	if err := (&controller.PoolStatusReconciler{
+		PoolInspector:        poolInspector,
+		PlatformRegistration: platformRegistration,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "PoolStatus")
 		os.Exit(1)
 	}
 	if err := (&controller.AgentPolicyReconciler{

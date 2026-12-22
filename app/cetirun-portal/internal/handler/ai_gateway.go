@@ -197,7 +197,7 @@ func (h *InstanceHandler) validateAIGatewaySelection(w http.ResponseWriter, r *h
 		writeError(w, status, code, message)
 		return "", "", nil, false
 	}
-	if options.Blocked != nil {
+	if options.Blocked != nil && (newAgent || options.Blocked.Code != "sandbox_not_ready") {
 		return reject(http.StatusConflict, options.Blocked.Code, options.Blocked.Message)
 	}
 	if !slices.Contains(options.AllowedAgentTypes, agentType) {

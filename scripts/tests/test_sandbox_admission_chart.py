@@ -405,6 +405,9 @@ class SandboxAdmissionChartTests(unittest.TestCase):
                 self.assertEqual(rules.count(gateway_rule), 1)
                 self.assertFalse(any("gateways" in rule["resources"] for rule in baseline[role_key]["rules"]))
                 rules.remove(gateway_rule)
+                node_list_rule = {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]}
+                self.assertEqual(rules.count(node_list_rule), 1)
+                rules[rules.index(node_list_rule)] = {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}
                 env.remove(source_env[0])
                 config_env["value"] = baseline_config_env["value"]
                 self.assertEqual(configured, baseline)
@@ -426,7 +429,7 @@ class SandboxAdmissionChartTests(unittest.TestCase):
         self.assertEqual(json.loads(after["value"]), {
             **json.loads(before["value"]), "placementConfigMapName": "sandbox-placement",
         })
-        node_rule = {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}
+        node_rule = {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]}
         rules = configured[("ClusterRole", "cetirun-operator-manager-role")]["rules"]
         self.assertEqual(rules.count(node_rule), 1)
         self.assertEqual(baseline[("ClusterRole", "cetirun-operator-manager-role")]["rules"].count(node_rule), 1)
@@ -447,6 +450,7 @@ class SandboxAdmissionChartTests(unittest.TestCase):
             ("another-registry", "sandbox-placement", True),
             ("sandbox-placement", "sandbox-placement", False),
             ("sandbox-platform", "sandbox-platform", True),
+            ("cetirun-sandbox-pool-status", "cetirun-sandbox-pool-status", True),
         ):
             with self.subTest(admission_name=admission_name, selected=selected, enabled=enabled):
                 self.assert_rejected(
@@ -455,6 +459,11 @@ class SandboxAdmissionChartTests(unittest.TestCase):
                     values={"sandboxSources": {"enabled": enabled, "platformConfigMapName": "sandbox-platform",
                                               "placementConfigMapName": selected}},
                 )
+        self.assert_rejected(
+            self.enforced_values(podsEnabled=True),
+            "cetirun-sandbox-pool-status",
+            values={"sandboxSources": {"enabled": True, "platformConfigMapName": "cetirun-sandbox-pool-status"}},
+        )
 
     def test_kubernetes_sources_skills_catalog_adds_only_controller_setting_and_pv_get(self):
         admission = self.enforced_values(podsEnabled=True)
@@ -558,7 +567,7 @@ class SandboxAdmissionChartTests(unittest.TestCase):
             "apiGroups": ["networking.istio.io"], "resources": ["gateways"],
             "verbs": ["get", "list", "watch"],
         }])
-        self.assertIn({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}, baseline[role]["rules"])
+        self.assertIn({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]}, baseline[role]["rules"])
         removed = [rule for rule in baseline[role]["rules"] if rule not in configured[role]["rules"]]
         self.assertEqual(removed, [{
             "apiGroups": ["networking.istio.io"], "resources": ["gateways"],
@@ -1361,8 +1370,9 @@ class SandboxAdmissionChartTests(unittest.TestCase):
         role = ("ClusterRole", "cetirun-operator-manager-role")
         self.assertEqual(baseline[role], enabled[role])
         disabled = self.render(admission)
+        self.assertIn({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]}, baseline[role]["rules"])
+        self.assertIn({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}, disabled[role]["rules"])
         for group, resources, verbs in (
-            ("", ["nodes"], ["get"]),
             ("storage.k8s.io", ["csinodes", "csidrivers"], ["get"]),
             ("storage.k8s.io", ["volumeattachments"], ["get", "list", "patch"]),
         ):
