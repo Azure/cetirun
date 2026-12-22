@@ -341,7 +341,7 @@ root. Pool exports therefore require `no_root_squash` (see
   whole-export capacity in `kubelet_volume_stats_*`.
 - For a Hermes Sandbox on `nfs.csi.k8s.io`, use an Operator, Agent chart and
   image with NFS support. The Operator selects `database.journal_mode: delete`.
-  Do not remove SQLite recovery files to force a start.
+  Do not remove SQLite recovery files (`-journal`, `-wal` or `-shm`) to force a start.
 - Stock `UNBOUNDED-MASQUERADE` applies on each gateway host's default IPv4
   interface: ensure every eligible `flex-gw-*` member (including any standby)
   routes the pool's NFS export out that masqueraded interface, or configure

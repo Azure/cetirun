@@ -83,7 +83,9 @@ is `False` or `Unknown` for the current generation.
 
 | Reason | What to check |
 | --- | --- |
-| `InvalidRuntimeScheduling`, `PoolNodesUnavailable`, `PoolIsolationInvalid` | Check the RuntimeClass selector, the Flex taint and its `Equal` toleration. Keep gateway nodes out of the worker pool. |
+| `RuntimeClassMissing`, `RuntimeClassTerminating` | Check that the registered RuntimeClass exists and is not terminating. |
+| `InvalidRuntimeScheduling`, `PoolIsolationInvalid` | Check the RuntimeClass selector, the Flex taint and its `Equal` toleration. Keep gateway nodes out of the worker pool. |
+| `PoolNodesUnavailable` | At least one matching worker must be `Ready` and schedulable. Check for cordoned workers and `NoSchedule` or `NoExecute` taints that the Pod does not tolerate. |
 | `StorageUnavailable`, `InvalidStorageConfiguration` | Check the StorageClass, NFS server address, export path and mount options. |
 | `StorageDriverUnavailable` | Check the CSIDriver and the NFS controller. Check the driver registration on each eligible worker's CSINode. |
 | `CNIUnavailable`, `CNIConfigurationInvalid` | Check the Cilium Pods, native routing and physical interfaces in `cilium-config`. |
