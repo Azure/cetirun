@@ -66,10 +66,14 @@ For the tasks that use these pages, refer to:
 ## Check a named pool
 
 For AKS Flex, open the Sandbox editor in **Admin** > **Sandboxes**.
-When the Operator has current information, **Pool** shows a ready node
-count or **(not ready)**. Select the pool to read the warning.
-The pool check covers all its approved HOME StorageClasses. The Sandbox
-check uses the [class you selected](../storage/#sandbox-home-class-selection).
+If the Sandbox reports `RuntimeUnavailable`, first check the
+[platform registration](../policy-teams/#the-platform-registration).
+The Portal omits pools with `registration.Available: false` from the choices
+for a new Sandbox. For an existing Sandbox, **Pool** can show **(not registered)**.
+
+For an enabled pool with a current report, **Pool** shows a ready node
+count or **(not ready)**. Select the pool to read its warning.
+The report covers all approved HOME StorageClasses for that pool.
 
 If the list shows neither a count nor a warning, do not assume the pool is ready.
 The Portal ignores reports older than three minutes. The source ConfigMap
@@ -80,6 +84,17 @@ platform namespace. Do not edit this report.
 If Agent creation reports `sandbox_not_ready`, check **Ready** for the
 Team's default Sandbox. The Portal blocks creation when this condition
 is `False` or `Unknown` for the current generation.
+
+For Sandbox readiness, the Operator first verifies all RuntimeClass and
+StorageClass pins in `platform.json`. It then checks the pool with only
+the [HOME class you selected](../storage/#sandbox-home-class-selection).
+
+A stale StorageClass UID in pool B can make a Sandbox in pool A report
+`Unknown` (`PrerequisitesUnavailable`) even when pool A looks ready.
+Compare each RuntimeClass `UID` and `Handler` with the live object.
+Compare each StorageClass `UID` and `Provisioner` with the live object.
+
+For a pool warning, use the reason in the report:
 
 | Reason | What to check |
 | --- | --- |

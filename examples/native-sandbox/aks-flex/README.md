@@ -383,8 +383,18 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
 ```
 
 Wait for matching generations and `True`. If the condition is missing or
-`Unknown`, check the Operator and the platform registration.
-For `False`, use the [pool diagnostics](../../../site/content/en/docs/operations/portal-administration.md#check-a-named-pool).
+out of date, check the Operator.
+
+- For `False` with `RuntimeUnavailable`, first check the registration in
+  `platform.json` for the pool in `Sandbox.spec.pool`.
+  [The example](platform-v2.json.example) sets
+  `pools.flex-site-a.registration.Available` to `false`.
+  The Portal omits disabled pools from the choices for a new Sandbox.
+- For `Unknown` with `PrerequisitesUnavailable`, check all RuntimeClass and
+  StorageClass pins in `platform.json`, including those for other pools.
+
+Use the [pool diagnostics](../../../site/content/en/docs/operations/portal-administration.md#check-a-named-pool)
+to investigate pool warnings.
 Still verify the mount and policy on the intended workers.
 
 ## Observability (`cetirun-observability` values overlay and `AlertRule`)
@@ -453,10 +463,9 @@ and policy objects (requiring cluster write permissions) before cleaning them up
    ```
 
 2. **Stage 2 active governance verification (`verify-governance`) and `registration-draft`:**
-   `--recovery-evidence` checks cross-tunnel interruption recovery for the large
-   payload probe; verify active/standby `GatewayPool` failover and independent
-   Unbounded-Net / Cilium component restarts as separate operational
-   prerequisites before promoting a pool (`Available: true`, `qualified: true`).
+   Use `--recovery-evidence-file` to report recovery after an interrupted
+   large transfer across the tunnel. Include the results of `GatewayPool`
+   failover and separate restarts of Unbounded-Net and Cilium.
 
    ```bash
    python3 -B scripts/flex-cilium.py verify-governance \
@@ -471,6 +480,12 @@ and policy objects (requiring cluster write permissions) before cleaning them up
      --recovery-evidence-file "$RECOVERY_EVIDENCE_JSON" \
      --isolation-evidence-file "$ISOLATION_EVIDENCE_JSON"
    ```
+
+   `registration-draft` leaves `registration.Available` set to `false`.
+   After you verify the controls and the cluster pins, set
+   `registration.Available: true` only for the approved pool.
+   Keep `platform.adapter.qualified: false`. The Operator rejects `true`
+   for the `native-single-start` profile.
 
 ## Rolling upgrade order (`platform.json` v1 -> v2) and Kata-less clusters
 
