@@ -1375,3 +1375,163 @@ class SkillsReleaseTests(unittest.TestCase):
         del self.agent["env"]["CETIRUN_SKILLS_RELEASE_TIMEOUT"]
         del self.agent["env"]["CETIRUN_SHARED_SKILLS_DIR"]
         self.assert_refused(run(self.agent), "SharedSkillsUnavailable")
+
+
+class OpenClawDoctorStampTests(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parents[1] / "agents/openclaw/bootstrap/openclaw-doctor.sh"
+
+    def _run_doctor(self, root, state_dir, bin_dir, *, image="registry.example.com/openclaw:2026.9.6",
+                    skills_digest="", always=False, fail_doctor=False):
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            OPENCLAW_STATE_DIR=str(state_dir),
+            OPENCLAW_CONFIG_PATH=str(state_dir / "openclaw.json"),
+            CETIRUN_INIT_IMAGE=image,
+            CETIRUN_SKILLS_DIGEST=skills_digest,
+            DOCTOR_CALLS=str(root / "doctor-calls.log"),
+            DOCTOR_FAIL="1" if fail_doctor else "0",
+        )
+        if always:
+            env["CETIRUN_DOCTOR_ALWAYS"] = "true"
+        else:
+            env.pop("CETIRUN_DOCTOR_ALWAYS", None)
+        return subprocess.run(["/bin/sh", str(self.SCRIPT)], env=env, text=True, capture_output=True)
+
+    def test_doctor_skips_unchanged_restarts_and_reruns_on_any_input_change_or_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "home/.openclaw"
+            state_dir.mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            awk_stub = bin_dir / "awk"
+            awk_stub.write_text("#!/bin/sh\necho 'awk must not be required in minimal openclaw image' >&2\nexit 127\n")
+            awk_stub.chmod(0o755)
+            calls = root / "doctor-calls.log"
+            stub = bin_dir / "openclaw"
+            stub.write_text(
+                "#!/bin/sh\n"
+                "set -e\n"
+                'printf "%s\\n" "$*" >> "${DOCTOR_CALLS}"\n'
+                'if [ "${DOCTOR_FAIL:-0}" = "1" ]; then exit 42; fi\n'
+                # Simulate doctor reformatting openclaw.json with different key order/indentation.
+                'if [ -f "${OPENCLAW_CONFIG_PATH}" ]; then\n'
+                '  python3 -c "import json, os; p=os.environ[\'OPENCLAW_CONFIG_PATH\']; '
+                'd=json.load(open(p)); d[\'migrated\']=True; '
+                'open(p,\'w\').write(json.dumps(d, indent=2, sort_keys=False))"\n'
+                "fi\n"
+            )
+            stub.chmod(0o755)
+            config_file = state_dir / "openclaw.json"
+            config_file.write_text('{"b": 2, "a": 1}\n')
+
+            # 1. First start runs doctor and writes 0600 post-doctor stamp.
+            r1 = self._run_doctor(root, state_dir, bin_dir)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ["doctor --fix --non-interactive --yes"])
+            stamp = state_dir / ".cetirun-doctor-stamp"
+            self.assertTrue(stamp.is_file())
+            self.assertEqual(stamp.stat().st_mode & 0o777, 0o600)
+
+            # 2. Unchanged restart (even if init-home reformats JSON key order/whitespace via jq) skips doctor.
+            config_file.write_text('{"a":1,"b":2,"migrated":true}\n')
+            r2 = self._run_doctor(root, state_dir, bin_dir)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 1)
+
+            # 3. Image upgrade re-runs doctor.
+            r3 = self._run_doctor(root, state_dir, bin_dir, image="registry.example.com/openclaw:2026.9.7")
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 2)
+
+            # 4. Semantic config change re-runs doctor.
+            config_file.write_text('{"a": 1, "b": 3, "migrated": true}\n')
+            r4 = self._run_doctor(root, state_dir, bin_dir, image="registry.example.com/openclaw:2026.9.7")
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 3)
+
+            # 5. Added user extension (including through symlinked extensions dir) re-runs doctor.
+            ext_target = root / "shared-extensions"
+            ext_target.mkdir()
+            (state_dir / "extensions").symlink_to(ext_target)
+            (ext_target / "custom-plugin").mkdir()
+            r5 = self._run_doctor(root, state_dir, bin_dir, image="registry.example.com/openclaw:2026.9.7")
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 4)
+
+            # 5b. Corrupted JSON in openclaw.json forces doctor to run (jq failure must not skip).
+            config_file.write_text("{broken json\n")
+            r5b = self._run_doctor(root, state_dir, bin_dir, image="registry.example.com/openclaw:2026.9.7", fail_doctor=True)
+            self.assertEqual(r5b.returncode, 42)
+            self.assertFalse(stamp.exists())
+            config_file.write_text('{"a": 1, "b": 3, "migrated": true}\n')
+            r5c = self._run_doctor(root, state_dir, bin_dir, image="registry.example.com/openclaw:2026.9.7")
+            self.assertEqual(r5c.returncode, 0, r5c.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 6)
+
+            # 6. Skills selection digest change re-runs doctor.
+            r6 = self._run_doctor(
+                root, state_dir, bin_dir,
+                image="registry.example.com/openclaw:2026.9.7",
+                skills_digest="sha256:" + "a" * 64,
+            )
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 7)
+
+            # 7. Forced run via CETIRUN_DOCTOR_ALWAYS=true runs even when inputs match.
+            r7 = self._run_doctor(
+                root, state_dir, bin_dir,
+                image="registry.example.com/openclaw:2026.9.7",
+                skills_digest="sha256:" + "a" * 64,
+                always=True,
+            )
+            self.assertEqual(r7.returncode, 0, r7.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 8)
+
+            # 8. Failed doctor clears stale stamp so next restart with unchanged inputs re-runs doctor.
+            r8 = self._run_doctor(
+                root, state_dir, bin_dir,
+                image="registry.example.com/openclaw:2026.9.8",
+                skills_digest="sha256:" + "a" * 64,
+                fail_doctor=True,
+            )
+            self.assertEqual(r8.returncode, 42)
+            self.assertFalse(stamp.exists())
+            r9 = self._run_doctor(
+                root, state_dir, bin_dir,
+                image="registry.example.com/openclaw:2026.9.7",
+                skills_digest="sha256:" + "a" * 64,
+            )
+            self.assertEqual(r9.returncode, 0, r9.stderr)
+            self.assertEqual(len(calls.read_text().splitlines()), 10)
+            self.assertTrue(stamp.is_file())
+
+    def test_init_home_preserves_doctor_browser_allow_and_last_touched_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = make_agent("openclaw", root)
+            assert run(agent).returncode == 0
+            saved = read_config(agent)
+            saved["meta"] = {"lastTouchedVersion": "2026.9.6"}
+            saved["plugins"] = {
+                "allow": ["github", "acpx", "browser", "msteams"],
+                "entries": {"github": {"enabled": True}, "browser": {"enabled": True}},
+            }
+            agent["config_file"].write_text(json.dumps(saved))
+            source_file = agent["config"] / "openclaw.json"
+            source = json.loads(source_file.read_text())
+            source["meta"] = {"lastTouchedVersion": "0.2.4"}
+            source["plugins"] = {
+                "allow": ["github", "acpx"],
+                "entries": {"github": {"enabled": True}},
+            }
+            source_file.write_text(json.dumps(source))
+            result = run(agent)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            merged = read_config(agent)
+            self.assertEqual(merged["meta"]["lastTouchedVersion"], "2026.9.6")
+            self.assertIn("browser", merged["plugins"]["allow"])
+            self.assertNotIn("msteams", merged["plugins"]["allow"])
+
+

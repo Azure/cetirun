@@ -214,7 +214,7 @@ class NativeGatewayChartTests(unittest.TestCase):
         pod = object_of_kind(objects, "StatefulSet")["spec"]["template"]["spec"]
         expected = {
             "init-home-data": ["/bin/sh", "/etc/cetirun/init-home.sh"],
-            "doctor": ["openclaw", "doctor", "--fix", "--non-interactive", "--yes"],
+            "doctor": ["/bin/sh", "/etc/cetirun/openclaw-doctor.sh"],
         }
         self.assertEqual({container["name"] for container in pod["initContainers"]}, set(expected))
         for container in pod["initContainers"]:
@@ -223,6 +223,10 @@ class NativeGatewayChartTests(unittest.TestCase):
                 self.assertFalse(container.get("args"))
                 self.assertEqual(container["resources"], values["sandboxWorkload"]["helperResources"])
                 self.assertEqual(container["securityContext"], values["sandboxWorkload"]["securityContext"])
+                self.assertIn(
+                    {"name": "config", "mountPath": "/etc/cetirun", "readOnly": True},
+                    container["volumeMounts"],
+                )
         self.assertEqual(pod["resources"], values["sandboxWorkload"]["podResources"])
         self.assertEqual(pod["runtimeClassName"], values["runtimeClassName"])
         self.assertEqual(object_of_kind(objects, "StatefulSet")["spec"]["replicas"], 0)
