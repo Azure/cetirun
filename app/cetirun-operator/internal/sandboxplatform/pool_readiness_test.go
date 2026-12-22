@@ -826,6 +826,55 @@ func TestKubernetesPoolInspectorNFSControllerDefaultOnDelete(t *testing.T) {
 			wantReason: "InvalidStorageConfiguration",
 		},
 		{
+			name: "unsafe pending replica is checked",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+				return pod
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unsafe failed replica without deletion timestamp is ignored",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.Reason = "Evicted"
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+				return pod
+			},
+		},
+		{
+			name: "unsafe succeeded replica without deletion timestamp is ignored",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=archive"}
+				return pod
+			},
+		},
+		{
+			name: "failed replica does not count as a ready controller",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Status.Phase = corev1.PodFailed
+			},
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
+			name: "succeeded replica does not count as a ready controller",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Status.Phase = corev1.PodSucceeded
+			},
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
 			name: "safe non-ready replica",
 			extraPod: func(f *flexPoolFixture) *corev1.Pod {
 				pod := f.nfsCtrlPod.DeepCopy()

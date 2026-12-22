@@ -314,7 +314,7 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 		}
 		for idx := range nfsCtrlPods.Items {
 			pod := &nfsCtrlPods.Items[idx]
-			if !pod.DeletionTimestamp.IsZero() {
+			if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 				continue
 			}
 			if msg := validateNFSControllerDefaultOnDelete(pod); msg != "" {
