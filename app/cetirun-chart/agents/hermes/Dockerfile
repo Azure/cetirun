@@ -118,11 +118,14 @@ COPY --from=hermes-ui-build /usr/local/lib/hermes-agent/hermes_cli/web_server_su
 COPY --from=hermes-ui-build /tmp/hermes-tui-product/ /usr/local/lib/hermes-agent/tui-product/
 COPY agents/hermes/pm/ /usr/local/lib/hermes-agent/cetirun_pm/
 COPY agents/hermes/compat/workload_mcp.py /usr/local/lib/hermes-agent/cetirun_compat/workload_mcp.py
+COPY agents/hermes/compat/nfs_sqlite.py /usr/local/lib/hermes-agent/cetirun_compat/nfs_sqlite.py
 COPY agents/hermes/compat/apply_workload_mcp.py /tmp/apply-workload-mcp.py
+COPY agents/hermes/compat/apply_nfs_sqlite.py /tmp/apply-nfs-sqlite.py
 COPY configs/apply-memory-skills.py /tmp/apply-memory-skills.py
 RUN .venv/bin/python /tmp/apply-workload-mcp.py --root /usr/local/lib/hermes-agent && \
+    .venv/bin/python /tmp/apply-nfs-sqlite.py --root /usr/local/lib/hermes-agent && \
     .venv/bin/python /tmp/apply-memory-skills.py --runtime hermes --root /usr/local/lib/hermes-agent && \
-    rm /tmp/apply-workload-mcp.py /tmp/apply-memory-skills.py && \
+    rm /tmp/apply-workload-mcp.py /tmp/apply-nfs-sqlite.py /tmp/apply-memory-skills.py && \
     .venv/bin/python cetirun_pm/apply_generation.py --root /usr/local/lib/hermes-agent && \
     .venv/bin/python cetirun_pm/build.py --source . --phase assemble
 

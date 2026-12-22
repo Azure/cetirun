@@ -168,6 +168,11 @@ for Agent content.
 sources. It adds the workload authentication of Connections MCP to the
 transport.
 
+`compat/apply_nfs_sqlite.py` checks the pinned profile import, plugin storage,
+and Kanban connection sources. On an NFS HOME, it converts staged per-profile
+WAL stores before activation and checks selected plugin or Kanban databases
+(including `HERMES_KANBAN_DB`) before writable use.
+
 Hermes connects to its MCP servers before it starts its gateway. A starting
 Agent is not Ready yet at that time, so Connections MCP refuses it.
 Hermes then parks the server and probes it again every five minutes. For ten
