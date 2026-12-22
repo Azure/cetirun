@@ -223,11 +223,20 @@ Wait for each batch to report `Ready` before you start the next one.
 helm upgrade --install csi-driver-nfs csi-driver-nfs \
   --repo https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts \
   -n kube-system --version 4.11.0 -f "$WORK/csi-driver-nfs-values.yaml" --wait
+kubectl -n kube-system rollout status deployment/csi-nfs-controller --timeout=5m
+kubectl -n kube-system get pods -l app=csi-nfs-controller -o wide
+```
+
+Verify that both controller Pods are `Ready` on different AKS system nodes.
+Both use the host network and listen on `localhost:29652`.
+If one Pod stays `Pending`, check for a second eligible system node.
+
+```bash
 kubectl apply -f "$WORK/nfs-storageclasses.yaml" -f "$WORK/runtimeclasses.yaml"
 kubectl -n kube-system get pods -o wide
 ```
 
-Verify `csi-nfs-controller` on trusted AKS system nodes and `csi-nfs-node` on every worker.
+Verify `csi-nfs-node` on every worker.
 
 ## 6. Deploy the services
 

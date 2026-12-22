@@ -291,7 +291,10 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
 3. **Install `csi-driver-nfs v4.11.0`, per-pool `StorageClass` manifests, and multi-pool `RuntimeClass` manifests** with
    [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml), customized
    [`nfs-storageclasses.yaml`](nfs-storageclasses.yaml), and
-   [`runtimeclasses.yaml`](runtimeclasses.yaml):
+   [`runtimeclasses.yaml`](runtimeclasses.yaml).
+   The two controller Pods need separate AKS system nodes. Both use the
+   host network and listen on `localhost:29652`. With only one eligible
+   system node, the second Pod stays `Pending`.
 
    ```bash
    helm upgrade --install csi-driver-nfs csi-driver-nfs/csi-driver-nfs \
@@ -301,6 +304,15 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -f examples/native-sandbox/aks-flex/csi-driver-nfs-values.yaml \
      --wait --timeout 5m
 
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n kube-system rollout status deployment/csi-nfs-controller --timeout=5m
+   kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
+     -n kube-system get pods -l app=csi-nfs-controller -o wide
+   ```
+
+   Verify that both controller Pods are `Ready` on different system nodes before you create the classes.
+
+   ```bash
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      apply -f examples/native-sandbox/aks-flex/nfs-storageclasses.yaml
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \

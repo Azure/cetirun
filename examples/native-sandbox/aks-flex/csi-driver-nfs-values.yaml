@@ -17,6 +17,21 @@
 
 controller:
   replicas: 2
+  # Both host-network replicas bind localhost:29652. Chart 4.11.0 renders
+  # controller affinity only when nodeSelectorTerms is present.
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: Exists
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app: csi-nfs-controller
   # Keep csi-nfs-controller on the AKS system pool (tolerate CriticalAddonsOnly;
   # never add Flex worker or Unbounded gateway taint tolerations here).
   tolerations:
