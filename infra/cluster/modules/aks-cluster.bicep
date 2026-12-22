@@ -1,11 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// AKS cluster with system + agent + agent2 node pools, Azure CNI + Cilium overlay networking,
-// Istio service mesh addon, Workload Identity, and Azure RBAC. Container Insights and
-// managed Prometheus are off: ADX-Mon (the cetirun-observability chart) collects the
-// logs and metrics.
-
 // --- Cluster parameters ---
 
 param clusterName string
@@ -88,6 +83,9 @@ param agent2NodePoolAvailabilityZones array = ['1', '2', '3']
 
 // --- Networking parameters ---
 
+@description('Create a new AKS Flex cluster with public gateways. Install Unbounded-Net and Cilium before enabling Istio.')
+param aksFlex bool = false
+
 param podCidr string
 param serviceCidr string
 param dnsServiceIP string
@@ -101,6 +99,100 @@ param istioIngressGatewayType string
 
 @description('Optional managed Istio revision. Leave empty to let AKS select its default revision.')
 param istioRevision string = ''
+
+var systemPool = {
+  name: 'system'
+  mode: 'System'
+  // Network policies authorize CoreDNS Pods, not a node-local DNS proxy.
+  localDNSProfile: { mode: 'Disabled' }
+  vmSize: systemNodePoolVmSize
+  enableAutoScaling: true
+  minCount: systemNodePoolMinCount
+  maxCount: systemNodePoolMaxCount
+  count: systemNodePoolMinCount
+  osDiskSizeGB: systemNodePoolOsDiskSizeGB
+  osDiskType: systemNodePoolOsDiskType
+  osType: 'Linux'
+  osSKU: systemNodePoolOsSku
+  type: 'VirtualMachineScaleSets'
+  availabilityZones: systemNodePoolAvailabilityZones
+  // Unbounded-Net taints gateways, so its controllers need untainted system nodes.
+  nodeTaints: aksFlex ? [] : ['CriticalAddonsOnly=true:NoSchedule']
+  nodeLabels: {
+    'cetirun.microsoft.com/pool': 'system'
+  }
+  maxPods: 110
+  upgradeSettings: {
+    maxSurge: '33%'
+  }
+}
+
+var kataPoolDefaults = {
+  mode: 'User'
+  localDNSProfile: { mode: 'Disabled' }
+  enableAutoScaling: true
+  osDiskType: 'Managed'
+  osType: 'Linux'
+  osSKU: 'AzureLinux'
+  workloadRuntime: 'KataVmIsolation'
+  type: 'VirtualMachineScaleSets'
+  nodeTaints: []
+  maxPods: 110
+  upgradeSettings: { maxSurge: '33%' }
+}
+
+var kataPools = [
+  systemPool
+  {
+    ...kataPoolDefaults
+    name: 'agent'
+    vmSize: agentNodePoolVmSize
+    minCount: agentNodePoolMinCount
+    maxCount: agentNodePoolMaxCount
+    count: agentNodePoolMinCount
+    osDiskSizeGB: agentNodePoolOsDiskSizeGB
+    availabilityZones: agentNodePoolAvailabilityZones
+    nodeLabels: { 'cetirun.microsoft.com/pool': 'agent' }
+  }
+  {
+    ...kataPoolDefaults
+    name: 'agent2'
+    vmSize: agent2NodePoolVmSize
+    minCount: agent2NodePoolMinCount
+    maxCount: agent2NodePoolMaxCount
+    count: agent2NodePoolMinCount
+    osDiskSizeGB: agent2NodePoolOsDiskSizeGB
+    availabilityZones: agent2NodePoolAvailabilityZones
+    nodeLabels: { 'cetirun.microsoft.com/pool': 'agent2' }
+  }
+]
+
+var flexPools = [
+  systemPool
+  {
+    name: 'extgw1'
+    mode: 'User'
+    type: 'VirtualMachineScaleSets'
+    count: 2
+    vmSize: 'Standard_D4ds_v6'
+    osType: 'Linux'
+    osSKU: 'Ubuntu'
+    localDNSProfile: { mode: 'Disabled' }
+    enableNodePublicIP: true
+    nodeLabels: {
+      'net.unbounded-cloud.io/gateway': 'aks-public'
+    }
+    networkProfile: {
+      allowedHostPorts: [
+        {
+          protocol: 'UDP'
+          portStart: 51820
+          portEnd: 51899
+        }
+      ]
+    }
+  }
+]
 
 // --- AKS Cluster ---
 
@@ -121,95 +213,15 @@ resource aksCluster 'Microsoft.ContainerService/managedClusters@2026-01-01' = {
     nodeResourceGroup: nodeResourceGroup
     disableLocalAccounts: false
 
-    agentPoolProfiles: [
-      {
-        name: 'system'
-        mode: 'System'
-        // Network policies authorize CoreDNS Pods, not a node-local DNS proxy.
-        localDNSProfile: {
-          mode: 'Disabled'
-        }
-        vmSize: systemNodePoolVmSize
-        enableAutoScaling: true
-        minCount: systemNodePoolMinCount
-        maxCount: systemNodePoolMaxCount
-        count: systemNodePoolMinCount
-        osDiskSizeGB: systemNodePoolOsDiskSizeGB
-        osDiskType: systemNodePoolOsDiskType
-        osType: 'Linux'
-        osSKU: systemNodePoolOsSku
-        type: 'VirtualMachineScaleSets'
-        availabilityZones: systemNodePoolAvailabilityZones
-        nodeTaints: ['CriticalAddonsOnly=true:NoSchedule']
-        nodeLabels: {
-          'cetirun.microsoft.com/pool': 'system'
-        }
-        maxPods: 110
-        upgradeSettings: {
-          maxSurge: '33%'
-        }
-      }
-      {
-        name: 'agent'
-        mode: 'User'
-        localDNSProfile: {
-          mode: 'Disabled'
-        }
-        vmSize: agentNodePoolVmSize
-        enableAutoScaling: true
-        minCount: agentNodePoolMinCount
-        maxCount: agentNodePoolMaxCount
-        count: agentNodePoolMinCount
-        osDiskSizeGB: agentNodePoolOsDiskSizeGB
-        osDiskType: 'Managed'
-        osType: 'Linux'
-        osSKU: 'AzureLinux'
-        workloadRuntime: 'KataVmIsolation'
-        type: 'VirtualMachineScaleSets'
-        availabilityZones: agentNodePoolAvailabilityZones
-        nodeTaints: []
-        nodeLabels: {
-          'cetirun.microsoft.com/pool': 'agent'
-        }
-        maxPods: 110
-        upgradeSettings: {
-          maxSurge: '33%'
-        }
-      }
-      {
-        name: 'agent2'
-        mode: 'User'
-        localDNSProfile: {
-          mode: 'Disabled'
-        }
-        vmSize: agent2NodePoolVmSize
-        enableAutoScaling: true
-        minCount: agent2NodePoolMinCount
-        maxCount: agent2NodePoolMaxCount
-        count: agent2NodePoolMinCount
-        osDiskSizeGB: agent2NodePoolOsDiskSizeGB
-        osDiskType: 'Managed'
-        osType: 'Linux'
-        osSKU: 'AzureLinux'
-        workloadRuntime: 'KataVmIsolation'
-        type: 'VirtualMachineScaleSets'
-        availabilityZones: agent2NodePoolAvailabilityZones
-        nodeTaints: []
-        nodeLabels: {
-          'cetirun.microsoft.com/pool': 'agent2'
-        }
-        maxPods: 110
-        upgradeSettings: {
-          maxSurge: '33%'
-        }
-      }
-    ]
+    agentPoolProfiles: aksFlex ? flexPools : kataPools
 
     networkProfile: {
-      networkPlugin: 'azure'
-      networkPluginMode: 'overlay'
-      networkDataplane: 'cilium'
-      networkPolicy: 'cilium'
+      ...(aksFlex ? { networkPlugin: 'none' } : {
+        networkPlugin: 'azure'
+        networkPluginMode: 'overlay'
+        networkDataplane: 'cilium'
+        networkPolicy: 'cilium'
+      })
       podCidr: podCidr
       serviceCidr: serviceCidr
       dnsServiceIP: dnsServiceIP
@@ -232,7 +244,8 @@ resource aksCluster 'Microsoft.ContainerService/managedClusters@2026-01-01' = {
       }
     }
 
-    serviceMeshProfile: {
+    // Flex nodes need the CNI before the Istio control plane can start.
+    serviceMeshProfile: aksFlex ? { mode: 'Disabled' } : {
       istio: union({
         components: {
           ingressGateways: [
@@ -285,8 +298,8 @@ resource aksCluster 'Microsoft.ContainerService/managedClusters@2026-01-01' = {
     }
 
     autoUpgradeProfile: {
-      upgradeChannel: 'patch'
-      nodeOSUpgradeChannel: 'NodeImage'
+      upgradeChannel: aksFlex ? 'none' : 'patch'
+      nodeOSUpgradeChannel: aksFlex ? 'None' : 'NodeImage'
     }
 
     apiServerAccessProfile: {

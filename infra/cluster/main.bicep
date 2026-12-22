@@ -93,6 +93,9 @@ param agent2NodePoolAvailabilityZones array = ['1', '2', '3']
 
 // --- Networking parameters ---
 
+@description('Create a new AKS Flex cluster with public gateways. Install Unbounded-Net and Cilium before enabling Istio.')
+param aksFlex bool = false
+
 param podCidr string = '10.244.0.0/16'
 param serviceCidr string = '172.16.0.0/16'
 param dnsServiceIP string = '172.16.0.10'
@@ -206,6 +209,7 @@ module cluster 'modules/aks-cluster.bicep' = {
     agent2NodePoolMaxCount: agent2NodePoolMaxCount
     agent2NodePoolOsDiskSizeGB: agent2NodePoolOsDiskSizeGB
     agent2NodePoolAvailabilityZones: agent2NodePoolAvailabilityZones
+    aksFlex: aksFlex
     podCidr: podCidr
     serviceCidr: serviceCidr
     dnsServiceIP: dnsServiceIP

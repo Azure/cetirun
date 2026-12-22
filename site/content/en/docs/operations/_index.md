@@ -24,6 +24,8 @@ prerequisites first.
   installation order
 - [Infrastructure](infrastructure/) — AKS, Azure Blob NFS, and the Azure Data
   Explorer resources of the ADX-Mon collection
+- [Flex node installation on AKS](aks-flex/) — from a new cluster to a
+  first Agent on a Linux host that you manage
 - [Public DNS and TLS](public-ingress/) — one public hostname and an automatic
   certificate through the platform deployment
 - [Policy-bound Teams](policy-teams/) — the cluster, admission, and platform
@@ -49,6 +51,8 @@ prerequisites first.
   repository for the Agents of policy-bound Teams
 - [Monitoring and logs](observability/) — metrics, logs, and alerts, and their
   collection into Azure Data Explorer with ADX-Mon
+- [Flex node operations on AKS](aks-flex-operations/) — check the network,
+  NFS and alerts, and upgrade the cluster and pool registrations
 - [Storage](storage/) — HOME volumes and shared skill storage
 - [Istio authentication and egress](istio/) — sign-in, ownership checks, and
   egress audit logs

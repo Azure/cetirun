@@ -21,12 +21,13 @@ Sources: [controller values]({{< repo "app/cetirun-operator/internal/controller/
 [agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}), and
 [StatefulSet storage]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}).
 
-If `skills.shared` is enabled or a team supplies `skillStorage`, shared skills
-use a separate static PV/PVC. The agent mounts this PV/PVC read-only. The
-defaults for shared skills stay `azureblob-nfs-premium`, `ReadWriteMany`, and
-`100Gi`. The agent chart disables `skills.shared` by default, but
-`make deploy` enables it for all Agents. Refer to
-[Shared skills storage for `make deploy`](#shared-skills-storage-for-make-deploy).
+With `skills.shared: true`, a standard Agent mounts a separate static volume read-only.
+The defaults are `azureblob-nfs-premium`, `ReadWriteMany`, and `100Gi`.
+`Team.spec.skillStorage` enables this mount and overrides the container in [`sharedSkills`](#shared-skills-storage-for-make-deploy).
+
+Sandbox Agents that support Team skills get them from the [Skill Marketplace or a platform catalog](../skill-marketplace/#skill-sources-of-an-agent).
+They do not mount the container in `Team.spec.skillStorage`.
+Flex pools use `skillsStorage: false`. Their Agents use [NFS for HOME](../aks-flex/#configure-home-on-nfs) and have no Team skills.
 
 ## Home provisioning
 
@@ -216,9 +217,8 @@ PUBLIC_NETWORK_ACCESS=Disabled \
 
 ### Shared skills storage for `make deploy`
 
-The top-level `sharedSkills` block of the environment file is optional. With
-the block, `make deploy` sets `skills.shared: true`, and each standard Agent
-mounts a static Blob NFS volume. Without the block, no Agent mounts the volume.
+The optional top-level `sharedSkills` block sets `skills.shared: true` for standard Agents.
+Without this block, `skills.shared` defaults to `false`. A Team can still select its own Blob NFS container with `spec.skillStorage`.
 
 > **Warning:** `make deploy` checks the StorageClass and the `blob.csi.azure.com`
 > driver of the static volume. It does not check the storage account or the container. If they do not exist,
@@ -259,8 +259,8 @@ set `PRIVATE_ENDPOINT_SUBNET_ID`, `PRIVATE_DNS_ZONE_ID`, and
 
 ## Shared skills mounts
 
-Configure `skills.resourceGroup`, `skills.storageAccount`, and
-`skills.containerName`, or supply the equivalent `Team.skillStorage`. The Agent
+For standard Agents, configure `skills.resourceGroup`, `skills.storageAccount`, and
+`skills.containerName`, or supply the equivalent `Team.spec.skillStorage`. The Agent
 reads the shared claim but does not change it.
 
 For OpenClaw and Hermes, the agent chart mounts the shared claim read-only at

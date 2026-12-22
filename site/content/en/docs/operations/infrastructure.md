@@ -42,6 +42,12 @@ change the default Azure subscription.
 
 ## Cluster parameter file
 
+For a new cluster with AKS Flex nodes, set `aksFlex = true` and specify the
+exact Kubernetes patch. Follow [Flex node installation on AKS](../aks-flex/).
+The template creates an untainted system pool and two public gateway nodes
+in `extgw1`. It sets `networkPlugin: none` and disables automatic upgrades.
+Install Unbounded-Net and Cilium before you enable Gateway API and Istio.
+
 By default, the helper expects `main.bicepparam`. But the repository
 intentionally does not supply that file. Create a parameter file outside the
 repository. In this file, put a `using` declaration that refers to
@@ -54,6 +60,7 @@ value.
 
 | Setting | Default |
 | --- | --- |
+| `aksFlex` | `false`. The pool, network, Istio and upgrade defaults below apply to this setting. |
 | Kubernetes / AKS SKU | `1.37` / `Premium` |
 | System pool | `Standard_D8s_v6`, 2–10 nodes, Ubuntu |
 | Agent pool | `Standard_D16s_v6`, 15–150 nodes, AzureLinux |
@@ -245,7 +252,8 @@ The helper does these steps:
    If it cannot create them, it stops with an error. If the cluster already
    has agent settings, the helper does not change them. In that case, it stops
    unless these settings disable environment variable collection.
-7. It enables Gateway API and runs connected checks.
+7. For `aksFlex = true`, it lists the nodes and stops before Gateway API
+   and Istio. Otherwise, it enables Gateway API and runs connected checks.
 
 By default, the helper requests user credentials. `AKS_ADMIN_CREDENTIALS=true`
 selects local admin credentials. This setting is only for an explicitly
@@ -297,8 +305,8 @@ This is not a dry run. The helper changes cloud resources, the subscription
 feature registration, and the selected private Kubernetes configuration. The
 local version preflight runs first, but feature and resource-group writes still
 occur **before Azure deployment validation**. A later validation failure does
-not mean that nothing changed. Gateway API enablement is a side effect of the
-helper. CetiRun's routing templates use Istio `Gateway` and `VirtualService`
+not mean that nothing changed. By default, the helper enables Gateway API.
+CetiRun's routing templates use Istio `Gateway` and `VirtualService`
 resources.
 
 ## Connect to the cluster

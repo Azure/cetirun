@@ -18,6 +18,10 @@ if it has one, also restarts with the new AI Gateway image.
 
 ## Before you upgrade
 
+For AKS Flex nodes, check the [AKS upgrade order](../aks-flex-operations/#upgrade-aks-and-the-network)
+and the [registration upgrade order](../aks-flex-operations/#upgrade-the-platform-registration)
+before you change the cluster or `platform.json`.
+
 1. Read the changes between the installed version and the new version.
 2. Examine the [API compatibility](../../reference/crds/#existing-installations)
    of the CRDs.

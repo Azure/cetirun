@@ -52,6 +52,11 @@ DEPLOYMENT_INPUT_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$DEPLOYMENT_INPUT_DIR"' EXIT
 python3 "${SCRIPT_DIR}/../../scripts/validate-cluster-kubernetes.py" \
   --template "$BICEP_FILE" --parameters "$PARAM_FILE" --output-dir "$DEPLOYMENT_INPUT_DIR"
+CLUSTER_PROFILE="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as source:
+    print("flex" if json.load(source)["parameters"].get("aksFlex", {}).get("value") else "standard")
+' "${DEPLOYMENT_INPUT_DIR}/parameters.json")"
 
 AGENT_SETTINGS_NAME="container-azm-ms-agentconfig"
 AGENT_SETTINGS_FILE="${SCRIPT_DIR}/${AGENT_SETTINGS_NAME}.yaml"
@@ -208,6 +213,12 @@ else
   if ! agent_setting_is log_collection_settings.enable_multiline_logs true <<< "${log_settings}"; then
     echo "Note: it does not turn on multiline logs, so lines longer than 16 KiB are stored in pieces." >&2
   fi
+fi
+
+if [[ "$CLUSTER_PROFILE" == flex ]]; then
+  kubectl get nodes -o wide
+  echo "AKS Flex: install Unbounded-Net and Cilium before enabling Gateway API and managed Istio."
+  exit 0
 fi
 
 # Enable Gateway API

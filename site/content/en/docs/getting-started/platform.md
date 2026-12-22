@@ -57,6 +57,10 @@ it does not find newer releases or track `latest`.
 
 ### Cluster requirements
 
+The table applies to the default AKS installation with Kata. For AKS Flex
+nodes, start with [Flex node installation on AKS](../../operations/aks-flex/)
+before you create the cluster. It uses a different network and HOME storage.
+
 | Requirement | Why it matters |
 | --- | --- |
 | Kubernetes 1.37 or later | `make deploy` refuses an older version. Sandbox admission must have this version |
