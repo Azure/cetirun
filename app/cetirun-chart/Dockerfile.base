@@ -7,7 +7,7 @@ ARG AZURELINUX_BASE=mcr.microsoft.com/azurelinux/base/core:3.0@sha256:bfd3e44899
 ARG GO_BUILD_IMAGE=go-toolchain
 
 # Keep the default image visible to Dependabot while retaining the build override.
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:efdb73944b69281a7a3befca0b33fb461bea661b9258c5152e35fae37f2a8bb9 AS go-toolchain
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:6a55dabb99c5a10028bb56f71fcb3e3d02f17117698351c85f66889d2306230e AS go-toolchain
 ENV GOTOOLCHAIN=local
 
 # ── Install Node.js 24 from official tarball ───────────────────
