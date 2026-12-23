@@ -10,7 +10,12 @@ import sys
 
 
 SEARCH = ("brave", "perplexity")
-CHANNELS = ("telegram", "slack", "discord", "feishu")
+CHANNELS = {
+    "telegram": ("botToken", "tokenFile"),
+    "slack": ("botToken", "appToken"),
+    "discord": ("token",),
+    "feishu": ("appSecret",),
+}
 INTEGRATIONS = ("acpx", *SEARCH, *CHANNELS)
 SHA256 = re.compile("[0-9a-f]{64}")
 
@@ -81,19 +86,28 @@ def search_key(entry):
     return search.get("apiKey")
 
 
-def channel_switch(config, name):
-    return ((config.get("channels") or {}).get(name) or {}).get("enabled")
-
-
-def activation_fingerprint(name, entry, config):
+def activation_fingerprint(name, entry, channel):
     # A disable needs a baseline for the next HOME selection. Never track
     # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
     if name in SEARCH:
         fields["searchConfigured"] = bool(search_key(entry))
     elif name in CHANNELS and fields["enabled"] is False:
-        fields["channelEnabled"] = channel_switch(config, name) is True
+        fields["channelEnabled"] = channel.get("enabled") is True
+        if fields["channelEnabled"]:
+            fields["channelConfigured"] = any(channel.get(key) for key in CHANNELS[name])
     return fingerprint(fields)
+
+
+def disabled_baselines(name):
+    if name in SEARCH:
+        return (activation_fingerprint(name, {"enabled": False}, {}),)
+    if name in CHANNELS:
+        # Doctor can set enabled from an environment variable without writing
+        # a credential to HOME. A later first credential is also an opt-in.
+        return tuple(activation_fingerprint(name, {"enabled": False}, channel)
+                     for channel in ({}, {"enabled": True}))
+    return ()
 
 
 def native_selections(source, chart_entries):
@@ -133,21 +147,25 @@ def reconcile(config, source, saved, previous):
 
     for name in INTEGRATIONS:
         old = saved_entries.get(name, {})
+        old_channel = (saved.get("channels") or {}).get(name) or {}
+        channel = (config.get("channels") or {}).get(name) or {}
         recorded = previous["entries"].get(name)
-        signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, saved)
+        signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, old_channel)
         ours = recorded == signature
+        baselines = disabled_baselines(name)
         if not ours and name in SEARCH and search_key(old) != search_key(entries.get(name, {})):
             # An added HOME key that the chart replaced cannot transfer ownership.
             # Check the saved switch without that key, not the chart's new switch.
             ours = recorded == activation_fingerprint(name, {"enabled": old.get("enabled")}, {})
+        elif name in CHANNELS and recorded in baselines and old.get("enabled") is False:
+            if any(old_channel.get(key) != channel.get(key) for key in CHANNELS[name]):
+                ours = True
         owner_entry = name in saved_entries and not ours
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))
         owner_disabled = old.get("enabled") is False and not chart_disabled
-        # While the plugin switch stays off, only a new search key or a newly
-        # enabled channel can change this baseline. Retained chart settings cannot.
-        inactive = activation_fingerprint(name, {"enabled": False}, {}) if name in SEARCH + CHANNELS else None
-        new_choice = chart_disabled and inactive is not None and recorded == inactive and not ours
+        new_choice = (chart_disabled and not ours and recorded in baselines
+                      and (name in SEARCH or old_channel.get("enabled") is True))
         owner_selected = (name in SEARCH and name == home_provider) or new_choice
         if owner_entry or owner_selected:
             personal.add(name)
@@ -155,7 +173,7 @@ def reconcile(config, source, saved, previous):
         explicit = chart_entries.get(name, {}).get("enabled")
         blocked = (owner_disabled or plugins.get("enabled") is False or name in denied or explicit is False
                    or (name in SEARCH and web_search(config).get("enabled") is False)
-                   or (name in CHANNELS and channel_switch(config, name) is False))
+                   or (name in CHANNELS and channel.get("enabled") is False))
         selected = name in requested or owner_selected
         if blocked and not (name in personal and name in saved_grants):
             retired.add(name)
@@ -174,11 +192,11 @@ def reconcile(config, source, saved, previous):
         entry["enabled"] = not blocked and (selected or name in personal_grants)
         if not entry["enabled"]:
             disabled.append(name)
-        current = activation_fingerprint(name, entry, config)
+        current = activation_fingerprint(name, entry, channel)
         if new_choice and blocked:
             # Keep the evidence of the owner's choice across a temporary denial.
             managed[name] = recorded
-        elif current == inactive or not (owner_entry or owner_selected):
+        elif current in baselines or not (owner_entry or owner_selected):
             managed[name] = current
 
     if entries:

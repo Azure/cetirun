@@ -587,6 +587,7 @@ def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_opencla
     assert disabled["entries"][name]["enabled"] is False
 
 
+@pytest.mark.parametrize("doctor_enabled", [False, True])
 @pytest.mark.parametrize("name,chart,home", [
     ("telegram", {"telegramBotToken": "example-bot"}, {"botToken": "example-home"}),
     ("slack", {"slackBotToken": "example-bot", "slackAppToken": "example-app"},
@@ -595,17 +596,24 @@ def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_opencla
     ("feishu", {"feishuAppId": "example-id", "feishuAppSecret": "example-secret"},
      {"appId": "example-home", "appSecret": "example-home-secret"}),
 ])
-def test_openclaw_owner_enables_channel_after_chart_withdrawal(standalone_openclaw, name, chart, home):
+def test_openclaw_owner_enables_channel_after_chart_withdrawal(
+        standalone_openclaw, name, chart, home, doctor_enabled):
     agent, values, start = standalone_openclaw
     secrets = values["secrets"]
     del secrets["existingSecret"]
     secrets.update(openclawGatewayToken="lint-token", **chart)
     assert start()["entries"][name]["enabled"] is True
+    if doctor_enabled:
+        # Doctor can enable a channel from the environment without copying its credentials.
+        saved = read_config(agent)
+        saved.setdefault("channels", {}).setdefault(name, {})["enabled"] = True
+        agent["config_file"].write_text(json.dumps(saved))
     for key in chart:
         del secrets[key]
     retired = start()
     assert name not in retired["allow"]
     assert retired["entries"][name]["enabled"] is False
+    assert start() == retired
 
     saved = read_config(agent)
     saved.setdefault("channels", {}).setdefault(name, {}).update(enabled=True, **home)
@@ -620,6 +628,28 @@ def test_openclaw_owner_enables_channel_after_chart_withdrawal(standalone_opencl
     saved["plugins"]["entries"][name]["enabled"] = False
     agent["config_file"].write_text(json.dumps(saved))
     assert start()["entries"][name]["enabled"] is False
+
+
+def test_openclaw_chart_token_cannot_inherit_a_pending_home_channel(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["channels"] = {"telegram": {"enabled": True}}
+    start()
+    del config["channels"]
+    assert start()["entries"]["telegram"]["enabled"] is False
+
+    saved = read_config(agent)
+    saved["channels"]["telegram"]["botToken"] = "example-home"
+    agent["config_file"].write_text(json.dumps(saved))
+    config["plugins"] = {"deny": ["telegram"]}
+    assert start()["entries"]["telegram"]["enabled"] is False
+    config["channels"] = {"telegram": {"botToken": "example-chart"}}
+    config["plugins"]["deny"] = []
+    assert start()["entries"]["telegram"]["enabled"] is True
+    del config["channels"]
+    retired = start()
+    assert "telegram" not in retired["allow"]
+    assert retired["entries"]["telegram"]["enabled"] is False
 
 
 def test_openclaw_channel_requires_a_new_home_choice_and_respects_denial(standalone_openclaw):

@@ -358,13 +358,14 @@ Explicit opt-outs and denials still apply.
 
 After the chart removes Telegram, Slack, Discord or Feishu, you can configure
 the channel in HOME. Set `channels.<channel>.enabled` to `true` and supply
-your own channel credentials. The initializer recognizes a change from an
-unset or disabled channel to an enabled one.
+your own channel credentials. The initializer recognizes a newly enabled
+channel. If doctor already enabled the channel without storing credentials,
+the initializer also recognizes the first channel credential you add in HOME.
 
-An older record or a channel that was already enabled can hide this change.
-In that case, also set `plugins.entries.<channel>.enabled: true` and include
-the channel in `plugins.allow` in HOME. A change to channel credentials alone
-does not select the plugin. Explicit opt-outs and denials still apply.
+Replacing retained credentials alone does not select the plugin.
+In that case, or if an older record lacks this information, also set
+`plugins.entries.<channel>.enabled: true` in HOME. Include the channel in
+`plugins.allow`. Explicit opt-outs and denials still apply.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:
