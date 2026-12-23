@@ -160,12 +160,15 @@ def reconcile(config, source, saved, previous):
         elif name in CHANNELS and recorded in baselines and old.get("enabled") is False:
             if any(old_channel.get(key) != channel.get(key) for key in CHANNELS[name]):
                 ours = True
-        owner_entry = name in saved_entries and not ours
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))
         owner_disabled = old.get("enabled") is False and not chart_disabled
         new_choice = (chart_disabled and not ours and recorded in baselines
                       and (name in SEARCH or old_channel.get("enabled") is True))
+        if chart_disabled and recorded and not new_choice:
+            # Removing a key or turning a channel off in HOME does not select the plugin.
+            ours = True
+        owner_entry = name in saved_entries and not ours
         owner_selected = (name in SEARCH and name == home_provider) or new_choice
         if owner_entry or owner_selected:
             personal.add(name)
