@@ -562,9 +562,20 @@ dropped.
 - No container in `cetirun-system`, `cetirun-credentials`, or `cetirun-istio`
   restarted more than three times in an hour.
 
+The `Platform and Gateway logs arrive` check looks at rows ADX ingested from
+either table in the last day. If it finds any, `Value` gives the seconds
+since the last ingestion. The check stays `OK` while rows arrive within the
+window, even when ADX is catching up on old logs.
+
+`Detail` shows both the time since the last ingestion and the age of the
+newest event (`Timestamp`). These can come from different rows. It marks the
+event as stale if it is older than the window and reports an unknown event
+time if no timestamp is available. `Metrics arrive` uses the sample time of
+the collector's latest heartbeat.
+
 A counter that has not counted yet counts as zero, and a metric table that
-does not exist yet reads as empty. It does not read the Agent logs database.
-To see only the problems:
+does not exist yet reads as empty. The function does not read the Agent logs
+database. To see warnings and failures:
 
 ```kusto
 CollectionHealth() | where Status != "OK"
@@ -573,6 +584,33 @@ CollectionHealth() | where Status != "OK"
 A cluster that stops sending stays `Failed` until its newest row is a day
 old. After that, the cluster is not in the result. The chart's alerter can
 send an alert for each failed check. Refer to [Alerts](#alerts).
+
+### Verify log arrival and event age in ADX
+
+Use three synthetic rows that a test ADX deployment ingested into `Platform`
+or `Gateway` in the last five minutes. For each run, use three distinct
+`Cluster` IDs that appear in no other rows ingested into either table in the
+last day. Another row could mask a null `Timestamp`.
+
+| Example `Cluster` | `Timestamp` at query time | Expected event detail |
+| --- | --- | --- |
+| `check-fresh` | 5 to 10 minutes ago | Event age of 5 to 10 minutes, without `stale` |
+| `check-old` | 1 to 2 hours ago | Event age of 1 to 2 hours, marked `stale` |
+| `check-null` | `datetime(null)` | `event time unknown` |
+
+Run the installed function in `CetiRunMetrics` with a 15-minute window.
+Replace the example IDs with those of the test rows.
+
+```kusto
+CollectionHealth(15m)
+| where Check == "Platform and Gateway logs arrive"
+| where Cluster in ("check-fresh", "check-old", "check-null")
+| project Cluster, Status, Value, Detail
+```
+
+Fail the check if any ID is missing or appears more than once. All three
+rows must have `Status` set to `OK` and `Value` between 0 and 300 seconds.
+`Detail` must show the time since ingestion and the event detail above.
 
 ### Changes made through the Portal
 
@@ -1065,7 +1103,12 @@ describes.
 
 ## When data is late or missing
 
-`CollectionHealth()` names the check that fails. These steps find the cause:
+When logs are late, check both ages in `Detail` even if the arrival check is
+`OK`. A recent ingestion with a stale event can indicate a backlog.
+
+```kusto
+CollectionHealth() | where Check == "Platform and Gateway logs arrive"
+```
 
 1. **Logs or metrics stop arriving.** Check that the ingestor Pod is ready,
    and read its log. A missing database or a missing role stops the ingestor
