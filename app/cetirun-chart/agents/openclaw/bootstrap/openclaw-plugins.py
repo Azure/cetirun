@@ -76,9 +76,9 @@ def reconcile_selector(config, source, saved, previous):
     return None, owner if "provider" not in desired else None
 
 
-def has_search_key(entry):
+def search_key(entry):
     search = (entry.get("config") or {}).get("webSearch") or {}
-    return bool(search.get("apiKey"))
+    return search.get("apiKey")
 
 
 def channel_switch(config, name):
@@ -90,7 +90,7 @@ def activation_fingerprint(name, entry, config):
     # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
     if name in SEARCH:
-        fields["searchConfigured"] = has_search_key(entry)
+        fields["searchConfigured"] = bool(search_key(entry))
     elif name in CHANNELS and fields["enabled"] is False:
         fields["channelEnabled"] = channel_switch(config, name) is True
     return fingerprint(fields)
@@ -101,7 +101,7 @@ def native_selections(source, chart_entries):
     # provider, key or channel settings retained by the recursive HOME merge.
     provider = web_search(source).get("provider")
     channels = source.get("channels") or {}
-    selected = {name for name in SEARCH if name == provider or has_search_key(chart_entries.get(name, {}))}
+    selected = {name for name in SEARCH if name == provider or search_key(chart_entries.get(name, {}))}
     selected.update(name for name in CHANNELS if channels.get(name))
     selected.update(name for name in INTEGRATIONS if chart_entries.get(name, {}).get("enabled") is True)
     return selected
@@ -136,6 +136,10 @@ def reconcile(config, source, saved, previous):
         recorded = previous["entries"].get(name)
         signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, saved)
         ours = recorded == signature
+        if not ours and name in SEARCH and search_key(old) != search_key(entries.get(name, {})):
+            # An added HOME key that the chart replaced cannot transfer ownership.
+            # Check the saved switch without that key, not the chart's new switch.
+            ours = recorded == activation_fingerprint(name, {"enabled": old.get("enabled")}, {})
         owner_entry = name in saved_entries and not ours
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))

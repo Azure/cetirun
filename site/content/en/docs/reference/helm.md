@@ -348,6 +348,10 @@ After withdrawal, the owner can select a provider in HOME, including one
 that uses a key from `secrets.existingSecret`. A temporary denial keeps the
 choice but prevents activation.
 
+If you add a search key in HOME during a denial, it can activate the
+plugin when the denial ends. If the chart replaces that key, the replacement
+does not inherit your permission after withdrawal.
+
 An old chart key does not enable the plugin. To replace a retained key,
 remove it from HOME and restart once without it. Then add the new key in HOME.
 Explicit opt-outs and denials still apply.

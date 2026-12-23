@@ -464,6 +464,39 @@ def test_openclaw_owner_can_add_a_search_key_after_chart_withdrawal(standalone_o
     assert start()["entries"][provider]["enabled"] is False
 
 
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("denied_on_merge", [True, False])
+@pytest.mark.parametrize("same_key", [False, True])
+def test_openclaw_only_a_surviving_home_key_reactivates_search(
+        standalone_openclaw, provider, denied_on_merge, same_key):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["tools"] = {"web": {"search": {"provider": provider}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["tools"]
+    assert start()["entries"][provider]["enabled"] is False
+
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"] = {"webSearch": {"apiKey": "sk-dummy-home"}}
+    agent["config_file"].write_text(json.dumps(saved))
+    plugins = config["plugins"] = {"deny": [provider]}
+    assert start()["entries"][provider]["enabled"] is False
+
+    key = "sk-dummy-home" if same_key else "sk-dummy-chart"
+    plugins["entries"] = {provider: {"config": {"webSearch": {"apiKey": key}}}}
+    plugins["deny"] = [provider] if denied_on_merge else []
+    merged = start()
+    assert merged["entries"][provider]["enabled"] is not denied_on_merge
+    assert merged["entries"][provider]["config"]["webSearch"]["apiKey"] == key
+
+    del plugins["entries"]
+    plugins["deny"] = []
+    after = start()
+    assert after["entries"][provider]["enabled"] is same_key
+    assert after["allow"].count(provider) == int(same_key)
+    assert start() == after
+
+
 def test_openclaw_settings_edit_does_not_turn_chart_disable_into_owner_opt_out(standalone_openclaw):
     agent, values, start = standalone_openclaw
     secrets = values["secrets"]
