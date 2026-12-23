@@ -554,6 +554,72 @@ def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_opencla
     assert disabled["entries"][name]["enabled"] is False
 
 
+@pytest.mark.parametrize("name,chart,home", [
+    ("telegram", {"telegramBotToken": "example-bot"}, {"botToken": "example-home"}),
+    ("slack", {"slackBotToken": "example-bot", "slackAppToken": "example-app"},
+     {"botToken": "example-home", "appToken": "example-home-app"}),
+    ("discord", {"discordBotToken": "example-bot"}, {"token": "example-home"}),
+    ("feishu", {"feishuAppId": "example-id", "feishuAppSecret": "example-secret"},
+     {"appId": "example-home", "appSecret": "example-home-secret"}),
+])
+def test_openclaw_owner_enables_channel_after_chart_withdrawal(standalone_openclaw, name, chart, home):
+    agent, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets.update(openclawGatewayToken="lint-token", **chart)
+    assert start()["entries"][name]["enabled"] is True
+    for key in chart:
+        del secrets[key]
+    retired = start()
+    assert name not in retired["allow"]
+    assert retired["entries"][name]["enabled"] is False
+
+    saved = read_config(agent)
+    saved.setdefault("channels", {}).setdefault(name, {}).update(enabled=True, **home)
+    agent["config_file"].write_text(json.dumps(saved))
+    restored = start()
+    assert restored["entries"][name]["enabled"] is True
+    assert restored["allow"].count(name) == 1
+    assert read_config(agent)["channels"][name] == saved["channels"][name]
+    assert start() == restored
+
+    saved = read_config(agent)
+    saved["plugins"]["entries"][name]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][name]["enabled"] is False
+
+
+def test_openclaw_channel_requires_a_new_home_choice_and_respects_denial(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["channels"] = {"telegram": {"enabled": True, "tokenFile": "/example/telegram"}}
+    assert start()["entries"]["telegram"]["enabled"] is True
+    del config["channels"]
+    retired = start()
+    assert retired["entries"]["telegram"]["enabled"] is False
+    assert read_config(agent)["channels"]["telegram"]["enabled"] is True
+    assert start() == retired
+
+    saved = read_config(agent)
+    channel = saved["channels"]["telegram"]
+    channel["tokenFile"] = "/example/owner"
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start() == retired
+    channel["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start() == retired
+    channel["enabled"] = True
+    agent["config_file"].write_text(json.dumps(saved))
+    config["plugins"] = {"deny": ["telegram"]}
+    denied = start()
+    assert "telegram" not in denied["allow"]
+    assert denied["entries"]["telegram"]["enabled"] is False
+    config["plugins"]["deny"] = []
+    restored = start()
+    assert restored["entries"]["telegram"]["enabled"] is True
+    assert restored["allow"].count("telegram") == 1
+
+
 def test_openclaw_withdrawing_a_provider_keeps_a_preexisting_home_grant(standalone_openclaw):
     agent, values, start = standalone_openclaw
     start()

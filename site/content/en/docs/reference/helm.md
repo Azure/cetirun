@@ -352,6 +352,16 @@ An old chart key does not enable the plugin. To replace a retained key,
 remove it from HOME and restart once without it. Then add the new key in HOME.
 Explicit opt-outs and denials still apply.
 
+After the chart removes Telegram, Slack, Discord or Feishu, you can configure
+the channel in HOME. Set `channels.<channel>.enabled` to `true` and supply
+your own channel credentials. The initializer recognizes a change from an
+unset or disabled channel to an enabled one.
+
+An older record or a channel that was already enabled can hide this change.
+In that case, also set `plugins.entries.<channel>.enabled: true` and include
+the channel in `plugins.allow` in HOME. A change to channel credentials alone
+does not select the plugin. Explicit opt-outs and denials still apply.
+
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:
 

@@ -81,12 +81,18 @@ def has_search_key(entry):
     return bool(search.get("apiKey"))
 
 
-def activation_fingerprint(name, entry):
-    # Adding a HOME key selects a provider. Its value and unrelated options
-    # (search mode, ACPX timeout) are not ownership signals.
+def channel_switch(config, name):
+    return ((config.get("channels") or {}).get(name) or {}).get("enabled")
+
+
+def activation_fingerprint(name, entry, config):
+    # A disable needs a baseline for the next HOME selection. Never track
+    # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
     if name in SEARCH:
         fields["searchConfigured"] = has_search_key(entry)
+    elif name in CHANNELS and fields["enabled"] is False:
+        fields["channelEnabled"] = channel_switch(config, name) is True
     return fingerprint(fields)
 
 
@@ -127,24 +133,25 @@ def reconcile(config, source, saved, previous):
 
     for name in INTEGRATIONS:
         old = saved_entries.get(name, {})
-        signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old)
-        ours = previous["entries"].get(name) == signature
+        recorded = previous["entries"].get(name)
+        signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, saved)
+        ours = recorded == signature
         owner_entry = name in saved_entries and not ours
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))
         owner_disabled = old.get("enabled") is False and not chart_disabled
-        # A saved chart key is not an owner selection. Require evidence that
-        # our disable had no key before the owner supplied one.
-        new_key = (name in SEARCH and chart_disabled and has_search_key(old)
-                   and previous["entries"].get(name) == activation_fingerprint(name, {"enabled": False}))
-        owner_selected = (name in SEARCH and name == home_provider) or new_key
+        # While the plugin switch stays off, only a new search key or a newly
+        # enabled channel can change this baseline. Retained chart settings cannot.
+        inactive = activation_fingerprint(name, {"enabled": False}, {}) if name in SEARCH + CHANNELS else None
+        new_choice = chart_disabled and inactive is not None and recorded == inactive and not ours
+        owner_selected = (name in SEARCH and name == home_provider) or new_choice
         if owner_entry or owner_selected:
             personal.add(name)
 
         explicit = chart_entries.get(name, {}).get("enabled")
         blocked = (owner_disabled or plugins.get("enabled") is False or name in denied or explicit is False
                    or (name in SEARCH and web_search(config).get("enabled") is False)
-                   or (name in CHANNELS and ((config.get("channels") or {}).get(name) or {}).get("enabled") is False))
+                   or (name in CHANNELS and channel_switch(config, name) is False))
         selected = name in requested or owner_selected
         if blocked and not (name in personal and name in saved_grants):
             retired.add(name)
@@ -163,13 +170,12 @@ def reconcile(config, source, saved, previous):
         entry["enabled"] = not blocked and (selected or name in personal_grants)
         if not entry["enabled"]:
             disabled.append(name)
-        keyless_disable = name in SEARCH and not entry["enabled"] and not has_search_key(entry)
-        if new_key and blocked:
-            # A temporary denial must not make the owner's key a chart key.
-            managed[name] = previous["entries"][name]
-        elif keyless_disable or not (owner_entry or owner_selected):
-            # Removing a retained key establishes a new keyless baseline.
-            managed[name] = activation_fingerprint(name, entry)
+        current = activation_fingerprint(name, entry, config)
+        if new_choice and blocked:
+            # Keep the evidence of the owner's choice across a temporary denial.
+            managed[name] = recorded
+        elif current == inactive or not (owner_entry or owner_selected):
+            managed[name] = current
 
     if entries:
         plugins["entries"] = entries
