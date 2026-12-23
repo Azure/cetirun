@@ -140,9 +140,10 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
 			[]byte(`"default": "mcr.microsoft.com/aks/ai-runtime/cetirun/`+image+`"`),
 			[]byte(`"default": "cetirun.azurecr.io/`+image+`"`))
 	}
-	// The session logger's descriptions changed later: they stopped naming
-	// Container Insights, and the logger now copies the session log plugin's records.
+	// Restore the descriptions from before the doctor stamp and the session log plugin.
 	for _, change := range [][2]string{
+		{`"description": "Enable the doctor init container. It skips openclaw doctor --fix when inputs match the last successful run."`,
+			`"description": "Run openclaw doctor --fix on pod start"`},
 		{`"description": "Session logger sidecar that copies the records of the CetiRun session log to stdout for the cluster's log collection"`,
 			`"description": "Session logger sidecar that tails JSONL files to stdout for Container Insights"`},
 		{`"description": "Enable the session logger sidecar and the runtime's session log plugin"`,
@@ -151,7 +152,7 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
 			`"description": "Interval (seconds) between scans for new session files"`},
 	} {
 		if bytes.Count(chrt.Schema, []byte(change[0])) != 1 {
-			return fmt.Errorf("pre-proxy fixture requires the later session logger descriptions")
+			return fmt.Errorf("pre-proxy fixture requires the later doctor and session logger descriptions")
 		}
 		chrt.Schema = bytes.Replace(chrt.Schema, []byte(change[0]), []byte(change[1]), 1)
 	}

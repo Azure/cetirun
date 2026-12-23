@@ -3,6 +3,7 @@
 
 """Run the actual init scripts against synthetic HOME/PVC directories only."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -56,6 +57,7 @@ def make_agent(kind, tmp_path):
         }))
         (config / "user-md").write_text("Example User")
         script = CHART / "agents/openclaw/bootstrap/init-home.sh"
+        shutil.copy(script.with_name("openclaw-plugins.py"), config)
         config_file = target / ".openclaw/openclaw.json"
     else:
         (config / "hermes-config.yaml").write_text(yaml.safe_dump(GATEWAY_CONFIG))
@@ -264,13 +266,589 @@ def test_openclaw_disabling_memory_removes_only_platform_plugin_config(agent):
     assert read_config(agent) == saved
 
 
-@pytest.mark.parametrize("agent", ["openclaw", "hermes"], indirect=True)
-@pytest.mark.skipif(shutil.which("helm") is None, reason="requires Helm")
-def test_reconciled_rendered_memory_survives_home_initialization(agent):
+def native_gateway_fixture():
     helpers = CHART.parents[1] / "scripts/tests/test_native_gateway_chart.py"
     spec = importlib.util.spec_from_file_location("native_gateway_chart_fixture", helpers)
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
+    return fixture
+
+
+@pytest.fixture
+def standalone_openclaw(tmp_path):
+    if shutil.which("helm") is None:
+        pytest.skip("requires Helm")
+    agent = make_agent("openclaw", tmp_path)
+    fixture = native_gateway_fixture()
+    values = fixture.native_values()
+    values.pop("sandboxWorkload")
+    values["sidecarScope"]["enabled"] = True
+
+    def start():
+        data = fixture.object_of_kind(fixture.render(CHART, values), "ConfigMap")["data"]
+        for name in ("openclaw.json", "openclaw-plugins.py", "init-home.sh"):
+            (agent["config"] / name).write_text(data[name])
+        agent["script"] = agent["config"] / "init-home.sh"
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        return read_config(agent)["plugins"]
+
+    return agent, values, start
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+def test_openclaw_web_search_survives_secret_switch_and_reselection(standalone_openclaw, provider):
+    _, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    existing = secrets.pop("existingSecret")
+    secrets.update(openclawGatewayToken="lint-token")
+    secrets[provider + "ApiKey"] = "sk-dummy"
+    config = values["openclaw"]["config"]
+
+    assert start()["entries"][provider]["enabled"] is True
+    del secrets[provider + "ApiKey"], secrets["openclawGatewayToken"]
+    secrets["existingSecret"] = existing
+    config["tools"] = {"web": {"search": {"provider": provider}}}
+    selected = start()
+    assert selected["allow"].count(provider) == 1
+    assert selected["entries"][provider]["enabled"] is True
+    assert start() == selected
+
+    for selector in ("tools", "plugins"):
+        config.pop("tools", None)
+        config.pop("plugins", None)
+        removed = start()
+        assert provider not in removed["allow"]
+        assert removed["entries"][provider]["enabled"] is False
+        if selector == "tools":
+            config["tools"] = {"web": {"search": {"provider": provider}}}
+        else:
+            config["plugins"] = {"allow": [provider]}
+        restored = start()
+        assert restored["allow"].count(provider) == 1
+        assert restored["entries"][provider]["enabled"] is True
+
+
+@pytest.mark.parametrize("provider,fallback", [("brave", "perplexity"), ("perplexity", "brave")])
+def test_openclaw_withdraws_only_the_chart_search_selector(standalone_openclaw, provider, fallback):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["plugins"] = {"entries": {fallback: {"config": {"webSearch": {"apiKey": "sk-dummy"}}}}}
+    assert start()["entries"][fallback]["enabled"] is True
+    search = {"provider": provider, "maxResults": 3}
+    config["tools"] = {"web": {"search": search}}
+    assert start()["entries"][provider]["enabled"] is True
+    del search["provider"]
+
+    retired = start()
+    assert read_config(agent)["tools"]["web"]["search"] == {"maxResults": 3}
+    assert provider not in retired["allow"]
+    assert retired["entries"][provider]["enabled"] is False
+    assert retired["allow"].count(fallback) == 1
+    assert retired["entries"][fallback]["enabled"] is True
+    assert start() == retired
+
+
+def test_openclaw_search_selector_preserves_owner_choices_and_replacements(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    start()
+    saved = read_config(agent)
+    saved["tools"]["web"] = {"search": {"provider": "perplexity"}}
+    agent["config_file"].write_text(json.dumps(saved))
+    config = values["openclaw"]["config"]
+    for provider in ("perplexity", "brave"):
+        config["tools"] = {"web": {"search": {"provider": provider}}}
+        start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == provider
+    del config["tools"]
+    for _ in range(2):
+        plugins = start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == "perplexity"
+        assert plugins["entries"]["perplexity"]["enabled"] is True
+        assert "perplexity" in plugins["allow"]
+
+    config["tools"] = {"web": {"search": {"provider": "brave"}}}
+    start()
+    saved = read_config(agent)
+    saved["tools"]["web"]["search"] = {"provider": "gemini", "enabled": False}
+    agent["config_file"].write_text(json.dumps(saved))
+    del config["tools"]
+    start()
+    assert read_config(agent)["tools"]["web"]["search"] == {"provider": "gemini", "enabled": False}
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_openclaw_home_provider_after_chart_withdrawal(standalone_openclaw, provider, restore):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["tools"] = {"web": {"search": {"provider": provider}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["tools"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    search = saved["tools"]["web"]["search"]
+    assert "provider" not in search
+    search["provider"] = provider
+    agent["config_file"].write_text(json.dumps(saved))
+
+    if restore:
+        other = "brave" if provider == "perplexity" else "perplexity"
+        config["tools"] = {"web": {"search": {"provider": other}}}
+        start()
+        del config["tools"]
+        config["plugins"] = {"deny": [provider]}
+        denied = start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == provider
+        assert provider not in denied["allow"]
+        assert denied["entries"][provider]["enabled"] is False
+        config["plugins"]["deny"] = []
+
+    enabled = start()
+    assert enabled["entries"][provider]["enabled"] is True
+    assert enabled["allow"].count(provider) == 1
+    assert start() == enabled
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+def test_openclaw_replaces_a_retained_chart_key_after_a_keyless_start(standalone_openclaw, provider):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["plugins"] = {"entries": {provider: {"config": {"webSearch": {"apiKey": "sk-dummy"}}}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["plugins"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    del saved["plugins"]["entries"][provider]["config"]["webSearch"]["apiKey"]
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"]["webSearch"]["apiKey"] = "sk-dummy-home"
+    agent["config_file"].write_text(json.dumps(saved))
+    restored = start()
+    assert restored["entries"][provider]["enabled"] is True
+    assert restored["allow"].count(provider) == 1
+    assert start() == restored
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("deny_first", [False, True])
+def test_openclaw_owner_can_add_a_search_key_after_chart_withdrawal(standalone_openclaw, provider, deny_first):
+    agent, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets["openclawGatewayToken"] = "lint-token"
+    secrets[provider + "ApiKey"] = "sk-dummy"
+    assert start()["entries"][provider]["enabled"] is True
+    del secrets[provider + "ApiKey"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"] = {"webSearch": {"apiKey": "sk-dummy-home"}}
+    agent["config_file"].write_text(json.dumps(saved))
+
+    if deny_first:
+        plugins = values["openclaw"]["config"]["plugins"] = {"deny": [provider]}
+        denied = start()
+        assert denied["entries"][provider]["enabled"] is False
+        assert provider not in denied["allow"]
+        plugins["deny"] = []
+    restored = start()
+    assert restored["entries"][provider]["enabled"] is True
+    assert restored["allow"].count(provider) == 1
+    assert start() == restored
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("denied_on_merge", [True, False])
+@pytest.mark.parametrize("same_key", [False, True])
+def test_openclaw_only_a_surviving_home_key_reactivates_search(
+        standalone_openclaw, provider, denied_on_merge, same_key):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["tools"] = {"web": {"search": {"provider": provider}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["tools"]
+    assert start()["entries"][provider]["enabled"] is False
+
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"] = {"webSearch": {"apiKey": "sk-dummy-home"}}
+    agent["config_file"].write_text(json.dumps(saved))
+    plugins = config["plugins"] = {"deny": [provider]}
+    assert start()["entries"][provider]["enabled"] is False
+
+    key = "sk-dummy-home" if same_key else "sk-dummy-chart"
+    plugins["entries"] = {provider: {"config": {"webSearch": {"apiKey": key}}}}
+    plugins["deny"] = [provider] if denied_on_merge else []
+    merged = start()
+    assert merged["entries"][provider]["enabled"] is not denied_on_merge
+    assert merged["entries"][provider]["config"]["webSearch"]["apiKey"] == key
+
+    del plugins["entries"]
+    plugins["deny"] = []
+    after = start()
+    assert after["entries"][provider]["enabled"] is same_key
+    assert after["allow"].count(provider) == int(same_key)
+    assert start() == after
+
+
+def test_openclaw_settings_edit_does_not_turn_chart_disable_into_owner_opt_out(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets.update(openclawGatewayToken="lint-token", braveApiKey="sk-dummy")
+    assert start()["entries"]["brave"]["enabled"] is True
+    del secrets["braveApiKey"]
+    assert start()["entries"]["brave"]["enabled"] is False
+    saved = read_config(agent)
+    saved["plugins"]["entries"]["brave"]["config"] = {"webSearch": {"mode": "llm-context"}}
+    agent["config_file"].write_text(json.dumps(saved))
+
+    secrets["braveApiKey"] = "sk-dummy"
+    restored = start()
+    assert restored["entries"]["brave"] == {"enabled": True, "config": {"webSearch": {"mode": "llm-context"}}}
+    assert restored["allow"].count("brave") == 1
+    assert start() == restored
+    del secrets["braveApiKey"]
+    assert start()["entries"]["brave"]["enabled"] is False
+
+
+@pytest.mark.parametrize("owner_enabled", [None, True, False])
+def test_openclaw_chart_toggle_over_a_personal_entry(standalone_openclaw, owner_enabled):
+    agent, values, start = standalone_openclaw
+    start()
+    saved = read_config(agent)
+    entry = {"config": {"webSearch": {"apiKey": "sk-dummy"}}}
+    if owner_enabled is not None:
+        entry["enabled"] = owner_enabled
+    saved["plugins"]["entries"]["brave"] = entry
+    agent["config_file"].write_text(json.dumps(saved))
+    plugins = values["openclaw"]["config"]["plugins"] = {"entries": {"brave": {"enabled": False}}}
+    assert start()["entries"]["brave"]["enabled"] is False
+    plugins["entries"]["brave"]["enabled"] = True
+    restored = start()
+    assert restored["entries"]["brave"]["enabled"] is (owner_enabled is not False)
+    assert restored["entries"]["brave"]["config"] == entry["config"]
+    assert start() == restored
+
+
+@pytest.mark.parametrize("name", ["telegram", "brave", "perplexity"])
+def test_openclaw_native_channel_or_web_config_selects_plugin(standalone_openclaw, name):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets["openclawGatewayToken"] = "lint-token"
+    if name == "telegram":
+        key, value = "telegramTokenFile", "/example/telegram"
+        field, native = "channels", {"telegram": {"enabled": True, "tokenFile": value}}
+    else:
+        key, value = name + "ApiKey", "sk-dummy"
+        field, native = "plugins", {"entries": {name: {"config": {"webSearch": {"apiKey": value}}}}}
+    secrets[key] = value
+    assert start()["entries"][name]["enabled"] is True
+    del secrets[key]
+    config[field] = native
+    switched = start()
+    assert switched["entries"][name]["enabled"] is True
+    assert switched["allow"].count(name) == 1
+    assert start() == switched
+    if name != "telegram":
+        state = agent["config_file"].with_name(".cetirun-plugins.json")
+        ownership = json.loads(state.read_text())["entries"]
+        native["entries"][name]["config"]["webSearch"]["apiKey"] = "sk-dummy-rotated"
+        switched = start()
+        assert switched["entries"][name]["config"]["webSearch"]["apiKey"] == "sk-dummy-rotated"
+        assert json.loads(state.read_text())["entries"] == ownership
+
+    del config[field]
+    retired = start()
+    assert name not in retired["allow"]
+    assert retired["entries"][name]["enabled"] is False
+    assert start() == retired
+    config[field] = native
+    assert start() == switched
+    config.setdefault("plugins", {})["deny"] = [name]
+    denied = start()
+    assert name not in denied["allow"]
+    assert denied["entries"][name]["enabled"] is False
+    config["plugins"]["deny"] = []
+    if name == "telegram":
+        native[name]["enabled"] = False
+    else:
+        native["entries"][name]["enabled"] = False
+    disabled = start()
+    assert name not in disabled["allow"]
+    assert disabled["entries"][name]["enabled"] is False
+
+
+@pytest.mark.parametrize("doctor_enabled", [False, True])
+@pytest.mark.parametrize("name,chart,home", [
+    ("telegram", {"telegramBotToken": "example-bot"}, {"botToken": "example-home"}),
+    ("slack", {"slackBotToken": "example-bot", "slackAppToken": "example-app"},
+     {"botToken": "example-home", "appToken": "example-home-app"}),
+    ("discord", {"discordBotToken": "example-bot"}, {"token": "example-home"}),
+    ("feishu", {"feishuAppId": "example-id", "feishuAppSecret": "example-secret"},
+     {"appId": "example-home", "appSecret": "example-home-secret"}),
+])
+def test_openclaw_owner_enables_channel_after_chart_withdrawal(
+        standalone_openclaw, name, chart, home, doctor_enabled):
+    agent, values, start = standalone_openclaw
+    secrets = values["secrets"]
+    del secrets["existingSecret"]
+    secrets.update(openclawGatewayToken="lint-token", **chart)
+    assert start()["entries"][name]["enabled"] is True
+    if doctor_enabled:
+        # Doctor can enable a channel from the environment without copying its credentials.
+        saved = read_config(agent)
+        saved.setdefault("channels", {}).setdefault(name, {})["enabled"] = True
+        agent["config_file"].write_text(json.dumps(saved))
+    for key in chart:
+        del secrets[key]
+    retired = start()
+    assert name not in retired["allow"]
+    assert retired["entries"][name]["enabled"] is False
+    assert start() == retired
+
+    saved = read_config(agent)
+    saved.setdefault("channels", {}).setdefault(name, {}).update(enabled=True, **home)
+    agent["config_file"].write_text(json.dumps(saved))
+    restored = start()
+    assert restored["entries"][name]["enabled"] is True
+    assert restored["allow"].count(name) == 1
+    assert read_config(agent)["channels"][name] == saved["channels"][name]
+    assert start() == restored
+
+    saved = read_config(agent)
+    saved["plugins"]["entries"][name]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][name]["enabled"] is False
+
+
+def test_openclaw_chart_token_cannot_inherit_a_pending_home_channel(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["channels"] = {"telegram": {"enabled": True}}
+    start()
+    del config["channels"]
+    assert start()["entries"]["telegram"]["enabled"] is False
+
+    saved = read_config(agent)
+    saved["channels"]["telegram"]["botToken"] = "example-home"
+    agent["config_file"].write_text(json.dumps(saved))
+    config["plugins"] = {"deny": ["telegram"]}
+    assert start()["entries"]["telegram"]["enabled"] is False
+    config["channels"] = {"telegram": {"botToken": "example-chart"}}
+    config["plugins"]["deny"] = []
+    assert start()["entries"]["telegram"]["enabled"] is True
+    del config["channels"]
+    retired = start()
+    assert "telegram" not in retired["allow"]
+    assert retired["entries"]["telegram"]["enabled"] is False
+
+
+def test_openclaw_channel_requires_a_new_home_choice_and_respects_denial(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["channels"] = {"telegram": {"enabled": True, "tokenFile": "/example/telegram"}}
+    assert start()["entries"]["telegram"]["enabled"] is True
+    del config["channels"]
+    retired = start()
+    assert retired["entries"]["telegram"]["enabled"] is False
+    assert read_config(agent)["channels"]["telegram"]["enabled"] is True
+    assert start() == retired
+
+    saved = read_config(agent)
+    channel = saved["channels"]["telegram"]
+    channel["tokenFile"] = "/example/owner"
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start() == retired
+    channel["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start() == retired
+    channel["enabled"] = True
+    agent["config_file"].write_text(json.dumps(saved))
+    config["plugins"] = {"deny": ["telegram"]}
+    denied = start()
+    assert "telegram" not in denied["allow"]
+    assert denied["entries"]["telegram"]["enabled"] is False
+    config["plugins"]["deny"] = []
+    restored = start()
+    assert restored["entries"]["telegram"]["enabled"] is True
+    assert restored["allow"].count("telegram") == 1
+
+
+def test_openclaw_withdrawing_a_provider_keeps_a_preexisting_home_grant(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    start()
+    saved = read_config(agent)
+    saved["plugins"]["allow"].append("brave")
+    agent["config_file"].write_text(json.dumps(saved))
+    config = values["openclaw"]["config"]
+    config["tools"] = {"web": {"search": {"provider": "brave"}}}
+    assert start()["entries"]["brave"]["enabled"] is True
+    del config["tools"]
+    retained = start()
+    assert retained["allow"].count("brave") == 1
+    assert retained["entries"].get("brave", {}).get("enabled") is not False
+    assert start() == retained
+    config["plugins"] = {"deny": ["brave"]}
+    assert start()["entries"]["brave"]["enabled"] is False
+    config["plugins"]["deny"] = []
+    assert start()["entries"]["brave"]["enabled"] is True
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_openclaw_acpx_config_and_legacy_disable(standalone_openclaw, legacy):
+    agent, values, start = standalone_openclaw
+    assert start()["entries"]["acpx"]["enabled"] is True
+    saved = read_config(agent)
+    saved["plugins"]["entries"]["acpx"]["config"]["timeoutSeconds"] = 120
+    agent["config_file"].write_text(json.dumps(saved))
+    if legacy:
+        agent["config_file"].with_name(".cetirun-plugins.json").unlink()
+    values["openclaw"]["acpx"] = {"enabled": False}
+    if legacy:
+        assert start()["entries"]["acpx"]["enabled"] is True
+        values["openclaw"]["config"]["plugins"] = {"entries": {"acpx": {"enabled": False}}}
+    retired = start()
+    assert retired["entries"]["acpx"]["enabled"] is False
+    assert retired["entries"]["acpx"]["config"]["timeoutSeconds"] == 120
+    if not legacy:
+        assert "acpx" not in retired["allow"]
+    assert start() == retired
+
+
+def test_openclaw_upgrades_matching_whole_entry_records(standalone_openclaw):
+    agent, values, start = standalone_openclaw
+    acpx = start()["entries"]["acpx"]
+    path = agent["config_file"]
+    path.with_name(".cetirun-plugins.json").write_text(json.dumps({
+        "version": 1, "allow": ["acpx"],
+        "entries": {"acpx": hashlib.sha256(json.dumps(acpx, sort_keys=True).encode()).hexdigest()},
+        "configSHA256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }))
+    values["openclaw"]["acpx"] = {"enabled": False}
+    assert start()["entries"]["acpx"]["enabled"] is False
+    values["openclaw"]["acpx"]["enabled"] = True
+    assert start()["entries"]["acpx"] == acpx
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("blocked", [
+    {"plugins": {"enabled": False}},
+    {"plugins": {"entries": {"brave": {"enabled": False}}}},
+    {"plugins": {"deny": ["brave"]}},
+    {"tools": {"web": {"search": {"provider": "brave", "enabled": False}}}},
+])
+def test_disabled_or_denied_native_search_is_not_reenabled(agent, blocked):
+    source = agent["config"] / "openclaw.json"
+    config = json.loads(source.read_text())
+    config["plugins"] = {"allow": ["github", "brave"], "entries": {"brave": {"enabled": True}}}
+    source.write_text(json.dumps(config))
+    assert run(agent).returncode == 0
+    config["tools"] = blocked.get("tools", {"web": {"search": {"provider": "brave"}}})
+    config["plugins"] = {"allow": ["github"], **blocked.get("plugins", {})}
+    source.write_text(json.dumps(config))
+    assert run(agent).returncode == 0
+    plugins = read_config(agent)["plugins"]
+    assert "brave" not in plugins["allow"]
+    assert plugins["entries"]["brave"]["enabled"] is False
+    config["plugins"] = {"enabled": True, "allow": ["github"], "deny": []}
+    config["tools"] = {"web": {"search": {"enabled": True, "provider": "brave"}}}
+    source.write_text(json.dumps(config))
+    assert run(agent).returncode == 0
+    restored = read_config(agent)["plugins"]
+    assert restored["allow"].count("brave") == 1
+    assert restored["entries"]["brave"]["enabled"] is True
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_openclaw_keeps_owner_integrations_and_explicit_disables(agent, legacy):
+    source = agent["config"] / "openclaw.json"
+    chart = json.loads(source.read_text())
+    chart["plugins"] = {"allow": ["github"], "entries": {"github": {"enabled": True}}}
+    source.write_text(json.dumps(chart))
+    assert run(agent).returncode == 0
+    state = agent["config_file"].with_name(".cetirun-plugins.json")
+    if legacy:
+        state.unlink()
+    saved = read_config(agent)
+    personal = ["brave", "telegram", "slack", "discord", "feishu", "acpx", "personal"]
+    saved["plugins"]["allow"].extend(personal)
+    entries = saved["plugins"]["entries"]
+    entries.update({name: {"enabled": True} for name in personal})
+    entries["brave"]["config"] = {"webSearch": {"apiKey": "sk-dummy"}}
+    entries["perplexity"] = {"enabled": False}
+    agent["config_file"].write_text(json.dumps(saved))
+    chart["tools"] = {"web": {"search": {"provider": "perplexity"}}}
+    source.write_text(json.dumps(chart))
+
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        assert "sk-dummy" not in result.stdout + result.stderr
+        assert read_config(agent)["plugins"] == saved["plugins"]
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_owner_changes_take_precedence_over_retiring_a_chart_plugin(agent):
+    source = agent["config"] / "openclaw.json"
+    chart = json.loads(source.read_text())
+    chart["plugins"] = {"allow": ["github", "brave", "slack"],
+                        "entries": {"brave": {"enabled": True}, "slack": {"enabled": True}}}
+    source.write_text(json.dumps(chart))
+    assert run(agent).returncode == 0
+    saved = read_config(agent)
+    saved["plugins"]["entries"]["brave"]["config"] = {"webSearch": {"apiKey": "sk-dummy"}}
+    saved["plugins"]["entries"]["slack"]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert run(agent).returncode == 0
+    assert read_config(agent)["plugins"] == saved["plugins"]
+    state = agent["config_file"].with_name(".cetirun-plugins.json")
+    assert state.stat().st_mode & 0o777 == 0o600
+    assert "sk-dummy" not in state.read_text()
+    chart["plugins"] = {"allow": ["github"]}
+    source.write_text(json.dumps(chart))
+    assert run(agent).returncode == 0
+    plugins = read_config(agent)["plugins"]
+    assert "brave" in plugins["allow"]
+    assert plugins["entries"]["brave"] == saved["plugins"]["entries"]["brave"]
+    chart["plugins"]["allow"].append("slack")
+    source.write_text(json.dumps(chart))
+    assert run(agent).returncode == 0
+    assert read_config(agent)["plugins"]["entries"]["slack"]["enabled"] is False
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("invalid", ["symlink", "malformed"])
+def test_openclaw_invalid_plugin_state_preserves_home(agent, invalid):
+    assert run(agent).returncode == 0
+    original = agent["config_file"].read_bytes()
+    state = agent["config_file"].with_name(".cetirun-plugins.json")
+    if invalid == "symlink":
+        state.symlink_to(agent["config_file"])
+    else:
+        state.write_text(json.dumps({"version": 1, "allow": ["sk-dummy"], "entries": [], "configSHA256": ""}))
+    result = run(agent)
+    assert result.returncode != 0
+    assert ("HomePathIsSymlink" if invalid == "symlink" else "OpenClawPluginApplyFailed") in result.stderr
+    assert "sk-dummy" not in result.stdout + result.stderr
+    assert agent["config_file"].read_bytes() == original
+
+
+@pytest.mark.parametrize("agent", ["openclaw", "hermes"], indirect=True)
+@pytest.mark.skipif(shutil.which("helm") is None, reason="requires Helm")
+def test_reconciled_rendered_memory_survives_home_initialization(agent):
+    fixture = native_gateway_fixture()
     values = fixture.native_values()
     values["agentType"] = agent["kind"]
     values["sandboxWorkload"].update(reconciled=True, executionHeld=False)
@@ -481,10 +1059,7 @@ def test_a_session_log_link_is_removed_without_following_it(agent, tmp_path):
 @pytest.mark.parametrize("agent", ["openclaw", "hermes"], indirect=True)
 @pytest.mark.skipif(shutil.which("helm") is None, reason="requires Helm")
 def test_rendered_session_log_follows_the_logger_through_home_initialization(agent):
-    helpers = CHART.parents[1] / "scripts/tests/test_native_gateway_chart.py"
-    spec = importlib.util.spec_from_file_location("native_gateway_chart_fixture", helpers)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = native_gateway_fixture()
     values = fixture.native_values()
     values["agentType"] = agent["kind"]
     values["sandboxWorkload"].update(reconciled=True, executionHeld=False)
@@ -652,20 +1227,41 @@ def test_duplicate_git_setting_does_not_skip_other_settings(agent):
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-def test_openclaw_replace_failure_preserves_original(agent):
+@pytest.mark.parametrize("failed", ["openclaw.json", ".cetirun-plugins.json"])
+def test_openclaw_recovers_plugin_ownership_after_replace_failure(agent, failed):
+    source = agent["config"] / "openclaw.json"
+    chart = json.loads(source.read_text())
+    chart["plugins"] = {"allow": ["github", "brave"], "entries": {"brave": {"enabled": True}}}
+    source.write_text(json.dumps(chart))
     assert run(agent).returncode == 0
     original = agent["config_file"].read_bytes()
+    state = agent["config_file"].with_name(".cetirun-plugins.json")
+    previous = state.read_bytes()
+    chart["plugins"] = {"allow": ["github"]}
+    source.write_text(json.dumps(chart))
     stub = agent["binaries"] / "mv"
     real_mv = shutil.which("mv")
     stub.write_text(
         '#!/bin/sh\nfor arg in "$@"; do\n'
-        'case "$arg" in */.openclaw/openclaw.json) exit 1;; esac\ndone\n'
+        f'case "$arg" in */.openclaw/{failed}) exit 1;; esac\ndone\n'
         f'exec "{real_mv}" "$@"\n'
     )
     stub.chmod(0o755)
     result = run(agent)
     assert result.returncode != 0
-    assert agent["config_file"].read_bytes() == original
+    assert state.read_bytes() == previous
+    if failed == "openclaw.json":
+        assert agent["config_file"].read_bytes() == original
+    else:
+        assert read_config(agent)["plugins"]["entries"]["brave"]["enabled"] is False
+
+    stub.unlink()
+    chart["plugins"]["allow"].append("brave")
+    source.write_text(json.dumps(chart))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["plugins"]["entries"]["brave"]["enabled"] is True
+    assert not state.with_suffix(".pending").exists()
 
 
 @pytest.mark.parametrize("helper", ["hermes-apply-config", "hermes-runtime"])
@@ -1755,31 +2351,78 @@ class OpenClawDoctorStampTests(unittest.TestCase):
             self.assertEqual(len(calls.read_text().splitlines()), 10)
             self.assertTrue(stamp.is_file())
 
-    def test_init_home_preserves_doctor_browser_allow_and_last_touched_version(self):
+    def test_real_extensions_ignore_parent_mtime_but_include_hidden_plugins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "home/.openclaw"
+            extensions = state_dir / "extensions"
+            extensions.mkdir(parents=True)
+            (state_dir / "openclaw.json").write_text("{}")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "openclaw"
+            stub.write_text('#!/bin/sh\necho doctor >> "$DOCTOR_CALLS"\n')
+            stub.chmod(0o755)
+            calls = root / "doctor-calls.log"
+
+            def start(expected_calls):
+                result = self._run_doctor(root, state_dir, bin_dir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(calls.read_text().splitlines()), expected_calls)
+
+            start(1)
+            # Replacing openclaw.json changes this directory's mtime, not the extensions.
+            os.utime(state_dir, (946684800, 946684800))
+            start(1)
+            (extensions / ".custom-plugin").mkdir()
+            start(2)
+            (state_dir / ".cetirun-doctor-stamp").unlink()
+            start(3)
+
+    def test_init_home_replaces_stale_plugin_permissions_and_preserves_doctor_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agent = make_agent("openclaw", root)
+            source_file = agent["config"] / "openclaw.json"
+            source = json.loads(source_file.read_text())
+            source["plugins"] = {
+                "allow": ["github", "acpx", "brave", "slack"],
+                "entries": {name: {"enabled": True} for name in ("github", "acpx", "brave", "slack")},
+            }
+            source_file.write_text(json.dumps(source))
             assert run(agent).returncode == 0
             saved = read_config(agent)
             saved["meta"] = {"lastTouchedVersion": "2026.9.6"}
             saved["plugins"] = {
-                "allow": ["github", "acpx", "browser", "msteams"],
-                "entries": {"github": {"enabled": True}, "browser": {"enabled": True}},
+                "allow": ["github", "acpx", "brave", "slack", "browser", "msteams"],
+                "entries": {name: {"enabled": True} for name in ("github", "acpx", "brave", "slack", "browser")},
             }
             agent["config_file"].write_text(json.dumps(saved))
-            source_file = agent["config"] / "openclaw.json"
-            source = json.loads(source_file.read_text())
             source["meta"] = {"lastTouchedVersion": "0.2.4"}
             source["plugins"] = {
-                "allow": ["github", "acpx"],
-                "entries": {"github": {"enabled": True}},
+                "allow": ["github", "perplexity"],
+                "entries": {"github": {"enabled": True}, "perplexity": {"enabled": True}},
             }
             source_file.write_text(json.dumps(source))
             result = run(agent)
             self.assertEqual(result.returncode, 0, result.stderr)
             merged = read_config(agent)
             self.assertEqual(merged["meta"]["lastTouchedVersion"], "2026.9.6")
-            self.assertIn("browser", merged["plugins"]["allow"])
-            self.assertNotIn("msteams", merged["plugins"]["allow"])
+            self.assertEqual(merged["plugins"]["allow"], ["github", "perplexity", "browser"])
+            self.assertTrue(merged["plugins"]["entries"]["browser"]["enabled"])
+            for name in ("acpx", "brave", "slack"):
+                self.assertFalse(merged["plugins"]["entries"][name]["enabled"])
+            self.assertEqual(run(agent).returncode, 0)
+            self.assertEqual(read_config(agent), merged)
+
+            source["browser"] = {"enabled": False}
+            source["plugins"]["allow"].append("acpx")
+            source["plugins"]["entries"]["acpx"] = {"enabled": True}
+            source_file.write_text(json.dumps(source))
+            self.assertEqual(run(agent).returncode, 0)
+            updated = read_config(agent)["plugins"]
+            self.assertEqual(updated["allow"], ["github", "perplexity", "acpx"])
+            self.assertTrue(updated["entries"]["acpx"]["enabled"])
+            self.assertNotIn("browser", updated["entries"])
 
 

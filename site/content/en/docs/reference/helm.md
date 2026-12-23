@@ -312,11 +312,60 @@ and logging is `info`. When the desktop is enabled (the default), the gateway
 attaches to its headed CDP browser. Without the desktop, the gateway defaults to
 headless browser mode.
 
-The chart enables the OpenClaw doctor init step through
-`openclaw.doctor.enabled`. This step runs
-`openclaw doctor --fix --non-interactive --yes` on the persistent home. This is
-a startup mutation, not a read-only diagnostic. The `doctor.enabled` alias must
-also be true for the step to run. Hermes does not run this init container.
+The OpenClaw doctor init container requires both `openclaw.doctor.enabled` and
+its alias `doctor.enabled`. On the first start, it runs
+`openclaw doctor --fix --non-interactive --yes`. This command can change the
+persistent HOME. Hermes does not run this init container.
+
+After a successful run, the container writes `~/.openclaw/.cetirun-doctor-stamp`.
+It records the image reference, hashes of the configuration and extension
+listing, and the Marketplace selection digest.
+If these inputs match on restart, the container skips the command.
+To force another run, delete `~/.openclaw/.cetirun-doctor-stamp` before the next Pod initialization.
+
+The HOME initializer records the permissions, plugin switches and search provider
+that the chart controls in `~/.openclaw/.cetirun-plugins.json`. It stores names
+and hashes, not keys. If you remove an integration, the initializer keeps
+permissions that the owner granted before the chart selected it.
+
+When you select an integration again, the initializer can enable a plugin
+that it disabled. Changes to other plugin settings do not affect this check.
+Plugins that the owner disabled or denied stay off. The initializer keeps
+the browser permission that doctor adds unless you disable or deny the browser plugin.
+
+With `secrets.existingSecret`, select `brave` or `perplexity` in
+`openclaw.config.tools.web.search.provider`. The initializer also recognizes
+a configured search key in `plugins.entries.<provider>.config.webSearch`
+or a channel in `channels` under `openclaw.config`. It uses the current
+chart settings, not old selections in HOME.
+
+When you remove a chart selection, the initializer restores the previous HOME
+provider or clears the selection for automatic detection. It keeps a provider
+that the owner selected instead. If an older record does not identify the
+chart selection, the initializer keeps the HOME selection.
+
+After withdrawal, the owner can select a provider in HOME, including one
+that uses a key from `secrets.existingSecret`. A temporary denial keeps the
+choice but prevents activation.
+
+If you add a search key in HOME during a denial, it can activate the
+plugin when the denial ends. If the chart replaces that key, the replacement
+does not inherit your permission after withdrawal.
+
+An old chart key does not enable the plugin. To replace a retained key,
+remove it from HOME and restart once without it. Then add the new key in HOME.
+Explicit opt-outs and denials still apply.
+
+After the chart removes Telegram, Slack, Discord or Feishu, you can configure
+the channel in HOME. Set `channels.<channel>.enabled` to `true` and supply
+your own channel credentials. The initializer recognizes a newly enabled
+channel. If doctor already enabled the channel without storing credentials,
+the initializer also recognizes the first channel credential you add in HOME.
+
+Replacing retained credentials alone does not select the plugin.
+In that case, or if an older record lacks this information, also set
+`plugins.entries.<channel>.enabled: true` in HOME. Include the channel in
+`plugins.allow`. Explicit opt-outs and denials still apply.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).
 The plugin is enabled by default:
@@ -335,7 +384,12 @@ values:
 
 - `openclaw.acpx.permissionMode: approve-reads` approves only read requests.
 - `openclaw.acpx.permissionMode: deny-all` refuses all tool requests.
-- `openclaw.acpx.enabled: false` disables the plugin.
+- `openclaw.acpx.enabled: false` stops the chart from enabling the plugin.
+
+An older HOME has no plugin record. The initializer treats its existing
+entries and permissions as the owner's. In this case, `openclaw.acpx.enabled: false`
+alone can leave ACPX enabled. To disable ACPX, set both
+`openclaw.acpx.enabled: false` and `openclaw.config.plugins.entries.acpx.enabled: false`.
 
 For the Agents that the operator manages, set these values in the operator's
 deployment-wide `cetirun.helmValues`. Before you use the plugin, also examine
@@ -610,8 +664,9 @@ For all values and their defaults, see
 Reconciled (`v2`) native lifetimes use the helper settings of the agent
 chart, not `sandboxSources.helpers`. The chart sets both
 `openclaw.doctor.enabled` and its `doctor.enabled` alias to `true` by default.
-As a result, OpenClaw runs doctor at each Pod initialization, also with
-`sandboxSources.helpers.doctor: false`. Hermes does not run doctor.
+The init container checks the [doctor stamp](#agent-configuration-and-health)
+at each Pod initialization, even with `sandboxSources.helpers.doctor: false`.
+Hermes does not run doctor.
 
 For these lifetimes, `Sandbox.spec.resources.helpers` supplies the resources of
 every init container and Agent sidecar. This includes doctor and the credential
