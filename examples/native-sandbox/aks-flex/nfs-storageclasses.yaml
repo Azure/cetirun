@@ -6,8 +6,10 @@
 # Key invariants:
 # - Bind each pool's allowedHomeStorageClasses in platform.json v2 strictly to
 #   that pool's StorageClass so Agent HOME volumes stay isolated per pool/site.
-# - reclaimPolicy: Delete and parameters.onDelete: "delete" ensure dynamic HOME
-#   subdirectories are removed on PVC deletion (never use Retain or archive).
+# - reclaimPolicy: Delete requests reclamation after PVC deletion. Keep
+#   parameters.onDelete: "delete" and the controller default set to delete.
+#   csi-driver-nfs v4.11.0 omits "delete" from the volume handle, so
+#   DeleteVolume uses the controller default for these volumes.
 # - subDir: "${pv.metadata.name}" uses a per-PV unique token supported by
 #   csi-driver-nfs v4.11.0 (${pv.metadata.name}, or ${pvc.metadata.namespace}
 #   combined with ${pvc.metadata.name}; never use a namespace-only or claim-only
@@ -16,10 +18,12 @@
 #   IPv4 literals listed in BOTH that pool's dedicated Internal GatewayPool
 #   spec.routedCidrs AND the matching Flex Site's spec.localCidrs (never in
 #   nonMasqueradeCIDRs; see unbounded-net.yaml), with a distinct export share per pool.
-# - mountOptions require NFSv4.1 with hard,timeo=600,retrans=2 (and must not set
-#   noresvport, which conflicts with standard Linux 'secure' exports) so control-plane
-#   CreateVolume/DeleteVolume mounts recover cleanly across multi-gateway
-#   routedCidrs retries (tracked upstream in Azure/unbounded#1308).
+# - StorageClass mountOptions apply to CreateVolume and worker mounts.
+#   Keep nfsvers=4.1,hard,timeo=600,retrans=2. Do not use noresvport with
+#   standard Linux 'secure' exports.
+#   In v4.11.0, DeleteVolume reads mount options only from its request secrets.
+#   These classes supply none, so the driver mounts the export for deletion
+#   without explicit mount flags.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:

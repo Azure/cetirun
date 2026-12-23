@@ -115,9 +115,10 @@ clusters:
      with no `flex-gw-*` policy-route workaround needed. Note upstream
      multi-gateway `routedCidrs` return-path symmetry tracking in
      [`Azure/unbounded#1308`](https://github.com/Azure/unbounded/issues/1308)
-     (alongside [`Azure/unbounded#930`](https://github.com/Azure/unbounded/pull/930));
-     `csi-driver-nfs` control-plane mounts recover via NFS retries (`hard,timeo=600,retrans=2`),
-     while Flex worker Pod NFS I/O stays local-LAN direct.
+     (alongside [`Azure/unbounded#930`](https://github.com/Azure/unbounded/pull/930)).
+     Flex workers mount HOME over the local LAN. Test `CreateVolume` and
+     [HOME reclamation](../../../site/content/en/docs/operations/aks-flex-operations.md#verify-nfs-home-reclamation)
+     separately through the gateways. `DeleteVolume` does not inherit `StorageClass` mount options.
    - Verify `GatewayPool` active/standby failover (`>= 2` `extgw1` nodes and any
      standby `flex-gw-*` nodes) and independent Unbounded/Cilium component
      restarts as separate operational prerequisites from single-gateway
