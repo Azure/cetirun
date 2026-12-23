@@ -9,18 +9,166 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/cetiadmin"
+	"github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+type cetiAdminUpgradeHelm struct {
+	*cetiAdminTestHelm
+	upgrade func() error
+}
+
+func (h *cetiAdminUpgradeHelm) InstallOrUpgrade(_, _ string, _ *helm.PreparedRelease) error {
+	return h.upgrade()
+}
+
+func newCetiAdminKeyUpgrade(t *testing.T) (*cetiAdminFixture, *fakeAIGateway, string) {
+	t.Helper()
+	f := newCetiAdminFixture(t)
+	f.config.Model.Default = testSharedModelOne
+	f.updateConfig()
+	f.converge()
+	r := f.r.Runtime
+	r.CetiAdmin, r.EventRecorder = f.r, record.NewFakeRecorder(100)
+	r.ConnectionsMCPBrokerServiceAccount = "broker"
+	gateway := newFakeAIGateway()
+	r.aiGatewayClientFactory = func(context.Context) (aiGatewayKeyClient, error) { return gateway, nil }
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.agent())}
+	for range 3 {
+		if _, err := r.Reconcile(f.ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if f.helm.installCalled {
+			break
+		}
+	}
+	if !f.helm.installCalled || len(gateway.generated) != 1 {
+		t.Fatalf("expected an installation with one key, got %+v", f.agent().Status.Conditions)
+	}
+	token := aigateway.Token(gateway.generated[0].Key)
+	key := gateway.keys[token]
+	key.MaxBudget, key.Spend, key.BudgetDuration = ptr.To(71.0), ptr.To(4.75), "7d"
+	key.BudgetResetAt = ptr.To(time.Date(2030, 2, 1, 0, 0, 0, 0, time.UTC))
+	f.r.OperatorImage, f.r.ChartVersion = "registry.example.com/operator:0.1.1-test.2", "0.1.1-test.2"
+	r.ChartVersion = f.r.ChartVersion
+	f.converge()
+	if agent := f.agent(); agent.Spec.Suspended || !key.Blocked || agent.Status.AIGateway.Reason != aiGatewayReasonSuspended {
+		t.Fatalf("upgrade did not stop the managed Agent: %+v", agent.Status.AIGateway)
+	}
+	f.helm.installCalled = false
+	return f, gateway, token
+}
+
+func TestCetiAdminUpgradeGatewayKey(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		timeout, stop, emergency, lostReason bool
+	}{
+		{name: "normal"},
+		{name: "timeout", timeout: true},
+		{name: "stop during timeout", timeout: true, stop: true},
+		{name: "emergency block during timeout", timeout: true, stop: true, emergency: true},
+		{name: "unknown block", lostReason: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gateway, token := newCetiAdminKeyUpgrade(t)
+			r, key := f.r.Runtime, gateway.keys[token]
+			reset := *key.BudgetResetAt
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.agent())}
+			if tc.lostReason {
+				agent := f.agent()
+				agent.Status.AIGateway.Reason = ""
+				if err := f.kube.Status().Update(f.ctx, agent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.timeout {
+				r.HelmClient = &cetiAdminUpgradeHelm{f.helm, func() error {
+					if key.Blocked {
+						t.Fatal("upgrade started with the key still blocked")
+					}
+					if !tc.stop {
+						return context.DeadlineExceeded
+					}
+					if tc.emergency {
+						key.Blocked = true
+					}
+					// The installation controller stops CetiAdmin when admission
+					// fails while Helm is waiting for the pre-upgrade Job.
+					ready := f.r.AdmissionReady
+					unavailable := errors.New("admission unavailable")
+					f.r.AdmissionReady = func(context.Context) error { return unavailable }
+					if err := f.run(); !errors.Is(err, unavailable) {
+						t.Fatalf("expected a stop on admission failure, got %v", err)
+					}
+					f.r.AdmissionReady = ready
+					if !key.Blocked {
+						t.Fatal("installation stop left the key active")
+					}
+					return context.DeadlineExceeded
+				}}
+				if _, err := r.Reconcile(f.ctx, request); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected a pre-upgrade timeout, got %v", err)
+				}
+				if status := f.agent().Status.AIGateway; status.Blocked != tc.stop ||
+					aiGatewayOperatorOwnedBlock(status.Reason) != (tc.stop && !tc.emergency) {
+					t.Fatalf("incorrect block ownership after timeout: %+v", status)
+				}
+				r.HelmClient = f.helm
+				f.converge()
+			}
+			if _, err := r.Reconcile(f.ctx, request); err != nil {
+				t.Fatal(err)
+			}
+			status := f.agent().Status.AIGateway
+			if tc.emergency || tc.lostReason {
+				if !key.Blocked || !status.Blocked || status.Routed || status.Reason != aiGatewayReasonKeyBlocked || f.helm.installCalled {
+					t.Fatalf("upgrade did not respect an external block: %+v", status)
+				}
+			} else if !f.helm.installCalled || key.Blocked || status.Blocked || !status.Routed || status.Reason != "" ||
+				status.BudgetUSD != "71" || status.SpendUSD != "4.75" || status.BudgetDuration != "7d" ||
+				status.BudgetResetAt == nil || !status.BudgetResetAt.Time.Equal(reset) {
+				t.Fatalf("upgrade did not recover the original key: %+v", status)
+			}
+			if len(gateway.generated) != 1 || len(gateway.deletedTokens)+len(gateway.deletedAliases) != 0 ||
+				gateway.keys[token] != key || status.KeyID != token[:aiGatewayKeyIDLength] || status.KeyAlias != gateway.generated[0].Alias ||
+				ptr.Deref(key.MaxBudget, 0) != 71 || ptr.Deref(key.Spend, 0) != 4.75 || key.BudgetDuration != "7d" ||
+				key.BudgetResetAt == nil || !key.BudgetResetAt.Equal(reset) {
+				t.Fatal("upgrade changed the original key or its accounting")
+			}
+		})
+	}
+}
+
+func TestCetiAdminStopBeforeResumeStatus(t *testing.T) {
+	f, gateway, token := newCetiAdminKeyUpgrade(t)
+	r, resuming := f.r.Runtime, f.agent()
+	if err := r.reconcileAIGateway(f.ctx, resuming, true); err != nil || gateway.keys[token].Blocked {
+		t.Fatalf("resume did not unblock the key: %v", err)
+	}
+	if _, err := f.r.stop(f.ctx, f.state()); err != nil || !gateway.keys[token].Blocked {
+		t.Fatalf("stop did not block the key: %v", err)
+	}
+	if err := r.updateStatus(f.ctx, resuming); !apierrors.IsConflict(err) {
+		t.Fatalf("the old resume could overwrite the new stop: %v", err)
+	}
+	if status := f.agent().Status.AIGateway; !status.Blocked || status.Routed || status.Reason != aiGatewayReasonSuspended {
+		t.Fatalf("lost the new suspension receipt: %+v", status)
+	}
+}
 
 func TestCetiAdminAgentDisabledReconcile(t *testing.T) {
 	for _, reason := range []string{"Disabled", "UserSuspended"} {

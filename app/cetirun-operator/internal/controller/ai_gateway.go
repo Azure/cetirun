@@ -1296,6 +1296,14 @@ func (r *AgentReconciler) blockAIGatewayKeyIfPresent(ctx context.Context, client
 		if err := r.recordAIGatewayBlockIntent(ctx, instance, reason, message); err != nil {
 			return false, fmt.Errorf("persist AI Gateway block intent: %w", err)
 		}
+	} else if reason == aiGatewayReasonSuspended && !instance.Spec.Suspended && !key.Blocked && status.Blocked {
+		// CetiAdmin can be stopped again after a resume unblocked the key
+		// but before it saved the result. Reopen the intent so the resume's
+		// older resourceVersion cannot clear this new block.
+		status.Blocked = false
+		if err := r.updateStatus(ctx, instance); err != nil {
+			return false, fmt.Errorf("renew AI Gateway suspension intent: %w", err)
+		}
 	}
 	if !key.Blocked {
 		if err := client.SetKeyBlocked(ctx, token, true); err != nil {

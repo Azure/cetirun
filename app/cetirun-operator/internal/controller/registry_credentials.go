@@ -442,8 +442,11 @@ func (r *AgentReconciler) suspendRegistryBuiltinWithReason(ctx context.Context, 
 	if err := r.checkRegistryIntent(ctx, agent); err != nil {
 		return ctrl.Result{Requeue: true}, nil
 	}
-	beforeStatus := agent.DeepCopy().Status
+	before := agent.DeepCopy()
 	keyErr := r.suspendGatewayKey(ctx, agent)
+	// A renewed block needs confirmation even if the final status matches
+	// the last stop. The intent write has changed the stored status.
+	intentWritten := before.ResourceVersion != agent.ResourceVersion
 	if err := r.stopRegistryBuiltinWorkload(ctx, agent); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -468,7 +471,7 @@ func (r *AgentReconciler) suspendRegistryBuiltinWithReason(ctx context.Context, 
 		for _, condition := range []string{api.ConditionReady, api.ConditionPodReady, api.ConditionIngressReady} {
 			setCondition(&agent.Status.Conditions, condition, metav1.ConditionFalse, "SuspensionPending", remaining)
 		}
-		if !reflect.DeepEqual(beforeStatus, agent.Status) {
+		if intentWritten || !reflect.DeepEqual(before.Status, agent.Status) {
 			if err := r.updateStatus(ctx, agent); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -482,12 +485,12 @@ func (r *AgentReconciler) suspendRegistryBuiltinWithReason(ctx context.Context, 
 	for _, condition := range []string{api.ConditionReady, api.ConditionPodReady, api.ConditionIngressReady} {
 		setCondition(&agent.Status.Conditions, condition, metav1.ConditionFalse, reason, message)
 	}
-	if !reflect.DeepEqual(beforeStatus, agent.Status) {
+	if intentWritten || !reflect.DeepEqual(before.Status, agent.Status) {
 		if err := r.updateStatus(ctx, agent); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if beforeStatus.Phase != api.PhaseSuspended && r.EventRecorder != nil {
+	if before.Status.Phase != api.PhaseSuspended && r.EventRecorder != nil {
 		r.EventRecorder.Event(agent, corev1.EventTypeNormal, "InstanceSuspended", "Instance suspended — scaled to zero and ingress removed")
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, keyErr
