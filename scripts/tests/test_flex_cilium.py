@@ -1421,12 +1421,23 @@ class StatusDriftTests(unittest.TestCase):
     def test_status_healthy_when_aligned_with_pinned_v1_matrix(self):
         result = flex.evaluate_status(valid_target(), healthy_snapshot(path_mtu=1500))
         self.assertEqual(result["status"], "healthy", result)
+        self.assertIsNone(result["wireguardAndMTU"]["unreachableHealthEndpoints"])
         self.assertTrue(result["readOnly"])
         self.assertFalse(result["qualifiesExecution"])
         self.assertEqual(result["findings"], [])
         self.assertTrue(result["unboundedGatewayHA"]["compliant"])
         self.assertTrue(result["bpfCoexistence"]["compliant"])
         self.assertTrue(result["socketLB"]["compliant"])
+
+    def test_status_rejects_invalid_health_endpoint_counts_in_snapshots(self):
+        for value in (None, False, -1, "0", 0.5):
+            with self.subTest(value=value):
+                snap = healthy_snapshot()
+                snap["cilium"]["unreachableHealthEndpoints"] = value
+                result = flex.evaluate_status(valid_target(), snap)
+                self.assertEqual(result["status"], "drifted")
+                self.assertIsNone(result["wireguardAndMTU"]["unreachableHealthEndpoints"])
+                self.assertEqual([f["reason"] for f in result["findings"]], ["cilium-unreachable-health-endpoints-invalid"])
 
     def test_status_detects_unbounded_gateway_bpf_socketlb_cidr_and_ownership_drift(self):
         snap = healthy_snapshot(path_mtu=1500)
@@ -3934,6 +3945,31 @@ def _make_healthy_live_runner(
 
 
 class LiveCollectionAndOrchestrationTests(unittest.TestCase):
+    def test_status_distinguishes_cilium_host_and_health_endpoint_measurements(self):
+        for changes, endpoints, reason in (
+            ({"unreachableHealthEndpoints": 0}, 0, None),
+            ({"unreachableHealthEndpoints": 2}, 2, "cilium-unreachable-health-endpoints-detected"),
+            ({"unreachableHealthEndpoints": None}, None, "cilium-unreachable-health-endpoints-invalid"),
+            ({"unreachableNodes": 1}, None, "cilium-unreachable-nodes-detected"),
+        ):
+            with self.subTest(changes=changes):
+                runner, _, _ = _make_healthy_live_runner()
+                measurements = _synthetic_live_measurements()
+                measurements["cilium"].update(changes)
+                with patch.object(flex, "read_json_file", return_value=measurements):
+                    code, report = invoke_cli(
+                        ["status", *target_argv(), "--measurements-file", "measurements.json"], runner=runner
+                    )
+                self.assertEqual(code, 1 if reason else 0, report)
+                self.assertEqual(report["status"], "drifted" if reason else "healthy")
+                self.assertEqual(report["wireguardAndMTU"]["unreachableNodes"], changes.get("unreachableNodes", 0))
+                self.assertEqual(report["wireguardAndMTU"]["unreachableHealthEndpoints"], endpoints)
+                self.assertEqual([f["reason"] for f in report["findings"]], [reason] if reason else [])
+                if endpoints:
+                    self.assertEqual(report["findings"][0]["details"]["count"], endpoints)
+                self.assertTrue(report["unboundedGatewayHA"]["compliant"])
+                self.assertFalse(report["qualifiesExecution"])
+
     def test_live_probe_environment_and_status_pass_with_healthy_cluster_and_measurements(self):
         runner, _, _ = _make_healthy_live_runner()
         measurements = _synthetic_live_measurements(path_mtu=1500)
@@ -3955,6 +3991,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         self.assertEqual(code_status, 0, out_status)
         self.assertEqual(out_status["status"], "healthy")
         self.assertEqual(out_status["findings"], [])
+        self.assertIsNone(out_status["wireguardAndMTU"]["unreachableHealthEndpoints"])
         self.assertEqual(out_status["versionDrift"]["unbounded"], "0.27.0")
         self.assertEqual(out_status["versionDrift"]["cilium"], "1.20.5")
         self.assertEqual(out_status["versionDrift"]["csiDriverNfs"], "4.11.0")

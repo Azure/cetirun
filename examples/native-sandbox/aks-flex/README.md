@@ -474,6 +474,11 @@ and policy objects (requiring cluster write permissions) before cleaning them up
      --measurements-file "$MEASUREMENTS_JSON"
    ```
 
+   If measured, include `cilium.unreachableHealthEndpoints` for `status`. If omitted, the report
+   shows `null` (unobserved) and preserves the exit code from the other checks.
+   Check [gateway health endpoints](../../../site/content/en/docs/operations/aks-flex-operations.md#diagnose-cilium-health-endpoint-timeouts)
+   and Agent requests separately.
+
 2. **Stage 2 active governance verification (`verify-governance`) and `registration-draft`:**
    Use `--recovery-evidence-file` to report recovery after an interrupted
    large transfer across the tunnel. Include the results of `GatewayPool`

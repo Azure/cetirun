@@ -3366,6 +3366,8 @@ def _merge_external_measurements(snapshot, measurements):
     if isinstance(meas_cilium, dict):
         if type(meas_cilium.get("unreachableNodes")) is int and meas_cilium["unreachableNodes"] >= 0:
             snapshot["cilium"]["unreachableNodes"] = meas_cilium["unreachableNodes"]
+        if "unreachableHealthEndpoints" in meas_cilium:
+            snapshot["cilium"]["unreachableHealthEndpoints"] = meas_cilium["unreachableHealthEndpoints"]
         if type(meas_cilium.get("controllersFailing")) is int and meas_cilium["controllersFailing"] >= 0:
             snapshot["cilium"]["controllersFailing"] = meas_cilium["controllersFailing"]
         if isinstance(meas_cilium.get("bpfCoexistence"), dict):
@@ -14434,11 +14436,20 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
         add_finding("bpfCoexistence", "error", cilium_check["reason"], cilium_check.get("details"))
 
     unreachable_nodes = cilium.get("unreachableNodes")
+    unreachable_health_endpoints = cilium.get("unreachableHealthEndpoints")
     failing_controllers = cilium.get("controllersFailing")
     if type(unreachable_nodes) is not int or unreachable_nodes < 0:
         add_finding("wireguardAndMTU", "error", "cilium-unreachable-nodes-unknown")
     elif unreachable_nodes > 0:
         add_finding("wireguardAndMTU", "error", "cilium-unreachable-nodes-detected", {"count": unreachable_nodes})
+    if "unreachableHealthEndpoints" in cilium:
+        if type(unreachable_health_endpoints) is not int or unreachable_health_endpoints < 0:
+            unreachable_health_endpoints = None
+            add_finding("wireguardAndMTU", "error", "cilium-unreachable-health-endpoints-invalid")
+        elif unreachable_health_endpoints > 0:
+            add_finding("wireguardAndMTU", "drift", "cilium-unreachable-health-endpoints-detected", {
+                "count": unreachable_health_endpoints,
+            })
     if type(failing_controllers) is not int or failing_controllers < 0:
         add_finding("wireguardAndMTU", "error", "cilium-failing-controllers-unknown")
     elif failing_controllers > 0:
@@ -14630,6 +14641,7 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
             "measuredPathMTU": measured_mtu,
             "mtuCompliant": mtu_compliant,
             "unreachableNodes": unreachable_nodes,
+            "unreachableHealthEndpoints": unreachable_health_endpoints,
             "controllersFailing": failing_controllers,
         },
         "csiCoverage": {
