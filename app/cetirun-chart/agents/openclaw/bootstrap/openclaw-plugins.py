@@ -72,7 +72,8 @@ def reconcile_selector(config, source, saved, previous):
         if owner is not None and not isinstance(owner, str):
             raise ValueError("invalid HOME search provider")
         return {"chart": desired["provider"], "home": owner}, None
-    return None, owner if prior and "provider" not in desired else None
+    # A HOME choice can arrive after withdrawal or outlive a temporary denial.
+    return None, owner if "provider" not in desired else None
 
 
 def has_search_key(entry):
@@ -109,7 +110,7 @@ def reconcile(config, source, saved, previous):
         # Without an authoritative list, retain HOME permissions as before.
         return previous
 
-    selector, restored_provider = reconcile_selector(config, source, saved, previous)
+    selector, home_provider = reconcile_selector(config, source, saved, previous)
     plugins = config.setdefault("plugins", {})
     entries = plugins.get("entries") or {}
     allowed = plugins.get("allow") or []
@@ -136,7 +137,7 @@ def reconcile(config, source, saved, previous):
         # our disable had no key before the owner supplied one.
         new_key = (name in SEARCH and chart_disabled and has_search_key(old)
                    and previous["entries"].get(name) == activation_fingerprint(name, {"enabled": False}))
-        owner_selected = (name in SEARCH and name == restored_provider) or new_key
+        owner_selected = (name in SEARCH and name == home_provider) or new_key
         if owner_entry or owner_selected:
             personal.add(name)
 
@@ -162,10 +163,12 @@ def reconcile(config, source, saved, previous):
         entry["enabled"] = not blocked and (selected or name in personal_grants)
         if not entry["enabled"]:
             disabled.append(name)
+        keyless_disable = name in SEARCH and not entry["enabled"] and not has_search_key(entry)
         if new_key and blocked:
             # A temporary denial must not make the owner's key a chart key.
             managed[name] = previous["entries"][name]
-        elif not owner_entry and not owner_selected:
+        elif keyless_disable or not (owner_entry or owner_selected):
+            # Removing a retained key establishes a new keyless baseline.
             managed[name] = activation_fingerprint(name, entry)
 
     if entries:

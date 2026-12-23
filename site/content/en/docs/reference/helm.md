@@ -344,8 +344,12 @@ provider or clears the selection for automatic detection. It keeps a provider
 that the owner selected instead. If an older record does not identify the
 chart selection, the initializer keeps the HOME selection.
 
-After the chart disables a provider without a search key, the owner can add a
-key in HOME to enable it again. An old chart key does not enable the plugin.
+After withdrawal, the owner can select a provider in HOME, including one
+that uses a key from `secrets.existingSecret`. A temporary denial keeps the
+choice but prevents activation.
+
+An old chart key does not enable the plugin. To replace a retained key,
+remove it from HOME and restart once without it. Then add the new key in HOME.
 Explicit opt-outs and denials still apply.
 
 `openclaw.acpx` configures the installed agent communication plugin (ACPX).

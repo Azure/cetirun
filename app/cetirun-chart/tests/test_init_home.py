@@ -376,6 +376,64 @@ def test_openclaw_search_selector_preserves_owner_choices_and_replacements(stand
 
 
 @pytest.mark.parametrize("provider", ["brave", "perplexity"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_openclaw_home_provider_after_chart_withdrawal(standalone_openclaw, provider, restore):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["tools"] = {"web": {"search": {"provider": provider}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["tools"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    search = saved["tools"]["web"]["search"]
+    assert "provider" not in search
+    search["provider"] = provider
+    agent["config_file"].write_text(json.dumps(saved))
+
+    if restore:
+        other = "brave" if provider == "perplexity" else "perplexity"
+        config["tools"] = {"web": {"search": {"provider": other}}}
+        start()
+        del config["tools"]
+        config["plugins"] = {"deny": [provider]}
+        denied = start()
+        assert read_config(agent)["tools"]["web"]["search"]["provider"] == provider
+        assert provider not in denied["allow"]
+        assert denied["entries"][provider]["enabled"] is False
+        config["plugins"]["deny"] = []
+
+    enabled = start()
+    assert enabled["entries"][provider]["enabled"] is True
+    assert enabled["allow"].count(provider) == 1
+    assert start() == enabled
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["enabled"] = False
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
+def test_openclaw_replaces_a_retained_chart_key_after_a_keyless_start(standalone_openclaw, provider):
+    agent, values, start = standalone_openclaw
+    config = values["openclaw"]["config"]
+    config["plugins"] = {"entries": {provider: {"config": {"webSearch": {"apiKey": "sk-dummy"}}}}}
+    assert start()["entries"][provider]["enabled"] is True
+    del config["plugins"]
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    del saved["plugins"]["entries"][provider]["config"]["webSearch"]["apiKey"]
+    agent["config_file"].write_text(json.dumps(saved))
+    assert start()["entries"][provider]["enabled"] is False
+    saved = read_config(agent)
+    saved["plugins"]["entries"][provider]["config"]["webSearch"]["apiKey"] = "sk-dummy-home"
+    agent["config_file"].write_text(json.dumps(saved))
+    restored = start()
+    assert restored["entries"][provider]["enabled"] is True
+    assert restored["allow"].count(provider) == 1
+    assert start() == restored
+
+
+@pytest.mark.parametrize("provider", ["brave", "perplexity"])
 @pytest.mark.parametrize("deny_first", [False, True])
 def test_openclaw_owner_can_add_a_search_key_after_chart_withdrawal(standalone_openclaw, provider, deny_first):
     agent, values, start = standalone_openclaw
