@@ -260,6 +260,9 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
    )
    ```
 
+   Verify the [first usable IPv4 address](../../../site/content/en/docs/operations/aks-flex-operations.md#check-reserved-host-addresses)
+   of each node's Pod range on its `unbounded0` interface before installing Cilium.
+
 2. **Install Cilium `1.20.5` second** with customized
    [`cilium-values.yaml`](cilium-values.yaml) (`routingMode: native` with
    `ipv4NativeRoutingCIDR` matching your cluster Pod CIDR supernet,
@@ -287,6 +290,12 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
    kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
    ```
+
+   Cilium's Kubernetes IPAM can still assign a host address to a Pod.
+   [Check Pod addresses and local host identities](../../../site/content/en/docs/operations/aks-flex-operations.md#check-reserved-host-addresses)
+   on every node, including AKS system nodes. Repeat for new and existing nodes
+   during replacement, before a manual drain and after Pods move.
+   Stop on a conflict or missing evidence.
 
 3. **Install `csi-driver-nfs v4.11.0`, per-pool `StorageClass` manifests, and multi-pool `RuntimeClass` manifests** with
    [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml), customized
@@ -455,6 +464,12 @@ Still verify the mount and policy on the intended workers.
 and policy objects (requiring cluster write permissions) before cleaning them up:
 
 1. **Stage 1 read-only preflight (`probe-environment`) and ongoing drift status (`status`):**
+
+   Use fresh [measurements](../../../site/content/en/docs/operations/aks-flex-operations.md#collect-the-measurements).
+   Both commands list Pods across all namespaces. With `--snapshot-file`, include
+   `podAddresses` on every node, for example
+   `[{"namespace":"example","pod":"worker","ip":"192.0.2.130"}]`.
+   Use `[]` only when the node has no active Pod IPv4 addresses outside the host network.
 
    ```bash
    python3 -B scripts/flex-cilium.py probe-environment \

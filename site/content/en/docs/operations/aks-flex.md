@@ -139,13 +139,19 @@ kubectl get nodes -o custom-columns='NODE:.metadata.name,PODS:.spec.podCIDR'
 ```
 
 Wait for two members of `extgw1` and a Pod range on each AKS node.
-The internal pool stays empty until its hosts join. Install Cilium before you enable managed Istio.
+The internal pool stays empty until its hosts join.
+Before you install Cilium, verify that `unbounded0` has the [first usable address](../aks-flex-operations/#check-reserved-host-addresses) of each node's Pod range.
 
 ```bash
 helm upgrade --install cilium cilium --repo https://helm.cilium.io/ -n kube-system \
   --version 1.20.5 -f "$WORK/cilium-values.yaml" --wait --timeout 10m
 kubectl wait --for=condition=Ready nodes --all --timeout=5m
 kubectl -n unbounded-system rollout status ds/unbounded-net-node
+```
+
+[Check the host identities and Pod addresses](../aks-flex-operations/#check-reserved-host-addresses) on all AKS nodes before you enable managed Istio.
+
+```bash
 az aks update "${aks[@]}" --enable-gateway-api --yes
 az aks mesh enable "${aks[@]}" --revision "$ISTIO_REVISION" --proxy-redirection-mechanism InitContainers
 test "$(az aks show "${aks[@]}" --query serviceMeshProfile.istio.components.proxyRedirectionMechanism -o tsv)" = InitContainers
@@ -186,6 +192,8 @@ kubectl label node "$WORKER" node-restriction.kubernetes.io/cetirun-pool=flex-si
 kubectl wait --for=condition=Ready nodes --all --timeout=5m
 kubectl get gatewaypools -o wide
 ```
+
+[Repeat the address check](../aks-flex-operations/#check-reserved-host-addresses) on both sites, including the new gateways and workers.
 
 ## 5. Configure HOME on NFS {#configure-home-on-nfs}
 
