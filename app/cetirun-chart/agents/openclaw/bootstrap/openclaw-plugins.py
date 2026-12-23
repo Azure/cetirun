@@ -125,13 +125,20 @@ def release_choice(name, recorded, channel):
     # left it.
     if recorded not in (held_choice(False), held_choice(True)):
         return recorded, channel
-    switched_off, without_credential = disabled_baselines(name)
-    credential = has_credential(name, channel)
-    if channel.get("enabled") is False and (credential or recorded == held_choice(False)):
+    if channel.get("enabled") is False and (has_credential(name, channel) or recorded == held_choice(False)):
         # The chart, not the owner, turned the channel off.
         channel = {**channel, "enabled": True}
-        return without_credential if credential else switched_off, channel
-    return switched_off, channel
+    return disabled_baselines(name)[0], channel
+
+
+def pending_choice(name, channel):
+    # A choice with a credential ends when the owner removes the last one.
+    # Without a credential, the switch alone is the choice.
+    credential = has_credential(name, channel)
+    if channel.get("enabled") is False:
+        return held_choice(credential)
+    switched_off, without_credential = disabled_baselines(name)
+    return without_credential if credential else switched_off
 
 
 def native_selections(source, chart_entries):
@@ -222,8 +229,7 @@ def reconcile(config, source, saved, previous):
         current = activation_fingerprint(name, entry, channel)
         if new_choice and blocked:
             # Keep the evidence of the owner's choice across a temporary denial.
-            switched_off = name in CHANNELS and channel.get("enabled") is False
-            managed[name] = held_choice(has_credential(name, channel)) if switched_off else recorded
+            managed[name] = pending_choice(name, channel) if name in CHANNELS else recorded
         elif current in baselines or not (owner_entry or owner_selected):
             managed[name] = current
 

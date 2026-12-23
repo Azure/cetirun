@@ -674,6 +674,7 @@ HOME_TOKEN = {"botToken": "example-home"}
 @pytest.mark.parametrize("choice,before,during,after,kept", [
     ({"enabled": True, **HOME_TOKEN}, {}, {}, {}, True),
     ({"enabled": True, **HOME_TOKEN}, {"enabled": False}, {}, {}, False),
+    ({"enabled": True, **HOME_TOKEN}, {"botToken": None}, {}, {}, False),
     ({"enabled": True, **HOME_TOKEN}, {}, {"botToken": None}, {}, False),
     ({"enabled": True, **HOME_TOKEN}, {}, {}, {"botToken": None}, False),
     ({"enabled": True, **HOME_TOKEN}, {}, {}, {"enabled": False}, False),
@@ -703,12 +704,13 @@ def test_openclaw_home_edits_end_a_channel_choice_that_the_chart_toggles(
     assert start()["entries"]["telegram"]["enabled"] is False
 
     edit(before)
-    config["channels"] = {"telegram": {"enabled": False}}
-    assert start()["entries"]["telegram"]["enabled"] is False
-    edit(during)
-    config["channels"]["telegram"]["enabled"] = True
-    assert start()["entries"]["telegram"]["enabled"] is False
-    edit(after)
+    for while_off, while_on in ((during, after), ({}, {})):
+        config["channels"] = {"telegram": {"enabled": False}}
+        assert start()["entries"]["telegram"]["enabled"] is False
+        edit(while_off)
+        config["channels"] = {"telegram": {"enabled": True}}
+        assert start()["entries"]["telegram"]["enabled"] is False
+        edit(while_on)
     config["plugins"]["deny"] = []
     assert start()["entries"]["telegram"]["enabled"] is True
     del config["channels"]
