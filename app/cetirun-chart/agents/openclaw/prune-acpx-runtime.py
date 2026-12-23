@@ -13,7 +13,7 @@ import sys
 # Qualified with OpenClaw/ACPX 2026.9.6 on linux/amd64, after the image's
 # existing optional-platform pruning. Dependency drift requires a new review
 # of runtime file references and a full doctor/Gateway/ACP qualification.
-REVIEWED_LOCK_SHA256 = "c07164c6bef6cebdf7de9087cdb5e02d875dc777034345f2c15724f6990b5c2c"
+REVIEWED_LOCK_SHA256 = "96af2e3060312a064a9d9922a8de93756e57ba3698ed73be9e4ea73734f3c240"
 REVIEWED_METADATA_PATHS_SHA256 = "e830e9c275eaadc55a6c3ae149557a73173eddbfcc53f0154903cbf7cbceffb0"
 
 
