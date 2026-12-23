@@ -1161,12 +1161,14 @@ class ExplicitTargetRunner:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise FlexCiliumError("command-unavailable-or-timed-out") from error
         if completed.returncode != 0:
+            if kind == "Namespace" and re.search(r"already ?exists", completed.stderr or "", re.IGNORECASE):
+                raise FlexCiliumError("probe-namespace-already-exists")
             raise FlexCiliumError(f"command-failed:kubectl-create:exit-{completed.returncode}")
         return load_json_document(completed.stdout, max_bytes=2 * 1024 * 1024)
 
     def probe_delete_namespace_preconditioned(self, target, namespace, uid, resource_version, *, timeout=30):
         """Delete a disposable Stage 2 probe namespace using exact UID and resourceVersion preconditions."""
-        if not str(namespace).startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
+        if not valid_dns_label(namespace) or not namespace.startswith(STAGE2_PROBE_NAMESPACE_PREFIX):
             raise FlexCiliumError("disallowed-probe-namespace-delete")
         if not valid_uid(uid) or not exact_text(resource_version, 128):
             raise FlexCiliumError("missing-delete-preconditions")
@@ -7480,55 +7482,108 @@ def _wait_probe_pvc_bound(target, runner, namespace, pvc_name, expected_uid, *, 
         time.sleep(poll_interval)
 
 
-def _cleanup_stage2_probe_namespace(target, runner, namespace, uid, run, *, pv_name="", pv_uid="", timeout=120, poll_interval=1.0):
-    kube_system = runner.kubectl_json(target, ["get", "namespace", "kube-system", "-o", "json"])
-    if kube_system.get("metadata", {}).get("uid") != target["clusterUID"]:
+def _stage2_probe_uid(obj, kind, name, run, *, namespace=None):
+    meta = obj.get("metadata") if isinstance(obj, dict) else None
+    labels = meta.get("labels") if isinstance(meta, dict) else None
+    if (
+        not isinstance(meta, dict)
+        or obj.get("kind") != kind
+        or meta.get("name") != name
+        or meta.get("namespace") != namespace
+        or (run is not None and (not isinstance(labels, dict) or labels.get(STAGE2_RUN_LABEL) != run))
+    ):
+        raise FlexCiliumError("probe-resource-ownership-mismatch")
+    if not valid_uid(meta.get("uid")):
+        raise FlexCiliumError("probe-resource-uid-missing")
+    return meta["uid"]
+
+
+def _stage2_probe_volume_name(pvc, pre_existing):
+    spec = pvc.get("spec")
+    name = spec.get("volumeName", "") if isinstance(spec, dict) else ""
+    if name != "" and not valid_dns_subdomain(name):
+        raise FlexCiliumError("probe-pvc-invalid-bound-pv")
+    if name in pre_existing:
+        raise FlexCiliumError("probe-pvc-bound-preexisting-pv")
+    return name
+
+
+def _stage2_bound_pv_uid(pv, name, namespace, pvc_uid):
+    meta = pv.get("metadata")
+    ref = pv["spec"].get("claimRef") if isinstance(pv.get("spec"), dict) else None
+    if (
+        not isinstance(meta, dict)
+        or meta.get("name") != name
+        or not valid_uid(meta.get("uid"))
+        or not isinstance(ref, dict)
+        or ref.get("namespace") != namespace
+        or ref.get("name") != "flex-home-probe"
+        or ref.get("uid") != pvc_uid
+        or not valid_uid(pvc_uid)
+    ):
+        raise FlexCiliumError("probe-pv-claim-mismatch")
+    return meta["uid"]
+
+
+def _stage2_probe_pvs(target, runner, namespace, pvc_uid, pre_existing):
+    doc = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"])
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+        raise FlexCiliumError("probe-pv-inventory-unavailable")
+    matches = []
+    for pv in doc["items"]:
+        if not isinstance(pv, dict) or not isinstance(pv.get("spec"), dict):
+            raise FlexCiliumError("probe-pv-inventory-invalid")
+        ref = pv["spec"].get("claimRef")
+        if not isinstance(ref, dict) or ref.get("namespace") != namespace or ref.get("name") != "flex-home-probe":
+            continue
+        name = pv["metadata"].get("name") if isinstance(pv.get("metadata"), dict) else None
+        if not valid_dns_subdomain(name) or name in pre_existing:
+            raise FlexCiliumError("probe-pv-identity-unconfirmed")
+        matches.append((name, _stage2_bound_pv_uid(pv, name, namespace, pvc_uid)))
+    return matches
+
+
+def _cleanup_stage2_probe_namespace(target, runner, namespace, uid, run, read_namespace, *, timeout, poll_interval):
+    current = read_namespace(namespace)
+    kube_system = read_namespace("kube-system")
+    cluster_meta = kube_system.get("metadata")
+    if not isinstance(cluster_meta, dict) or cluster_meta.get("uid") != target["clusterUID"]:
         raise FlexCiliumError("cluster-uid-mismatch-during-cleanup")
-    remaining = []
-    current = runner.kubectl_get_absent_ok(target, ["get", "namespace", namespace, "-o", "json"])
-    if current is not None:
-        meta = current.get("metadata", {}) if isinstance(current.get("metadata"), dict) else {}
-        labels = meta.get("labels", {}) if isinstance(meta.get("labels"), dict) else {}
-        if meta.get("uid") != uid or labels.get(STAGE2_RUN_LABEL) != run:
-            raise FlexCiliumError("probe-namespace-ownership-mismatch-during-cleanup")
-        rv = meta.get("resourceVersion", "")
-        if not rv:
-            raise FlexCiliumError("probe-namespace-missing-resource-version")
-        runner.probe_delete_namespace_preconditioned(target, namespace, uid, rv)
-        deadline = time.monotonic() + timeout
-        ns_deleted = False
-        while True:
-            observed = runner.kubectl_get_absent_ok(target, ["get", "namespace", namespace, "-o", "json"])
-            if observed is None:
-                ns_deleted = True
-                break
-            if observed.get("metadata", {}).get("uid") != uid:
-                raise FlexCiliumError("probe-namespace-replaced-during-cleanup")
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(poll_interval)
-        if not ns_deleted:
-            remaining.append(f"namespace/{namespace}(uid={uid},run={run})")
+    if current is None:
+        return
+    if _stage2_probe_uid(current, "Namespace", namespace, run) != uid:
+        raise FlexCiliumError("probe-namespace-ownership-mismatch-during-cleanup")
+    rv = current["metadata"].get("resourceVersion")
+    if not exact_text(rv, 128):
+        raise FlexCiliumError("probe-namespace-missing-resource-version")
+    runner.probe_delete_namespace_preconditioned(target, namespace, uid, rv)
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = runner.kubectl_get_absent_ok(target, ["get", "namespace", namespace, "-o", "json"])
+        if observed is None:
+            return
+        if _stage2_probe_uid(observed, "Namespace", namespace, run) != uid:
+            raise FlexCiliumError("probe-namespace-replaced-during-cleanup")
+        if time.monotonic() >= deadline:
+            raise FlexCiliumError("probe-namespace-deletion-timeout")
+        time.sleep(poll_interval)
 
-    if pv_name and pv_uid:
-        deadline = time.monotonic() + timeout
-        pv_reclaimed = False
-        while True:
-            observed_pv = runner.kubectl_get_absent_ok(target, ["get", "pv", pv_name, "-o", "json"])
-            if observed_pv is None:
-                pv_reclaimed = True
-                break
-            if observed_pv.get("metadata", {}).get("uid") != pv_uid:
-                # Original PV UID is gone; a different PV reused the name.
-                pv_reclaimed = True
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(poll_interval)
-        if not pv_reclaimed:
-            remaining.append(f"pv/{pv_name}(uid={pv_uid})")
 
-    return len(remaining) == 0, remaining
+def _wait_stage2_pv_reclaimed(target, runner, pv_name, pv_uid, *, timeout, poll_interval):
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = runner.kubectl_get_absent_ok(target, ["get", "pv", pv_name, "-o", "json"])
+        if observed is None:
+            return
+        meta = observed.get("metadata")
+        if not isinstance(meta, dict) or meta.get("name") != pv_name or not valid_uid(meta.get("uid")):
+            raise FlexCiliumError("probe-pv-identity-unconfirmed")
+        if meta["uid"] != pv_uid:
+            # Original PV UID is gone; a different PV reused the name.
+            return
+        if time.monotonic() >= deadline:
+            raise FlexCiliumError("probe-pv-reclaim-timeout")
+        time.sleep(poll_interval)
 
 
 def _stage2_probe_pod_manifest(
@@ -9085,7 +9140,7 @@ def _run_live_stage2_probe_namespace(
     pvc_uid = ""
     pv_name = ""
     pv_uid = ""
-    cleanup_ok = False
+    namespace_gone = False
     remaining = []
     probe_error = ""
     interrupted = False
@@ -9119,6 +9174,51 @@ def _run_live_stage2_probe_namespace(
         cidr_restricted_host, cidr_restricted_port = parsed_cr
         cidr_outside_host, cidr_outside_port = parsed_co
 
+    def record_cleanup_error(error):
+        nonlocal interrupted
+        if isinstance(error, KeyboardInterrupt):
+            interrupted = True
+            return
+        reason = error.reason if isinstance(error, FlexCiliumError) else type(error).__name__
+        entry = f"stage2-cleanup:{reason}"
+        if entry not in remaining:
+            remaining.append(entry)
+
+    def read_cleanup_namespace(name, *, recovering=False):
+        # A timed-out CREATE may still be in flight. Retry reads only, never the write.
+        get = runner.kubectl_get_absent_ok if name == probe_ns else runner.kubectl_json
+        deadline = time.monotonic() + cleanup_timeout
+        for attempt in range(3):
+            if attempt:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_interval)
+            try:
+                current = get(target, ["get", "namespace", name, "-o", "json"])
+            except FlexCiliumError as error:
+                if not error.reason.startswith(("command-unavailable-or-timed-out", "command-failed:kubectl:")):
+                    raise
+                record_cleanup_error(error)
+                continue
+            if current is not None or not recovering:
+                return current
+        resource = "probe-namespace" if name == probe_ns else name
+        raise FlexCiliumError(f"{resource}-lookup-unconfirmed")
+
+    def create_probe(manifest):
+        meta = manifest["metadata"]
+        try:
+            created = runner.probe_create_json(target, manifest)
+        except FlexCiliumError:
+            raise
+        except Exception as error:
+            raise FlexCiliumError(f"unexpected-create-error:{type(error).__name__}") from error
+        _stage2_probe_uid(
+            created, manifest["kind"], meta["name"], meta.get("labels", {}).get(STAGE2_RUN_LABEL),
+            namespace=meta.get("namespace"),
+        )
+        return created
+
     try:
         kube_dns_svc = runner.kubectl_get_absent_ok(
             target, ["get", "service", "kube-dns", "-n", "kube-system", "-o", "json"]
@@ -9141,8 +9241,10 @@ def _run_live_stage2_probe_namespace(
         ns_labels = {STAGE2_RUN_LABEL: run}
         if istio_rev_valid:
             ns_labels["istio.io/rev"] = resolved_istio_rev
+        if runner.kubectl_get_absent_ok(target, ["get", "namespace", probe_ns, "-o", "json"]) is not None:
+            raise FlexCiliumError("probe-namespace-already-exists")
         ns_create_attempted = True
-        ns_obj = runner.probe_create_json(target, {
+        ns_obj = create_probe({
             "apiVersion": "v1",
             "kind": "Namespace",
             "metadata": {
@@ -9150,13 +9252,11 @@ def _run_live_stage2_probe_namespace(
                 "labels": ns_labels,
             },
         })
-        ns_uid = ns_obj.get("metadata", {}).get("uid", "")
-        if not valid_uid(ns_uid):
-            raise FlexCiliumError("probe-namespace-uid-missing")
+        ns_uid = ns_obj["metadata"]["uid"]
 
         peer_auth_created = False
         if istio_rev_valid:
-            runner.probe_create_json(target, {
+            create_probe({
                 "apiVersion": "security.istio.io/v1",
                 "kind": "PeerAuthentication",
                 "metadata": {
@@ -9171,7 +9271,7 @@ def _run_live_stage2_probe_namespace(
             })
             peer_auth_created = True
             try:
-                runner.probe_create_json(target, {
+                create_probe({
                     "apiVersion": "telemetry.istio.io/v1",
                     "kind": "Telemetry",
                     "metadata": {
@@ -9187,11 +9287,11 @@ def _run_live_stage2_probe_namespace(
                         }],
                     },
                 })
-            except FlexCiliumError:
-                pass
+            except FlexCiliumError as error:
+                probe_error = f"telemetry-create:{error.reason}"
 
         pvc_create_attempted = True
-        pvc_obj = runner.probe_create_json(target, {
+        pvc_obj = create_probe({
             "apiVersion": "v1",
             "kind": "PersistentVolumeClaim",
             "metadata": {"name": "flex-home-probe", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
@@ -9201,14 +9301,11 @@ def _run_live_stage2_probe_namespace(
                 "resources": {"requests": {"storage": "1Gi"}},
             },
         })
-        pvc_uid = pvc_obj.get("metadata", {}).get("uid", "")
-        initial_vol = pvc_obj.get("spec", {}).get("volumeName", "") if isinstance(pvc_obj.get("spec"), dict) else ""
-        if isinstance(initial_vol, str) and initial_vol:
-            pv_name = initial_vol
+        pvc_uid = pvc_obj["metadata"]["uid"]
+        pv_name = _stage2_probe_volume_name(pvc_obj, pre_pv_set)
 
         # STRICT mTLS witness Pod + Service on AKS system pool (with Istio sidecar injection).
-        aks_pod_obj = runner.probe_create_json(
-            target,
+        aks_pod_obj = create_probe(
             _stage2_probe_pod_manifest(
                 probe_ns,
                 run,
@@ -9221,9 +9318,9 @@ def _run_live_stage2_probe_namespace(
                 ports=[{"containerPort": 8080}],
             ),
         )
-        aks_pod_uid = aks_pod_obj.get("metadata", {}).get("uid", "")
+        aks_pod_uid = aks_pod_obj["metadata"]["uid"]
 
-        aks_witness_svc = runner.probe_create_json(target, {
+        aks_witness_svc = create_probe({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": "aks-witness", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
@@ -9242,8 +9339,7 @@ def _run_live_stage2_probe_namespace(
 
         # Separate non-sidecar plaintext-compatible positive witness Pod + Service on AKS system pool
         # for sidecar-free egress-governed-probe, cross-tunnel fromEndpoints, large-payload, CIDR allow, and Kata checks.
-        aks_plain_pod_obj = runner.probe_create_json(
-            target,
+        aks_plain_pod_obj = create_probe(
             _stage2_probe_pod_manifest(
                 probe_ns,
                 run,
@@ -9256,9 +9352,9 @@ def _run_live_stage2_probe_namespace(
                 ports=[{"containerPort": 8080}],
             ),
         )
-        aks_plain_pod_uid = aks_plain_pod_obj.get("metadata", {}).get("uid", "")
+        aks_plain_pod_uid = aks_plain_pod_obj["metadata"]["uid"]
 
-        runner.probe_create_json(target, {
+        create_probe({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": "aks-plain-witness", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
@@ -9280,8 +9376,7 @@ def _run_live_stage2_probe_namespace(
         if kube_dns_ip and coredns_udp_port == 53 and coredns_tcp_port == 53:
             dns_sysctls = [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "53"}]
             try:
-                non_coredns_pod_obj = runner.probe_create_json(
-                    target,
+                non_coredns_pod_obj = create_probe(
                     _stage2_probe_pod_manifest(
                         probe_ns,
                         run,
@@ -9298,8 +9393,8 @@ def _run_live_stage2_probe_namespace(
                         sysctls=dns_sysctls,
                     ),
                 )
-                non_coredns_pod_uid = non_coredns_pod_obj.get("metadata", {}).get("uid", "")
-                non_coredns_svc = runner.probe_create_json(target, {
+                non_coredns_pod_uid = non_coredns_pod_obj["metadata"]["uid"]
+                non_coredns_svc = create_probe({
                     "apiVersion": "v1",
                     "kind": "Service",
                     "metadata": {"name": "non-coredns-dns", "namespace": probe_ns, "labels": {STAGE2_RUN_LABEL: run}},
@@ -9349,8 +9444,7 @@ def _run_live_stage2_probe_namespace(
             )
 
         # Sidecar-injected Flex probe Pod mounting the NFS HOME PVC with CetiRun HOME fsGroup (1024).
-        flex_pod_obj = runner.probe_create_json(
-            target,
+        flex_pod_obj = create_probe(
             _stage2_probe_pod_manifest(
                 probe_ns,
                 run,
@@ -9365,15 +9459,14 @@ def _run_live_stage2_probe_namespace(
                 volumes=[{"name": "home", "persistentVolumeClaim": {"claimName": "flex-home-probe"}}],
             ),
         )
-        flex_pod_uid = flex_pod_obj.get("metadata", {}).get("uid", "")
+        flex_pod_uid = flex_pod_obj["metadata"]["uid"]
 
         # Unrestricted non-sidecar control Pod on Flex:
         # 1. Proves STRICT mTLS rejects plaintext against aks-witness.
         # 2. Is NOT in aks-plain-witness fromEndpoints, proving selector denial control.
         # 3. Proves positive reachability of aks-cidr-witness, non-CoreDNS DNS, node kubelets,
         #    site-applicable metadata targets, and --management-target.
-        plaintext_pod_obj = runner.probe_create_json(
-            target,
+        plaintext_pod_obj = create_probe(
             _stage2_probe_pod_manifest(
                 probe_ns,
                 run,
@@ -9385,11 +9478,10 @@ def _run_live_stage2_probe_namespace(
                 inject_sidecar=False,
             ),
         )
-        plaintext_pod_uid = plaintext_pod_obj.get("metadata", {}).get("uid", "")
+        plaintext_pod_uid = plaintext_pod_obj["metadata"]["uid"]
 
         # Governed non-sidecar Flex probe Pod modeling CetiRun's sidecar-free Sandbox egress policy.
-        governed_pod_obj = runner.probe_create_json(
-            target,
+        governed_pod_obj = create_probe(
             _stage2_probe_pod_manifest(
                 probe_ns,
                 run,
@@ -9401,7 +9493,7 @@ def _run_live_stage2_probe_namespace(
                 inject_sidecar=False,
             ),
         )
-        governed_pod_uid = governed_pod_obj.get("metadata", {}).get("uid", "")
+        governed_pod_uid = governed_pod_obj["metadata"]["uid"]
 
         verified_kata_nodes = set(kata_nodes or [])
         kata_pool_map = dict(kata_node_pools or {})
@@ -9419,8 +9511,7 @@ def _run_live_stage2_probe_namespace(
 
         kata_pod_uid = ""
         if run_kata_probe:
-            kata_pod_obj = runner.probe_create_json(
-                target,
+            kata_pod_obj = create_probe(
                 _stage2_probe_pod_manifest(
                     probe_ns,
                     run,
@@ -9433,11 +9524,11 @@ def _run_live_stage2_probe_namespace(
                     ports=[{"containerPort": 8080}],
                 ),
             )
-            kata_pod_uid = kata_pod_obj.get("metadata", {}).get("uid", "")
+            kata_pod_uid = kata_pod_obj["metadata"]["uid"]
 
         # Scoped CiliumNetworkPolicy on aks-plain-witness verifying cross-tunnel fromEndpoints ingress:
         # allows egress-governed-probe, flex-probe, and kata-witness; intentionally omits plaintext-client.
-        runner.probe_create_json(target, {
+        create_probe({
             "apiVersion": "cilium.io/v2",
             "kind": "CiliumNetworkPolicy",
             "metadata": {"name": "cross-tunnel-from-endpoints", "namespace": probe_ns},
@@ -9456,16 +9547,14 @@ def _run_live_stage2_probe_namespace(
 
         # Wait for bound PVC and verify freshly dynamically provisioned nfs.csi.k8s.io PV reserved for this run.
         bound_pvc = _wait_probe_pvc_bound(target, runner, probe_ns, "flex-home-probe", pvc_uid, poll_interval=poll_interval)
-        pv_name = bound_pvc.get("spec", {}).get("volumeName", "") if isinstance(bound_pvc.get("spec"), dict) else ""
-        if not pv_name:
+        bound_name = _stage2_probe_volume_name(bound_pvc, pre_pv_set)
+        if not bound_name or (pv_name and pv_name != bound_name):
             raise FlexCiliumError("probe-pvc-missing-bound-pv-name")
-        if pv_name in pre_pv_set:
-            raise FlexCiliumError("probe-pvc-bound-preexisting-pv")
+        pv_name = bound_name
         pv_obj = runner.kubectl_json(target, ["get", "pv", pv_name, "-o", "json"])
         pv_meta = pv_obj.get("metadata", {}) if isinstance(pv_obj.get("metadata"), dict) else {}
         pv_spec = pv_obj.get("spec", {}) if isinstance(pv_obj.get("spec"), dict) else {}
-        pv_uid = pv_meta.get("uid", "")
-        claim_ref = pv_spec.get("claimRef", {}) if isinstance(pv_spec.get("claimRef"), dict) else {}
+        pv_uid = _stage2_bound_pv_uid(pv_obj, pv_name, probe_ns, pvc_uid)
         pv_annots = pv_meta.get("annotations", {}) if isinstance(pv_meta.get("annotations"), dict) else {}
         pv_csi = pv_spec.get("csi", {}) if isinstance(pv_spec.get("csi"), dict) else {}
         pv_attrs = pv_csi.get("volumeAttributes", {}) if isinstance(pv_csi.get("volumeAttributes"), dict) else {}
@@ -9476,10 +9565,7 @@ def _run_live_stage2_probe_namespace(
         handle_subdir = parsed_handle["subDir"] if parsed_handle is not None else ""
         handle_on_delete = parsed_handle["onDelete"] if parsed_handle is not None else ""
         if (
-            not valid_uid(pv_uid)
-            or claim_ref.get("uid") != pvc_uid
-            or claim_ref.get("namespace") != probe_ns
-            or pv_annots.get("pv.kubernetes.io/provisioned-by") != "nfs.csi.k8s.io"
+            pv_annots.get("pv.kubernetes.io/provisioned-by") != "nfs.csi.k8s.io"
             or pv_csi.get("driver") != "nfs.csi.k8s.io"
             or parsed_handle is None
             or pv_spec.get("persistentVolumeReclaimPolicy") != "Delete"
@@ -9552,7 +9638,7 @@ def _run_live_stage2_probe_namespace(
             deny_cidrs.append(f"{meta_host}/32")
         if mgmt_host:
             deny_cidrs.append(f"{mgmt_host}/32")
-        runner.probe_create_json(target, {
+        create_probe({
             "apiVersion": "cilium.io/v2",
             "kind": "CiliumNetworkPolicy",
             "metadata": {"name": "egress-governed-probe-policy", "namespace": probe_ns},
@@ -9715,7 +9801,7 @@ def _run_live_stage2_probe_namespace(
         # Wait until the newly created overlapping NetworkPolicy flips outside from blocked (Phase 1)
         # to allowed (Phase 2), proving policy propagation before crediting restricted denial.
         if cidr_restricted_host and cidr_restricted_port and cidr_outside_host and cidr_outside_port:
-            runner.probe_create_json(target, {
+            create_probe({
                 "apiVersion": "networking.k8s.io/v1",
                 "kind": "NetworkPolicy",
                 "metadata": {"name": "egress-governed-overlapping-allow", "namespace": probe_ns},
@@ -10410,126 +10496,80 @@ def _run_live_stage2_probe_namespace(
         probe_error = error.reason
     except KeyboardInterrupt:
         interrupted = True
-        probe_error = "interrupted"
     finally:
-        if ns_create_attempted and not ns_uid:
-            # If namespace create succeeded on the server before response loss, recover UID via
-            # read-only lookup checking exact run ownership before deleting; never delete by name alone.
-            try:
-                recovered = runner.kubectl_get_absent_ok(target, ["get", "namespace", probe_ns, "-o", "json"])
-                if isinstance(recovered, dict):
-                    rec_meta = recovered.get("metadata", {}) if isinstance(recovered.get("metadata"), dict) else {}
-                    rec_labels = rec_meta.get("labels", {}) if isinstance(rec_meta.get("labels"), dict) else {}
-                    if rec_labels.get(STAGE2_RUN_LABEL) == run and valid_uid(rec_meta.get("uid")):
-                        ns_uid = rec_meta["uid"]
-            except (FlexCiliumError, KeyboardInterrupt):
-                pass
         storage_cleanup_unverified = False
-        if ns_uid and pvc_create_attempted and not (pv_name and pv_uid):
-            # A PVC creation was attempted before interruption/failure. Recover its claim->PV binding
-            # before deleting the Namespace so PV reclamation cannot be silently skipped.
-            try:
+        try:
+            if ns_create_attempted and not ns_uid and probe_error not in (
+                "probe-namespace-already-exists", "probe-resource-ownership-mismatch",
+            ):
+                recovered = read_cleanup_namespace(probe_ns, recovering=True)
+                ns_uid = _stage2_probe_uid(recovered, "Namespace", probe_ns, run)
+
+            if ns_uid and pvc_create_attempted and not pv_uid:
+                # Recover the binding before namespace deletion removes the claim.
                 if not pv_name:
                     cur_pvc = runner.kubectl_get_absent_ok(
                         target, ["get", "pvc", "flex-home-probe", "-n", probe_ns, "-o", "json"]
                     )
-                    if isinstance(cur_pvc, dict):
-                        if not pvc_uid:
-                            pvc_uid = cur_pvc.get("metadata", {}).get("uid", "")
-                        cand_vol = (
-                            cur_pvc.get("spec", {}).get("volumeName", "")
-                            if isinstance(cur_pvc.get("spec"), dict)
-                            else ""
+                    if cur_pvc is not None:
+                        claim_uid = _stage2_probe_uid(
+                            cur_pvc, "PersistentVolumeClaim", "flex-home-probe", run, namespace=probe_ns
                         )
-                        if isinstance(cand_vol, str) and cand_vol:
-                            pv_name = cand_vol
-                if pv_name and not pv_uid:
+                        if pvc_uid and pvc_uid != claim_uid:
+                            raise FlexCiliumError("probe-pvc-uid-changed")
+                        pvc_uid = claim_uid
+                        pv_name = _stage2_probe_volume_name(cur_pvc, pre_pv_set)
+                if pv_name:
                     cur_pv = runner.kubectl_get_absent_ok(target, ["get", "pv", pv_name, "-o", "json"])
-                    if isinstance(cur_pv, dict):
-                        cand_uid = cur_pv.get("metadata", {}).get("uid", "")
-                        if valid_uid(cand_uid):
-                            pv_uid = cand_uid
-                if not (pv_name and pv_uid):
-                    # Also scan cluster PVs for any freshly provisioned PV bound to this probe claim.
-                    all_pvs = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"])
-                    if isinstance(all_pvs, dict):
-                        for item in all_pvs.get("items", []):
-                            if not isinstance(item, dict):
-                                continue
-                            imeta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
-                            ispec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
-                            cref = ispec.get("claimRef", {}) if isinstance(ispec.get("claimRef"), dict) else {}
-                            iname = imeta.get("name", "")
-                            iuid = imeta.get("uid", "")
-                            if (
-                                cref.get("namespace") == probe_ns
-                                and cref.get("name") == "flex-home-probe"
-                                and (not pvc_uid or cref.get("uid") == pvc_uid)
-                                and iname
-                                and iname not in pre_pv_set
-                                and valid_uid(iuid)
-                            ):
-                                pv_name = iname
-                                pv_uid = iuid
-                                break
-                    else:
+                    if cur_pv is not None:
+                        pv_uid = _stage2_bound_pv_uid(cur_pv, pv_name, probe_ns, pvc_uid)
+                if not pv_uid:
+                    matches = _stage2_probe_pvs(target, runner, probe_ns, pvc_uid, pre_pv_set)
+                    if len(matches) == 1 and (not pv_name or matches[0][0] == pv_name):
+                        pv_name, pv_uid = matches[0]
+                    elif matches or pv_name or not pvc_uid:
                         storage_cleanup_unverified = True
-            except (FlexCiliumError, KeyboardInterrupt):
-                storage_cleanup_unverified = True
-            if pv_name and not pv_uid:
-                storage_cleanup_unverified = True
+        except (Exception, KeyboardInterrupt) as error:
+            record_cleanup_error(error)
+            storage_cleanup_unverified = pvc_create_attempted
 
         if ns_uid:
             try:
-                cleanup_ok, cleanup_rem = _cleanup_stage2_probe_namespace(
-                    target,
-                    runner,
-                    probe_ns,
-                    ns_uid,
-                    run,
-                    pv_name=pv_name,
-                    pv_uid=pv_uid,
-                    timeout=cleanup_timeout,
-                    poll_interval=poll_interval,
+                _cleanup_stage2_probe_namespace(
+                    target, runner, probe_ns, ns_uid, run, read_cleanup_namespace,
+                    timeout=cleanup_timeout, poll_interval=poll_interval,
                 )
-                remaining.extend(cleanup_rem)
-                if pvc_create_attempted and not (pv_name and pv_uid) and not storage_cleanup_unverified:
-                    # Confirm no PV bound concurrently during Namespace deletion.
-                    post_pvs = runner.kubectl_get_absent_ok(target, ["get", "pv", "-o", "json"])
-                    if not isinstance(post_pvs, dict):
-                        storage_cleanup_unverified = True
-                    else:
-                        for item in post_pvs.get("items", []):
-                            if not isinstance(item, dict):
-                                continue
-                            imeta = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
-                            ispec = item.get("spec", {}) if isinstance(item.get("spec"), dict) else {}
-                            cref = ispec.get("claimRef", {}) if isinstance(ispec.get("claimRef"), dict) else {}
-                            if cref.get("namespace") == probe_ns and cref.get("name") == "flex-home-probe":
-                                remaining.append(
-                                    f"pv/{imeta.get('name', 'unknown')}(uid={imeta.get('uid', 'unknown')})"
-                                )
-                                cleanup_ok = False
-            except (FlexCiliumError, KeyboardInterrupt):
-                cleanup_ok = False
-                remaining.append(f"namespace/{probe_ns}(uid={ns_uid},run={run})")
-                if pv_name and pv_uid:
+                namespace_gone = True
+                if pv_uid:
+                    _wait_stage2_pv_reclaimed(
+                        target, runner, pv_name, pv_uid, timeout=cleanup_timeout, poll_interval=poll_interval
+                    )
+                elif pvc_create_attempted and not storage_cleanup_unverified:
+                    # Confirm no PV bound concurrently during namespace deletion.
+                    for name, uid in _stage2_probe_pvs(target, runner, probe_ns, pvc_uid, pre_pv_set):
+                        remaining.append(f"pv/{name}(uid={uid})")
+            except (Exception, KeyboardInterrupt) as error:
+                record_cleanup_error(error)
+                if not namespace_gone:
+                    remaining.append(f"namespace/{probe_ns}(uid={ns_uid},run={run})")
+                if pv_uid:
                     remaining.append(f"pv/{pv_name}(uid={pv_uid})")
                 elif pvc_create_attempted:
                     storage_cleanup_unverified = True
             if storage_cleanup_unverified:
-                cleanup_ok = False
                 remaining.append(
                     f"pvc/{probe_ns}/flex-home-probe(uid={pvc_uid or 'unknown'},pv={pv_name or 'unverified'})"
                 )
         elif ns_create_attempted:
             # Preserve generated namespace + run identifiers for manual/out-of-band reconciliation.
-            cleanup_ok = False
             remaining.append(f"namespace/{probe_ns}(run={run},uid=unknown)")
 
+    if interrupted and probe_error:
+        remaining.append(f"stage2-probe:{probe_error}")
+    cleanup_ok = namespace_gone and not remaining
     cleanup_out = {
-        "complete": cleanup_ok and len(remaining) == 0,
-        "verified": cleanup_ok and len(remaining) == 0,
+        "complete": cleanup_ok,
+        "verified": cleanup_ok,
         "remainingResources": remaining,
         "probeNamespace": probe_ns,
         "run": run,
@@ -10538,10 +10578,8 @@ def _run_live_stage2_probe_namespace(
         cleanup_out["probeNamespaceUID"] = ns_uid
     if pvc_create_attempted:
         cleanup_out["probePVC"] = {"name": "flex-home-probe", "uid": pvc_uid}
-    if pv_name and pv_uid:
+    if pv_name:
         cleanup_out["boundPV"] = {"name": pv_name, "uid": pv_uid}
-    elif pv_name:
-        cleanup_out["boundPV"] = {"name": pv_name, "uid": ""}
     if interrupted:
         raise FlexCiliumInterruptedError(cleanup_out, "stage2-probe-interrupted")
     return cases, cleanup_out, probe_error
