@@ -7,6 +7,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -283,6 +284,35 @@ func testCommonCustomAPIServer(t *testing.T, capture bool) {
 					t.Fatal("served API allowed immutable context mutation:", err)
 				}
 				assertNativeHomeAccessMode(t, h.nativeSandboxFixture, mode)
+				if !capture && endpoint == "chat" {
+					agent := h.current(t)
+					before := agent.DeepCopy()
+					agent.Spec.RestartRequestID = "custom-restart-0001"
+					if err := h.member.Patch(h.ctx, agent, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+						t.Fatal("request Custom restart:", err)
+					}
+					if _, err := h.reconcile(); err == nil || !strings.Contains(err.Error(), "acknowledged controller shutdown") {
+						t.Fatal("Custom restart did not wait for shutdown:", err)
+					}
+					if err := h.admin.Delete(h.ctx, pod, client.GracePeriodSeconds(0)); err != nil {
+						t.Fatal(err)
+					}
+					updateContainerWorkloadStatus(t, h, 0)
+					observeStoppedTemplate(t, h, "restart-revision")
+
+					next := reconciledExpectationForTest(t, h.nativeSandboxFixture)
+					pod = reconciledPodForTest(t, &observed, next.Workloads[0])
+					pod.Spec.Overhead = nil
+					if pod.Annotations[api.AnnotationRestartRequestID] != agent.Spec.RestartRequestID {
+						t.Fatal("replacement Pod did not carry the Custom restart request")
+					}
+					stale := pod.DeepCopy()
+					stale.Labels[appsv1.StatefulSetRevisionLabel] = workload.Status.UpdateRevision
+					if err := h.admin.Create(h.ctx, stale, client.DryRunAll); !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "metadata.labels") {
+						t.Fatal("expected rejection of the previous Custom revision:", err)
+					}
+					h.create(t, pod)
+				}
 				if err := h.admin.Delete(h.ctx, pod, client.GracePeriodSeconds(0)); err != nil {
 					t.Fatal(err)
 				}

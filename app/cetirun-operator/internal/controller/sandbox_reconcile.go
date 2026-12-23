@@ -799,6 +799,45 @@ func (r *AgentReconciler) readReconciledSandboxExpectation(ctx context.Context, 
 	return state, expected, nil
 }
 
+// If the template and replica count change together, admission can see the new
+// Pod's revision label while status.updateRevision still names the old revision.
+// Stage the template at zero replicas so the controller can publish the revision first.
+func (r *AgentReconciler) stageStoppedSandboxTemplate(ctx context.Context, agent *api.Agent, prepared *helm.PreparedRelease) (bool, error) {
+	workload := &appsv1.StatefulSet{}
+	key := client.ObjectKey{Namespace: instanceNamespace(agent.Name), Name: instanceServiceName(agent.Name)}
+	if err := r.customReader().Get(ctx, key, workload); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(workload.Spec.Replicas, 1) != 0 || workload.Status.UpdateRevision == "" {
+		return false, nil
+	}
+	_, expected, err := r.readReconciledSandboxExpectation(ctx, agent)
+	if err != nil {
+		return false, err
+	}
+	for _, desired := range expected.Workloads {
+		if desired.Kind != "StatefulSet" || desired.Replicas != 1 {
+			continue
+		}
+		if desired.Identity.UID != workload.UID || !sandboxBuiltinOwned(workload, agent) || !workload.DeletionTimestamp.IsZero() {
+			return false, fmt.Errorf("stopped Sandbox workload ownership changed before scale-up")
+		}
+		if w.SamePodTemplate(workload.Spec.Template, desired.Template) {
+			return workload.Status.ObservedGeneration < workload.Generation, nil
+		}
+		if err := prepared.AuthorizeSandboxApply(ctx); err != nil {
+			return false, err
+		}
+		before := workload.DeepCopy()
+		workload.Spec.Template = desired.Template
+		if err := r.Patch(ctx, workload, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return false, fmt.Errorf("stage stopped Sandbox template: %w", err)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (r *AgentReconciler) observeReconciledSandbox(ctx context.Context, agent *api.Agent, prepared *helm.PreparedRelease) error {
 	expected, err := prepared.ReconcileExpectation()
 	if err != nil {

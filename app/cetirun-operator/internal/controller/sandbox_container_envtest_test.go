@@ -11,10 +11,12 @@ import (
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
+	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -86,11 +88,16 @@ func TestContainerSandboxCommonAPIServer(t *testing.T) {
 					t.Fatal(err)
 				}
 				updateContainerWorkloadStatus(t, h, 0)
-				for range 4 {
-					h.reconcileOK(t)
-				}
+				observeStoppedTemplate(t, h, "restart-revision")
 				next := reconciledExpectationForTest(t, h.nativeSandboxFixture)
 				pod = reconciledPodForTest(t, &observed, next.Workloads[0])
+				for _, label := range []string{appsv1.StatefulSetRevisionLabel, "app.kubernetes.io/instance"} {
+					changed := pod.DeepCopy()
+					changed.Labels[label] = "wrong"
+					if err := h.admin.Create(h.ctx, changed, client.DryRunAll); !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "metadata.labels") {
+						t.Fatalf("Pod with wrong %s: expected label rejection, got %v", label, err)
+					}
+				}
 				h.create(t, pod)
 				binding := &corev1.Binding{
 					ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID},
@@ -138,12 +145,26 @@ func TestContainerSandboxCommonAPIServer(t *testing.T) {
 				}
 				agent = h.current(t)
 				before = agent.DeepCopy()
+				// Changing Secret metadata advances the resource version in the Pod template.
+				// Keep the other HOME mode as the unchanged-template control.
+				changeTemplate := mode == corev1.ReadWriteOncePod
+				if changeTemplate {
+					source := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: sandboxRuntimeSecretName(agent)}}
+					patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.com/test":"changed"}}}`))
+					if err := h.admin.Patch(h.ctx, source, patch); err != nil {
+						t.Fatal(err)
+					}
+				}
 				agent.Spec.Suspended = false
 				if err := h.member.Patch(h.ctx, agent, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 					t.Fatal("served resume:", err)
 				}
-				for range 3 {
-					h.reconcileOK(t)
+				if changeTemplate {
+					observeStoppedTemplate(t, h, "resume-revision")
+				} else {
+					for range 3 {
+						h.reconcileOK(t)
+					}
 				}
 				current := reconciledExpectationForTest(t, h.nativeSandboxFixture)
 				key := h.gateway.keys[token]
@@ -164,6 +185,9 @@ func TestContainerSandboxCommonAPIServer(t *testing.T) {
 					t.Fatal("served HOME claim permitted an access-mode conversion:", err)
 				}
 				pod = reconciledPodForTest(t, &observed, current.Workloads[0])
+				if err := h.admin.Create(h.ctx, pod.DeepCopy(), client.DryRunAll); err != nil {
+					t.Fatal("current Pod denied on resume:", err)
+				}
 				updateContainerPlatformForTest(t, h.r, h.admin, func(document *SandboxPlatformConfiguration) {
 					pin := document.RuntimeClasses["example-container"]
 					pin.Handler = "unverified-handler"
@@ -178,6 +202,39 @@ func TestContainerSandboxCommonAPIServer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func observeStoppedTemplate(t *testing.T, h *nativeStartAPIHarness, revision string) {
+	t.Helper()
+	stopped := h.workload(t)
+	staged := stopped
+	for range 4 {
+		h.reconcileOK(t)
+		staged = h.workload(t)
+		if ptr.Deref(staged.Spec.Replicas, -1) != 0 {
+			t.Fatal("scaled up before the StatefulSet controller observed the new template")
+		}
+	}
+	if staged.Status.ObservedGeneration >= staged.Generation || staged.Status.UpdateRevision != stopped.Status.UpdateRevision ||
+		w.SamePodTemplate(staged.Spec.Template, stopped.Spec.Template) ||
+		staged.Spec.Template.Spec.Containers[0].Image != stopped.Spec.Template.Spec.Containers[0].Image {
+		t.Fatal("expected a changed template with the retained image and the previous revision still in status")
+	}
+	if agent := h.current(t); agent.Status.Phase == api.PhaseReady || isConditionTrue(agent.Status.Conditions, api.ConditionReady) {
+		t.Fatal("unobserved template reported Ready")
+	}
+	// Envtest has no StatefulSet controller. Publish its observation before scale-up.
+	staged.Status.ObservedGeneration = staged.Generation
+	staged.Status.UpdateRevision = revision
+	if err := h.admin.Status().Update(h.ctx, staged); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcileOK(t)
+	started := h.workload(t)
+	if ptr.Deref(started.Spec.Replicas, -1) != 1 || started.Status.UpdateRevision != revision ||
+		!w.SamePodTemplate(started.Spec.Template, staged.Spec.Template) {
+		t.Fatal("scale-up did not preserve the observed StatefulSet template and revision")
 	}
 }
 

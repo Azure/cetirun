@@ -45,15 +45,17 @@ func reconciledPodForTest(t *testing.T, f *nativeSandboxFixture, workload w.Rend
 		if err := f.kube.Get(ctx, client.ObjectKey{Namespace: namespace, Name: workload.Identity.Name}, stateful); err != nil {
 			t.Fatal(err)
 		}
-		stateful.Status.UpdateRevision = revision
-		if err := f.kube.Status().Update(ctx, stateful); err != nil {
-			t.Fatal(err)
+		if stateful.Status.UpdateRevision == "" {
+			stateful.Status.UpdateRevision = revision
+			if err := f.kube.Status().Update(ctx, stateful); err != nil {
+				t.Fatal(err)
+			}
 		}
 		pod.Name = stateful.Name + "-0"
 		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(stateful, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
 		pod.Labels["statefulset.kubernetes.io/pod-name"] = pod.Name
 		pod.Labels["apps.kubernetes.io/pod-index"] = "0"
-		pod.Labels["controller-revision-hash"] = revision
+		pod.Labels[appsv1.StatefulSetRevisionLabel] = stateful.Status.UpdateRevision
 		pod.Spec.Hostname, pod.Spec.Subdomain = pod.Name, stateful.Name
 	} else {
 		deployment := &appsv1.Deployment{}

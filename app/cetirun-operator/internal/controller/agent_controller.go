@@ -1184,6 +1184,18 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 		if reconciledSandbox {
 			instance.Status.Phase = cetirunv1alpha1.PhaseProvisioning
+			if !instance.Spec.Suspended && !instance.MigrationPending() {
+				wait, err := r.stageStoppedSandboxTemplate(ctx, instance, prepared)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if wait {
+					setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionPodReady,
+						metav1.ConditionFalse, "PodNotReady", "Waiting for the StatefulSet controller to observe the new Pod template")
+					setWorkloadReadiness(instance, false)
+					return ctrl.Result{RequeueAfter: 5 * time.Second}, r.updateStatus(ctx, instance)
+				}
+			}
 		}
 		// An upgrade checks again, once it decided from the history of its
 		// release, and once it holds the claim of a settlement of failed
