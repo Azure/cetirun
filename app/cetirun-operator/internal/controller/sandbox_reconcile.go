@@ -333,6 +333,17 @@ func (r *AgentReconciler) prepareReconciledSandbox(ctx context.Context, agent *a
 	if err != nil {
 		return nil, err
 	}
+	if agent.Spec.Agent.Type == api.AgentTypeHermes {
+		// Managed mTLS supplies its own DestinationRule for this Service.
+		var consumers []string
+		if !agent.Spec.Suspended && attempt.plan.IngressMTLS == nil &&
+			attempt.plan.Network.IngressMode == api.AgentPolicyIngressAuthenticated {
+			consumers = hermesWebappConsumers(platform.Topology.Ingress)
+		}
+		if err := r.reconcileHermesWebappPool(ctx, agent, consumers); err != nil {
+			return nil, fmt.Errorf("reconcile Hermes Webapp connection pool: %w", err)
+		}
+	}
 	if prepared == nil {
 		prepared, err = r.SandboxPreparation.Installer.PrepareSandbox(attempt.input.Namespace.Name, values, nil, agent.Spec.Helm.Version, bundle)
 		if err != nil {
