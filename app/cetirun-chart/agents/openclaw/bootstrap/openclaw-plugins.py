@@ -86,6 +86,10 @@ def search_key(entry):
     return search.get("apiKey")
 
 
+def has_credential(name, channel):
+    return any(channel.get(key) for key in CHANNELS[name])
+
+
 def activation_fingerprint(name, entry, channel):
     # A disable needs a baseline for the next HOME selection. Never track
     # credential values or unrelated options such as search mode or ACPX timeout.
@@ -95,7 +99,7 @@ def activation_fingerprint(name, entry, channel):
     elif name in CHANNELS and fields["enabled"] is False:
         fields["channelEnabled"] = channel.get("enabled") is True
         if fields["channelEnabled"]:
-            fields["channelConfigured"] = any(channel.get(key) for key in CHANNELS[name])
+            fields["channelConfigured"] = has_credential(name, channel)
     return fingerprint(fields)
 
 
@@ -108,6 +112,33 @@ def disabled_baselines(name):
         return tuple(activation_fingerprint(name, {"enabled": False}, channel)
                      for channel in ({}, {"enabled": True}))
     return ()
+
+
+def held_choice(credential):
+    # The chart can turn a channel off before a HOME choice takes effect. HOME
+    # then no longer shows the choice, so the record keeps it.
+    return fingerprint({"heldChoice": True, "credential": credential})
+
+
+def release_choice(name, recorded, channel):
+    # Return the baseline for the HOME comparison, and the channel as the owner
+    # left it.
+    if recorded not in (held_choice(False), held_choice(True)):
+        return recorded, channel
+    if channel.get("enabled") is False and (has_credential(name, channel) or recorded == held_choice(False)):
+        # The chart, not the owner, turned the channel off.
+        channel = {**channel, "enabled": True}
+    return disabled_baselines(name)[0], channel
+
+
+def pending_choice(name, channel):
+    # A choice with a credential ends when the owner removes the last one.
+    # Without a credential, the switch alone is the choice.
+    credential = has_credential(name, channel)
+    if channel.get("enabled") is False:
+        return held_choice(credential)
+    switched_off, without_credential = disabled_baselines(name)
+    return without_credential if credential else switched_off
 
 
 def native_selections(source, chart_entries):
@@ -149,7 +180,7 @@ def reconcile(config, source, saved, previous):
         old = saved_entries.get(name, {})
         old_channel = (saved.get("channels") or {}).get(name) or {}
         channel = (config.get("channels") or {}).get(name) or {}
-        recorded = previous["entries"].get(name)
+        recorded, old_channel = release_choice(name, previous["entries"].get(name), old_channel)
         signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, old_channel)
         ours = recorded == signature
         baselines = disabled_baselines(name)
@@ -160,12 +191,15 @@ def reconcile(config, source, saved, previous):
         elif name in CHANNELS and recorded in baselines and old.get("enabled") is False:
             if any(old_channel.get(key) != channel.get(key) for key in CHANNELS[name]):
                 ours = True
-        owner_entry = name in saved_entries and not ours
         # A chart disable can also overlay an otherwise personal entry.
         chart_disabled = old.get("enabled") is False and (ours or name in previous.get("disabled", []))
         owner_disabled = old.get("enabled") is False and not chart_disabled
         new_choice = (chart_disabled and not ours and recorded in baselines
                       and (name in SEARCH or old_channel.get("enabled") is True))
+        if chart_disabled and recorded and not new_choice:
+            # Removing a key or turning a channel off in HOME does not select the plugin.
+            ours = True
+        owner_entry = name in saved_entries and not ours
         owner_selected = (name in SEARCH and name == home_provider) or new_choice
         if owner_entry or owner_selected:
             personal.add(name)
@@ -195,7 +229,7 @@ def reconcile(config, source, saved, previous):
         current = activation_fingerprint(name, entry, channel)
         if new_choice and blocked:
             # Keep the evidence of the owner's choice across a temporary denial.
-            managed[name] = recorded
+            managed[name] = pending_choice(name, channel) if name in CHANNELS else recorded
         elif current in baselines or not (owner_entry or owner_selected):
             managed[name] = current
 
