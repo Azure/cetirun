@@ -35,11 +35,45 @@ Check `extgw1` for at least two public members. Check each internal pool separat
 Only workers can have the `cetirun-pool` label. AKS runs `kube-proxy` on its nodes.
 Unbounded-Net runs `unbounded-net-kube-proxy` on Flex nodes.
 
-Use fresh [measurements](#collect-the-measurements). Expect `healthy`.
+Use fresh [measurements](#collect-the-measurements), including each node's [host identity](#check-reserved-host-addresses). Expect `healthy`.
 
 ```bash
 python3 -B scripts/flex-cilium.py status "${target[@]}" --measurements-file "$WORK/measurements.json"
 ```
+
+### Check reserved host addresses
+
+Unbounded-Net assigns the first usable IPv4 address of each node's Pod range to `unbounded0`.
+For example, `192.0.2.128/25` reserves `192.0.2.129` for the host.
+Cilium 1.20.5 with Kubernetes IPAM includes this address in its [allocation range](https://github.com/cilium/cilium/blob/v1.20.5/pkg/ipam/service/ipallocator/allocator.go).
+Installing Unbounded-Net first does not reserve it in Cilium. A Pod that gets the same address can fail its probes.
+
+1. List each node's Pod range with `kubectl get nodes -o custom-columns='NODE:.metadata.name,PODS:.spec.podCIDR'`.
+   On each host, verify the first usable address as a `/32` with `ip -4 addr show dev unbounded0`.
+   Do this before installing Cilium on a new cluster.
+2. After Cilium starts, find its Pod on each node with `kubectl -n kube-system get pods -l k8s-app=cilium -o wide`.
+   Set `CILIUM_POD` to that Pod's name and check its local IP cache.
+
+   ```bash
+   kubectl -n kube-system exec "$CILIUM_POD" -c cilium-agent -- cilium-dbg bpf ipcache list
+   ```
+
+   Record `nodeDotOneReservedHost: true` only if both checks pass and the exact local `/32` has `identity=1` (`reserved:host`).
+   Repeat both checks even if a replacement reuses a node name.
+3. Check all Pod addresses against the reserved addresses. Include unready Pods and system workloads.
+   Exclude Pods with `hostNetwork: true` and Pods in the `Succeeded` or `Failed` phase.
+
+   ```bash
+   kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,HOST:.spec.hostNetwork,PHASE:.status.phase,IP:.status.podIP,IPS:.status.podIPs[*].ip'
+   ```
+
+`probe-environment` and `status` need permission to list Pods across all namespaces.
+They compare `status.podIP` and `status.podIPs` with the reserved addresses independently of the host measurements.
+For `pod-ip-conflicts-with-reserved-host`, look in `details.conflicts` for the node, namespace, Pod, IP and reserving node.
+The live `verify-governance` preflight also checks for address conflicts before it creates probe resources.
+
+If any check fails or evidence is missing, stop the rollout and consult the network administrator.
+Keep disruption budgets in place. Repeat the checks after the administrator resolves the conflict.
 
 ## Monitor the sites
 
@@ -95,6 +129,7 @@ Confirm actual membership in `GatewayPool.status`.
 | --- | --- |
 | `cilium-operator` stays `Pending` | Check the [bootstrap tolerations](#network-settings). |
 | An Unbounded-Net replica stays `Pending` | Keep two untainted, trusted AKS nodes outside `extgw1`. |
+| Pod probes fail or a node drain stalls | [Check reserved host addresses](#check-reserved-host-addresses) on the old and new nodes, including the system pool. |
 | Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
 | Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
 | Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
@@ -206,9 +241,11 @@ The local draft keeps `registration.Available: false` and `platform.adapter.qual
 1. Keep automatic upgrades disabled. Schedule a maintenance window.
 2. Verify `bootstrap-artifacts-k8s-v<patch>.tar.gz` in the installed [Unbounded release](https://github.com/Azure/unbounded/releases).
 3. If missing, first install a release that supports both patches with its matching `kubectl-unbounded`.
-4. Recheck WireGuard and `node.manageSameSitePodRoutes: true`.
+4. Recheck WireGuard, `node.manageSameSitePodRoutes: true` and [reserved host addresses](#check-reserved-host-addresses) on existing nodes.
 5. Upgrade AKS manually. Update each pool and host with the matching bootstrap artifacts.
-6. Repeat [Check the cluster](#check-the-cluster) after each pool.
+   Check each new node as it joins, including temporary nodes in the system pool.
+   Before a manual drain, verify both the replacement and the remaining nodes. Check again after Pods move.
+6. Refresh the measurements and repeat [Check the cluster](#check-the-cluster) after each pool.
 7. Verify failover on both sides, a new claim, existing HOME data, DNS and a model request.
 
 ## Upgrade the platform registration
@@ -331,6 +368,6 @@ from your site. Save them as `$WORK/measurements.json`.
 | `networks` | Node, Pod, Service, management and metadata ranges, including all Flex sites |
 | `firewall` | Check each path in [Network paths](#network-paths), including return traffic. Record the members, advertised ports, mesh pairs and health sessions. |
 | `measuredPathMTU` | The smallest measured path MTU between sites |
-| `flexHostReadiness` | For each Flex host, check the kernel modules and `iptables-nft` with only `NET_ADMIN`. Check tunnel programs and host addresses. |
-| `cilium` | Record `bpfCoexistence.nodes` for the AKS gateways, `unreachableNodes` and `controllersFailing`. |
+| `flexHostReadiness` | For each Flex worker and gateway, check the kernel modules and `iptables-nft` with only `NET_ADMIN`. Record tunnel checks and `nodeDotOneReservedHost`. |
+| `cilium` | Record `nodeDotOneReservedHost` under `bpfCoexistence.nodes` by name for every AKS node, including system nodes. Include tunnel checks for AKS gateways. Record `unreachableNodes` and `controllersFailing`. |
 | `versions` | Supply the installed versions that the cluster cannot report. Use `aksFlexNodeByNode` for individual hosts. |

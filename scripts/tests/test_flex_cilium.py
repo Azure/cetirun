@@ -239,6 +239,7 @@ def healthy_snapshot(*, path_mtu=1500):
             "controllersFailing": 0,
             "bpfCoexistence": {
                 "nodes": {
+                    "aks-system-0": {"nodeDotOneReservedHost": True},
                     "aks-extgw1-0": {
                         "unboundedEncapIntact": True,
                         "ciliumAttachedToTunnelDevices": False,
@@ -346,6 +347,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "taints": [{"key": "CriticalAddonsOnly", "value": "true", "effect": "NoSchedule"}],
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0",
                     "podCIDR": "10.83.0.0/24",
+                    "podAddresses": [{"namespace": "kube-system", "pod": "dns", "ip": "10.83.0.2"}],
                     "ready": True,
                     "internalIPs": ["10.81.1.4"],
                     "externalIPs": [],
@@ -361,6 +363,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/0",
                     "podCIDR": "10.83.1.0/24",
+                    "podAddresses": [],
                     "ready": True,
                     "internalIPs": ["10.81.1.5"],
                     "externalIPs": ["198.51.100.50"],
@@ -376,6 +379,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/1",
                     "podCIDR": "10.83.2.0/24",
+                    "podAddresses": [],
                     "ready": True,
                     "internalIPs": ["10.81.1.6"],
                     "externalIPs": ["198.51.100.51"],
@@ -392,6 +396,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
                     "providerID": "",
                     "podCIDR": "10.83.128.0/24",
+                    "podAddresses": [],
                     "ready": True,
                     "internalIPs": ["10.82.1.4"],
                     "externalIPs": [],
@@ -414,6 +419,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     ],
                     "providerID": "",
                     "podCIDR": "10.83.129.0/24",
+                    "podAddresses": [],
                     "ready": True,
                     "internalIPs": ["10.82.1.11"],
                     "externalIPs": [],
@@ -1986,6 +1992,7 @@ def _synthetic_live_measurements(*, path_mtu=1500, include_cilium_health=True):
     data["cilium"] = {
         "bpfCoexistence": {
             "nodes": {
+                "aks-system-0": {"nodeDotOneReservedHost": True},
                 "aks-extgw1-0": {
                     "unboundedEncapIntact": True,
                     "ciliumAttachedToTunnelDevices": False,
@@ -2089,6 +2096,7 @@ def _make_healthy_live_runner(
     unbounded_manage_same_site_routes=True,
     site_tunnel_protocol="WireGuard",
     node_pod_cidr_override=None,
+    pod_address_rows="kube-system\tdns\taks-system-0\t\tRunning\t10.83.0.2\t10.83.0.2\n",
     site_local_cidrs_override=None,
     site_non_masquerade_cidrs=None,
     flex_gw_routed_cidrs_override=None,
@@ -3109,6 +3117,10 @@ def _make_healthy_live_runner(
                 return completed(json.dumps(out))
             if "get" in cmd:
                 ignore_nf = "--ignore-not-found" in cmd
+                if "pods" in cmd and "-A" in cmd and "-l" not in cmd:
+                    if pod_address_rows is None:
+                        return completed("", returncode=1, stderr="Forbidden")
+                    return completed(pod_address_rows)
                 if "service" in cmd and "kube-dns" in cmd:
                     svc_ports = (
                         copy.deepcopy(kube_dns_ports)
@@ -3933,6 +3945,112 @@ def _make_healthy_live_runner(
     return runner, recorded_timeouts, deleted_namespaces
 
 
+class PodCIDRHostReservationTests(unittest.TestCase):
+    def test_system_node_requires_its_own_host_identity_and_pod_inventory(self):
+        for case, expected in (("identity", "blocked"), ("inventory", "blocked"), ("wrong", "failed")):
+            with self.subTest(case=case):
+                snap = healthy_snapshot()
+                bpf = snap["cilium"]["bpfCoexistence"]
+                bpf["nodeDotOneReservedHost"] = True
+                if case == "identity":
+                    del bpf["nodes"]["aks-system-0"]
+                elif case == "inventory":
+                    del snap["nodes"]["aks"][0]["podAddresses"]
+                else:
+                    del snap["measuredPathMTU"]
+                    bpf["nodes"]["aks-system-0"]["nodeDotOneReservedHost"] = False
+                probe = flex.evaluate_probe_environment(valid_target(), snap)
+                status = flex.evaluate_status(valid_target(), snap)
+                self.assertEqual(probe["status"], expected)
+                self.assertFalse(probe["supportedInV1"])
+                self.assertEqual(status["status"], "drifted")
+                if case == "wrong":
+                    self.assertTrue(any("aks-system-0:node-dot-one-not-reserved-host" in f["reason"] for f in status["findings"]))
+                else:
+                    self.assertTrue(any(
+                        f.get("details", {}).get("missingNodes") == ["aks-system-0"] for f in status["findings"]
+                    ))
+
+    def test_all_namespaces_and_node_roles_even_with_positive_host_measurements(self):
+        rows = (
+            "platform\tproxy\taks-system-0\t\tRunning\t10.83.0.1\t10.83.0.1\n"
+            "kube-system\tagent\taks-extgw1-0\tfalse\tPending\t10.83.1.1\t\n"
+            "network\trouter\tflex-gw-a-01\t\tRunning\t\t10.83.128.1\n"
+            "app\tworker\tflex-site-a-01\t\tRunning\t2001:db8::2\t2001:db8::2 10.83.129.1\n"
+        )
+        runner, _, _ = _make_healthy_live_runner(pod_address_rows=rows)
+        measurements = _synthetic_live_measurements()
+        measurements["nodes"] = healthy_snapshot()["nodes"]
+        snap = flex.collect_live_snapshot(valid_target(), runner, measurements=measurements)
+        probe = flex.evaluate_probe_environment(valid_target(), snap)
+        status = flex.evaluate_status(valid_target(), snap)
+        self.assertEqual(probe["status"], "failed")
+        self.assertFalse(probe["supportedInV1"])
+        self.assertEqual(status["status"], "drifted")
+        self.assertFalse(status["cidrDrift"]["podCidrAligned"])
+        check = next(c for c in probe["checks"] if c["reason"] == "pod-ip-conflicts-with-reserved-host")
+        finding = next(f for f in status["findings"] if f["reason"] == check["reason"])
+        self.assertEqual(check["details"], finding["details"])
+        self.assertCountEqual(
+            [(c["node"], c["namespace"], c["pod"], c["ip"]) for c in check["details"]["conflicts"]],
+            [
+                ("aks-system-0", "platform", "proxy", "10.83.0.1"),
+                ("aks-extgw1-0", "kube-system", "agent", "10.83.1.1"),
+                ("flex-gw-a-01", "network", "router", "10.83.128.1"),
+                ("flex-site-a-01", "app", "worker", "10.83.129.1"),
+            ],
+        )
+        result = flex.evaluate_verify_governance(
+            valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
+            storage_class="flex-nfs-site-a", probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False, runner=runner, poll_interval=0.0,
+        )
+        self.assertIn(check["reason"], result["delegatedReceiptFailures"])
+        self.assertEqual(runner._test_allocations, [])
+
+    def test_replacement_checked_before_ready_with_nonzero_subnet_offset(self):
+        surge = {
+            "metadata": {"name": "aks-system-1", "labels": {"kubernetes.azure.com/mode": "system"}},
+            "spec": {"podCIDRs": ["10.83.5.128/25"]},
+            "status": {"addresses": [{"type": "InternalIP", "address": "10.81.1.8"}]},
+        }
+        runner, _, _ = _make_healthy_live_runner(
+            extra_aks_nodes=[surge],
+            pod_address_rows="kube-system\tmetrics\taks-system-1\t\tRunning\t10.83.5.129\t\n",
+        )
+        snap = flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+        probe = flex.evaluate_probe_environment(valid_target(), snap)
+        status = flex.evaluate_status(valid_target(), snap)
+        for entries in (probe["checks"], status["findings"]):
+            conflict = next(c for c in entries if c["reason"] == "pod-ip-conflicts-with-reserved-host")
+            self.assertEqual(conflict["details"]["conflicts"][0]["ip"], "10.83.5.129")
+            missing = next(c for c in entries if c["reason"] == "missing-bpf-coexistence-or-reserved-host-observation")
+            self.assertEqual(missing["details"]["missingNodes"], ["aks-system-1"])
+
+    def test_host_network_terminal_and_unassigned_pods_do_not_conflict(self):
+        runner, _, _ = _make_healthy_live_runner(pod_address_rows=(
+            "system\thost\taks-system-0\ttrue\tRunning\t10.83.0.1\t\n"
+            "app\told\taks-system-0\t\tSucceeded\t10.83.0.1\t\n"
+            "app\tfailed\taks-system-0\t\tFailed\t10.83.0.1\t\n"
+            "app\tnew\t\t\tPending\t\t\n"
+            "app\tactive\tflex-site-a-01\tfalse\tRunning\t10.83.129.2\t10.83.129.2\n"
+        ))
+        snap = flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+        self.assertEqual(flex.evaluate_probe_environment(valid_target(), snap)["status"], "passed")
+        self.assertEqual(flex.evaluate_status(valid_target(), snap)["status"], "healthy")
+
+    def test_unavailable_or_malformed_pod_list_cannot_pass(self):
+        for rows in (
+            None, "", "truncated\n",
+            "app\tworker\taks-system-0\t\tRunning\tinvalid\t\n",
+            "app\tworker\tunknown-node\t\tRunning\t10.83.6.1\t\n",
+        ):
+            with self.subTest(rows=rows):
+                runner, _, _ = _make_healthy_live_runner(pod_address_rows=rows)
+                with self.assertRaises(flex.FlexCiliumError):
+                    flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+
+
 class LiveCollectionAndOrchestrationTests(unittest.TestCase):
     def test_live_probe_environment_and_status_pass_with_healthy_cluster_and_measurements(self):
         runner, _, _ = _make_healthy_live_runner()
@@ -3971,6 +4089,7 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         checks = {item["check"]: item for item in out["checks"]}
         self.assertEqual(checks["firewall-prerequisites"]["status"], "blocked")
         self.assertEqual(checks["cilium-coexistence"]["status"], "blocked")
+        self.assertIn("aks-system-0", checks["cilium-coexistence"]["details"]["missingNodes"])
         self.assertEqual(checks["host-kernel-runtime"]["status"], "blocked")
         self.assertEqual(checks["cidr-overlap"]["status"], "blocked")
 
@@ -6692,6 +6811,7 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             },
             "spec": {
                 "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-user/virtualMachines/0",
+                "podCIDR": "10.83.4.0/24",
                 "taints": [],
             },
             "status": {
@@ -11013,6 +11133,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             "taints": [{"key": "net.unbounded-cloud.io/gateway-node", "value": "true", "effect": "NoSchedule"}],
             "providerID": "",
             "podCIDR": "10.83.192.0/24",
+            "podAddresses": [],
             "ready": True,
             "internalIPs": ["10.82.2.4"],
             "externalIPs": [],
@@ -11142,8 +11263,10 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 **copy.deepcopy(base_aks_node),
                 "name": nd_name,
                 "podCIDR": f"10.83.{pod_oct3}.{pod_oct4}/25",
+                "podAddresses": [],
                 "internalIPs": [f"10.81.{oct2}.{oct3}"],
             })
+            snap_128["cilium"]["bpfCoexistence"]["nodes"][nd_name] = {"nodeDotOneReservedHost": True}
             snap_128["versions"]["unboundedRunningPods"][f"unb-{nd_name}"] = {"node": nd_name, "ready": True, "version": "0.27.0"}
             snap_128["versions"]["ciliumRunningPods"][f"cil-{nd_name}"] = {"node": nd_name, "ready": True, "version": "1.20.5"}
             snap_128["cniOwnership"]["kubeProxyReadyNodes"].append(nd_name)

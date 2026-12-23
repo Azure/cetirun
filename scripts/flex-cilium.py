@@ -2223,6 +2223,44 @@ def _has_platform_v2_configmap(cms_doc):
     return False
 
 
+def _node_pod_cidr(spec):
+    cidrs = spec.get("podCIDRs")
+    return spec.get("podCIDR") or (cidrs[0] if isinstance(cidrs, list) and cidrs else "")
+
+
+def _collect_pod_addresses(target, runner, nodes):
+    # Project only address ownership. Full Pod specs can contain sensitive values.
+    fields = (
+        "metadata.namespace", "metadata.name", "spec.nodeName", "spec.hostNetwork",
+        "status.phase", "status.podIP", "status.podIPs[*].ip",
+    )
+    projection = 'jsonpath={range .items[*]}' + r'{"\t"}'.join("{." + field + "}" for field in fields) + r'{"\n"}{end}'
+    command = runner.kubectl_command(target, ["get", "pods", "-A", "-o", projection])
+    rows = runner.run_command(command).splitlines()
+    if not rows:
+        raise FlexCiliumError("missing-pod-address-inventory")
+    by_node = {node["name"]: [] for node in nodes}
+    for row in rows:
+        values = row.split("\t")
+        if len(values) != len(fields):
+            raise FlexCiliumError("invalid-pod-address-inventory")
+        namespace, pod, node, host_network, phase, primary, addresses = values
+        if host_network == "true" or phase in ("Failed", "Succeeded"):
+            continue
+        ips = set(primary.split()) | set(addresses.split())
+        if ips and node not in by_node:
+            raise FlexCiliumError("pod-address-node-not-in-inventory")
+        for ip in sorted(ips):
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError as error:
+                raise FlexCiliumError("invalid-pod-address-inventory") from error
+            if addr.version == 4:
+                by_node[node].append({"namespace": namespace, "pod": pod, "ip": ip})
+    for node in nodes:
+        node["podAddresses"] = by_node[node["name"]]
+
+
 def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Collect a read-only cluster snapshot using explicit target flags and optional measurements.
 
@@ -2416,19 +2454,13 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             for addr in status.get("addresses", [])
             if isinstance(addr, dict) and addr.get("type") == "ExternalIP" and isinstance(addr.get("address"), str) and addr.get("address").strip()
         ]
-        pod_cidrs_raw = spec.get("podCIDRs") if isinstance(spec.get("podCIDRs"), list) else []
-        pod_cidr_val = (
-            spec.get("podCIDR", "")
-            if isinstance(spec.get("podCIDR"), str) and spec.get("podCIDR")
-            else (str(pod_cidrs_raw[0]) if pod_cidrs_raw and isinstance(pod_cidrs_raw[0], str) else "")
-        )
         record = {
             "name": meta.get("name", ""),
             "labels": labels,
             "annotations": annotations,
             "taints": taints,
             "providerID": spec.get("providerID", ""),
-            "podCIDR": pod_cidr_val,
+            "podCIDR": _node_pod_cidr(spec),
             "ready": _node_is_ready(item),
             "kernelVersion": node_info.get("kernelVersion", ""),
             "internalIPs": addresses,
@@ -2445,6 +2477,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
         else:
             aks_nodes.append(record)
 
+    _collect_pod_addresses(target, runner, all_node_records)
     flex_node_names = {node["name"] for node in flex_nodes if node.get("name")}
     flex_gw_node_names = {node["name"] for node in flex_gateway_nodes if node.get("name")}
     aks_system_nodes = {
@@ -3793,6 +3826,54 @@ def check_flex_taints(flex_nodes):
     )
 
 
+def _all_node_records(nodes):
+    return [
+        node for group in ("aks", "flex", "flexGateways")
+        if isinstance(nodes.get(group), list)
+        for node in nodes[group] if isinstance(node, dict) and node.get("name")
+    ]
+
+
+def _check_pod_cidr_hosts(nodes):
+    """Compare active Pod addresses with the IPv4 addresses Unbounded assigns to unbounded0."""
+    reserved = {}
+    missing = set()
+    for node in nodes:
+        net = parse_ipv4_cidr(node.get("podCIDR"))
+        if net is None or net.num_addresses < 2:
+            missing.add(node["name"])
+        else:
+            reserved[str(net[1])] = node["name"]
+
+    conflicts = []
+    for node in nodes:
+        name = node["name"]
+        addresses = node.get("podAddresses")
+        if not isinstance(addresses, list):
+            missing.add(name)
+            continue
+        for entry in addresses:
+            if (
+                not isinstance(entry, dict)
+                or not valid_dns_label(entry.get("namespace"))
+                or not valid_dns_subdomain(entry.get("pod"))
+                or parse_ipv4_address(entry.get("ip")) is None
+            ):
+                missing.add(name)
+                continue
+            ip = entry["ip"]
+            if ip in reserved:
+                conflicts.append({
+                    "node": name, "namespace": entry["namespace"], "pod": entry["pod"],
+                    "ip": ip, "reservedBy": reserved[ip],
+                })
+    if conflicts:
+        return _check_entry("pod-cidr-hosts", "failed", "pod-ip-conflicts-with-reserved-host", {"conflicts": conflicts})
+    if missing or not nodes:
+        return _check_entry("pod-cidr-hosts", "blocked", "incomplete-pod-address-inventory", {"missingNodes": sorted(missing)})
+    return _check_entry("pod-cidr-hosts", "passed", "no-pod-ip-conflicts-with-reserved-hosts")
+
+
 def validate_node_site_pod_cidrs(nodes, sites, *, global_pod_cidr_nets=None):
     """Validate per-node PodCIDR Site containment and pairwise per-node PodCIDR non-overlap."""
     result = {
@@ -3833,16 +3914,8 @@ def validate_node_site_pod_cidrs(nodes, sites, *, global_pod_cidr_nets=None):
                     if ln.overlaps(rn):
                         result["overlappingSiteCIDRs"].append(f"nodeCidrs:{left_s}({ln})<->{right_s}({rn})")
 
-    all_nodes = []
-    for group_key in ("aks", "flex", "flexGateways"):
-        grp = nodes.get(group_key, [])
-        if isinstance(grp, list):
-            for nd in grp:
-                if isinstance(nd, dict) and nd.get("name"):
-                    all_nodes.append(nd)
-
     observed_node_cidrs = []
-    for nd in all_nodes:
+    for nd in _all_node_records(nodes):
         n_name = nd["name"]
         labels = nd.get("labels", {}) if isinstance(nd.get("labels"), dict) else {}
         internal_ips = [
@@ -6231,17 +6304,12 @@ def check_cilium_coexistence(
             "cilium-settings-unobserved:" + ",".join(sorted(set(unknown_settings))),
             {"devices": dev_tokens, "mtu": configured_mtu},
         )
-    if path_mtu is None:
-        return _check_entry(
-            "cilium-coexistence",
-            "blocked",
-            "missing-underlay-path-mtu-measurement",
-            {"devices": dev_tokens, "mtu": configured_mtu},
-        )
 
-    # Verify per-node BPF coexistence on unbounded0 and node .1 reserved:host identity across all Flex nodes
-    # without filling missing nodes from cluster summaries, and reject any conflicting summary results.
-    expected_nodes = sorted({n for n in (live_flex_names or []) if isinstance(n, str) and n})
+    # Every node needs a local reserved:host observation. Flex workers and gateways also need tunnel checks.
+    tunnel_nodes = {n for n in (live_flex_names or []) if isinstance(n, str) and n}
+    expected_nodes = sorted(tunnel_nodes | {
+        nd["name"] for nd in (aks_nodes or []) if isinstance(nd, dict) and nd.get("name")
+    })
     coexistence_summary = cilium.get("bpfCoexistence") if isinstance(cilium.get("bpfCoexistence"), dict) else None
     bpf_failures = []
     missing_bpf_nodes = []
@@ -6338,25 +6406,26 @@ def check_cilium_coexistence(
                 if fld in h_rec and fld in s_rec and h_rec[fld] != s_rec[fld]:
                     bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-observation:{fld}")
         obs = h_rec if isinstance(h_rec, dict) else s_rec
-        if not isinstance(obs, dict):
+        if not isinstance(obs, dict) or type(obs.get("nodeDotOneReservedHost")) is not bool:
             missing_bpf_nodes.append(n_name)
+            continue
+        if coexistence_summary is not None and "nodeDotOneReservedHost" in coexistence_summary:
+            if coexistence_summary["nodeDotOneReservedHost"] != obs["nodeDotOneReservedHost"]:
+                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:nodeDotOneReservedHost")
+        if n_name not in tunnel_nodes:
             continue
         encap = obs.get("unboundedEncapIntact")
         tunnel_attached = obs.get("ciliumAttachedToTunnelDevices")
-        dot_one = obs.get("nodeDotOneReservedHost")
         vxlan_present = obs.get("ciliumVxlanPresent")
         if (
             type(encap) is not bool
             or type(tunnel_attached) is not bool
-            or type(dot_one) is not bool
             or type(vxlan_present) is not bool
         ):
             missing_bpf_nodes.append(n_name)
             continue
         if encap is not True or tunnel_attached is True:
             bpf_failures.append(f"{n_name}:bpf-displacement-on-unbounded0")
-        if dot_one is not True:
-            bpf_failures.append(f"{n_name}:node-dot-one-not-reserved-host")
         if vxlan_present is True:
             bpf_failures.append(f"{n_name}:unexpected-cilium-vxlan-interface")
         if coexistence_summary is not None:
@@ -6367,21 +6436,29 @@ def check_cilium_coexistence(
                 and coexistence_summary["ciliumAttachedToTunnelDevices"] != tunnel_attached
             ):
                 bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumAttachedToTunnelDevices")
-            if "nodeDotOneReservedHost" in coexistence_summary and coexistence_summary["nodeDotOneReservedHost"] != dot_one:
-                bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:nodeDotOneReservedHost")
             if "ciliumVxlanPresent" in coexistence_summary and coexistence_summary["ciliumVxlanPresent"] != vxlan_present:
                 bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
         if "ciliumVxlanPresent" in cilium and cilium.get("ciliumVxlanPresent") is not None and cilium["ciliumVxlanPresent"] != vxlan_present:
             bpf_failures.append(f"{n_name}:conflicting-bpf-coexistence-summary:ciliumVxlanPresent")
 
     if bpf_failures:
-        return _check_entry("cilium-coexistence", "failed", ";".join(sorted(set(bpf_failures))))
+        return _check_entry(
+            "cilium-coexistence", "failed", ";".join(sorted(set(bpf_failures))),
+            {"missingNodes": missing_bpf_nodes} if missing_bpf_nodes else None,
+        )
     if missing_bpf_nodes:
         return _check_entry(
             "cilium-coexistence",
             "blocked",
             "missing-bpf-coexistence-or-reserved-host-observation",
             {"missingNodes": missing_bpf_nodes},
+        )
+    if path_mtu is None:
+        return _check_entry(
+            "cilium-coexistence",
+            "blocked",
+            "missing-underlay-path-mtu-measurement",
+            {"devices": dev_tokens, "mtu": configured_mtu},
         )
 
     return _check_entry(
@@ -6590,6 +6667,8 @@ def evaluate_probe_environment(target, snapshot, *, flex_label_key=DEFAULT_FLEX_
         networks=snapshot.get("networks"),
     )
     checks.append(unbounded_check)
+    pod_host_check = _check_pod_cidr_hosts(_all_node_records(nodes))
+    checks.append(pod_host_check)
 
     # 6. Cilium coexistence (ipam=kubernetes, routing-mode=native, ipv4-native-routing-cidr, enable-ipv4-masquerade=false, devices, KPR=false, socketLB=false, MTU<=1420, operator tolerations/selector, unbounded0 BPF, .1 reserved:host, zero cilium_vxlan)
     host_checks = snapshot.get("flexHostReadiness")
@@ -6907,7 +6986,7 @@ def evaluate_probe_environment(target, snapshot, *, flex_label_key=DEFAULT_FLEX_
     else:
         overall = "passed"
 
-    supported_in_v1 = unbounded_check["status"] == "passed" and cilium_check["status"] == "passed"
+    supported_in_v1 = all(check["status"] == "passed" for check in (unbounded_check, pod_host_check, cilium_check))
     rec_cilium_mtu = _recommended_cilium_inner_mtu(snapshot.get("measuredPathMTU")) if supported_in_v1 else None
     return {
         "version": "v1",
@@ -11438,7 +11517,7 @@ def evaluate_verify_governance(
                                 live_expected_pod_nets.append(p_net)
             for nd in (nodes_doc.get("items", []) if isinstance(nodes_doc, dict) else []):
                 if isinstance(nd, dict) and isinstance(nd.get("spec"), dict):
-                    if (p_net := parse_ipv4_cidr(nd["spec"].get("podCIDR", ""))) is not None:
+                    if (p_net := parse_ipv4_cidr(_node_pod_cidr(nd["spec"]))) is not None:
                         live_expected_pod_nets.append(p_net)
             live_mtu_raw = str(live_cm_data.get("mtu", "")).strip()
             live_mtu_val = int(live_mtu_raw) if live_mtu_raw.isdigit() else None
@@ -11592,6 +11671,7 @@ def evaluate_verify_governance(
                         "labels": nl,
                         "taints": nt,
                         "providerID": n_spec.get("providerID", ""),
+                        "podCIDR": _node_pod_cidr(n_spec),
                         "ready": _node_is_ready(n_it),
                         "internalIPs": n_ips,
                         "externalIPs": n_ext_ips,
@@ -11609,6 +11689,11 @@ def evaluate_verify_governance(
                         live_nodes_rec["aks"].append(rec_n)
                         if nl.get("kubernetes.azure.com/mode") == "system":
                             live_aks_sys.add(nm)
+
+                _collect_pod_addresses(target, runner, live_all_node_records)
+                pod_host_check = _check_pod_cidr_hosts(live_all_node_records)
+                if pod_host_check["status"] != "passed":
+                    coexistence_gate_err = pod_host_check["reason"]
 
                 ctrl_pods_live = [
                     p for p in nfs_ctrl_pods_doc.get("items", [])
@@ -14456,6 +14541,10 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
     if not cidr_ok:
         add_finding("cidrDrift", "error", "cidr-overlap-or-missing-inventory", {"issues": cidr_issues})
 
+    pod_host_check = _check_pod_cidr_hosts(_all_node_records(nodes))
+    if pod_host_check["status"] != "passed":
+        add_finding("cidrDrift", "error", pod_host_check["reason"], pod_host_check["details"])
+
     pod_audit = validate_node_site_pod_cidrs(
         nodes,
         unbounded.get("sites", []) if isinstance(unbounded.get("sites"), list) else [],
@@ -14471,6 +14560,7 @@ def evaluate_status(target, snapshot, *, flex_label_key=DEFAULT_FLEX_ELIGIBILITY
     overlapping_site_cidrs = list(pod_audit["overlappingSiteCIDRs"])
     pod_cidr_aligned = (
         bool(pod_cidr_nets)
+        and pod_host_check["status"] == "passed"
         and len(missing_node_pod_cidrs) == 0
         and len(out_of_range_node_pod_cidrs) == 0
         and len(out_of_site_node_pod_cidrs) == 0
