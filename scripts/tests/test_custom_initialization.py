@@ -309,6 +309,22 @@ class CustomInitializationTests(unittest.TestCase):
         self.assertEqual((self.target / ".agents/skills/team-skill/SKILL.md").read_text(), "private image copy")
         self.assertEqual([p.name for p in view.iterdir()], ["current"])
 
+    def test_shared_skill_modes_survive_a_restrictive_umask(self):
+        shared, view = self.prepare_shared_skills()
+        source = shared / "team-skill"
+        (source / "SKILL.md").chmod(0o644)
+        (source / "notes").touch(mode=0o600)
+
+        result = self.run_init("umask 077")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = view / "current"
+        for skill in (source, published / "skills/team-skill"):
+            self.assertEqual((skill / "helper").stat().st_mode & 0o777, 0o755)
+            self.assertEqual((skill / "SKILL.md").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((skill / "notes").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.target / ".agents").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((published / ".ready").stat().st_mode & 0o777, 0o600)
+
     def test_shared_skill_cannot_shadow_canonical_context(self):
         shared, view = self.prepare_shared_skills()
         (shared / "cetirun-memory").mkdir()

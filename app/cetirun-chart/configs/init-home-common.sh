@@ -209,6 +209,8 @@ check_agent_context() {
 # are copied, a skill may contain no links, and each copied name is printed.
 copy_shared_skills() (
   set -e
+  # Keep published 0644/0755 modes without changing the umask for HOME or view markers.
+  umask 022
   from=$1
   dest=$2
   release=${3:-}
