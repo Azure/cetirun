@@ -312,6 +312,19 @@ func (i *KubernetesPoolInspector) InspectPool(ctx context.Context, poolName stri
 				Message: fmt.Sprintf("No Ready %s Pod in %s for pool %s.", nfsCSIControllerAppLabel, ciliumConfigNamespace, poolName),
 			}, nil
 		}
+		for idx := range nfsCtrlPods.Items {
+			pod := &nfsCtrlPods.Items[idx]
+			if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+				continue
+			}
+			if msg := validateNFSControllerDefaultOnDelete(pod); msg != "" {
+				return PoolReadiness{
+					Ready:   false,
+					Reason:  "InvalidStorageConfiguration",
+					Message: fmt.Sprintf("NFS controller Pod %s/%s for pool %s: %s", pod.Namespace, pod.Name, poolName, msg),
+				}, nil
+			}
+		}
 	}
 
 	if len(sortedDrivers) > 0 {
@@ -750,6 +763,114 @@ func clusterNodesHaveUnboundedFootprint(nodes []corev1.Node) bool {
 		}
 	}
 	return false
+}
+
+// validateNFSControllerDefaultOnDelete checks the controller's default even
+// when the StorageClass explicitly says delete: csi-driver-nfs v4.11.0 leaves
+// delete out of the volume ID and falls back to this default on deletion.
+func validateNFSControllerDefaultOnDelete(pod *corev1.Pod) string {
+	var nfs *corev1.Container
+	for idx := range pod.Spec.Containers {
+		container := &pod.Spec.Containers[idx]
+		if isNFSDriverContainer(container) {
+			if nfs != nil {
+				return "multiple possible NFS driver containers; default onDelete policy is unverified"
+			}
+			nfs = container
+		}
+	}
+	if nfs == nil {
+		return "NFS driver container not found; default onDelete policy is unverified"
+	}
+
+	var tokens []string
+	if len(nfs.Command) > 0 {
+		// A shell or other wrapper can change the flags in ways not observable
+		// from the Pod spec. Only inspect a directly invoked driver.
+		if path.Base(nfs.Command[0]) != "nfsplugin" {
+			return "NFS driver command is not a direct nfsplugin invocation; default onDelete policy is unverified"
+		}
+		tokens = append(tokens, nfs.Command[1:]...)
+	}
+	tokens = append(tokens, nfs.Args...)
+	return validateNFSDriverFlags(tokens)
+}
+
+func isNFSDriverContainer(container *corev1.Container) bool {
+	if container.Name == "nfs" || (len(container.Command) > 0 && path.Base(container.Command[0]) == "nfsplugin") {
+		return true
+	}
+	image, _, _ := strings.Cut(container.Image, "@")
+	name, _, _ := strings.Cut(path.Base(image), ":")
+	return name == "nfsplugin" || name == "csi-driver-nfs"
+}
+
+// validateNFSDriverFlags follows Go's flag boundaries for csi-driver-nfs
+// v4.11.0 and its klog flags. Unknown flags are unverified: whether they take
+// a separate value affects which later arguments are interpreted as flags.
+func validateNFSDriverFlags(tokens []string) string {
+	const flagName = "default-ondelete-policy"
+	seen := false
+	for idx := 0; idx < len(tokens); idx++ {
+		token := tokens[idx]
+		if token == "--" {
+			break
+		}
+		// A dynamic flag name or positional argument can expand into a policy
+		// flag. References in the value of a known non-policy flag are safe:
+		// Kubernetes expands each command or argument as one argv element.
+		if strings.Contains(strings.SplitN(token, "=", 2)[0], "$(") {
+			return "dynamic NFS driver argument; default onDelete policy is unverified"
+		}
+		if len(token) < 2 || token[0] != '-' {
+			break // Go stops at the first positional argument, including "-".
+		}
+		name := token[1:]
+		if name[0] == '-' {
+			name = name[1:]
+		}
+		if name == "" || name[0] == '-' || name[0] == '=' {
+			return "invalid NFS driver flag; default onDelete policy is unverified"
+		}
+		name, value, hasValue := strings.Cut(name, "=")
+		var boolFlag bool
+		switch name {
+		case "remove-archived-volume-path", "use-tar-command-in-snapshot",
+			"logtostderr", "alsologtostderr", "add_dir_header", "skip_headers", "one_output", "skip_log_headers":
+			boolFlag = true
+		case flagName, "endpoint", "nodeid", "drivername", "mount-permissions", "working-mount-dir",
+			"vol-stats-cache-expire-in-minutes", "v", "vmodule", "stderrthreshold", "log_dir", "log_file",
+			"log_file_max_size", "log_backtrace_at":
+		default:
+			return fmt.Sprintf("unrecognized NFS driver flag %q; default onDelete policy is unverified", name)
+		}
+		if boolFlag {
+			if hasValue && !strings.Contains(value, "$(") {
+				if _, err := strconv.ParseBool(value); err != nil {
+					return fmt.Sprintf("invalid boolean NFS driver flag %q; default onDelete policy is unverified", name)
+				}
+			}
+			continue
+		}
+		if !hasValue {
+			if idx+1 >= len(tokens) {
+				return fmt.Sprintf("NFS driver flag %q has no value; default onDelete policy is unverified", name)
+			}
+			idx++
+			value = tokens[idx] // A value may itself start with '-' or equal "--".
+		}
+		if name != flagName {
+			continue
+		}
+		if seen {
+			return "repeated default-ondelete-policy flags; effective policy is unverified"
+		}
+		seen = true
+		if value != "" && !strings.EqualFold(value, "delete") {
+			return fmt.Sprintf("default-ondelete-policy must be delete or empty, got %q", value)
+		}
+	}
+	return ""
 }
 
 func validateFlexNFSStorageClass(sc *storagev1.StorageClass) string {

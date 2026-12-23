@@ -6,6 +6,9 @@ package sandboxplatform_test
 import (
 	"context"
 	"encoding/json"
+	"flag"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,7 +135,10 @@ func newHealthyFlexPoolFixture() *flexPoolFixture {
 				Name:      "csi-nfs-controller-1",
 				Labels:    map[string]string{"app": "csi-nfs-controller"},
 			},
-			Spec: corev1.PodSpec{NodeName: "aks-system-1"},
+			Spec: corev1.PodSpec{
+				NodeName:   "aks-system-1",
+				Containers: []corev1.Container{{Name: "nfs", Image: "registry.k8s.io/sig-storage/nfsplugin:v4.11.0"}},
+			},
 			Status: corev1.PodStatus{
 				Phase:      corev1.PodRunning,
 				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
@@ -583,6 +589,384 @@ func TestKubernetesPoolInspectorChecksAllFlexLayers(t *testing.T) {
 			}
 			if !got.Ready || got.ReadyNodeCount != 1 {
 				t.Fatalf("got %+v, want Ready=true ReadyNodeCount=1", got)
+			}
+		})
+	}
+}
+
+func TestKubernetesPoolInspectorNFSControllerDefaultOnDelete(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name       string
+		mutate     func(*flexPoolFixture)
+		extraPod   func(*flexPoolFixture) *corev1.Pod
+		wantReason string
+	}{
+		{name: "omitted flag defaults to delete"},
+		{
+			name: "explicit empty flag defaults to delete",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy="}
+			},
+		},
+		{
+			name: "explicit delete with separated single-dash flag",
+			mutate: func(f *flexPoolFixture) {
+				delete(f.storageClass.Parameters, "onDelete")
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"-default-ondelete-policy", "DELETE"}
+			},
+		},
+		{
+			name: "delete flag in command and unrelated sidecar",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Command = []string{"/nfsplugin", "--default-ondelete-policy=delete"}
+				f.nfsCtrlPod.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Args: []string{"--default-ondelete-policy=retain"}}}, f.nfsCtrlPod.Spec.Containers...)
+			},
+		},
+		{
+			name: "driver container found by image",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Name = "nfs-driver"
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"-default-ondelete-policy=delete"}
+			},
+		},
+		{
+			name: "mirrored provisioner path does not identify a second driver",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers = append(f.nfsCtrlPod.Spec.Containers, corev1.Container{
+					Name: "csi-provisioner", Image: "mirror.example/csi-driver-nfs/csi-provisioner:release-v5.2.0",
+				})
+			},
+		},
+		{
+			name: "renamed driver recognized by image basename with registry port and digest",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Name = "renamed-driver"
+				f.nfsCtrlPod.Spec.Containers[0].Image = "mirror.example:5000/csi-driver-nfs/nfsplugin:v4.11.0@sha256:1234"
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "image tag containing nfsplugin is not a driver",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers = append(f.nfsCtrlPod.Spec.Containers, corev1.Container{
+					Name: "csi-provisioner", Image: "mirror.example/csi-provisioner:nfsplugin-v1",
+				})
+			},
+		},
+		{
+			name: "two actual driver containers are ambiguous",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers = append(f.nfsCtrlPod.Spec.Containers, corev1.Container{
+					Name: "nfs-other", Image: "mirror.example/nfsplugin:v4.11.0",
+				})
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "retain default with explicit StorageClass delete",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "archive default with omitted StorageClass onDelete",
+			mutate: func(f *flexPoolFixture) {
+				delete(f.storageClass.Parameters, "onDelete")
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy", "archive"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unknown flag value",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=$(POLICY)"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "entire argument expanded from environment",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"$(NFS_FLAG)"}
+				f.nfsCtrlPod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NFS_FLAG", Value: "--default-ondelete-policy=retain"}}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unrelated flag value expanded from environment",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--nodeid=$(NODE_ID)", "--endpoint=$(CSI_ENDPOINT)"}
+			},
+		},
+		{
+			name: "separate endpoint value expanded from environment",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--endpoint", "$(CSI_ENDPOINT)"}
+			},
+		},
+		{
+			name: "separator consumed as nodeid value does not stop parsing",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--nodeid", "--", "--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "separate flag value across command and args",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Command = []string{"/nfsplugin", "--nodeid"}
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--", "--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "bare boolean does not consume following policy",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--logtostderr", "--default-ondelete-policy=archive"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "boolean value with equals does not consume following policy",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--logtostderr=false", "--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "policy-looking value consumed by nodeid is not a flag",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--nodeid", "--default-ondelete-policy=retain"}
+			},
+		},
+		{
+			name: "bare boolean followed by separator stops flag parsing",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--logtostderr", "--", "--default-ondelete-policy=retain"}
+			},
+		},
+		{
+			name: "invalid boolean is unverified",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--logtostderr=invalid"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "boolean value expanded from environment",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--logtostderr=$(LOG_TO_STDERR)", "--default-ondelete-policy=delete"}
+			},
+		},
+		{
+			name: "real separator stops flag parsing",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--", "--default-ondelete-policy=retain", "$(UNUSED)"}
+			},
+		},
+		{
+			name: "positional argument stops flag parsing",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"positional", "--default-ondelete-policy=retain"}
+			},
+		},
+		{
+			name: "unknown flag has unverified boundaries",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--future-driver-option", "--", "--default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "whitespace is not stripped by driver",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy= delete "}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "missing flag value",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "missing nfs container",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers = []corev1.Container{{Name: "csi-provisioner"}}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "shell wrapper cannot be inspected",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Command = []string{"/bin/sh", "-c", "/nfsplugin --default-ondelete-policy=retain"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "conflicting repeated flags are unverifiable",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain", "--default-ondelete-policy=delete"}
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unsafe non-ready replica",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+				return pod
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unsafe pending replica is checked",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+				return pod
+			},
+			wantReason: "InvalidStorageConfiguration",
+		},
+		{
+			name: "unsafe failed replica without deletion timestamp is ignored",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.Reason = "Evicted"
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=retain"}
+				return pod
+			},
+		},
+		{
+			name: "unsafe succeeded replica without deletion timestamp is ignored",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=archive"}
+				return pod
+			},
+		},
+		{
+			name: "failed replica does not count as a ready controller",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Status.Phase = corev1.PodFailed
+			},
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
+			name: "succeeded replica does not count as a ready controller",
+			mutate: func(f *flexPoolFixture) {
+				f.nfsCtrlPod.Status.Phase = corev1.PodSucceeded
+			},
+			wantReason: "StorageDriverUnavailable",
+		},
+		{
+			name: "safe non-ready replica",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=delete"}
+				return pod
+			},
+		},
+		{
+			name: "unsafe terminating replica ignored",
+			extraPod: func(f *flexPoolFixture) *corev1.Pod {
+				pod := f.nfsCtrlPod.DeepCopy()
+				pod.Name = "csi-nfs-controller-2"
+				now := metav1.Now()
+				pod.DeletionTimestamp = &now
+				pod.Finalizers = []string{"example.com/test"}
+				pod.Spec.Containers[0].Args = []string{"--default-ondelete-policy=archive"}
+				return pod
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHealthyFlexPoolFixture()
+			if tc.mutate != nil {
+				tc.mutate(fx)
+			}
+			kube := fx.client(t)
+			if tc.extraPod != nil {
+				pod := tc.extraPod(fx)
+				pod.ResourceVersion = ""
+				terminating := pod.DeletionTimestamp != nil
+				pod.DeletionTimestamp = nil
+				if err := kube.Create(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+				if terminating {
+					if err := kube.Delete(ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := (&sandboxplatform.KubernetesPoolInspector{APIReader: kube}).InspectPool(ctx, "flex-pool-a", fx.poolConfig, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantReason == "" {
+				if !got.Ready || got.Reason != "PoolReady" {
+					t.Fatalf("got %+v, want PoolReady", got)
+				}
+			} else if got.Ready || got.Reason != tc.wantReason {
+				t.Fatalf("got %+v, want Ready=false Reason=%q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestNFSControllerFlagBoundariesMatchGoFlag(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "string value is separator", args: []string{"--nodeid", "--", "--default-ondelete-policy=retain"}},
+		{name: "string value resembles policy", args: []string{"--nodeid", "--default-ondelete-policy=retain"}},
+		{name: "bare boolean", args: []string{"--logtostderr", "--default-ondelete-policy=retain"}},
+		{name: "boolean value with equals", args: []string{"--logtostderr=false", "--default-ondelete-policy=archive"}},
+		{name: "boolean with positional argument", args: []string{"--logtostderr", "false", "--default-ondelete-policy=retain"}},
+		{name: "actual separator", args: []string{"--", "--default-ondelete-policy=retain"}},
+		{name: "verbosity has separate value", args: []string{"-v", "5", "--default-ondelete-policy=delete"}},
+		{name: "missing string value", args: []string{"--nodeid"}},
+		{name: "invalid boolean", args: []string{"--logtostderr=invalid"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := flag.NewFlagSet("nfsplugin", flag.ContinueOnError)
+			flags.SetOutput(io.Discard)
+			flags.String("nodeid", "", "")
+			flags.Bool("logtostderr", true, "")
+			flags.Int("v", 0, "")
+			policy := flags.String("default-ondelete-policy", "", "")
+			err := flags.Parse(tc.args)
+			wantReady := err == nil && (*policy == "" || strings.EqualFold(*policy, "delete"))
+
+			fx := newHealthyFlexPoolFixture()
+			fx.nfsCtrlPod.Spec.Containers[0].Args = tc.args
+			got, err := (&sandboxplatform.KubernetesPoolInspector{APIReader: fx.client(t)}).InspectPool(context.Background(), "flex-pool-a", fx.poolConfig, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Ready != wantReady {
+				t.Fatalf("got %+v, want Ready=%v from Go flag parsing (policy=%q)", got, wantReady, *policy)
 			}
 		})
 	}
