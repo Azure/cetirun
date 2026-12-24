@@ -45,6 +45,8 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
     if not any(item[:2] == ["buildx", "build"] and "--push" in item and reference in item for item in previous):
         print("manifest unknown", file=sys.stderr)
         sys.exit(1)
+if args[:2] == ["buildx", "build"] and os.environ.get("ARTIFACT_EXPECT_BUILDER"):
+    assert os.environ.get("BUILDX_BUILDER") == os.environ["ARTIFACT_EXPECT_BUILDER"]
 if args[:2] == ["buildx", "build"] and os.environ.get("ARTIFACT_FAIL_BUILD") in args:
     sys.exit(7)
 if args[:2] == ["buildx", "build"] and os.environ.get("ARTIFACT_SOURCE_VERSION"):
@@ -221,7 +223,7 @@ class ReleaseInventoryTests(unittest.TestCase):
                 start = len(self.commands())
                 result = subprocess.run(["bash", "-c", "umask 077; exec make build-images"], env=self.env, cwd=ROOT, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                builds = [c for c in self.commands()[start:] if c[:2] == ["buildx", "build"]]
+                builds = [c for c in self.commands()[start:] if c[:2] == ["buildx", "build"] and "--target" not in c]
                 self.assertEqual({next(c[i + 1] for i, word in enumerate(c) if word in ("-t", "--tag")) for c in builds},
                                  {self.image(name) for name in IMAGES})
         self.assertEqual(before, {name: ((ROOT / name).read_bytes(), (ROOT / name).stat().st_mode) for name in before})
@@ -266,7 +268,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.run_release("publish")
         for name in CHARTS:
             self.assert_package(store / f"{name}-{self.env['VERSION']}.tgz", self.env["REGISTRY"], self.env["VERSION"])
-        builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+        builds = [c for c in self.commands() if c[:2] == ["buildx", "build"] and "--target" not in c]
         self.assertEqual(len(builds), len(IMAGES))
         self.assertTrue(all("--push" in c for c in builds))
 
@@ -323,7 +325,7 @@ class ReleaseInventoryTests(unittest.TestCase):
                     start = len(self.commands())
                     result = subprocess.run(["bash", entry["script"]], env=env, cwd=ROOT, capture_output=True, text=True, timeout=30)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    builds = [c for c in self.commands()[start:] if c[:2] == ["buildx", "build"]]
+                    builds = [c for c in self.commands()[start:] if c[:2] == ["buildx", "build"] and "--target" not in c]
                     self.assertEqual(len(builds), 1)
                     self.assertIn(f"{registry or 'mcr.microsoft.com/aks/ai-runtime/cetirun'}/{entry['name']}:{version or self.env['VERSION']}", builds[0])
                     self.assertNotIn("--push", builds[0])
@@ -519,7 +521,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.env.pop("ACCEPT_VSCODE_SERVER_LICENSE_TERMS")
         result = subprocess.run(["make", "build-images"], env=self.env, cwd=ROOT, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"] and "--target" not in command]
         self.assertEqual(len(builds), len(IMAGES))
         tags = {command[command.index("-t") + 1] if "-t" in command else command[command.index("--tag") + 1] for command in builds}
         self.assertEqual(tags, {self.image(name) for name in IMAGES})
@@ -531,6 +533,135 @@ class ReleaseInventoryTests(unittest.TestCase):
         vscode = next(command for command in builds if self.image("cetirun-vscode") in command)
         self.assertIn("ACCEPT_VSCODE_SERVER_LICENSE_TERMS=true", vscode)
         self.assert_coding_builds(builds)
+
+    def test_worker_preflight_precedes_images_and_uses_runtime_build_inputs(self):
+        self.env.update(BUILDX_BUILDER="example-builder", ARTIFACT_EXPECT_BUILDER="example-builder",
+                        BUILD_NETWORK="host", NPM_REGISTRY="https://npm.example.com/",
+                        OPENCLAW_NPM_REGISTRY="https://openclaw-npm.example.com/")
+        self.run_release("build-images")
+        builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+        self.assertEqual(sum("--target" in c for c in builds), 1)
+        probe = builds[0]
+        self.assertEqual(probe[probe.index("--target") + 1], "build-preflight")
+        self.assertEqual(probe[probe.index("--no-cache-filter") + 1], "build-preflight-npm,build-preflight")
+        self.assertEqual(probe[probe.index("--output") + 1], "type=cacheonly")
+        self.assertIn(self.image("cetirun-base"), builds[1])
+        for command in builds[:2]:
+            self.assertEqual(command[command.index("--platform") + 1], "linux/amd64")
+            self.assertEqual(command[command.index("--network") + 1], "host")
+            self.assertIn("NPM_REGISTRY=https://npm.example.com/", command)
+        self.assertIn("OPENCLAW_NPM_REGISTRY=https://openclaw-npm.example.com/", probe)
+        self.assertEqual(probe[-1], builds[1][-1])
+        for flag in ("--push", "--load", "-t", "--tag", "--sbom=true", "--provenance=true"):
+            self.assertNotIn(flag, probe)
+
+    def test_runtime_build_network_arguments_with_optional_network(self):
+        # This also runs with macOS system Bash 3.2 in CI. Empty arrays under
+        # nounset must neither abort the helper nor add an empty Docker argument.
+        self.env.update(ARTIFACT_BUILDX_DRIVER="docker-container", PUSH="false")
+        for network in (None, "default", "host", "none"):
+            if network is None:
+                self.env.pop("BUILD_NETWORK", None)
+            else:
+                self.env["BUILD_NETWORK"] = network
+            for mode in ("preflight", "direct", "unified"):
+                with self.subTest(network=network, mode=mode):
+                    self.log.unlink(missing_ok=True)
+                    if mode == "unified":
+                        self.run_release("build-images")
+                    else:
+                        command = ["bash", "scripts/cetirun-docker-build.sh"]
+                        if mode == "preflight":
+                            command.append("--preflight-only")
+                        result = subprocess.run(command, env=self.env, cwd=ROOT,
+                                                capture_output=True, text=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+                    self.assertTrue(builds)
+                    self.assertIn("--target", builds[0])
+                    self.assertEqual(sum("--target" in c for c in builds), 1)
+                    if mode == "preflight":
+                        self.assertEqual(len(builds), 1)
+                    else:
+                        self.assertIn(self.image("cetirun-base"), builds[1])
+                    for command in builds:
+                        self.assertNotIn("", command)
+                        if command[-1].endswith("/app/cetirun-chart"):
+                            if network is None:
+                                self.assertNotIn("--network", command)
+                            else:
+                                self.assertEqual(command[command.index("--network") + 1], network)
+
+    def test_worker_preflight_failure_stops_build_and_publish_even_when_forced(self):
+        self.fake_registry()
+        self.env.update(ARTIFACT_FAIL_BUILD="build-preflight", CETIRUN_INTERNAL_PREFLIGHT_PASSED="true")
+        for command in ("build-images", "publish-images", "publish"):
+            with self.subTest(command=command):
+                self.log.unlink(missing_ok=True)
+                result = self.run_release(command, "--force", success=False)
+                self.assertIn("Buildx preflight failed", result.stderr)
+                calls = self.commands()
+                builds = [c for c in calls if c[:2] == ["buildx", "build"]]
+                self.assertEqual(len(builds), 1)
+                self.assertIn("build-preflight", builds[0])
+                self.assertFalse(any("--push" in c or c[:2] == ["helm", "push"] for c in calls))
+
+    def test_direct_runtime_build_stops_on_worker_preflight_failure(self):
+        self.env.update(ARTIFACT_FAIL_BUILD="build-preflight", PUSH="true")
+        result = subprocess.run(["bash", "scripts/cetirun-docker-build.sh"], env=self.env,
+                                cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Buildx preflight failed", result.stderr)
+        builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+        self.assertEqual(len(builds), 1)
+        self.assertNotIn("--push", builds[0])
+
+    def test_direct_runtime_preflight_checks_only_selected_requirements(self):
+        for selected, target, registry in (
+            ("BUILD_BASE", "build-preflight-npm", "https://npm.example.com/"),
+            ("BUILD_HERMES", "build-preflight-npm", "https://npm.example.com/"),
+            ("BUILD_IMAGE", "build-preflight", "https://openclaw-npm.example.com/"),
+        ):
+            with self.subTest(selected=selected):
+                self.log.unlink(missing_ok=True)
+                env = {**self.env, "BUILD_BASE": "false", "BUILD_IMAGE": "false", "BUILD_HERMES": "false",
+                       "BUILD_DESKTOP": "false", selected: "true", "PUSH": "false",
+                       "NPM_REGISTRY": "https://npm.example.com/",
+                       "OPENCLAW_NPM_REGISTRY": "https://openclaw-npm.example.com/"}
+                result = subprocess.run(["bash", "scripts/cetirun-docker-build.sh", "--preflight-only"],
+                                        env=env, cwd=ROOT, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+                self.assertEqual(len(builds), 1)
+                self.assertEqual(builds[0][builds[0].index("--target") + 1], target)
+                self.assertIn(f"NPM_REGISTRY={registry}", builds[0])
+                self.assertIn(f"OPENCLAW_NPM_REGISTRY={registry}", builds[0])
+                self.assertNotIn("--push", builds[0])
+                self.assertNotIn("--load", builds[0])
+
+    def test_image_workflows_probe_their_own_builder_before_the_base_build(self):
+        for filename, jobs in (("cetirun-release.yml", ("validate", "release")),
+                               ("docker-build-validate.yml", ("docker-build-validate",))):
+            workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+            for job in jobs:
+                with self.subTest(filename=filename, job=job):
+                    steps = workflow["jobs"][job]["steps"]
+                    builder = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/setup-buildx-action@"))
+                    probe = next(i for i, s in enumerate(steps) if s.get("run") == "bash scripts/cetirun-docker-build.sh --preflight-only")
+                    build = next(i for i, s in enumerate(steps) if s.get("with", {}).get("file") == "app/cetirun-chart/Dockerfile.base")
+                    self.assertLess(builder, probe)
+                    self.assertLess(probe, build)
+                    self.assertNotIn("continue-on-error", steps[probe])
+
+    def test_desktop_only_build_does_not_require_runtime_worker_preflight(self):
+        self.env.update(BUILD_BASE="false", BUILD_IMAGE="false", BUILD_HERMES="false",
+                        BUILD_DESKTOP="true", PUSH="false", ARTIFACT_FAIL_BUILD="build-preflight")
+        result = subprocess.run(["bash", "scripts/cetirun-docker-build.sh"], env=self.env,
+                                cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+        self.assertEqual(len(builds), 1)
+        self.assertIn(self.image("cetirun-desktop"), builds[0])
 
     def test_release_cli_defaults_to_license_acceptance(self):
         self.env.pop("ACCEPT_VSCODE_SERVER_LICENSE_TERMS")
@@ -570,7 +701,7 @@ class ReleaseInventoryTests(unittest.TestCase):
             "cetirun-operator", "cetirun-ai-gateway", "cetirun-agent-broker",
             "cetirun-portal", "cetirun-pi-agent", "cetirun-copilot", "cetirun-claude", "cetirun-codex",
         }
-        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"] and "--target" not in command]
         self.assertEqual(len(builds), len(IMAGES))
         for image in attested:
             command = next(command for command in builds if self.image(image) in command)
@@ -581,7 +712,7 @@ class ReleaseInventoryTests(unittest.TestCase):
     def test_default_sbom_generator_is_retained(self):
         self.env["ARTIFACT_BUILDX_DRIVER"] = "docker-container"
         self.run_release("publish-images")
-        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"] and "--target" not in command]
         for image in ("cetirun-base", "openclaw-gateway", "hermes-gateway", "cetirun-desktop",
                       "cetirun-operator", "cetirun-ai-gateway", "cetirun-agent-broker",
                       "cetirun-portal", "cetirun-pi-agent", "cetirun-copilot", "cetirun-claude", "cetirun-codex"):
@@ -594,7 +725,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         # built and pushed without them, as with a driver that cannot attest, instead of stopping the release.
         self.env.update(ARTIFACT_BUILDX_DRIVER="docker-container", ARTIFACT_BUILDX_INSPECT_EXIT="255")
         self.run_release("publish-images")
-        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"] and "--target" not in command]
         self.assertEqual(len(builds), len(IMAGES))
         self.assertTrue(all("--push" in command for command in builds))
         self.assertFalse(any("--provenance=true" in command for command in builds))
@@ -664,7 +795,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         plan = json.loads(self.run_release("plan", "--exclude-image", "cetirun-vscode").stdout)
         self.assertNotIn("cetirun-vscode", {entry["name"] for entry in plan["images"]})
         self.run_release("build-images", "--exclude-image", "cetirun-vscode")
-        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"]]
+        builds = [command for command in self.commands() if command[:2] == ["buildx", "build"] and "--target" not in command]
         self.assertEqual(len(builds), len(IMAGES) - 1)
         self.assertFalse(any(self.image("cetirun-vscode") in command for command in builds))
 
@@ -716,7 +847,7 @@ class ReleaseInventoryTests(unittest.TestCase):
                 self.log.unlink(missing_ok=True)
                 self.run_release("publish-images", success=False)
                 commands = self.commands()
-                builds = [command for command in commands if command[:2] == ["buildx", "build"]]
+                builds = [command for command in commands if command[:2] == ["buildx", "build"] and "--target" not in command]
                 self.assertIn(self.image(failed), builds[-1])
                 self.assertFalse(any(self.image(skipped) in command for command in builds))
                 for command in builds:
@@ -726,7 +857,7 @@ class ReleaseInventoryTests(unittest.TestCase):
     def test_successful_publish_verifies_all_images(self):
         self.run_release("publish-images")
         commands = self.commands()
-        builds = [command for command in commands if command[:2] == ["buildx", "build"]]
+        builds = [command for command in commands if command[:2] == ["buildx", "build"] and "--target" not in command]
         self.assertEqual(len(builds), len(IMAGES))
         last_build = max(index for index, command in enumerate(commands) if command[:2] == ["buildx", "build"])
         self.assertEqual(commands[last_build + 1], ["buildx", "imagetools", "inspect", self.image("cetirun-codex")])

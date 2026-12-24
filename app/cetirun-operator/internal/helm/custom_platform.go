@@ -238,7 +238,7 @@ func (p *PreparedRelease) customPlatformObjects(namespace string) map[string]pla
 	objects := p.customSkillsObjects(namespace)
 	if object(p.Values["execRestriction"])["enabled"] == true {
 		policyName := name + "-" + namespace + "-deny-exec"
-		validation := map[string]any{"expression": "false", "message": "kubectl exec is not allowed on openclaw pods"}
+		validation := map[string]any{"expression": "false", "message": "kubectl exec is not allowed on CetiRun instance pods; use the Portal Terminal when enabled"}
 		if p.terminalEnabled() {
 			bindings := object(object(p.Values["runtime"])["bindings"])
 			validation["expression"] = terminalpolicy.AdmissionExpression(namespace, name+"-0", p.chart.Name(),

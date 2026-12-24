@@ -138,6 +138,19 @@ the plugin downloads, and stops with guidance if that builder blocks the call.
 Use a Linux Docker Buildx builder that permits `openat2`; remote builders that
 block the syscall, including Azure Container Registry Tasks, are unsupported.
 
+The runtime build helper also runs a preflight target before building the base,
+OpenClaw, or Hermes images. The unified image build and publish commands run
+one combined check before any full image build or push.
+It checks `openat2`, BuildKit `RUN` mounts, and npm metadata access using the
+base image's pinned Node.js, on the selected Buildx builder (`BUILDX_BUILDER`
+or the current builder). It uses the same `linux/amd64` platform, `BUILD_NETWORK`,
+`NPM_REGISTRY`, and separate `OPENCLAW_NPM_REGISTRY` override as the runtime
+builds. Direct helper calls check only the selected runtimes' npm registries;
+`openat2` and `RUN` mounts are required only when building OpenClaw.
+Probe results are never reused from cache; the dependency layers can be
+cached. The probe does not push or load an image, and `--force` does not skip it.
+Chart-only and offline validation commands do not run this check.
+
 ## Use the artifacts with make deploy
 
 For an official release, set `release` as the

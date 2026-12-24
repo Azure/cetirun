@@ -192,10 +192,23 @@ def build_source(version, source_version):
 
 
 def build_images(args, data, push, root=ROOT):
+    runtime_script = "scripts/cetirun-docker-build.sh"
+    runtime_entries = [entry for entry in data["images"] if entry["script"] == runtime_script]
+    if runtime_entries:
+        env = image_env(args, runtime_entries[0], push)
+        for entry in runtime_entries:
+            env.update(entry.get("env", {}))
+        # Probe the combined selection before any full build or push. Never
+        # trust an inherited success marker, including when --force is used.
+        env["CETIRUN_INTERNAL_PREFLIGHT_PASSED"] = "false"
+        run(["bash", runtime_script, "--preflight-only"], env=env, root=root)
     for entry in data["images"]:
         reference = f"{args.registry}/{entry['name']}:{args.version}"
         print(f"==> {'Publish' if push else 'Build'} {reference} (source {args.git_sha})", flush=True)
-        run(["bash", entry["script"]], env=image_env(args, entry, push), root=root)
+        env = image_env(args, entry, push)
+        if entry["script"] == runtime_script:
+            env["CETIRUN_INTERNAL_PREFLIGHT_PASSED"] = "true"
+        run(["bash", entry["script"]], env=env, root=root)
         if push:
             run(["docker", "buildx", "imagetools", "inspect", reference], capture=True)
         if args.prune:

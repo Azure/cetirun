@@ -144,6 +144,12 @@ func renderSnapshot(t *testing.T, chrt *chart.Chart, values map[string]any) rend
 				if _, present := spec["matchConditions"]; present {
 					t.Fatal("current native policy must not contain an admin exception")
 				}
+				validation := object(array(spec["validations"])[0])
+				if validation["message"] != "kubectl exec is not allowed on CetiRun instance pods; use the Portal Terminal when enabled" {
+					t.Fatal("native exec denial must use runtime-neutral Portal guidance")
+				}
+				// Preserve the historical snapshot after checking the new guidance.
+				validation["message"] = "kubectl exec is not allowed on openclaw pods"
 				// Restore only this intentionally removed field in the comparison
 				// copy, keeping the original fixture hashes and all other checks.
 				spec["matchConditions"] = []any{map[string]any{"name": "exclude-adminclaw",

@@ -338,6 +338,9 @@ func TestCustomExecPolicyHasNoAdminException(t *testing.T) {
 			if _, found := spec["matchConditions"]; found {
 				t.Fatal("Chart granted an exec exception")
 			}
+			if object(array(spec["validations"])[0])["message"] != "kubectl exec is not allowed on CetiRun instance pods; use the Portal Terminal when enabled" {
+				t.Fatal("Custom exec denial must use runtime-neutral Portal guidance")
+			}
 			want := "false"
 			if enabled {
 				want = terminalpolicy.AdmissionExpression("cetirun-example", "cetirun-example-0", "cetirun", "cetirun-example-terminal", "example-uid")
