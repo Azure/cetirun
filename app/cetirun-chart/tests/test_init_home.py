@@ -288,8 +288,11 @@ def set_chart_plugins(agent, **enabled):
     source.write_text(json.dumps(chart))
 
 
-def configure_retired_acpx(agent, managed=False, record=ACPX_RECORD):
-    """Give HOME what the earlier images and charts stored for ACPX."""
+def configure_retired_acpx(agent, managed=None, record=ACPX_RECORD):
+    """Give HOME what the earlier images and charts stored for ACPX.
+
+    `managed` is the version of the plugin record, if there is one.
+    """
     set_chart_plugins(agent, github=True)
     assert run(agent).returncode == 0
     config = read_config(agent)
@@ -306,17 +309,18 @@ def configure_retired_acpx(agent, managed=False, record=ACPX_RECORD):
     agent["config_file"].write_text(json.dumps(config))
     write_openclaw_plugin(agent, "local-plugins/home-plugin", "home-plugin")
     if managed:
+        entry = config["plugins"]["entries"]["acpx"] if managed == 1 else {"enabled": True}
         agent["config_file"].with_name(".cetirun-plugins.json").write_text(json.dumps({
-            "version": 3, "allow": ["acpx", "github"],
-            "entries": {"acpx": hashlib.sha256(b'{"enabled": true}').hexdigest()},
-            "disabled": [], "selector": None, "configSHA256": "0" * 64,
+            "version": managed, "allow": ["acpx", "github"],
+            "entries": {"acpx": hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()},
+            "configSHA256": "0" * 64, **({"disabled": [], "selector": None} if managed == 3 else {}),
         }))
     write_openclaw_install_records(agent, {"slack": {"source": "npm"}, **({"acpx": record} if record else {})})
     return config
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [None, 1, 3])
 def test_retired_acpx_does_not_survive_initialization(agent, managed):
     configure_retired_acpx(agent, managed)
     for _ in range(2):
@@ -345,7 +349,7 @@ def test_retired_acpx_does_not_survive_initialization(agent, managed):
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("failed", ["openclaw.json", ".cetirun-plugins.json"])
 def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
-    configure_retired_acpx(agent, managed=True)
+    configure_retired_acpx(agent, managed=3)
     stub = fail_to_replace(agent, failed)
     assert run(agent).returncode != 0
     assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
@@ -358,7 +362,7 @@ def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [None, 1, 3])
 @pytest.mark.parametrize("package,record", [
     ("npm/projects/acpx/node_modules/@openclaw/acpx", ACPX_RECORD),
     (None, {"source": "path", "installPath": "/home/vibe/acpx"}),
@@ -379,7 +383,7 @@ def test_openclaw_keeps_an_acpx_package_in_home(agent, managed, package, record)
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [None, 1, 3])
 @pytest.mark.parametrize("package,load_path,workspace", [
     ("extensions/acpx", None, None),
     ("extensions/.acpx", None, None),
@@ -438,6 +442,21 @@ def test_openclaw_withdraws_acpx_that_only_the_chart_enabled(agent, record, inte
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("managed", [1, 3])
+def test_openclaw_withdraws_acpx_that_the_earlier_and_the_current_chart_enabled(agent, managed):
+    saved = configure_retired_acpx(agent, managed)["plugins"]["entries"]["acpx"]
+    write_openclaw_plugin(agent, "local-plugins/acpx", "acpx")
+    for named in ({"acpx": True}, {}):
+        set_chart_plugins(agent, github=True, **named)
+        for _ in range(2):
+            result = run(agent)
+            assert result.returncode == 0, result.stderr
+            plugins = read_config(agent)["plugins"]
+            assert ("acpx" in plugins["allow"]) is bool(named)
+            assert plugins["entries"]["acpx"] == {**saved, "enabled": bool(named)}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_openclaw_chart_does_not_change_the_acpx_choice_of_the_owner(agent, enabled):
     set_chart_plugins(agent, github=True)
@@ -454,7 +473,7 @@ def test_openclaw_chart_does_not_change_the_acpx_choice_of_the_owner(agent, enab
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [None, 1, 3])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_openclaw_chart_names_the_retired_acpx(agent, managed, enabled):
     configure_retired_acpx(agent, managed)
@@ -476,7 +495,7 @@ def test_openclaw_chart_names_the_retired_acpx(agent, managed, enabled):
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [None, 1, 3])
 @pytest.mark.parametrize("named", [False, True], ids=["chart-names-it-later", "chart-names-it"])
 def test_openclaw_keeps_an_opt_out_from_the_retired_acpx(agent, managed, named):
     saved = configure_retired_acpx(agent, managed)

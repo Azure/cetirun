@@ -95,8 +95,7 @@ def activation_fingerprint(name, entry, channel):
     # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
     if name == "acpx":
-        # Earlier charts enabled ACPX by default. This field makes sure that their
-        # records do not match, so that these settings belong to the owner.
+        # Tell this record from those of earlier charts, which enabled ACPX by default.
         fields["default"] = False
     if name in SEARCH:
         fields["searchConfigured"] = bool(search_key(entry))
@@ -187,6 +186,10 @@ def reconcile(config, source, saved, previous):
         recorded, old_channel = release_choice(name, previous["entries"].get(name), old_channel)
         signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, old_channel)
         ours = recorded == signature
+        if name == "acpx" and old.get("enabled") and recorded in (fingerprint(old), fingerprint({"enabled": True})):
+            # An earlier chart enabled ACPX. If the current chart does not select it,
+            # this was only the earlier default, and the settings belong to the owner.
+            ours = name in requested
         baselines = disabled_baselines(name)
         if not ours and name in SEARCH and search_key(old) != search_key(entries.get(name, {})):
             # An added HOME key that the chart replaced cannot transfer ownership.
