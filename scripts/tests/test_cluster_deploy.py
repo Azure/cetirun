@@ -998,6 +998,24 @@ class ManagedPrometheusStandInTests(unittest.TestCase):
 
 
 class CollectionHealthTests(unittest.TestCase):
+    def test_log_arrival_and_event_age_are_independent(self):
+        health, = kusto_commands("cetirun-health.kql")
+        health = " ".join(health.split())
+        logs = health.split("let logs = ", 1)[1].split(";", 1)[0]
+        # A late arrival can contain an older event.
+        self.assertIn("where ingestion_time() > now_ - 1d", logs)
+        self.assertIn("Last = max(ingestion_time())", logs)
+        self.assertIn("LastEvent = max(Timestamp)", logs)
+        self.assertIn("EventAge = now_ - LastEvent", logs)
+        self.assertIn("isnull(EventAge)", logs)
+        self.assertIn("EventAge > window", logs)
+        detail = logs.rsplit("Detail = ", 1)[1]
+        self.assertRegex(detail, r"now_ - Last\b")
+        self.assertIn("EventDetail", detail)
+        freshness = health.split("let freshness = ", 1)[1].split(";", 1)[0]
+        self.assertNotRegex(freshness, r"(?i)\bmissing\s*:")  # Reserved in KQL.
+        self.assertRegex(freshness, r"Status = iff\(isnull\(Last\) or now_ - Last > window,")
+
     def test_a_metric_table_that_does_not_exist_reads_as_empty(self):
         # ADX-Mon creates the table of a metric with its first value. A counter with labels, such as the refused
         # records, has no table until it first counts, and some metrics exist only in some versions: v0.3.0 has no

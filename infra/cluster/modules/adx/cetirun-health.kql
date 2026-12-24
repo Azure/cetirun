@@ -13,7 +13,6 @@
 // empty, and a counter without rows has not counted.
 .create-or-alter function with (folder = "CetiRun", docstring = "Health of the log and metrics collection: one row per cluster and check, with Status OK, Warning or Failed.", skipvalidation = "true") CollectionHealth(window: timespan = 15m) {
     let now_ = now();
-    let staleAfter = window;
     let none = datatable(Timestamp: datetime, SeriesId: long, Labels: dynamic, Value: real, Cluster: string, Pod: string) [];
     let droppedRows = union isfuzzy=true none, AdxmonCollectorLogsDropped;
     // Data refused because a write-ahead log was full, or because a table
@@ -23,13 +22,18 @@
     let uploadFailureRows = union isfuzzy=true none, AdxmonIngestorUploadFailuresTotal;
     let collectorAge = union isfuzzy=true none, AdxmonCollectorWalSegmentsMaxAgeSeconds;
     let ingestorAge = union isfuzzy=true none, AdxmonIngestorWalSegmentsMaxAgeSeconds;
-    // The newest row of each cluster in the log databases and in the metrics.
-    let logs = union isfuzzy=true
-        (database("__LOGS_DATABASE__").Platform | where ingestion_time() > now_ - 1d | summarize Last = max(ingestion_time()) by Cluster),
-        (database("__LOGS_DATABASE__").Gateway | where ingestion_time() > now_ - 1d | summarize Last = max(ingestion_time()) by Cluster)
-        | summarize Last = max(Last) by Cluster;
+    // The last arrival can be a replay of an older event.
+    let logs = union isfuzzy=true none, database("__LOGS_DATABASE__").Platform, database("__LOGS_DATABASE__").Gateway
+        | where ingestion_time() > now_ - 1d
+        | summarize Last = max(ingestion_time()), LastEvent = max(Timestamp) by Cluster
+        | extend EventAge = now_ - LastEvent
+        | extend EventDetail = case(isnull(EventAge), "event time unknown",
+            EventAge < 0s, "newest event time is in the future",
+            strcat("newest event ", format_timespan(EventAge, 'd.hh:mm:ss'), " ago", iff(EventAge > window, " (stale)", "")))
+        | project Cluster, Last, Detail = strcat("last ingestion ", format_timespan(now_ - Last, 'd.hh:mm:ss'), " ago, ", EventDetail);
     let metrics = union isfuzzy=true none, AdxmonCollectorHealthCheck
-        | where Timestamp > now_ - 1d | summarize Last = max(Timestamp) by Cluster;
+        | where Timestamp > now_ - 1d | summarize Last = max(Timestamp) by Cluster
+        | extend Detail = strcat("newest row ", format_timespan(now_ - Last, 'd.hh:mm:ss'), " ago");
     let clusters = union logs, metrics | distinct Cluster;
     // Counters: the increase of each series in the window, summed per cluster.
     // A series that starts in the window counted from zero, and a value below
@@ -45,12 +49,12 @@
     let counted = (data: (Cluster: string, Value: real)) {
         clusters | join kind=leftouter data on Cluster | project Cluster, Value = coalesce(Value, 0.0)
     };
-    let freshness = (data: (Cluster: string, Last: datetime), source: string, status: string) {
+    let freshness = (data: (Cluster: string, Last: datetime, Detail: string), source: string, noDataDetail: string) {
         clusters
         | join kind=leftouter data on Cluster
         | project Cluster, Check = source, Value = toreal(datetime_diff('second', now_, coalesce(Last, datetime(2000-01-01)))),
-            Status = iff(isnull(Last) or now_ - Last > staleAfter, status, "OK"),
-            Detail = iff(isnull(Last), "no rows in the last day", strcat("newest row ", format_timespan(now_ - Last, 'd.hh:mm:ss'), " ago"))
+            Status = iff(isnull(Last) or now_ - Last > window, "Failed", "OK"),
+            Detail = iff(isnull(Last), noDataDetail, Detail)
     };
     let dropped = increase(droppedRows);
     let refused = counted(increase(refusedRecordRows))
@@ -78,8 +82,8 @@
         | summarize Delta = max(Value) - min(Value) by Cluster, Namespace, PodName = tostring(Labels.pod), Container = tostring(Labels.container)
         | summarize Value = sum(Delta), Restarting = make_set_if(strcat(Namespace, "/", PodName, "/", Container), Delta > 3) by Cluster;
     union
-        freshness(logs, "Platform and Gateway logs arrive", "Failed"),
-        freshness(metrics, "Metrics arrive", "Failed"),
+        freshness(logs, "Platform and Gateway logs arrive", "no logs ingested in the last day, event time unknown"),
+        freshness(metrics, "Metrics arrive", "no rows in the last day"),
         (counted(dropped)
             | project Cluster, Check = "Collector dropped no log lines", Value,
                 Status = iff(Value > 0, "Failed", "OK"), Detail = strcat(tostring(Value), " lines dropped in the window")),
