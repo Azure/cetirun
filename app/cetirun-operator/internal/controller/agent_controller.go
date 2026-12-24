@@ -334,6 +334,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			return result, err
 		}
 	}
+	resumingCetiAdmin := false
 	if r.CetiAdmin != nil {
 		_, managed, bindingErr := r.CetiAdmin.BindingForAgent(ctx, instance)
 		if managed && (bindingErr != nil || instance.Spec.Suspended) {
@@ -347,6 +348,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			}
 			return result, nil
 		}
+		resumingCetiAdmin = managed && instance.Status.AIGateway != nil && instance.Status.AIGateway.Reason == aiGatewayReasonSuspended
 	}
 
 	// A recorded source must be protected before a lifetime-mode lookup can
@@ -975,7 +977,10 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		(copilot.Phase == cetirunv1alpha1.AIGatewayCopilotPhaseDegraded || copilot.Phase == cetirunv1alpha1.AIGatewayCopilotPhaseStarting) {
 		aiGatewayRequeueAfter = 15 * time.Second
 	}
-	if reconciledSandbox {
+	// The installation controller can stop CetiAdmin again while Helm waits
+	// for a hook. Retire the previous suspension receipt before that wait so
+	// a new stop records its own block and invalidates this pass's status.
+	if reconciledSandbox || resumingCetiAdmin {
 		if err := r.updateStatus(ctx, instance); err != nil {
 			return ctrl.Result{}, err
 		}
