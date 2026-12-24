@@ -149,6 +149,7 @@ type AgentReconciler struct {
 
 	istioMu          sync.Mutex
 	istioRevResolved string
+	istioRuleCache   client.Reader
 	customPlans      sync.Map
 }
 
@@ -189,6 +190,13 @@ func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := indexSandboxDependencies(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &istiov1beta1.DestinationRule{}, destinationRuleHostIndex, indexDestinationRuleHost); err != nil {
+		return fmt.Errorf("index Istio destination hosts: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &cetirunv1alpha1.Agent{}, hermesWebappHostIndex, indexHermesWebappHosts); err != nil {
+		return fmt.Errorf("index Hermes Webapp hosts: %w", err)
+	}
+	r.istioRuleCache = mgr.GetCache()
 	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&cetirunv1alpha1.Agent{}).
 		Owns(&appsv1.Deployment{}).
@@ -210,7 +218,8 @@ func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.enqueueInstancesForAgentPolicy),
 		)
 	if r.SandboxPreparation != nil && r.SandboxPreparation.NativeExecution {
-		builder = builder.WatchesMetadata(&istiov1beta1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.enqueueIngressMTLSSource))
+		builder = builder.WatchesMetadata(&istiov1beta1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.enqueueIngressMTLSSource)).
+			Watches(&istiov1beta1.DestinationRule{}, handler.EnqueueRequestsFromMapFunc(r.enqueueHermesWebappAgents))
 	}
 	if r.AIGateway.Enabled {
 		builder = builder.Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueCopilotProxy))
