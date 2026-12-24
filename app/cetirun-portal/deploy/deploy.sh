@@ -24,6 +24,7 @@
 #   ENTRA_TENANT_ID       — Required Entra tenant ID for verified owner identity
 #   PORTAL_OIDC_CLIENT_ID — Required Portal application client ID used by ingress
 #   ADMIN_OBJECT_IDS     — Comma-separated administrator object IDs in ENTRA_TENANT_ID
+#   ADMIN_GROUP_IDS      — Comma-separated administrator group object IDs in ENTRA_TENANT_ID
 #   ISTIO_LEGACY_HOST    — Optional legacy hostname to 301-redirect to ISTIO_HOST (e.g. portal.<domain>)
 #   NOTICE_BANNER        — Optional notice banner message shown in the portal UI
 #   MAX_INSTANCES_PER_USER — Max Agents per user (default: 1, 0 = unlimited)
@@ -122,6 +123,18 @@ if [ -n "${ADMIN_OBJECT_IDS:-}" ]; then
     _IDX=$((_IDX + 1))
   done
   echo "Admin object IDs configured: ${_IDX} entry/entries."
+fi
+
+if [ -n "${ADMIN_GROUP_IDS:-}" ]; then
+  IFS=',' read -ra _ADMIN_GROUP_LIST <<< "${ADMIN_GROUP_IDS}"
+  _GROUP_IDX=0
+  for _GROUP_ID in ${_ADMIN_GROUP_LIST[@]+"${_ADMIN_GROUP_LIST[@]}"}; do
+    _GROUP_ID_TRIMMED=$(echo "${_GROUP_ID}" | xargs)
+    [ -z "${_GROUP_ID_TRIMMED}" ] && continue
+    HELM_ARGS+=(--set-string "admins.groupIDs[${_GROUP_IDX}]=${_GROUP_ID_TRIMMED}")
+    _GROUP_IDX=$((_GROUP_IDX + 1))
+  done
+  echo "Admin group IDs configured: ${_GROUP_IDX} entry/entries."
 fi
 
 helm upgrade --install "$RELEASE_NAME" "${HELM_ARGS[@]}" \

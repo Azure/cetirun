@@ -31,8 +31,9 @@ type Claims struct {
 	// is never accepted as proof of identity.
 	LoginHint string
 
-	// IsAdmin is derived from the verified object ID in the configured tenant.
-	// Only deployments without a token verifier use the legacy alias allowlist.
+	// IsAdmin is derived from the verified object ID or group IDs in the
+	// configured tenant. Only deployments without a token verifier use the
+	// legacy alias allowlist.
 	IsAdmin bool
 
 	// TenantID and ObjectID are taken only from a cryptographically verified

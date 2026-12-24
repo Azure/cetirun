@@ -300,7 +300,8 @@ role allows.
 
 - **Agent owner:** the user who creates an Agent.
 - **Portal administrator:** a user whose verified object ID is in the Portal
-  value `admins.objectIDs`, in the configured Entra tenant. Manages Agents,
+  value `admins.objectIDs`, or whose verified token contains a group listed in
+  `admins.groupIDs`, in the configured Entra tenant. Manages Agents,
   Teams, Agent Policies, and Sandboxes in the Portal.
 - **Admission administrator:** a user or group that can write policy-bound
   configuration directly through the Kubernetes API.

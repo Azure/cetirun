@@ -113,16 +113,35 @@ class PortalOwnershipChartTests(unittest.TestCase):
 
     def test_admin_object_ids_are_separate_from_legacy_aliases(self):
         owner = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-        result = self.render(admins={"objectIDs": [owner], "aliases": ["alice"]})
+        group = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        result = self.render(admins={"objectIDs": [owner], "groupIDs": [group], "aliases": ["alice"]})
         self.assertEqual(result.returncode, 0, result.stderr)
         objects = [x for x in yaml.safe_load_all(result.stdout) if x]
         admins = next(x for x in objects if x["kind"] == "ConfigMap" and x["metadata"]["name"].endswith("-admins"))
         self.assertEqual(admins["data"]["objectIDs"].splitlines(), [owner])
+        self.assertEqual(admins["data"]["groupIDs"].splitlines(), [group])
         self.assertEqual(admins["data"]["aliases"].splitlines(), ["alice"])
         deployment = next(x for x in objects if x["kind"] == "Deployment")
         env = {item["name"]: item.get("value") for item in
                deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["ADMIN_OBJECT_IDS_FILE"], "/etc/cetirun-portal/admins/objectIDs")
+        self.assertEqual(env["ADMIN_GROUP_IDS_FILE"], "/etc/cetirun-portal/admins/groupIDs")
+
+    def test_admin_group_list_defaults_to_empty(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        admins = next(x for x in yaml.safe_load_all(result.stdout)
+                      if x and x["kind"] == "ConfigMap" and x["metadata"]["name"].endswith("-admins"))
+        self.assertEqual(admins["data"]["groupIDs"], "")
+
+    def test_admin_group_only_configuration(self):
+        groups = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"]
+        result = self.render(admins={"groupIDs": groups})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        admins = next(x for x in yaml.safe_load_all(result.stdout)
+                      if x and x["kind"] == "ConfigMap" and x["metadata"]["name"].endswith("-admins"))
+        self.assertEqual(admins["data"]["groupIDs"].splitlines(), groups)
+        self.assertEqual(admins["data"]["objectIDs"], "")
 
     def test_a_changed_admin_list_restarts_the_portal(self):
         # The Portal reads its administrators when it starts, so another list needs new Pods.
@@ -135,6 +154,7 @@ class PortalOwnershipChartTests(unittest.TestCase):
         owner = {"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}
         self.assertEqual(checksum(owner), checksum(dict(owner)))
         for other in ({"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]},
+                      {**owner, "groupIDs": ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]},
                       {"objectIDs": []}, {"objectIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"], "aliases": ["alice"]}):
             with self.subTest(other=other):
                 self.assertNotEqual(checksum(owner), checksum(other))
@@ -145,3 +165,10 @@ class PortalOwnershipChartTests(unittest.TestCase):
                 result = self.render(admins={"objectIDs": [value]})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("admins.objectIDs must contain Entra object UUIDs", result.stderr)
+
+    def test_admin_group_ids_reject_names_and_incomplete_ids(self):
+        for value in ("portal-admins", "alice@example.com", "", "not-a-uuid", 42):
+            with self.subTest(value=value):
+                result = self.render(admins={"groupIDs": [value]})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("admins.groupIDs must contain Entra group object UUIDs", result.stderr)

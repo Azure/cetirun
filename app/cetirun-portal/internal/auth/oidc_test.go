@@ -91,6 +91,54 @@ func TestOIDCVerifierClouds(t *testing.T) {
 	}
 }
 
+func TestOIDCVerifierGroupsRejectsOverage(t *testing.T) {
+	const tenant = "11111111-1111-1111-1111-111111111111"
+	const client = "22222222-2222-2222-2222-222222222222"
+	const group = "33333333-3333-3333-3333-333333333333"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewOIDCVerifier(tenant, client, "AzureCloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier.keys["test-key"] = &key.PublicKey
+	verifier.fetched = time.Now()
+	base := map[string]any{"iss": "https://login.microsoftonline.com/" + tenant + "/v2.0", "aud": client, "tid": tenant, "oid": "44444444-4444-4444-4444-444444444444", "exp": time.Now().Add(time.Minute).Unix()}
+	base["groups"] = []string{group}
+	identity, err := verifier.Verify(context.Background(), signedToken(t, key, base))
+	if err != nil || len(identity.Groups) != 1 || identity.Groups[0] != group {
+		t.Fatalf("groups not verified: %#v %v", identity, err)
+	}
+	base["_claim_names"] = map[string]string{"groups": "src1"}
+	identity, err = verifier.Verify(context.Background(), signedToken(t, key, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(identity.Groups) != 0 {
+		t.Fatalf("overage token granted groups: %#v", identity.Groups)
+	}
+	delete(base, "_claim_names")
+	base["hasgroups"] = true
+	identity, err = verifier.Verify(context.Background(), signedToken(t, key, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(identity.Groups) != 0 {
+		t.Fatalf("hasgroups token granted groups: %#v", identity.Groups)
+	}
+	base["hasgroups"] = false
+	base["groups"] = "not-an-array"
+	identity, err = verifier.Verify(context.Background(), signedToken(t, key, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(identity.Groups) != 0 || identity.ObjectID == "" {
+		t.Fatalf("malformed optional groups changed identity: %#v", identity)
+	}
+}
+
 func TestOIDCVerifierBindsTenantAudienceAndObject(t *testing.T) {
 	tenant := "11111111-1111-1111-1111-111111111111"
 	client := "22222222-2222-2222-2222-222222222222"

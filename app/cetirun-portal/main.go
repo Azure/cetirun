@@ -96,8 +96,22 @@ func main() {
 		os.Exit(1)
 	}
 	admins := auth.NewAdminSet(adminIDs)
+	adminGroups := auth.AdminSet(nil)
+	if oidcVerifier != nil {
+		groupFile := os.Getenv("ADMIN_GROUP_IDS_FILE")
+		if groupFile == "" {
+			groupFile = "/etc/cetirun-portal/admins/groupIDs"
+		}
+		groupIDs, groupErr := config.LoadAdminAllowlist(groupFile)
+		if groupErr != nil {
+			slog.Error("Failed to load admin group allowlist", "path", groupFile, "error", groupErr)
+			os.Exit(1)
+		}
+		adminGroups = auth.NewAdminSet(groupIDs)
+		slog.Info("Admin group allowlist loaded", "count", len(adminGroups), "path", groupFile)
+	}
 	slog.Info("Admin allowlist loaded", "count", len(admins), "path", adminFile)
-	authMiddleware := auth.Middleware(admins, oidcVerifier)
+	authMiddleware := auth.MiddlewareWithGroups(admins, adminGroups, oidcVerifier)
 	requireAdmin := auth.RequireAdmin()
 
 	// Create handlers.

@@ -986,6 +986,7 @@ For all values and their defaults, see
 | `istio.gatewayNamespace`, `istio.gatewayServiceAccount` | `aks-istio-ingress`, `aks-istio-ingressgateway-external`. The access controls use them. |
 | `istio.sidecarInjection` | `true`. Injection must be enabled on the namespace. |
 | `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. The Portal reads the list when it starts, so a Helm upgrade that changes it restarts the Portal Pods. |
+| `admins.groupIDs` | `[]`. Entra group object IDs in `agentIdentity.tenantId`. A matching group in a verified token grants Portal administration independently of login access groups. The Portal reads this list at startup; membership changes require a fresh token, not a Portal rollout. See [Portal administrators](../../operations/portal-administration/#portal-administrators). |
 | `admins.aliases` | Legacy aliases, used only without a token verifier. Ignored in verified deployments. |
 | `features.tailscaleEnabled` | `false` |
 | `features.maxInstancesPerUser` | `1`. `0` means unlimited. |
@@ -1031,8 +1032,8 @@ must have the namespace of the intended ingress gateway.
 
 The portal service name comes from `fullnameOverride` or the chart name, not
 from the Helm release name. If you change that name or the namespace, align the
-shared Istio chart's `portalAuth.clusterHost`. `admins.objectIDs` controls the
-portal administrative APIs. It does not control access to the Agent UI of
+shared Istio chart's `portalAuth.clusterHost`. `admins.objectIDs` and
+`admins.groupIDs` control the Portal administrative APIs. They do not control access to the Agent UI of
 every Agent. By default, `noticeBanner` is empty. When a notice is necessary,
 set it to deployment text that you reviewed.
 

@@ -683,7 +683,9 @@ Sources: [ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter
 and [portal NetworkPolicy]({{< repo "app/cetirun-portal/chart/templates/network-policy-internal-auth.yaml" >}}).
 The operator owns per-instance VirtualServices, not this shared chart.
 
-Portal `admins.objectIDs` enables administrative APIs in the verified tenant.
+Portal `admins.objectIDs` and `admins.groupIDs` enable administrative APIs in
+the verified tenant, independently of the login access groups. Group-based
+administration uses only group object IDs from the verified ID token.
 Legacy `admins.aliases` is ignored in this mode. Administration is not blanket
 authorization to read another user's Agent. The Istio helper passes
 `authPolicy.adminAliases`, but no Istio template uses it. Configure the
