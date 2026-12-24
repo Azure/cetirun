@@ -92,6 +92,33 @@ union withsource=Signal CiliumUnreachableNodes, CiliumUnreachableHealthEndpoints
 Check each host. A healthy node can have an unreachable Cilium endpoint.
 ADX-Mon uses `https://$(HOSTIP):10250` because Flex host names can fail to resolve behind NAT.
 
+### Diagnose Cilium health endpoint timeouts
+
+A `healthy` result from `flex-cilium.py status` covers only the infrastructure checks that ran.
+Check `wireguardAndMTU.unreachableHealthEndpoints` to see whether the report includes endpoint observations.
+Verify [Agent requests](../aks-flex/#check-the-first-agent) separately.
+
+In the query above, `Host` identifies the reporting node. `CiliumUnreachableNodes` counts unreachable hosts.
+`CiliumUnreachableHealthEndpoints` counts unreachable Cilium health endpoints on the Pod network.
+The [alert rule](#enable-alerts) checks `CiliumUnreachableNodes` and `CiliumControllersFailing` but does not alert on `CiliumUnreachableHealthEndpoints`.
+
+The query shows only the latest sample per host and signal.
+For intermittent failures, inspect the samples around the timeout before aggregation.
+For the optional [measurement](#collect-the-measurements) `cilium.unreachableHealthEndpoints`, use the highest of the latest per-host counts.
+Enter `0` only if all expected hosts report a fresh zero. Do not sum probe timeouts across protocols or samples.
+
+| Input | Count under `wireguardAndMTU` | Endpoint finding | Exit code |
+| --- | --- | --- | --- |
+| Omitted | `null` (unobserved) | None | Determined by the other checks |
+| `0` | `0` | None | Determined by the other checks |
+| Positive integer | The supplied count | `cilium-unreachable-health-endpoints-detected` | 1 (`drifted`) |
+| Any other value, including explicit `null` | `null` | `cilium-unreachable-health-endpoints-invalid` | 1 (`drifted`) |
+
+On the reporting node, check `cilium-health status --verbose` in the Cilium Pod for the destination node,
+endpoint IP and individual ICMP and HTTP results. If the destination is a gateway, check the route to its
+Pod CIDR and the return path for ICMP and TCP 4240. Unbounded-Net probes its tunnels separately over UDP 9997 by default.
+Use requests from the affected workload during the same period to determine whether an Agent lost connectivity.
+
 ### Check NFS space before restarts
 
 NFS reports free space for the **whole export**. Do not add values across claims.
