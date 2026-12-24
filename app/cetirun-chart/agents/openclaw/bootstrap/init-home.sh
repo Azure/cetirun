@@ -59,10 +59,18 @@ find_acpx_state() {
   for package in "$SOURCE_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx; do
     [ ! -d "$package" ] || { printf 'in-image\n'; return; }
   done
-  if [ -e "$native_marker" ]; then
-    marker=$(cat "$native_marker" 2>/dev/null) || marker=acpx-retired
-    case "$marker" in *acpx-retired*) printf 'retired\n'; return ;; esac
-  fi
+  # Only a missing marker or one of an earlier version permits the removal. The
+  # first version left it empty. The shell cannot tell a missing file from an I/O
+  # error, so Python reads the marker.
+  python3 -I - "$native_marker" 2>/dev/null <<'PY' || { printf 'retired\n'; return; }
+import sys
+
+try:
+    with open(sys.argv[1]) as marker:
+        sys.exit(marker.read() not in ("", "initialized-v1\n"))
+except FileNotFoundError:
+    pass
+PY
   result=0
   missing_plugin_record find acpx || result=$?
   if [ "$result" -eq 3 ]; then printf 'retired\n'; else printf 'missing\n'; fi
@@ -89,8 +97,12 @@ with sqlite3.connect(path) as database:
         (f"{record}.installPath",),
     ).fetchone()
     package = row[0] if row and row[0] else ""
-    missing = package.startswith(image_packages) and not os.path.isdir(
-        home_packages + package.removeprefix(image_packages))
+    missing = False
+    if package.startswith(image_packages):
+        try:
+            os.stat(home_packages + package.removeprefix(image_packages))
+        except (FileNotFoundError, NotADirectoryError):
+            missing = True
     if missing and action == "remove":
         database.execute(
             "UPDATE config_machine_state SET value_json = json_remove(value_json, ?)"
@@ -105,29 +117,77 @@ PY
   return "$result"
 }
 
-# Print a line for each ACPX plugin that OpenClaw finds without an install
+# Succeed if HOME has no ACPX plugin that OpenClaw finds without an install
 # record: through `plugins.load.paths` of the configuration $1, and in the
 # extension directories of HOME and of the workspaces. If the record is not
 # readable, the plugin can also be in the npm and git directories of OpenClaw.
-find_own_acpx() {
-  {
-    jq -r '
-      (.plugins.load.paths // [])[],
-      (("~", .agents.defaults.workspace // "~/.openclaw/workspace", (.agents.list // [])[].workspace // empty)
-        | "\(.)/.openclaw/extensions")
-    ' "$1" 2>/dev/null || :
-    printf '%s\n' "$TARGET_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx "$TARGET_HOME"/.openclaw/git/*/repo
-  } | while IFS= read -r path; do
-    case "$path" in
-      "$RUNTIME_HOME"/*) path=$TARGET_HOME${path#"$RUNTIME_HOME"} ;;
-      /*) ;;
-      *) path=$TARGET_HOME/${path#"~/"} ;;
-    esac
-    [ ! -f "$path" ] || path=${path%/*}
-    for manifest in "$path/openclaw.plugin.json" "$path"/*/openclaw.plugin.json "$path"/.[!.]*/openclaw.plugin.json; do
-      jq -r '.id | select(. == "acpx")' "$manifest" 2>/dev/null || :
-    done
-  done
+# Fail if the search is not complete, for example after an I/O error, so that
+# the settings of the owner stay.
+no_own_acpx() {
+  python3 -I - "$1" "$TARGET_HOME" "$RUNTIME_HOME" 2>/dev/null <<'PY'
+import json
+import os
+import re
+import sys
+
+config, home, runtime_home = sys.argv[1:]
+
+
+def in_volume(path):
+    # Read the path as OpenClaw does. In this container, HOME has another path.
+    path = path.strip().replace("${HOME}", "~").replace("${OPENCLAW_STATE_DIR}", "~/.openclaw")
+    if "${" in path:
+        sys.exit("Only the Agent container has the other variables.")
+    for prefix in (runtime_home, "~"):
+        if f"{path}/".startswith(f"{prefix}/"):
+            return home + path[len(prefix):]
+    return os.path.join(home, path)
+
+
+def children(path):
+    try:
+        entries = list(os.scandir(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    # OpenClaw ignores these names. A link contains a path of the Agent container.
+    return [in_volume(os.path.join(path, os.readlink(entry))) if entry.is_symlink() else entry.path
+            for entry in entries if not re.search(r"\.bak$|\.backup-|\.disabled", entry.name, re.I)]
+
+
+def is_acpx(plugin):
+    try:
+        # Do not wait for a writer if this is a FIFO.
+        manifest = os.open(f"{plugin}/openclaw.plugin.json", os.O_RDONLY | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with open(manifest, errors="replace") as file:
+        # OpenClaw also accepts JSON5.
+        return re.search(r"""\bid["']?\s*:\s*["']\s*acpx\s*["']""", file.read())
+
+
+with open(config, encoding="utf-8-sig") as file:
+    text = file.read()
+if "$include" in text:
+    sys.exit("The included files can also contain paths.")
+config = json.loads(text)
+agents = config.get("agents") or {}
+workspaces = ["~", (agents.get("defaults") or {}).get("workspace") or "~/.openclaw/workspace"]
+for agent in [*(agents.get("entries") or {}).values(), *(agents.get("list") or [])]:
+    workspaces.append(agent.get("workspace"))
+paths = [f"{in_volume(workspace)}/.openclaw/extensions" for workspace in workspaces if workspace]
+paths += map(in_volume, ((config.get("plugins") or {}).get("load") or {}).get("paths") or [])
+plugins = []
+for path in paths:
+    # A load path can be a plugin, a file of a plugin or a directory with plugins.
+    plugins += [path, os.path.dirname(path), *children(path)]
+npm = f"{home}/.openclaw/npm"
+for project in [npm, *children(f"{npm}/projects")]:
+    for package in children(f"{project}/node_modules"):
+        plugins += children(package) if os.path.basename(package).startswith("@") else [package]
+for source in children(f"{home}/.openclaw/git"):
+    plugins += [f"{source}/repo", *children(f"{source}/repo")]
+sys.exit(any(map(is_acpx, plugins)))
+PY
 }
 
 agent_apply_config() (
@@ -163,15 +223,21 @@ agent_apply_config() (
     ' "$source" >/dev/null 2>&1 ||
       { init_error "OpenClawNativeModelConfigInvalid"; exit 1; }
   fi
-  # Earlier charts enabled the ACPX plugin of the image. If HOME has no other
-  # copy, continue without these settings. If the plugin is off, it stays off.
+  # Earlier charts enabled the ACPX plugin of the image. If there is no other
+  # copy, continue without these settings. If the plugin or ACP is off, it stays
+  # off. OpenClaw uses ACPX if the backend is empty, and ignores case and spaces.
+  # Settings with an unexpected form stay.
   home=$dest
-  if [ "$acpx_state" = missing ] && [ -f "$dest" ] && [ -z "$(find_own_acpx "$dest")" ]; then
+  if [ "$acpx_state" = missing ] && [ -f "$dest" ] && no_own_acpx "$dest" && no_own_acpx "$source"; then
     home=$temp.home
     (umask 077 && jq '
-      if .plugins.entries.acpx.enabled == false then .
-      else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
-      | if (.acp | type) == "object" and (.acp.backend // "acpx") == "acpx" then del(.acp) else . end
+      . as $config | try (
+        if .plugins.entries.acpx.enabled == false then .
+        else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
+        | if (.acp | type) != "object" or (.acp.backend // "" | tostring | test("^\\s*(acpx)?\\s*$"; "i") | not) then .
+          elif .acp.enabled == false then .acp = {"enabled": false}
+          else del(.acp) end
+      ) catch $config
     ' "$dest" > "$home" 2>/dev/null) ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi

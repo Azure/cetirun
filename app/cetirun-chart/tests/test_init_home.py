@@ -273,11 +273,11 @@ def fail_to_replace(agent, name):
     return stub
 
 
-def fail_command(agent, command, argument, pattern):
+def fail_command(agent, command, argument, pattern, action="exit 1"):
     """Let a command fail if its argument with this number matches the pattern."""
     stub = agent["binaries"] / command
     stub.write_text(
-        f'#!/bin/sh\ncase "${argument}" in {pattern}) exit 1;; esac\n'
+        f'#!/bin/sh\ncase "${argument}" in {pattern}) {action};; esac\n'
         f'exec "{shutil.which(command)}" "$@"\n'
     )
     stub.chmod(0o755)
@@ -312,7 +312,7 @@ def configure_retired_acpx(agent, managed=None, record=ACPX_RECORD):
                      "defaultAgent": "claude", "allowedAgents": ["claude", "codex", "opencode"]}
     config["plugins"] = {
         "allow": ["github", "acpx", "home-plugin"],
-        "load": {"paths": ["~/.openclaw/local-plugins"]},
+        "load": {"paths": ["${OPENCLAW_STATE_DIR}/local-plugins", " ${HOME}/.openclaw/local-plugins/home-plugin/index.ts"]},
         "entries": {
             "acpx": {"enabled": True, "config": {"permissionMode": "approve-all", "timeoutSeconds": 120}},
             "home-plugin": {"enabled": True},
@@ -359,9 +359,12 @@ def test_retired_acpx_does_not_survive_initialization(agent, managed):
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("database", [False, True])
-def test_retired_acpx_without_an_install_record_does_not_survive_initialization(agent, database):
-    configure_retired_acpx(agent, record=None)
+@pytest.mark.parametrize("database,backend", [(False, "acpx"), (True, "acpx"), (True, None), (True, ""), (True, " ACPX")])
+def test_retired_acpx_without_an_install_record_does_not_survive_initialization(agent, database, backend):
+    saved = configure_retired_acpx(agent, record=None)
+    saved["acp"]["backend"] = backend
+    # The file can start with a byte order mark.
+    agent["config_file"].write_text("\ufeff" + json.dumps(saved))
     if not database:
         (agent["target"] / ".openclaw/state/openclaw.sqlite").unlink()
     result = run(agent)
@@ -373,10 +376,10 @@ def test_retired_acpx_without_an_install_record_does_not_survive_initialization(
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("failed", ["openclaw.json", ".cetirun-plugins.json", ".initialized"])
+@pytest.mark.parametrize("failed", ["jq", "openclaw.json", ".cetirun-plugins.json", ".initialized"])
 def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
     configure_retired_acpx(agent, managed=3)
-    stub = fail_to_replace(agent, failed)
+    stub = fail_command(agent, "jq", 1, "*acpx*") if failed == "jq" else fail_to_replace(agent, failed)
     assert run(agent).returncode != 0
     assert ("acpx" in openclaw_install_records(agent)) is (failed != ".initialized")
     stub.unlink()
@@ -417,22 +420,25 @@ def test_openclaw_keeps_an_acpx_package_in_home(agent, managed, package, record)
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("managed", [None, 1, 3])
-@pytest.mark.parametrize("package,load_path,workspace", [
-    ("extensions/acpx", None, None),
-    ("extensions/.acpx", None, None),
-    ("workspace/.openclaw/extensions/acpx", None, None),
-    ("work/.openclaw/extensions/acpx", None, "/home/vibe/.openclaw/work"),
-    ("local-plugins/acpx", None, None),
-    ("own/fork", "/home/vibe/.openclaw/own/fork", None),
-    ("own/fork", "/home/vibe/.openclaw/own/fork/index.ts", None),
-    ("own/fork", ".openclaw/own", None),
-], ids=["extensions", "hidden", "default-workspace", "workspace", "parent-directory", "directory", "file", "relative"])
-def test_openclaw_keeps_an_acpx_plugin_without_an_install_record(agent, managed, package, load_path, workspace):
+@pytest.mark.parametrize("package,load_path,agents", [
+    ("extensions/acpx", None, {}),
+    ("extensions/.acpx", None, {}),
+    ("workspace/.openclaw/extensions/acpx", None, {}),
+    ("work/.openclaw/extensions/acpx", None, {"defaults": {"workspace": "/home/vibe/.openclaw/work"}}),
+    ("work/.openclaw/extensions/acpx", None, {"entries": {"main": {}, "work": {"workspace": "~/.openclaw/work"}}}),
+    ("work/.openclaw/extensions/acpx", None, {"list": [{"id": "main"}, {"id": "work", "workspace": "~/.openclaw/work"}]}),
+    ("local-plugins/acpx", None, {}),
+    ("own/fork", "/home/vibe/.openclaw/own/fork", {}),
+    ("own/fork", "/home/vibe/.openclaw/own/fork/index.ts", {}),
+    ("own/fork", ".openclaw/own", {}),
+    ("own/fork", " ${HOME}/.openclaw/own", {}),
+], ids=["extensions", "hidden", "default-workspace", "workspace", "agent-entries", "agent-list",
+        "parent-directory", "directory", "file", "relative", "variable"])
+def test_openclaw_keeps_an_acpx_plugin_without_an_install_record(agent, managed, package, load_path, agents):
     saved = configure_retired_acpx(agent, managed)
     if load_path:
         saved["plugins"]["load"]["paths"].append(load_path)
-    if workspace:
-        saved["agents"]["defaults"]["workspace"] = workspace
+    saved["agents"].update(agents)
     agent["config_file"].write_text(json.dumps(saved))
     write_openclaw_plugin(agent, package, "acpx")
     for _ in range(2):
@@ -444,6 +450,110 @@ def test_openclaw_keeps_an_acpx_plugin_without_an_install_record(agent, managed,
         assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
         assert current["plugins"]["load"] == saved["plugins"]["load"]
         assert openclaw_install_records(agent) == {"slack": {"source": "npm"}}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("directory,manifest,found", [
+    ("acpx", '{"id": "acpx-tools", "name": "acpx \xe9"}', False),
+    ("acpx", "{\n  // JSON5\n  id: ' acpx ',\n}\n", True),
+    ("acpx.BAK", '{"id": "acpx"}', False),
+    ("acpx.disabled", '{"id": "acpx"}', False),
+    ("acpx.backup-1", '{"id": "acpx"}', False),
+    ("link", '{"id": "acpx"}', True),
+], ids=["other", "json5", "bak", "disabled", "backup", "link"])
+def test_openclaw_initializer_searches_acpx_like_openclaw(agent, directory, manifest, found):
+    saved = configure_retired_acpx(agent, managed=3)
+    extensions = agent["target"] / ".openclaw/extensions"
+    # The initializer does not wait for a writer of this file.
+    (extensions / "fifo").mkdir(parents=True)
+    os.mkfifo(extensions / "fifo/openclaw.plugin.json")
+    plugin = agent["target"] / "own" if directory == "link" else extensions / directory
+    plugin.mkdir()
+    (plugin / "openclaw.plugin.json").write_bytes(manifest.encode("latin-1"))
+    if directory == "link":
+        # The initializer has HOME at another path than the Agent.
+        (extensions / "acpx").symlink_to("/home/vibe/own")
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    current = read_config(agent)
+    assert current.get("acp") == (saved["acp"] if found else None)
+    assert ("acpx" in current["plugins"]["allow"]) is found
+    assert current["plugins"]["entries"].get("acpx") == (saved["plugins"]["entries"]["acpx"] if found else None)
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("load", [{"paths": ["${OTHER_VARIABLE}/acpx"]}, {"$include": "./load.json"}], ids=["variable", "include"])
+def test_openclaw_keeps_acpx_settings_if_a_path_is_not_known(agent, load):
+    saved = configure_retired_acpx(agent, managed=3)
+    saved["plugins"]["load"] = load
+    agent["config_file"].write_text(json.dumps(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    current = read_config(agent)
+    assert current["acp"] == saved["acp"]
+    assert "acpx" in current["plugins"]["allow"]
+    assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("selected", [False, True])
+def test_openclaw_keeps_acpx_settings_if_the_new_chart_adds_the_load_path(agent, selected):
+    saved = configure_retired_acpx(agent, managed=3)
+    write_openclaw_plugin(agent, "own/acpx", "acpx")
+    set_chart_plugins(agent, github=True, **({"acpx": True} if selected else {}))
+    source = agent["config"] / "openclaw.json"
+    chart = json.loads(source.read_text())
+    chart["plugins"]["load"] = {"paths": ["~/.openclaw/own"]}
+    source.write_text(json.dumps(chart))
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        current = read_config(agent)
+        assert current["acp"] == saved["acp"]
+        assert "acpx" in current["plugins"]["allow"]
+        assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("package,failed", [
+    ("extensions/acpx", "extensions"),
+    ("extensions/acpx", "extensions/acpx/openclaw.plugin.json"),
+    ("own/acpx", "own"),
+    ("npm/projects/acpx/node_modules/@openclaw/acpx", "npm/projects/acpx"),
+], ids=["directory", "manifest", "load-path", "record"])
+def test_openclaw_keeps_acpx_settings_after_an_error_in_home(agent, package, failed):
+    saved = configure_retired_acpx(agent, managed=3)
+    saved["plugins"]["load"]["paths"].append("~/.openclaw/own/acpx/index.ts")
+    agent["config_file"].write_text(json.dumps(saved))
+    if package.startswith("npm"):
+        (agent["target"] / ".openclaw/npm").unlink()
+    write_openclaw_plugin(agent, package, "acpx")
+    # A link to itself gives an error, but not the one of a missing file.
+    path = agent["target"] / ".openclaw" / failed
+    path.rename(agent["target"] / "readable")
+    path.symlink_to(path.name)
+    assert run(agent).returncode == 0
+    path.unlink()
+    (agent["target"] / "readable").rename(path)
+    for _ in range(2):
+        current = read_config(agent)
+        assert current["acp"] == saved["acp"]
+        assert sorted(current["plugins"]["allow"]) == ["acpx", "github", "home-plugin"]
+        assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
+        if package.startswith("npm"):
+            assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
+        assert run(agent).returncode == 0
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("entries", [False, 0, "", []])
+def test_openclaw_replaces_invalid_plugin_entries_of_an_earlier_home(agent, entries):
+    saved = configure_retired_acpx(agent, managed=3)
+    saved["plugins"]["entries"] = entries
+    agent["config_file"].write_text(json.dumps(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["plugins"]["entries"] == {"github": {"enabled": True}}
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
@@ -478,16 +588,34 @@ def test_openclaw_keeps_acpx_that_the_owner_installs_later(agent, earlier_home, 
     stub = fail_to_replace(agent, "openclaw.json")
     assert run(agent).returncode != 0
     stub.unlink()
-    for readable_marker in (True, False, True):
-        stub = None if readable_marker else fail_command(agent, "cat", 1, "*/.openclaw/.initialized")
+    for marker_error in (False, True, False):
+        if marker_error:
+            # A path below the marker gives an error, but not the one of a missing file.
+            stub = fail_command(agent, "python3", 3, "*/.openclaw/.initialized", 'set -- "$1" "$2" "$3/error"')
         result = run(agent)
         assert result.returncode == 0, result.stderr
-        if stub:
+        if marker_error:
             stub.unlink()
         current = read_config(agent)
         assert current["acp"] == saved["acp"]
         assert current["plugins"] == saved["plugins"]
         assert openclaw_install_records(agent) == {"acpx": ACPX_RECORD}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("marker,removed", [
+    (None, True), ("", True), ("initialized-v1\n", True), ("\0" * 15, False),
+], ids=["missing", "first-version", "earlier-version", "damaged"])
+def test_openclaw_removes_acpx_only_for_the_marker_of_an_earlier_version(agent, marker, removed):
+    configure_retired_acpx(agent, managed=3)
+    native_marker(agent).unlink()
+    if marker is not None:
+        native_marker(agent).write_text(marker)
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert ("acp" not in read_config(agent)) is removed
+    assert ("acpx" not in openclaw_install_records(agent)) is removed
+    assert native_marker(agent).read_text() == "initialized-v1\nacpx-retired\n"
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
@@ -668,6 +796,7 @@ def test_openclaw_chart_names_the_retired_acpx(agent, managed, enabled):
 @pytest.mark.parametrize("named", [False, True], ids=["chart-names-it-later", "chart-names-it"])
 def test_openclaw_keeps_an_opt_out_from_the_retired_acpx(agent, managed, named):
     saved = configure_retired_acpx(agent, managed)
+    saved["acp"]["enabled"] = False
     saved["plugins"]["entries"]["acpx"]["enabled"] = False
     agent["config_file"].write_text(json.dumps(saved))
     if not named:
@@ -677,7 +806,7 @@ def test_openclaw_keeps_an_opt_out_from_the_retired_acpx(agent, managed, named):
         result = run(agent)
         assert result.returncode == 0, result.stderr
         current = read_config(agent)
-        assert "acp" not in current
+        assert current["acp"] == {"enabled": False}
         assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
         assert "acpx" not in openclaw_install_records(agent)
 
@@ -704,7 +833,10 @@ def test_openclaw_keeps_another_acp_backend_and_acp_settings_of_the_chart(agent)
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("package", [None, "npm/projects/acpx/node_modules/@openclaw/acpx", "git/git-acpx/repo"])
+@pytest.mark.parametrize("package", [
+    None, "npm/projects/acpx/node_modules/@openclaw/acpx", "npm/projects/fork/node_modules/@owner/fork",
+    "npm/node_modules/fork", "git/git-acpx/repo",
+])
 def test_unreadable_openclaw_state_does_not_prevent_initialization(agent, package):
     saved = configure_retired_acpx(agent)
     if package:
