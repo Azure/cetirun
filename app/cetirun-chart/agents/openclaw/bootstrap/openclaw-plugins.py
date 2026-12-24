@@ -16,7 +16,7 @@ CHANNELS = {
     "discord": ("token",),
     "feishu": ("appSecret",),
 }
-INTEGRATIONS = (*SEARCH, *CHANNELS)
+INTEGRATIONS = ("acpx", *SEARCH, *CHANNELS)
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
@@ -42,21 +42,16 @@ def read_record(path):
                 or selector["chart"] not in SEARCH
                 or (selector["home"] is not None and not isinstance(selector["home"], str))):
             raise ValueError("invalid search selector record")
-    # Earlier charts also managed ACPX. If HOME still has it, it is the owner's.
-    known = ("acpx", *INTEGRATIONS)
     if (set(record) != fields
             or not isinstance(record["allow"], list)
             or not all(isinstance(name, str) for name in record["allow"])
             or not isinstance(record.get("disabled", []), list)
-            or not all(name in known for name in record.get("disabled", []))
+            or not all(name in INTEGRATIONS for name in record.get("disabled", []))
             or not isinstance(record["entries"], dict)
-            or not all(name in known and isinstance(value, str) and SHA256.fullmatch(value)
+            or not all(name in INTEGRATIONS and isinstance(value, str) and SHA256.fullmatch(value)
                        for name, value in record["entries"].items())
             or not isinstance(record["configSHA256"], str) or not SHA256.fullmatch(record["configSHA256"])):
         raise ValueError("invalid plugin record")
-    for names in (record["allow"], record.get("disabled", [])):
-        names[:] = [name for name in names if name != "acpx"]
-    record["entries"].pop("acpx", None)
     return record
 
 
@@ -97,8 +92,12 @@ def has_credential(name, channel):
 
 def activation_fingerprint(name, entry, channel):
     # A disable needs a baseline for the next HOME selection. Never track
-    # credential values or unrelated options such as search mode.
+    # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
+    if name == "acpx":
+        # Earlier charts enabled ACPX by default. This field makes sure that their
+        # records do not match, so that these settings belong to the owner.
+        fields["default"] = False
     if name in SEARCH:
         fields["searchConfigured"] = bool(search_key(entry))
     elif name in CHANNELS and fields["enabled"] is False:
@@ -251,7 +250,7 @@ def reconcile(config, source, saved, previous):
     return {"version": 3, "allow": grants, "entries": managed, "disabled": disabled, "selector": selector}
 
 
-def main(source, dest, staged, state, pending):
+def main(source, dest, staged, state, pending, home):
     try:
         original = dest.read_bytes()
     except FileNotFoundError:
@@ -266,7 +265,8 @@ def main(source, dest, staged, state, pending):
         else:
             pending.unlink()
     config = json.loads(staged.read_bytes())
-    saved = json.loads(original) if original is not None else {}
+    # The HOME configuration without the settings of a retired plugin.
+    saved = json.loads(home.read_bytes()) if original is not None else {}
     record = reconcile(config, json.loads(source.read_bytes()), saved, previous)
     content = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
     staged.write_bytes(content)

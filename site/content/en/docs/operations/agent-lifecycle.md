@@ -585,11 +585,13 @@ cloud resources or conversation files.
 
 The OpenClaw images of CetiRun 0.2.4 and earlier include the ACPX plugin, which
 starts other coding agents through the Agent Client Protocol (ACP). Later images
-do not include it. When you upgrade the chart and image of an Agent, the
-initializer removes the ACPX settings from HOME: `acp`, `plugins.entries.acpx`,
-and `acpx` in `plugins.allow`. It keeps them if the owner installed ACPX in
-HOME, or if `openclaw.config` names `acpx`. It does not delete the files in
-`~/.acpx`.
+do not include it.
+
+At the first start after the upgrade, the initializer removes the ACPX settings
+from HOME: `acp`, `plugins.entries.acpx`, and `acpx` in `plugins.allow`. It keeps
+them if the owner added another copy of ACPX. If the owner turned ACPX off, it
+stays off. ACPX settings in `openclaw.config` still apply. The initializer does
+not delete the files in `~/.acpx`.
 
 The new chart ignores `openclaw.acpx`. Remove this value from
 `cetirun.helmValues` after you upgrade all OpenClaw Agents. To run Claude Code

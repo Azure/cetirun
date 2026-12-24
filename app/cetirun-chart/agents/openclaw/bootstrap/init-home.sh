@@ -49,39 +49,61 @@ agent_prepare_home() {
   fi
 }
 
-# Earlier images contained the ACPX plugin. While HOME has its settings or its
-# install record, OpenClaw tries to repair the plugin at each start. Remove the
-# record, and fail if HOME still has an ACPX package.
-forget_image_acpx() {
-  home=$(home_path .openclaw)
-  for package in "$home"/npm/projects/*/node_modules/@openclaw/acpx "$home/extensions/acpx"; do
-    [ ! -d "$package" ] || return 1
-  done
-  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) && [ -f "$database" ] || return 0
+# HOMEs of earlier images have install records for the plugins of these images.
+# If the image no longer has such a plugin, OpenClaw tries to repair it at each
+# start. Find the record of the missing plugin $2, and also remove the record if
+# $1 is "remove".
+missing_plugin_record() {
+  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) && [ -f "$database" ] || return 1
   result=0
-  python3 -I - "$database" "$RUNTIME_HOME/.openclaw/npm/*" 2>/dev/null <<'PY' || result=$?
+  python3 -I - "$1" "$2" "$database" "$RUNTIME_HOME/.openclaw/npm/" "$TARGET_HOME/.openclaw/npm/" 2>/dev/null <<'PY' || result=$?
+import os
 import sqlite3
 import sys
 
-path, image_packages = sys.argv[1:]
-record = "$.index.installRecords.acpx"
+action, plugin, path, image_packages, home_packages = sys.argv[1:]
+record = f"$.index.installRecords.{plugin}"
 with sqlite3.connect(path) as database:
-    from_image = database.execute(
-        "SELECT json_extract(value_json, ?) GLOB ? FROM config_machine_state"
-        " WHERE state_key = 'plugins.installedIndex'",
-        (f"{record}.installPath", image_packages),
+    row = database.execute(
+        "SELECT json_extract(value_json, ?) FROM config_machine_state WHERE state_key = 'plugins.installedIndex'",
+        (f"{record}.installPath",),
     ).fetchone()
-    if from_image == (1,):
+    package = row[0] if row and row[0] else ""
+    missing = package.startswith(image_packages) and not os.path.isdir(
+        home_packages + package.removeprefix(image_packages))
+    if missing and action == "remove":
         database.execute(
             "UPDATE config_machine_state SET value_json = json_remove(value_json, ?)"
             " WHERE state_key = 'plugins.installedIndex'",
             (record,),
         )
 database.close()
-sys.exit(3 if from_image == (0,) else 0)
+sys.exit(0 if missing else 3)
 PY
-  [ "$result" -ne 3 ] || return 1
-  [ "$result" -eq 0 ] || printf '[agent-init] WARNING: OpenClaw plugin record cleanup failed\n' >&2
+  [ "$result" -eq 0 ] || [ "$result" -eq 3 ] ||
+    printf '[agent-init] WARNING: OpenClaw plugin record cleanup failed\n' >&2
+  return "$result"
+}
+
+# Print a line for each ACPX plugin that OpenClaw finds without an install
+# record: through `plugins.load.paths` of the configuration $1, and in the
+# extension directories of HOME and of the workspaces.
+find_own_acpx() {
+  jq -r '
+    (.plugins.load.paths // [])[],
+    (("~", .agents.defaults.workspace // "~/.openclaw/workspace", (.agents.list // [])[].workspace // empty)
+      | "\(.)/.openclaw/extensions")
+  ' "$1" 2>/dev/null | while IFS= read -r path; do
+    case "$path" in
+      "$RUNTIME_HOME"/*) path=$TARGET_HOME${path#"$RUNTIME_HOME"} ;;
+      /*) ;;
+      *) path=$TARGET_HOME/${path#"~/"} ;;
+    esac
+    [ ! -f "$path" ] || path=${path%/*}
+    for manifest in "$path/openclaw.plugin.json" "$path"/*/openclaw.plugin.json "$path"/.[!.]*/openclaw.plugin.json; do
+      jq -r '.id | select(. == "acpx")' "$manifest" 2>/dev/null || :
+    done
+  done
 }
 
 agent_apply_config() (
@@ -100,7 +122,7 @@ agent_apply_config() (
       { init_error "OpenClawConfigInvalid: preserving existing configuration"; exit 1; }
   fi
   temp=$(mktemp "${dest}.tmp.XXXXXX")
-  trap 'rm -f "$temp"' 0
+  trap 'rm -f "$temp" "$temp.home"' 0
   # Replace platform-owned model routing on every start. Personal settings
   # outside model/auth configuration remain in HOME. This also removes the
   # provider openai that earlier charts used for the AI Gateway.
@@ -117,8 +139,23 @@ agent_apply_config() (
     ' "$source" >/dev/null 2>&1 ||
       { init_error "OpenClawNativeModelConfigInvalid"; exit 1; }
   fi
-  own_acpx=false
-  forget_image_acpx || own_acpx=true
+  # Earlier images contained the ACPX plugin, and earlier charts enabled it. If
+  # HOME has no other copy, continue without these settings. If the plugin is
+  # off, it stays off.
+  home=$dest
+  retired_acpx=false
+  if missing_plugin_record find acpx; then
+    retired_acpx=true
+    if [ -f "$dest" ] && [ -z "$(find_own_acpx "$dest")" ]; then
+      home=$temp.home
+      (umask 077 && jq '
+        if .plugins.entries.acpx.enabled == false then .
+        else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
+        | if (.acp | type) == "object" and (.acp.backend // "acpx") == "acpx" then del(.acp) else . end
+      ' "$dest" > "$home" 2>/dev/null) ||
+        { init_error "OpenClawConfigApplyFailed"; exit 1; }
+    fi
+  fi
   filter='
     . as $inputs
     | .[-1] as $source
@@ -147,11 +184,6 @@ agent_apply_config() (
         | if (.plugins.allow | type) == "array" then .plugins.allow |= map(select(. != "cetirun-session-log")) else . end
         | if (.plugins.load.paths | type) == "array" then .plugins.load.paths |= map(select(. != "/usr/local/lib/cetirun/openclaw-plugins/cetirun-session-log")) else . end
       else . end
-    | if ($own_acpx or ($source | tojson | contains("\"acpx\""))) | not then
-        if (.plugins.entries | type) == "object" then .plugins.entries |= del(.acpx) else . end
-        | if (.plugins.allow | type) == "array" then .plugins.allow |= map(select(. != "acpx")) else . end
-        | if $source.acp == null and (.acp | type) == "object" and (.acp.backend // "acpx") == "acpx" then del(.acp) else . end
-      else . end
     | .agents.defaults.models = ($source.agents.defaults.models // {})
     | .models = ($source.models // {})
     | .auth = ($source.auth // {"profiles": {}})
@@ -171,18 +203,20 @@ agent_apply_config() (
       else . end
     '
   if [ -f "$dest" ]; then
-    jq -s --argjson native_gateway "$native_gateway" --argjson own_acpx "$own_acpx" "$filter" "$dest" "$source" > "$temp" 2>/dev/null ||
+    jq -s --argjson native_gateway "$native_gateway" "$filter" "$home" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   else
-    jq -s --argjson native_gateway "$native_gateway" --argjson own_acpx "$own_acpx" "$filter" "$source" > "$temp" 2>/dev/null ||
+    jq -s --argjson native_gateway "$native_gateway" "$filter" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
-  record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" 2>/dev/null) ||
+  record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" "$home" 2>/dev/null) ||
     { init_error "OpenClawPluginApplyFailed: preserving existing configuration"; exit 1; }
   if [ -n "$record" ]; then home_write_marker .openclaw/.cetirun-plugins.pending "$record"; fi
   chmod 600 "$temp"
   mv -f "$temp" "$dest"
   if [ -n "$record" ]; then mv -f "$pending" "$state"; fi
+  # Do this last, so that the next start continues after an interruption.
+  if [ "$retired_acpx" = true ]; then missing_plugin_record remove acpx || :; fi
   health_record=$(home_path .openclaw/logs/config-health.json)
   if [ -f "$health_record" ]; then rm -f "$health_record"; fi
   # Without the session log plugin, nothing that it wrote stays to be copied
