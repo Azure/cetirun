@@ -325,6 +325,11 @@ it sends no model credentials. It exits nonzero on HTTP errors, connection
 failures, or its bounded deadline. Explicit probe timing, thresholds, and
 enablement settings are kept.
 
+OpenClaw also answers 503 at `/readyz` if a service refuses a message channel,
+for example because of a wrong token. The helper ignores this failure if each
+name in `failing` is a channel in `openclaw.json`. The Agent stays Ready, so the
+owner can correct the channel in the Agent UI or the terminal.
+
 With `startupProbe.failureThreshold: null` (the default), OpenClaw
 Sandbox Agents allow 60 failed startup probes at the current 10-second
 interval. They do not restart a gateway after 30 failures while its
@@ -333,8 +338,9 @@ retained single-start OpenClaw and Hermes. An explicit positive integer
 overrides either default. This also applies to `30`.
 
 OpenClaw liveness and readiness timings stay unchanged. Standard OpenClaw
-Agents keep their HTTP probes. Hermes Agents and OpenClaw Sandbox Agents use
-exec probes. An ordinary Hermes Agent with `runtimeClassName: ""` and its
+Agents keep their HTTP probes for startup and liveness, and use the same helper
+for readiness. Hermes Agents and OpenClaw Sandbox Agents use exec probes only.
+An ordinary Hermes Agent with `runtimeClassName: ""` and its
 startup probe enabled now defaults to a 3-second readiness delay instead of
 30 seconds. CetiAdmin and Sandbox Agents keep the previous delay. To keep it
 on an ordinary Hermes Agent as well, set `readinessProbe.initialDelaySeconds: 30`.

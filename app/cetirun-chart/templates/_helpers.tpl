@@ -563,6 +563,8 @@ port: {{ .Values.runtime.http.portName }}
 
 {{/*
 Protected built-in probes run inside the container, without host ingress grants.
+The readiness probe of every OpenClaw Agent also runs there, because it reads
+which part of the gateway is not ready.
 */}}
 {{- define "cetirun.agent.healthProbe" -}}
 {{- $root := .root -}}
@@ -580,13 +582,13 @@ exec:
     {{- end }}
     - --timeout
     - {{ .timeoutSeconds | quote }}
-{{- else if and $root.Values.sandboxWorkload (eq $kind "openclaw") -}}
+{{- else if and (eq $kind "openclaw") (or $root.Values.sandboxWorkload (eq .pathPort "cetirun.agent.readinessProbePathPort")) -}}
 {{- $endpoint := include .pathPort $root | fromYaml -}}
 {{- $port := 0 -}}
 {{- range (include "cetirun.agent.ports" $root | fromYamlArray) -}}
 {{- if eq .name $endpoint.port -}}{{- $port = int .containerPort -}}{{- end -}}
 {{- end -}}
-{{- if eq $port 0 -}}{{- fail "Sandbox health probe requires its resolved runtime port" -}}{{- end -}}
+{{- if eq $port 0 -}}{{- fail "OpenClaw health probe requires its resolved runtime port" -}}{{- end -}}
 exec:
   command:
     - node

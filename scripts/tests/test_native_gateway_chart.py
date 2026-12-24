@@ -535,13 +535,19 @@ class NativeGatewayChartTests(unittest.TestCase):
         config = json.loads(object_of_kind(objects, "ConfigMap")["data"]["openclaw.json"])
         self.assertEqual(list(config["models"]["providers"]), ["cetirun"])
         self.assertEqual(config["gateway"]["trustedProxies"], ["127.0.0.6"])
-        self.assertNotIn("health-probe.cjs", object_of_kind(objects, "ConfigMap")["data"])
-        for kind, path in (
-            ("livenessProbe", "/healthz"), ("readinessProbe", "/readyz"), ("startupProbe", "/startupz"),
-        ):
+        for kind, path in (("livenessProbe", "/healthz"), ("startupProbe", "/startupz")):
             with self.subTest(probe=kind):
                 self.assertEqual(pod["containers"][0][kind]["httpGet"], {"path": path, "port": "gateway"})
                 self.assertNotIn("exec", pod["containers"][0][kind])
+        # The script reads which part of the gateway is not ready.
+        readiness = pod["containers"][0]["readinessProbe"]
+        self.assertEqual(readiness["exec"], {
+            "command": ["node", "/etc/cetirun/health-probe.cjs", "18789", "/readyz", "10000"],
+        })
+        self.assertNotIn("httpGet", readiness)
+        self.assertEqual(object_of_kind(objects, "ConfigMap")["data"]["health-probe.cjs"], (
+            RUNTIME_CHART / "agents/openclaw/bootstrap/health-probe.cjs"
+        ).read_text())
         values["sidecarScope"]["enabled"] = False
         render(RUNTIME_CHART, values, error="aiGateway.enabled requires sidecarScope.enabled")
 
@@ -679,6 +685,7 @@ class NativeGatewayChartTests(unittest.TestCase):
 class NativeHealthProbeTests(unittest.TestCase):
     def setUp(self):
         self.status = 200
+        self.body = b""
         self.stall = False
         self.requests = []
         self.release = threading.Event()
@@ -693,8 +700,9 @@ class NativeHealthProbeTests(unittest.TestCase):
                 self.send_response(fixture.status)
                 if fixture.status == 302:
                     self.send_header("Location", "/must-not-follow")
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Length", str(len(fixture.body)))
                 self.end_headers()
+                self.wfile.write(fixture.body)
 
             def log_message(self, *_args):
                 pass
@@ -744,6 +752,52 @@ class NativeHealthProbeTests(unittest.TestCase):
                 self.assertEqual(len(self.requests), count + 1)
                 if status >= 400:
                     self.assertIn(f"HTTP {status}", result.stderr)
+
+    def readiness(self, failing, config, *, path="/readyz", env=None):
+        self.status = 503
+        self.body = failing if isinstance(failing, bytes) else json.dumps(
+            {"ready": False, "failing": failing, "uptimeMs": 1}
+        ).encode()
+        with tempfile.TemporaryDirectory(prefix="cetirun-health-probe-") as directory:
+            file = Path(directory) / "openclaw.json"
+            if config is not None:
+                file.write_text(config if isinstance(config, str) else json.dumps(config))
+            return self.probe(path, env={"OPENCLAW_CONFIG_PATH": str(file), **(env or {})})
+
+    def test_refused_message_channels_keep_the_agent_ready(self):
+        channels = {"channels": {"slack": {"enabled": True}, "discord": {"enabled": True}}}
+        for failing in (["slack"], ["slack", "discord"]):
+            with self.subTest(failing=failing):
+                result = self.readiness(failing, channels)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # The probe still checks the managed proxies.
+        result = self.readiness(["slack"], channels, env={"CETIRUN_INGRESS_MTLS": "true"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("managed ingress TLS probe is unavailable", result.stderr)
+
+    def test_other_readiness_failures_are_unhealthy(self):
+        channels = {"channels": {"slack": {"enabled": True}}}
+        for failing, config, path in (
+            (["state-database"], channels, "/readyz"),
+            (["slack", "state-database"], channels, "/readyz"),
+            (["agent-database:main"], channels, "/readyz"),
+            (["discord"], channels, "/readyz"),
+            (["constructor"], channels, "/readyz"),
+            ([], channels, "/readyz"),
+            ("slack", channels, "/readyz"),
+            (b"", channels, "/readyz"),
+            (b"not json", channels, "/readyz"),
+            (b'{"ready":false}', channels, "/readyz"),
+            (["slack"], {}, "/readyz"),
+            (["slack"], "not json", "/readyz"),
+            (["slack"], None, "/readyz"),
+            (["slack"], channels, "/startupz"),
+            (["slack"], channels, "/healthz"),
+        ):
+            with self.subTest(failing=failing, config=config, path=path):
+                result = self.readiness(failing, config, path=path)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("HTTP 503", result.stderr)
 
     def test_connection_failure_is_unhealthy(self):
         with socket.socket() as reserved:
