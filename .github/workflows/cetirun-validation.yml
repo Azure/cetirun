@@ -13,6 +13,29 @@ permissions:
   contents: read
 
 jobs:
+  runtime-build-shell:
+    name: Runtime build Bash 3.2 compatibility
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python3 -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - name: Check runtime build arguments with system Bash
+        run: |
+          /bin/bash -c 'test "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2'
+          mkdir "$RUNNER_TEMP/bash32"
+          ln -s /bin/bash "$RUNNER_TEMP/bash32/bash"
+          PATH="$RUNNER_TEMP/bash32:$PATH" python3 -B -m unittest \
+            scripts.tests.test_release_inventory.ReleaseInventoryTests.test_runtime_build_network_arguments_with_optional_network -v
+
   cetirun-connections-mcp:
     name: CetiRun Connections MCP offline Go checks
     runs-on: ubuntu-latest

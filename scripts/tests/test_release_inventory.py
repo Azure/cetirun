@@ -555,6 +555,43 @@ class ReleaseInventoryTests(unittest.TestCase):
         for flag in ("--push", "--load", "-t", "--tag", "--sbom=true", "--provenance=true"):
             self.assertNotIn(flag, probe)
 
+    def test_runtime_build_network_arguments_with_optional_network(self):
+        # This also runs with macOS system Bash 3.2 in CI. Empty arrays under
+        # nounset must neither abort the helper nor add an empty Docker argument.
+        self.env.update(ARTIFACT_BUILDX_DRIVER="docker-container", PUSH="false")
+        for network in (None, "default", "host", "none"):
+            if network is None:
+                self.env.pop("BUILD_NETWORK", None)
+            else:
+                self.env["BUILD_NETWORK"] = network
+            for mode in ("preflight", "direct", "unified"):
+                with self.subTest(network=network, mode=mode):
+                    self.log.unlink(missing_ok=True)
+                    if mode == "unified":
+                        self.run_release("build-images")
+                    else:
+                        command = ["bash", "scripts/cetirun-docker-build.sh"]
+                        if mode == "preflight":
+                            command.append("--preflight-only")
+                        result = subprocess.run(command, env=self.env, cwd=ROOT,
+                                                capture_output=True, text=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    builds = [c for c in self.commands() if c[:2] == ["buildx", "build"]]
+                    self.assertTrue(builds)
+                    self.assertIn("--target", builds[0])
+                    self.assertEqual(sum("--target" in c for c in builds), 1)
+                    if mode == "preflight":
+                        self.assertEqual(len(builds), 1)
+                    else:
+                        self.assertIn(self.image("cetirun-base"), builds[1])
+                    for command in builds:
+                        self.assertNotIn("", command)
+                        if command[-1].endswith("/app/cetirun-chart"):
+                            if network is None:
+                                self.assertNotIn("--network", command)
+                            else:
+                                self.assertEqual(command[command.index("--network") + 1], network)
+
     def test_worker_preflight_failure_stops_build_and_publish_even_when_forced(self):
         self.fake_registry()
         self.env.update(ARTIFACT_FAIL_BUILD="build-preflight", CETIRUN_INTERNAL_PREFLIGHT_PASSED="true")

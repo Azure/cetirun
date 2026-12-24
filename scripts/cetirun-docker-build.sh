@@ -64,7 +64,8 @@ fi
 buildx_driver=""
 if buildx_driver="$(docker buildx inspect --bootstrap 2>/dev/null | awk '/^Driver:/ { print $2; exit }')"; then :; fi
 cetirun_configure_sbom_attestation "${buildx_driver}"
-common_output_args=("${common_build_args[@]}")
+# Bash 3.2 treats an empty array as unset under nounset.
+common_output_args=(${common_build_args[@]+"${common_build_args[@]}"})
 common_output_args+=("${CETIRUN_SBOM_ATTESTATION_ARGS[@]}")
 if [ "${push}" = "true" ]; then
   common_output_args+=(--push)
@@ -93,7 +94,7 @@ if [[ "${CETIRUN_INTERNAL_PREFLIGHT_PASSED:-false}" != true || "${1:-}" == --pre
       --target "${preflight_target}" --no-cache-filter build-preflight-npm,build-preflight --output type=cacheonly \
       --build-arg "NPM_REGISTRY=${preflight_npm_registry}" \
       --build-arg "OPENCLAW_NPM_REGISTRY=${preflight_openclaw_registry}" \
-      "${common_build_args[@]}" "${context_dir}"; then
+      ${common_build_args[@]+"${common_build_args[@]}"} "${context_dir}"; then
     echo "Buildx preflight failed; no images were built by this invocation. Check the worker's openat2 support, Node/npm registry access, and BuildKit support in the output above." >&2
     exit 1
   fi
