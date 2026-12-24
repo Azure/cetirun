@@ -2263,6 +2263,21 @@ def _collect_pod_addresses(target, runner, nodes):
         node["podAddresses"] = by_node[node["name"]]
 
 
+def _collect_router_addresses(target, runner, nodes):
+    # Cilium publishes the addresses of its own router interface as CiliumInternalIP.
+    projection = (
+        r'jsonpath={range .items[*]}{.metadata.name}{"\t"}'
+        r'{.spec.addresses[?(@.type=="CiliumInternalIP")].ip}{"\n"}{end}'
+    )
+    command = runner.kubectl_command(target, ["get", "ciliumnodes.cilium.io", "-o", projection])
+    by_node = {}
+    for row in runner.run_command(command).splitlines():
+        name, _, addresses = row.partition("\t")
+        by_node[name] = [ip for ip in addresses.split() if parse_ipv4_address(ip) is not None]
+    for node in nodes:
+        node["routerAddresses"] = by_node.get(node["name"], [])
+
+
 def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=DEFAULT_FLEX_ELIGIBILITY_LABEL):
     """Collect a read-only cluster snapshot using explicit target flags and optional measurements.
 
@@ -2480,6 +2495,7 @@ def collect_live_snapshot(target, runner, *, measurements=None, flex_label_key=D
             aks_nodes.append(record)
 
     _collect_pod_addresses(target, runner, all_node_records)
+    _collect_router_addresses(target, runner, all_node_records)
     flex_node_names = {node["name"] for node in flex_nodes if node.get("name")}
     flex_gw_node_names = {node["name"] for node in flex_gateway_nodes if node.get("name")}
     aks_system_nodes = {
@@ -3839,15 +3855,22 @@ def _all_node_records(nodes):
 
 
 def _check_pod_cidr_hosts(nodes):
-    """Compare active Pod addresses with the IPv4 addresses Unbounded assigns to unbounded0."""
+    """Verify that Cilium holds the IPv4 addresses Unbounded assigns to unbounded0 and no active Pod uses them."""
     reserved = {}
     missing = set()
+    unreserved = []
     for node in nodes:
         net = parse_ipv4_cidr(node.get("podCIDR"))
         if net is None or net.num_addresses < 2:
             missing.add(node["name"])
-        else:
-            reserved[str(net[1])] = node["name"]
+            continue
+        ip = str(net[1])
+        reserved[ip] = node["name"]
+        routers = node.get("routerAddresses")
+        if not isinstance(routers, list) or not routers:
+            missing.add(node["name"])
+        elif ip not in routers:
+            unreserved.append({"node": node["name"], "ip": ip, "routerAddresses": routers})
 
     conflicts = []
     for node in nodes:
@@ -3873,6 +3896,8 @@ def _check_pod_cidr_hosts(nodes):
                 })
     if conflicts:
         return _check_entry("pod-cidr-hosts", "failed", "pod-ip-conflicts-with-reserved-host", {"conflicts": conflicts})
+    if unreserved:
+        return _check_entry("pod-cidr-hosts", "failed", "host-address-not-reserved-by-cilium", {"unreserved": unreserved})
     if missing or not nodes:
         return _check_entry("pod-cidr-hosts", "blocked", "incomplete-pod-address-inventory", {"missingNodes": sorted(missing)})
     return _check_entry("pod-cidr-hosts", "passed", "no-pod-ip-conflicts-with-reserved-hosts")
@@ -11731,6 +11756,7 @@ def evaluate_verify_governance(
                             live_aks_sys.add(nm)
 
                 _collect_pod_addresses(target, runner, live_all_node_records)
+                _collect_router_addresses(target, runner, live_all_node_records)
                 pod_host_check = _check_pod_cidr_hosts(live_all_node_records)
                 if pod_host_check["status"] != "passed":
                     coexistence_gate_err = pod_host_check["reason"]

@@ -348,6 +348,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-system/virtualMachines/0",
                     "podCIDR": "10.83.0.0/24",
                     "podAddresses": [{"namespace": "kube-system", "pod": "dns", "ip": "10.83.0.2"}],
+                    "routerAddresses": ["10.83.0.1"],
                     "ready": True,
                     "internalIPs": ["10.81.1.4"],
                     "externalIPs": [],
@@ -364,6 +365,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/0",
                     "podCIDR": "10.83.1.0/24",
                     "podAddresses": [],
+                    "routerAddresses": ["10.83.1.1"],
                     "ready": True,
                     "internalIPs": ["10.81.1.5"],
                     "externalIPs": ["198.51.100.50"],
@@ -380,6 +382,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "providerID": "azure:///subscriptions/example-subscription/resourceGroups/example-rg/providers/Microsoft.Compute/virtualMachineScaleSets/aks-extgw1/virtualMachines/1",
                     "podCIDR": "10.83.2.0/24",
                     "podAddresses": [],
+                    "routerAddresses": ["10.83.2.1"],
                     "ready": True,
                     "internalIPs": ["10.81.1.6"],
                     "externalIPs": ["198.51.100.51"],
@@ -397,6 +400,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "providerID": "",
                     "podCIDR": "10.83.128.0/24",
                     "podAddresses": [],
+                    "routerAddresses": ["10.83.128.1"],
                     "ready": True,
                     "internalIPs": ["10.82.1.4"],
                     "externalIPs": [],
@@ -420,6 +424,7 @@ def healthy_snapshot(*, path_mtu=1500):
                     "providerID": "",
                     "podCIDR": "10.83.129.0/24",
                     "podAddresses": [],
+                    "routerAddresses": ["10.83.129.1"],
                     "ready": True,
                     "internalIPs": ["10.82.1.11"],
                     "externalIPs": [],
@@ -2108,6 +2113,7 @@ def _make_healthy_live_runner(
     site_tunnel_protocol="WireGuard",
     node_pod_cidr_override=None,
     pod_address_rows="kube-system\tdns\taks-system-0\t\tRunning\t10.83.0.2\t10.83.0.2\n",
+    router_address_rows=None,
     site_local_cidrs_override=None,
     site_non_masquerade_cidrs=None,
     flex_gw_routed_cidrs_override=None,
@@ -3246,6 +3252,11 @@ def _make_healthy_live_runner(
                     }
                     return completed(json.dumps({"data": cm_data}))
                 get_resource = cmd[cmd.index("get") + 1] if ("get" in cmd and cmd.index("get") + 1 < len(cmd)) else ""
+                if get_resource == "ciliumnodes.cilium.io":
+                    return completed(router_address_rows if router_address_rows is not None else "".join(
+                        f"{node['metadata']['name']}\t{net[1]}\n" for node in _cluster_nodes()
+                        if (net := flex.parse_ipv4_cidr(flex._node_pod_cidr(node["spec"]))) is not None
+                    ))
                 if get_resource == "sites.unbounded-cloud.io":
                     site_proto_field = {"tunnelProtocol": site_tunnel_protocol} if site_tunnel_protocol is not None else {}
                     flex_site_spec = {
@@ -4061,6 +4072,74 @@ class PodCIDRHostReservationTests(unittest.TestCase):
                 runner, _, _ = _make_healthy_live_runner(pod_address_rows=rows)
                 with self.assertRaises(flex.FlexCiliumError):
                     flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+
+    def test_cilium_must_hold_the_first_address_of_every_node(self):
+        rows = (
+            "aks-system-0\t10.83.0.1\naks-extgw1-0\t10.83.1.1 2001:db8::1\naks-extgw1-1\t10.83.2.1\n"
+            "flex-gw-a-01\t10.83.128.1\nflex-site-a-01\t10.83.129.57\n"
+        )
+        runner, _, _ = _make_healthy_live_runner(router_address_rows=rows)
+        snap = flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+        probe = flex.evaluate_probe_environment(valid_target(), snap)
+        status = flex.evaluate_status(valid_target(), snap)
+        self.assertEqual(probe["status"], "failed")
+        self.assertEqual(status["status"], "drifted")
+        self.assertFalse(status["cidrDrift"]["podCidrAligned"])
+        for entries in (probe["checks"], status["findings"]):
+            entry = next(c for c in entries if c["reason"] == "host-address-not-reserved-by-cilium")
+            self.assertEqual(entry["details"]["unreserved"], [
+                {"node": "flex-site-a-01", "ip": "10.83.129.1", "routerAddresses": ["10.83.129.57"]},
+            ])
+        result = flex.evaluate_verify_governance(
+            valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
+            storage_class="flex-nfs-site-a", probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False, runner=runner, poll_interval=0.0,
+        )
+        self.assertIn("host-address-not-reserved-by-cilium", result["delegatedReceiptFailures"])
+        self.assertEqual(runner._test_allocations, [])
+
+    def test_node_without_a_cilium_router_address_cannot_pass(self):
+        others = "aks-extgw1-0\t10.83.1.1\naks-extgw1-1\t10.83.2.1\nflex-gw-a-01\t10.83.128.1\nflex-site-a-01\t10.83.129.1\n"
+        for row in ("", "aks-system-0\t\n", "aks-system-0\tinvalid\n"):
+            with self.subTest(row=row):
+                runner, _, _ = _make_healthy_live_runner(router_address_rows=row + others)
+                snap = flex.collect_live_snapshot(valid_target(), runner, measurements=_synthetic_live_measurements())
+                probe = flex.evaluate_probe_environment(valid_target(), snap)
+                self.assertEqual(probe["status"], "blocked")
+                check = next(c for c in probe["checks"] if c["reason"] == "incomplete-pod-address-inventory")
+                self.assertEqual(check["details"]["missingNodes"], ["aks-system-0"])
+
+    def test_init_container_waits_for_the_host_address_and_hands_it_to_cilium(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        values = yaml.safe_load((EXAMPLES_DIR / "cilium-values.yaml").read_text(encoding="utf-8"))
+        container = next(c for c in values["extraInitContainers"] if c["name"] == "reserve-unbounded-address")
+        self.assertIn(f":v{flex.PINNED_VERSION_MATRIX['cilium']}@sha256:", container["image"])
+        self.assertEqual(container["volumeMounts"], [{"name": "cilium-run", "mountPath": "/var/run/cilium"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ip = Path(tmp, "ip")
+            fake_ip.write_text(
+                '#!/bin/sh\n[ -e "$0.called" ] || { touch "$0.called"; exit 1; }\n'
+                'echo "5: unbounded0    inet 192.0.2.129/32 scope global unbounded0"\n',
+                encoding="utf-8",
+            )
+            fake_ip.chmod(0o755)
+            *shell, script = container["command"]
+            result = subprocess.run(
+                [*shell, script.replace("/var/run/cilium", tmp).replace("sleep 2", "sleep 0")],
+                env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
+                text=True, capture_output=True, timeout=10, check=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), [
+                "Waiting for Unbounded-Net to assign an address to unbounded0",
+                "Reserving 192.0.2.129 for unbounded0",
+            ])
+            self.assertEqual(
+                Path(tmp, "state/globals/node_config.h").read_text(encoding="utf-8"),
+                "/*\n cilium.v4.internal.raw " + "0x0, " * 10 + "0xff, 0xff, 0xc0, 0x0, 0x2, 0x81\n */\n",
+            )
 
 
 class LiveCollectionAndOrchestrationTests(unittest.TestCase):
@@ -11483,6 +11562,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
             "providerID": "",
             "podCIDR": "10.83.192.0/24",
             "podAddresses": [],
+            "routerAddresses": ["10.83.192.1"],
             "ready": True,
             "internalIPs": ["10.82.2.4"],
             "externalIPs": [],
@@ -11613,6 +11693,7 @@ class PR797ReviewHardeningTests(unittest.TestCase):
                 "name": nd_name,
                 "podCIDR": f"10.83.{pod_oct3}.{pod_oct4}/25",
                 "podAddresses": [],
+                "routerAddresses": [f"10.83.{pod_oct3}.{pod_oct4 + 1}"],
                 "internalIPs": [f"10.81.{oct2}.{oct3}"],
             })
             snap_128["cilium"]["bpfCoexistence"]["nodes"][nd_name] = {"nodeDotOneReservedHost": True}

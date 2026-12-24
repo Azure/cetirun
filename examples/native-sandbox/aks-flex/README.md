@@ -292,8 +292,10 @@ kubectl --kubeconfig "$TARGET_KUBECONFIG" --context "$TARGET_CONTEXT" \
      -n unbounded-system rollout status ds/unbounded-net-node --timeout=5m
    ```
 
-   Cilium's Kubernetes IPAM can still assign a host address to a Pod.
-   [Check Pod addresses and local host identities](../../../site/content/en/docs/operations/aks-flex-operations.md#check-reserved-host-addresses)
+   Unbounded-Net uses the first address of each node's Pod range on `unbounded0`, and
+   Cilium's Kubernetes IPAM does not exclude it. The `reserve-unbounded-address` init
+   container makes Cilium keep this address, so that no Pod can get it.
+   [Check router addresses, Pod addresses and local host identities](../../../site/content/en/docs/operations/aks-flex-operations.md#check-reserved-host-addresses)
    on every node, including AKS system nodes. Repeat for new and existing nodes
    during replacement, before a manual drain and after Pods move.
    Stop on a conflict or missing evidence.
@@ -467,10 +469,12 @@ and policy objects (requiring cluster write permissions) before cleaning them up
 1. **Stage 1 read-only preflight (`probe-environment`) and ongoing drift status (`status`):**
 
    Use fresh [measurements](../../../site/content/en/docs/operations/aks-flex-operations.md#collect-the-measurements).
-   Both commands list Pods across all namespaces. With `--snapshot-file`, include
-   `podAddresses` on every node, for example
+   Both commands list `ciliumnodes.cilium.io` and Pods across all namespaces.
+   With `--snapshot-file`, include `podAddresses` on every node, for example
    `[{"namespace":"example","pod":"worker","ip":"192.0.2.130"}]`.
    Use `[]` only when the node has no active Pod IPv4 addresses outside the host network.
+   Also include `routerAddresses`, the `CiliumInternalIP` addresses of the node's
+   `CiliumNode`, for example `["192.0.2.129"]`.
 
    ```bash
    python3 -B scripts/flex-cilium.py probe-environment \
@@ -537,7 +541,7 @@ and policy objects (requiring cluster write permissions) before cleaning them up
 | File | Purpose |
 | --- | --- |
 | [`unbounded-net.yaml`](unbounded-net.yaml) | Pinned Unbounded-Net `Site` (`tunnelProtocol: WireGuard`), `GatewayPool` (`extgw1` + `flex-gw-*`), `SiteGatewayPoolAssignment`, and `GatewayPoolPeering` manifests |
-| [`cilium-values.yaml`](cilium-values.yaml) | Pinned Cilium `1.20.5` values (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR`, `enableIPv4Masquerade: false`, `devices` list, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `MTU: 1420`, bootstrap `operator.tolerations`) |
+| [`cilium-values.yaml`](cilium-values.yaml) | Pinned Cilium `1.20.5` values (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR`, `enableIPv4Masquerade: false`, `devices` list, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `MTU: 1420`, `extraInitContainers` that reserve the `unbounded0` address, bootstrap `operator.tolerations`) |
 | [`csi-driver-nfs-values.yaml`](csi-driver-nfs-values.yaml) | Pinned `csi-driver-nfs v4.11.0` values (controller on AKS system pool, node tolerating Flex taints) |
 | [`nfs-storageclasses.yaml`](nfs-storageclasses.yaml) | Per-pool `nfs.csi.k8s.io` `StorageClass` manifests (`Delete`, `onDelete: delete`, `${pv.metadata.name}`, `nfsvers=4.1`) |
 | [`nfs-exports.example`](nfs-exports.example) | Per-pool `/etc/exports` ACL template (pool worker IPs + dedicated `flex-gw-*` LAN IPs, standard `secure` ports) |
