@@ -393,7 +393,11 @@ By default, the chart enables the desktop, ttyd, and session logging. Keep the
 debug and terminal endpoints behind the intended authenticated path.
 
 OpenClaw uses `/startupz`, `/healthz`, and `/readyz` for startup, liveness, and
-readiness on its gateway port. Hermes uses exec probes in its container. Its
+readiness on its gateway port. If a service refuses a message channel, for
+example because of a wrong token, the Agent stays Ready. Its owner can correct
+the channel in the Agent UI or the terminal.
+
+Hermes uses exec probes in its container. Its
 startup and liveness probes request `/health` on the API port. Its readiness
 probe also checks the Webapp status and the built Webapp assets. Examine the actual StatefulSet,
 because overrides and the way that sidecars handle probes can affect the

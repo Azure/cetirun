@@ -349,10 +349,8 @@ OpenClaw configmap data
 {{ .Files.Get "agents/openclaw/bootstrap/openclaw-plugins.py" | indent 4 }}
   openclaw-doctor.sh: |
 {{ .Files.Get "agents/openclaw/bootstrap/openclaw-doctor.sh" | indent 4 }}
-  {{- if .Values.sandboxWorkload }}
   health-probe.cjs: |
 {{ .Files.Get "agents/openclaw/bootstrap/health-probe.cjs" | indent 4 }}
-  {{- end }}
   init-skills.sh: |
 {{ .Files.Get "configs/init-skills.sh" | indent 4 }}
   session-logger.sh: |

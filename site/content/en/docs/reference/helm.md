@@ -421,7 +421,8 @@ the previous timing, or to any other nonnegative integer, including `0`.
 The readiness command and its 30-second default period do not change.
 
 OpenClaw uses these paths on the gateway port: `/startupz` for startup,
-`/healthz` for liveness, and `/readyz` for readiness. The Hermes startup and
+`/healthz` for liveness, and `/readyz` for readiness. The readiness probe
+ignores message channels that a service refuses. The Hermes startup and
 liveness probes run a lightweight check of `/health` on the API port. The
 Hermes readiness probe also checks the Webapp state, the password provider,
 and the prebuilt assets. These probes do not examine model entitlement or
