@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	helmfixture "github.com/Azure/CetiRun/app/cetirun-operator/internal/helm/testfixture"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -642,36 +643,52 @@ func TestOpenClawPortalSignInRendersTrustedProxyAuth(t *testing.T) {
 		})
 	}
 }
-func TestOpenClawAcpxAgentOverridesUsePluginConfig(t *testing.T) {
-	input := sampleInput("openclaw", "openai", false)
-	input["openclaw"] = map[string]any{
-		"acpx": map[string]any{
-			"agents": map[string]any{
-				"codex": map[string]any{
-					"command": "custom-codex",
-					"args":    []any{"--flag", "value with spaces"},
+
+// An Operator upgrade keeps the chart of each Agent. Earlier charts configure
+// ACPX, and the current chart ignores its settings.
+func TestOpenClawACPXSettingsReachOnlyEarlierCharts(t *testing.T) {
+	for _, earlier := range []bool{false, true} {
+		t.Run(map[bool]string{false: "current chart", true: "earlier chart"}[earlier], func(t *testing.T) {
+			chrt := testChart(t)
+			if earlier {
+				if err := helmfixture.RestorePreProxyContract(chrt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			input := sampleInput("openclaw", "openai", false)
+			input["openclaw"] = map[string]any{
+				"acpx": map[string]any{
+					"agents": map[string]any{
+						"codex": map[string]any{
+							"command": "custom-codex",
+							"args":    []any{"--flag", "value with spaces"},
+						},
+					},
 				},
-			},
-		},
-	}
-	prepared, err := PrepareChart(testChart(t), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtime := object(prepared.Values["runtime"])
-	files := object(runtime["configFiles"])
-	var config map[string]any
-	if err := yaml.Unmarshal([]byte(text(files["openclaw.json"])), &config); err != nil {
-		t.Fatal(err)
-	}
-	plugins := object(config["plugins"])
-	entries := object(plugins["entries"])
-	acpx := object(entries["acpx"])
-	pluginConfig := object(acpx["config"])
-	agents := object(pluginConfig["agents"])
-	codex := object(agents["codex"])
-	if codex["command"] != "custom-codex" || !reflect.DeepEqual(codex["args"], []any{"--flag", "value with spaces"}) {
-		t.Fatalf("ACPX agent override was not rendered into plugin config: %#v", codex)
+			}
+			prepared, err := PrepareChart(chrt, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime := object(prepared.Values["runtime"])
+			files := object(runtime["configFiles"])
+			var config map[string]any
+			if err := yaml.Unmarshal([]byte(text(files["openclaw.json"])), &config); err != nil {
+				t.Fatal(err)
+			}
+			acpx := object(object(object(config["plugins"])["entries"])["acpx"])
+			if !earlier {
+				if len(acpx) != 0 || config["acp"] != nil {
+					t.Fatalf("the current chart configured ACPX: %#v, %#v", acpx, config["acp"])
+				}
+				return
+			}
+			codex := object(object(object(acpx["config"])["agents"])["codex"])
+			if codex["command"] != "custom-codex" || !reflect.DeepEqual(codex["args"], []any{"--flag", "value with spaces"}) ||
+				object(config["acp"])["backend"] != "acpx" {
+				t.Fatalf("the earlier chart did not get its ACPX settings: %#v, %#v", acpx, config["acp"])
+			}
+		})
 	}
 }
 

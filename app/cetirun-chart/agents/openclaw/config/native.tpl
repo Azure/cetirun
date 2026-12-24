@@ -251,29 +251,6 @@ Licensed under the MIT License.
 {{- $pluginsAllow = append $pluginsAllow "feishu" }}
 {{- end }}
 {{- end }}
-{{- /* Enable ACPX plugin when acpx.enabled is true */}}
-{{- if .Values.openclaw.acpx.enabled }}
-{{- $acpxConfig := dict
-  "permissionMode" .Values.openclaw.acpx.permissionMode
-  "nonInteractivePermissions" .Values.openclaw.acpx.nonInteractivePermissions
-}}
-{{- if .Values.openclaw.acpx.agents }}
-{{- $_ := set $acpxConfig "agents" .Values.openclaw.acpx.agents }}
-{{- end }}
-{{- $_ := set $pluginEntries "acpx" (dict "enabled" true "config" $acpxConfig) }}
-{{- /* Explicitly allow the acpx plugin to suppress non-bundled plugin warnings */}}
-{{- if not (has "acpx" $pluginsAllow) }}
-{{- $pluginsAllow = append $pluginsAllow "acpx" }}
-{{- end }}
-{{- $acp := dict
-  "enabled" true
-  "dispatch" (dict "enabled" .Values.openclaw.acpx.dispatch.enabled)
-  "backend" .Values.openclaw.acpx.backend
-  "defaultAgent" .Values.openclaw.acpx.defaultAgent
-  "allowedAgents" .Values.openclaw.acpx.allowedAgents
-}}
-{{- $_ := set $config "acp" $acp }}
-{{- end }}
 {{- if $pluginEntries }}
 {{- $plugins := dig "plugins" (dict) $config }}
 {{- $_ := set $plugins "entries" $pluginEntries }}

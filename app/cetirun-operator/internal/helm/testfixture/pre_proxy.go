@@ -185,6 +185,9 @@ func RestorePreProxyContract(chrt *chart.Chart) error {
 			assets[file.Name] = &file.Data
 		}
 	}
+	if err := restoreRemovedACPX(chrt, assets["agents/openclaw/config/native.tpl"]); err != nil {
+		return err
+	}
 	if err := restoreRemovedTeamsAssets(assets); err != nil {
 		return err
 	}
@@ -859,6 +862,48 @@ func stripCetiAdminSchema(schema []byte) ([]byte, error) {
 		return nil, fmt.Errorf("pre-proxy fixture CetiAdmin schema addition changed")
 	}
 	return append(append([]byte(nil), schema[:start]...), schema[end:]...), nil
+}
+
+// restoreRemovedACPX puts back the ACPX settings that the chart had while the
+// OpenClaw image contained the plugin.
+func restoreRemovedACPX(chrt *chart.Chart, template *[]byte) error {
+	const point = `{{- if $pluginEntries }}
+{{- $plugins := dig "plugins" (dict) $config }}`
+	const acpx = `{{- /* Enable ACPX plugin when acpx.enabled is true */}}
+{{- if .Values.openclaw.acpx.enabled }}
+{{- $acpxConfig := dict
+  "permissionMode" .Values.openclaw.acpx.permissionMode
+  "nonInteractivePermissions" .Values.openclaw.acpx.nonInteractivePermissions
+}}
+{{- if .Values.openclaw.acpx.agents }}
+{{- $_ := set $acpxConfig "agents" .Values.openclaw.acpx.agents }}
+{{- end }}
+{{- $_ := set $pluginEntries "acpx" (dict "enabled" true "config" $acpxConfig) }}
+{{- /* Explicitly allow the acpx plugin to suppress non-bundled plugin warnings */}}
+{{- if not (has "acpx" $pluginsAllow) }}
+{{- $pluginsAllow = append $pluginsAllow "acpx" }}
+{{- end }}
+{{- $acp := dict
+  "enabled" true
+  "dispatch" (dict "enabled" .Values.openclaw.acpx.dispatch.enabled)
+  "backend" .Values.openclaw.acpx.backend
+  "defaultAgent" .Values.openclaw.acpx.defaultAgent
+  "allowedAgents" .Values.openclaw.acpx.allowedAgents
+}}
+{{- $_ := set $config "acp" $acp }}
+{{- end }}
+`
+	openclaw, ok := chrt.Values["openclaw"].(map[string]any)
+	if !ok || template == nil || bytes.Count(*template, []byte(point)) != 1 {
+		return fmt.Errorf("pre-proxy fixture requires the current ACPX removal point")
+	}
+	*template = bytes.Replace(*template, []byte(point), []byte(acpx+point), 1)
+	openclaw["acpx"] = map[string]any{
+		"enabled": true, "dispatch": map[string]any{"enabled": true}, "backend": "acpx",
+		"defaultAgent": "claude", "allowedAgents": []any{"claude", "codex", "opencode"},
+		"permissionMode": "approve-all", "nonInteractivePermissions": "deny", "agents": map[string]any{},
+	}
+	return nil
 }
 
 func restoreRemovedTeamsAssets(assets map[string]*[]byte) error {

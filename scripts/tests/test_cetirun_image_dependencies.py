@@ -463,8 +463,8 @@ npm() {
         )
         self.assertNotIn("openclaw-2026.9.6.tgz", content)
         self.assertIn("--prefix /tmp/openclaw-plugin-prefetch", content)
+        self.assertNotIn("acpx", content.lower())
         expected_plugins = (
-            "acpx",
             "brave-plugin",
             "discord",
             "feishu",
@@ -478,7 +478,7 @@ npm() {
                 self.assertIn(f'openclaw plugins install "npm:{package}"', content)
         self.assertLess(
             content.index("--prefix /tmp/openclaw-plugin-prefetch"),
-            content.index('openclaw plugins install "npm:@openclaw/acpx'),
+            content.index('openclaw plugins install "npm:@openclaw/brave-plugin'),
         )
         self.assertNotIn("openclaw doctor --fix", content)
         match = re.search(
@@ -488,19 +488,15 @@ npm() {
         )
         self.assertIsNotNone(match)
         install = match[1]
-        self.assertIn(
-            'python3 /tmp/prune-acpx-runtime.py /usr/local/share/openclaw-npm/projects "${OPENCLAW_VERSION}"',
-            install,
-        )
         self.assertIn("rm -rf /home/vibe/.openclaw/identity", install)
         self.assertIn("rm -f /home/vibe/.openclaw/openclaw.json", install)
         self.assertNotIn("\nRUN openclaw doctor", content)
         plugin_count = len(expected_plugins)
-        cases = [(fail_at, 0, 0) for fail_at in range(plugin_count + 1)] + [
-            (0, 1, 0), (plugin_count, 1, 0), (0, 0, 1),
+        cases = [(fail_at, 0) for fail_at in range(plugin_count + 1)] + [
+            (0, 1), (plugin_count, 1),
         ]
-        for fail_at, cleanup_exit, prune_exit in cases:
-            with self.subTest(fail_at=fail_at, cleanup_exit=cleanup_exit, prune_exit=prune_exit):
+        for fail_at, cleanup_exit in cases:
+            with self.subTest(fail_at=fail_at, cleanup_exit=cleanup_exit):
                 mocks = (
                     "calls=0\n"
                     "OPENCLAW_VERSION=2026.9.6\n"
@@ -508,9 +504,6 @@ npm() {
                     f'[ "$calls" -ne {fail_at} ]; }}\n'
                     "npm() { return 0; }\n"
                     "find() { return 0; }\n"
-                    "python3() { "
-                    '[ "$*" = "/tmp/prune-acpx-runtime.py /usr/local/share/openclaw-npm/projects 2026.9.6" ] || return 82; '
-                    f"printf '%s\\n' metadata-prune; return {prune_exit}; }}\n"
                     f'rm() {{ printf "%s\\n" "$*"; return {cleanup_exit}; }}\n'
                 )
                 result = subprocess.run(
@@ -519,17 +512,12 @@ npm() {
                     text=True,
                     check=False,
                 )
-                if fail_at or cleanup_exit or prune_exit:
+                if fail_at or cleanup_exit:
                     self.assertNotEqual(result.returncode, 0, result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn("metadata-prune", result.stdout)
                     self.assertIn("-rf /home/vibe/.openclaw/identity", result.stdout)
                     self.assertIn("-f /home/vibe/.openclaw/openclaw.json", result.stdout)
-                if prune_exit:
-                    self.assertIn("metadata-prune", result.stdout)
-                    self.assertNotIn("-rf /home/vibe/.openclaw/identity", result.stdout)
-                    self.assertNotIn("-f /home/vibe/.openclaw/openclaw.json", result.stdout)
 
     def test_runtime_build_receives_the_configured_python_index(self):
         index = "https://packages.example.invalid/simple/"

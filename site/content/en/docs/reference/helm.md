@@ -367,34 +367,6 @@ In that case, or if an older record lacks this information, also set
 `plugins.entries.<channel>.enabled: true` in HOME. Include the channel in
 `plugins.allow`. Explicit opt-outs and denials still apply.
 
-`openclaw.acpx` configures the installed agent communication plugin (ACPX).
-The plugin is enabled by default:
-
-| Value | Default |
-| --- | --- |
-| `openclaw.acpx.enabled` | `true` |
-| `openclaw.acpx.dispatch.enabled` | `true` |
-| `openclaw.acpx.allowedAgents` | `claude`, `codex`, and `opencode` |
-| `openclaw.acpx.permissionMode` | `approve-all` |
-
-With these defaults, OpenClaw can start sessions of the `claude`, `codex`, and
-`opencode` adapters through ACP. `approve-all` approves the tool requests of
-these sessions without a prompt. To change this behavior, set one of these
-values:
-
-- `openclaw.acpx.permissionMode: approve-reads` approves only read requests.
-- `openclaw.acpx.permissionMode: deny-all` refuses all tool requests.
-- `openclaw.acpx.enabled: false` stops the chart from enabling the plugin.
-
-An older HOME has no plugin record. The initializer treats its existing
-entries and permissions as the owner's. In this case, `openclaw.acpx.enabled: false`
-alone can leave ACPX enabled. To disable ACPX, set both
-`openclaw.acpx.enabled: false` and `openclaw.config.plugins.entries.acpx.enabled: false`.
-
-For the Agents that the operator manages, set these values in the operator's
-deployment-wide `cetirun.helmValues`. Before you use the plugin, also examine
-its optional command overrides in `openclaw.acpx.agents`.
-
 `openclaw.git.azureDevOps.enabled` is also `true` by default. At
 initialization, it installs a Git credential helper that gets Azure DevOps
 tokens through `az account get-access-token`. Refer to

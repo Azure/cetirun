@@ -1,19 +1,6 @@
 {
   "native": {
     "openclaw.json": {
-      "acp": {
-        "allowedAgents": [
-          "claude",
-          "codex",
-          "opencode"
-        ],
-        "backend": "acpx",
-        "defaultAgent": "claude",
-        "dispatch": {
-          "enabled": true
-        },
-        "enabled": true
-      },
       "agents": {
         "defaults": {
           "compaction": {
@@ -84,17 +71,9 @@
       },
       "plugins": {
         "allow": [
-          "github",
-          "acpx"
+          "github"
         ],
         "entries": {
-          "acpx": {
-            "config": {
-              "nonInteractivePermissions": "deny",
-              "permissionMode": "approve-all"
-            },
-            "enabled": true
-          },
           "github": {
             "enabled": true
           }

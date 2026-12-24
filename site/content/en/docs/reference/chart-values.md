@@ -156,16 +156,6 @@ Source: [app/cetirun-chart/values.yaml]({{< repo "app/cetirun-chart/values.yaml"
 | `openclaw.portalSignIn` |  | Sign the owner in to the Control UI with their Portal sign-in, and approve their browsers without `openclaw devices approve`. OpenClaw's trusted-proxy mode: the ingress passes only the owner, with the email of their sign-in, through the Istio sidecar or the registered in-Pod mTLS endpoint for a common-executor Sandbox with AgentPolicy ingress.requireMTLS. The gateway token is then the password of loopback clients, such as the Terminal CLI. Plain Sandbox ingress and Tailscale keep token authentication. |
 | `openclaw.portalSignIn.enabled` | `false` |  |
 | `openclaw.config` | Keys: `gateway`, `logging`, `update`, `memory`, and 2 more | OpenClaw gateway configuration (openclaw.json content) |
-| `openclaw.acpx` |  | ACPX plugin configuration (Agent Communication Protocol eXtensions). The CetiRun OpenClaw image installs the matching ACPX package. See https://docs.openclaw.ai/tools/acp-agents for full documentation. |
-| `openclaw.acpx.enabled` | `true` | Enable ACPX plugin and ACP configuration |
-| `openclaw.acpx.dispatch` |  | ACP dispatch configuration (enables agent-to-agent communication) |
-| `openclaw.acpx.dispatch.enabled` | `true` |  |
-| `openclaw.acpx.backend` | `"acpx"` | ACP backend implementation |
-| `openclaw.acpx.defaultAgent` | `"claude"` | Default agent for ACP requests |
-| `openclaw.acpx.allowedAgents` | `["claude", "codex", "opencode"]` | Agents allowed for ACP sessions |
-| `openclaw.acpx.permissionMode` | `"approve-all"` | ACPX plugin permission mode (approve-all, approve-reads, or deny-all) |
-| `openclaw.acpx.nonInteractivePermissions` | `"deny"` | How to handle permission prompts without a TTY (fail or deny). "deny" allows graceful degradation; "fail" aborts the session on prompts. |
-| `openclaw.acpx.agents` | `{}` | Per-agent command overrides for the embedded ACPX runtime. |
 | `openclaw.git` |  | Git credential configuration for Azure DevOps. When enabled, the init container installs a credential helper script that fetches Azure DevOps tokens via Azure CLI (`az account get-access-token`). Users must run `az login` before git operations will work. |
 | `openclaw.git.azureDevOps.enabled` | `true` | Enable Azure DevOps git credential helper |
 | `hermes` |  | Hermes configuration |

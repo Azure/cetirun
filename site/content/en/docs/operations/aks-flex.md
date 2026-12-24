@@ -200,9 +200,12 @@ kubectl get gatewaypools -o wide
 > **Warning:** With `no_root_squash`, each permitted host has root access.
 > Allow only this pool's worker IPs and dedicated Flex gateway LAN IPs, including standby members.
 
-Reserve **about 4 GB per running OpenClaw Agent** on the export in addition to user data.
-OpenClaw 2026.9.6 keeps about 3.5 GB in `~/.openclaw/tmp/plugin-captures` while the gateway runs.
+The OpenClaw images of CetiRun 0.2.4 and earlier contain the ACPX plugin. OpenClaw copies it to `~/.openclaw/tmp/plugin-captures` on every start.
+For each running Agent with such an image, reserve **about 4 GB** on the export in addition to user data.
 Allow space for a second copy per Agent during restarts. [Old captures](../aks-flex-operations/#check-nfs-space-before-restarts) can remain for about an hour.
+
+With later images, OpenClaw copies only the message channel and search plugins that an Agent uses. Reserve up to 500 MB per running Agent.
+[Upgrade the charts](../upgrade/#upgrade-the-agents) of existing Agents to get such an image.
 `Sandbox.spec.storage.home.size` does not enforce a quota on NFS.
 
 A [platform upgrade](../upgrade/#upgrade-the-platform) restarts running Agents. All Agents that share an export can restart at about the same time.
@@ -212,6 +215,7 @@ If the disk limits throughput, use `az disk update` with `--disk-mbps-read-write
 
 | AKS Flex test with OpenClaw 2026.9.6 | Observed result |
 | --- | --- |
+| Agent start without the ACPX plugin and without message channels | `doctor` and the gateway together took about 30 seconds. |
 | Agent start on a dedicated data disk | The Agent wrote about 4 GB, created about 40,000 files and reached `Ready` in about 6 minutes. |
 | Agent start on the OS disk with host caching | The gateway exceeded the 10-minute startup probe limit. |
 | Six simultaneous restarts in test Pods | The Premium SSD v2 disk sustained its 125 MB/s limit for 7 to 10 minutes. Each gateway passed the startup probe within about 4 minutes. |

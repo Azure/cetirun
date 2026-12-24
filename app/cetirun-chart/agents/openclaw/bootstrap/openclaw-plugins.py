@@ -16,7 +16,7 @@ CHANNELS = {
     "discord": ("token",),
     "feishu": ("appSecret",),
 }
-INTEGRATIONS = ("acpx", *SEARCH, *CHANNELS)
+INTEGRATIONS = (*SEARCH, *CHANNELS)
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
@@ -42,16 +42,21 @@ def read_record(path):
                 or selector["chart"] not in SEARCH
                 or (selector["home"] is not None and not isinstance(selector["home"], str))):
             raise ValueError("invalid search selector record")
+    # Earlier charts also managed ACPX. If HOME still has it, it is the owner's.
+    known = ("acpx", *INTEGRATIONS)
     if (set(record) != fields
             or not isinstance(record["allow"], list)
             or not all(isinstance(name, str) for name in record["allow"])
             or not isinstance(record.get("disabled", []), list)
-            or not all(name in INTEGRATIONS for name in record.get("disabled", []))
+            or not all(name in known for name in record.get("disabled", []))
             or not isinstance(record["entries"], dict)
-            or not all(name in INTEGRATIONS and isinstance(value, str) and SHA256.fullmatch(value)
+            or not all(name in known and isinstance(value, str) and SHA256.fullmatch(value)
                        for name, value in record["entries"].items())
             or not isinstance(record["configSHA256"], str) or not SHA256.fullmatch(record["configSHA256"])):
         raise ValueError("invalid plugin record")
+    for names in (record["allow"], record.get("disabled", [])):
+        names[:] = [name for name in names if name != "acpx"]
+    record["entries"].pop("acpx", None)
     return record
 
 
@@ -92,7 +97,7 @@ def has_credential(name, channel):
 
 def activation_fingerprint(name, entry, channel):
     # A disable needs a baseline for the next HOME selection. Never track
-    # credential values or unrelated options such as search mode or ACPX timeout.
+    # credential values or unrelated options such as search mode.
     fields = {"enabled": entry.get("enabled")}
     if name in SEARCH:
         fields["searchConfigured"] = bool(search_key(entry))
