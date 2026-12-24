@@ -2592,6 +2592,7 @@ def _make_healthy_live_runner(
                 kind = manifest["kind"]
                 name = manifest["metadata"]["name"]
                 allocations.append((kind, name))
+                manifest["metadata"]["uid"] = f"{kind.lower()}-uid-{name}"
                 if kind == "Namespace":
                     uid = "probe-ns-uid-1"
                     obj = copy.deepcopy(manifest)
@@ -3178,7 +3179,7 @@ def _make_healthy_live_runner(
                     return completed(json.dumps({"metadata": {"name": "kube-system", "uid": EXAMPLE_CLUSTER_UID}}))
                 if "namespace" in cmd:
                     ns_name = cmd[cmd.index("namespace") + 1]
-                    if ns_lookup_after_lost_create_fails:
+                    if ns_lookup_after_lost_create_fails and ns_name in created_ns:
                         return completed("", returncode=1, stderr="api server unavailable")
                     if ns_name in created_ns:
                         return completed(json.dumps(created_ns[ns_name]))
@@ -4430,6 +4431,289 @@ class LiveCollectionAndOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual(res_wrong_collector["status"], "failed")
         self.assertEqual(res_wrong_collector["mandatoryBaseline"]["adx-mon-flex-mounts"]["status"], "failed")
+
+
+class Stage2ProbeCleanupTests(unittest.TestCase):
+    def verify(self, runner):
+        return flex.evaluate_verify_governance(
+            valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
+            storage_class="flex-nfs-site-a", probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=False, runner=runner, poll_interval=0, cleanup_timeout=0.01,
+        )
+
+    def test_create_timeout_recovers_after_transient_namespace_lookup(self):
+        for failure in ("not-found", "timeout"):
+            with self.subTest(failure=failure):
+                runner, _, deleted = _make_healthy_live_runner()
+                run = runner._run
+                reads = 0
+
+                def lose_response(cmd, **kwargs):
+                    nonlocal reads
+                    result = run(cmd, **kwargs)
+                    if "create" in cmd:
+                        raise subprocess.TimeoutExpired(cmd, 30)
+                    if runner._test_allocations and "namespace" in cmd and "kube-system" not in cmd:
+                        reads += 1
+                        if reads == 1:
+                            if failure == "timeout":
+                                raise subprocess.TimeoutExpired(cmd, 30)
+                            result.stdout = ""
+                    return result
+
+                runner._run = lose_response
+                report = self.verify(runner)
+                cleanup = report["cleanup"]
+                self.assertNotEqual(report["status"], "passed")
+                self.assertIn("stage2-probe:command-unavailable-or-timed-out", cleanup["remainingResources"])
+                self.assertEqual(runner._test_allocations, [("Namespace", cleanup["probeNamespace"])])
+                self.assertEqual(cleanup["probeNamespaceUID"], "probe-ns-uid-1")
+                self.assertEqual(len(deleted), 1)
+                self.assertEqual(deleted[0][0], cleanup["probeNamespace"])
+                self.assertEqual(deleted[0][1]["preconditions"], {"uid": "probe-ns-uid-1", "resourceVersion": "10"})
+
+    def test_namespace_create_without_observable_result_stays_unverified(self):
+        runner, _, deleted = _make_healthy_live_runner()
+        with patch.object(runner, "probe_create_json", side_effect=subprocess.TimeoutExpired("kubectl", 30)):
+            report = self.verify(runner)
+        cleanup = report["cleanup"]
+        self.assertNotEqual(report["status"], "passed")
+        self.assertFalse(cleanup["verified"])
+        self.assertNotIn("probeNamespaceUID", cleanup)
+        self.assertIn(
+            f"namespace/{cleanup['probeNamespace']}(run={cleanup['run']},uid=unknown)",
+            cleanup["remainingResources"],
+        )
+        self.assertEqual(deleted, [])
+
+    def test_existing_namespace_is_never_adopted_even_with_matching_run(self):
+        for race in (False, True):
+            with self.subTest(race=race):
+                runner, _, deleted = _make_healthy_live_runner()
+                run = runner._run
+                run_id = flex.uuid.uuid4()
+                creates = []
+
+                def conflict(cmd, **kwargs):
+                    if "create" in cmd:
+                        creates.append(cmd)
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error from server (AlreadyExists)")
+                    if "namespace" in cmd and "kube-system" not in cmd and (not race or creates):
+                        meta = {
+                            "name": cmd[cmd.index("namespace") + 1], "uid": "existing", "resourceVersion": "20",
+                            "labels": {flex.STAGE2_RUN_LABEL: run_id.hex},
+                        }
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"kind": "Namespace", "metadata": meta}), "")
+                    return run(cmd, **kwargs)
+
+                runner._run = conflict
+                with patch.object(flex.uuid, "uuid4", side_effect=[flex.uuid.uuid4(), flex.uuid.uuid4(), run_id]):
+                    report = self.verify(runner)
+                self.assertEqual(len(creates), int(race))
+                self.assertEqual(deleted, [])
+                self.assertNotEqual(report["status"], "passed")
+                self.assertFalse(report["cleanup"]["verified"])
+                self.assertNotIn("probeNamespaceUID", report["cleanup"])
+
+    def test_namespace_identity_must_match_at_create_recovery_and_delete(self):
+        for phase, field, value in (
+            ("create", "name", "another"), ("create", "labels", {}),
+            ("recover", "name", "another"), ("recover", "labels", {}), ("recover", "uid", "bad uid"),
+            ("delete", "name", "another"), ("delete", "uid", "replaced"), ("delete", "labels", {}),
+            ("delete", "resourceVersion", ""),
+        ):
+            with self.subTest(phase=phase, field=field):
+                runner, _, deleted = _make_healthy_live_runner(ns_create_response_lost=phase != "create")
+                run = runner._run
+                reads = 0
+
+                def change_identity(cmd, **kwargs):
+                    nonlocal reads
+                    result = run(cmd, **kwargs)
+                    if "namespace" in cmd and "kube-system" not in cmd and result.stdout:
+                        reads += 1
+                    elif "create" not in cmd or json.loads(kwargs["input"])["kind"] != "Namespace" or not result.stdout:
+                        return result
+                    if reads == {"create": 0, "recover": 1, "delete": 2}[phase]:
+                        doc = json.loads(result.stdout)
+                        doc["metadata"][field] = value
+                        result.stdout = json.dumps(doc)
+                    return result
+
+                runner._run = change_identity
+                report = self.verify(runner)
+                self.assertEqual(deleted, [])
+                self.assertEqual(len(runner._test_allocations), 1)
+                self.assertNotEqual(report["status"], "passed")
+                self.assertFalse(report["cleanup"]["verified"])
+                if phase != "delete":
+                    self.assertNotIn("probeNamespaceUID", report["cleanup"])
+
+    def test_cleanup_retries_read_without_losing_create_or_lookup_errors(self):
+        for fail_pod in (True, False):
+            with self.subTest(fail_pod=fail_pod):
+                runner, _, deleted = _make_healthy_live_runner(pvc_create_hides_volume_name=True)
+                run = runner._run
+                timed_out = False
+
+                def fail_first_read(cmd, **kwargs):
+                    nonlocal timed_out
+                    result = run(cmd, **kwargs)
+                    if fail_pod and "create" in cmd and json.loads(kwargs["input"])["kind"] == "Pod":
+                        result.returncode = 1
+                    if runner._test_allocations and "namespace" in cmd and "kube-system" not in cmd and not timed_out:
+                        timed_out = True
+                        raise subprocess.TimeoutExpired(cmd, 30)
+                    return result
+
+                runner._run = fail_first_read
+                report = self.verify(runner)
+                cleanup = report["cleanup"]
+                self.assertNotEqual(report["status"], "passed")
+                self.assertFalse(cleanup["verified"])
+                self.assertIn("stage2-cleanup:command-unavailable-or-timed-out", cleanup["remainingResources"])
+                if fail_pod:
+                    self.assertIn("stage2-probe:command-failed:kubectl-create:exit-1", cleanup["remainingResources"])
+                self.assertEqual(cleanup["boundPV"]["uid"], "pv-uid-flex-home-probe")
+                self.assertEqual(len(deleted), 1)
+                self.assertEqual(deleted[0][1]["preconditions"]["uid"], "probe-ns-uid-1")
+
+    def test_cleanup_retries_cluster_lookup_only_on_command_failures(self):
+        for fault, expected_reads in (
+            ("timeout-once", 2), ("persistent", 3), ("changed-uid", 1), ("missing-uid", 1),
+        ):
+            with self.subTest(fault=fault):
+                runner, _, deleted = _make_healthy_live_runner()
+                run = runner._run
+                reads = 0
+
+                def lookup(cmd, **kwargs):
+                    nonlocal reads
+                    if runner._test_allocations and "get" in cmd and "namespace" in cmd and "kube-system" in cmd:
+                        reads += 1
+                        if fault == "timeout-once" and reads == 1:
+                            raise subprocess.TimeoutExpired(cmd, 30)
+                        if fault == "persistent":
+                            return subprocess.CompletedProcess(cmd, 1, "", "untrusted output")
+                        if fault in ("changed-uid", "missing-uid"):
+                            meta = {"name": "kube-system"}
+                            if fault == "changed-uid":
+                                meta["uid"] = "different-cluster"
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"metadata": meta}), "")
+                    return run(cmd, **kwargs)
+
+                runner._run = lookup
+                report = self.verify(runner)
+                cleanup = report["cleanup"]
+                self.assertEqual(reads, expected_reads)
+                self.assertNotEqual(report["status"], "passed")
+                self.assertFalse(cleanup["verified"])
+                self.assertNotIn("untrusted output", json.dumps(report))
+                if fault == "timeout-once":
+                    self.assertEqual(len(deleted), 1)
+                    self.assertEqual(deleted[0][0], cleanup["probeNamespace"])
+                    self.assertEqual(deleted[0][1]["preconditions"], {"uid": "probe-ns-uid-1", "resourceVersion": "10"})
+                    self.assertEqual(cleanup["remainingResources"], ["stage2-cleanup:command-unavailable-or-timed-out"])
+                else:
+                    self.assertEqual(deleted, [])
+                    self.assertTrue(any(item.startswith("namespace/") for item in cleanup["remainingResources"]))
+                    if fault == "persistent":
+                        self.assertIn("stage2-cleanup:command-failed:kubectl:exit-1", cleanup["remainingResources"])
+                        self.assertIn("stage2-cleanup:kube-system-lookup-unconfirmed", cleanup["remainingResources"])
+                    else:
+                        self.assertIn("stage2-cleanup:cluster-uid-mismatch-during-cleanup", cleanup["remainingResources"])
+
+    def test_failures_after_create_keep_the_error_and_cleanup_receipt(self):
+        for kind, reason in (
+            ("Telemetry", "telemetry-create:command-failed:kubectl-create:exit-1"),
+            ("Pod", "probe-resource-ownership-mismatch"),
+            ("PersistentVolumeClaim", "unexpected-create-error:RuntimeError"),
+        ):
+            with self.subTest(kind=kind):
+                runner, _, deleted = _make_healthy_live_runner()
+                create = runner.probe_create_json
+
+                def fail_after_create(target, manifest):
+                    obj = create(target, manifest)
+                    if manifest["kind"] == kind:
+                        if kind == "Telemetry":
+                            raise flex.FlexCiliumError("command-failed:kubectl-create:exit-1")
+                        if kind == "Pod":
+                            obj["metadata"]["name"] = "other"
+                        else:
+                            raise RuntimeError("untrusted output")
+                    return obj
+
+                runner.probe_create_json = fail_after_create
+                report = self.verify(runner)
+                self.assertNotEqual(report["status"], "passed")
+                self.assertIn(f"stage2-probe:{reason}", report["cleanup"]["remainingResources"])
+                self.assertNotIn("untrusted output", json.dumps(report))
+                self.assertEqual(len(deleted), 1)
+                if kind == "PersistentVolumeClaim":
+                    self.assertEqual(report["cleanup"]["probePVC"]["uid"], "pvc-uid-flex-home-probe")
+                    self.assertEqual(report["cleanup"]["boundPV"]["uid"], "pv-uid-flex-home-probe")
+
+    def test_interrupt_during_cleanup_preserves_create_failure_and_namespace_uid(self):
+        runner, _, _ = _make_healthy_live_runner(ns_create_response_lost=True)
+        with patch.object(runner, "probe_delete_namespace_preconditioned", side_effect=KeyboardInterrupt):
+            with self.assertRaises(flex.FlexCiliumInterruptedError) as raised:
+                self.verify(runner)
+        cleanup = raised.exception.cleanup
+        self.assertFalse(cleanup["verified"])
+        self.assertEqual(cleanup["probeNamespaceUID"], "probe-ns-uid-1")
+        self.assertIn("stage2-probe:command-failed:kubectl-create:exit-1", cleanup["remainingResources"])
+        self.assertTrue(any(r.startswith("namespace/") for r in cleanup["remainingResources"]))
+
+    def test_failed_pv_recheck_does_not_report_a_deleted_namespace(self):
+        runner, _, deleted = _make_healthy_live_runner(interrupt_on_create_pod="aks-witness")
+        get = runner.kubectl_get_absent_ok
+
+        def fail_after_delete(target, args, **kwargs):
+            if deleted and args[:2] == ["get", "pv"]:
+                raise flex.FlexCiliumError("command-unavailable-or-timed-out")
+            return get(target, args, **kwargs)
+
+        runner.kubectl_get_absent_ok = fail_after_delete
+        with self.assertRaises(flex.FlexCiliumInterruptedError) as raised:
+            self.verify(runner)
+        remaining = raised.exception.cleanup["remainingResources"]
+        self.assertIn("pv/pv-flex-home-probe(uid=pv-uid-flex-home-probe)", remaining)
+        self.assertFalse(any(r.startswith("namespace/") for r in remaining))
+
+    def test_interrupted_claim_creation_rejects_untrusted_storage_receipts_without_skipping_delete(self):
+        for fault in ("pvc-metadata", "pvc-label", "pv-name", "pv-claim", "pv-metadata", "lookup-error"):
+            with self.subTest(fault=fault):
+                runner, _, deleted = _make_healthy_live_runner()
+                run = runner._run
+
+                def interrupt_claim(cmd, **kwargs):
+                    result = run(cmd, **kwargs)
+                    if "create" in cmd and json.loads(kwargs["input"])["kind"] == "PersistentVolumeClaim":
+                        raise KeyboardInterrupt
+                    if result.stdout and "get" in cmd and ("pvc" in cmd or "pv-flex-home-probe" in cmd):
+                        obj = json.loads(result.stdout)
+                        if fault == "lookup-error":
+                            raise RuntimeError("untrusted output")
+                        if (fault == "pvc-metadata" and "pvc" in cmd) or (fault == "pv-metadata" and "pv" in cmd):
+                            obj["metadata"] = None
+                        elif fault == "pvc-label" and "pvc" in cmd:
+                            obj["metadata"]["labels"] = {}
+                        elif fault == "pv-name" and "pv" in cmd:
+                            obj["metadata"]["name"] = "other"
+                        elif fault == "pv-claim" and "pv" in cmd:
+                            obj["spec"]["claimRef"]["uid"] = "other"
+                        result.stdout = json.dumps(obj)
+                    return result
+
+                runner._run = interrupt_claim
+                with self.assertRaises(flex.FlexCiliumInterruptedError) as interrupted:
+                    self.verify(runner)
+                cleanup = interrupted.exception.cleanup
+                self.assertEqual(len(deleted), 1)
+                self.assertFalse(cleanup["verified"])
+                self.assertFalse(cleanup.get("boundPV", {}).get("uid"))
+                self.assertTrue(any(r.startswith("pvc/") for r in cleanup["remainingResources"]))
 
 
 class DelegatedTimeoutAndCleanupTests(unittest.TestCase):
@@ -6636,6 +6920,34 @@ class Round10ReviewHardeningTests(unittest.TestCase):
             "otherPoolWitnessReachable": True,
         }
         return recovery_ev, isolation_ev
+
+    def test_telemetry_create_denial_blocks_even_with_verified_strict_mtls(self):
+        runner, _, deleted = _make_healthy_live_runner(include_kata_pool=True)
+        run = runner._run
+
+        def deny_telemetry(cmd, **kwargs):
+            if "create" in cmd and json.loads(kwargs["input"])["kind"] == "Telemetry":
+                return subprocess.CompletedProcess(cmd, 7, "untrusted stdout", "untrusted stderr")
+            return run(cmd, **kwargs)
+
+        runner._run = deny_telemetry
+        recovery, isolation = self._live_supplements()
+        report = flex.evaluate_verify_governance(
+            valid_target(), runtime_class="flex-site-a", runtime_handler="runc",
+            storage_class="flex-nfs-site-a", probe_image=EXAMPLE_PROBE_IMAGE,
+            kata_pool_present=True, management_target="192.0.2.5:443",
+            cidr_restricted_witness=EXAMPLE_CIDR_RESTRICTED_WITNESS,
+            cidr_outside_witness=EXAMPLE_CIDR_OUTSIDE_WITNESS,
+            recovery_evidence=recovery, isolation_evidence=isolation, runner=runner, poll_interval=0,
+        )
+        self.assertEqual(report["summary"]["mandatoryPassed"], report["summary"]["mandatoryTotal"])
+        self.assertEqual(report["mandatoryBaseline"]["sidecar-strict-mtls-clusterip"]["status"], "passed")
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(report["cleanup"]["remainingResources"], [
+            "stage2-probe:telemetry-create:command-failed:kubectl-create:exit-7",
+        ])
+        self.assertNotIn("untrusted", json.dumps(report))
 
     def test_live_no_kata_pool_checks_live_pool_inventory_and_blocks_when_kata_present_or_unavailable(self):
         recovery_ev, isolation_ev = self._live_supplements()
