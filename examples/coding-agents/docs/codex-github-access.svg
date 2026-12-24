@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="700" viewBox="0 0 1280 700" role="img" aria-labelledby="title description">
+  <title id="title">Codex read-only GitHub access</title>
+  <desc id="description">A synthetic Portal card shows an Agent-bound selected-repository grant with read permissions. Codex sends read-only tool requests through Connections MCP to the Broker, which issues a short-lived repository-limited GitHub App token. The GitHub token stays outside the Agent; a Pod-bound proof authenticates MCP calls. This connection does not provide Git clone, push, or write operations.</desc>
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#475569"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172554; }
+      .title { font-size: 30px; font-weight: 700; }
+      .subtitle { font-size: 16px; fill: #475569; }
+      .section { font-size: 18px; font-weight: 700; }
+      .heading { font-size: 17px; font-weight: 650; }
+      .body { font-size: 15px; }
+      .small { font-size: 13px; fill: #475569; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; }
+      .panel { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; }
+      .portal { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1.5; }
+      .agent { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.5; }
+      .service { fill: #f5f3ff; stroke: #c4b5fd; stroke-width: 1.5; }
+      .provider { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.5; }
+      .boundary { fill: #fff7ed; stroke: #fdba74; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #2563eb; stroke-width: 2.5; marker-end: url(#arrow-blue); }
+      .grant { fill: none; stroke: #475569; stroke-width: 2; stroke-dasharray: 6 5; marker-end: url(#arrow-slate); }
+    </style>
+  </defs>
+
+  <rect width="1280" height="700" fill="#fff"/>
+  <text x="32" y="46" class="title">Codex | Read-only GitHub access</text>
+  <text x="32" y="76" class="subtitle">Synthetic example | selected repositories | one explicit Agent binding</text>
+
+  <g aria-label="Synthetic Portal identity card">
+    <rect x="32" y="104" width="1216" height="208" rx="14" class="portal"/>
+    <text x="56" y="136" class="section">Portal | coding-codex | Identities</text>
+    <rect x="56" y="154" width="1168" height="132" rx="10" fill="#fff" stroke="#e2e8f0"/>
+    <text x="80" y="186" class="heading">GitHub</text>
+    <rect x="174" y="165" width="206" height="30" rx="15" fill="#f1f5f9"/>
+    <text x="190" y="185" class="small">Selected repositories</text>
+    <circle cx="412" cy="180" r="5" fill="#16a34a"/>
+    <text x="426" y="185" class="body">Connected</text>
+    <text x="80" y="220" class="body">Acts as example-codex[bot]</text>
+    <text x="80" y="248" class="body">example-org/example-repo</text>
+    <text x="80" y="272" class="small">Code: Read | Pull requests: Read | Issues: Read</text>
+    <text x="696" y="220" class="small">Grant belongs to this Agent.</text>
+    <text x="696" y="246" class="small">The GitHub App installation also limits</text>
+    <text x="696" y="266" class="small">the repositories available to the platform.</text>
+  </g>
+
+  <text x="32" y="352" class="section">Request and credential path</text>
+
+  <g aria-label="Codex Agent">
+    <rect x="32" y="374" width="264" height="150" rx="12" class="agent"/>
+    <text x="52" y="408" class="heading">Codex Agent</text>
+    <text x="52" y="438" class="body">stdio MCP client</text>
+    <text x="52" y="466" class="mono">cetirun-connections</text>
+    <text x="52" y="496" class="small">Read-only tool allowlist</text>
+  </g>
+
+  <g aria-label="Connections MCP service">
+    <rect x="344" y="374" width="264" height="150" rx="12" class="service"/>
+    <text x="364" y="408" class="heading">Connections MCP</text>
+    <text x="364" y="438" class="body">HTTPS + rotating Pod proof</text>
+    <text x="364" y="466" class="body">TLS and Agent validation</text>
+    <text x="364" y="496" class="small">GitHub REST GET only</text>
+  </g>
+
+  <g aria-label="Agent Identity Broker">
+    <rect x="656" y="374" width="264" height="150" rx="12" class="service"/>
+    <text x="676" y="408" class="heading">Agent Identity Broker</text>
+    <text x="676" y="438" class="body">Rechecks the binding</text>
+    <text x="676" y="466" class="body">Issues a short-lived token</text>
+    <text x="676" y="496" class="small">Repository and permission limited</text>
+  </g>
+
+  <g aria-label="GitHub">
+    <rect x="968" y="374" width="280" height="150" rx="12" class="provider"/>
+    <text x="988" y="408" class="heading">GitHub API</text>
+    <text x="988" y="438" class="body">GitHub App installation</text>
+    <text x="988" y="466" class="body">Selected repository only</text>
+    <text x="988" y="496" class="small">Read permissions only</text>
+  </g>
+
+  <path d="M296 448 H344" class="flow"/>
+  <path d="M608 448 H656" class="flow"/>
+  <path d="M920 448 H968" class="flow"/>
+  <path d="M640 286 V338 H788 V374" class="grant"/>
+  <text x="652" y="330" class="small">Owner-approved Agent binding</text>
+
+  <rect x="32" y="558" width="1216" height="106" rx="12" class="boundary"/>
+  <text x="56" y="592" class="heading">Boundary</text>
+  <text x="56" y="620" class="body">This connection provides no Git clone, authenticated push, branch, issue, or pull request writes.</text>
+  <text x="56" y="646" class="small">The GitHub token stays in Broker/MCP; a Pod proof authenticates MCP. Treat repository responses as untrusted.</text>
+</svg>

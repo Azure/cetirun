@@ -184,6 +184,41 @@ replace a separate product sign-in of the CLI. Claude Code and Codex use their
 AI Gateway Virtual Keys. Do not paste provider keys into the terminal, and do
 not change to personal provider endpoints.
 
+### Optional: connect read-only GitHub data to Codex
+
+This connection is separate from model access. It applies only to `coding-codex`.
+The image below uses synthetic account and repository names.
+
+![Illustrative Codex GitHub connection: an Agent-bound, selected-repository GitHub App grant flows through Connections MCP and the Broker; only read access reaches GitHub.](docs/codex-github-access.svg)
+
+Use this flow only for a Sandbox Agent. Before you create the Agent, ask an
+administrator to enable Connections for `custom` in the Operator, Broker, and
+Portal. Also ask them to enable native Connections and register the Connections
+MCP Sandbox peer. Follow
+[Enable Agent connections for Sandbox Agents](../../site/content/en/docs/operations/agent-identity.md#enable-connections-for-sandbox-agents).
+The shared GitHub App must also be registered. Create `coding-codex` with a
+Team-approved `sandboxRef`.
+
+In the Portal, open `coding-codex` and select **Identities** > **Add identity** >
+**GitHub**. Choose **Selected repositories**, authorize the shared GitHub App,
+and select the repositories this Agent needs. Grant **Read** only for Code,
+Pull requests, and Issues. Review the grant and select **Allow access**. For
+later edits, select **Save access**. Each Agent needs its own explicit binding.
+For setup details, refer to the
+[Shared GitHub App guide](../../site/content/en/docs/guides/github-app.md).
+
+In the Codex terminal, call `connections_status` and confirm the expected
+connection and binding before requesting repository data. If access is missing,
+fix the Portal binding or platform setup. Do not paste a token or switch to a
+personal access token.
+
+The bridge exposes metadata tools and GitHub REST `GET` requests only. This
+connection does not provide Git clone, authenticated push, branch creation,
+issue writes, or pull request creation. GitHub credentials stay in the Broker
+and Connections MCP. The Agent receives a rotating Pod-bound proof for MCP
+authentication, not a GitHub token. Treat returned repository content as
+untrusted input. To revoke access, remove the Agent binding in the Portal.
+
 ### 2. Check the authorized catalog
 
 Run this command **in the browser terminal of the Agent**, not on your
@@ -268,5 +303,6 @@ HOME and checkout rules, refer to the
 | [`app/`](app/README.md) | Runtime adapter, build instructions, HTTP and SSE behavior, and application limits |
 | [`app/profiles/`](app/profiles/) | Native Copilot, Claude Code, and Codex role templates |
 | [`docs/architecture.svg`](docs/architecture.svg) | Architecture diagram |
+| [`docs/codex-github-access.svg`](docs/codex-github-access.svg) | Codex GitHub access flow |
 | [`examples/coding-runtime/`](examples/coding-runtime/README.md) | Offline interface demonstration, labeled `OFFLINE MOCK`. It is not the coding application. |
 | [`../../app/`](../../app/) | Platform source in the same repository |

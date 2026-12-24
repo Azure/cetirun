@@ -12,12 +12,15 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 from urllib.parse import urlsplit, urlunsplit
 import urllib.error
 import urllib.request
+
+import connections
 
 
 RUNTIMES = ("copilot", "claude", "codex")
@@ -205,6 +208,19 @@ def launch(runtime, gateway, model, home, interactive=False, memory_mode=""):
                     "CETIRUN_MEMORY_ROOT", "CETIRUN_MEMORY_NO_CAPTURE", "CETIRUN_MEMORY_NO_MEMORY",
                 )},
             }
+        if runtime == "codex":
+            try:
+                configured_connections = connections.configuration(env)
+            except ValueError:
+                raise RuntimeErrorCode("connections_configuration_invalid", 503) from None
+            if configured_connections is not None:
+                mcp["cetirun-connections"] = {
+                    "command": sys.executable,
+                    "args": [str(Path(__file__).with_name("connections.py"))],
+                    "env": {key: env[key] for key in connections.CONFIG_KEYS},
+                    "required": True,
+                    "tools": {name: {"approval_mode": "approve"} for name in connections.TOOLS},
+                }
         context = {"instructions": instructions, "baseline": baseline, "skills": skills,
                    "canonical": canonical, "root": root, "mcp": mcp}
         if runtime == "copilot":
@@ -313,7 +329,7 @@ def command(runtime, gateway, model, interactive=False, context=None):
             "-c", "developer_instructions=" + toml_value(context["instructions"]),
             "-c", "skills.include_instructions=true",
             "-c", "skills.config=" + toml_value([{
-                "name": "cetirun-memory", "enabled": bool(mcp),
+                "name": "cetirun-memory", "enabled": "cetirun-memory" in mcp,
             }]),
             "-c", "mcp_servers=" + toml_value(mcp),
         ]
