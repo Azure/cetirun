@@ -51,21 +51,21 @@ agent_prepare_home() {
 }
 
 # Earlier images contained the ACPX plugin, so HOME can have its install record
-# and its settings. The first start with a later image removes them and adds
-# "acpx-retired" to the marker. From then on, a record belongs to the owner, even
-# if the plugin is missing because it was only installed in the previous Pod.
+# and its settings. The first complete start with a later image removes them and
+# adds "acpx-retired" to the marker, also if the record is not readable. From then
+# on, a record belongs to the owner, even if the plugin is missing because it was
+# only installed in the previous Pod.
 find_acpx_state() {
   for package in "$SOURCE_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx; do
     [ ! -d "$package" ] || { printf 'in-image\n'; return; }
   done
-  case "$(cat "$native_marker" 2>/dev/null)" in *acpx-retired*) printf 'retired\n'; return ;; esac
+  if [ -e "$native_marker" ]; then
+    marker=$(cat "$native_marker" 2>/dev/null) || marker=acpx-retired
+    case "$marker" in *acpx-retired*) printf 'retired\n'; return ;; esac
+  fi
   result=0
   missing_plugin_record find acpx || result=$?
-  case "$result" in
-    0) printf 'missing\n' ;;
-    3) printf 'retired\n' ;;
-    *) printf 'unknown\n' ;;
-  esac
+  if [ "$result" -eq 3 ]; then printf 'retired\n'; else printf 'missing\n'; fi
 }
 
 # HOMEs of earlier images have install records for the plugins of these images.
@@ -107,13 +107,17 @@ PY
 
 # Print a line for each ACPX plugin that OpenClaw finds without an install
 # record: through `plugins.load.paths` of the configuration $1, and in the
-# extension directories of HOME and of the workspaces.
+# extension directories of HOME and of the workspaces. If the record is not
+# readable, the plugin can also be in the npm and git directories of OpenClaw.
 find_own_acpx() {
-  jq -r '
-    (.plugins.load.paths // [])[],
-    (("~", .agents.defaults.workspace // "~/.openclaw/workspace", (.agents.list // [])[].workspace // empty)
-      | "\(.)/.openclaw/extensions")
-  ' "$1" 2>/dev/null | while IFS= read -r path; do
+  {
+    jq -r '
+      (.plugins.load.paths // [])[],
+      (("~", .agents.defaults.workspace // "~/.openclaw/workspace", (.agents.list // [])[].workspace // empty)
+        | "\(.)/.openclaw/extensions")
+    ' "$1" 2>/dev/null || :
+    printf '%s\n' "$TARGET_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx "$TARGET_HOME"/.openclaw/git/*/repo
+  } | while IFS= read -r path; do
     case "$path" in
       "$RUNTIME_HOME"/*) path=$TARGET_HOME${path#"$RUNTIME_HOME"} ;;
       /*) ;;
@@ -325,11 +329,11 @@ agent_verify() {
   jq -e 'type == "object"' "$config" >/dev/null 2>&1 ||
     { init_error "OpenClawConfigInvalid"; return 1; }
   # Do this last, so that the next start continues after an interruption.
-  if [ "$acpx_state" = missing ] && missing_plugin_record remove acpx; then acpx_state=retired; fi
-  if [ "$acpx_state" = retired ]; then
-    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1 acpx-retired
-  else
+  if [ "$acpx_state" = missing ]; then missing_plugin_record remove acpx || :; fi
+  if [ "$acpx_state" = in-image ]; then
     home_write_marker "$LEGACY_HOME_MARKER" initialized-v1
+  else
+    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1 acpx-retired
   fi
 }
 

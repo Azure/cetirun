@@ -273,6 +273,17 @@ def fail_to_replace(agent, name):
     return stub
 
 
+def fail_command(agent, command, argument, pattern):
+    """Let a command fail if its argument with this number matches the pattern."""
+    stub = agent["binaries"] / command
+    stub.write_text(
+        f'#!/bin/sh\ncase "${argument}" in {pattern}) exit 1;; esac\n'
+        f'exec "{shutil.which(command)}" "$@"\n'
+    )
+    stub.chmod(0o755)
+    return stub
+
+
 def write_openclaw_plugin(agent, directory, name):
     plugin = agent["target"] / ".openclaw" / directory
     plugin.mkdir(parents=True)
@@ -360,6 +371,7 @@ def test_retired_acpx_without_an_install_record_does_not_survive_initialization(
     assert "acp" not in current
     assert "acpx" not in current["plugins"]["allow"] and "acpx" not in current["plugins"]["entries"]
 
+
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("failed", ["openclaw.json", ".cetirun-plugins.json", ".initialized"])
 def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
@@ -374,21 +386,6 @@ def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
     assert "acpx" not in current["plugins"]["allow"] and "acpx" not in current["plugins"]["entries"]
     assert "acpx" not in openclaw_install_records(agent)
 
-
-@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-def test_failed_acpx_record_removal_is_repeated_at_the_next_start(agent):
-    configure_retired_acpx(agent, managed=3)
-    stub = agent["binaries"] / "python3"
-    stub.write_text(f'#!/bin/sh\n[ "$3" != remove ] || exit 1\nexec "{shutil.which("python3")}" "$@"\n')
-    stub.chmod(0o755)
-    result = run(agent)
-    assert result.returncode == 0, result.stderr
-    assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
-    assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
-    stub.unlink()
-    assert run(agent).returncode == 0
-    assert "acp" not in read_config(agent)
-    assert "acpx" not in openclaw_install_records(agent)
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("managed", [None, 1, 3])
@@ -450,14 +447,26 @@ def test_openclaw_keeps_an_acpx_plugin_without_an_install_record(agent, managed,
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize("earlier_home", [False, True])
+@pytest.mark.parametrize("earlier_home,failed", [
+    (False, None), (True, None), (True, "find"), (True, "remove"), (True, "find|remove"),
+])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_openclaw_keeps_acpx_that_the_owner_installs_later(agent, earlier_home, enabled):
+def test_openclaw_keeps_acpx_that_the_owner_installs_later(agent, earlier_home, failed, enabled):
     if earlier_home:
         configure_retired_acpx(agent, managed=3)
     else:
         set_chart_plugins(agent, github=True)
-    assert run(agent).returncode == 0
+    stub = fail_command(agent, "python3", 3, failed) if failed else None
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    current = read_config(agent)
+    assert "acp" not in current
+    assert "acpx" not in current["plugins"]["allow"] and "acpx" not in current["plugins"]["entries"]
+    if stub:
+        assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
+        assert ("acpx" in openclaw_install_records(agent)) is ("remove" in failed)
+        stub.unlink()
+
     # `npm` in HOME is a link into the container, so a new Pod has only the record of the package.
     write_openclaw_install_records(agent, {"acpx": ACPX_RECORD})
     saved = read_config(agent)
@@ -469,9 +478,12 @@ def test_openclaw_keeps_acpx_that_the_owner_installs_later(agent, earlier_home, 
     stub = fail_to_replace(agent, "openclaw.json")
     assert run(agent).returncode != 0
     stub.unlink()
-    for _ in range(2):
+    for readable_marker in (True, False, True):
+        stub = None if readable_marker else fail_command(agent, "cat", 1, "*/.openclaw/.initialized")
         result = run(agent)
         assert result.returncode == 0, result.stderr
+        if stub:
+            stub.unlink()
         current = read_config(agent)
         assert current["acp"] == saved["acp"]
         assert current["plugins"] == saved["plugins"]
@@ -556,6 +568,7 @@ def test_openclaw_withdraws_acpx_but_keeps_its_options(agent, selection, interru
             assert ("acpx" in plugins["allow"]) is selected
             # Without `enabled: false`, OpenClaw enables a plugin that has options.
             assert plugins["entries"]["acpx"] == {**options, "enabled": selected}
+
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 @pytest.mark.parametrize("options_first", [False, True])
@@ -691,8 +704,12 @@ def test_openclaw_keeps_another_acp_backend_and_acp_settings_of_the_chart(agent)
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-def test_unreadable_openclaw_state_does_not_prevent_initialization(agent):
+@pytest.mark.parametrize("package", [None, "npm/projects/acpx/node_modules/@openclaw/acpx", "git/git-acpx/repo"])
+def test_unreadable_openclaw_state_does_not_prevent_initialization(agent, package):
     saved = configure_retired_acpx(agent)
+    if package:
+        (agent["target"] / ".openclaw/npm").unlink()
+        write_openclaw_plugin(agent, package, "acpx")
     state = agent["target"] / ".openclaw/state/openclaw.sqlite"
     readable = state.read_bytes()
     state.write_text("secret-test-sentinel")
@@ -701,11 +718,18 @@ def test_unreadable_openclaw_state_does_not_prevent_initialization(agent):
     assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
     assert "secret-test-sentinel" not in result.stderr + result.stdout
     assert state.read_text() == "secret-test-sentinel"
-    assert read_config(agent)["acp"] == saved["acp"]
+    current = read_config(agent)
+    if package:
+        assert current["acp"] == saved["acp"]
+        assert current["plugins"]["entries"]["acpx"] == saved["plugins"]["entries"]["acpx"]
+    else:
+        assert "acp" not in current
+        assert "acpx" not in current["plugins"]["allow"] and "acpx" not in current["plugins"]["entries"]
+    # Only the first start removes something, because later the record can belong to the owner.
     state.write_bytes(readable)
     assert run(agent).returncode == 0
-    assert "acp" not in read_config(agent)
-    assert "acpx" not in openclaw_install_records(agent)
+    assert read_config(agent) == current
+    assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
 
 
 def test_openclaw_disabling_memory_removes_only_platform_plugin_config(agent):
