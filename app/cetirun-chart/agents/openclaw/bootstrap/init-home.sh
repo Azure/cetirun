@@ -47,14 +47,34 @@ agent_prepare_home() {
       home_atomic_copy "$CETIRUN_CONFIG_DIR/user-md" .openclaw/workspace/USER.md 600
     fi
   fi
+  acpx_state=$(find_acpx_state)
+}
+
+# Earlier images contained the ACPX plugin, so HOME can have its install record
+# and its settings. The first start with a later image removes them and adds
+# "acpx-retired" to the marker. From then on, a record belongs to the owner, even
+# if the plugin is missing because it was only installed in the previous Pod.
+find_acpx_state() {
+  for package in "$SOURCE_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx; do
+    [ ! -d "$package" ] || { printf 'in-image\n'; return; }
+  done
+  case "$(cat "$native_marker" 2>/dev/null)" in *acpx-retired*) printf 'retired\n'; return ;; esac
+  result=0
+  missing_plugin_record find acpx || result=$?
+  case "$result" in
+    0) printf 'missing\n' ;;
+    3) printf 'retired\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
 }
 
 # HOMEs of earlier images have install records for the plugins of these images.
 # If the image no longer has such a plugin, OpenClaw tries to repair it at each
-# start. Find the record of the missing plugin $2, and also remove the record if
-# $1 is "remove".
+# start. Return 0 if the plugin $2 has no record or if its package is missing,
+# and also remove the record if $1 is "remove". Return 3 if HOME has the package.
 missing_plugin_record() {
-  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) && [ -f "$database" ] || return 1
+  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) || return 1
+  [ -f "$database" ] || return 0
   result=0
   python3 -I - "$1" "$2" "$database" "$RUNTIME_HOME/.openclaw/npm/" "$TARGET_HOME/.openclaw/npm/" 2>/dev/null <<'PY' || result=$?
 import os
@@ -78,7 +98,7 @@ with sqlite3.connect(path) as database:
             (record,),
         )
 database.close()
-sys.exit(0 if missing else 3)
+sys.exit(0 if missing or not package else 3)
 PY
   [ "$result" -eq 0 ] || [ "$result" -eq 3 ] ||
     printf '[agent-init] WARNING: OpenClaw plugin record cleanup failed\n' >&2
@@ -139,22 +159,17 @@ agent_apply_config() (
     ' "$source" >/dev/null 2>&1 ||
       { init_error "OpenClawNativeModelConfigInvalid"; exit 1; }
   fi
-  # Earlier images contained the ACPX plugin, and earlier charts enabled it. If
-  # HOME has no other copy, continue without these settings. If the plugin is
-  # off, it stays off.
+  # Earlier charts enabled the ACPX plugin of the image. If HOME has no other
+  # copy, continue without these settings. If the plugin is off, it stays off.
   home=$dest
-  retired_acpx=false
-  if missing_plugin_record find acpx; then
-    retired_acpx=true
-    if [ -f "$dest" ] && [ -z "$(find_own_acpx "$dest")" ]; then
-      home=$temp.home
-      (umask 077 && jq '
-        if .plugins.entries.acpx.enabled == false then .
-        else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
-        | if (.acp | type) == "object" and (.acp.backend // "acpx") == "acpx" then del(.acp) else . end
-      ' "$dest" > "$home" 2>/dev/null) ||
-        { init_error "OpenClawConfigApplyFailed"; exit 1; }
-    fi
+  if [ "$acpx_state" = missing ] && [ -f "$dest" ] && [ -z "$(find_own_acpx "$dest")" ]; then
+    home=$temp.home
+    (umask 077 && jq '
+      if .plugins.entries.acpx.enabled == false then .
+      else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
+      | if (.acp | type) == "object" and (.acp.backend // "acpx") == "acpx" then del(.acp) else . end
+    ' "$dest" > "$home" 2>/dev/null) ||
+      { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
   filter='
     . as $inputs
@@ -215,8 +230,6 @@ agent_apply_config() (
   chmod 600 "$temp"
   mv -f "$temp" "$dest"
   if [ -n "$record" ]; then mv -f "$pending" "$state"; fi
-  # Do this last, so that the next start continues after an interruption.
-  if [ "$retired_acpx" = true ]; then missing_plugin_record remove acpx || :; fi
   health_record=$(home_path .openclaw/logs/config-health.json)
   if [ -f "$health_record" ]; then rm -f "$health_record"; fi
   # Without the session log plugin, nothing that it wrote stays to be copied
@@ -311,7 +324,13 @@ agent_verify() {
   config=$(home_path .openclaw/openclaw.json)
   jq -e 'type == "object"' "$config" >/dev/null 2>&1 ||
     { init_error "OpenClawConfigInvalid"; return 1; }
-  home_write_marker "$LEGACY_HOME_MARKER" initialized-v1
+  # Do this last, so that the next start continues after an interruption.
+  if [ "$acpx_state" = missing ] && missing_plugin_record remove acpx; then acpx_state=retired; fi
+  if [ "$acpx_state" = retired ]; then
+    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1 acpx-retired
+  else
+    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1
+  fi
 }
 
 run_agent_init

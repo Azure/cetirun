@@ -190,6 +190,11 @@ def reconcile(config, source, saved, previous):
             # An earlier chart enabled ACPX. If the current chart does not select it,
             # this was only the earlier default, and the settings belong to the owner.
             ours = name in requested
+        if (name == "acpx" and name in entries and "enabled" not in old
+                and name in {*chart_entries, *requested, *old_grants}):
+            # OpenClaw enables a plugin that has options but no switch, and downloads
+            # it if it is missing. Set the switch, so that options do not select ACPX.
+            ours = True
         baselines = disabled_baselines(name)
         if not ours and name in SEARCH and search_key(old) != search_key(entries.get(name, {})):
             # An added HOME key that the chart replaced cannot transfer ownership.

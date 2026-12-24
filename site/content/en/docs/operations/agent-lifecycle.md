@@ -590,8 +590,9 @@ do not include it.
 At the first start after the upgrade, the initializer removes the ACPX settings
 from HOME: `acp`, `plugins.entries.acpx`, and `acpx` in `plugins.allow`. It keeps
 them if the owner added another copy of ACPX. If the owner turned ACPX off, it
-stays off. ACPX settings in `openclaw.config` still apply. The initializer does
-not delete the files in `~/.acpx`.
+stays off. If the owner installs ACPX later, its settings stay. ACPX settings in
+`openclaw.config` still apply, but options alone do not turn it on. The
+initializer does not delete the files in `~/.acpx`.
 
 The new chart ignores `openclaw.acpx`. Remove this value from
 `cetirun.helmValues` after you upgrade all OpenClaw Agents. To run Claude Code
