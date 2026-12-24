@@ -161,10 +161,23 @@ Confirm actual membership in `GatewayPool.status`.
 | Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
 | Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
 | HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. Check [disk capacity and concurrent starts](../aks-flex/#configure-home-on-nfs). |
+| A HOME PV stays `Released` after PVC deletion | [Verify NFS HOME reclamation](#verify-nfs-home-reclamation). |
 | Missing metrics | Check TCP 9090 to the ingestor. Check TCP 10250 to the local kubelet at `status.hostIP` for `/metrics`, `/metrics/cadvisor` and `/metrics/resource`. |
 | The Portal rejects a Team with `invalid_team_binding` | If any allowed Sandbox shows **No Team skills**, clear `spec.skills` and remove `spec.skillStorage` from the Team. For Team skills, use a separate Team with only compatible Sandboxes, such as AKS Kata Sandboxes. |
 | `proxy_attribution_required` | Check `externalTrafficPolicy: Local` and the registered proxy ranges. |
 | Standard creation without Kata | Check `cetirun-portal.features.standardRuntimeEnabled`. Disabling CetiAdmin alone leaves standard creation available. |
+
+### Verify NFS HOME reclamation
+
+`Released` means the claim is gone. The HOME directory can still exist while the CSI controller
+removes its contents. With a `sync` export, cross-site round trips can make a HOME with many files
+much slower to reclaim than a small test volume.
+
+1. Check the PV's `spec.persistentVolumeReclaimPolicy` for `Delete` and the [StorageClass]({{< repo "examples/native-sandbox/aks-flex/nfs-storageclasses.yaml" >}}) for `onDelete: "delete"`.
+   The v4.11.0 driver omits `delete` from the volume handle, so verify that each NFS controller's `--default-ondelete-policy` resolves to `delete`.
+2. Identify the export and subdirectory from `spec.csi.volumeHandle`. Check that PV's events and the controller logs for `DeleteVolume` retries or errors.
+3. Verify that the PV is gone and the NFS server removed the directory without archiving it.
+   Export-wide inode counts alone cannot confirm removal of a specific HOME.
 
 ### Recover the ADX deployment
 
@@ -379,7 +392,8 @@ Keep the server outside `nonMasqueradeCIDRs`. Use the default IPv4 interface and
 
 Use `subDir: "${pv.metadata.name}"` and `nfsvers=4.1,hard,timeo=600,retrans=2`.
 Test volume creation and deletion through each standby member. Replies can take a different path.
-If a new connection times out, NFS retries can restore the controller mount.
+In v4.11.0, `DeleteVolume` does not inherit the `StorageClass` mount options used by `CreateVolume`.
+`flex-cilium.py` rejects unverified overrides for the deletion mount.
 The [routing notes]({{< repo "examples/native-sandbox/aks-flex/README.md" >}}#customer-prerequisites-and-firewall-matrix)
 link to `Azure/unbounded#1308`.
 
