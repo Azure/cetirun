@@ -105,19 +105,44 @@ This occurs once per node. Later Cilium restarts keep the address.
      --version 1.20.5 -f "$WORK/cilium-values.yaml" --wait --timeout 10m
    ```
 
-4. [Check reserved host addresses](#check-reserved-host-addresses). If a Pod has one, Cilium keeps its previous router address on that node.
-   Set `NODE`, `NAMESPACE` and `POD` from `details.conflicts`, and `CILIUM_POD` to the Cilium Pod on that node.
-   Replace both Pods while the node is cordoned.
+4. [Check reserved host addresses](#check-reserved-host-addresses). For each conflict, [replace the Pod](#replace-a-pod-that-has-a-reserved-host-address).
+5. Repeat the checks on all nodes.
+
+### Replace a Pod that has a reserved host address
+
+While a Pod has the address, Cilium keeps its previous router address on that node.
+
+1. Repeat the check before each attempt, because the address can move to a different Pod.
+   Set `NODE`, `NAMESPACE` and `POD` from `details.conflicts`, and find the owner of the Pod.
+   Before the first attempt, also record if the node is already cordoned, for example by a drain.
+
+   ```bash
+   kubectl -n "$NAMESPACE" get pod "$POD" -o custom-columns='POD:.metadata.name,IP:.status.podIP,OWNER:.metadata.ownerReferences[*].kind,NAME:.metadata.ownerReferences[*].name'
+   kubectl get node "$NODE" -o custom-columns='NODE:.metadata.name,CORDONED:.spec.unschedulable'
+   ```
+
+   If `OWNER` is `<none>`, no controller replaces the Pod. In this case, or if you are not sure that the workload can lose the Pod, stop.
+   Plan the recovery with the workload owner.
+2. Cordon the node and evict the Pod. Do not use `kubectl delete pod`, because it ignores disruption budgets.
 
    ```bash
    kubectl cordon "$NODE"
-   kubectl -n "$NAMESPACE" delete pod "$POD"
-   kubectl -n kube-system delete pod "$CILIUM_POD"
-   kubectl -n kube-system rollout status ds/cilium --timeout=5m
-   kubectl uncordon "$NODE"
+   kubectl create --raw "/api/v1/namespaces/$NAMESPACE/pods/$POD/eviction" -f - <<EOF
+   {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "$POD", "namespace": "$NAMESPACE"}}
+   EOF
    ```
 
-5. Repeat the checks on all nodes. If a different Pod took the address in the meantime, repeat step 4 for that Pod.
+   If the API server refuses the eviction, stop and plan the recovery with the workload owner. Do not change the disruption budget.
+3. Check the Pod addresses until no Pod on the node has the reserved address. If a different Pod has it, go back to step 1.
+4. Set `CILIUM_POD` to the Cilium Pod on the node and restart it.
+
+   ```bash
+   kubectl -n kube-system delete pod "$CILIUM_POD"
+   kubectl -n kube-system rollout status ds/cilium --timeout=5m
+   ```
+
+5. Check the host identity, the router address and the Pod addresses of the node again.
+   If they pass and the node was not cordoned before the first attempt, run `kubectl uncordon "$NODE"`. Otherwise, keep the node cordoned.
 
 ## Monitor the sites
 
