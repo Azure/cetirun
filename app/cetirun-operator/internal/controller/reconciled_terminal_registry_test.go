@@ -75,6 +75,9 @@ func TestCommonCustomTerminalAllowsRegistryIsolation(t *testing.T) {
 			if err := f.kube.Get(ctx, client.ObjectKey{Name: workload + "-" + namespace + "-deny-exec"}, policy); err != nil {
 				t.Fatal(err)
 			}
+			if policy.Spec.Validations[0].Message != "kubectl exec is not allowed on CetiRun instance pods; use the Portal Terminal when enabled" {
+				t.Fatal("reconciled exec denial must use runtime-neutral Portal guidance")
+			}
 			if len(policy.Spec.MatchConditions) != 0 {
 				t.Fatal("protected common terminal must not exempt a legacy administration account")
 			}

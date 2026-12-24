@@ -235,6 +235,43 @@ class ImageDependencyTests(unittest.TestCase):
         self.assertIn("Linux Docker Buildx builder", source)
         self.assertIn("remote builders that block this syscall are unsupported", source)
 
+    def test_worker_preflight_reuses_pinned_node_without_expensive_tool_builds(self):
+        dockerfile = (CHART / "Dockerfile.base").read_text()
+        self.assertIn("FROM node-install AS build-preflight-deps\n", dockerfile)
+        self.assertIn("FROM build-preflight-deps AS build-preflight-npm\n", dockerfile)
+        stage = dockerfile.split("FROM build-preflight-npm AS build-preflight\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("--mount=type=bind,source=agents/openclaw/check-openat2.py", stage)
+        self.assertIn("python3 /tmp/check-openat2.py", stage)
+        self.assertNotIn("COPY --from=", stage)
+        self.assertNotIn("NODE_VERSION=", stage)
+
+    def test_worker_preflight_propagates_each_registry_failure(self):
+        dockerfile = (CHART / "Dockerfile.base").read_text()
+        stage = dockerfile.split("FROM build-preflight-deps AS build-preflight-npm\n", 1)[1].split("\nFROM ", 1)[0]
+        command = stage.split("\nRUN ", 1)[1].replace("\\\n", "")
+        mocks = """
+npm() {
+    while [ "$#" -gt 0 ] && [ "$1" != --registry ]; do shift; done
+    shift
+    echo "registry:$1"
+    [ "$1" != "$FAILED_REGISTRY" ]
+}
+"""
+        primary = "https://npm.example.com/"
+        secondary = "https://openclaw-npm.example.com/"
+        for failed_registry, expected in (
+            (primary, [f"registry:{primary}"]),
+            (secondary, [f"registry:{primary}", f"registry:{secondary}"]),
+            ("", [f"registry:{primary}", f"registry:{secondary}"]),
+        ):
+            with self.subTest(failed_registry=failed_registry):
+                result = subprocess.run(["sh", "-c", mocks + command], capture_output=True, text=True,
+                                        env={**os.environ, "NPM_REGISTRY": primary,
+                                             "OPENCLAW_NPM_REGISTRY": secondary,
+                                             "FAILED_REGISTRY": failed_registry})
+                self.assertEqual(result.returncode == 0, not failed_registry, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_openat2_probe_closes_the_successful_descriptor(self):
         probe = self.openat2_probe()
         libc = Mock()

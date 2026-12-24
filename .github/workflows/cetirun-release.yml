@@ -88,6 +88,9 @@ jobs:
         with:
           driver: docker
 
+      - name: Check runtime builder prerequisites
+        run: bash scripts/cetirun-docker-build.sh --preflight-only
+
       - name: Build base image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -178,6 +181,9 @@ jobs:
           registry: ${{ secrets.ACR_REGISTRY }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Check runtime builder prerequisites
+        run: bash scripts/cetirun-docker-build.sh --preflight-only
 
       - name: Build and push base image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

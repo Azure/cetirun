@@ -34,6 +34,28 @@ RUN UNAME_M=$(uname -m) && \
     tar xf /tmp/node.tar.xz -C /usr/local --strip-components=1 && \
     rm /tmp/node.tar.xz
 
+# Probe the actual BuildKit worker without building or exporting the base image.
+# Keep package installation cached, but rerun build-preflight on every invocation.
+FROM node-install AS build-preflight-deps
+RUN for attempt in 1 2 3 4 5; do \
+      tdnf install -y python3 && break; \
+      [ "$attempt" -lt 5 ] || exit 1; tdnf clean all; rm -rf /var/cache/tdnf; sleep $((attempt * 15)); \
+    done && \
+    tdnf clean all
+
+FROM build-preflight-deps AS build-preflight-npm
+ARG NPM_REGISTRY=https://registry.npmjs.org/
+ARG OPENCLAW_NPM_REGISTRY=https://registry.npmjs.org/
+RUN npm view npm version --registry "${NPM_REGISTRY}" --fetch-retries=1 --fetch-timeout=30000 && \
+    if [ "${OPENCLAW_NPM_REGISTRY}" != "${NPM_REGISTRY}" ]; then \
+      npm view npm version --registry "${OPENCLAW_NPM_REGISTRY}" --fetch-retries=1 --fetch-timeout=30000; \
+    fi
+
+FROM build-preflight-npm AS build-preflight
+# The bind mount also checks the BuildKit RUN mount support used by OpenClaw.
+RUN --mount=type=bind,source=agents/openclaw/check-openat2.py,target=/tmp/check-openat2.py \
+    python3 /tmp/check-openat2.py
+
 # ── Build Go tools from source with the pinned fixed Go toolchain ────────────────
 # Upstream release binaries can lag Go stdlib CVE fixes, so build the tools here.
 FROM ${GO_BUILD_IMAGE} AS tailscale-build

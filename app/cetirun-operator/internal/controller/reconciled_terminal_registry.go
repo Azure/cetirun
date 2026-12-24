@@ -49,7 +49,7 @@ func (r *AgentReconciler) ensureCommonTerminalExecPolicy(ctx context.Context, ag
 				Expression: terminalpolicy.AdmissionExpression(namespace, workload+"-0", "cetirun",
 					terminalpolicy.WorkloadName(workload), string(agent.UID)),
 				Reason:  ptr.To(metav1.StatusReasonForbidden),
-				Message: "kubectl exec is not allowed on openclaw pods",
+				Message: "kubectl exec is not allowed on CetiRun instance pods; use the Portal Terminal when enabled",
 			}},
 		},
 	}
