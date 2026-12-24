@@ -121,11 +121,13 @@ COPY agents/hermes/compat/workload_mcp.py /usr/local/lib/hermes-agent/cetirun_co
 COPY agents/hermes/compat/nfs_sqlite.py /usr/local/lib/hermes-agent/cetirun_compat/nfs_sqlite.py
 COPY agents/hermes/compat/apply_workload_mcp.py /tmp/apply-workload-mcp.py
 COPY agents/hermes/compat/apply_nfs_sqlite.py /tmp/apply-nfs-sqlite.py
+COPY agents/hermes/compat/apply_gateway_pricing.py /tmp/apply-gateway-pricing.py
 COPY configs/apply-memory-skills.py /tmp/apply-memory-skills.py
 RUN .venv/bin/python /tmp/apply-workload-mcp.py --root /usr/local/lib/hermes-agent && \
     .venv/bin/python /tmp/apply-nfs-sqlite.py --root /usr/local/lib/hermes-agent && \
+    .venv/bin/python /tmp/apply-gateway-pricing.py --root /usr/local/lib/hermes-agent && \
     .venv/bin/python /tmp/apply-memory-skills.py --runtime hermes --root /usr/local/lib/hermes-agent && \
-    rm /tmp/apply-workload-mcp.py /tmp/apply-nfs-sqlite.py /tmp/apply-memory-skills.py && \
+    rm /tmp/apply-workload-mcp.py /tmp/apply-nfs-sqlite.py /tmp/apply-gateway-pricing.py /tmp/apply-memory-skills.py && \
     .venv/bin/python cetirun_pm/apply_generation.py --root /usr/local/lib/hermes-agent && \
     .venv/bin/python cetirun_pm/build.py --source . --phase assemble
 
@@ -142,6 +144,7 @@ COPY agents/hermes/plugins/cetirun-memory-context/ /usr/local/lib/hermes-agent/p
 COPY agents/hermes/plugins/cetirun-session-log/ /usr/local/lib/hermes-agent/plugins/cetirun-session-log/
 COPY agents/hermes/plugins/cetirun-gateway-errors/ /usr/local/lib/hermes-agent/plugins/cetirun-gateway-errors/
 COPY agents/hermes/compat/check_gateway_errors.py /usr/local/lib/hermes-agent/cetirun_compat/check_gateway_errors.py
+COPY agents/hermes/compat/check_gateway_pricing.py /usr/local/lib/hermes-agent/cetirun_compat/check_gateway_pricing.py
 COPY agents/hermes/pm/hermes-python agents/hermes/pm/hermes-prepare-dependencies /usr/local/bin/
 ENV LD_LIBRARY_PATH=/usr/local/lib/hermes-agent/sqlite
 RUN tdnf install -y tzdata && tdnf clean all && \
@@ -172,6 +175,9 @@ RUN /usr/local/bin/hermes-python /usr/local/lib/hermes-agent/cetirun_pm/verify.p
     check_home="$(mktemp -d)" && \
     HERMES_HOME="$check_home" /usr/local/bin/hermes-python \
       /usr/local/lib/hermes-agent/cetirun_compat/check_gateway_errors.py && \
+    mkdir "$check_home/pricing" && \
+    HERMES_HOME="$check_home/pricing" /usr/local/bin/hermes-python \
+      /usr/local/lib/hermes-agent/cetirun_compat/check_gateway_pricing.py && \
     rm -rf "$check_home"
 
 LABEL org.opencontainers.image.source="https://github.com/Azure/CetiRun"
