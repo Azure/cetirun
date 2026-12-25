@@ -141,7 +141,7 @@ class ConnectionsTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "notification failed"):
                     client.dispatch(notification)
 
-    def test_stdio_bridge_forwards_initialize_and_list_without_retries(self):
+    def test_stdio_bridge_stays_open_after_queued_cancellation_without_retries(self):
         with tempfile.TemporaryDirectory() as directory:
             proof = Path(directory) / "proof"
             ca = Path(directory) / "ca"
@@ -152,10 +152,19 @@ class ConnectionsTests(unittest.TestCase):
                 "CETIRUN_CONNECTIONS_MCP_TOKEN_FILE": str(proof),
                 "CETIRUN_CONNECTIONS_MCP_CA_FILE": str(ca),
             }
+            cancelled = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}
+            call = {"jsonrpc": "2.0", "method": "tools/call", "params": {
+                "name": "service_request", "arguments": {
+                    "service": "github", "method": "GET", "path": "/repos/example/fixture", "connection_id": "fixture",
+                },
+            }}
             messages = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {**call, "id": 3},
+                cancelled,
+                {**call, "id": 4},
             ]
             incoming = io.TextIOWrapper(io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages)))
             outgoing = io.StringIO()
@@ -164,17 +173,24 @@ class ConnectionsTests(unittest.TestCase):
             def send(_endpoint, _proof, _ca, body):
                 request = json.loads(body)
                 sent.append(request)
+                if request["method"] == "notifications/cancelled":
+                    return 404, b""
                 if "id" not in request:
                     return 202, b""
-                result = {"protocolVersion": "2025-11-25"} if request["method"] == "initialize" else {"tools": []}
+                result = {
+                    "initialize": {"protocolVersion": "2025-11-25"},
+                    "tools/list": {"tools": []},
+                    "tools/call": {"structuredContent": {"status": 200}},
+                }[request["method"]]
                 return 200, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
 
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "stdin", incoming), \
                     patch.object(sys, "stdout", outgoing), patch.object(connections, "post", side_effect=send):
                 connections.main()
-            self.assertEqual(sent, messages)
+            self.assertEqual(sent, [message for message in messages if message != cancelled])
             responses = [json.loads(line) for line in outgoing.getvalue().splitlines()]
-            self.assertEqual([response["id"] for response in responses], [1, 2])
+            self.assertEqual([response["id"] for response in responses], [1, 2, 3, 4])
+            self.assertEqual(responses[-1]["result"], {"structuredContent": {"status": 200}})
             self.assertNotIn("synthetic-proof", outgoing.getvalue())
 
     def test_https_transport_uses_supplied_ca_and_does_not_follow_redirects(self):

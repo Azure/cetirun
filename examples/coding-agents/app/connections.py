@@ -116,6 +116,8 @@ class Client:
         request_id = message.get("id")
         notification = "id" not in message
         method = message.get("method")
+        if notification and method == "notifications/cancelled":
+            return None
         if method == "tools/call" and not allowed_tool_call(message.get("params")):
             if notification:
                 raise RuntimeError("Connections rejected a disallowed tool call")

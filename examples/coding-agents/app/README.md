@@ -106,6 +106,8 @@ fails explicitly. Codex requires the configured MCP server to become ready.
 The bridge reads the rotating proof and CA for each request. It verifies TLS
 and does not retry failed requests. An uncertain operation requires a
 provider-state check before another attempt.
+The bridge handles Codex cancellation notifications locally so subsequent
+calls still work. It does not abort or replay a request already sent.
 
 The bridge allows metadata tools and GitHub REST GET requests only. It rejects
 other provider requests and writes before contacting Connections MCP. Codex
