@@ -73,7 +73,8 @@ before you create the cluster. It uses a different network and HOME storage.
 | Azure Disk CSI and the `default` StorageClass | Default persistent HOME volumes |
 | Blob CSI, a Blob NFS StorageClass such as `azureblob-nfs-premium`, and a Blob NFS storage account and container | Shared skills volumes. They are optional. Without them, leave out the `sharedSkills` block of the environment file. Refer to [Shared skills storage for `make deploy`](../operations/storage.md#shared-skills-storage-for-make-deploy) |
 | A compatible `kata-vm-isolation` RuntimeClass | The Agent chart sets `runtimeClassName: kata-vm-isolation`. Keep this value unless you qualified another isolated runtime |
-| Kata node pools and Azure CNI powered by Cilium | Agents of Teams created in the portal run in a Sandbox. Refer to [Policy-bound Teams](../operations/policy-teams.md) |
+| A system pool and a separate Azure Linux user pool with `workloadRuntime: KataVmIsolation` | The default installation uses two nodes in each pool. Agents run on the Kata pool. See [Cluster sizing](../operations/capacity.md#a-small-test-cluster) |
+| Azure CNI powered by Cilium | The Operator creates a CiliumNetworkPolicy for each Sandbox Agent. Refer to [Policy-bound Teams](../operations/policy-teams.md) |
 | Enforced Kubernetes NetworkPolicy and necessary admission APIs | Runtime isolation rules and the default exec-denial policy |
 | Accessible images and versioned OCI agent chart | Operator fetches the agent chart, and then nodes pull images |
 | Entra ID app, allowed groups, federated credential | Portal sign-in and group-based sign-in access |
@@ -180,9 +181,14 @@ different permissions.
 | Agent Identity | Create the Blueprint, the Authorization application, and their federated credentials | Entra tenant. Refer to [Prepare Microsoft Entra Agent Identity](../operations/entra-agent-identity.md) |
 | Encryption key | Create the Key Vault key and assign its roles | Key Vault. Refer to [Prepare Agent connections](../operations/agent-identity.md) |
 
-The default node pools need 352 vCPUs of the Dsv6 family at their minimum
-counts. Before you deploy, compare this with the vCPU quota of the region, as
-[Check the vCPU quota](../operations/capacity.md#check-the-vcpu-quota) shows.
+The default AKS template starts with **24 Dasv5 vCPUs and 96 GiB of memory**
+across two pools. It creates two 4-vCPU `system` nodes and two 8-vCPU
+`agent` nodes. Plan for CetiAdmin and one user Agent at the chart defaults.
+The two admission replicas also need separate nodes in the `agent` pool.
+
+Before you create the cluster, [check both regional and VM family quotas](../operations/capacity.md#check-the-vcpu-quota).
+Allow for scaling and upgrades. The [small test environment](../operations/infrastructure.md#small-test-environment)
+limits how many nodes the autoscaler can add.
 
 ### Environments and namespaces
 
@@ -208,8 +214,7 @@ files. Set `PARAM_FILE` explicitly to your reviewed file.
 The cluster helper requires an explicitly selected subscription, tenant and
 private kubeconfig. It checks the installed Azure CLI capabilities, registers a
 preview feature, provisions infrastructure, enables Gateway API, and writes
-only the selected private kubeconfig entry. Node-pool defaults are not sized for a small
-demonstration environment.
+only the selected private kubeconfig entry.
 
 `make deploy` needs a Kusto cluster with the logs, metrics, and Agent logs
 databases of the ADX-Mon collection. It also needs the ingestor's managed

@@ -62,12 +62,12 @@ value.
 | --- | --- |
 | `aksFlex` | `false`. The pool, network, Istio and upgrade defaults below apply to this setting. |
 | Kubernetes / AKS SKU | `1.37` / `Premium` |
-| System pool | `Standard_D8s_v6`, 2–10 nodes, Ubuntu |
-| Agent pool | `Standard_D16s_v6`, 15–150 nodes, AzureLinux |
-| Agent2 pool | `Standard_D32s_v6`, 3–10 nodes, AzureLinux |
+| `system` pool | `Standard_D4as_v5`, 2–10 nodes, Ubuntu |
+| `agent` pool | `Standard_D8as_v5`, 2–150 nodes, Azure Linux with Kata |
+| Optional `agent2` pool | Omitted by default. If enabled, uses Azure Linux with Kata and defaults to `Standard_D32s_v6` |
 | Managed Istio revision | Empty; AKS selects its default revision |
 | Managed Istio traffic redirection | `InitContainers`. Kata VM-isolated Agent Pods do not start with CNI chaining |
-| Availability zones | `1`, `2`, `3` on all three pools |
+| Availability zones | `1`, `2`, `3` on each pool |
 | Networking | Azure CNI overlay, Cilium, load-balancer outbound |
 | DNS forwarding | LocalDNS disabled on every pool; workloads use CoreDNS |
 | Pod / Service / DNS ranges | `10.244.0.0/16`, `172.16.0.0/16`, `172.16.0.10` |
@@ -125,24 +125,34 @@ az aks show --subscription "$AZURE_SUBSCRIPTION_ID" \
   --query serviceMeshProfile.istio.revisions --output tsv
 ```
 
-The initial pool counts total **20 nodes**, with 352 vCPUs at the default VM
-sizes. This is not a small demonstration cluster. The system pool has
-`CriticalAddonsOnly=true:NoSchedule`. Both agent pools request
-`workloadRuntime: KataVmIsolation`.
+### Node pools for Kata
 
-Each pool starts with its minimum count, and the autoscaler keeps it between
-its minimum and maximum. For a small test cluster, set lower minimum counts in
-the parameter file. You can also select smaller VM sizes from the allowed
-values in `main.bicep`.
+With `aksFlex = false`, the template defaults to **two pools with two nodes
+each**. The `system` pool has the `CriticalAddonsOnly=true:NoSchedule`
+taint. The `agent` pool is a separate user pool with
+`workloadRuntime: KataVmIsolation`. It runs Agent Pods and most platform
+workloads. The two admission replicas run on different nodes in this pool.
+See [A small test cluster](capacity.md#a-small-test-cluster) for sizing.
+
+The module starts each pool at its minimum count. To add a second Kata pool
+for a different VM size, set `agent2NodePoolVmSize` and choose the counts.
+
+| `agent2NodePoolMinCount` | `agent2NodePoolMaxCount` | Result |
+| --- | --- | --- |
+| 0 | 0 | The template omits `agent2` (default) |
+| 0 | Positive | AKS creates `agent2` with zero nodes and can scale it up |
+| Positive | At least the minimum | AKS starts `agent2` at its minimum. If you omit the maximum, it defaults to 10 |
+
+> **Existing clusters:** Before you reapply the template, compare the VM
+> sizes, counts and pool names with your cluster. Explicitly set the values
+> you want to keep, including the counts for an existing `agent2` pool.
+> Changing VM sizes or removing a pool can disrupt running workloads.
 
 ### Small test environment
 
-By default, the platform workloads other than OAuth2 Proxy do not tolerate the
-taint of the system pool. They run on the `agent` and `agent2` pools, so keep
-at least one node in the `agent` pool. A pool with a minimum of 0 gets a node
-only when a Pod must have one. That Pod then waits some minutes for the node.
-Set maximum counts as well as minimums to bound test capacity. For example,
-this configuration starts with two nodes and allows at most six:
+This example uses the default four nodes with **24 vCPUs and 96 GiB of
+memory**. It selects the Standard AKS tier and limits growth to one extra
+`agent` node.
 
 ```bicep
 using '../cetirun/infra/cluster/main.bicep'
@@ -154,43 +164,32 @@ param dnsPrefix = 'example-cluster'
 param nodeResourceGroup = 'example-rg-nodes'
 param kubernetesVersion = '1.37'
 param skuTier = 'Standard'
-param systemNodePoolVmSize = 'Standard_D4as_v5'
-param agentNodePoolVmSize = 'Standard_D8as_v5'
-param agent2NodePoolVmSize = 'Standard_D8as_v5'
-param systemNodePoolMinCount = 1
 param systemNodePoolMaxCount = 2
-param agentNodePoolMinCount = 1
 param agentNodePoolMaxCount = 3
-param agent2NodePoolMinCount = 0
-param agent2NodePoolMaxCount = 1
 ```
 
 Save the parameter file outside the repository and adjust `using` relative to
 that file's directory. Bicep does not accept an absolute `using` path. Verify
 that the region offers the selected VM sizes and supports Kata on them.
 
-The initial two nodes use 12 vCPUs. Admission replica placement can require
-another Kata node even before user Agents are created; three nodes in this
-example use 20 vCPUs. The steady-state maximum is 40 vCPUs across six nodes.
+At the limits in this example, the five nodes use 2 × 4 + 3 × 8 = 32 vCPUs.
+For upgrades, AKS rounds `maxSurge: '33%'` up to one extra node per pool at
+these sizes. At full capacity, allow up to **40 vCPUs** when upgrading one
+pool at a time, or **44 vCPUs** if both surge nodes overlap. Reserve that
+capacity in both the regional and Dasv5 family quotas, in addition to other
+resources that use those quotas.
 
-Each pool also configures `maxSurge: '33%'` for upgrades. AKS rounds the surge
-node count up, so the pool maxima of 2, 3, and 1 each need one extra node:
-4 vCPUs for `system`, 8 for `agent`, and 8 for `agent2`. At the steady-state
-maximum, upgrading one pool at a time needs up to 48 vCPUs. If surge nodes
-for all three pools overlap, the cluster needs 60 vCPUs. Reserve this upgrade
-capacity in both the regional vCPU quota and the Dasv5 family quota, in
-addition to other resources using those quotas. A quota of 40 vCPUs cannot
-support a surge upgrade when the pools are at their maxima.
+For production, plan for node failures and choose an ADX SKU with the
+availability guarantees you need.
 
-One system node and a Dev/Test ADX SKU are test choices, not a production
-availability design.
+Before you create Agents, check the nodes and the scheduling rules of the
+AKS `kata-vm-isolation` RuntimeClass. The Agent chart selects that class
+and leaves `nodeSelector` and `tolerations` empty by default.
 
-Before you create Agents, examine the installed `kata-vm-isolation`
-RuntimeClass and its scheduling rules. The agent chart does not create that
-class. Its `nodeSelector` and `tolerations` are empty by default. The chart
-does not explicitly select the Bicep `agent` or `agent2` pool. Examine the
-scheduling configuration of the RuntimeClass. When necessary, set the workload
-placement deliberately.
+```bash
+kubectl get nodes -L agentpool,kubernetes.azure.com/kata-vm-isolation
+kubectl get runtimeclass kata-vm-isolation -o jsonpath='{.scheduling}'
+```
 
 The module enables managed Entra/Azure RBAC, OIDC, Workload Identity,
 disk/file/Blob CSI, and the snapshot controller. It also leaves local accounts

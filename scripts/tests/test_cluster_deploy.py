@@ -456,19 +456,43 @@ class CompiledMonitoringTests(unittest.TestCase):
         return next(item["properties"] for item in snapshot["predictedResources"]
                     if item["type"] == "Microsoft.ContainerService/managedClusters")
 
-    def test_every_pool_uses_coredns_without_node_local_redirection(self):
+    def test_default_cluster_separates_system_nodes_from_two_kata_nodes(self):
         cluster = self.cluster_properties()
         self.assertEqual(cluster["networkProfile"]["networkPluginMode"], "overlay")
         self.assertEqual(cluster["networkProfile"]["networkDataplane"], "cilium")
         self.assertEqual(cluster["serviceMeshProfile"]["mode"], "Istio")
         self.assertEqual(cluster["autoUpgradeProfile"]["upgradeChannel"], "patch")
-        pools = cluster["agentPoolProfiles"]
-        self.assertEqual({pool["name"] for pool in pools}, {"system", "agent", "agent2"})
-        for pool in pools:
-            with self.subTest(pool=pool["name"]):
-                self.assertEqual(pool["localDNSProfile"], {"mode": "Disabled"})
-                if pool["mode"] == "User":
-                    self.assertEqual(pool["workloadRuntime"], "KataVmIsolation")
+        pools = {pool["name"]: pool for pool in cluster["agentPoolProfiles"]}
+        self.assertEqual(set(pools), {"system", "agent"})
+        for pool in pools.values():
+            self.assertEqual(pool["localDNSProfile"], {"mode": "Disabled"})
+            self.assertEqual(pool["count"], 2)
+            self.assertEqual(pool["minCount"], 2)
+        system, agent = pools["system"], pools["agent"]
+        self.assertEqual(system["mode"], "System")
+        self.assertEqual(system["vmSize"], "Standard_D4as_v5")
+        self.assertEqual(system["nodeTaints"], ["CriticalAddonsOnly=true:NoSchedule"])
+        self.assertNotIn("workloadRuntime", system)
+        self.assertEqual(agent["mode"], "User")
+        self.assertEqual(agent["vmSize"], "Standard_D8as_v5")
+        self.assertEqual(agent["nodeTaints"], [])
+        self.assertEqual(agent["workloadRuntime"], "KataVmIsolation")
+
+    def test_optional_kata_pool_can_start_empty_or_with_nodes(self):
+        for settings, minimum, maximum in (
+            ("param agent2NodePoolMaxCount = 2\n", 0, 2),
+            ("param agent2NodePoolMinCount = 3\n", 3, 10),
+        ):
+            with self.subTest(settings=settings):
+                cluster = self.cluster_properties(settings)
+                pools = {pool["name"]: pool for pool in cluster["agentPoolProfiles"]}
+                self.assertEqual(set(pools), {"system", "agent", "agent2"})
+                extra = pools["agent2"]
+                self.assertEqual(extra["localDNSProfile"], {"mode": "Disabled"})
+                self.assertEqual(extra["workloadRuntime"], "KataVmIsolation")
+                self.assertEqual(extra["count"], minimum)
+                self.assertEqual(extra["minCount"], minimum)
+                self.assertEqual(extra["maxCount"], maximum)
 
     def test_flex_cluster_reserves_public_gateways_and_defers_the_cni_and_mesh(self):
         cluster = self.cluster_properties("param aksFlex = true\nparam kubernetesVersion = '1.37.3'\n")

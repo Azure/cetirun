@@ -37,7 +37,7 @@ param tags object = {
   'Standard_D8s_v6'
 ])
 @description('VM size for system node pool')
-param systemNodePoolVmSize string = 'Standard_D8s_v6'
+param systemNodePoolVmSize string = aksFlex ? 'Standard_D8s_v6' : 'Standard_D4as_v5'
 
 param systemNodePoolMinCount int = 2
 param systemNodePoolMaxCount int = 10
@@ -63,9 +63,10 @@ param systemNodePoolAvailabilityZones array = ['1', '2', '3']
   'Standard_D16s_v6'
 ])
 @description('VM size for agent node pool')
-param agentNodePoolVmSize string = 'Standard_D16s_v6'
+param agentNodePoolVmSize string = 'Standard_D8as_v5'
 
-param agentNodePoolMinCount int = 15
+@description('Initial and minimum Kata nodes. The default admission replicas need two distinct nodes outside the system pool.')
+param agentNodePoolMinCount int = 2
 param agentNodePoolMaxCount int = 150
 param agentNodePoolOsDiskSizeGB int = 128
 param agentNodePoolAvailabilityZones array = ['1', '2', '3']
@@ -86,8 +87,9 @@ param agentNodePoolAvailabilityZones array = ['1', '2', '3']
 @description('VM size for agent2 node pool')
 param agent2NodePoolVmSize string = 'Standard_D32s_v6'
 
-param agent2NodePoolMinCount int = 3
-param agent2NodePoolMaxCount int = 10
+param agent2NodePoolMinCount int = 0
+@description('Maximum nodes in the optional second Kata pool. Set a positive maximum to scale from zero. Two zero counts omit the pool.')
+param agent2NodePoolMaxCount int = agent2NodePoolMinCount > 0 ? 10 : 0
 param agent2NodePoolOsDiskSizeGB int = 128
 param agent2NodePoolAvailabilityZones array = ['1', '2', '3']
 
