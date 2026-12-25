@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -443,7 +444,7 @@ npm() {
         self.assertIn("--check", install)
         self.assertIn("|| exit 1;", install)
 
-    def test_plugin_install_and_identity_cleanup_failure_handling(self):
+    def test_plugin_install_and_state_cleanup_failure_handling(self):
         content = (CHART / "agents/openclaw/Dockerfile").read_text()
         self.assertNotIn("OPENCLAW_PLUGIN_STAGE_DIR", content)
         self.assertIn("npm pkg set 'allowScripts.openclaw=true' --json", content)
@@ -488,22 +489,28 @@ npm() {
         )
         self.assertIsNotNone(match)
         install = match[1]
-        self.assertIn("rm -rf /home/vibe/.openclaw/identity", install)
-        self.assertIn("rm -f /home/vibe/.openclaw/openclaw.json", install)
+        self.assertTrue(install.startswith("export OPENCLAW_STATE_DIR=/tmp/openclaw-plugins && "))
+        self.assertNotIn("/home/vibe/.openclaw", install)
+        # OpenClaw's postinstall removes unknown plugins from its package.
+        self.assertGreater(content.index("/tmp/bundle-plugins.py /tmp/openclaw-plugins"), content.rindex("npm install --omit=dev"))
         self.assertNotIn("\nRUN openclaw doctor", content)
+        bundle = ("/tmp/bundle-plugins.py /tmp/openclaw-plugins/npm/projects "
+                  "/usr/local/share/npm-global/lib/node_modules/openclaw")
+        cleanup = "-rf /tmp/openclaw-plugins /tmp/bundle-plugins.py"
         plugin_count = len(expected_plugins)
-        cases = [(fail_at, 0) for fail_at in range(plugin_count + 1)] + [
-            (0, 1), (plugin_count, 1),
+        cases = [(fail_at, 0, 0) for fail_at in range(plugin_count + 1)] + [
+            (0, 1, 0), (plugin_count, 1, 0), (0, 0, 1),
         ]
-        for fail_at, cleanup_exit in cases:
-            with self.subTest(fail_at=fail_at, cleanup_exit=cleanup_exit):
+        for fail_at, cleanup_exit, bundle_exit in cases:
+            with self.subTest(fail_at=fail_at, cleanup_exit=cleanup_exit, bundle_exit=bundle_exit):
                 mocks = (
                     "calls=0\n"
                     "OPENCLAW_VERSION=2026.9.6\n"
                     "openclaw() { calls=$((calls + 1)); "
-                    f'[ "$calls" -ne {fail_at} ]; }}\n'
+                    f'[ "$OPENCLAW_STATE_DIR" = /tmp/openclaw-plugins ] && [ "$calls" -ne {fail_at} ]; }}\n'
                     "npm() { return 0; }\n"
                     "find() { return 0; }\n"
+                    f"python3() {{ printf '%s\\n' \"$*\"; return {bundle_exit}; }}\n"
                     f'rm() {{ printf "%s\\n" "$*"; return {cleanup_exit}; }}\n'
                 )
                 result = subprocess.run(
@@ -512,12 +519,33 @@ npm() {
                     text=True,
                     check=False,
                 )
-                if fail_at or cleanup_exit:
+                output = result.stdout.splitlines()
+                if fail_at or cleanup_exit or bundle_exit:
                     self.assertNotEqual(result.returncode, 0, result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn("-rf /home/vibe/.openclaw/identity", result.stdout)
-                    self.assertIn("-f /home/vibe/.openclaw/openclaw.json", result.stdout)
+                    self.assertEqual(output[-2:], [bundle, cleanup])
+                if bundle_exit:
+                    self.assertEqual(output[-1], bundle)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_build_needs_every_plugin_loaded_from_the_openclaw_package(self):
+        content = (CHART / "agents/openclaw/Dockerfile").read_text()
+        check = re.search(r"^RUN (.*openclaw plugins inspect.*)$", content.replace("\\\n", ""), re.MULTILINE)[1]
+        loaded = [{"id": plugin, "origin": "bundled", "status": "loaded"}
+                  for plugin in ("brave", "discord", "feishu", "perplexity", "slack")]
+        for name, plugins, passes in (
+            ("all loaded", [*loaded, {"id": "telegram", "origin": "bundled", "status": "disabled"}], True),
+            ("missing", loaded[1:], False),
+            ("load error", [{**loaded[0], "status": "error", "error": "SyntaxError"}, *loaded[1:]], False),
+            ("not from the package", [{**loaded[0], "origin": "global"}, *loaded[1:]], False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                report = shlex.quote(json.dumps([{"plugin": plugin} for plugin in plugins]))
+                command = (f"openclaw() {{ printf '%s' {report}; }}\n"
+                           + check.replace("/tmp/openclaw-check", f"{directory}/state"))
+                result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     def test_runtime_build_receives_the_configured_python_index(self):
         index = "https://packages.example.invalid/simple/"

@@ -46,6 +46,9 @@ lost when the container is replaced. To keep a tool after a restart, install
 it in your home directory. In the Sandbox of a policy-bound Team,
 `sudo` does not work, so install tools only in your home directory.
 
+In an OpenClaw Agent, `openclaw plugins install` also uses your home directory.
+OpenClaw loads a new plugin immediately.
+
 ## Who can see your data
 
 > **Note:** Your administrators can read the content of your conversations.

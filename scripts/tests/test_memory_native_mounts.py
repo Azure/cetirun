@@ -25,6 +25,7 @@ class NativeMemoryMountTests(unittest.TestCase):
                     for directory in sources.values():
                         directory.mkdir(mode=0o777)
                         directory.chmod(0o777)
+                    (sources["tmp"] / "agent/tmp").mkdir(parents=True)
                     personal = sources["data"] / ".agents"
                     (personal / "skills/personal").mkdir(parents=True)
                     (personal / "private.txt").write_text("personal content")

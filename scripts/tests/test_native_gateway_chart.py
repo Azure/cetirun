@@ -189,6 +189,27 @@ class NativeGatewayChartTests(unittest.TestCase):
                     else:
                         self.assertNotIn("NODE_DISABLE_COMPILE_CACHE", env)
 
+    def test_only_openclaw_uses_a_directory_of_the_scratch_volume_as_tmp(self):
+        openclaw = {"init-home-data": "agent", "doctor": "agent/tmp", "cetirun": "agent/tmp"}
+        for agent_type, native, expected in (
+            ("openclaw", True, openclaw),
+            ("openclaw", False, openclaw),
+            ("hermes", True, {"init-home-data": None, "cetirun": None}),
+        ):
+            with self.subTest(agent_type=agent_type, native=native):
+                values = native_values()
+                values["agentType"] = agent_type
+                if not native:
+                    values["sandboxWorkload"] = None
+                    values["sidecarScope"]["enabled"] = True
+                pod = object_of_kind(render(RUNTIME_CHART, values), "StatefulSet")["spec"]["template"]["spec"]
+                directories = {
+                    container["name"]: mount.get("subPath")
+                    for container in pod["initContainers"] + pod["containers"]
+                    for mount in container["volumeMounts"] if mount["mountPath"] == "/tmp"
+                }
+                self.assertEqual({name: directories[name] for name in expected}, expected)
+
     def test_hermes_webapp_receives_the_explicit_public_url(self):
         values = native_values()
         values["agentType"] = "hermes"

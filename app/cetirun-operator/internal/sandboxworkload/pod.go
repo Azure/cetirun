@@ -150,6 +150,7 @@ func (b *Bundle) validateContainer(container corev1.Container, image string) err
 	}
 	switch container.Name {
 	case "cetirun":
+		mounts[1].SubPath = b.tmpDirectory(container, "agent/tmp")
 		mounts = append(mounts,
 			corev1.VolumeMount{Name: "config", MountPath: "/etc/cetirun", ReadOnly: true},
 			corev1.VolumeMount{Name: b.input.SkillsMode.volume(skillsIdentity(b.input.Skills)).Name, MountPath: SkillsPath, ReadOnly: true})
@@ -165,6 +166,7 @@ func (b *Bundle) validateContainer(container corev1.Container, image string) err
 		}
 	case "init-home-data":
 		mounts[0].MountPath = "/home-data"
+		mounts[1].SubPath = b.tmpDirectory(container, "agent")
 		mounts = append(mounts, corev1.VolumeMount{Name: "config", MountPath: "/etc/cetirun", ReadOnly: true})
 		script := "/etc/cetirun/init-home.sh"
 		if b.input.AgentType == "hermes" {
@@ -175,6 +177,7 @@ func (b *Bundle) validateContainer(container corev1.Container, image string) err
 			return fmt.Errorf("unapproved HOME initializer")
 		}
 	case "doctor":
+		mounts[1].SubPath = b.tmpDirectory(container, "agent/tmp")
 		usesScript := b.matchesInitCommand(container.Command, []string{"/bin/sh", "/etc/cetirun/openclaw-doctor.sh"})
 		usesLegacy := b.matchesInitCommand(container.Command, []string{"openclaw", "doctor", "--fix", "--non-interactive", "--yes"})
 		if (!usesScript && !usesLegacy) || len(container.Args) != 0 {
@@ -211,6 +214,17 @@ func (b *Bundle) validateContainer(container corev1.Container, image string) err
 		return fmt.Errorf("%s has unapproved HOME, skills, scratch or identity mounts", container.Name)
 	}
 	return nil
+}
+
+// tmpDirectory returns the directory of the scratch volume that an OpenClaw
+// container uses as /tmp. Existing chart preparations use the volume itself.
+func (b *Bundle) tmpDirectory(container corev1.Container, directory string) string {
+	if b.input.AgentType == "openclaw" && slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
+		return mount.MountPath == "/tmp" && mount.SubPath == directory
+	}) {
+		return directory
+	}
+	return ""
 }
 
 func (b *Bundle) matchesInitCommand(actual, expected []string) bool {
