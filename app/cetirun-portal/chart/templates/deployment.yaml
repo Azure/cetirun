@@ -194,6 +194,8 @@ spec:
               value: /etc/cetirun-portal/admins/aliases
             - name: ADMIN_OBJECT_IDS_FILE
               value: /etc/cetirun-portal/admins/objectIDs
+            - name: ADMIN_GROUP_IDS_FILE
+              value: /etc/cetirun-portal/admins/groupIDs
             {{- if .Values.noticeBanner }}
             - name: NOTICE_BANNER
               value: {{ .Values.noticeBanner | quote }}

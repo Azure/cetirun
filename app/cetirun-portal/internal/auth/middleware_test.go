@@ -127,6 +127,103 @@ func TestMiddlewareVerifiedAdminRequiresObjectID(t *testing.T) {
 	}
 }
 
+func TestMiddlewareAdminGroups(t *testing.T) {
+	const tenant = "11111111-1111-1111-1111-111111111111"
+	const client = "22222222-2222-2222-2222-222222222222"
+	const user = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const group = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	const other = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewOIDCVerifier(tenant, client, "AzureCloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier.keys["test-key"] = &key.PublicKey
+	verifier.fetched = time.Now()
+	for _, tc := range []struct {
+		name                      string
+		claims                    map[string]any
+		users, groups             []string
+		legacy, wrongKey, noToken bool
+		want                      int
+	}{
+		{name: "member", claims: map[string]any{"groups": []string{group}}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "second group matches", claims: map[string]any{"groups": []string{other, group}}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "case insensitive", claims: map[string]any{"groups": []string{strings.ToUpper(group)}}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "nonmember with forged header", claims: map[string]any{"groups": []string{other}}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "missing groups with forged header", groups: []string{group}, want: http.StatusForbidden},
+		{name: "null groups", claims: map[string]any{"groups": nil}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "empty groups", claims: map[string]any{"groups": []string{}}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "group name", claims: map[string]any{"groups": []string{"portal-admins"}}, groups: []string{"portal-admins"}, want: http.StatusForbidden},
+		{name: "malformed group list", claims: map[string]any{"groups": group}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "mixed group types", claims: map[string]any{"groups": []any{group, 42}}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "invalid ID in group list", claims: map[string]any{"groups": []string{group, "invalid"}}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "overage with groups", claims: map[string]any{"groups": []string{group}, "_claim_names": map[string]string{"groups": "src1"}}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "hasgroups overage", claims: map[string]any{"groups": []string{group}, "hasgroups": true}, groups: []string{group}, want: http.StatusForbidden},
+		{name: "unrelated distributed claim", claims: map[string]any{"groups": []string{group}, "_claim_names": map[string]string{"email": "src1"}}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "no admin configuration", claims: map[string]any{"groups": []string{group}}, want: http.StatusForbidden},
+		{name: "group is not a user entry", claims: map[string]any{"groups": []string{group}}, users: []string{group}, want: http.StatusForbidden},
+		{name: "user is not a group entry", groups: []string{user}, want: http.StatusForbidden},
+		{name: "object ID fallback with malformed groups", claims: map[string]any{"groups": "malformed"}, users: []string{user}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "object ID fallback with overage", claims: map[string]any{"hasgroups": true}, users: []string{user}, groups: []string{group}, want: http.StatusNoContent},
+		{name: "wrong tenant", claims: map[string]any{"groups": []string{group}, "tid": other}, groups: []string{group}, want: http.StatusUnauthorized},
+		{name: "wrong audience", claims: map[string]any{"groups": []string{group}, "aud": other}, groups: []string{group}, want: http.StatusUnauthorized},
+		{name: "expired", claims: map[string]any{"groups": []string{group}, "exp": time.Now().Add(-time.Minute).Unix()}, groups: []string{group}, want: http.StatusUnauthorized},
+		{name: "wrong signing key", claims: map[string]any{"groups": []string{group}}, groups: []string{group}, wrongKey: true, want: http.StatusUnauthorized},
+		{name: "no token", groups: []string{group}, noToken: true, want: http.StatusUnauthorized},
+		{name: "legacy ignores signed groups and headers", claims: map[string]any{"groups": []string{group}}, groups: []string{group}, legacy: true, want: http.StatusForbidden},
+		{name: "legacy alias remains admin", users: []string{"alice"}, groups: []string{group}, legacy: true, want: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := map[string]any{
+				"iss": "https://login.microsoftonline.com/" + tenant + "/v2.0",
+				"aud": client, "tid": tenant, "oid": user,
+				"exp": time.Now().Add(time.Minute).Unix(),
+			}
+			for name, value := range tc.claims {
+				claims[name] = value
+			}
+			signingKey := key
+			if tc.wrongKey {
+				signingKey = otherKey
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/teams", nil)
+			req.Header.Set("X-Auth-Request-Preferred-Username", "alice@example.com")
+			// A login gateway header cannot supply Portal administration.
+			req.Header.Set("X-Auth-Request-Groups", group)
+			if !tc.noToken {
+				req.Header.Set(portalIdentityTokenHeader, "Bearer "+signedToken(t, signingKey, claims))
+			}
+			activeVerifier := verifier
+			if tc.legacy {
+				activeVerifier = nil
+			}
+			middleware := MiddlewareWithGroups(NewAdminSet(tc.users), NewAdminSet(tc.groups), activeVerifier)
+			endpoint := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			w := httptest.NewRecorder()
+			middleware(RequireAdmin()(endpoint)).ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("admin status=%d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+			if tc.want == http.StatusForbidden {
+				// Lack of admin membership must not prevent ordinary Portal use.
+				w = httptest.NewRecorder()
+				middleware(endpoint).ServeHTTP(w, req)
+				if w.Code != http.StatusNoContent {
+					t.Fatalf("ordinary Portal access rejected: %d %s", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestMiddleware_MissingAuthHeaders(t *testing.T) {
 	handler := Middleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("handler should not be called")

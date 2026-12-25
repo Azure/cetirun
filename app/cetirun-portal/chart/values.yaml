@@ -88,10 +88,12 @@ affinity: {}
 # -- Additional pod annotations.
 podAnnotations: {}
 
-# -- Portal administrator allowlists. Verified deployments use only objectIDs.
+# -- Portal administrator allowlists. Verified deployments use objectIDs and groupIDs.
 admins:
   # -- Entra object IDs in agentIdentity.tenantId. Used when ID tokens are verified.
   objectIDs: []
+  # -- Entra group object IDs in agentIdentity.tenantId. Members are administrators when their verified ID token contains a matching groups claim.
+  groupIDs: []
   # -- Legacy aliases. Ignored when ID tokens are verified.
   aliases: []
 

@@ -11,19 +11,59 @@ Agents of the installation. This page lists the Admin pages and their limits.
 ## Portal administrators
 
 With verified Entra identity, a user is a Portal administrator when their
-object ID is in `cetirun-portal.admins.objectIDs` and their token belongs to
-the configured `agentIdentity.tenantId`. `make deploy` adds the object ID of
-the CetiAdmin owner when CetiAdmin is enabled. To add other administrators,
-or to configure them without CetiAdmin, list their object IDs under
-`platform.values.cetirun-portal.admins.objectIDs`. The component deploy helper
-accepts the same list as comma-separated `ADMIN_OBJECT_IDS`.
+token belongs to the configured `agentIdentity.tenantId` and either:
 
-The Portal reads the allowlist at startup. On upgrade, replace admin aliases
-with verified object IDs and restart the Portal. It ignores `admins.aliases`
-when token verification is enabled; an empty object-ID list grants no admin
-access. Only installations without a token verifier retain legacy alias-based
-administration. For the identity and ownership rules, refer to
-[Security](../../security/).
+- Their user object ID is in `cetirun-portal.admins.objectIDs`.
+- A group object ID in the verified token's `groups` claim is in
+  `cetirun-portal.admins.groupIDs`.
+
+The login access groups (`istio.values.allowedGroups`) and the Portal admin
+groups are independent. Membership in a login group alone does not grant
+administration. Normally, use a separate admin group whose members also have
+login access. To make all participants administrators in a demo, explicitly
+configure the same group for login access and administration.
+
+In the `make deploy` environment file, configure the lists under
+`platform.values.cetirun-portal.admins`. For direct platform Helm values:
+
+```yaml
+cetirun-portal:
+  admins:
+    objectIDs: []
+    groupIDs:
+      - "<admin-group-object-id>"
+```
+
+Replace the placeholder with the admin group's object ID in the configured
+tenant. Configure the Entra login application to include group object IDs in
+ID tokens. If it emits only groups assigned to the application, assign the
+admin group to that application and add users as direct members. An external
+user's membership must be in this tenant. Group names and group owners alone
+do not grant access. Portal administration does not grant permission to manage
+Entra group membership.
+
+The Portal uses only groups in the verified token. It ignores group headers
+and does not query Microsoft Graph for membership. A missing or malformed group
+claim, or an Entra group-overage marker, grants no group-based administration.
+The explicit user object-ID list remains available in these cases.
+
+The Portal reads the configured lists at startup. A Helm upgrade that changes
+either list restarts the Portal Pods. After configuring a group once, add or
+remove its members in Entra without a Portal rollout. Membership changes take
+effect when a new token reflects them; users should sign out and sign in again
+after directory propagation. Existing tokens retain their claims until they
+are refreshed or expire.
+
+`make deploy` adds the CetiAdmin owner's object ID to `admins.objectIDs` when
+CetiAdmin is enabled. Keep that explicit owner entry even with admin groups.
+The component deploy helper accepts comma-separated user object IDs as
+`ADMIN_OBJECT_IDS` and group object IDs as `ADMIN_GROUP_IDS`. Supply the desired
+lists on each helper invocation, including subsequent upgrades.
+
+The Portal ignores `admins.aliases` when token verification is enabled. Empty
+user and group lists grant no admin access. Only installations without a token
+verifier retain legacy alias-based administration; they ignore `admins.groupIDs`.
+For the identity and ownership rules, refer to [Security](../../security/).
 
 Two other administrator roles are separate:
 

@@ -29,16 +29,22 @@ type VerifiedIdentity struct {
 	// applications. It is a sign-in hint only and must never be used as an
 	// authorization identifier.
 	LoginHint string
+	// Groups contains group object IDs from the verified token. It is empty
+	// when the optional claim is unavailable, malformed, or over its limit.
+	Groups []string
 }
 
 type oidcClaims struct {
-	Issuer    string          `json:"iss"`
-	Audience  json.RawMessage `json:"aud"`
-	TenantID  string          `json:"tid"`
-	ObjectID  string          `json:"oid"`
-	LoginHint string          `json:"login_hint"`
-	Expires   int64           `json:"exp"`
-	NotBefore int64           `json:"nbf"`
+	Issuer     string            `json:"iss"`
+	Audience   json.RawMessage   `json:"aud"`
+	TenantID   string            `json:"tid"`
+	ObjectID   string            `json:"oid"`
+	LoginHint  string            `json:"login_hint"`
+	Expires    int64             `json:"exp"`
+	NotBefore  int64             `json:"nbf"`
+	Groups     json.RawMessage   `json:"groups"`
+	HasGroups  bool              `json:"hasgroups"`
+	ClaimNames map[string]string `json:"_claim_names"`
 }
 
 type jwk struct {
@@ -155,7 +161,31 @@ func (v *OIDCVerifier) Verify(ctx context.Context, compact string) (VerifiedIden
 		TenantID:  claims.TenantID,
 		ObjectID:  claims.ObjectID,
 		LoginHint: validEntraLoginHint(claims.LoginHint),
+		Groups:    validGroupIDs(claims.Groups, claims.ClaimNames, claims.HasGroups),
 	}, nil
+}
+
+func validGroupIDs(raw json.RawMessage, claimNames map[string]string, hasGroups bool) []string {
+	// Entra emits _claim_names.groups when the token is subject to group
+	// overage. Without a Graph lookup, an overage token cannot prove membership.
+	if _, overage := claimNames["groups"]; overage || hasGroups {
+		return nil
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var groups []string
+	if json.Unmarshal(raw, &groups) != nil {
+		// A malformed optional groups claim must never grant group admin, but
+		// does not invalidate the signed user identity or object-ID allowlist.
+		return nil
+	}
+	for _, group := range groups {
+		if !canonicalID.MatchString(group) {
+			return nil
+		}
+	}
+	return groups
 }
 
 // validEntraLoginHint accepts the opaque, base64-encoded optional claim issued

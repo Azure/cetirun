@@ -456,8 +456,13 @@ and the Portal without the owner in that list. The Portal reads the list when it
 starts, so a Helm upgrade that changes the list restarts the Portal Pods.
 Without CetiAdmin, configure
 Portal administrators explicitly under
-`platform.values.cetirun-portal.admins.objectIDs`. They must belong to
-`identity.tenantId`; `admins.aliases` is ignored.
+`platform.values.cetirun-portal.admins.objectIDs`, or their Entra groups under
+`platform.values.cetirun-portal.admins.groupIDs`. The verified token must belong
+to `identity.tenantId`; group authorization requires a matching group object ID
+in its `groups` claim. Login access groups and admin groups are configured
+independently. `admins.aliases` is ignored. See
+[Portal administrators](../../site/content/en/docs/operations/portal-administration.md#portal-administrators)
+for token configuration and membership changes.
 
 Portal access requires verified owner identity, not only a matching alias.
 `make deploy` configures this. For component-chart installations, set the Portal's

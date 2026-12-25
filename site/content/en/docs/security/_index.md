@@ -197,7 +197,7 @@ of the Portal chart). The Portal names new Agents `<alias>-<suffix>`.
 | Role | How a person or a workload gets it | What it can do |
 | --- | --- | --- |
 | Agent owner | Creates the Agent in the Portal | Opens and uses the Agent. Changes, suspends, resumes, and deletes it. Cannot open the Agents of other users |
-| Portal administrator | The verified object ID is in `admins.objectIDs` of the Portal chart and the token matches `agentIdentity.tenantId`. `make deploy` adds the CetiAdmin owner's object ID when enabled. The Portal reads the list when it starts | Sees all Agents with their status and events. Changes their image, display name, and model, and deletes them. Creates, changes, and deletes Teams, Agent Policies, and Sandboxes. Cannot open the Agent UI, chat, terminal, or desktop of another user's Agent, and does not see Secrets in the Portal |
+| Portal administrator | The token matches `agentIdentity.tenantId`, and its verified user object ID is in `admins.objectIDs` or one of its verified group IDs is in `admins.groupIDs` of the Portal chart. Login access groups grant no admin rights by themselves. `make deploy` adds the CetiAdmin owner's object ID when enabled. The Portal reads the configured lists when it starts | Sees all Agents with their status and events. Changes their image, display name, and model, and deletes them. Creates, changes, and deletes Teams, Agent Policies, and Sandboxes. Cannot open the Agent UI, chat, terminal, or desktop of another user's Agent, and does not see Secrets in the Portal |
 | Admission administrator | `sandboxAdmission.adminUsers` and `sandboxAdmission.adminGroups` of the operator chart. The Portal service account is also one | Writes Sandboxes, Agent Policies, and policy-bound Teams through the Kubernetes API |
 | Platform administrator | The Azure and cluster permissions of the deployment | Installs, upgrades, and operates CetiRun. With Kubernetes RBAC, can also read the Secrets in Agent namespaces. By default, admission refuses `kubectl exec` in Agent namespaces, also for this role. Refer to [Kubernetes exec restriction](#kubernetes-exec-restriction) |
 | CetiAdmin owner | The user in `cetiadmin.owner` of the operator chart. With `make deploy`, this is the user in `ownerAlias`. The owner must also be a Portal administrator. CetiAdmin is on by default | Opens CetiAdmin under **Admin → CetiAdmin** in the Portal and can tell it to use its access. Other Portal administrators see CetiAdmin there but cannot open it. In the namespace of each standard Agent, CetiAdmin can read all Secrets, use `kubectl exec`, and delete Pods. Refer to [CetiAdmin](../operations/cetiadmin/#access) |
@@ -443,8 +443,10 @@ network activity.
 
 - Enable verified Entra identity and bind each Agent to its owner's tenant and
   object IDs before admitting users.
-- Keep `admins.objectIDs` of the Portal chart to the people who manage the
-  Portal. Migrate the old alias allowlist before upgrading.
+- Keep `admins.objectIDs` and the membership of `admins.groupIDs` of the Portal
+  chart to the people who manage the Portal. Migrate the old alias allowlist
+  before upgrading. Group membership changes take effect with new tokens;
+  refer to [Portal administrators](../operations/portal-administration/#portal-administrators).
 - Give write access to the platform namespaces, the CetiRun resources, and the
   Secrets in Agent namespaces only to cluster administrators.
 - Keep Istio sidecar injection in the Portal namespace, and keep

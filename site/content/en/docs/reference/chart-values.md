@@ -626,8 +626,9 @@ Source: [app/cetirun-portal/chart/values.yaml]({{< repo "app/cetirun-portal/char
 | `tolerations` | `[]` | Tolerations. |
 | `affinity` | `{}` | Affinity rules. |
 | `podAnnotations` | `{}` | Additional pod annotations. |
-| `admins` |  | Portal administrator allowlists. Verified deployments use only objectIDs. |
+| `admins` |  | Portal administrator allowlists. Verified deployments use objectIDs and groupIDs. |
 | `admins.objectIDs` | `[]` | Entra object IDs in agentIdentity.tenantId. Used when ID tokens are verified. |
+| `admins.groupIDs` | `[]` | Entra group object IDs in agentIdentity.tenantId. Members are administrators when their verified ID token contains a matching groups claim. |
 | `admins.aliases` | `[]` | Legacy aliases. Ignored when ID tokens are verified. |
 | `features` |  | Feature flags. These control which features are exposed in the portal UI. |
 | `features.tailscaleEnabled` | `false` | Enable the Tailscale integration feature. |

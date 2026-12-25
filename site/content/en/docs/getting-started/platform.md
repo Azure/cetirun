@@ -486,9 +486,12 @@ these inputs before the first run:
   is enabled, `make deploy` grants Portal administration to its owner's Entra
   object ID, because the owner opens CetiAdmin under **Admin → CetiAdmin**.
   To add other Portal administrators, or configure them without
-  CetiAdmin, use `platform.values.cetirun-portal.admins.objectIDs` in the
-  configured tenant. Portal administrators create Teams, Agent Policies, and
-  Sandboxes; aliases alone never grant this access.
+  CetiAdmin, use `platform.values.cetirun-portal.admins.objectIDs` for users or
+  `platform.values.cetirun-portal.admins.groupIDs` for groups in the configured
+  tenant. Admin groups are independent of login access groups and require
+  [verified group claims](../../operations/portal-administration/#portal-administrators).
+  Portal administrators create Teams, Agent Policies, and Sandboxes; aliases
+  alone never grant this access.
 - `identityRealm` names the authentication realm of Portal Chat history, for
   example `entra:<tenant-id>`. Keep it stable. A new value selects a different
   history partition in each browser, and users do not see their earlier

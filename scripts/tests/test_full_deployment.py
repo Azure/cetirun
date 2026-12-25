@@ -439,13 +439,29 @@ class DeploymentInputTests(DeploymentFixture, unittest.TestCase):
         config = yaml.safe_load(FIXTURE.read_text())
         extra = "99999999-9999-9999-9999-999999999999"
         config["platform"]["values"].setdefault("cetirun-portal", {})["admins"] = {
-            "objectIDs": [extra], "aliases": ["legacy-admin"],
+            "objectIDs": [extra], "groupIDs": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+            "aliases": ["legacy-admin"],
         }
         _, values = self.configure(config)
         admins = values["platform"]["cetirun-portal"]["admins"]
         owner = config["platform"]["values"]["cetirun-operator"]["cetiadmin"]["owner"]["objectID"]
         self.assertEqual(admins["objectIDs"], sorted([owner, extra]))
+        self.assertEqual(admins["groupIDs"], ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"])
         self.assertEqual(admins["aliases"], ["legacy-admin"])
+
+    def test_portal_admin_groups_are_independent_of_login_groups(self):
+        login_group = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        for admin_groups in ([], ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"], [login_group]):
+            with self.subTest(admin_groups=admin_groups):
+                config = copy.deepcopy(self.config)
+                config["istio"]["values"]["allowedGroups"] = login_group
+                config["platform"]["values"].setdefault("cetirun-portal", {})["admins"] = {
+                    "objectIDs": [], "groupIDs": admin_groups,
+                }
+                _, values = self.configure(config)
+                self.assertEqual(values["istio"]["allowedGroups"], login_group)
+                self.assertEqual(values["platform"]["cetirun-portal"]["admins"]["groupIDs"], admin_groups)
+                self.assertEqual(values["platform"]["cetirun-portal"]["admins"]["objectIDs"], [])
 
     def test_disabled_cetiadmin_does_not_grant_admin_by_alias(self):
         _, values = self.configure(self.config)

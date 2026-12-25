@@ -480,6 +480,34 @@ class ReleaseInventoryTests(unittest.TestCase):
                               "agentIdentity.portalClientId=22222222-2222-2222-2222-222222222222"):
                     self.assertEqual(upgrade[upgrade.index(value) - 1], "--set-string")
 
+    def test_portal_deploy_admin_groups_are_separate_from_user_ids(self):
+        # No cluster or registry is contacted: both tools only record arguments.
+        for name in ("helm", "kubectl"):
+            tool = self.root / name
+            tool.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                            "with open(os.environ['ARTIFACT_COMMANDS'], 'a') as out:\n"
+                            "    out.write(json.dumps(sys.argv) + '\\n')\n")
+            tool.chmod(0o755)
+        owner = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        groups = ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "cccccccc-cccc-cccc-cccc-cccccccccccc"]
+        for configured, expected in (("", []), (",", []), (f" {groups[0]}, ,{groups[1]} ", groups)):
+            with self.subTest(configured=configured):
+                result = subprocess.run(["bash", "app/cetirun-portal/deploy/deploy.sh"], env={
+                    **self.env, "LOCAL_CHART": "true", "ISTIO_HOST": "portal.example.com",
+                    "ENTRA_TENANT_ID": "11111111-1111-1111-1111-111111111111",
+                    "PORTAL_OIDC_CLIENT_ID": "22222222-2222-2222-2222-222222222222",
+                    "ADMIN_OBJECT_IDS": owner, "ADMIN_GROUP_IDS": configured,
+                }, cwd=ROOT, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                upgrade = next(c for c in reversed(self.commands()) if len(c) > 2 and c[1:3] == ["upgrade", "--install"])
+                self.assertEqual([arg for arg in upgrade if arg.startswith("admins.objectIDs")],
+                                 [f"admins.objectIDs[0]={owner}"])
+                self.assertEqual([arg for arg in upgrade if arg.startswith("admins.groupIDs")],
+                                 [f"admins.groupIDs[{i}]={group}" for i, group in enumerate(expected)])
+                for arg in upgrade:
+                    if arg.startswith("admins."):
+                        self.assertEqual(upgrade[upgrade.index(arg) - 1], "--set-string")
+
     def test_portal_deploy_rejects_missing_identity_before_cluster_calls(self):
         for name in ("helm", "kubectl"):
             tool = self.root / name

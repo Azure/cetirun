@@ -13,8 +13,8 @@ import (
 const portalIdentityTokenHeader = "X-CetiRun-Portal-ID-Token"
 
 // Middleware returns an HTTP middleware that extracts user info from OAuth2 Proxy headers.
-// Group-based authorization is enforced by OAuth2 Proxy at the gateway level
-// (via --allowed-group), so no group check is performed here.
+// It retains the legacy alias/object-ID behavior; verified group authorization
+// is available through MiddlewareWithGroups.
 //
 // admins contains object IDs from the verifier's tenant, or legacy aliases
 // when no verifier is configured. If nil/empty, no user is admin.
@@ -23,6 +23,13 @@ func Middleware(admins AdminSet, verifiers ...*OIDCVerifier) func(http.Handler) 
 	if len(verifiers) > 0 {
 		verifier = verifiers[0]
 	}
+	return MiddlewareWithGroups(admins, nil, verifier)
+}
+
+// MiddlewareWithGroups is Middleware with an optional verified Entra group
+// allowlist. Group membership is read only from the signed Portal ID token;
+// gateway-supplied group headers are intentionally ignored.
+func MiddlewareWithGroups(admins, adminGroups AdminSet, verifier *OIDCVerifier) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// OAuth2 Proxy sets these headers after successful authentication.
@@ -89,6 +96,14 @@ func Middleware(admins AdminSet, verifiers ...*OIDCVerifier) func(http.Handler) 
 				claims.TenantID = identity.TenantID
 				claims.ObjectID = identity.ObjectID
 				claims.IsAdmin = admins.Contains(identity.ObjectID)
+				if !claims.IsAdmin {
+					for _, group := range identity.Groups {
+						if adminGroups.Contains(group) {
+							claims.IsAdmin = true
+							break
+						}
+					}
+				}
 				if identity.LoginHint != "" {
 					claims.LoginHint = identity.LoginHint
 				}
