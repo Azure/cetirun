@@ -391,6 +391,7 @@ func prepareRuntimeChart(chrt *chart.Chart, input map[string]any, validateRender
 		}
 		reasoningEfforts[id] = levels
 	}
+	// The current chart ignores acpx, but Agents can still have an earlier chart.
 	bindings := agents.Bindings{
 		MemoryEnabled:     (values[sandboxworkload.ValuesKey] == nil || object(values[sandboxworkload.ValuesKey])["reconciled"] == true) && object(values["memoryContext"])["enabled"] == true,
 		DesktopEnabled:    object(values["desktop"])["enabled"] == true,

@@ -581,6 +581,24 @@ do cloud cleanup. New runtime initializers remove saved Teams channel and
 plugin references from HOME, but keep other configuration. They do not delete
 cloud resources or conversation files.
 
+## Upgrade an OpenClaw Agent that has the ACPX plugin
+
+The OpenClaw images of CetiRun 0.2.4 and earlier include the ACPX plugin, which
+starts other coding agents through the Agent Client Protocol (ACP). Later images
+do not include it.
+
+At the first start after the upgrade, the initializer removes the ACPX settings
+from HOME: `acp`, `plugins.entries.acpx`, and `acpx` in `plugins.allow`. It keeps
+them if the owner added another copy of ACPX. If the owner turned ACPX off, it
+stays off. If the owner installs ACPX later, its settings stay. ACPX settings in
+`openclaw.config` still apply, but options alone do not turn it on. The
+initializer does not delete the files in `~/.acpx`.
+
+The new chart ignores `openclaw.acpx`. Remove this value from
+`cetirun.helmValues` after you upgrade all OpenClaw Agents. To run Claude Code
+or Codex, use the
+[coding agents example]({{< repo "examples/coding-agents/README.md" >}}).
+
 ## Update an Agent image
 
 To select a new image, edit **Agent Image** in the Portal or update

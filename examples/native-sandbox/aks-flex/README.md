@@ -372,11 +372,12 @@ root. Pool exports therefore require `no_root_squash` (see
 
 ### Check NFS capacity before restarts
 
-Allow about 4 GB per running OpenClaw 2026.9.6 Agent in addition to user data.
+The OpenClaw images of CetiRun 0.2.4 and earlier contain the ACPX plugin. Allow
+about 4 GB for each running Agent with such an image in addition to user data.
 The gateway writes plugin captures at every start. If shutdown interrupts
 cleanup, the old captures can overlap with the new ones. Allow space for
 both. Repeated restarts can leave more copies. Check free space once per
-export, not once per PVC.
+export, not once per PVC. For each Agent with a later image, allow up to 500 MB.
 
 Check both server and disk throughput before a platform upgrade.
 In [a six-Pod test](https://github.com/Azure/cetirun/issues/814#issuecomment-7933598996),

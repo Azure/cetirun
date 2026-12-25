@@ -162,7 +162,7 @@ copyright, attribution, and source-distribution obligations where applicable.
   applicable notices; a binary COPY is not evidence that those notices ship.
   Commercial/service terms for installed tools are not granted by CetiRun's MIT
   license.
-* agents/openclaw/Dockerfile adds OpenClaw, ClawHub, the OpenClaw ACP, Brave,
+* agents/openclaw/Dockerfile adds OpenClaw, ClawHub, the OpenClaw Brave,
   Discord, Feishu, Perplexity, and Slack extensions.
 * agents/hermes/Dockerfile installs the checksum-pinned Hermes Agent
   v2026.9.24 source release, its checked-in uv/npm dependency locks, and the

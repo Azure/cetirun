@@ -94,6 +94,9 @@ def activation_fingerprint(name, entry, channel):
     # A disable needs a baseline for the next HOME selection. Never track
     # credential values or unrelated options such as search mode or ACPX timeout.
     fields = {"enabled": entry.get("enabled")}
+    if name == "acpx":
+        # Tell this record from those of earlier charts, which enabled ACPX by default.
+        fields["default"] = False
     if name in SEARCH:
         fields["searchConfigured"] = bool(search_key(entry))
     elif name in CHANNELS and fields["enabled"] is False:
@@ -183,6 +186,15 @@ def reconcile(config, source, saved, previous):
         recorded, old_channel = release_choice(name, previous["entries"].get(name), old_channel)
         signature = fingerprint(old) if previous["version"] == 1 else activation_fingerprint(name, old, old_channel)
         ours = recorded == signature
+        if name == "acpx" and old.get("enabled") and recorded in (fingerprint(old), fingerprint({"enabled": True})):
+            # An earlier chart enabled ACPX. If the current chart does not select it,
+            # this was only the earlier default, and the settings belong to the owner.
+            ours = name in requested
+        if (name == "acpx" and name in entries and "enabled" not in old
+                and name in {*chart_entries, *requested, *old_grants}):
+            # OpenClaw enables a plugin that has options but no switch, and downloads
+            # it if it is missing. Set the switch, so that options do not select ACPX.
+            ours = True
         baselines = disabled_baselines(name)
         if not ours and name in SEARCH and search_key(old) != search_key(entries.get(name, {})):
             # An added HOME key that the chart replaced cannot transfer ownership.
@@ -246,7 +258,7 @@ def reconcile(config, source, saved, previous):
     return {"version": 3, "allow": grants, "entries": managed, "disabled": disabled, "selector": selector}
 
 
-def main(source, dest, staged, state, pending):
+def main(source, dest, staged, state, pending, home):
     try:
         original = dest.read_bytes()
     except FileNotFoundError:
@@ -261,7 +273,8 @@ def main(source, dest, staged, state, pending):
         else:
             pending.unlink()
     config = json.loads(staged.read_bytes())
-    saved = json.loads(original) if original is not None else {}
+    # The HOME configuration without the settings of a retired plugin.
+    saved = json.loads(home.read_bytes()) if original is not None else {}
     record = reconcile(config, json.loads(source.read_bytes()), saved, previous)
     content = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
     staged.write_bytes(content)

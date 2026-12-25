@@ -34,7 +34,7 @@ agent_check_requirements() {
 }
 
 agent_prepare_home() {
-  for directory in .openclaw .openclaw/logs .openclaw/workspace .acpx .local/bin; do
+  for directory in .openclaw .openclaw/logs .openclaw/workspace .local/bin; do
     home_ensure_dir "$directory"
   done
   native_marker=$(home_path "$LEGACY_HOME_MARKER")
@@ -47,6 +47,147 @@ agent_prepare_home() {
       home_atomic_copy "$CETIRUN_CONFIG_DIR/user-md" .openclaw/workspace/USER.md 600
     fi
   fi
+  acpx_state=$(find_acpx_state)
+}
+
+# Earlier images contained the ACPX plugin, so HOME can have its install record
+# and its settings. The first complete start with a later image removes them and
+# adds "acpx-retired" to the marker, also if the record is not readable. From then
+# on, a record belongs to the owner, even if the plugin is missing because it was
+# only installed in the previous Pod.
+find_acpx_state() {
+  for package in "$SOURCE_HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/acpx; do
+    [ ! -d "$package" ] || { printf 'in-image\n'; return; }
+  done
+  # Only a missing marker or one of an earlier version permits the removal. The
+  # first version left it empty. The shell cannot tell a missing file from an I/O
+  # error, so Python reads the marker.
+  python3 -I - "$native_marker" 2>/dev/null <<'PY' || { printf 'retired\n'; return; }
+import sys
+
+try:
+    with open(sys.argv[1]) as marker:
+        sys.exit(marker.read() not in ("", "initialized-v1\n"))
+except FileNotFoundError:
+    pass
+PY
+  result=0
+  missing_plugin_record find acpx || result=$?
+  if [ "$result" -eq 3 ]; then printf 'retired\n'; else printf 'missing\n'; fi
+}
+
+# HOMEs of earlier images have install records for the plugins of these images.
+# If the image no longer has such a plugin, OpenClaw tries to repair it at each
+# start. Return 0 if the plugin $2 has no record or if its package is missing,
+# and also remove the record if $1 is "remove". Return 3 if HOME has the package.
+missing_plugin_record() {
+  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) || return 1
+  [ -f "$database" ] || return 0
+  result=0
+  python3 -I - "$1" "$2" "$database" "$RUNTIME_HOME/.openclaw/npm/" "$TARGET_HOME/.openclaw/npm/" 2>/dev/null <<'PY' || result=$?
+import os
+import sqlite3
+import sys
+
+action, plugin, path, image_packages, home_packages = sys.argv[1:]
+record = f"$.index.installRecords.{plugin}"
+with sqlite3.connect(path) as database:
+    row = database.execute(
+        "SELECT json_extract(value_json, ?) FROM config_machine_state WHERE state_key = 'plugins.installedIndex'",
+        (f"{record}.installPath",),
+    ).fetchone()
+    package = row[0] if row and row[0] else ""
+    missing = False
+    if package.startswith(image_packages):
+        try:
+            os.stat(home_packages + package.removeprefix(image_packages))
+        except (FileNotFoundError, NotADirectoryError):
+            missing = True
+    if missing and action == "remove":
+        database.execute(
+            "UPDATE config_machine_state SET value_json = json_remove(value_json, ?)"
+            " WHERE state_key = 'plugins.installedIndex'",
+            (record,),
+        )
+database.close()
+sys.exit(0 if missing or not package else 3)
+PY
+  [ "$result" -eq 0 ] || [ "$result" -eq 3 ] ||
+    printf '[agent-init] WARNING: OpenClaw plugin record cleanup failed\n' >&2
+  return "$result"
+}
+
+# Succeed if HOME has no ACPX plugin that OpenClaw finds without an install
+# record: through `plugins.load.paths` of the configuration $1, and in the
+# extension directories of HOME and of the workspaces. If the record is not
+# readable, the plugin can also be in the npm and git directories of OpenClaw.
+# Fail if the search is not complete, for example after an I/O error, so that
+# the settings of the owner stay.
+no_own_acpx() {
+  python3 -I - "$1" "$TARGET_HOME" "$RUNTIME_HOME" 2>/dev/null <<'PY'
+import json
+import os
+import re
+import sys
+
+config, home, runtime_home = sys.argv[1:]
+
+
+def in_volume(path):
+    # Read the path as OpenClaw does. In this container, HOME has another path.
+    path = path.strip().replace("${HOME}", "~").replace("${OPENCLAW_STATE_DIR}", "~/.openclaw")
+    if "${" in path:
+        sys.exit("Only the Agent container has the other variables.")
+    for prefix in (runtime_home, "~"):
+        if f"{path}/".startswith(f"{prefix}/"):
+            return home + path[len(prefix):]
+    return os.path.join(home, path)
+
+
+def children(path):
+    try:
+        entries = list(os.scandir(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    # OpenClaw ignores these names. A link contains a path of the Agent container.
+    return [in_volume(os.path.join(path, os.readlink(entry))) if entry.is_symlink() else entry.path
+            for entry in entries if not re.search(r"\.bak$|\.backup-|\.disabled", entry.name, re.I)]
+
+
+def is_acpx(plugin):
+    try:
+        # Do not wait for a writer if this is a FIFO.
+        manifest = os.open(f"{plugin}/openclaw.plugin.json", os.O_RDONLY | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with open(manifest, errors="replace") as file:
+        # OpenClaw also accepts JSON5.
+        return re.search(r"""\bid["']?\s*:\s*["']\s*acpx\s*["']""", file.read())
+
+
+with open(config, encoding="utf-8-sig") as file:
+    text = file.read()
+if "$include" in text:
+    sys.exit("The included files can also contain paths.")
+config = json.loads(text)
+agents = config.get("agents") or {}
+workspaces = ["~", (agents.get("defaults") or {}).get("workspace") or "~/.openclaw/workspace"]
+for agent in [*(agents.get("entries") or {}).values(), *(agents.get("list") or [])]:
+    workspaces.append(agent.get("workspace"))
+paths = [f"{in_volume(workspace)}/.openclaw/extensions" for workspace in workspaces if workspace]
+paths += map(in_volume, ((config.get("plugins") or {}).get("load") or {}).get("paths") or [])
+plugins = []
+for path in paths:
+    # A load path can be a plugin, a file of a plugin or a directory with plugins.
+    plugins += [path, os.path.dirname(path), *children(path)]
+npm = f"{home}/.openclaw/npm"
+for project in [npm, *children(f"{npm}/projects")]:
+    for package in children(f"{project}/node_modules"):
+        plugins += children(package) if os.path.basename(package).startswith("@") else [package]
+for source in children(f"{home}/.openclaw/git"):
+    plugins += [f"{source}/repo", *children(f"{source}/repo")]
+sys.exit(any(map(is_acpx, plugins)))
+PY
 }
 
 agent_apply_config() (
@@ -65,7 +206,7 @@ agent_apply_config() (
       { init_error "OpenClawConfigInvalid: preserving existing configuration"; exit 1; }
   fi
   temp=$(mktemp "${dest}.tmp.XXXXXX")
-  trap 'rm -f "$temp"' 0
+  trap 'rm -f "$temp" "$temp.home"' 0
   # Replace platform-owned model routing on every start. Personal settings
   # outside model/auth configuration remain in HOME. This also removes the
   # provider openai that earlier charts used for the AI Gateway.
@@ -81,6 +222,24 @@ agent_apply_config() (
       and ((.agents.list // []) | length == 0)
     ' "$source" >/dev/null 2>&1 ||
       { init_error "OpenClawNativeModelConfigInvalid"; exit 1; }
+  fi
+  # Earlier charts enabled the ACPX plugin of the image. If there is no other
+  # copy, continue without these settings. If the plugin or ACP is off, it stays
+  # off. OpenClaw uses ACPX if the backend is empty, and ignores case and spaces.
+  # Settings with an unexpected form stay.
+  home=$dest
+  if [ "$acpx_state" = missing ] && [ -f "$dest" ] && no_own_acpx "$dest" && no_own_acpx "$source"; then
+    home=$temp.home
+    (umask 077 && jq '
+      . as $config | try (
+        if .plugins.entries.acpx.enabled == false then .
+        else del(.plugins.entries.acpx) | if .plugins.allow then .plugins.allow -= ["acpx"] else . end end
+        | if (.acp | type) != "object" or (.acp.backend // "" | tostring | test("^\\s*(acpx)?\\s*$"; "i") | not) then .
+          elif .acp.enabled == false then .acp = {"enabled": false}
+          else del(.acp) end
+      ) catch $config
+    ' "$dest" > "$home" 2>/dev/null) ||
+      { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
   filter='
     . as $inputs
@@ -129,13 +288,13 @@ agent_apply_config() (
       else . end
     '
   if [ -f "$dest" ]; then
-    jq -s --argjson native_gateway "$native_gateway" "$filter" "$dest" "$source" > "$temp" 2>/dev/null ||
+    jq -s --argjson native_gateway "$native_gateway" "$filter" "$home" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   else
     jq -s --argjson native_gateway "$native_gateway" "$filter" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
-  record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" 2>/dev/null) ||
+  record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" "$home" 2>/dev/null) ||
     { init_error "OpenClawPluginApplyFailed: preserving existing configuration"; exit 1; }
   if [ -n "$record" ]; then home_write_marker .openclaw/.cetirun-plugins.pending "$record"; fi
   chmod 600 "$temp"
@@ -235,7 +394,13 @@ agent_verify() {
   config=$(home_path .openclaw/openclaw.json)
   jq -e 'type == "object"' "$config" >/dev/null 2>&1 ||
     { init_error "OpenClawConfigInvalid"; return 1; }
-  home_write_marker "$LEGACY_HOME_MARKER" initialized-v1
+  # Do this last, so that the next start continues after an interruption.
+  if [ "$acpx_state" = missing ]; then missing_plugin_record remove acpx || :; fi
+  if [ "$acpx_state" = in-image ]; then
+    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1
+  else
+    home_write_marker "$LEGACY_HOME_MARKER" initialized-v1 acpx-retired
+  fi
 }
 
 run_agent_init

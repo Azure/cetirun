@@ -124,13 +124,16 @@ Use requests from the affected workload during the same period to determine whet
 NFS reports free space for the **whole export**. Do not add values across claims.
 Before a [platform upgrade](../upgrade/#upgrade-the-platform), check [NFS capacity and throughput](../aks-flex/#configure-home-on-nfs) for simultaneous restarts.
 
-After a restart, HOME can contain two copies of the OpenClaw plugin captures for about an hour.
+During a platform upgrade, Agents keep their pinned chart and OpenClaw image.
+With an image of CetiRun 0.2.4 or earlier, the gateway writes about 4 GB of plugin captures to HOME on every start.
+[Upgrade the charts](../upgrade/#upgrade-the-agents) of these Agents to get an image without the ACPX plugin. Then the captures contain only the message channel and search plugins that the Agent uses.
+
+After a restart, HOME can contain two copies of the captures for about an hour. Each further restart in this time adds a copy.
 `supervisord` sends `SIGKILL` if the gateway still runs 10 seconds after `SIGTERM`.
 In NFS tests, the gateway needed 1 to 2 minutes to remove its captures.
 OpenClaw 2026.9.6 removes unused captures more than an hour old when `doctor` or the gateway starts.
 The gateway repeats this check every hour.
 
-During a platform upgrade, Agents keep their pinned chart and OpenClaw image.
 Charts with `openclaw-doctor.sh` can skip `doctor` if the image, configuration, extensions and skill selection match the last successful run.
 The gateway still writes its captures on every start.
 

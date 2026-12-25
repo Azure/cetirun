@@ -15,7 +15,6 @@ your Team allow.
 | **What it is** | The Hermes agent. This is the default agent type. | The OpenClaw agent. | Your own agent image, which a platform administrator approves. |
 | **Agent UI** | Hermes Webapp. **Agent UI** in the Portal signs you in automatically. A direct Webapp login uses `cetirun` and the Hermes key. | OpenClaw Control UI. You enter the gateway token and pair each browser one time. | A Web UI, Portal Chat, or no interface. This depends on the image. |
 | **Message channels and scheduled jobs** | Yes. Hermes connects to message channels, such as Discord, and runs scheduled jobs. | Yes. OpenClaw connects to message channels, and runs scheduled jobs and heartbeats. | Depends on the image. |
-| **Coding agents through ACP** | The platform does not configure them. | Yes. OpenClaw can give tasks to other coding agents. | Depends on the image. |
 | **Models** | From the AI Gateway. | From the AI Gateway. | From the AI Gateway. The image selects the model. |
 | **Memory** | On by default. | On by default. | Refer to [Use memory](../memory/). |
 | **Terminal and Desktop** | Yes. | Yes. | When the deployment configures them for the image. |
@@ -24,10 +23,10 @@ your Team allow.
 
 - Select **Hermes** for the Hermes Webapp with automatic sign-in from the
   Portal. Hermes is the default type.
-- Select **OpenClaw** if you want the OpenClaw Control UI, or if you want to
-  give coding tasks to other coding agents.
+- Select **OpenClaw** if you want the OpenClaw Control UI.
 - Select **Custom** only when your platform administrator gives you an
-  approved image.
+  approved image. For example, an image can run Claude Code or Codex. Refer to
+  [Examples](../../reference/examples/).
 
 Hermes and OpenClaw can both use message channels and scheduled jobs.
 
@@ -43,12 +42,6 @@ process continues to run. To open the Webapp, refer to
 An OpenClaw Agent runs the OpenClaw gateway and its Control UI. To open the
 Control UI, refer to
 [Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent).
-
-OpenClaw can start other coding agents through the Agent Client Protocol
-(ACP). By default, the allowed coding agents are `claude`, `codex`, and
-`opencode`. By default, OpenClaw also approves the tool requests of these
-coding agents automatically. Ask your platform administrator if your
-deployment changes these settings.
 
 ## Custom
 

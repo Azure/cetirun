@@ -381,31 +381,6 @@ openclaw:
           cdpPort: 18800
       ssrfPolicy:
         dangerouslyAllowPrivateNetwork: true
-  # -- ACPX plugin configuration (Agent Communication Protocol eXtensions).
-  # The CetiRun OpenClaw image installs the matching ACPX package.
-  # See https://docs.openclaw.ai/tools/acp-agents for full documentation.
-  acpx:
-    # -- Enable ACPX plugin and ACP configuration
-    enabled: true
-    # -- ACP dispatch configuration (enables agent-to-agent communication)
-    dispatch:
-      enabled: true
-    # -- ACP backend implementation
-    backend: "acpx"
-    # -- Default agent for ACP requests
-    defaultAgent: "claude"
-    # -- Agents allowed for ACP sessions
-    allowedAgents:
-      - claude
-      - codex
-      - opencode
-    # -- ACPX plugin permission mode (approve-all, approve-reads, or deny-all)
-    permissionMode: "approve-all"
-    # -- How to handle permission prompts without a TTY (fail or deny).
-    # "deny" allows graceful degradation; "fail" aborts the session on prompts.
-    nonInteractivePermissions: "deny"
-    # -- Per-agent command overrides for the embedded ACPX runtime.
-    agents: {}
 
   # -- Git credential configuration for Azure DevOps.
   # When enabled, the init container installs a credential helper script
