@@ -10,6 +10,8 @@ else
   export TTYD_BIND_ARGS=""
 fi
 
+export OPENCLAW_CONFIG_PATH="${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR:-/home/vibe/.openclaw}/openclaw.json}"
+
 cat > /tmp/supervisord.conf << EOF
 [unix_http_server]
 file=/tmp/supervisor.sock
@@ -37,6 +39,22 @@ stdout_logfile_maxbytes=0
 stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 EOF
+
+if [ -f /etc/cetirun/model-config-sync.py ]; then
+  cat >> /tmp/supervisord.conf << 'SYNC_EOF'
+
+[program:model-config-sync]
+command=python3 /etc/cetirun/model-config-sync.py --agent-type openclaw --source /etc/cetirun/openclaw.json --target "%(ENV_OPENCLAW_CONFIG_PATH)s"
+priority=45
+autorestart=true
+stopasgroup=true
+killasgroup=true
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+SYNC_EOF
+fi
 
 if [ "${TTYD_ENABLED}" = "true" ]; then
   # Improve ttyd+vim copy/paste UX by disabling vim mouse capture by default.

@@ -157,7 +157,7 @@ refreshes by itself.
 | State | Meaning | What to do |
 | --- | --- | --- |
 | **Sign-in required** | The Agent has no GitHub sign-in. | Select **Sign in with GitHub**. |
-| **Starting** | The platform prepares your Copilot models. | Wait. This usually takes a few minutes. Then the Agent restarts one time to get the models. |
+| **Starting** | The platform prepares your Copilot models. | Wait. This usually takes a minute or two. OpenClaw and Hermes get the models without a restart. A Custom Agent restarts if its model limits change. |
 | **Ready** | Your Copilot models are in the model list. | No action is necessary. |
 | **Degraded** | The platform cannot use your sign-in or your models. | Read the message under the state. If it says "Signing in again may help", select **Sign in again**. |
 

@@ -23,8 +23,9 @@ New conversations start with the default model.
   model of the list. The Hermes and OpenClaw configurations contain all the
   models of the list. This change does not restart the Agent.
 - **Change the default model.** In the **Models** section, select the model in
-  **Default model**, and select **Save**. The Agent restarts. **Default model**
-  shows only when the Agent has two or more models.
+  **Default model**, and select **Save**. OpenClaw and Hermes pick up the new
+  default model without a restart. **Default model** shows only when the Agent
+  has two or more models.
 - **Use GitHub Copilot models.** Sign in to GitHub Copilot in the **Models**
   section. Your Copilot models show in the list after the platform prepares
   them. Refer to
@@ -101,12 +102,13 @@ another GitHub account takes effect only when that token expires.
 
 Each Agent has its own virtual key with a monthly budget. The Agent page lists
 its models. For OpenClaw and Hermes, the page also sets the default. When you
-save a new default, the Agent restarts. Custom images select a model from the
-models that are available through the AI Gateway. They make this selection
-through their own configuration or Chat UI.
+save a new default, the Agent updates its configuration without a restart.
+Custom images select a model from the models that are available through the AI
+Gateway. They make this selection through their own configuration or Chat UI.
 
-A change to the shared models can restart an Agent, or stop it until a
-platform administrator corrects the change. Refer to
+A change to the shared models updates OpenClaw and Hermes without a restart. It
+can restart a Custom Agent when the model limits change, or stop an Agent until
+a platform administrator corrects an invalid policy reference. Refer to
 [When model changes reach Agents](../../operations/ai-gateway/#when-model-changes-reach-agents).
 When an Agent restarts, it shows as provisioning for a short time. Its UI
 is unavailable until it is ready again.

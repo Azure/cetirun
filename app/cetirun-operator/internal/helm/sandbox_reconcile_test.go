@@ -658,3 +658,81 @@ func TestReconciledSandboxApplyGuardFailureDoesNotWrite(t *testing.T) {
 		t.Fatalf("failed final guard allowed Helm writes: workloadWrites=%d releaseWrites=%d", len(kube.writes), store.writes)
 	}
 }
+
+func TestReconciledSandboxModelChangesKeepPodTemplate(t *testing.T) {
+	for _, agentType := range []string{"openclaw", "hermes"} {
+		t.Run(agentType, func(t *testing.T) {
+			f := testfixture.New(agentType)
+			f.Input.Reconciled = true
+			f.Input.AuthorizedSecrets = append(f.Input.AuthorizedSecrets, "model-key")
+			f.Input.GatewayKey = &w.ObjectIdentity{Name: "model-key", UID: "model-key-uid"}
+			bundle, err := w.Build(f.Input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			makeValues := func(defaultModel string, models, vision, reasoning []any, generation string) map[string]any {
+				v := sampleInput(agentType, "openai", false)
+				v["secrets"].(map[string]any)["existingSecret"] = "runtime-secret"
+				v["secrets"].(map[string]any)["model"] = defaultModel
+				v["secrets"].(map[string]any)["apiBase"] = "http://gateway.example.svc.cluster.local:4000/v1"
+				if agentType == "hermes" {
+					v["hermes"] = map[string]any{"env": map[string]any{
+						"HERMES_WEBAPP_PUBLIC_URL": "https://agents.example.com/ui/" + f.Input.AgentName,
+					}}
+				}
+				v["aiGateway"] = map[string]any{
+					"enabled": true, "keySecretName": "model-key", "keySecretKey": "api-key",
+					"models":          models,
+					"visionModels":    vision,
+					"reasoningModels": reasoning,
+					"copilotProxy": map[string]any{
+						"enabled": true, "image": "registry.example.com/copilot-proxy:example",
+						"masterKeySecretName": "proxy-key", "tokenSecretName": "copilot-token",
+						"signInGeneration": generation,
+					},
+					"hermes": map[string]any{"keyEnv": "CETIRUN_GATEWAY_API_KEY"},
+				}
+				return v
+			}
+
+			before, err := PrepareSandboxChart(testChart(t), makeValues(
+				"shared-model",
+				[]any{map[string]any{"id": "shared-model", "name": "Shared", "contextWindow": 128000, "maxTokens": 8192}},
+				[]any{"shared-model"},
+				[]any{},
+				"0123456789abcdef0123456789abcdef",
+			), nil, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := PrepareSandboxChart(testChart(t), makeValues(
+				"copilot-model",
+				[]any{
+					map[string]any{"id": "shared-model", "name": "Shared", "contextWindow": 64000, "maxTokens": 4096},
+					map[string]any{"id": "copilot-model", "name": "Copilot", "contextWindow": 200000, "maxTokens": 16384},
+				},
+				[]any{"shared-model", "copilot-model"},
+				[]any{"copilot-model"},
+				"fedcba9876543210fedcba9876543210",
+			), nil, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			beforeTemplate, err := before.SandboxTemplate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterTemplate, err := after.SandboxTemplate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !equality.Semantic.DeepEqual(beforeTemplate, afterTemplate) {
+				t.Fatal("reconciled Sandbox Pod template changed on live model or Copilot sign-in update")
+			}
+			if before.WorkloadHash == after.WorkloadHash {
+				t.Fatal("reconciled Sandbox manifest hash must still advance to deliver the updated ConfigMap and proxy")
+			}
+		})
+	}
+}

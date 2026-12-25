@@ -232,15 +232,15 @@ selects the Team. The user keeps **Use shared models** enabled. As the
 or `auto` for the AI Gateway router.
 
 The Agents of the Team that already run also get a new router if their
-Agent Policy allows it. A router change restarts an Agent only when the model
-configuration of the Agent changes. Router status updates do not interrupt
-Sandbox bootstrap. A change to the shared context of the Team restarts its
-running Sandbox Agents one time. For the Agent Policy changes that restart
-Agents, refer to
+Agent Policy allows it. OpenClaw and Hermes pick up router and model list
+updates without a restart; a Custom Agent restarts when its model limits
+change. Router status updates do not interrupt Sandbox bootstrap. A change to
+the shared context of the Team restarts its running Sandbox Agents one time.
+For the Agent Policy changes that restart Agents, refer to
 [What changes for Agents](../policy-teams/#what-changes-for-agents).
 
 Owners can make a router the default model in the **Models** section of the
-Agent's page. This restarts the Agent.
+Agent's page. OpenClaw and Hermes apply the new default without a restart.
 
 An Agent without a Team gets each AI Gateway router whose models are all
 shared models, `auto` included. To examine `auto` without a policy-bound Team,
