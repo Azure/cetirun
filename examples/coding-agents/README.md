@@ -195,7 +195,7 @@ Use this flow only for a Sandbox Agent. Before you create the Agent, ask an
 administrator to enable Connections for `custom` in the Operator, Broker, and
 Portal. Also ask them to enable native Connections and register the Connections
 MCP Sandbox peer. Follow
-[Enable Agent connections for Sandbox Agents](../../site/content/en/docs/operations/agent-identity.md#enable-connections-for-sandbox-agents).
+[Enable Agent connections for Sandbox Agents](../../site/content/en/docs/operations/agent-identity.md#enable-agent-connections-for-sandbox-agents).
 The shared GitHub App must also be registered. Create `coding-codex` with a
 Team-approved `sandboxRef`.
 

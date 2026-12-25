@@ -27,7 +27,7 @@ param nodeResourceGroup string = '${resourceGroupName}-nodes'
   'Standard_D8s_v6'
 ])
 @description('VM size for system node pool')
-param systemNodePoolVmSize string = 'Standard_D8s_v6'
+param systemNodePoolVmSize string = aksFlex ? 'Standard_D8s_v6' : 'Standard_D4as_v5'
 
 param systemNodePoolMinCount int
 param systemNodePoolMaxCount int
@@ -53,7 +53,7 @@ param systemNodePoolAvailabilityZones array
   'Standard_D16s_v6'
 ])
 @description('VM size for agent node pool')
-param agentNodePoolVmSize string = 'Standard_D16s_v6'
+param agentNodePoolVmSize string = 'Standard_D8as_v5'
 
 param agentNodePoolMinCount int
 param agentNodePoolMaxCount int
@@ -76,8 +76,8 @@ param agentNodePoolAvailabilityZones array
 @description('VM size for agent2 node pool')
 param agent2NodePoolVmSize string = 'Standard_D32s_v6'
 
-param agent2NodePoolMinCount int = 3
-param agent2NodePoolMaxCount int = 10
+param agent2NodePoolMinCount int = 0
+param agent2NodePoolMaxCount int = agent2NodePoolMinCount > 0 ? 10 : 0
 param agent2NodePoolOsDiskSizeGB int = 128
 param agent2NodePoolAvailabilityZones array = ['1', '2', '3']
 
@@ -154,17 +154,19 @@ var kataPools = [
     availabilityZones: agentNodePoolAvailabilityZones
     nodeLabels: { 'cetirun.microsoft.com/pool': 'agent' }
   }
-  {
-    ...kataPoolDefaults
-    name: 'agent2'
-    vmSize: agent2NodePoolVmSize
-    minCount: agent2NodePoolMinCount
-    maxCount: agent2NodePoolMaxCount
-    count: agent2NodePoolMinCount
-    osDiskSizeGB: agent2NodePoolOsDiskSizeGB
-    availabilityZones: agent2NodePoolAvailabilityZones
-    nodeLabels: { 'cetirun.microsoft.com/pool': 'agent2' }
-  }
+  ...(agent2NodePoolMinCount == 0 && agent2NodePoolMaxCount == 0 ? [] : [
+    {
+      ...kataPoolDefaults
+      name: 'agent2'
+      vmSize: agent2NodePoolVmSize
+      minCount: agent2NodePoolMinCount
+      maxCount: agent2NodePoolMaxCount
+      count: agent2NodePoolMinCount
+      osDiskSizeGB: agent2NodePoolOsDiskSizeGB
+      availabilityZones: agent2NodePoolAvailabilityZones
+      nodeLabels: { 'cetirun.microsoft.com/pool': 'agent2' }
+    }
+  ])
 ]
 
 var flexPools = [

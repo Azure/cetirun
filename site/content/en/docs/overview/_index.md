@@ -71,8 +71,9 @@ complete list, read
 [Prepare the environment](../getting-started/platform.md#prepare-the-environment).
 
 - **AKS cluster:** Kubernetes 1.37 or later, managed Istio with an external
-  ingress gateway, Kata node pools, Azure CNI powered by Cilium, and Workload
-  Identity.
+  ingress gateway, Azure CNI powered by Cilium, and Workload Identity. The
+  [default cluster](../operations/capacity.md#a-small-test-cluster) has two
+  system nodes and two nodes in a separate Kata pool.
 - **Microsoft Entra ID:** an application for the Portal sign-in, and the Agent
   Identity resources that `make deploy` requires.
 - **Certificates:** certificates for the Broker, Connections MCP, and Sandbox

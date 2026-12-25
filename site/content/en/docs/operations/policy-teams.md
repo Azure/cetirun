@@ -62,13 +62,15 @@ use the default AKS template with Kata.
   older cluster. The [cluster template](infrastructure.md) defaults to `1.37`,
   and its deployment helper rejects older overrides before any Azure writes.
   Select a stable 1.37 or later version that your region offers.
-- **Kata.** Agent node pools with `workloadRuntime: KataVmIsolation` supply the
-  `kata-vm-isolation` RuntimeClass. The two agent pools of the template have
-  this setting.
+- **Kata.** The template creates an Azure Linux `agent` pool with
+  `workloadRuntime: KataVmIsolation` alongside the `system` pool. AKS supplies
+  the `kata-vm-isolation` RuntimeClass for Agent Pods.
 - **Cilium.** Azure CNI powered by Cilium, which is the networking of the
   template. The operator writes a CiliumNetworkPolicy for each Agent.
-- **Two nodes for the admission server.** Its two replicas run on different
-  nodes. Creates and updates of Agents, Teams, Sandboxes, and Agent Policies
+- **Two nodes for the admission server.** The system pool taint keeps both
+  replicas off the system nodes. With the [default pools](capacity.md#a-small-test-cluster),
+  the replicas run on different nodes in the same `agent` pool.
+  Creates and updates of Agents, Teams, Sandboxes, and Agent Policies
   wait for one of them, and so do deletions of Teams, Sandboxes, and Agent
   Policies. With the [CetiAdmin](cetiadmin.md) webhooks, which the operator
   chart installs by default, status updates and the deletion of Agents also
@@ -411,7 +413,7 @@ started. These Agents reject restart, suspension, and migration.
 > capability to `true` only after you validate the control on the target
 > cluster.
 
-The example values describe the cluster template: AKS with Kata node pools
+The example values describe the cluster template: AKS with a Kata node pool
 and Azure CNI powered by Cilium. `"qualified": false` in `adapter` means that
 no CetiRun test qualified this adapter for your cluster. If your CNI or Kata
 configuration is different, validate each capability again. The
