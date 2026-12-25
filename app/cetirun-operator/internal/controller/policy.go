@@ -169,6 +169,10 @@ func (r *AgentReconciler) holdOrdinaryAgentDependency(ctx context.Context, agent
 // applied evidence. Invalid selection is fail-closed before any workload
 // recovery can happen.
 func (r *AgentReconciler) reconcilePolicy(ctx context.Context, agent *api.Agent) (policyReconcileResult, error) {
+	return r.reconcilePolicyForMode(ctx, agent, false)
+}
+
+func (r *AgentReconciler) reconcilePolicyForMode(ctx context.Context, agent *api.Agent, reconciledSandbox bool) (policyReconcileResult, error) {
 	required, err := r.agentPolicyRequired(ctx, agent)
 	if err != nil {
 		return policyReconcileResult{dependencyUnavailable: true}, err
@@ -192,7 +196,8 @@ func (r *AgentReconciler) reconcilePolicy(ctx context.Context, agent *api.Agent)
 	result := policyReconcileResult{
 		authorized:          true,
 		projectionsVerified: policyEnforcementVerified(agent, resolution),
-		reprojectionHold:    policyReprojectionMustHold(agent, resolution),
+		reprojectionHold:    policyReprojectionMustHoldForMode(agent, resolution, allowLiveReconciledGeneration(agent, reconciledSandbox)),
+		resolution:          resolution,
 	}
 	err = r.recordPolicy(ctx, agent, resolution, nil)
 	if err != nil {
@@ -243,6 +248,7 @@ type policyReconcileResult struct {
 	dependencyUnavailable bool
 	ingressMTLSPending    bool
 	identityPending       bool
+	resolution            *policyResolution
 }
 
 // policyDependencyError distinguishes an unavailable policy/runtime dependency
@@ -765,16 +771,28 @@ func (r *AgentReconciler) recordPolicy(ctx context.Context, agent *api.Agent, re
 }
 
 func policyEnforcementVerified(agent *api.Agent, resolution *policyResolution) bool {
+	return policyEnforcementVerifiedForGeneration(agent, resolution, false)
+}
+
+func policyEnforcementVerifiedForGeneration(agent *api.Agent, resolution *policyResolution, allowObservedReconciled bool) bool {
 	if agent == nil || resolution == nil || resolution.team == nil || resolution.policy == nil {
 		return false
 	}
 	sandboxReady := meta.FindStatusCondition(agent.Status.Conditions, api.ConditionSandboxReady)
+	generationVerified := sandboxReady != nil && sandboxReady.ObservedGeneration == agent.Generation
+	if !generationVerified && allowObservedReconciled && sandboxReady != nil &&
+		sandboxReady.Reason == "ReconciledSandboxReady" &&
+		agent.Status.ObservedGeneration > 0 &&
+		sandboxReady.ObservedGeneration == agent.Status.ObservedGeneration &&
+		sandboxReady.ObservedGeneration < agent.Generation {
+		generationVerified = true
+	}
 	if agent.Status.Sandbox == nil || agent.Status.Sandbox.AppliedRevision == "" ||
 		agent.Status.Sandbox.AppliedRevision != resolution.sandboxRevision ||
 		agent.Status.Sandbox.TeamUID != resolution.team.UID ||
 		agent.Status.Sandbox.AgentPolicyUID != resolution.policy.UID ||
 		sandboxReady == nil ||
-		sandboxReady.Status != metav1.ConditionTrue || sandboxReady.ObservedGeneration != agent.Generation {
+		sandboxReady.Status != metav1.ConditionTrue || !generationVerified {
 		return false
 	}
 	needsModels := agent.Spec.SharedModelsEnabled() || agent.Spec.GitHubCopilotEnabled()
@@ -790,12 +808,30 @@ func policyEnforcementVerified(agent *api.Agent, resolution *policyResolution) b
 	return credentialPolicyVerified(agent, resolution.credentialRevision)
 }
 
+func allowLiveReconciledGeneration(agent *api.Agent, reconciledSandbox bool) bool {
+	if !reconciledSandbox || agent == nil {
+		return false
+	}
+	if agent.Spec.Agent.Type != api.AgentTypeOpenClaw && agent.Spec.Agent.Type != api.AgentTypeHermes {
+		return false
+	}
+	if agent.Spec.Suspended || agent.MigrationPending() ||
+		agent.Spec.RestartRequestID != agent.Status.ObservedRestartRequestID {
+		return false
+	}
+	return true
+}
+
 // policyReprojectionMustHold detects a change away from a projection that
 // may still be in use. It intentionally does not hold a brand-new Pending
 // Agent: its component controllers need an opportunity to create and verify
 // the first Sandbox and Gateway projections. A persisted Ready/routed Agent,
 // however, is fail-closed before it can retain the previous projection.
 func policyReprojectionMustHold(agent *api.Agent, resolution *policyResolution) bool {
+	return policyReprojectionMustHoldForMode(agent, resolution, false)
+}
+
+func policyReprojectionMustHoldForMode(agent *api.Agent, resolution *policyResolution, allowObservedReconciled bool) bool {
 	if resolution == nil || !policyWorkloadMayBeActive(agent) {
 		return false
 	}
@@ -809,7 +845,7 @@ func policyReprojectionMustHold(agent *api.Agent, resolution *policyResolution) 
 			!inactiveCredentialRevisionUpgrade(agent, resolution)) {
 		return true
 	}
-	return !policyEnforcementVerified(agent, resolution)
+	return !policyEnforcementVerifiedForGeneration(agent, resolution, allowObservedReconciled)
 }
 
 func policyWorkloadMayBeActive(agent *api.Agent) bool {

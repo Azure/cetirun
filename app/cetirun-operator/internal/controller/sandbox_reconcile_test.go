@@ -2339,3 +2339,83 @@ func TestReconciledSandboxCommonModelCombinations(t *testing.T) {
 		}
 	}
 }
+
+func TestReconciledSandboxReadyDefaultModelSwitchKeepsWorkloadRunning(t *testing.T) {
+	for _, kind := range []string{"openclaw", "hermes"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, kind, true, false)
+			ctx := context.Background()
+			for range 3 {
+				f.reconcileOK(t)
+			}
+			workload := f.workload(t)
+			pod := &corev1.Pod{ObjectMeta: *workload.Spec.Template.ObjectMeta.DeepCopy(), Spec: *workload.Spec.Template.Spec.DeepCopy()}
+			pod.Name, pod.Namespace, pod.UID = workload.Name+"-0", workload.Namespace, types.UID("ready-"+kind+"-pod")
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(workload, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			if err := f.kube.Create(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			workload.Status = appsv1.StatefulSetStatus{ObservedGeneration: workload.Generation, ReadyReplicas: 1, UpdatedReplicas: 1}
+			if err := f.kube.Status().Update(ctx, workload); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				f.reconcileOK(t)
+			}
+			before := f.current(t)
+			if before.Status.Phase != api.PhaseReady ||
+				!meta.IsStatusConditionTrue(before.Status.Conditions, api.ConditionPolicyApplied) ||
+				!policyWorkloadMayBeActive(before) {
+				t.Fatalf("fixture did not converge to Ready with verified policy: status=%+v", before.Status)
+			}
+			templateBefore := f.workload(t).Spec.Template.DeepCopy()
+
+			scaledZero := false
+			watch, ok := f.kube.(client.WithWatch)
+			if !ok {
+				t.Fatal("fixture requires watch support")
+			}
+			f.r.Client = interceptor.NewClient(watch, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if sts, ok := obj.(*appsv1.StatefulSet); ok && sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
+						scaledZero = true
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			agent := f.current(t)
+			agent.Spec.Model = testSharedModelOne
+			agent.Generation++
+			if err := f.kube.Update(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			f.reconcileOK(t)
+
+			after := f.current(t)
+			if scaledZero || slices.Contains(after.Finalizers, sandbox.HoldFinalizer) {
+				t.Fatal("default-model switch scaled down or held a Ready reconciled Sandbox Agent")
+			}
+			for _, key := range f.gateway.keys {
+				if key.Blocked {
+					t.Fatal("default-model switch blocked the AI Gateway key")
+				}
+			}
+			if after.Status.Phase != api.PhaseReady ||
+				after.Status.ObservedGeneration != after.Generation ||
+				after.Status.AIGateway.DefaultModel != testSharedModelOne ||
+				after.Status.Policy == nil || after.Status.Policy.Phase != "Applied" ||
+				!meta.IsStatusConditionTrue(after.Status.Conditions, api.ConditionPolicyApplied) {
+				t.Fatalf("default-model switch did not stay Ready with Applied policy in one pass: status=%+v", after.Status)
+			}
+			sandboxReady := meta.FindStatusCondition(after.Status.Conditions, api.ConditionSandboxReady)
+			if sandboxReady == nil || sandboxReady.ObservedGeneration != after.Generation {
+				t.Fatalf("SandboxReady ObservedGeneration = %+v, want %d", sandboxReady, after.Generation)
+			}
+			if !w.SamePodTemplate(*templateBefore, f.workload(t).Spec.Template) {
+				t.Fatal("default-model switch altered the reconciled StatefulSet Pod template")
+			}
+		})
+	}
+}

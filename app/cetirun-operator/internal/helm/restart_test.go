@@ -87,6 +87,7 @@ func preRestartChart(t *testing.T) *chart.Chart {
 			template.Data = bytes.Replace(template.Data, []byte(addition), nil, 1)
 		}
 		for _, change := range [][2]string{
+			{`  checksum/config: {{ include "cetirun.platform.configChecksum" . }}`, `  checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}`},
 			{`  {{- $annotations := deepCopy (.Values.podAnnotations | default dict) }}
   {{- if .Values.cetiadmin.enabled }}
   {{- $_ := set $annotations "checksum/cetiadmin" (toJson .Values.cetiadmin | sha256sum) }}

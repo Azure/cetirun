@@ -395,7 +395,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// legacy runtime path while Sandbox execution is being completed. Resolve its
 	// immutable owner/Team/policy binding before any Sandbox or workload
 	// recovery can make compute available.
-	policy, err := r.reconcilePolicy(ctx, instance)
+	policy, err := r.reconcilePolicyForMode(ctx, instance, reconciledSandbox)
 	if policy.dependencyUnavailable {
 		if reconciledSandbox && instance.Spec.Suspended && policy.identityPending {
 			// Shutdown and revocation were verified above. A new identity is
@@ -1367,6 +1367,11 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 		if err := r.observeReconciledSandbox(ctx, instance, prepared); err != nil {
 			return r.reconciledSandboxFailure(ctx, instance, err)
+		}
+		if policy.resolution != nil && instance.Status.Policy != nil && policyEnforcementVerified(instance, policy.resolution) {
+			instance.Status.Policy.Phase = "Applied"
+			setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionPolicyApplied, metav1.ConditionTrue,
+				"RequiredEnforcementVerified", "Every required policy revision matches component evidence")
 		}
 	}
 
