@@ -240,6 +240,23 @@ protected contract is absent, legacy chart defaults stay unchanged.
 
 ### Native OpenClaw Gateway packaging
 
+The image build installs the external plugins with OpenClaw's installer. Then
+`agents/openclaw/bundle-plugins.py` moves them into `dist/extensions` of the
+OpenClaw package, where OpenClaw's own image also puts selected plugins.
+OpenClaw runs plugins from this directory in place. It copies every other
+enabled plugin into `~/.openclaw/tmp/plugin-captures` several times during each
+start, with all its dependencies.
+
+The packages that a plugin uses go to `extensions/<plugin>/node_modules` of the
+OpenClaw package, and the plugin gets a link to each of them. They cannot be
+below `dist`, because OpenClaw loads each `.js` file there as an ES module.
+The build stops if OpenClaw cannot load one of the plugins.
+
+`~/.openclaw/npm` and `~/.openclaw/extensions` in HOME contain only the plugins
+that the owner installs. They are used instead of a plugin of the image that has
+the same ID. In a HOME from an earlier image, the init container removes the
+links and the install records of the plugins that OpenClaw now includes.
+
 The native OpenClaw MVP reuses the protected renderer and the OpenClaw image
 that already exists. It does not add an alternative image, an Istio sidecar, or
 a Helm value that authorizes execution. The controller owns Sandbox and

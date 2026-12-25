@@ -51,7 +51,6 @@ def make_agent(kind, tmp_path):
     if kind == "openclaw":
         (source / ".openclaw/workspace").mkdir(parents=True)
         (source / ".openclaw/workspace/USER.md").write_text("image user")
-        (source / ".openclaw/npm").symlink_to("/usr/local/share/openclaw-npm")
         (config / "openclaw.json").write_text(json.dumps({
             "agents": {"defaults": {"model": {"primary": "test-model"}}},
         }))
@@ -82,6 +81,7 @@ def make_agent(kind, tmp_path):
             CETIRUN_BUILTIN_SKILL_SYNC=str(CHART / "configs/builtin-skill-sync.sh"),
             AZDEVOPS_GIT_CREDENTIAL_ENABLED="false",
             COMMAND_LOG=str(command_log), PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+            AGENT_TMP=str(tmp_path / "scratch/tmp"),
         ),
     }
 
@@ -168,7 +168,6 @@ def test_native_first_start_and_repeat_preserve_user_files(agent):
             assert installed.read_bytes() == path.read_bytes()
     if agent["kind"] == "openclaw":
         user = agent["target"] / ".openclaw/workspace/USER.md"
-        assert (agent["target"] / ".openclaw/npm").is_symlink()
         assert not (agent["target"] / ".acpx").exists()
     else:
         user = agent["target"] / ".hermes/memories/USER.md"
@@ -188,6 +187,16 @@ def test_native_first_start_and_repeat_preserve_user_files(agent):
     stages = ["seed_home_once", "agent_prepare_home", "agent_apply_config", "agent_prepare_integrations", "agent_verify", "complete"]
     offsets = [second.stderr.index("[agent-init] " + stage) for stage in stages]
     assert offsets == sorted(offsets)
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_gets_its_own_tmp_directory_with_the_sticky_bit(agent):
+    directory = Path(agent["env"]["AGENT_TMP"])
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        assert directory.stat().st_mode & 0o1777 == 0o1777
+        directory.chmod(0o755)
 
 
 def test_corrupt_config_is_preserved_and_not_logged(agent):
@@ -399,7 +408,6 @@ def test_interrupted_acpx_removal_continues_at_the_next_start(agent, failed):
 def test_openclaw_keeps_an_acpx_package_in_home(agent, managed, package, record):
     saved = configure_retired_acpx(agent, managed, record)
     if package:
-        (agent["target"] / ".openclaw/npm").unlink()
         (agent["target"] / ".openclaw" / package).mkdir(parents=True)
     for _ in range(2):
         result = run(agent)
@@ -525,8 +533,6 @@ def test_openclaw_keeps_acpx_settings_after_an_error_in_home(agent, package, fai
     saved = configure_retired_acpx(agent, managed=3)
     saved["plugins"]["load"]["paths"].append("~/.openclaw/own/acpx/index.ts")
     agent["config_file"].write_text(json.dumps(saved))
-    if package.startswith("npm"):
-        (agent["target"] / ".openclaw/npm").unlink()
     write_openclaw_plugin(agent, package, "acpx")
     # A link to itself gives an error, but not the one of a missing file.
     path = agent["target"] / ".openclaw" / failed
@@ -622,9 +628,7 @@ def test_openclaw_removes_acpx_only_for_the_marker_of_an_earlier_version(agent, 
 def test_openclaw_keeps_acpx_until_the_image_no_longer_contains_it(agent, tmp_path):
     packages = tmp_path / "image-packages"
     (packages / "projects/acpx/node_modules/@openclaw/acpx").mkdir(parents=True)
-    link = agent["source"] / ".openclaw/npm"
-    link.unlink()
-    link.symlink_to(packages)
+    (agent["source"] / ".openclaw/npm").symlink_to(packages)
     saved = configure_retired_acpx(agent, managed=3)
     for _ in range(2):
         result = run(agent)
@@ -839,9 +843,11 @@ def test_openclaw_keeps_another_acp_backend_and_acp_settings_of_the_chart(agent)
 ])
 def test_unreadable_openclaw_state_does_not_prevent_initialization(agent, package):
     saved = configure_retired_acpx(agent)
+    link = agent["target"] / ".openclaw/npm"
     if package:
-        (agent["target"] / ".openclaw/npm").unlink()
         write_openclaw_plugin(agent, package, "acpx")
+    else:
+        link.symlink_to("/usr/local/share/openclaw-npm")
     state = agent["target"] / ".openclaw/state/openclaw.sqlite"
     readable = state.read_bytes()
     state.write_text("secret-test-sentinel")
@@ -850,6 +856,7 @@ def test_unreadable_openclaw_state_does_not_prevent_initialization(agent, packag
     assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
     assert "secret-test-sentinel" not in result.stderr + result.stdout
     assert state.read_text() == "secret-test-sentinel"
+    assert link.is_symlink() is (package is None)
     current = read_config(agent)
     if package:
         assert current["acp"] == saved["acp"]
@@ -862,6 +869,72 @@ def test_unreadable_openclaw_state_does_not_prevent_initialization(agent, packag
     assert run(agent).returncode == 0
     assert read_config(agent) == current
     assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
+    assert not link.is_symlink()
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_state_behind_a_link_gives_a_warning(agent):
+    configure_retired_acpx(agent)
+    state = agent["target"] / ".openclaw/state"
+    state.rename(agent["target"] / "state")
+    state.symlink_to("../state")
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        assert openclaw_install_records(agent)["acpx"] == ACPX_RECORD
+    assert "WARNING" not in result.stderr
+    (agent["target"] / ".openclaw/npm").symlink_to("/usr/local/share/openclaw-npm")
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_home_of_an_earlier_image_can_hold_plugins(agent):
+    links = {name: f"/usr/local/share/openclaw-{name}" for name in ("npm", "extensions")}
+    home = agent["target"] / ".openclaw"
+    installed = "/home/vibe/.openclaw/npm/projects/{0}/node_modules/@openclaw/{0}"
+    image_plugins = {name: {"source": "npm", "installPath": installed.format(name)}
+                     for name in ("discord", "feishu", "perplexity", "slack")}
+    # The owner linked another copy of Brave, and installed a plugin that the image does not have.
+    own_plugins = {"brave": {"source": "path", "installPath": "/home/vibe/my-plugins/brave"},
+                   "example": {"source": "npm", "installPath": installed.format("example")}}
+    records = {**image_plugins, **own_plugins}
+    for name, link in links.items():
+        (agent["source"] / ".openclaw" / name).symlink_to(link)
+    assert run(agent).returncode == 0
+    write_openclaw_install_records(agent, records)
+    assert run(agent).returncode == 0
+    assert {name: os.readlink(home / name) for name in links} == links
+    assert openclaw_install_records(agent) == records
+
+    for name in links:
+        (agent["source"] / ".openclaw" / name).unlink()
+    # After an error, the next start removes the other records.
+    stub = fail_command(agent, "python3", 4, "feishu")
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: OpenClaw plugin record cleanup failed" in result.stderr
+    assert "feishu" in openclaw_install_records(agent)
+    stub.unlink()
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        assert "WARNING" not in result.stderr
+        assert not any(os.path.lexists(home / name) for name in links)
+        assert openclaw_install_records(agent) == own_plugins
+
+    # From now on, both directories and all records belong to the owner.
+    (home / "npm/projects/example").mkdir(parents=True)
+    (home / "extensions").symlink_to(agent["target"] / "my-plugins")
+    with sqlite3.connect(home / "state/openclaw.sqlite") as database:
+        database.execute("UPDATE config_machine_state SET value_json = ? WHERE state_key = 'plugins.installedIndex'",
+                         (json.dumps({"index": {"installRecords": records}}),))
+    database.close()
+    assert run(agent).returncode == 0
+    assert (home / "npm/projects/example").is_dir()
+    assert os.readlink(home / "extensions") == str(agent["target"] / "my-plugins")
+    assert openclaw_install_records(agent) == records
 
 
 def test_openclaw_disabling_memory_removes_only_platform_plugin_config(agent):

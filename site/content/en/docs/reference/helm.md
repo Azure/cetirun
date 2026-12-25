@@ -334,10 +334,15 @@ Plugins that the owner disabled or denied stay off. The initializer keeps
 the browser permission that doctor adds unless you disable or deny the browser plugin.
 
 With `secrets.existingSecret`, select `brave` or `perplexity` in
-`openclaw.config.tools.web.search.provider`. The initializer also recognizes
-a configured search key in `plugins.entries.<provider>.config.webSearch`
-or a channel in `channels` under `openclaw.config`. It uses the current
-chart settings, not old selections in HOME.
+`openclaw.config.tools.web.search.provider`. Without a selection, OpenClaw
+uses the search key that it finds in the Secret. If the Secret has both keys,
+it uses Brave. To disable a provider, set `enabled: false` in
+`plugins.entries.<provider>` under `openclaw.config`.
+
+The initializer also recognizes a configured search key in
+`plugins.entries.<provider>.config.webSearch` or a channel in `channels`
+under `openclaw.config`. It uses the current chart settings, not old
+selections in HOME.
 
 When you remove a chart selection, the initializer restores the previous HOME
 provider or clears the selection for automatic detection. It keeps a provider

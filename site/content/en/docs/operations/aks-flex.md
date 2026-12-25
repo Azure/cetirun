@@ -204,7 +204,7 @@ The OpenClaw images of CetiRun 0.2.4 and earlier contain the ACPX plugin. OpenCl
 For each running Agent with such an image, reserve **about 4 GB** on the export in addition to user data.
 Allow space for a second copy per Agent during restarts. [Old captures](../aks-flex-operations/#check-nfs-space-before-restarts) can remain for about an hour.
 
-With later images, OpenClaw copies only the message channel and search plugins that an Agent uses. Reserve up to 500 MB per running Agent.
+With later images, OpenClaw copies only the small CetiRun plugins for session logs and Memory, and the plugins that the Agent owner installs. Allow space for five copies of each of these plugins.
 [Upgrade the charts](../upgrade/#upgrade-the-agents) of existing Agents to get such an image.
 `Sandbox.spec.storage.home.size` does not enforce a quota on NFS.
 

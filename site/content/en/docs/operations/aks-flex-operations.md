@@ -126,7 +126,7 @@ Before a [platform upgrade](../upgrade/#upgrade-the-platform), check [NFS capaci
 
 During a platform upgrade, Agents keep their pinned chart and OpenClaw image.
 With an image of CetiRun 0.2.4 or earlier, the gateway writes about 4 GB of plugin captures to HOME on every start.
-[Upgrade the charts](../upgrade/#upgrade-the-agents) of these Agents to get an image without the ACPX plugin. Then the captures contain only the message channel and search plugins that the Agent uses.
+[Upgrade the charts](../upgrade/#upgrade-the-agents) of these Agents to get an image without the ACPX plugin. Then the captures contain only the small CetiRun plugins for session logs and Memory, and the plugins that the Agent owner installs.
 
 After a restart, HOME can contain two copies of the captures for about an hour. Each further restart in this time adds a copy.
 `supervisord` sends `SIGKILL` if the gateway still runs 10 seconds after `SIGTERM`.

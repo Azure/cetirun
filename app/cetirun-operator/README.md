@@ -2441,6 +2441,13 @@ This keeps their Supervisor configuration, socket, and PID files independent.
 The protected inventory rejects shared, missing, unbounded, or changed scratch
 mounts/volumes. If you disable desktop, its scratch volume is not included.
 
+OpenClaw refuses temporary workspaces in a shared directory without the sticky
+bit, and an `emptyDir` does not have this bit. For this reason, `doctor` and the
+OpenClaw container mount the directory `agent/tmp` of the `tmp` volume as
+`/tmp`. The HOME initializer mounts `agent` and creates `tmp` in it with the
+sticky bit. The protected inventory accepts only these directories, or the
+volume itself, which earlier charts mount.
+
 #### Trusted Sandbox policy transition logs
 
 The operator's `sandbox-policy` logger emits structured

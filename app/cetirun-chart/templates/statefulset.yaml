@@ -213,6 +213,9 @@ spec:
             {{- include "cetirun.context.mount" . | nindent 12 }}
             - name: tmp
               mountPath: /tmp
+              {{- if eq (include "cetirun.agent.type" .) "openclaw" }}
+              subPath: agent/tmp
+              {{- end }}
             - name: config
               mountPath: /etc/cetirun
               readOnly: true

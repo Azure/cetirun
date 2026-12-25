@@ -12,6 +12,7 @@ TARGET_HOME=${TARGET_HOME:-/home-data}
 RUNTIME_HOME=${RUNTIME_HOME:-/home/vibe}
 CETIRUN_CONFIG_DIR=${CETIRUN_CONFIG_DIR:-/etc/cetirun}
 CETIRUN_BUILTIN_SKILL_SYNC=${CETIRUN_BUILTIN_SKILL_SYNC:-/usr/local/share/cetirun/builtin-skill-sync.sh}
+AGENT_TMP=${AGENT_TMP:-/tmp/tmp}
 LEGACY_HOME_MARKER=.openclaw/.initialized
 . "$CETIRUN_CONFIG_DIR/init-home-common.sh"
 
@@ -34,6 +35,11 @@ agent_check_requirements() {
 }
 
 agent_prepare_home() {
+  # The /tmp of doctor and the Agent. OpenClaw refuses temporary workspaces in
+  # a shared directory without the sticky bit, such as an emptyDir volume. Only
+  # the owner of a directory can set this bit, so they get their own directory.
+  mkdir -p "$AGENT_TMP"
+  chmod 1777 "$AGENT_TMP"
   for directory in .openclaw .openclaw/logs .openclaw/workspace .local/bin; do
     home_ensure_dir "$directory"
   done
@@ -81,15 +87,18 @@ PY
 # start. Return 0 if the plugin $2 has no record or if its package is missing,
 # and also remove the record if $1 is "remove". Return 3 if HOME has the package.
 missing_plugin_record() {
-  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) || return 1
-  [ -f "$database" ] || return 0
   result=0
-  python3 -I - "$1" "$2" "$database" "$RUNTIME_HOME/.openclaw/npm/" "$TARGET_HOME/.openclaw/npm/" 2>/dev/null <<'PY' || result=$?
+  database=$(home_path .openclaw/state/openclaw.sqlite 2>/dev/null) &&
+    python3 -I - "$1" "$2" "$database" "$RUNTIME_HOME/.openclaw/npm/" "$TARGET_HOME/.openclaw/npm/" 2>/dev/null <<'PY' || result=$?
 import os
 import sqlite3
 import sys
 
 action, plugin, path, image_packages, home_packages = sys.argv[1:]
+try:
+    os.stat(path)
+except FileNotFoundError:
+    sys.exit(0)
 record = f"$.index.installRecords.{plugin}"
 with sqlite3.connect(path) as database:
     row = database.execute(
@@ -333,6 +342,28 @@ prepare_plugin_link() {
   fi
 }
 
+# Earlier images kept their plugins behind these links, where the owner could
+# not install any. OpenClaw now includes the plugins, and creates both
+# directories in HOME when the owner installs one. If the records of these
+# plugins cannot be removed, the link stays, so that the next start tries again.
+remove_earlier_plugin_links() {
+  parent=$(home_path .openclaw)
+  for name in npm extensions; do
+    # An earlier image has both the link and its target. After an I/O error, only
+    # one of them looks missing.
+    if [ ! -L "$SOURCE_HOME/.openclaw/$name" ] && [ ! -e "/usr/local/share/openclaw-$name" ] &&
+      [ "$(readlink "$parent/$name")" = "/usr/local/share/openclaw-$name" ]; then
+      if [ "$name" = npm ]; then
+        for plugin in brave discord feishu perplexity slack; do
+          # 3: the owner has another copy of this plugin.
+          missing_plugin_record remove "$plugin" || [ "$?" -eq 3 ] || continue 2
+        done
+      fi
+      rm -f "$parent/$name"
+    fi
+  done
+}
+
 install_image_skills() (
   set -e
   source=$SOURCE_HOME/.openclaw/skills
@@ -385,6 +416,7 @@ SCRIPT
 
 agent_prepare_integrations() {
   prepare_plugin_link
+  remove_earlier_plugin_links
   sync_managed_image_skills
   install_image_skills
   setup_azdevops_git_credential

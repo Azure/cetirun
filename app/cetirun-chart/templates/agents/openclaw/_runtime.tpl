@@ -102,8 +102,10 @@ OpenClaw init containers
     {{- include "cetirun.context.initMounts" . | nindent 4 }}
     - name: data
       mountPath: /home-data
+    # Creates agent/tmp in this volume, which doctor and the Agent use as /tmp.
     - name: tmp
       mountPath: /tmp
+      subPath: agent
     - name: config
       mountPath: /etc/cetirun
       readOnly: true
@@ -153,6 +155,7 @@ OpenClaw init containers
       mountPath: /home/vibe
     - name: tmp
       mountPath: /tmp
+      subPath: agent/tmp
     - name: config
       mountPath: /etc/cetirun
       readOnly: true

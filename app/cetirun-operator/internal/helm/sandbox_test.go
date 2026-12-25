@@ -106,6 +106,49 @@ func TestSandboxNativeProtectedRendering(t *testing.T) {
 	}
 }
 
+func TestSandboxOpenClawTmpDirectories(t *testing.T) {
+	prepared, bundle, _ := sandboxRender(t, "openclaw", true, false)
+	template, err := prepared.SandboxTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := func(template *corev1.PodTemplateSpec, name string) *corev1.VolumeMount {
+		for _, containers := range [][]corev1.Container{template.Spec.InitContainers, template.Spec.Containers} {
+			for i := range containers {
+				for j := range containers[i].VolumeMounts {
+					if containers[i].Name == name && containers[i].VolumeMounts[j].MountPath == "/tmp" {
+						return &containers[i].VolumeMounts[j]
+					}
+				}
+			}
+		}
+		t.Fatalf("container %s has no /tmp", name)
+		return nil
+	}
+	for name, directory := range map[string]string{"init-home-data": "agent", "doctor": "agent/tmp", "cetirun": "agent/tmp"} {
+		t.Run(name, func(t *testing.T) {
+			if got := tmp(template, name).SubPath; got != directory {
+				t.Fatalf("/tmp is the directory %q of the scratch volume", got)
+			}
+			earlier := template.DeepCopy()
+			tmp(earlier, name).SubPath = ""
+			if err := bundle.ValidateTemplate(earlier, prepared.Agent.Image); err != nil {
+				t.Fatalf("the mount of an earlier chart was rejected: %v", err)
+			}
+			for _, refused := range []string{"agent", "agent/tmp", "tmp", "agent/tmp/other", "agent/../other"} {
+				if refused == directory {
+					continue
+				}
+				changed := template.DeepCopy()
+				tmp(changed, name).SubPath = refused
+				if err := bundle.ValidateTemplate(changed, prepared.Agent.Image); err == nil {
+					t.Fatalf("directory %q was accepted", refused)
+				}
+			}
+		})
+	}
+}
+
 func TestSandboxDesktopScratchIsolation(t *testing.T) {
 	for _, typ := range []string{"openclaw"} {
 		for _, readOnly := range []bool{true, false} {

@@ -377,7 +377,9 @@ about 4 GB for each running Agent with such an image in addition to user data.
 The gateway writes plugin captures at every start. If shutdown interrupts
 cleanup, the old captures can overlap with the new ones. Allow space for
 both. Repeated restarts can leave more copies. Check free space once per
-export, not once per PVC. For each Agent with a later image, allow up to 500 MB.
+export, not once per PVC. With later images, OpenClaw copies only the small
+CetiRun plugins for session logs and Memory, and the plugins that the Agent
+owner installs. Allow space for five copies of each of these plugins.
 
 Check both server and disk throughput before a platform upgrade.
 In [a six-Pod test](https://github.com/Azure/cetirun/issues/814#issuecomment-7933598996),

@@ -69,23 +69,34 @@ RUN cd /usr/local/share/npm-global/lib && \
     test "$1" = OpenClaw && \
     test "$2" = "${OPENCLAW_VERSION}"
 
-# Keep extensions and npm plugins outside /home/vibe so PVC init copies only symlinks.
-RUN mkdir -p /usr/local/share/openclaw-extensions /usr/local/share/openclaw-npm \
-             /home/vibe/.openclaw && \
-    ln -s /usr/local/share/openclaw-extensions /home/vibe/.openclaw/extensions && \
-    ln -s /usr/local/share/openclaw-npm /home/vibe/.openclaw/npm
+# ClawHub 0.23.3 and OpenAI 7.x still resolve undici 7.29.0
+# (GHSA-3wwx-pv8p-q78v). Keep this one major-scoped override until their
+# published manifests require the fixed 7.29.1 or later release.
+ARG CLAWHUB_UNDICI_VERSION=7.29.1
+RUN --mount=from=openclaw-source,source=/home/vibe/openclaw-pack/openclaw.tgz,target=/tmp/openclaw.tgz,ro \
+    cd /usr/local/share/npm-global/lib && \
+    npm pkg set "overrides[undici@7]=${CLAWHUB_UNDICI_VERSION}" && \
+    npm install --omit=dev --no-audit --no-fund && \
+    npm ls "undici@${CLAWHUB_UNDICI_VERSION}" --all >/dev/null && \
+    ! npm ls undici@7.29.0 --all >/dev/null 2>&1
 
 # Install every external plugin exposed by the CetiRun OpenClaw values, pinned
 # to the OpenClaw version. Telegram is already included in the core package.
 # After install, prune non-linux-x64 optional platform binaries that openclaw
 # plugins install pulls for other architectures.
-# Remove generated identity in the same layer so instances do not share a device key.
+# The state directory of the installs is disposable, so that instances do not
+# share a device key. The plugins move into the OpenClaw package, where
+# OpenClaw's own image also puts selected plugins: OpenClaw runs them in place,
+# but copies installed plugins into HOME several times during each start.
+# Its postinstall script removes unknown files from the package, so the last
+# npm install of the package comes before this step.
 # Warm the npm cache before the managed installs. The managed installer has a
 # five-minute work timeout with no CLI override; an ARM host building the
 # required linux/amd64 image under QEMU can exceed it even while npm is healthy.
-COPY --chown=vibe:vibe agents/openclaw/check-openat2.py /tmp/check-openat2.py
+COPY --chown=vibe:vibe agents/openclaw/check-openat2.py agents/openclaw/bundle-plugins.py /tmp/
 RUN python3 /tmp/check-openat2.py && rm /tmp/check-openat2.py
-RUN npm --min-release-age=0 install \
+RUN export OPENCLAW_STATE_DIR=/tmp/openclaw-plugins && \
+    npm --min-release-age=0 install \
       --prefix /tmp/openclaw-plugin-prefetch \
       --omit=dev \
       --omit=peer \
@@ -106,16 +117,28 @@ RUN npm --min-release-age=0 install \
     openclaw plugins install "npm:@openclaw/feishu@${OPENCLAW_VERSION}" && \
     openclaw plugins install "npm:@openclaw/perplexity-plugin@${OPENCLAW_VERSION}" && \
     openclaw plugins install "npm:@openclaw/slack@${OPENCLAW_VERSION}" && \
-    find /usr/local/share/openclaw-npm -type d \( \
+    find /tmp/openclaw-plugins/npm -type d \( \
       -name "*-darwin-*" -o -name "*-win32-*" \
       -o -name "*-linux-arm64" -o -name "*-linux-arm64-musl" \
       -o -name "*-linux-x64-musl" \
     \) -prune -exec rm -rf {} + && \
-    rm -rf /home/vibe/.openclaw/identity && \
-    rm -f /home/vibe/.openclaw/openclaw.json && \
+    python3 /tmp/bundle-plugins.py /tmp/openclaw-plugins/npm/projects /usr/local/share/npm-global/lib/node_modules/openclaw && \
+    rm -rf /tmp/openclaw-plugins /tmp/bundle-plugins.py && \
     npm cache clean --force
 
+# OpenClaw must find each of them as its own plugin and load it.
+RUN export OPENCLAW_STATE_DIR=/tmp/openclaw-check && \
+    plugins='["brave","discord","feishu","perplexity","slack"]' && \
+    mkdir "${OPENCLAW_STATE_DIR}" && \
+    jq -n --argjson ids "$plugins" \
+      '{plugins: {allow: $ids, entries: ($ids | map({(.): {enabled: true}}) | add)}}' \
+      > "${OPENCLAW_STATE_DIR}/openclaw.json" && \
+    openclaw plugins inspect --all --runtime --json | jq -ce --argjson ids "$plugins" \
+      '[.[].plugin | select(.id | IN($ids[])) | {id, origin, status, error}] | ., (length == ($ids | length) and all(.origin == "bundled" and .status == "loaded"))' && \
+    rm -r "${OPENCLAW_STATE_DIR}"
+
 # Seed OpenClaw personality files into the workspace skeleton.
+RUN install -d -m 700 /home/vibe/.openclaw
 COPY --chown=vibe:vibe agents/openclaw/personality/ /home/vibe/.openclaw/workspace/
 COPY --chown=vibe:vibe skills/connected-services/ /home/vibe/.openclaw/skills/connected-services/
 
@@ -129,17 +152,6 @@ RUN result=0; /usr/bin/tini -s -g -- /bin/sh -c 'exit 37' || result=$?; test "$r
 RUN chmod 755 /usr/local/share/cetirun/builtin-skill-sync.sh \
     /usr/local/bin/entrypoint.sh
 USER vibe
-
-# ClawHub 0.23.3 and OpenAI 7.x still resolve undici 7.29.0
-# (GHSA-3wwx-pv8p-q78v). Keep this one major-scoped override until their
-# published manifests require the fixed 7.29.1 or later release.
-ARG CLAWHUB_UNDICI_VERSION=7.29.1
-RUN --mount=from=openclaw-source,source=/home/vibe/openclaw-pack/openclaw.tgz,target=/tmp/openclaw.tgz,ro \
-    cd /usr/local/share/npm-global/lib && \
-    npm pkg set "overrides[undici@7]=${CLAWHUB_UNDICI_VERSION}" && \
-    npm install --omit=dev --no-audit --no-fund && \
-    npm ls "undici@${CLAWHUB_UNDICI_VERSION}" --all >/dev/null && \
-    ! npm ls undici@7.29.0 --all >/dev/null 2>&1
 
 # CetiRun's changes to the pinned OpenClaw package, after its last install:
 # workload authentication for the platform MCP, and the texts and the key
