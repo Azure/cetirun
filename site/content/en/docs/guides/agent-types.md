@@ -16,7 +16,7 @@ your Team allow.
 | **Agent UI** | Hermes Webapp. **Agent UI** in the Portal signs you in automatically. A direct Webapp login uses `cetirun` and the Hermes key. | OpenClaw Control UI. You enter the gateway token and pair each browser one time. | A Web UI, Portal Chat, or no interface. This depends on the image. |
 | **Message channels and scheduled jobs** | Yes. Hermes connects to message channels, such as Discord, and runs scheduled jobs. | Yes. OpenClaw connects to message channels, and runs scheduled jobs and heartbeats. | Depends on the image. |
 | **Models** | From the AI Gateway. | From the AI Gateway. | From the AI Gateway. The image selects the model. |
-| **Memory** | On by default. | On by default. | Refer to [Use memory](../memory/). |
+| **Memory** | On by default. | On by default. | Refer to [Use memory](memory.md). |
 | **Terminal and Desktop** | Yes. | Yes. | When the deployment configures them for the image. |
 
 ## Recommendations
@@ -26,7 +26,7 @@ your Team allow.
 - Select **OpenClaw** if you want the OpenClaw Control UI.
 - Select **Custom** only when your platform administrator gives you an
   approved image. For example, an image can run Claude Code or Codex. Refer to
-  [Examples](../../reference/examples/).
+  [Examples](../reference/examples.md).
 
 Hermes and OpenClaw can both use message channels and scheduled jobs.
 
@@ -35,13 +35,13 @@ Hermes and OpenClaw can both use message channels and scheduled jobs.
 A Hermes Agent runs one Hermes gateway process. This process serves the
 Webapp, the API, and the message channels. When you close the browser, the
 process continues to run. To open the Webapp, refer to
-[Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+[Open a Hermes Agent](../getting-started/first-instance.md#open-a-hermes-agent).
 
 ## OpenClaw
 
 An OpenClaw Agent runs the OpenClaw gateway and its Control UI. To open the
 Control UI, refer to
-[Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent).
+[Open an OpenClaw Agent](../getting-started/first-instance.md#open-an-openclaw-agent).
 
 ## Custom
 
@@ -56,11 +56,11 @@ a Custom Agent, get these values from your platform administrator:
 | **Web UI Port** or **HTTP Port (optional)** | The port of the Web UI, or the port of the Chat API. Leave the port empty for an Agent without an HTTP endpoint. |
 
 A Custom Agent with an HTTP port and without a Web UI can use Portal Chat, if
-your deployment allows it. Refer to [Chat with a Custom Agent](../custom-chat/).
+your deployment allows it. Refer to [Chat with a Custom Agent](custom-chat.md).
 The form does not offer a gateway token, a Tailscale key, or a default model
 for a Custom Agent. For images that follow the Custom contract, refer to
-[Examples](../../reference/examples/).
+[Examples](../reference/examples.md).
 
-Sources: [creation form]({{< repo "app/cetirun-portal/web/src/components/CreateForm.tsx" >}}),
-[agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}),
-and [Agent Harness](../../reference/agent-harness/#custom-runtime).
+Sources: [creation form](/app/cetirun-portal/web/src/components/CreateForm.tsx),
+[agent chart values](/app/cetirun-chart/values.yaml),
+and [Agent Harness](../reference/agent-harness.md#custom-agents).

@@ -2,6 +2,9 @@
 title: "Policy-bound Teams"
 description: "Prepare a cluster so that the Agents of a Team with an Agent Policy start in their Sandbox."
 weight: 15
+legacyAnchors:
+  protect-the-selected-peers: peer-labels
+  agent-policy-settings-and-registration-capabilities: policy-settings-and-registration-capabilities
 ---
 
 A Team that is created in the Portal has an Agent Policy and one or more
@@ -28,7 +31,7 @@ To change this budget, set
 create Agents.
 
 The steps on this page enable Sandbox execution for an installation that
-`make deploy` makes, as in [Install CetiRun](../../getting-started/platform/),
+`make deploy` makes, as in [Install CetiRun](../getting-started/platform.md),
 in the release namespace `cetirun-system`. Do steps 1 to 3 before the first
 `make deploy`, because it must have the admission certificate. Do the other
 steps after the first run:
@@ -37,26 +40,26 @@ steps after the first run:
 2. [Create a HOME StorageClass](#home-storage).
 3. [Issue the admission certificate and select the admission administrators](#the-admission-certificate).
 4. [Register the platform](#the-platform-registration).
-5. [Protect the selected peers](#peer-labels).
+5. [Protect the selected peers](#protect-the-selected-peers).
 6. [Enable Sandbox execution](#enable-sandbox-execution).
-7. Optional: [Enable Agent connections for Sandbox Agents](../agent-identity/#enable-connections-for-sandbox-agents).
+7. Optional: [Enable Agent connections for Sandbox Agents](agent-identity.md#enable-agent-connections-for-sandbox-agents).
 8. [Test the setup with a Sandbox, an Agent Policy, and a Team](#check-the-setup).
 
 Then, for a Team whose Agents use a smart-routing model, follow
-[Smart routing](../smart-routing/). To give the Agents of a Team approved
-skills from a Git repository, follow [Skill Marketplace](../skill-marketplace/).
-For the other Team settings, follow [Configure a team](../../guides/teams/).
+[Smart routing](smart-routing.md). To give the Agents of a Team approved
+skills from a Git repository, follow [Skill Marketplace](skill-marketplace.md).
+For the other Team settings, follow [Configure a team](../guides/teams.md).
 For the Admin pages of the Portal, refer to
-[Portal administration](../portal-administration/).
+[Portal administration](portal-administration.md).
 
 ## The cluster
 
-For AKS Flex nodes, use [Flex node installation on AKS](../aks-flex/) for
+For AKS Flex nodes, use [Flex node installation on AKS](aks-flex.md) for
 the cluster, HOME storage and named pool registration. The steps below
 use the default AKS template with Kata.
 
 - **Kubernetes 1.37 or later.** `make deploy` and the operator chart refuse an
-  older cluster. The [cluster template](../infrastructure/) defaults to `1.37`,
+  older cluster. The [cluster template](infrastructure.md) defaults to `1.37`,
   and its deployment helper rejects older overrides before any Azure writes.
   Select a stable 1.37 or later version that your region offers.
 - **Kata.** Agent node pools with `workloadRuntime: KataVmIsolation` supply the
@@ -67,7 +70,7 @@ use the default AKS template with Kata.
 - **Two nodes for the admission server.** Its two replicas run on different
   nodes. Creates and updates of Agents, Teams, Sandboxes, and Agent Policies
   wait for one of them, and so do deletions of Teams, Sandboxes, and Agent
-  Policies. With the [CetiAdmin](../cetiadmin/) webhooks, which the operator
+  Policies. With the [CetiAdmin](cetiadmin.md) webhooks, which the operator
   chart installs by default, status updates and the deletion of Agents also
   wait. So do writes to Pods and other workloads in Agent namespaces. The
   webhooks stay after you disable CetiAdmin on an installation that had it.
@@ -199,7 +202,7 @@ them before the first run, because a later `make deploy` stops if they change.
 To see the user name and the groups that the cluster receives for you, run
 `kubectl auth whoami` with the credentials of an admission administrator. With
 the local admin credentials of AKS, the group is `system:masters`. Refer to
-[Connect to the cluster](../infrastructure/#connect-to-the-cluster).
+[Connect to the cluster](infrastructure.md#connect-to-the-cluster).
 
 On a new installation, `make deploy` starts the admission server without
 enforcement. After the server is ready, it enforces admission. After the run,
@@ -213,7 +216,7 @@ kubectl get pods -n cetirun-system -l app.kubernetes.io/name=cetirun-sandbox-adm
 If you install the platform chart directly with Helm, install admission
 without enforcement first. Enforce it in a later upgrade, after the webhook
 answers. Refer to the operator README's
-[availability and bootstrap]({{< repo "app/cetirun-operator/README.md" >}}#availability-and-bootstrap).
+[availability and bootstrap](/app/cetirun-operator/README.md#availability-and-bootstrap).
 
 ### Renew the admission certificate
 
@@ -240,7 +243,7 @@ in this order:
 To renew only the server certificate, do step 3 with a certificate from the
 same CA. The steps above are not verified on a cluster. Refer to the operator
 README's
-[availability and bootstrap]({{< repo "app/cetirun-operator/README.md" >}}#availability-and-bootstrap).
+[availability and bootstrap](/app/cetirun-operator/README.md#availability-and-bootstrap).
 
 ## The platform registration
 
@@ -369,7 +372,7 @@ The ingress entry selects the Pods of the AKS-managed ingress gateway by their
 own label. As a result, you do not have to change this entry after an ingress
 gateway rollout. The ports are OpenClaw's UI (`18789`), the terminal
 (`7681`), and Hermes' API and Webapp (`8642`, `9120`). For its conditions, see
-[rollout-stable managed ingress]({{< repo "examples/native-sandbox/README.md" >}}#rollout-stable-managed-ingress).
+[rollout-stable managed ingress](/examples/native-sandbox/README.md#rollout-stable-managed-ingress).
 
 Create the ConfigMap. Protect it as cluster configuration. Anyone who can
 write it decides what Agents can reach.
@@ -383,7 +386,7 @@ To change the registration later, replace the ConfigMap. Change the
 restart or stop the Sandbox Agents that use it. If configuration coordination
 is enabled, suspend these Agents before the change. Refer to the operator
 README's
-[coordinated configuration updates]({{< repo "app/cetirun-operator/README.md" >}}#coordinated-configuration-updates).
+[coordinated configuration updates](/app/cetirun-operator/README.md#coordinated-configuration-updates).
 
 ```bash
 kubectl create configmap sandbox-platform -n cetirun-system --from-file=platform.json \
@@ -412,7 +415,7 @@ The example values describe the cluster template: AKS with Kata node pools
 and Azure CNI powered by Cilium. `"qualified": false` in `adapter` means that
 no CetiRun test qualified this adapter for your cluster. If your CNI or Kata
 configuration is different, validate each capability again. The
-[Sandbox platform probes](../../reference/scripts/#sandbox-platform-probes)
+[Sandbox platform probes](../reference/scripts.md#sandbox-platform-probes)
 examine the RuntimeClass, storage, and Cilium of a cluster, and its network
 denials.
 
@@ -428,16 +431,16 @@ denials.
 | `nodeTraffic` | The network policy controls the traffic to the nodes. Necessary |
 | `dnsIPRestrictions` | DNS traffic goes only to the registered DNS peers. Necessary |
 | `blockedPorts`, `blockedFQDNs` | The network policy can block ports, or host names through observed SNI |
-| `authenticatedIngress`, `disabledIngress`, `mutualTLS` | The ingress modes that the platform supports. `mutualTLS` also needs a registered endpoint. Refer to [Managed Agent ingress mTLS](../../guides/agent-ingress-mtls/) |
+| `authenticatedIngress`, `disabledIngress`, `mutualTLS` | The ingress modes that the platform supports. `mutualTLS` also needs a registered endpoint. Refer to [Managed Agent ingress mTLS](../guides/agent-ingress-mtls.md) |
 | `kubernetesAccess`, `entraID` | The platform supports Kubernetes API grants or Entra workload identity for Agents |
 | `enforcementObservation`, `restrictiveFailure` | Must be `false` for this profile |
 
 For the rules of each field, refer to the operator README's
-[capability registration]({{< repo "app/cetirun-operator/README.md" >}}#capability-registration-and-retained-single-start-records)
+[capability registration](/app/cetirun-operator/README.md#capability-registration-and-retained-single-start-records)
 and the
-[native Sandbox example]({{< repo "examples/native-sandbox/README.md" >}}).
+[native Sandbox example](/examples/native-sandbox/README.md).
 
-## Protect the selected peers {#peer-labels}
+## Protect the selected peers
 
 The DNS and AI Gateway entries above select Pods by the exact namespace and
 all registered Pod labels. CoreDNS and the AI Gateway controllers keep those
@@ -491,7 +494,7 @@ their `sandbox.cetirun.microsoft.com/peer-uid` labels current until you change
 the registration. Do not remove those labels while an Agent still uses such a
 registration. Before you change an installation that exists to selectors,
 upgrade the operator and the admission server. See
-[rollout-stable DNS and AI Gateway]({{< repo "examples/native-sandbox/README.md" >}}#rollout-stable-dns-and-ai-gateway)
+[rollout-stable DNS and AI Gateway](/examples/native-sandbox/README.md#rollout-stable-dns-and-ai-gateway)
 for the contract and validation limits.
 
 ## Enable Sandbox execution
@@ -539,7 +542,7 @@ In the Portal, under **Admin**:
    This budget is necessary if they can use a model. To let Agents use their
    owners' GitHub Copilot, also enable **Allow GitHub Copilot**. Use only the
    settings that the registration supports. Refer to
-   [Agent Policy settings and registration capabilities](#policy-settings-and-registration-capabilities).
+   [Agent Policy settings and registration capabilities](#agent-policy-settings-and-registration-capabilities).
 3. **Teams → New Team**: select the Agent Policy. Select the Sandbox as the
    allowed and default Sandbox.
 
@@ -566,7 +569,7 @@ for each Sandbox instead. With `kubectl`, read `status.compatibility` of the
 Team.
 
 Users can then create Agents for the Team, as in
-[Create your first Agent](../../getting-started/first-instance/). After the
+[Create your first Agent](../getting-started/first-instance.md). After the
 first Agent starts, make sure that the Agent Policy applies to it:
 
 ```bash
@@ -575,9 +578,9 @@ kubectl get agent <agent> -o jsonpath='{range .status.conditions[*]}{.type}={.st
 
 `SandboxReady` and `PolicyApplied` must be `True`. For the status in the
 Portal, refer to
-[Read governance status in the Portal](../troubleshooting/#read-governance-status-in-the-portal).
+[Read governance status in the Portal](troubleshooting.md#read-governance-status-in-the-portal).
 
-### Agent Policy settings and registration capabilities {#policy-settings-and-registration-capabilities}
+### Agent Policy settings and registration capabilities
 
 The Agent Policy editor offers controls that the example registration does
 not support. A Team whose Agent Policy uses such a control becomes
@@ -620,13 +623,13 @@ raw webhook details, and admission and RBAC enforcement do not change.
   addresses and ports from the allowed traffic. `network.blockedFQDNs` needs a
   separately registered observed-SNI capture, and it is not complete hostname
   enforcement. Its proxy logs each connection that it refuses, as
-  [Monitoring and logs](../observability/#where-the-data-goes) describes.
+  [Monitoring and logs](observability.md#where-the-data-goes) describes.
 - Tailscale is not available to Sandbox Agents.
 - Custom Agents and Entra projection must have the separate approved-image
   and identity setup in the
-  [Custom contract](../../reference/agent-harness/#policy-governed-custom-execution).
+  [Custom contract](../reference/agent-harness.md#custom-sandbox-agents).
   Agent connections and Agent Identity work only after
-  [Enable Agent connections for Sandbox Agents](../agent-identity/#enable-connections-for-sandbox-agents).
+  [Enable Agent connections for Sandbox Agents](agent-identity.md#enable-agent-connections-for-sandbox-agents).
 - A change to the model access, budget, network, or security settings of an
   Agent Policy restarts its running Agents one time. A change to only its
   request limits or its allowed skills does not. After such a change, a Sandbox
@@ -635,13 +638,13 @@ raw webhook details, and admission and RBAC enforcement do not change.
 - A switch of the **Agent Identity** setting of an Agent Policy between
   **Disabled** and **Optional** does not restart the Agents that request no
   identity. **Required** stops these Agents. Refer to
-  [Choose the capabilities](../agent-identity/#choose-the-capabilities).
+  [Choose the capabilities](agent-identity.md#choose-the-capabilities).
 - When a policy denies a running Agent, the operator blocks its existing AI
   Gateway key, stops the Agent, and withdraws ingress. It keeps the key's
   spend and budget reset time. After a valid policy grant is verified, the
   operator removes its temporary block but keeps an administrator emergency
   block. For a missing record, refer to
-  [Recover a missing key record](../ai-gateway/#recover-a-missing-key-record).
+  [Recover a missing key record](ai-gateway.md#recover-a-missing-key-record).
 - Kubernetes `exec`, `attach`, and `port-forward` requests to the Pods of
   Sandbox Agents fail with `ConnectForbidden`, also for cluster
   administrators. Use the terminal of the Agent in the Portal.
@@ -649,7 +652,7 @@ raw webhook details, and admission and RBAC enforcement do not change.
   reauthorizes it with `kubectl`. Refer to
   [Move an Agent to another Team](#move-an-agent-to-another-team).
 - The Team skills of these Agents can come from one Git repository, through
-  the optional [Skill Marketplace](../skill-marketplace/). A later
+  the optional [Skill Marketplace](skill-marketplace.md). A later
   `make deploy` run enables it.
 
 ### Helm values of Sandbox Agents
@@ -673,7 +676,7 @@ Agent Policy controls. Examples are `persistence`, `resources`,
 `connectionsMCP`, `image`, `imagePullSecrets`, `memoryContext`, the provider
 fields of `secrets`, and Pod annotations that start with `adx-mon/`. For an
 Agent without an Agent Policy, the order of
-[Configuration and skills](../../concepts/configuration/) applies.
+[Configuration and skills](../concepts/configuration.md) applies.
 
 ## Move an Agent to another Team
 
@@ -746,7 +749,7 @@ export of the live object.
 
 These steps are not verified on a cluster. For the contract, refer to the
 operator README's
-[explicit reauthorization]({{< repo "app/cetirun-operator/README.md" >}}#direct-kubernetes-writer-assignments-and-explicit-reauthorization).
+[explicit reauthorization](/app/cetirun-operator/README.md#direct-kubernetes-writer-assignments-and-explicit-reauthorization).
 
 ## Monitor and troubleshoot
 
@@ -754,7 +757,7 @@ operator README's
 | --- | --- | --- |
 | A Sandbox or an Agent Policy reports `PrerequisitesUnavailable` with the status `Unknown` | `platform.json` is not valid, for example with an unknown field, a duplicate field, or a wrong type. The condition message gives only the type of error, such as `malformed, unknown or duplicate platform JSON fields`. It does not name the field | Compare each field of `platform.json` with the example on this page. Make sure that the file is valid JSON, for example with `jq empty platform.json`. Then replace the ConfigMap |
 | A Sandbox Agent does not start, and its `Ready` and `SandboxReady` conditions have the reason `SandboxHeld` | The operator holds the Agent. If `PolicyResolved` is `False`, the message ends with the message of `PolicyResolved`, for example when the current registration cannot enforce the Agent Policy. Other holds, for example a wait for a prerequisite, show only the general message | For a policy message, read the `Accepted` condition of the Agent Policy, and correct the Agent Policy or the platform registration. For the general message, examine the other conditions of the Agent and the operator log |
-| `AIGatewayReady` has the reason `KeyRecordLost` | A historical AI Gateway record is missing | Refer to [Recover a missing key record](../ai-gateway/#recover-a-missing-key-record) |
+| `AIGatewayReady` has the reason `KeyRecordLost` | A historical AI Gateway record is missing | Refer to [Recover a missing key record](ai-gateway.md#recover-a-missing-key-record) |
 | The Portal refuses a new Agent with `runtime_unavailable` | Sandbox execution is not enabled, or the Portal has no runtime profile for the agent type | Do [Enable Sandbox execution](#enable-sandbox-execution) |
 | `kubectl exec`, `attach`, or `port-forward` fails with `ConnectForbidden` | Pod admission refuses interactive access to the Pods of Sandbox Agents | Use the terminal of the Agent in the Portal |
 | Writes to Agents, Teams, Sandboxes, and Agent Policies fail | The admission server is not ready, for example because its certificate expired | Renew the certificate. Refer to [Renew the admission certificate](#renew-the-admission-certificate). If the CetiAdmin webhooks are installed, status updates and the deletion of Agents also fail until the server is ready. So do writes to Pods and other workloads in Agent namespaces |
@@ -786,11 +789,11 @@ For audits, the `sandbox-policy` logger of the operator writes these events to
 the operator log: `sandbox.policy.accepted`, `sandbox.policy.rejected`,
 `sandbox.policy.applied`, `sandbox.enforcement.failed`, and
 `sandbox.enforcement.lost`. Refer to the operator README's
-[Monitoring and platform boundaries]({{< repo "app/cetirun-operator/README.md" >}}#monitoring-and-platform-boundaries).
+[Monitoring and platform boundaries](/app/cetirun-operator/README.md#monitoring-and-platform-boundaries).
 
-Sources: [Sandbox capabilities]({{< repo "app/cetirun-operator/internal/sandbox/capabilities.go" >}}),
-[network compiler]({{< repo "app/cetirun-operator/internal/sandboxpolicy/network.go" >}}),
-[admission chart]({{< repo "app/cetirun-operator/chart/templates/sandbox-admission.yaml" >}}),
-[native Sandbox example]({{< repo "examples/native-sandbox/README.md" >}}),
+Sources: [Sandbox capabilities](/app/cetirun-operator/internal/sandbox/capabilities.go),
+[network compiler](/app/cetirun-operator/internal/sandboxpolicy/network.go),
+[admission chart](/app/cetirun-operator/chart/templates/sandbox-admission.yaml),
+[native Sandbox example](/examples/native-sandbox/README.md),
 and the operator README's
-[common Sandbox reconciliation]({{< repo "app/cetirun-operator/README.md" >}}#common-sandbox-reconciliation-explicit-opt-in).
+[common Sandbox reconciliation](/app/cetirun-operator/README.md#common-sandbox-reconciliation-explicit-opt-in).

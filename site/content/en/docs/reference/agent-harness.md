@@ -2,6 +2,9 @@
 title: "Agent Harness"
 description: "The spec.agent fields, the profiles of the OpenClaw and Hermes agent types, and the contract of a Custom image for files, ports, probes, environment, and HTTP."
 weight: 15
+legacyAnchors:
+  custom-agents: custom-runtime
+  custom-sandbox-agents: policy-governed-custom-execution
 ---
 
 Agent Harness is the runtime configuration of an Agent: Hermes, OpenClaw, or
@@ -22,11 +25,11 @@ and context.
 > profiles still must use `vibe`. A default installation allows Custom Agents
 > in the Portal and the Operator, but it approves no Custom image. A Custom
 > Agent starts only after a platform administrator approves its image digest.
-> Refer to [Custom Agents](#custom-runtime).
+> Refer to [Custom Agents](#custom-agents).
 
 ## Configuration
 
-The cluster-scoped [Agent](../crds/#agent) resource embeds its configuration in
+The cluster-scoped [Agent](crds.md#agent) resource embeds its configuration in
 `spec.agent`. This fragment shows a Custom configuration, not a runnable
 deployment:
 
@@ -81,14 +84,14 @@ Use `spec.agent.image` and `spec.agent.port`. Do not use image or primary-port
 Helm values. The operator rejects these values and other reserved platform
 inputs, for example `runtime`, `agentRequest`, and `imagePullSecrets`. For the
 complete list on each execution path, see
-[Helm-value admission](../crds/#helm-value-admission).
+[Helm-value admission](crds.md#helm-value-admission).
 
 The Go adapters return configuration and endpoint descriptions. They do not
 operate Kubernetes, run Agent code or manage conversations. Standalone Helm
 uses the same native configuration assets. Native authentication, user files
 and resource names keep the same roles.
 
-## Custom Agents {#custom-runtime}
+## Custom Agents
 
 The Portal and Operator charts enable Custom support by default. The Operator's
 `customRuntime.approvedImages` list starts empty: the provider can start, but it
@@ -125,7 +128,7 @@ the AI Gateway receive `HOME`, `OPENAI_BASE_URL`, a Secret-backed
 `OPENAI_API_KEY`, and `CETIRUN_GATEWAY_MODEL_LIMITS`. When the Agent declares an
 HTTP port, they also receive `PORT`. Init does not receive the model credential.
 
-### Custom Sandbox Agents {#policy-governed-custom-execution}
+### Custom Sandbox Agents
 
 The common executor is the operator flow that runs Sandbox Agents when
 Sandbox execution is enabled. Enable it through the Operator's `sandboxSources`
@@ -176,7 +179,7 @@ on by default, so each Custom Agent in a Sandbox needs this image, also a
 headless Agent. Without it, the Agent reports `PolicyResolved=False` with the
 reason `PolicyDenied`. With `ttyd.enabled: false`, only HTTP probes and
 observed-SNI capture need the image. `make deploy` does not set it. See
-[Custom terminal image](../helm/#custom-terminal-image).
+[Custom terminal image](helm.md#custom-terminal-image).
 
 The optional terminal uses the same pinned image and the registered
 `topology.kubernetesAPI` destinations. Its separate Cilium selector excludes it
@@ -238,7 +241,7 @@ static probe examines public certificate validity and the active Envoy leaf.
 An enabled terminal uses its own TLS helper and keeps only the DNS/API egress
 that it already had. Private Portal Chat must have its own approved client
 credential. It must not use the private key of the ingress gateway. Refer to
-[Custom mTLS setup](../../guides/agent-ingress-mtls/#custom-http-and-terminal).
+[Custom mTLS setup](../guides/agent-ingress-mtls.md#custom-http-and-terminal).
 
 #### Governed observed-SNI capture
 
@@ -323,7 +326,7 @@ exists supplies the platform Copilot sign-in. A compatible agent chart marked
 `cetirun.microsoft.com/custom-copilot: v1` deploys the separate no-database
 proxy. Only AI Gateway Pods can reach it, and OAuth and proxy credentials never
 enter the Agent container or HOME. The Virtual Key of the Agent authorizes the
-shared models and the private Copilot models of that Agent. The [Pi example]({{< repo "examples/pi-agent/README.md" >}})
+shared models and the private Copilot models of that Agent. The [Pi example](/examples/pi-agent/README.md)
 supports this path and discovers models through the AI Gateway. Portal Chat
 still gets its model choices from the Agent, not directly from the AI Gateway
 catalog.
@@ -428,7 +431,7 @@ also cover resources, PDB values, CIDRs, annotations and scheduling. An Agent
 HTTP endpoint must have NetworkPolicy enabled because it has no
 application-level Chat token. A disabled policy is not silently overridden.
 
-The [official VS Code Server example]({{< repo "examples/vscode-server/README.md" >}})
+The [official VS Code Server example](/examples/vscode-server/README.md)
 supplies a Web IDE with native GitHub Copilot sign-in. Its offline tests cover
 prefix routing, browser storage and HOME preparation without a model call. Real
 Copilot use, browser compatibility, network isolation and storage behavior must
@@ -506,7 +509,7 @@ For Custom, the composer builds one complete view and mounts it read-only at
 source mount. The main container never mounts the shared PVC over
 `.agents/skills`. A shared `cetirun-memory` directory or another collision with
 canonical skills fails initialization and does not replace a platform skill.
-For a Team of the [Skill Marketplace](../../operations/skill-marketplace/),
+For a Team of the [Skill Marketplace](../operations/skill-marketplace.md),
 the source mount is the subtree of the Team. Init waits for the release of the
 Team's selection and copies only its skills into `.agents/skills`.
 
@@ -594,7 +597,7 @@ conversations, sub-agents, cron and ACP. Profile and environment restrictions
 both apply, and native descendants inherit their parent's scope and
 restrictions. `CETIRUN_MEMORY_NO_CAPTURE=true` disables writes while allowing
 reads; `CETIRUN_MEMORY_NO_MEMORY=true` disables both. See
-[Memory access for OpenClaw and Hermes]({{< repo "app/cetirun-memory-context/OWNER_ACCESS.md" >}})
+[Memory access for OpenClaw and Hermes](/app/cetirun-memory-context/OWNER_ACCESS.md)
 for each host's configuration format and descendant-lifetime rules. Child
 access requires native lineage and a current parent grant; a parent ID in a
 prompt does not authorize it. A child cannot relax inherited restrictions or
@@ -611,7 +614,7 @@ The commands do not work in Hermes. Hermes has its own `/memory` command, which
 approves or rejects changes to its native memory files. As a result, these
 commands do not reach the Memory adapter in Hermes, and Memory stays on. In
 Hermes, use `owner_access` instead. The Custom image of the
-[Pi example]({{< repo "examples/pi-agent/README.md" >}}) also handles these
+[Pi example](/examples/pi-agent/README.md) also handles these
 commands, through the shared Memory bridge.
 
 To limit the channels and senders that can use Memory, configure
@@ -649,7 +652,7 @@ must be upgraded before credentials are attached.
 
 Raw deployment or per-Agent `imagePullSecrets` overrides are not merged with
 the managed binding. Before you upgrade a deployment that used them, follow the
-[registry upgrade steps](../../getting-started/platform/#upgrading-runtime-registry-configuration).
+[registry upgrade steps](../getting-started/platform.md#upgrading-runtime-registry-configuration).
 Standalone Agent Helm releases keep their separate pull-Secret setting.
 
 | Operation | Contract |
@@ -824,7 +827,7 @@ approved skills. `cetirun-memory` and the canonical `$HOME/.agents/AGENTS.md`
 are necessary, independently of Team selection. Images load them through native
 discovery or prompt/bootstrap adaptation. Private memory and native sessions
 stay local to the Agent. The built-in skill locations that already exist are
-described in [Configuration and skills](../../concepts/configuration/).
+described in [Configuration and skills](../concepts/configuration.md).
 
 The contract uses `OPENAI_BASE_URL` and the Agent's Virtual Key as
 `OPENAI_API_KEY` for model discovery and calls through the shared AI Gateway.
@@ -833,7 +836,7 @@ platform AI Gateway is enabled. `OPENAI_BASE_URL` is the in-cluster address of
 the AI Gateway with `/v1`. `OPENAI_API_KEY` comes from the Agent's own Secret
 `ai-gateway-virtual-key`. The GitHub Copilot models of the Agent use the same
 address and key, through the separate Copilot proxy that
-[Custom Agents](#custom-runtime) describes.
+[Custom Agents](#custom-agents) describes.
 
 The platform does not write a model list or a default model for a Custom
 image. The image gets the models from `GET $OPENAI_BASE_URL/models`.
@@ -848,7 +851,7 @@ models that it can select.
 A model without known limits is not in the value, and the image should refuse
 it instead of guessing its limits. The variable does not grant access to a
 model. For the model configuration of the built-in agent types, refer to
-[Choose a model](../../guides/models/).
+[Choose a model](../guides/models.md).
 
 ## Chat
 
@@ -877,7 +880,7 @@ history database or PVC. Native history is optional, and no synchronization is
 necessary for it. Interrupted requests are not automatically replayed. Browser
 history does not sync across devices or supply a backup. For information about
 how to enable the feature, and about privacy, limits and recovery behavior, read
-[Custom Chat](../../guides/custom-chat/).
+[Custom Chat](../guides/custom-chat.md).
 
 ## Custom Web UI
 
@@ -924,7 +927,7 @@ Pin runtime settings per Agent and keep chart and image versions separate. In
 the contract, upgrades must keep UID/GID, HOME and data compatibility, stop old
 writers, and examine the storage handover. Private PVCs must survive compute
 replacement. Before you change or delete an Agent that already exists, read
-[Administer Agents](../../operations/agent-lifecycle/). Namespace deletion
+[Administer Agents](../operations/agent-lifecycle.md). Namespace deletion
 removes its PVCs.
 
 No new Harness, Run or Session CRD is introduced. Unsupported runtime features
@@ -1044,7 +1047,7 @@ the owner's name used by the runtime. Existing Agents are not rewritten.
 ### Configuring Custom self-service
 
 Custom is included in the default Portal type list. To disable Custom
-self-service, remove it from the [Portal chart](../helm/#portal-chart) list:
+self-service, remove it from the [Portal chart](helm.md#portal-chart) list:
 
 ```yaml
 features:

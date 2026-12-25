@@ -12,7 +12,7 @@ from the repository root and open
 
 ## Custom Agents
 
-[Custom Agents and approved images](../site/content/en/docs/reference/agent-harness.md#custom-runtime).
+[Custom Agents and approved images](../site/content/en/docs/reference/agent-harness.md#custom-agents).
 
 ## Private registries
 

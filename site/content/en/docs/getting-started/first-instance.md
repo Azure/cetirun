@@ -30,13 +30,13 @@ a suspended Agent.
 
 To use another name or agent type, delete the Agent and create a new one. A
 new Agent starts with an empty home directory. For the data that deletion
-removes, refer to [Protect your data](../../guides/data/).
+removes, refer to [Protect your data](../guides/data.md).
 
 By default, you can have one Agent. For this limit and the other limits,
-refer to [Default limits](../../guides/troubleshooting/#default-limits).
+refer to [Default limits](../guides/troubleshooting.md#default-limits).
 
 To compare Hermes, OpenClaw, and Custom, refer to
-[Choose an Agent type](../../guides/agent-types/).
+[Choose an Agent type](../guides/agent-types.md).
 
 ## Create the Agent
 
@@ -52,21 +52,21 @@ To compare Hermes, OpenClaw, and Custom, refer to
 | **Agent Name** | Required. Start with a lowercase letter, use only lowercase letters, digits, and hyphens, and end with a letter or digit. The portal adds your alias to form the resource name: if `alice` enters `research`, the resource name is `alice-research`. The full resource name must fit within 35 characters. |
 | **Team (optional)** | Your Team, or **(none)**. The Agent Policy of a Team can limit the Agent types, the models, and the other options that you can select. If the Team has an Agent Policy, the form shows its name and its request limits. An Agent of a policy-bound Team runs in the Sandbox of that Team. In this Sandbox, Tailscale is not available. |
 | **Agent Type** | **Hermes**, **OpenClaw**, or **Custom**. Hermes is the default. The form shows only the types that the deployment and the Team allow. |
-| **Agent Image (optional)** | Nothing, unless your platform administrator gives you an image. An empty field uses the platform default image. A Custom Agent must have one of the approved images that the field suggests. Refer to [Choose an Agent type](../../guides/agent-types/#custom). |
+| **Agent Image (optional)** | Nothing, unless your platform administrator gives you an image. An empty field uses the platform default image. A Custom Agent must have one of the approved images that the field suggests. Refer to [Choose an Agent type](../guides/agent-types.md#custom). |
 | **Display Name (optional)** | Leave blank to show the Agent Name you entered (`research` in the example), or enter a different name to show in the portal. |
 | **Use private registry credentials** | Keep it off, unless your platform administrator tells you that the image is in a private registry. |
 | **Use shared models** | On, to use the models that your platform administrators share. The hint lists these models. The form shows this switch only when shared models are available. |
 | **Use GitHub Copilot** | On, to use the models of your own GitHub Copilot subscription. You sign in to GitHub after you create the Agent. The form shows this switch only when the deployment offers GitHub Copilot. At least one model source stays on. |
 | **Default model (optional)** | **(automatic)**, or the model that new conversations start with. **(automatic)** uses the deployment default. Smart-routing models show `(smart routing)` after their names. You can select GitHub Copilot models only after you sign in. The form shows this field only when shared models or smart-routing models are available, and not for Custom Agents. |
 | **Gateway Token (optional)** | Nothing. The platform then generates the token. The OpenClaw gateway token protects the OpenClaw Control UI. It is not a model credential. Hermes uses its own key. |
-| **Tailscale Auth Key (optional)** | Nothing, unless you use Tailscale. The form shows this field only for Hermes and OpenClaw, and only when the deployment allows Tailscale. Refer to [Connect Tailscale](../../guides/tailscale/). |
-| **Enable Microsoft Entra Agent Identity** | On, if the Agent must work with Azure resources through its own identity. The new identity has no Azure permissions until a resource owner assigns them. The form shows this switch only when the deployment and the Team allow it. Refer to [Agent Connections and Identity](../../guides/agent-identity/). |
+| **Tailscale Auth Key (optional)** | Nothing, unless you use Tailscale. The form shows this field only for Hermes and OpenClaw, and only when the deployment allows Tailscale. Refer to [Connect Tailscale](../guides/tailscale.md). |
+| **Enable Microsoft Entra Agent Identity** | On, if the Agent must work with Azure resources through its own identity. The new identity has no Azure permissions until a resource owner assigns them. The form shows this switch only when the deployment and the Team allow it. Refer to [Agent Connections and Identity](../guides/agent-identity.md). |
 
 Under the fields, the form tells you about memory. When the deployment installs
 the Memory component, memory is on, and your Agent keeps private notes from
 your conversations. All the conversations of the Agent share this memory, also
 group chats and channels. Before you connect the Agent to a shared
-conversation, read [Use memory](../../guides/memory/#which-conversations-use-memory).
+conversation, read [Use memory](../guides/memory.md#which-conversations-use-memory).
 
 If the form says that no models are available, you cannot create the Agent
 with this Team. Ask your administrator to examine model access.
@@ -92,7 +92,7 @@ waits and why.
 
 A message box above the tabs can show a governance status, for example
 **Blocked by policy** or **Waiting for governance**. For each status and the
-next step, refer to [Troubleshoot your Agent](../../guides/troubleshooting/#the-agent-does-not-become-ready).
+next step, refer to [Troubleshoot your Agent](../guides/troubleshooting.md#the-agent-does-not-become-ready).
 
 ## Open your Agent
 
@@ -100,7 +100,7 @@ Open the Agent from **My Agents**. In the sidebar, select **Agent UI**. The
 Agent UI opens in the same browser tab. **Agent UI**,
 **Terminal**, and **Desktop** are available only when the phase is **Ready**.
 For the other parts of the Agent page, refer to
-[Tour the portal](../../guides/portal/).
+[Tour the portal](../guides/portal.md).
 
 ### Open a Hermes Agent
 
@@ -162,30 +162,30 @@ refreshes by itself.
 | **Degraded** | The platform cannot use your sign-in or your models. | Read the message under the state. If it says "Signing in again may help", select **Sign in again**. |
 
 If the state does not become **Ready**, refer to
-[GitHub Copilot does not become ready](../../guides/troubleshooting/#github-copilot-does-not-become-ready).
-For the other model tasks, refer to [Choose a model](../../guides/models/).
+[GitHub Copilot does not become ready](../guides/troubleshooting.md#github-copilot-does-not-become-ready).
+For the other model tasks, refer to [Choose a model](../guides/models.md).
 
 ## Give the Agent access to Azure and other services
 
 If the Agent must work with Azure, GitHub, or Google, give it access on the
 **Overview** tab. In the **Identities** section, select **Add identity**. Then
 select the service. For the steps, refer to
-[Agent Connections and Identity](../../guides/agent-identity/).
+[Agent Connections and Identity](../guides/agent-identity.md).
 
 The **Identities** section shows only when your deployment allows connected
 services. If you cannot find it, ask your platform administrator.
 
 ## Next steps
 
-- To manage the Agent, refer to [Manage your Agent](../../guides/lifecycle/).
-- To keep your work safe, refer to [Protect your data](../../guides/data/).
+- To manage the Agent, refer to [Manage your Agent](../guides/lifecycle.md).
+- To keep your work safe, refer to [Protect your data](../guides/data.md).
 - If something does not work, refer to
-  [Troubleshoot your Agent](../../guides/troubleshooting/).
+  [Troubleshoot your Agent](../guides/troubleshooting.md).
 
 Platform administrators can also create Agents with the Kubernetes API. Refer to
-[Administer Agents](../../operations/agent-lifecycle/#create-an-agent-with-kubernetes).
+[Administer Agents](../operations/agent-lifecycle.md#create-an-agent-with-kubernetes).
 
-Sources: [creation form]({{< repo "app/cetirun-portal/web/src/components/CreateForm.tsx" >}}),
-[Agent overview]({{< repo "app/cetirun-portal/web/src/components/OverviewSection.tsx" >}}),
-[model section]({{< repo "app/cetirun-portal/web/src/components/AIGatewayBlock.tsx" >}}),
-and [portal instance handler]({{< repo "app/cetirun-portal/internal/handler/instance.go" >}}).
+Sources: [creation form](/app/cetirun-portal/web/src/components/CreateForm.tsx),
+[Agent overview](/app/cetirun-portal/web/src/components/OverviewSection.tsx),
+[model section](/app/cetirun-portal/web/src/components/AIGatewayBlock.tsx),
+and [portal instance handler](/app/cetirun-portal/internal/handler/instance.go).

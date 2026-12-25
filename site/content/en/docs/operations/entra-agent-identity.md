@@ -8,7 +8,7 @@ This guide prepares the Microsoft Entra resources that let CetiRun provision a
 separate **Agent Identity** for each Agent. This guide is for the platform and
 Entra administrators who operate the cluster. It is not for an Agent owner who
 assigns Azure RBAC after an identity exists. Start with
-[Prepare Agent connections](../agent-identity/) for the shared Key Vault, TLS,
+[Prepare Agent connections](agent-identity.md) for the shared Key Vault, TLS,
 Agent Identity Broker, Connections MCP, network, and Portal prerequisites.
 Those prerequisites apply here also.
 
@@ -23,14 +23,14 @@ not accept a user-supplied principal, client ID, or arbitrary Graph endpoint.
 
 ## Entra resources that `make deploy` requires
 
-[`make deploy`](../../getting-started/platform/#platform-chart) always enables
+[`make deploy`](../getting-started/platform.md#7-run-the-plan-and-the-deployment) always enables
 Agent Identity: the Operator lifecycle
 (`cetirun-operator.agentIdentity.enabled`), the Portal identity UI, and the
 Broker with Microsoft delegated access. Independent Azure access stays
 enabled, unless the environment file sets
 `broker.values.identityModes.azureAgent.enabled: false`. For the IDs that the
 environment file must have, refer to
-[What `make deploy` requires](../agent-identity/#what-make-deploy-requires).
+[What `make deploy` requires](agent-identity.md#what-make-deploy-requires).
 
 As a result, these resources are not optional for an installation with
 `make deploy`:
@@ -117,7 +117,7 @@ them with `az rest`, which adds the Microsoft Graph token of the Azure CLI. Run
 the examples in one Bash session, because later examples use the variables and
 functions of earlier ones. The examples also use jq and Python 3. Make sure
 that the Azure CLI uses the deployment tenant, as
-[Prepare Agent connections](../agent-identity/#1-prepare-access-and-record-the-coordinates)
+[Prepare Agent connections](agent-identity.md#1-prepare-access-and-record-the-coordinates)
 shows.
 
 This **connected, mutating** example sends
@@ -260,7 +260,7 @@ run, decide on one of these approaches:
   Agent Policy. Tell their owners not to select Agent Identity.
 - Install with the component charts instead of `make deploy`, and keep
   `agentIdentity.enabled` and `cleanupEnabled` false. Refer to
-  [Use the component chart directly]({{< repo "app/cetirun-platform/README.md" >}}#use-the-component-chart-directly).
+  [Use the component chart directly](/app/cetirun-platform/README.md#use-the-component-chart-directly).
 
 If Microsoft Graph refuses a lifecycle call, the `AgentIdentityReady` condition
 of the Agent stays false. Refer to
@@ -742,7 +742,7 @@ can do the steps until all tracked Agent Identities are deleted. Keep the
 lifecycle, the Microsoft delegated access, the consents, and the FICs after
 that. To disable them, the installation must use the component charts instead
 of `make deploy`. Refer to
-[Use the component chart directly]({{< repo "app/cetirun-platform/README.md" >}}#use-the-component-chart-directly).
+[Use the component chart directly](/app/cetirun-platform/README.md#use-the-component-chart-directly).
 
 ## Troubleshoot Agent Identity
 

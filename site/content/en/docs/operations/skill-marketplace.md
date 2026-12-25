@@ -2,6 +2,8 @@
 title: "Skill Marketplace"
 description: "Publish approved skills from one Git repository to the Agents of policy-bound Teams."
 weight: 27
+legacyAnchors:
+  disable-the-skill-marketplace: turn-off-the-skill-marketplace
 ---
 
 The Skill Marketplace delivers approved skills from one Git repository to the
@@ -40,8 +42,8 @@ review code that your Agents run.
 
 The steps on this page are for a platform administrator of an installation
 that `make deploy` made, as in
-[Install CetiRun](../../getting-started/platform/). The installation must run
-[policy-bound Teams](../policy-teams/). Do these steps:
+[Install CetiRun](../getting-started/platform.md). The installation must run
+[policy-bound Teams](policy-teams.md). Do these steps:
 
 1. [Prepare the storage](#storage).
 2. [Prepare the repository and its credentials](#the-repository-and-its-credentials).
@@ -237,7 +239,7 @@ start.
 OpenClaw loads `$HOME/.aks/skills` as an extra skill directory, and Hermes
 loads it as an external skill directory. A Custom image loads the skills of
 `$HOME/.agents/skills` as the Custom contract requires. Refer to
-[Common initialization and discovery](../../reference/agent-harness/#common-initialization-and-discovery).
+[Common initialization and discovery](../reference/agent-harness.md#common-initialization-and-discovery).
 
 ### Skill sources of an Agent
 
@@ -246,7 +248,7 @@ Each Agent receives its Team skills from one source:
 | Agent | Source of the Team skills |
 | --- | --- |
 | An OpenClaw, Hermes, or Custom Sandbox Agent of a Team with an Agent Policy | The Skill Marketplace. The Agent receives only the skills that its Team selects, from the release that is current when the Agent starts. |
-| A Sandbox Agent of a Team with an Agent Policy, when the operator uses a published skills catalog instead of the Skill Marketplace | The Blob container that the catalog approves for the name and UID of the Team. The catalog is the ConfigMap that `sandboxSources.skillsCatalogConfigMapName` names. The operator does not publish this content. Refer to the operator README's [published Blob NFS skills catalog]({{< repo "app/cetirun-operator/README.md" >}}#published-blob-nfs-skills-catalog-separate-opt-in). |
+| A Sandbox Agent of a Team with an Agent Policy, when the operator uses a published skills catalog instead of the Skill Marketplace | The Blob container that the catalog approves for the name and UID of the Team. The catalog is the ConfigMap that `sandboxSources.skillsCatalogConfigMapName` names. The operator does not publish this content. Refer to the operator README's [published Blob NFS skills catalog](/app/cetirun-operator/README.md#published-blob-nfs-skills-catalog-separate-opt-in). |
 | An Agent of a Team without an Agent Policy, or an Agent without a Team | The shared skills container: `sharedSkills` of `make deploy`, or the container that the `skillStorage` of the Team names. The Agent receives all the skills in the container. |
 
 A Sandbox Agent does not mount the container that the `skillStorage` of its
@@ -255,7 +257,7 @@ container. The other Agents do not receive marketplace skills.
 
 When the Skill Marketplace is off, a Team with an Agent Policy cannot select
 skills. Its Sandbox Agents do not start, and their status names the skills.
-Refer to [Disable the Skill Marketplace](#turn-off-the-skill-marketplace).
+Refer to [Disable the Skill Marketplace](#disable-the-skill-marketplace).
 
 The `sharedSkills` block of `make deploy` is optional for the Skill
 Marketplace. `make deploy` adds no skills to the container of that block. If no
@@ -289,7 +291,7 @@ If two skills have the same name, the agent type selects one of them. Refer to
 ## Prerequisites
 
 - **Sandbox execution.** Enable it as
-  [Enable Sandbox execution](../policy-teams/#enable-sandbox-execution) shows.
+  [Enable Sandbox execution](policy-teams.md#enable-sandbox-execution) shows.
   The Skill Marketplace needs `sandboxSources.enabled` and
   `sandboxSources.nativeExecution`. It replaces the published skills catalog.
   As a result, `sandboxSources.skillsCatalogConfigMapName` must stay empty.
@@ -319,7 +321,7 @@ Agents. Refer to [Skill sources of an Agent](#skill-sources-of-an-agent).
 NFS 3.0 has no client authentication. The storage service authorizes NFS
 requests only by the network that they come from. Use a storage account that
 only private endpoints can reach, and disable its public network access. The
-[storage helper](../storage/#private-endpoint) creates such an account with
+[storage helper](storage.md#private-endpoint) creates such an account with
 these variables:
 
 ```bash
@@ -337,7 +339,7 @@ In the parameter file, set `location`, `storageAccountName`, and
 private DNS zone `privatelink.blob.core.windows.net` must exist, and it must
 be linked to the virtual network of the cluster. The nodes then resolve the
 account to its private address. The helper does not create the zone or the
-link. Refer to [NFS security properties](../storage/#nfs-security-properties).
+link. Refer to [NFS security properties](storage.md#nfs-security-properties).
 
 Use an empty container. At each start, the worker refuses a container that
 has entries that it did not write. Only the worker writes to the container.
@@ -462,7 +464,7 @@ To move the releases to other storage, change the `storage` fields and run
 - It accepts only the fields of the table. Set the other values of the
   marketplace under `platform.values.cetirun-operator.skillMarketplace`, for
   example `repository.tokenUsername` or `worker.resources`. Refer to
-  [Skill Marketplace values](../../reference/helm/#skill-marketplace-values).
+  [Skill Marketplace values](../reference/helm.md#skill-marketplace-values).
 
 Run the offline plan first. Then run the deployment:
 
@@ -498,7 +500,7 @@ run `make deploy` again. Then:
   Team. Each running Agent stops and starts again one time, and then copies
   the release of its Team from the new container.
 
-### Disable the Skill Marketplace {#turn-off-the-skill-marketplace}
+### Disable the Skill Marketplace
 
 Remove the `skillMarketplace` block from the environment file, and run
 `make deploy`. Then:
@@ -598,7 +600,7 @@ versions until it restarts. Refer to
 
 This is the same configuration as resources. Apply it as an admission
 administrator that `sandboxAdmission` names, as
-[the admission certificate](../policy-teams/#the-admission-certificate) shows:
+[the admission certificate](policy-teams.md#the-admission-certificate) shows:
 
 ```yaml
 apiVersion: cetirun.microsoft.com/v1alpha1
@@ -665,7 +667,7 @@ spec:
 
 To give a running Agent the newest versions now, restart it. On the page of
 the Agent, its owner selects **Restart Agent**. Refer to
-[Restart an Agent](../agent-lifecycle/#restart-an-agent).
+[Restart an Agent](agent-lifecycle.md#restart-an-agent).
 An Agent also receives the newest versions when its Pod starts again for
 another reason.
 
@@ -746,7 +748,7 @@ skill, remove it from the Team. Then you can remove it from the Agent Policy.
 
   While the Team of such an Agent selects marketplace skills, the operator
   sets the Agent to `Failed` with `AgentConfigInvalid`. Upgrade its chart, as
-  [Pin and update a chart](../agent-lifecycle/#pin-and-update-a-chart)
+  [Pin and update a chart](agent-lifecycle.md#pin-and-update-a-chart)
   shows.
 - **No change for each Agent.** `skillOverrides` cannot add or remove a
   marketplace skill. While the Skill Marketplace is on, the operator refuses
@@ -821,7 +823,7 @@ jq '.teams[] | {name, release, selectionDigest, releaseSelectionDigest, retained
 
 The catalog has only the current release of each Team. With the ADX-Mon
 collection, `SkillReleases()` keeps the history of the releases, as
-[Query functions](../observability/#query-functions) describes.
+[Query functions](observability.md#query-functions) describes.
 
 ### The repository is not synchronized
 
@@ -944,13 +946,13 @@ Read the log of the worker. These are frequent causes:
 kubectl describe pods -n cetirun-system -l app.kubernetes.io/name=cetirun-skill-marketplace
 ```
 
-Sources: [worker]({{< repo "app/cetirun-operator/cmd/skill-marketplace/main.go" >}}),
-[skill validation]({{< repo "app/cetirun-operator/internal/skillmarketplace/skills/skills.go" >}}),
-[Team releases]({{< repo "app/cetirun-operator/internal/skillmarketplace/publish/publish.go" >}}),
-[Teams document]({{< repo "app/cetirun-operator/internal/skillmarketplace/teams.go" >}}),
-[Agent claims]({{< repo "app/cetirun-operator/internal/skillmarketplace/claims.go" >}}),
-[HOME initializer]({{< repo "app/cetirun-chart/configs/init-home-common.sh" >}}),
-[claim wait]({{< repo "app/cetirun-operator/internal/controller/skill_marketplace_claim.go" >}}),
-[deployment helper]({{< repo "scripts/cetirun_platform_deploy.py" >}}),
+Sources: [worker](/app/cetirun-operator/cmd/skill-marketplace/main.go),
+[skill validation](/app/cetirun-operator/internal/skillmarketplace/skills/skills.go),
+[Team releases](/app/cetirun-operator/internal/skillmarketplace/publish/publish.go),
+[Teams document](/app/cetirun-operator/internal/skillmarketplace/teams.go),
+[Agent claims](/app/cetirun-operator/internal/skillmarketplace/claims.go),
+[HOME initializer](/app/cetirun-chart/configs/init-home-common.sh),
+[claim wait](/app/cetirun-operator/internal/controller/skill_marketplace_claim.go),
+[deployment helper](/scripts/cetirun_platform_deploy.py),
 and the platform chart README's
-[Skill Marketplace]({{< repo "app/cetirun-platform/README.md" >}}#skill-marketplace).
+[Skill Marketplace](/app/cetirun-platform/README.md#skill-marketplace).

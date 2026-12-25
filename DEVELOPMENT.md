@@ -354,7 +354,7 @@ reach it.
 
 To run a different agent, package it as a Custom Agent image. A Custom image
 does not change this repository. For the image contract, refer to
-[Custom Agent](site/content/en/docs/reference/agent-harness.md#custom-runtime).
+[Custom Agent](site/content/en/docs/reference/agent-harness.md#custom-agents).
 For working images, refer to [Examples](site/content/en/docs/reference/examples.md).
 
 A new built-in agent type, such as OpenClaw or Hermes, changes several

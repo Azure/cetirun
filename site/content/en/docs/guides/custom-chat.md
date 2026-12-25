@@ -14,7 +14,7 @@ shows in the sidebar of the Agent when these conditions are true:
 Hermes and OpenClaw Agents use their own interfaces, which you open with
 **Agent UI**. A Custom Agent with a Web UI uses **Web UI**. To enable Portal
 Chat for a deployment, platform administrators refer to
-[Enable Portal Chat](../../operations/portal-chat/).
+[Enable Portal Chat](../operations/portal-chat.md).
 
 ## Start a conversation
 
@@ -116,5 +116,5 @@ conflict, refresh the tab. Chat keeps the data and does not delete the
 database.
 
 For the HTTP contract of the image, refer to
-[Agent Harness](../../reference/agent-harness/#chat). For the Agent controls,
-refer to [Manage your Agent](../lifecycle/).
+[Agent Harness](../reference/agent-harness.md#chat). For the Agent controls,
+refer to [Manage your Agent](lifecycle.md).

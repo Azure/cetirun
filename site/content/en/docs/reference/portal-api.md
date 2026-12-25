@@ -2,18 +2,20 @@
 title: "Portal API"
 description: "The administration pages and HTTP endpoints of the Portal for Teams, Sandboxes, Agents, Agent Policies, the AI Gateway usage, the Skill Marketplace, and Agent creation."
 weight: 30
+legacyAnchors:
+  agent-policy-administration: agentpolicy-administration
 ---
 
 The Portal writes Teams, Sandboxes, Agent Policies, and Agents through the same
-[custom resources](../crds/) that `kubectl` uses. Its backend serves the HTTP
+[custom resources](crds.md) that `kubectl` uses. Its backend serves the HTTP
 endpoints in this page, and the Portal web application calls them. Kubernetes
 admission examines each write again, and the operator decides if an Agent can
 run. A successful Portal save does not prove that the operator applied the
 change.
 
 For the private registry endpoints and the Custom self-service request, see
-[Private registries](../agent-harness/#private-registries) and
-[Portal self-service](../agent-harness/#portal-self-service).
+[Private registries](agent-harness.md#private-registries) and
+[Portal self-service](agent-harness.md#portal-self-service).
 
 ## Version preconditions
 
@@ -227,7 +229,7 @@ The outcome is `unknown` for a `503` answer with the code
 no response was sent. A `failed` change can still have taken effect, for
 example when the answer of the Kubernetes API was lost. The function
 `PortalChanges()` reads these lines in Azure Data Explorer. Refer to
-[Monitoring and logs](../../operations/observability/#changes-made-through-the-portal).
+[Monitoring and logs](../operations/observability.md#changes-made-through-the-portal).
 
 ## Team and Sandbox administration
 
@@ -247,7 +249,7 @@ selected Sandbox. Expand a Team to see its overall compatibility, the labeled
 Agent Policy and Sandbox references, the reasons, and the check time. Multiple
 Sandboxes appear in a table with a separate result for each Agent Policy and
 Sandbox combination. For the report fields, the states, and the issue codes,
-see [Team compatibility](../crds/#team-compatibility).
+see [Team compatibility](crds.md#team-compatibility).
 
 The Agent Policy and Sandbox lists also show the Teams that refer to them. The
 Sandbox view shows the overall Team result separately from the result of that
@@ -348,7 +350,7 @@ administrator's `GET /api/v1/admin/instances` and
 `GET /api/v1/admin/instances/{name}`, mark it with `cetiAdmin: true`. The
 per-user limit of Agents (`features.maxInstancesPerUser`) does not count it.
 The Portal does not show it in **My Agents**, but under **Admin → CetiAdmin**.
-Refer to [CetiAdmin](../../operations/cetiadmin/).
+Refer to [CetiAdmin](../operations/cetiadmin.md).
 
 The Agent responses also report the budget of the AI Gateway key of the Agent.
 The numbers are the ones that the operator last read from the AI Gateway:
@@ -374,7 +376,7 @@ does not restore the key.
 
 With the usage report, the Portal reads the AI Gateway usage of its cluster
 from the logs database in Azure Data Explorer. Refer to
-[The Portal's usage identity](../../operations/observability/#the-portals-usage-identity).
+[The Portal's usage identity](../operations/observability.md#the-portals-usage-identity).
 These endpoints return the usage. The responses use `Cache-Control: no-store`.
 
 | Endpoint | Caller | Rows |
@@ -457,7 +459,7 @@ heartbeats that arrived. The `coverage` has these fields:
   than 20 minutes before the request.
 
 The times before the coverage view started have no coverage. Refer to
-[Query functions](../../operations/observability/#query-functions).
+[Query functions](../operations/observability.md#query-functions).
 
 Without the usage, a response has `available: false`, the status `200`, and a
 `state`. A Portal administrator also gets the `reason`:
@@ -519,10 +521,10 @@ behaviors. Keep it equal to the operator's `skillMarketplace.enabled`.
   message of the `init-home-data` container. Without that ID, the field is
   absent.
 
-See [Skill Marketplace](../../operations/skill-marketplace/) for the catalog
+See [Skill Marketplace](../operations/skill-marketplace.md) for the catalog
 fields and the states.
 
-## Agent Policy administration {#agentpolicy-administration}
+## Agent Policy administration
 
 The admin Portal shows the complete `AgentPolicy` configuration. Portal
 administrators can edit the allowed agent types and skills, Copilot and shared
@@ -540,7 +542,7 @@ The **Identity** section has two independent controls:
   `Required` selects it automatically. Both enabled modes set the
   credential-service entitlement `azure-resource-manager`. `Disabled` clears
   that entitlement. Prepare the platform as
-  [Prepare Agent connections](../../operations/agent-identity/) describes.
+  [Prepare Agent connections](../operations/agent-identity.md) describes.
 - **Entra workload identity** controls `entraID.enabled`.
 
 Neither control enables the other. New Agent Policies have both controls
@@ -564,7 +566,7 @@ when you save the Agent Policy.
 
 Blocked FQDNs and ingress mTLS are read-only in this editor. The values that
 exist stay visible, and the editor keeps them when you save other fields. For
-the effect of each control, see [AgentPolicy](../crds/#agentpolicy).
+the effect of each control, see [AgentPolicy](crds.md#agentpolicy).
 
 The Portal list shows the `Accepted` condition of the Agent Policy for the
 current generation. The editor shows only field validation and save errors. If
@@ -726,5 +728,5 @@ The backend reads the Agent Policy again before it accepts the Team request,
 and admission makes the final decision.
 
 The configuration controls do not establish runtime readiness. See the
-[operator notes]({{< repo "app/cetirun-operator/README.md" >}})
+[operator notes](/app/cetirun-operator/README.md)
 for the execution hold, the authority, and the validation boundaries.

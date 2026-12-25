@@ -13,7 +13,7 @@ Teams.
 Every signed-in Portal user can select any Team, or no Team, for a new Agent.
 An Agent Policy applies only to the Agents of a Team that has one, so it is not
 an access boundary between users. Refer to
-[Policy-bound Teams](../../operations/policy-teams/).
+[Policy-bound Teams](../operations/policy-teams.md).
 
 In the Portal, first create an **Agent Policy** and a **Sandbox** under
 **Admin**. A Sandbox selects these items:
@@ -37,7 +37,7 @@ HOME ownership.
 The Agent Policy editor offers more controls than a platform registration can
 support. Before you use a control, make sure that the registration supports
 it. Otherwise, the Team becomes incompatible. Refer to
-[Policy settings and registration capabilities](../../operations/policy-teams/#policy-settings-and-registration-capabilities).
+[Policy settings and registration capabilities](../operations/policy-teams.md#agent-policy-settings-and-registration-capabilities).
 
 Then select **Admin → Teams → New Team**. Select the Agent Policy, the allowed
 Sandboxes, and a default Sandbox from that set. Portal-created Teams must have
@@ -53,11 +53,11 @@ The Agent Policy can also limit the AI Gateway traffic of each Agent: parallel
 requests, and requests and tokens per minute, also for individual models. Each
 Agent gets the limits on its own key. Owners see the limits in the Agent
 creation form and on the Agent's page. Refer to
-[Request limits](../../operations/budgets/#request-limits). A change to only
+[Request limits](../operations/budgets.md#request-limits). A change to only
 the limits does not restart Agents. For the changes that restart them, refer
-to [What changes for Agents](../../operations/policy-teams/#what-changes-for-agents).
+to [What changes for Agents](../operations/policy-teams.md#what-changes-for-agents).
 
-The Portal saves a Team as [Save changes](../../operations/portal-administration/#save-changes)
+The Portal saves a Team as [Save changes](../operations/portal-administration.md#save-changes)
 shows. Some deployments enable configuration coordination. There, a change to
 a binding can require that you suspend the Agents of the Team first.
 
@@ -97,11 +97,11 @@ pod rollouts.
 Hermes refreshes `.hermes/memories/TEAM.md` at initialization. OpenClaw renders
 the context into its initial `USER.md`, but keeps that file after home
 initialization. A change to a team does not continuously rewrite the user
-memory of every agent. See [runtime file updates](../../concepts/configuration/#runtime-files-and-updates).
+memory of every agent. See [runtime file updates](../concepts/configuration.md#runtime-files-and-updates).
 
 Add `spec.skills` for approved identifiers and `spec.skillStorage` for a
-reviewed shared Blob container. See [configuration and skills](../../concepts/configuration/)
-for installation limits and [CRD reference](../../reference/crds/) for the field
+reviewed shared Blob container. See [configuration and skills](../concepts/configuration.md)
+for installation limits and [CRD reference](../reference/crds.md) for the field
 names. Install the external dependencies of each skill separately. Also
 validate them separately. The shared storage account/container and the CSI
 prerequisites must already exist. The team resource does not provision cloud
@@ -109,9 +109,9 @@ storage.
 
 The Sandbox Agents of a policy-bound Team do not mount the container that
 `spec.skillStorage` names. They receive Team skills from the
-[Skill Marketplace](../../operations/skill-marketplace/), or from a published
+[Skill Marketplace](../operations/skill-marketplace.md), or from a published
 skills catalog. Refer to
-[Skill sources of an Agent](../../operations/skill-marketplace/#skill-sources-of-an-agent).
+[Skill sources of an Agent](../operations/skill-marketplace.md#skill-sources-of-an-agent).
 
 A Team has at most 100 skill entries. With the
 [Skill Marketplace](#skills-from-the-skill-marketplace), the entries without
@@ -120,7 +120,7 @@ the `npm:` prefix are the names of marketplace skills.
 A Team selects the Agent Policy that decides the models, the budget, and the
 request limits of its Agents. It also selects the Sandboxes that run them, its
 smart-routing models, the shared context, and the skills. It holds no provider
-credentials. Refer to [Model access](../../operations/models/).
+credentials. Refer to [Model access](../operations/models.md).
 
 The effective skill IDs are `(team skills ∪ add) − remove`. Removal wins, but
 it does not enforce a prohibition against separate Helm configuration or
@@ -130,7 +130,7 @@ When you apply a Team or edit its context, this triggers reconciliation of
 its Agents. Before you apply a change, review the affected users.
 The deletion of a referenced Team is not a cascade-delete or a safe detach.
 Before you delete a Team, move its Agents to another Team, as
-[Move an Agent to another Team](../../operations/policy-teams/#move-an-agent-to-another-team)
+[Move an Agent to another Team](../operations/policy-teams.md#move-an-agent-to-another-team)
 shows. Configuration admission continues to enforce its consumer and cleanup
 rules.
 
@@ -140,7 +140,7 @@ each Agent of the Team. Accepted Team configuration is not runtime enforcement.
 
 ## Skills from the Skill Marketplace
 
-When the [Skill Marketplace](../../operations/skill-marketplace/) is enabled,
+When the [Skill Marketplace](../operations/skill-marketplace.md) is enabled,
 the Team page in the Portal has a **Skills** section. It lists the skills that
 the Skill Marketplace synchronized from its Git repository. Select the skills
 that the Team's Agents get. The Team's Agent Policy must allow each skill.
@@ -150,7 +150,7 @@ Policy**.
 > **Warning:** Do not enter packages in **npm skill packages, one per line**
 > for a Team with an Agent Policy. With an `npm:` entry, the Sandbox Agents of
 > the Team do not start. Refer to
-> [Limits](../../operations/skill-marketplace/#limits).
+> [Limits](../operations/skill-marketplace.md#limits).
 
 Saving changes to Team skills restarts the Team's running Sandbox Agents one
 time. Their new Pods copy the Team's published skills. OpenClaw and Hermes
@@ -186,7 +186,7 @@ router name. They never see the configuration of the router.
 CetiRun does not manage routers made in the AI Gateway's own console. The
 routers of the AI Gateway chart's `models` stay as they are. The operator gives
 those routers to Agents under the same rule as a Team's routers. See
-[Model access](../../operations/models/#routers).
+[Model access](../operations/models.md#routers).
 
 Each router has:
 
@@ -216,11 +216,11 @@ Each router has:
   The `medium` model is also the router's default model. A request goes to it
   when its `llm` or `jev` classification fails. An `llm` classifier has ten
   seconds to answer. Refer to
-  [Choose a classifier](../../operations/smart-routing/#choose-a-classifier).
+  [Choose a classifier](../operations/smart-routing.md#choose-a-classifier).
 
 If the model of a `copilot/<model>` tier is the same model as a shared model,
 the tier is registered as that shared model. GitHub Copilot routes of that
-model join this shared model (see [Names of GitHub Copilot models](../../operations/models/#names-of-github-copilot-models)).
+model join this shared model (see [Names of GitHub Copilot models](../operations/models.md#names-of-github-copilot-models)).
 To be granted the router, an Agent must have that shared model, and its
 Agent Policy must allow that model. The shared deployments can then also answer
 the requests of the tier. A tier that is registered under the Copilot model's
@@ -285,7 +285,7 @@ This list is only a hint. The router is registered and granted as usual. For a
 `copilot/<ID>` tier, the list follows the LiteLLM price table. The Team does
 not know the levels that GitHub Copilot takes for the models of an Agent. The
 status of each Agent tells whether the Agent can set a reasoning effort for the
-router. Refer to [Reasoning](../models/#reasoning).
+router. Refer to [Reasoning](models.md#reasoning).
 
 A router is not registered while any of these conditions is true:
 
@@ -305,7 +305,7 @@ The registrations appear in the AI Gateway console under their internal
 operator does not watch the console for edits. The AI Gateway's request log
 also shows a Team's router under that internal name. The queries in the
 AI Gateway chart's
-[Measuring the routers]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#measuring-the-routers)
+[Measuring the routers](/app/cetirun-ai-gateway/chart/README.md#measuring-the-routers)
 section also show the router under that name. The Team's
 `status.modelRouters[].gatewayModel` gives the router that each name belongs
 to.
@@ -354,7 +354,7 @@ keys of the Team's Agents. It does not change the AI Gateway projection of the
 Agent Policy. It restarts an Agent only when the model configuration of the
 Agent changes. For example, this occurs when a router is added, or when the
 limits of its tiers change, as described in
-[Choose a model](../models/#smart-routing-models). A change to the tiers that
+[Choose a model](models.md#smart-routing-models). A change to the tiers that
 changes if the Agent sends images or a reasoning effort to the router also
 restarts the Agent. Other Team changes, such as its context or its skills,
 restart the Team's running Sandbox Agents one time.
@@ -371,8 +371,8 @@ A Team cannot use these features. The AI Gateway chart's own routers can use
 them, within that limit. A Team's `jev` classifier keeps LiteLLM's own
 instructions, which LiteLLM does not limit.
 
-Sources: [team event handling]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}}),
-[team defaults and skills]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}}),
-[team model routers]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_routers.go" >}}),
-[admin team handlers]({{< repo "app/cetirun-portal/internal/handler/admin_team.go" >}}),
-and [runtime initialization]({{< repo "app/cetirun-chart/agents/hermes/bootstrap/hermes-init-home.sh" >}}).
+Sources: [team event handling](/app/cetirun-operator/internal/controller/agent_controller.go),
+[team defaults and skills](/app/cetirun-operator/internal/controller/helpers.go),
+[team model routers](/app/cetirun-operator/internal/controller/ai_gateway_routers.go),
+[admin team handlers](/app/cetirun-portal/internal/handler/admin_team.go),
+and [runtime initialization](/app/cetirun-chart/agents/hermes/bootstrap/hermes-init-home.sh).

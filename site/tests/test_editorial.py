@@ -372,7 +372,7 @@ class StyleRuleTests(unittest.TestCase):
             "repo-url", rules("[App](https://github.com/Azure/cetirun/tree/main/app)")
         )
         for text in (
-            '[App]({{< repo "app" >}})',
+            "[App](/app/)",
             "[CetiRun](https://github.com/Azure/cetirun)",
             "Run `curl https://github.com/Azure/cetirun/raw/main/x`.",
         ):
@@ -444,14 +444,14 @@ class SiteStyleTests(unittest.TestCase):
         self.page(
             "a",
             "Using Agents",
-            "Refer to [Testing](../b/).\n"
-            "Refer to [Run local checks](../b/).\n"
-            "Refer to [Install the tools](../b/#install-the-tools).\n"
-            "Refer to [Run local checks](../b/#install-the-tools).\n"
-            "- [Tools](../b/#install-the-tools)\n"
-            "Read the [local checks](../b/) first.\n"
-            "See [run `local` checks](../b/).\n"
-            "Refer to [Remove the tools](../b/#rm).\n",
+            "Refer to [Testing](b.md).\n"
+            "Refer to [Run local checks](b.md).\n"
+            "Refer to [Install the tools](b.md#install-the-tools).\n"
+            "Refer to [Run local checks](b.md#install-the-tools).\n"
+            "- [Tools](b.md#install-the-tools)\n"
+            "Read the [local checks](b.md) first.\n"
+            "See [run `local` checks](b.md).\n"
+            "Refer to [Remove the tools](b.md#rm).\n",
         )
         self.assertEqual(
             {line for _, name, line in self.findings() if name == "link-title"},

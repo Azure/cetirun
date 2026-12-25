@@ -7,7 +7,7 @@ weight: 30
 Each term on this page has one meaning in the CetiRun documentation. Where the
 Portal or the Kubernetes API shows a name, the documentation uses the same
 name. For how the components work together, read
-[Architecture](../architecture/). Older pages and the code can use other names.
+[Architecture](architecture.md). Older pages and the code can use other names.
 [Other names](#other-names) maps them to the names on this page.
 
 ## Agents
@@ -15,7 +15,7 @@ name. For how the components work together, read
 ### Agent
 
 One user's long-lived AI agent in CetiRun. A cluster-scoped `Agent` resource
-declares it. [Resource model](../architecture/#resource-model) lists what the
+declares it. [Resource model](architecture.md#resource-model) lists what the
 resource decides. "AI agent" in lowercase means the general idea.
 
 ### Owner
@@ -23,7 +23,7 @@ resource decides. "AI agent" in lowercase means the general idea.
 The user who creates an Agent. Only the owner can open the Agent through the
 ingress gateway: its Agent UI, chat, terminal, and desktop. This rule needs a
 unique [alias](#alias) for each user. For the rules, read
-[Authentication and authorization](../../security/#authentication-and-authorization).
+[Authentication and authorization](../security/_index.md#authentication-and-authorization).
 
 ### Agent type
 
@@ -34,14 +34,14 @@ field is `spec.agent.type`, and the Portal label is **Agent Type**.
 
 An Agent of the Custom agent type. It runs a container image that a platform
 administrator approved. The image must follow the Custom image contract in
-[Agent Harness](../../reference/agent-harness/). A Custom Agent can serve a chat
+[Agent Harness](../reference/agent-harness.md). A Custom Agent can serve a chat
 API, a browser application (its Web UI), or no HTTP interface.
 
 ### Agent harness
 
 The contract between CetiRun and the program in an Agent: the `spec.agent`
 fields, the image, HOME, the ports, and the HTTP interfaces.
-[Agent Harness](../../reference/agent-harness/) defines it. The Agent Policy
+[Agent Harness](../reference/agent-harness.md) defines it. The Agent Policy
 field `harnesses.allowed` lists the agent types that a policy allows.
 
 ### Instance
@@ -49,7 +49,7 @@ field `harnesses.allowed` lists the agent types that a policy allows.
 The Kubernetes objects that the operator creates for one Agent. They include
 the namespace `cetirun-<name>`, one Helm release, a StatefulSet with zero or
 one Pod, and the HOME volume.
-[Architecture](../architecture/#kubernetes-objects-of-an-agent) lists them. This
+[Architecture](architecture.md#kubernetes-objects-of-an-agent) lists them. This
 documentation uses "instance" only for these objects and in names that contain
 the word, for example the Portal path `/instances/<name>`.
 
@@ -76,7 +76,7 @@ UI, the Hermes Webapp, or the Web UI of a Custom Agent.
 
 The chat page in the Portal for a Custom Agent that serves the CetiRun chat API
 and has no Web UI. For the task, read
-[Chat with a Custom Agent](../../guides/custom-chat/).
+[Chat with a Custom Agent](../guides/custom-chat.md).
 
 ### Suspension
 
@@ -100,7 +100,7 @@ not give access to the Agents of other users. A Team is optional for an Agent.
 A cluster-scoped `AgentPolicy` resource that limits what the Agents of a
 policy-bound Team can use, for example their models, budget, skills, and
 network access. A Portal administrator or an admission administrator creates
-it. [Resource model](../architecture/#resource-model) lists its controls. The
+it. [Resource model](architecture.md#resource-model) lists its controls. The
 Portal lists Agent Policies under **Agent policies**.
 
 ### Sandbox
@@ -129,7 +129,7 @@ set all three fields or none of them.
 An Agent that an Agent Policy controls. It runs in one of the Sandboxes of its
 Team and gets only what the Agent Policy allows. An Agent becomes a Sandbox
 Agent when it selects a policy-bound Team or a Sandbox. For the cluster
-requirements, read [Policy-bound Teams](../../operations/policy-teams/).
+requirements, read [Policy-bound Teams](../operations/policy-teams.md).
 
 ### Standard Agent
 
@@ -144,7 +144,7 @@ The operator values `sandboxSources.enabled` and
 Both are off by default, and `make deploy` does not enable them. While they are
 off, a Sandbox Agent shows the phase `Failed` with the reason
 `UnsupportedControl`. To enable Sandbox execution, read
-[Enable Sandbox execution](../../operations/policy-teams/#enable-sandbox-execution).
+[Enable Sandbox execution](../operations/policy-teams.md#enable-sandbox-execution).
 
 ### Held
 
@@ -190,7 +190,7 @@ creates its key. CetiRun has no token quota.
 
 The AI Gateway sends each request for a router model to a cheaper or a stronger
 model. A Team can offer its own model routers. For the configuration, read
-[Smart routing](../../operations/smart-routing/).
+[Smart routing](../operations/smart-routing.md).
 
 ### GitHub Copilot proxy
 
@@ -209,14 +209,14 @@ files. A skill does not give access to a tool or a service.
 An optional service, off by default, that publishes approved skills from one
 Git repository as immutable releases. Only the Sandbox Agents of policy-bound
 Teams receive marketplace skills. For the configuration, read
-[Skill Marketplace](../../operations/skill-marketplace/).
+[Skill Marketplace](../operations/skill-marketplace.md).
 
 ### Memory
 
 The built-in `cetirun-memory` skill, on by default. It keeps the notes of an
 Agent in HOME, under `$HOME/.cetirun/memory`. For what it keeps and which
 sessions use it, read
-[Private Memory Context](../../reference/agent-harness/#private-memory-context).
+[Private Memory Context](../reference/agent-harness.md#private-memory-context).
 
 ### Connection
 
@@ -229,7 +229,7 @@ The Agent Identity Broker keeps the long-lived credentials. Connections MCP
 gets a short-lived token from the Broker and calls the service for the Agent.
 The Agent does not receive the tokens. The Portal shows connections only when
 the deployment enables them, as `make deploy` does. For the task, read
-[Agent Connections and Identity](../../guides/agent-identity/).
+[Agent Connections and Identity](../guides/agent-identity.md).
 
 ### Agent Identity
 
@@ -276,7 +276,7 @@ request with HTTP 403 unless the Portal confirms.
 The lowercase part of a user's sign-in name before `@`. The Portal uses the
 alias to name Agents and to identify Portal administrators. All users who can
 sign in must have different aliases. For the rules, read
-[Authentication and authorization](../../security/#authentication-and-authorization).
+[Authentication and authorization](../security/_index.md#authentication-and-authorization).
 
 ### OpenClaw gateway token
 
@@ -295,7 +295,7 @@ the OpenClaw gateway token, and the Hermes gateway process. In code format,
 
 ## Roles
 
-[Roles](../../security/#roles) lists how a person gets each role and what the
+[Roles](../security/_index.md#roles) lists how a person gets each role and what the
 role allows.
 
 - **Agent owner:** the user who creates an Agent.
@@ -308,7 +308,7 @@ role allows.
 - **Platform administrator:** a person who installs, upgrades, and operates
   CetiRun, with the Azure and cluster permissions of the deployment.
 - **CetiAdmin owner:** the user in `cetiadmin.owner` of the operator chart.
-  Opens [CetiAdmin](../../operations/cetiadmin/), the operations Agent, and can
+  Opens [CetiAdmin](../operations/cetiadmin.md), the operations Agent, and can
   tell it to use its access to standard Agents.
 
 ## Other names

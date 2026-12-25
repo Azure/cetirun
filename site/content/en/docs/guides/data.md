@@ -13,12 +13,12 @@ see it.
 
 | Data | Where it is |
 | --- | --- |
-| Your files, the configuration and the sessions of Hermes or OpenClaw, and the tools that you install in your home | The home directory `/home/vibe` of a Hermes or OpenClaw Agent. A Custom Agent uses `/home/<username>`. The home directory is on a persistent volume. For its size, refer to [Default limits](../troubleshooting/#default-limits). |
-| Memory | `~/.cetirun/memory` in the home directory, so it follows the home directory in the table below. Refer to [Use memory](../memory/). |
+| Your files, the configuration and the sessions of Hermes or OpenClaw, and the tools that you install in your home | The home directory `/home/vibe` of a Hermes or OpenClaw Agent. A Custom Agent uses `/home/<username>`. The home directory is on a persistent volume. For its size, refer to [Default limits](troubleshooting.md#default-limits). |
+| Memory | `~/.cetirun/memory` in the home directory, so it follows the home directory in the table below. Refer to [Use memory](memory.md). |
 | Files outside the home directory | The container of the Agent, for example `/tmp`, and software that you install in system directories. These files are lost when the platform replaces the container, for example at a restart. |
 | GitHub Copilot sign-in | A secret of the platform, not your home directory. |
 | Accounts that you connected | The credential service of the platform. **Connections** lists them. |
-| Portal Chat history | Your browser. Refer to [Where history lives](../custom-chat/#where-history-lives). |
+| Portal Chat history | Your browser. Refer to [Where history lives](custom-chat.md#where-history-lives). |
 
 ## What each action keeps
 
@@ -26,7 +26,7 @@ see it.
 | --- | --- | --- | --- | --- | --- |
 | **Restart Agent**, **Upgrade to Latest**, and each saved change in **Edit Agent** | Kept | Removed | Kept | Kept | Kept |
 | **Suspend Agent** and **Resume Agent** | Kept | Removed | Removed. Sign in again after you resume. | Kept | Kept |
-| **Delete Agent** | Deleted. There is no recycle bin. | Deleted | Deleted | Deleted. Refer to [What Agent Identity means for you](../agent-identity/#what-agent-identity-means-for-you). | The access of this Agent is removed. Your personal accounts stay in **Connections**. |
+| **Delete Agent** | Deleted. There is no recycle bin. | Deleted | Deleted | Deleted. Refer to [What Agent Identity means for you](agent-identity.md#what-agent-identity-means-for-you). | The access of this Agent is removed. Your personal accounts stay in **Connections**. |
 
 ## Keep a copy of your files
 
@@ -71,7 +71,7 @@ OpenClaw loads a new plugin immediately.
   portal checks that you own the Agent.
 
 Your deployment can change these defaults. For the details, refer to
-[PRIVACY.md]({{< repo "PRIVACY.md" >}}) and [Security](../../security/), or ask
+[PRIVACY.md](/PRIVACY.md) and [Security](../security/_index.md), or ask
 your platform administrator.
 
 ## Protect your credentials
@@ -91,6 +91,6 @@ permissions. **Identities** does not control or record this use. When you do
 not need the tool, remove its sign-in, for example with `gh auth logout` or
 `az logout`.
 
-Sources: [agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}),
-[AI Gateway chart values]({{< repo "app/cetirun-ai-gateway/chart/values.yaml" >}}),
-and [suspension behavior](../../operations/agent-lifecycle/#suspend-and-resume-an-agent).
+Sources: [agent chart values](/app/cetirun-chart/values.yaml),
+[AI Gateway chart values](/app/cetirun-ai-gateway/chart/values.yaml),
+and [suspension behavior](../operations/agent-lifecycle.md#suspend-and-resume-an-agent).

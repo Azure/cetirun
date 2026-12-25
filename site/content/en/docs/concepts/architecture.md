@@ -9,7 +9,7 @@ has shared services for all users, and one set of Kubernetes objects for each
 Agent. Users create Agents in the Portal. The operator makes a running
 workload from each `Agent` resource. Each Agent calls models through the AI
 Gateway and uses external accounts through Connections MCP. For the terms on
-this page, read the [Glossary](../glossary/).
+this page, read the [Glossary](glossary.md).
 
 ## Components
 
@@ -22,22 +22,22 @@ operator then installs one agent chart release for each Agent.
 
 | Component | Source | Responsibility |
 | --- | --- | --- |
-| Operator | [app/cetirun-operator]({{< repo "app/cetirun-operator" "tree" >}}) | Reconciles `Agent`, `Team`, `Sandbox`, and `AgentPolicy`. For each Agent, it installs the agent chart release, the route, and the Secrets. It also gives each Agent its AI Gateway virtual key, its GitHub Copilot proxy, and, when Agent Identity is on, its Agent Identity |
+| Operator | [app/cetirun-operator](/app/cetirun-operator/) | Reconciles `Agent`, `Team`, `Sandbox`, and `AgentPolicy`. For each Agent, it installs the agent chart release, the route, and the Secrets. It also gives each Agent its AI Gateway virtual key, its GitHub Copilot proxy, and, when Agent Identity is on, its Agent Identity |
 | Sandbox admission | Operator chart | Webhooks that check each write of an `Agent`, `Team`, `Sandbox`, or `AgentPolicy`, and limit who can write policy-bound configuration. Off by default in the operator chart. `make deploy` enables and enforces it |
 | Skill Marketplace worker | Operator chart | Publishes approved skills from one Git repository for policy-bound Teams. Off by default |
-| CetiAdmin | [Operator CetiAdmin module]({{< repo "app/cetirun-operator/internal/cetiadmin" "tree" >}}) | Hermes administration Agent, operations skills, and helpers deployed by the operator. Enabled by default. Refer to [CetiAdmin](../../operations/cetiadmin/) for its access |
-| Portal | [app/cetirun-portal]({{< repo "app/cetirun-portal" "tree" >}}) | Self-service UI and API for owners, and the admin pages. It also answers the ownership check of the ingress gateway |
-| AI Gateway | [app/cetirun-ai-gateway]({{< repo "app/cetirun-ai-gateway" "tree" >}}) | LiteLLM with PostgreSQL and Valkey. The model endpoint that the operator configures for each Agent. It applies the models, budget, and rate limits of each virtual key, and keeps the provider credentials |
-| Connections MCP | [app/cetirun-connections-mcp]({{< repo "app/cetirun-connections-mcp" "tree" >}}) | MCP server that Agents call to use their connections. It calls the external services with short-lived tokens from the Broker |
-| Agent Identity Broker | [app/cetirun-agent-broker]({{< repo "app/cetirun-agent-broker" "tree" >}}) | Keeps the encrypted credentials of connections, and gives Connections MCP short-lived tokens |
-| Istio authentication chart | [infra/istio]({{< repo "infra/istio" "tree" >}}) | Configuration of the ingress gateway, OAuth2 Proxy with its session store, the ownership filter, and egress audit logs |
+| CetiAdmin | [Operator CetiAdmin module](/app/cetirun-operator/internal/cetiadmin/) | Hermes administration Agent, operations skills, and helpers deployed by the operator. Enabled by default. Refer to [CetiAdmin](../operations/cetiadmin.md) for its access |
+| Portal | [app/cetirun-portal](/app/cetirun-portal/) | Self-service UI and API for owners, and the admin pages. It also answers the ownership check of the ingress gateway |
+| AI Gateway | [app/cetirun-ai-gateway](/app/cetirun-ai-gateway/) | LiteLLM with PostgreSQL and Valkey. The model endpoint that the operator configures for each Agent. It applies the models, budget, and rate limits of each virtual key, and keeps the provider credentials |
+| Connections MCP | [app/cetirun-connections-mcp](/app/cetirun-connections-mcp/) | MCP server that Agents call to use their connections. It calls the external services with short-lived tokens from the Broker |
+| Agent Identity Broker | [app/cetirun-agent-broker](/app/cetirun-agent-broker/) | Keeps the encrypted credentials of connections, and gives Connections MCP short-lived tokens |
+| Istio authentication chart | [infra/istio](/infra/istio/) | Configuration of the ingress gateway, OAuth2 Proxy with its session store, the ownership filter, and egress audit logs |
 
 ### Objects for each Agent
 
 | Component | Source | Responsibility |
 | --- | --- | --- |
-| Agent chart release | [app/cetirun-chart]({{< repo "app/cetirun-chart" "tree" >}}) | StatefulSet, Services, HOME volume, network policy, desktop, terminal, and session logger |
-| Memory | [app/cetirun-memory-context]({{< repo "app/cetirun-memory-context" "tree" >}}) | An init container that installs the `cetirun-memory` skill into each OpenClaw, Hermes, and Custom Agent |
+| Agent chart release | [app/cetirun-chart](/app/cetirun-chart/) | StatefulSet, Services, HOME volume, network policy, desktop, terminal, and session logger |
+| Memory | [app/cetirun-memory-context](/app/cetirun-memory-context/) | An init container that installs the `cetirun-memory` skill into each OpenClaw, Hermes, and Custom Agent |
 | GitHub Copilot proxy | Agent chart, or the operator for a Custom Agent | Holds the owner's GitHub Copilot sign-in. The AI Gateway sends the Copilot model calls of the Agent to it |
 | Custom terminal | The operator, or the agent chart for a Sandbox Agent | A separate terminal workload for a Custom Agent |
 
@@ -45,9 +45,9 @@ operator then installs one agent chart release for each Agent.
 
 | Component | Source | Responsibility |
 | --- | --- | --- |
-| Platform chart | [app/cetirun-platform]({{< repo "app/cetirun-platform" "tree" >}}) | Installs the operator, the Portal, the AI Gateway, Connections MCP, and the observability chart as one release |
-| Observability chart | [app/cetirun-observability]({{< repo "app/cetirun-observability" "tree" >}}) | ADX-Mon collection of logs, events, and metrics into Azure Data Explorer. `make deploy` installs it with the platform |
-| Infrastructure | [infra]({{< repo "infra" "tree" >}}) | Bicep for AKS, Azure Blob NFS, and Azure Data Explorer, and cert-manager configuration for public TLS |
+| Platform chart | [app/cetirun-platform](/app/cetirun-platform/) | Installs the operator, the Portal, the AI Gateway, Connections MCP, and the observability chart as one release |
+| Observability chart | [app/cetirun-observability](/app/cetirun-observability/) | ADX-Mon collection of logs, events, and metrics into Azure Data Explorer. `make deploy` installs it with the platform |
+| Infrastructure | [infra](/infra/) | Bicep for AKS, Azure Blob NFS, and Azure Data Explorer, and cert-manager configuration for public TLS |
 
 ## Control path
 
@@ -113,17 +113,17 @@ Keep the internal listener and backend Services private.
 
 The filter does not use `authPolicy.adminAliases`. For each prefix in
 `authPolicy.aliasExemptPrefixes`, it skips the ownership check on the host
-`<prefix>.<domain>`. Refer to [Exemptions](../../operations/istio/#exemptions).
+`<prefix>.<domain>`. Refer to [Exemptions](../operations/istio.md#exemptions).
 
-Sources: [OAuth2 deployment]({{< repo "infra/istio/templates/ingress/oauth2-proxy-deployment.yaml" >}}),
-[ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter-alias.yaml" >}}),
-and [portal handlers]({{< repo "app/cetirun-portal/internal/handler/instance.go" >}}).
+Sources: [OAuth2 deployment](/infra/istio/templates/ingress/oauth2-proxy-deployment.yaml),
+[ownership filter](/infra/istio/templates/ingress/envoy-filter-alias.yaml),
+and [portal handlers](/app/cetirun-portal/internal/handler/instance.go).
 
 ## Resource model
 
 All CetiRun resources are cluster-scoped, in the API group
 `cetirun.microsoft.com/v1alpha1`. For their fields, read
-[Custom resources](../../reference/crds/).
+[Custom resources](../reference/crds.md).
 
 | Resource | What it decides |
 | --- | --- |
@@ -148,8 +148,8 @@ Agent ──spec.team──▶ Team ──agentPolicyRef──▶ AgentPolicy
 | Start | The operator starts the Agent | Only when Sandbox execution is on. Otherwise the Agent shows `Failed` with the reason `UnsupportedControl` |
 
 For the isolation, network, and storage controls of each kind, read
-[Workload isolation](../../security/#workload-isolation). To prepare a cluster
-for Sandbox Agents, read [Policy-bound Teams](../../operations/policy-teams/).
+[Workload isolation](../security/_index.md#workload-isolation). To prepare a cluster
+for Sandbox Agents, read [Policy-bound Teams](../operations/policy-teams.md).
 
 ### Kubernetes objects of an Agent
 
@@ -163,7 +163,7 @@ from `metadata.name`, not from the owner's alias.
 | StatefulSet and Service | `cetirun-alice`, with zero or one replica |
 | HOME volume claim | `data-cetirun-alice-0`. A Sandbox Agent that runs uses the claim `home` |
 | VirtualService | `cetirun-alice` |
-| Secrets | `gateway-token` for OpenClaw and Hermes, and `ai-gateway-virtual-key`. When GitHub Copilot is on, also `ai-gateway-copilot-proxy` and `github-copilot-token`. For what each one holds, read [Credentials](../../security/#credentials) |
+| Secrets | `gateway-token` for OpenClaw and Hermes, and `ai-gateway-virtual-key`. When GitHub Copilot is on, also `ai-gateway-copilot-proxy` and `github-copilot-token`. For what each one holds, read [Credentials](../security/_index.md#credentials) |
 | GitHub Copilot proxy | `cetirun-alice-copilot-proxy` |
 | Custom terminal | `cetirun-alice-terminal`, for a Custom Agent |
 | Exec policy | The cluster-scoped ValidatingAdmissionPolicy and binding `cetirun-alice-cetirun-alice-deny-exec` |
@@ -176,7 +176,7 @@ Service and StatefulSet names that it calculates.
 An Agent name is a DNS label. The Portal accepts names of at most 35
 characters. Kubernetes adds a revision hash to the StatefulSet name in a label,
 and a label can have at most 63 characters. Do not use a reserved name. For the
-list, read [Custom resources](../../reference/crds/).
+list, read [Custom resources](../reference/crds.md).
 
 For OpenClaw and Hermes, and for a Custom Agent with a Web UI,
 `status.accessUrl` is `https://<domain>/ui/<name>/`. It is the configured URL.
@@ -198,7 +198,7 @@ Hermes serves its Webapp at `/`. The route removes the prefix and sends the
 header `x-forwarded-prefix: /ui/<name>`. Hermes has its own login after the
 platform sign-in. **Agent UI** in the Portal completes it with the username
 `cetirun` and the Hermes API key of the Agent. Refer to
-[Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+[Open a Hermes Agent](../getting-started/first-instance.md#open-a-hermes-agent).
 These routes do not carry model calls.
 
 The VirtualService of an Agent is in the Agent's namespace. It refers to the
@@ -208,8 +208,8 @@ default. Configure the namespace of the ingress gateway workload separately in
 route ports itself and does not read Helm port overrides. Keep the default
 ports.
 
-Sources: [route builder]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}})
-and [route tests]({{< repo "app/cetirun-operator/internal/controller/istio_test.go" >}}).
+Sources: [route builder](/app/cetirun-operator/internal/controller/helpers.go)
+and [route tests](/app/cetirun-operator/internal/controller/istio_test.go).
 
 ## Isolation
 
@@ -227,17 +227,17 @@ The policy does not cover `pods/attach`, `pods/portforward`, or ephemeral
 containers. For a standard Agent, Kubernetes RBAC alone controls these
 operations. For a Sandbox Agent, Sandbox admission refuses them and
 `pods/exec`, except the exec of the Custom terminal. Refer to
-[Kubernetes exec restriction](../../security/#kubernetes-exec-restriction).
+[Kubernetes exec restriction](../security/_index.md#kubernetes-exec-restriction).
 
 Namespaces, NetworkPolicy, Istio policy, and the RuntimeClass are separate
 controls, and each one covers a different path. All containers of an Agent Pod
 share one trust boundary. Before you select workload privileges or storage
-access, read [Security](../../security/).
+access, read [Security](../security/_index.md).
 
-Sources: [chart values]({{< repo "app/cetirun-chart/values.yaml" >}}),
-[values schema]({{< repo "app/cetirun-chart/values.schema.json" >}}),
-[chart validation]({{< repo "app/cetirun-chart/templates/_helpers.tpl" >}}),
-and [exec policy]({{< repo "app/cetirun-chart/templates/deny-exec-policy.yaml" >}}).
+Sources: [chart values](/app/cetirun-chart/values.yaml),
+[values schema](/app/cetirun-chart/values.schema.json),
+[chart validation](/app/cetirun-chart/templates/_helpers.tpl),
+and [exec policy](/app/cetirun-chart/templates/deny-exec-policy.yaml).
 
 ## Scaling and lifecycle
 
@@ -245,7 +245,7 @@ Each Agent runs as one Pod of a StatefulSet with zero or one replica. If you
 enable the HPA of the agent chart, set both `minReplicas` and `maxReplicas` to
 one. Suspension scales the StatefulSet to zero and keeps HOME. CetiRun does not
 suspend idle Agents automatically. To suspend or resume an Agent, read
-[Manage your Agent](../../guides/lifecycle/).
+[Manage your Agent](../guides/lifecycle.md).
 
 ## Model access
 
@@ -254,7 +254,7 @@ it gives each Agent its own virtual key. The key grants the models and the
 monthly budget of the Agent. For a Sandbox Agent, the key also carries the rate
 limits of the Agent Policy. The AI Gateway keeps the provider credentials, so
 they are not in the Agent. Helm values cannot change the model settings of an
-Agent. [Rules for all Agents](../configuration/#rules-for-all-agents) lists the
+Agent. [Rules for all Agents](configuration.md#rules-for-all-agents) lists the
 protected values.
 
 The NetworkPolicy of a standard Agent allows public IPv4 traffic. Thus, tools
@@ -264,8 +264,8 @@ supplies.
 For GitHub Copilot models, the AI Gateway sends the calls to the Copilot proxy
 of the Agent, which holds the owner's sign-in. With smart routing, the AI
 Gateway sends each request for a router model to a cheaper or a stronger model.
-For the user task, read [Choose a model](../../guides/models/). For the
-routers, read [Smart routing](../../operations/smart-routing/).
+For the user task, read [Choose a model](../guides/models.md). For the
+routers, read [Smart routing](../operations/smart-routing.md).
 
 ## Storage
 
@@ -279,7 +279,7 @@ restarts and while the Agent is suspended.
 
 HOME is not a backup. When you delete an Agent, the operator deletes HOME with
 the namespace of the Agent. For the consequences, read
-[Persistent data and deletion](../../security/#persistent-data-and-deletion).
+[Persistent data and deletion](../security/_index.md#persistent-data-and-deletion).
 
-Sources: [operator defaults]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}})
-and [StatefulSet]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}).
+Sources: [operator defaults](/app/cetirun-operator/internal/controller/helpers.go)
+and [StatefulSet](/app/cetirun-chart/templates/statefulset.yaml).

@@ -8,20 +8,20 @@ These tables list every value of four CetiRun charts with its default from the
 `values.yaml` file of the chart. `values.yaml` is the source of the defaults.
 `values.schema.json` only validates the values, and the `default` notes in it
 are not used. For the effect of the important values and the rules that
-connect them, see [Helm configuration](../helm/).
+connect them, see [Helm configuration](helm.md).
 
 The **Default** column shows a JSON form of each value. A list of objects shows
 only its number of entries. A mapping that has no row for each key shows its
 keys. A row without a default introduces the values below it.
 
 For an operator-managed Agent, the operator sets many values of the agent
-chart. It rejects the values that [Helm-value admission](../crds/#helm-value-admission)
+chart. It rejects the values that [Helm-value admission](crds.md#helm-value-admission)
 lists. For the platform chart, the values below `cetirun-operator`,
 `cetirun-portal`, and the other subchart keys are the values of that subchart.
 
 ## Agent chart
 
-Source: [app/cetirun-chart/values.yaml]({{< repo "app/cetirun-chart/values.yaml" >}}).
+Source: [app/cetirun-chart/values.yaml](/app/cetirun-chart/values.yaml).
 
 <!-- generated: values-agent -->
 
@@ -218,7 +218,7 @@ Source: [app/cetirun-chart/values.yaml]({{< repo "app/cetirun-chart/values.yaml"
 | `ttyd.port` | `7681` | ttyd listening port |
 | `ttyd.shell` | `"/bin/zsh"` | Shell to launch (zsh matches the container's default shell) |
 | `ttyd.basePath` | `"/term"` | Base path prefix for ttyd web UI (passed as --base-path flag). Required so ttyd generates correct WebSocket URLs when served behind a path prefix. |
-| `ttyd.image` |  | Image of the isolated Custom terminal and of the static probe helper. Custom Agents in a Sandbox need it in the Operator's `cetirun.helmValues`, with an immutable digest. See [Custom terminal image](../helm/#custom-terminal-image). |
+| `ttyd.image` |  | Image of the isolated Custom terminal and of the static probe helper. Custom Agents in a Sandbox need it in the Operator's `cetirun.helmValues`, with an immutable digest. See [Custom terminal image](helm.md#custom-terminal-image). |
 | `ttyd.image.repository` | `"mcr.microsoft.com/aks/ai-runtime/cetirun/cetirun-terminal"` |  |
 | `ttyd.image.tag` | `""` |  |
 | `ttyd.image.digest` | `""` |  |
@@ -296,7 +296,7 @@ Source: [app/cetirun-chart/values.yaml]({{< repo "app/cetirun-chart/values.yaml"
 
 ## Platform chart
 
-Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values.yaml" >}}).
+Source: [app/cetirun-platform/values.yaml](/app/cetirun-platform/values.yaml).
 
 <!-- generated: values-platform -->
 
@@ -368,7 +368,7 @@ Source: [app/cetirun-platform/values.yaml]({{< repo "app/cetirun-platform/values
 
 ## Operator chart
 
-Source: [app/cetirun-operator/chart/values.yaml]({{< repo "app/cetirun-operator/chart/values.yaml" >}}).
+Source: [app/cetirun-operator/chart/values.yaml](/app/cetirun-operator/chart/values.yaml).
 
 <!-- generated: values-operator -->
 
@@ -570,7 +570,7 @@ Source: [app/cetirun-operator/chart/values.yaml]({{< repo "app/cetirun-operator/
 
 ## Portal chart
 
-Source: [app/cetirun-portal/chart/values.yaml]({{< repo "app/cetirun-portal/chart/values.yaml" >}}).
+Source: [app/cetirun-portal/chart/values.yaml](/app/cetirun-portal/chart/values.yaml).
 
 <!-- generated: values-portal -->
 

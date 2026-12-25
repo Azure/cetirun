@@ -10,7 +10,7 @@ For a custom build or private registry, see
 
 ## Use official MCR artifacts
 
-[Choose a release](../../getting-started/platform/#choose-a-release) and use
+[Choose a release](../getting-started/platform.md#choose-a-release) and use
 one version for all CetiRun images and charts:
 
 - Images: `mcr.microsoft.com/aks/ai-runtime/cetirun/<image>:<version>`
@@ -25,7 +25,7 @@ helm show chart oci://mcr.microsoft.com/aks/ai-runtime/cetirun/helm/cetirun-plat
 docker buildx imagetools inspect mcr.microsoft.com/aks/ai-runtime/cetirun/cetirun-operator:0.2.4
 ```
 
-[`scripts/release-artifacts.json`]({{< repo "scripts/release-artifacts.json" >}})
+[`scripts/release-artifacts.json`](/scripts/release-artifacts.json)
 lists all artifacts. `make deploy` checks the selected inventory before it
 writes. `make deploy-plan` does not check registry availability.
 
@@ -52,7 +52,7 @@ Check each artifact path, for MCR or a custom registry:
   lists. Node registry permissions do not supply credentials to the operator's
   Helm client. For operator-managed Agents, Portal accepts per-Agent
   credentials, and Operator creates the namespace-local pull Secret. Refer to
-  [private registries](../../reference/agent-harness/#private-registries).
+  [private registries](../reference/agent-harness.md#private-registries).
   For Standalone Agent Helm releases, any referenced `imagePullSecrets` must
   still exist in their release namespace.
 - The `imagePullSecrets` of the Operator chart apply to the admission server
@@ -75,13 +75,13 @@ make publish REGISTRY=registry.example.com VERSION=0.2.4 \
 ```
 
 The command builds and pushes all images and charts in
-[`scripts/release-artifacts.json`]({{< repo "scripts/release-artifacts.json" >}}).
+[`scripts/release-artifacts.json`](/scripts/release-artifacts.json).
 These include the operator, Portal, AI Gateway, Agent Identity Broker,
 OpenClaw, Hermes, VS Code Server, and native Copilot, Claude Code, and Codex
 example images, and the platform, Istio, and agent
 (`helm/cetirun`) charts. Then the command pulls each chart back to examine it.
 Refer to the
-[unified release inventory]({{< repo "DEVELOPMENT.md" >}}#unified-release-inventory).
+[unified release inventory](/DEVELOPMENT.md#unified-release-inventory).
 
 `ACCEPT_VSCODE_SERVER_LICENSE_TERMS` defaults to `true`, so builds accept the
 [VS Code Server license](https://code.visualstudio.com/license/server) without
@@ -154,7 +154,7 @@ Chart-only and offline validation commands do not run this check.
 ## Use the artifacts with make deploy
 
 For an official release, set `release` as the
-[installation example](../../getting-started/platform/#publish-the-images-and-charts)
+[installation example](../getting-started/platform.md#4-select-the-release-artifacts)
 shows. For a custom build, use its registry, version, commit, and image selection.
 Before it writes,
 `make deploy` makes sure that every selected image and every chart of this
@@ -282,7 +282,7 @@ ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)
    to `acr-helm-pull` or a separate chart-read-only Secret.
    Before the current password expires, generate a new password and replace
    the Secret. Refer to
-   [Certificates and credentials](../certificates/).
+   [Certificates and credentials](certificates.md).
 
 3. Fetch the chart with the same file, as the operator does. Then delete the
    file:
@@ -324,7 +324,7 @@ digest for each image, so that the reference does not change.
 | Entra auth sidecar of the Broker | `mcr.microsoft.com/entra-sdk/auth-sidecar` | `broker.values.authSDK` |
 | AI Gateway PostgreSQL | `mcr.microsoft.com/azurelinux/base/postgres` | `platform.values.cetirun-ai-gateway.postgresql.bundled.image` |
 | AI Gateway Valkey | `mcr.microsoft.com/azurelinux/base/valkey` | `platform.values.cetirun-ai-gateway.redis.bundled.image` |
-| ADX-Mon collector of the [ADX-Mon collection](../observability/) | `mcr.microsoft.com/aks/ai-runtime/adx-mon/collector` | `platform.values.cetirun-observability.collector.image` |
+| ADX-Mon collector of the [ADX-Mon collection](observability.md) | `mcr.microsoft.com/aks/ai-runtime/adx-mon/collector` | `platform.values.cetirun-observability.collector.image` |
 | ADX-Mon ingestor | `mcr.microsoft.com/aks/ai-runtime/adx-mon/ingestor` | `platform.values.cetirun-observability.ingestor.image` |
 | ADX-Mon alerter, with an alert receiver | `mcr.microsoft.com/aks/ai-runtime/adx-mon/alerter` | `platform.values.cetirun-observability.alerter.image` |
 | kube-state-metrics of the ADX-Mon collection | `mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics` | `platform.values.cetirun-observability.kubeStateMetrics.image` |
@@ -337,7 +337,7 @@ them. Custom Agents use only the images in `customRuntime.approvedImages`.
 You can lock the OpenClaw and Hermes image defaults of the agent chart to
 digests in a new private registry prefix. To do this, set
 `OPENCLAW_IMAGE_DIGEST` and `HERMES_IMAGE_DIGEST` when you publish. Refer to the
-[scripts README]({{< repo "scripts/README.md" >}}#default-platform-deployment-and-release).
+[scripts README](/scripts/README.md#default-platform-deployment-and-release).
 
 These components connect to services outside the cluster:
 
@@ -353,4 +353,4 @@ These components connect to services outside the cluster:
 | `github.com`, `api.github.com`, and `*.githubcopilot.com` | GitHub Copilot sign-in and models | No setting |
 | The Kusto cluster | The ADX-Mon collection. With `content.enabled`, also the AI Gateway, at the query endpoint and at its `ingest-` endpoint | `observability.adx.endpoint`, and `platform.values.cetirun-ai-gateway.content.adx.endpoint` for the AI Gateway |
 | The alert receiver | The ADX-Mon alerter, at `<endpoint>/alerts` | `observability.alerter.endpoint` |
-| Let's Encrypt and two public DNS resolvers | `publicTLS` | No setting. Refer to [Public DNS and TLS](../public-ingress/#prerequisites) |
+| Let's Encrypt and two public DNS resolvers | `publicTLS` | No setting. Refer to [Public DNS and TLS](public-ingress.md#prerequisites) |

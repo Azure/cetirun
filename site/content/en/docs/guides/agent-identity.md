@@ -30,7 +30,7 @@ for the Azure/Microsoft delegated flow. GitHub supports personal OAuth and
 shared App connections. Google uses personal connections.
 
 Platform administrators prepare these capabilities with
-[Prepare Agent connections](../../operations/agent-identity/). The steps that follow
+[Prepare Agent connections](../operations/agent-identity.md). The steps that follow
 are for users of an environment that is already configured.
 
 ## What Agent Identity means for you
@@ -99,11 +99,11 @@ operation of the Agent.
 ## Authorize personal GitHub access
 
 For repository selection and separate read/write permissions, use a
-[shared GitHub App](../github-app/) instead. The personal OAuth option that
+[shared GitHub App](github-app.md) instead. The personal OAuth option that
 follows is still available, with its broader scope.
 
 A platform administrator first configures the
-[personal GitHub OAuth provider](../../operations/identity-providers/#github-personal-oauth).
+[personal GitHub OAuth provider](../operations/identity-providers.md#github-personal-oauth).
 This mode uses an OAuth App. It does not use GitHub App installations, private
 keys, or bot identities.
 
@@ -132,7 +132,7 @@ be added through **Add identity**.
 
 Personal Gmail works without a Workspace organization or a service account.
 A platform administrator first registers the
-[Google Web OAuth client](../../operations/identity-providers/#google-personal-oauth).
+[Google Web OAuth client](../operations/identity-providers.md#google-personal-oauth).
 The platform administrator also enables the APIs, configures consent, and
 installs the Broker credentials.
 
@@ -288,4 +288,4 @@ returns, for example resource access keys. The provider permissions decide that
 access.
 
 For the storage of these records and the platform audit, platform
-administrators refer to [Prepare Agent connections](../../operations/agent-identity/#records-and-audit).
+administrators refer to [Prepare Agent connections](../operations/agent-identity.md#records-and-audit).

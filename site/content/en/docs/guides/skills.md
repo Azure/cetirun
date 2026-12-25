@@ -27,9 +27,9 @@ The platform gives your Agent these skills:
 
 - `connected-services` uses the services that you connect in **Identities**,
   for example Azure, GitHub, Gmail, and Google Calendar. Refer to
-  [Agent Connections and Identity](../agent-identity/).
+  [Agent Connections and Identity](agent-identity.md).
 - `cetirun-memory` reads and saves the private notes of the Agent. Refer to
-  [Use memory](../memory/).
+  [Use memory](memory.md).
 
 These names are reserved for the platform. Do not use them for your own
 skills. The Skill Marketplace does not accept Team skills with these names.
@@ -59,7 +59,7 @@ Each skill shows its version and a status:
 If the section says "The Team's skills changed after this Agent started", the
 Agent uses the earlier versions. To get the new versions, select
 **Restart Agent**. Refer to
-[Restart while retaining HOME](../lifecycle/#restart-while-retaining-home).
+[Restart while retaining HOME](lifecycle.md#restart-while-retaining-home).
 
 ## Add your own skills
 
@@ -138,6 +138,6 @@ skill or runtime.
 > connected services. Add only skills that you trust. Do not put passwords,
 > keys, or tokens in a skill.
 
-Sources: [Team skills section]({{< repo "app/cetirun-portal/web/src/components/TeamSkillsBlock.tsx" >}}),
-[reserved skill names]({{< repo "app/cetirun-operator/internal/skillmarketplace/skills/skills.go" >}}),
-and [Agent Harness](../../reference/agent-harness/#common-initialization-and-discovery).
+Sources: [Team skills section](/app/cetirun-portal/web/src/components/TeamSkillsBlock.tsx),
+[reserved skill names](/app/cetirun-operator/internal/skillmarketplace/skills/skills.go),
+and [Agent Harness](../reference/agent-harness.md#common-initialization-and-discovery).

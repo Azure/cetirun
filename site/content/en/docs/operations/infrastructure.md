@@ -32,18 +32,18 @@ change the default Azure subscription.
 
 | Source | Role |
 | --- | --- |
-| [infra/cluster/main.bicep]({{< repo "infra/cluster/main.bicep" >}}) | Cluster parameters and outputs |
-| [AKS module]({{< repo "infra/cluster/modules/aks-cluster.bicep" >}}) | Node pools, networking, identity, CSI, Istio; Container Insights and managed Prometheus off |
-| [ADX module]({{< repo "infra/cluster/modules/adx.bicep" >}}) | Kusto cluster, databases, query functions, and roles of the ADX-Mon collection |
-| [cluster deploy helper]({{< repo "infra/cluster/deploy.sh" >}}) | Azure preflight, deployment, Gateway API, kubeconfig |
-| [storage sources]({{< repo "infra/storage" "tree" >}}) | Shared Blob NFS account and container |
-| [Istio chart]({{< repo "infra/istio" "tree" >}}) | Authentication and egress configuration |
-| [cert-manager support]({{< repo "infra/cert-manager" "tree" >}}) | Pinned upstream controller support for optional public DNS and cert-manager HTTP-01 TLS |
+| [infra/cluster/main.bicep](/infra/cluster/main.bicep) | Cluster parameters and outputs |
+| [AKS module](/infra/cluster/modules/aks-cluster.bicep) | Node pools, networking, identity, CSI, Istio; Container Insights and managed Prometheus off |
+| [ADX module](/infra/cluster/modules/adx.bicep) | Kusto cluster, databases, query functions, and roles of the ADX-Mon collection |
+| [cluster deploy helper](/infra/cluster/deploy.sh) | Azure preflight, deployment, Gateway API, kubeconfig |
+| [storage sources](/infra/storage/) | Shared Blob NFS account and container |
+| [Istio chart](/infra/istio/) | Authentication and egress configuration |
+| [cert-manager support](/infra/cert-manager/) | Pinned upstream controller support for optional public DNS and cert-manager HTTP-01 TLS |
 
 ## Cluster parameter file
 
 For a new cluster with AKS Flex nodes, set `aksFlex = true` and specify the
-exact Kubernetes patch. Follow [Flex node installation on AKS](../aks-flex/).
+exact Kubernetes patch. Follow [Flex node installation on AKS](aks-flex.md).
 The template creates an untainted system pool and two public gateway nodes
 in `extgw1`. It sets `networkPlugin: none` and disables automatic upgrades.
 Install Unbounded-Net and Cilium before you enable Gateway API and Istio.
@@ -94,8 +94,8 @@ CetiAdmin admission. The cluster helper checks the effective `kubernetesVersion`
 before any Azure writes, including overrides in Bicep or JSON parameter files.
 It rejects older versions, prereleases, and values it cannot resolve to a stable
 `major.minor` or `major.minor.patch`. `make deploy` also refuses an older cluster.
-See [Install CetiRun](../../getting-started/platform/#platform-chart) and
-[Policy-bound Teams](../policy-teams/). To see the Kubernetes versions of a
+See [Install CetiRun](../getting-started/platform.md#7-run-the-plan-and-the-deployment) and
+[Policy-bound Teams](policy-teams.md). To see the Kubernetes versions of a
 region, run
 `az aks get-versions --subscription "$AZURE_SUBSCRIPTION_ID" --location your-approved-region --output table`.
 If the region does not offer a stable compatible version, stop and select a
@@ -380,8 +380,8 @@ kubectl get namespace kube-system -o jsonpath='{.metadata.uid}{"\n"}'
 
 If you only provision the cluster, that step does not publish images, create
 all Entra registrations, issue TLS certificates, or prepare end-user provider
-accounts. Complete the [platform checklist](../../getting-started/platform/).
-For Agent connections, follow [Prepare Agent connections](../agent-identity/). Use
+accounts. Complete the [platform checklist](../getting-started/platform.md).
+For Agent connections, follow [Prepare Agent connections](agent-identity.md). Use
 it for the encryption identity and Key Vault key, provider applications,
 certificates, and the coordinated configuration of the Agent Identity Broker,
 MCP, and Portal.
@@ -395,7 +395,7 @@ not change the cluster template.
 
 The cluster template turns Container Insights and managed Prometheus off. By
 default, it creates the Azure Data Explorer resources of the
-[ADX-Mon collection](../observability/), which `make deploy` installs. Refer
+[ADX-Mon collection](observability.md), which `make deploy` installs. Refer
 to [Azure Data Explorer](#azure-data-explorer). On Kata node pools with the
 node image `AKSAzureLinux-V3katagen2-202610.30.1` or later, the monitoring
 add-on collects no container logs or metrics from those nodes: its pods there
@@ -490,19 +490,19 @@ also replaces any namespaces that they exclude.
 
 The agent chart's session logger is also enabled by default. It copies the
 conversations of each Agent to the container log of the Agent. Before you
-onboard users, see [Security](../../security/).
+onboard users, see [Security](../security/_index.md).
 
 ## Azure Data Explorer
 
 The template creates the Azure resources of the
-[ADX-Mon collection](../observability/), which `make deploy` requires. Set
+[ADX-Mon collection](observability.md), which `make deploy` requires. Set
 `adxMode`:
 
 | `adxMode` | Effect |
 |---|---|
 | `create` | The default: a new Kusto cluster `adxClusterName` in `adxResourceGroupName`, with the three databases |
 | `existing` | The three databases in the existing Kusto cluster `adxClusterName` |
-| `none` | No Azure Data Explorer resources. `make deploy` then needs a Kusto cluster, its databases, and the ingestor identity that exist; refer to [the prerequisites](../observability/#prerequisites) |
+| `none` | No Azure Data Explorer resources. `make deploy` then needs a Kusto cluster, its databases, and the ingestor identity that exist; refer to [the prerequisites](observability.md#prerequisites) |
 
 The deployment registers the `Microsoft.Kusto` resource provider in the
 subscription of the Kusto cluster if it is not registered. This needs the
@@ -544,14 +544,14 @@ The outputs `adxContentDatabase` and `adxContentClientId` are
 `observability.content.database` and `observability.content.clientId` of the
 `make deploy` environment file: the AI Gateway's `content.adx.database` and
 `content.clientId`. See "Content in Azure Data Explorer" in the
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}).
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md).
 
 The logs database also gets the materialized view `GatewayDailyUsageV2`. It
 has the AI Gateway calls, tokens, and spend of each day per Agent, AI Gateway
 user, owner, Team, and model. It shows separately the calls that GitHub
 Copilot routes answered. It keeps `adxGatewayUsageRetentionDays` days, 400 by
 default. This is longer than the request log in its source table. Refer to
-[Query functions](../observability/#query-functions).
+[Query functions](observability.md#query-functions).
 
 The materialized view `GatewayCoverage` counts the heartbeats of the AI Gateway
 in intervals of 5 minutes, for the same number of days. It shows the times
@@ -559,7 +559,7 @@ when the request log reached the database. The function
 `GatewayCoverageGaps()` lists the intervals whose request lines can be
 missing. These include the intervals whose lines the logs database no longer
 holds, for example after `adxLogsRetentionDays`. Refer to
-[Query functions](../observability/#query-functions).
+[Query functions](observability.md#query-functions).
 
 The view counts the calls from its creation. Kusto fills a new view with the
 earlier rows of its table (backfill) only while these rows are in the hot
@@ -743,7 +743,7 @@ admin can drop it:
 
 With `adxAlerter` set to `true`, the template also creates the user-assigned
 managed identity `<clusterName>-adx-alerter` for the
-[ADX-Mon alerter](../observability/#alerts). It has a federated credential for
+[ADX-Mon alerter](observability.md#alerts). It has a federated credential for
 the service account `cetirun-adx-mon-alerter` in `observabilityNamespace`. It
 has the role `Viewer` on the logs and metrics databases only. The output
 `adxAlerterClientId` is `observability.alerter.clientId` of the `make deploy`
@@ -769,11 +769,11 @@ When the Portal moves to another identity or logs database, also set
 deployment gives this identity the role on this logs database again. Before
 such a move, record the URI of this Kusto cluster and the name of the logs
 database. The role stays there until you remove it. Refer to
-[The Portal's usage identity](../observability/#the-portals-usage-identity).
+[The Portal's usage identity](observability.md#the-portals-usage-identity).
 
 The default SKU, `Dev(No SLA)_Standard_E2a_v4`, has one engine node and no SLA.
 Use it for evaluation; for production, refer to
-[Size Azure Data Explorer](../observability/#size-azure-data-explorer). The
+[Size Azure Data Explorer](observability.md#size-azure-data-explorer). The
 template enables auto-stop on a Kusto cluster that
 it creates. Such a cluster stops after five days without ingestion or queries,
 and you must start it again. The outputs `adxClusterUri` and

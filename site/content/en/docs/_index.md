@@ -14,11 +14,11 @@ each Agent, and users create and open their Agents in the self-service Portal.
 
 | Module | Use it to |
 | --- | --- |
-| [Overview](overview/) | Learn what CetiRun does, its concepts, its architecture, and its security model |
-| [User Guide](user-guide/) | Create and use Agents on a deployment that already exists |
-| [Operations](operations/) | Install, configure, and troubleshoot a deployment |
-| [Reference](reference/) | Find resource fields, Helm values, and command options |
-| [Contributing](contributing/) | Change, test, and document CetiRun |
+| [Overview](overview/_index.md) | Learn what CetiRun does, its concepts, its architecture, and its security model |
+| [User Guide](user-guide/_index.md) | Create and use Agents on a deployment that already exists |
+| [Operations](operations/_index.md) | Install, configure, and troubleshoot a deployment |
+| [Reference](reference/_index.md) | Find resource fields, Helm values, and command options |
+| [Contributing](contributing/_index.md) | Change, test, and document CetiRun |
 
-To find the path for your role, read [Get Started](getting-started/). Before
-you give users access, read [Security](security/).
+To find the path for your role, read [Get Started](getting-started/_index.md). Before
+you give users access, read [Security](security/_index.md).

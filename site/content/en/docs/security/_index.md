@@ -15,7 +15,7 @@ access.
 > does not redact these stores. Before you onboard users, restrict who can read
 > them. [Data collection](#data-collection) lists the stores.
 
-[PRIVACY.md]({{< repo "PRIVACY.md" >}}) is the detailed source for how the
+[PRIVACY.md](/PRIVACY.md) is the detailed source for how the
 runtime collects, stores, and sends data. This page gives a summary. Make sure
 that the recipients, access controls, retention, and deletion settings are
 correct for each service that your deployment uses.
@@ -35,7 +35,7 @@ rules:
 - The operator configures each Agent to call models through the AI Gateway.
   The AI Gateway keeps the provider credentials, and the Agent Identity Broker
   keeps the credentials of connections.
-- A [Sandbox Agent](../concepts/glossary/#sandbox-agent) gets only what its
+- A [Sandbox Agent](../concepts/glossary.md#sandbox-agent) gets only what its
   Agent Policy allows.
 
 CetiRun does not protect against these risks:
@@ -61,7 +61,7 @@ CetiRun does not protect against these risks:
 | Ingress gateway to the Portal | The Portal trusts the identity headers of the ingress gateway, and the Portal chart admits only the ingress gateway | Istio sidecar injection in the Portal namespace, and `istio.internalAuthMTLS: true` |
 | Agent to models | The virtual key of the Agent | The AI Gateway |
 | Agent to external accounts | Connections MCP, with short-lived tokens from the Broker | The connections that the owner authorized |
-| Agent to the network | The NetworkPolicy of a [standard Agent](../concepts/glossary/#standard-agent), or the CiliumNetworkPolicy of a Sandbox Agent | A network plugin that enforces these policies |
+| Agent to the network | The NetworkPolicy of a [standard Agent](../concepts/glossary.md#standard-agent), or the CiliumNetworkPolicy of a Sandbox Agent | A network plugin that enforces these policies |
 
 ### Identity headers
 
@@ -111,10 +111,10 @@ The ownership filter defines its own fixed path exemptions. The Istio
 templates use `authPolicy.aliasExemptPrefixes` only to identify which hosts
 are explicit shared subdomain hosts and which are legacy subdomains of Agents.
 They do not use the `authPolicy.adminAliases` value that the
-[deployment helper]({{< repo "infra/istio/deploy.sh" >}}) supplies. If you set
+[deployment helper](/infra/istio/deploy.sh) supplies. If you set
 this value, it does not configure an ownership bypass for Portal
 administrators. The shared subdomain hosts skip the ownership check, as
-[Exemptions](../operations/istio/#exemptions) describes.
+[Exemptions](../operations/istio.md#exemptions) describes.
 
 ### Other access paths
 
@@ -122,20 +122,20 @@ In `entra-id` mode, OAuth2 Proxy also accepts a valid Microsoft Entra ID bearer
 token instead of a session cookie (`skipJwtBearerTokens: true` by default). The
 ownership check still applies to these requests.
 
-- [Tailscale](../guides/tailscale/) adds a private access path to an Agent.
+- [Tailscale](../guides/tailscale.md) adds a private access path to an Agent.
   Requests on the tailnet do not go through the Istio ingress gateway, OAuth2
   Proxy, or the ownership check. The public routes stay in place. Configure
   the tailnet ACLs so that only the devices of the Agent owner can reach the
   Agent.
 
 For the configuration of sign-in and ownership, read
-[Authentication and ownership](../operations/istio/#authentication-and-ownership).
+[Authentication and ownership](../operations/istio.md#authentication-and-ownership).
 
-Sources: [OAuth2 Proxy configuration]({{< repo "infra/istio/templates/ingress/oauth2-proxy-deployment.yaml" >}}),
-[portal authentication middleware]({{< repo "app/cetirun-portal/internal/auth/middleware.go" >}}),
-[ingress authorization policy]({{< repo "infra/istio/templates/ingress/authorization-policy.yaml" >}}),
-[security headers]({{< repo "infra/istio/templates/ingress/envoy-filter-security-headers.yaml" >}}),
-and [ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter-alias.yaml" >}}).
+Sources: [OAuth2 Proxy configuration](/infra/istio/templates/ingress/oauth2-proxy-deployment.yaml),
+[portal authentication middleware](/app/cetirun-portal/internal/auth/middleware.go),
+[ingress authorization policy](/infra/istio/templates/ingress/authorization-policy.yaml),
+[security headers](/infra/istio/templates/ingress/envoy-filter-security-headers.yaml),
+and [ownership filter](/infra/istio/templates/ingress/envoy-filter-alias.yaml).
 
 ## Authentication and authorization
 
@@ -145,7 +145,7 @@ OAuth2 Proxy signs users in with Microsoft Entra ID. The ingress gateway admits
 only the members of the groups in `allowedGroups`. The Portal does not repeat
 the group check. The sign-in callback is `https://<domain>/oauth2/callback` on
 the apex domain, for example `https://example.com/oauth2/callback`. The
-[OAuth2 VirtualService]({{< repo "infra/istio/templates/ingress/oauth2-proxy-virtualservice.yaml" >}})
+[OAuth2 VirtualService](/infra/istio/templates/ingress/oauth2-proxy-virtualservice.yaml)
 routes the apex `/oauth2` requests.
 
 The Portal derives an alias for display and Agent names. The alias is the lowercase part
@@ -155,7 +155,7 @@ letters, digits, and hyphens, up to 63 characters. A sign-in name with a
 period, for example `first.last@example.com`, does not give a valid alias. For
 such a user, the Portal rejects each API request with HTTP 403 and the code
 `invalid_identity`. Before you install, check the names of your users as
-[User names](../getting-started/platform/#user-names) describes.
+[User names](../getting-started/platform.md#user-names) describes.
 
 With verified Entra ID tokens, authorization uses the tenant and object IDs,
 not the alias or email address. Two accounts with the same alias do not share
@@ -200,17 +200,17 @@ of the Portal chart). The Portal names new Agents `<alias>-<suffix>`.
 | Portal administrator | The token matches `agentIdentity.tenantId`, and its verified user object ID is in `admins.objectIDs` or one of its verified group IDs is in `admins.groupIDs` of the Portal chart. Login access groups grant no admin rights by themselves. `make deploy` adds the CetiAdmin owner's object ID when enabled. The Portal reads the configured lists when it starts | Sees all Agents with their status and events. Changes their image, display name, and model, and deletes them. Creates, changes, and deletes Teams, Agent Policies, and Sandboxes. Cannot open the Agent UI, chat, terminal, or desktop of another user's Agent, and does not see Secrets in the Portal |
 | Admission administrator | `sandboxAdmission.adminUsers` and `sandboxAdmission.adminGroups` of the operator chart. The Portal service account is also one | Writes Sandboxes, Agent Policies, and policy-bound Teams through the Kubernetes API |
 | Platform administrator | The Azure and cluster permissions of the deployment | Installs, upgrades, and operates CetiRun. With Kubernetes RBAC, can also read the Secrets in Agent namespaces. By default, admission refuses `kubectl exec` in Agent namespaces, also for this role. Refer to [Kubernetes exec restriction](#kubernetes-exec-restriction) |
-| CetiAdmin owner | The user in `cetiadmin.owner` of the operator chart. With `make deploy`, this is the user in `ownerAlias`. The owner must also be a Portal administrator. CetiAdmin is on by default | Opens CetiAdmin under **Admin → CetiAdmin** in the Portal and can tell it to use its access. Other Portal administrators see CetiAdmin there but cannot open it. In the namespace of each standard Agent, CetiAdmin can read all Secrets, use `kubectl exec`, and delete Pods. Refer to [CetiAdmin](../operations/cetiadmin/#access) |
+| CetiAdmin owner | The user in `cetiadmin.owner` of the operator chart. With `make deploy`, this is the user in `ownerAlias`. The owner must also be a Portal administrator. CetiAdmin is on by default | Opens CetiAdmin under **Admin → CetiAdmin** in the Portal and can tell it to use its access. Other Portal administrators see CetiAdmin there but cannot open it. In the namespace of each standard Agent, CetiAdmin can read all Secrets, use `kubectl exec`, and delete Pods. Refer to [CetiAdmin](../operations/cetiadmin.md#access) |
 | Agent workload | Runs in the Agent Pod | Uses its HOME, its Secrets, its connections, and the network destinations that its policies allow |
 
 Any signed-in user can see and select any Team. CetiRun does not check Team
 membership. An Agent Policy limits the Agents of a Team. It does not limit
 which users select the Team.
 
-Sources: [portal claims]({{< repo "app/cetirun-portal/internal/auth/claims.go" >}}),
-[Portal administrator list]({{< repo "app/cetirun-portal/internal/auth/admin.go" >}}),
-[ownership checks]({{< repo "app/cetirun-portal/internal/handler/instance_management.go" >}}),
-and [Team selection]({{< repo "app/cetirun-portal/internal/handler/create_options.go" >}}).
+Sources: [portal claims](/app/cetirun-portal/internal/auth/claims.go),
+[Portal administrator list](/app/cetirun-portal/internal/auth/admin.go),
+[ownership checks](/app/cetirun-portal/internal/handler/instance_management.go),
+and [Team selection](/app/cetirun-portal/internal/handler/create_options.go).
 
 ## Workload isolation
 
@@ -218,14 +218,14 @@ and [Team selection]({{< repo "app/cetirun-portal/internal/handler/create_option
 | --- | --- | --- |
 | Runtime | The `kata-vm-isolation` RuntimeClass by default | The isolation type of the Sandbox: `kata` (the default) or `container`. The platform registration names the RuntimeClass. With `container`, the Agent shares the kernel of the node. Sandbox execution does not run `gvisor` |
 | Root filesystem and privileges | A writable root filesystem and `allowPrivilegeEscalation: true` in the Agent container | A read-only root filesystem by default (`security.readOnlyRootFilesystem`). The containers run as non-root, drop all capabilities, and cannot escalate privileges |
-| Inbound traffic | From the ingress gateway namespace to the Agent ports | The same by default. `network.ingress.mode: disabled` stops inbound traffic, and `network.ingress.requireMTLS` adds [ingress mTLS](../guides/agent-ingress-mtls/) |
-| Outbound traffic | The NetworkPolicy of the agent chart. Refer to [Network access](#network-access) | A CiliumNetworkPolicy from the network rules of the Agent Policy, which allows public internet addresses by default, and a proxy in the Pod for blocked host names. Refer to [Policy-bound Teams](../operations/policy-teams/) |
+| Inbound traffic | From the ingress gateway namespace to the Agent ports | The same by default. `network.ingress.mode: disabled` stops inbound traffic, and `network.ingress.requireMTLS` adds [ingress mTLS](../guides/agent-ingress-mtls.md) |
+| Outbound traffic | The NetworkPolicy of the agent chart. Refer to [Network access](#network-access) | A CiliumNetworkPolicy from the network rules of the Agent Policy, which allows public internet addresses by default, and a proxy in the Pod for blocked host names. Refer to [Policy-bound Teams](../operations/policy-teams.md) |
 | Write checks | Sandbox admission, when it is on | Sandbox admission. Only admission administrators can write policy-bound configuration |
 | HOME | The agent chart defaults | The HOME storage of the Sandbox |
 
-The [chart defaults]({{< repo "app/cetirun-chart/values.yaml" >}}) also
+The [chart defaults](/app/cetirun-chart/values.yaml) also
 enable the desktop and the ttyd terminal. The
-[desktop launcher]({{< repo "app/cetirun-chart/configs/desktop-entrypoint.sh" >}})
+[desktop launcher](/app/cetirun-chart/configs/desktop-entrypoint.sh)
 starts Chrome with `--no-sandbox`. Before you run untrusted workloads, check
 the complete Pod, runtime, and access boundary.
 
@@ -247,7 +247,7 @@ session.
 ### Kubernetes exec restriction
 
 `execRestriction.enabled` defaults to `true`. The
-[admission template]({{< repo "app/cetirun-chart/templates/deny-exec-policy.yaml" >}})
+[admission template](/app/cetirun-chart/templates/deny-exec-policy.yaml)
 renders an `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and
 `ValidatingAdmissionPolicyBinding`. The cluster must support these APIs (the
 chart documents Kubernetes 1.30+). The installer must have permission to create
@@ -257,7 +257,7 @@ The policy denies `CONNECT` requests to `pods/exec` across the release
 namespace. The chart template has no fixed exception. When CetiAdmin is
 enabled, the operator adds an exception for the CetiAdmin service account to
 the policy of each standard Agent. Refer to
-[Exec exception](../operations/cetiadmin/#exec-exception). For the Custom
+[Exec exception](../operations/cetiadmin.md#exec-exception). For the Custom
 terminal of a Custom Agent, the policy applies the prepared exec rule of the
 terminal.
 
@@ -296,15 +296,15 @@ The platform components have more privileges than any Agent:
 - When CetiAdmin is on, its service account can read all Secrets and use
   `kubectl exec` in the namespace of each standard Agent. It can also delete
   Pods there and change Secrets, ConfigMaps, Services, and workloads. Refer to
-  [CetiAdmin](../operations/cetiadmin/#access).
+  [CetiAdmin](../operations/cetiadmin.md#access).
 
 A person who controls the Portal or the operator can read the credentials of
 all Agents. The owner of CetiAdmin can make CetiAdmin read the credentials of
 all standard Agents.
 
-Sources: [Portal ClusterRole]({{< repo "app/cetirun-portal/chart/templates/clusterrole.yaml" >}}),
-[operator ClusterRole]({{< repo "app/cetirun-operator/chart/templates/clusterrole.yaml" >}}),
-and [CetiAdmin delegation]({{< repo "app/cetirun-operator/chart/templates/cetiadmin-delegation.yaml" >}}).
+Sources: [Portal ClusterRole](/app/cetirun-portal/chart/templates/clusterrole.yaml),
+[operator ClusterRole](/app/cetirun-operator/chart/templates/clusterrole.yaml),
+and [CetiAdmin delegation](/app/cetirun-operator/chart/templates/cetiadmin-delegation.yaml).
 
 ## Credentials
 
@@ -332,8 +332,8 @@ chart keeps the session PVC and its password Secret.
 
 Keep browser access, terminal access, model credentials, and Kubernetes Secret
 permissions consistent with Agent ownership. Some platform identities have
-wider Secret access, for example [CetiAdmin](../operations/cetiadmin/#access)
-and the [Broker](../operations/agent-identity/#3-prepare-namespaces-and-tls).
+wider Secret access, for example [CetiAdmin](../operations/cetiadmin.md#access)
+and the [Broker](../operations/agent-identity.md#3-prepare-namespaces-and-tls).
 Never include token files, cookies, private keys, complete Helm values, browser
 profiles, or unreviewed browser network captures in public diagnostics. A UI
 that masks a secret does not encrypt the value of that secret.
@@ -341,7 +341,7 @@ that masks a secret does not encrypt the value of that secret.
 ## Network access
 
 A standard Agent uses the
-[NetworkPolicy template]({{< repo "app/cetirun-chart/templates/networkpolicy.yaml" >}})
+[NetworkPolicy template](/app/cetirun-chart/templates/networkpolicy.yaml)
 of the agent chart. By default, it allows this traffic:
 
 | Direction | Allowed traffic |
@@ -357,9 +357,9 @@ only for an internal destination that you approve.
 
 The Sandbox Agents of policy-bound Teams use compiled Cilium policies instead.
 These policies also allow public internet addresses by default. Refer to
-[What changes for Agents](../operations/policy-teams/#what-changes-for-agents).
+[What changes for Agents](../operations/policy-teams.md#what-changes-for-agents).
 
-The [Istio ServiceEntries and access-log settings]({{< repo "infra/istio/values.yaml" >}})
+The [Istio ServiceEntries and access-log settings](/infra/istio/values.yaml)
 are audit configuration, not a destination allowlist. Source configuration and
 access logs do not prove that unlisted destinations are blocked.
 
@@ -376,24 +376,24 @@ By default, these stores can contain conversation content:
 | HOME | Sessions, files, configuration, and the browser profile of the desktop | The Agent lifecycle |
 | Portal Chat history | The conversations of an owner with a Custom Agent in Portal Chat, in the IndexedDB database `cetirun-portal-chat` of the owner's browser | `global.portalChat.enabled` of the platform chart. `make deploy` sets it to `true` |
 
-The [cluster template]({{< repo "infra/cluster/main.bicep" >}}) turns
+The [cluster template](/infra/cluster/main.bicep) turns
 Container Insights and managed Prometheus off. `make deploy` installs the
-[ADX-Mon collection](../operations/observability/), which collects the
+[ADX-Mon collection](../operations/observability.md), which collects the
 container stdout and stderr of the platform and the Agents into Azure Data
 Explorer. The Agent output, which can contain conversation text, goes to a
 database of its own, `CetiRunAgents`, with readers of its own.
 
 If you turn Container Insights on yourself, it also copies the environment
 variables of containers by default, and these copies include Secret values. The
-[agent settings]({{< repo "infra/cluster/container-azm-ms-agentconfig.yaml" >}})
+[agent settings](/infra/cluster/container-azm-ms-agentconfig.yaml)
 disable that copy. The cluster helper creates these settings, or examines them
 on a cluster that has its own. Some CetiRun containers, for example the Agent
 runtime container, keep credentials in their environment and do not disable
 the copy for themselves. For the list, refer to
-[PRIVACY.md]({{< repo "PRIVACY.md" >}}).
+[PRIVACY.md](/PRIVACY.md).
 
 The
-[Azure Data Explorer template]({{< repo "infra/cluster/modules/adx.bicep" >}})
+[Azure Data Explorer template](/infra/cluster/modules/adx.bicep)
 sets the retention of each database: 90 days for logs, 30 days for metrics, and
 14 days for Agent logs. Databases that already exist, exports, and other stores
 can differ.
@@ -404,7 +404,7 @@ records the client address and the request path of user requests. When the AI
 Gateway metrics are on, as in the platform chart, their port has no
 authentication. Their labels include key aliases, user IDs, and Team names.
 
-For the details of each path, read [PRIVACY.md]({{< repo "PRIVACY.md" >}}).
+For the details of each path, read [PRIVACY.md](/PRIVACY.md).
 Document the retention, redaction, and deletion procedures of each store. If
 you disable one logger, the other collection paths continue.
 
@@ -416,7 +416,7 @@ is usually `Delete`, this also deletes the disk and its data.
 `persistence.retainPolicy: Retain` keeps the volume claim only when the
 StatefulSet is deleted or scaled to zero, for example during suspension.
 Before you delete an Agent, make a backup of HOME. For the details, read
-[Storage](../operations/storage/#retention-is-not-deletion-protection).
+[Storage](../operations/storage.md#retention-is-not-deletion-protection).
 
 The deletion of an Agent does not erase the other copies of its data. Copies
 can stay in logs, the AI Gateway database, backups, kept volumes, browser
@@ -446,7 +446,7 @@ network activity.
 - Keep `admins.objectIDs` and the membership of `admins.groupIDs` of the Portal
   chart to the people who manage the Portal. Migrate the old alias allowlist
   before upgrading. Group membership changes take effect with new tokens;
-  refer to [Portal administrators](../operations/portal-administration/#portal-administrators).
+  refer to [Portal administrators](../operations/portal-administration.md#portal-administrators).
 - Give write access to the platform namespaces, the CetiRun resources, and the
   Secrets in Agent namespaces only to cluster administrators.
 - Keep Istio sidecar injection in the Portal namespace, and keep
@@ -455,7 +455,7 @@ network activity.
   `networkPolicy.allowedInternalCIDRs`.
 - Before you onboard users, decide the values of `spendLogs.storePrompts`,
   `spendLogs.retention`, and the log retention.
-- Review the permissions of [CetiAdmin](../operations/cetiadmin/), or disable
+- Review the permissions of [CetiAdmin](../operations/cetiadmin.md), or disable
   it.
 
 ## Report a vulnerability
@@ -463,12 +463,12 @@ network activity.
 Report suspected vulnerabilities privately to the Microsoft Security Response
 Center (MSRC). Follow the instructions at
 [https://aka.ms/SECURITY.md](https://aka.ms/SECURITY.md), which
-[SECURITY.md]({{< repo "SECURITY.md" >}}) also links. Do not report
+[SECURITY.md](/SECURITY.md) also links. Do not report
 vulnerabilities, exploits, or sensitive reproductions through public GitHub
 issues or pull requests. This rule applies even after you remove credentials or
 deployment identifiers.
 
 For non-security questions, use the channels in
-[SUPPORT.md]({{< repo "SUPPORT.md" >}}). For the privacy of this documentation
+[SUPPORT.md](/SUPPORT.md). For the privacy of this documentation
 site, read
-[Theme and third-party assets](../contributing/site/#theme-and-third-party-assets).
+[Theme and third-party assets](../contributing/site.md#theme-and-third-party-assets).

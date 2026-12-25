@@ -4,10 +4,10 @@ description: "Find which models an Agent can use, what decides its default model
 weight: 21
 ---
 
-Every Agent takes its models from the [AI Gateway](../ai-gateway/). The
+Every Agent takes its models from the [AI Gateway](ai-gateway.md). The
 operator decides which models the virtual key of each Agent can use. Users
 select from these models in the Portal, as
-[Choose a model](../../guides/models/) shows. This page is for platform
+[Choose a model](../guides/models.md) shows. This page is for platform
 administrators.
 
 ## Model sources
@@ -23,7 +23,7 @@ administrators.
 
 CetiAdmin uses the shared models of the AI Gateway. Its default model is
 `cetiadmin.model.default`, `auto` by default. Refer to the platform chart's
-[Configure CetiAdmin]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+[Configure CetiAdmin](/app/cetirun-platform/README.md#configure-cetiadmin).
 
 An Agent sees each model under one name. The Agent page in the Portal lists
 the models of the Agent. It also tells why the Agent cannot use a model or a
@@ -34,7 +34,7 @@ router. With `kubectl`, read `status.aiGateway` of the Agent.
 These settings decide which models the key of an Agent can use:
 
 - **The Team and its Agent Policy.** A
-  [standard Agent](../../concepts/glossary/#standard-agent) has no Team, or a
+  [standard Agent](../concepts/glossary.md#standard-agent) has no Team, or a
   Team without an Agent Policy. It can use every shared model. The Agent
   Policy of a policy-bound Team limits its Agents to
   `modelAccess.sharedModels.allowed`.
@@ -45,11 +45,11 @@ These settings decide which models the key of an Agent can use:
   Agent must request each source.
 - **The price of the model.** While `blockUnpricedModels` is on, the operator
   gives Agents only the shared models with a price. Refer to
-  [Set the price of a model](../ai-gateway/#set-the-price-of-a-model).
+  [Set the price of a model](ai-gateway.md#set-the-price-of-a-model).
 - **The mode of the model.** Agents get only conversation models: the
   `model_info.mode` is empty, `chat`, `completion`, or `responses`. Decision
   models (`model_info.mode: evaluation`) only classify requests for routers.
-- **Reserved names.** Refer to [Reserved names](../ai-gateway/#reserved-names).
+- **Reserved names.** Refer to [Reserved names](ai-gateway.md#reserved-names).
 - **The limits.** Refer to [Limits](#limits).
 
 ## Default model
@@ -89,7 +89,7 @@ A Copilot model can be the same model as a shared model that the Agent can
 use. Then the Copilot model uses the name of the shared model, and the Agent
 lists the model one time. The shared deployments and the Copilot route of the
 Agent then answer the requests for that name. Refer to
-[GitHub Copilot proxies](../ai-gateway/#github-copilot-proxies).
+[GitHub Copilot proxies](ai-gateway.md#github-copilot-proxies).
 
 The operator compares the Copilot model ID with the `model_info.base_model` of
 each deployment of the shared model. It uses `litellm_params.model` instead
@@ -142,7 +142,7 @@ tells why Copilot is not available.
 ## Routers
 
 A router is a model name that sends each request to one of several models.
-Refer to [Smart routing](../smart-routing/). An Agent gets a router only when it
+Refer to [Smart routing](smart-routing.md). An Agent gets a router only when it
 can use every model that the router sends requests to.
 
 For an Agent with an Agent Policy, the Agent Policy must list these models:
@@ -168,7 +168,7 @@ A changed router reaches the keys of the Agents in about two minutes. It does
 not change the AI Gateway projection of the Agent Policy. If an administrator
 removes or renames a Team router that an Agent Policy allows, the operator
 stops the Agents of that Agent Policy. Refer to
-[When model changes reach Agents](../ai-gateway/#when-model-changes-reach-agents).
+[When model changes reach Agents](ai-gateway.md#when-model-changes-reach-agents).
 
 ## Limits
 
@@ -232,9 +232,9 @@ configuration or chat UI. Code in a Custom image can make its own outbound
 connections, and the AI Gateway does not control them. If you must prevent these
 connections, use a network policy.
 
-Sources: [model access]({{< repo "app/cetirun-operator/internal/controller/ai_gateway.go" >}}),
-[default model]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_copilot.go" >}}),
-[Copilot model names]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_copilot_merge.go" >}}),
-[shared-model catalog]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_catalog.go" >}}),
-[AI Gateway routers]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_shared_routers.go" >}}),
-and [OpenClaw configuration]({{< repo "app/cetirun-chart/agents/openclaw/config/native.tpl" >}}).
+Sources: [model access](/app/cetirun-operator/internal/controller/ai_gateway.go),
+[default model](/app/cetirun-operator/internal/controller/ai_gateway_copilot.go),
+[Copilot model names](/app/cetirun-operator/internal/controller/ai_gateway_copilot_merge.go),
+[shared-model catalog](/app/cetirun-operator/internal/controller/ai_gateway_catalog.go),
+[AI Gateway routers](/app/cetirun-operator/internal/controller/ai_gateway_shared_routers.go),
+and [OpenClaw configuration](/app/cetirun-chart/agents/openclaw/config/native.tpl).

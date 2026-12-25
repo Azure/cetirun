@@ -15,10 +15,10 @@ The header shows on every page of the portal.
 | --- | --- | --- |
 | **CetiRun Portal** | Opens **My Agents**. | Always. |
 | **Agents** | Opens **My Agents**. | Only when **Connections**, **Usage**, or **Admin** shows. |
-| **Connections** | Lists the personal accounts that you connected, and the Agents that use them. Refer to [Agent Connections and Identity](../agent-identity/#manage-identities-and-connections). | Only when the deployment allows connected services. |
+| **Connections** | Lists the personal accounts that you connected, and the Agents that use them. Refer to [Agent Connections and Identity](agent-identity.md#manage-identities-and-connections). | Only when the deployment allows connected services. |
 | **Usage** | Shows the model use and the spend of your Agents. Refer to [Usage page](#usage-page). | Only when the Portal reads the usage report. |
 | **Admin** | Opens the administration pages. | Only for Portal administrators. |
-| **Local history** | Opens the Chat conversations that this browser keeps. Refer to [Chat with a Custom Agent](../custom-chat/#where-history-lives). | Only when the deployment allows Portal Chat. |
+| **Local history** | Opens the Chat conversations that this browser keeps. Refer to [Chat with a Custom Agent](custom-chat.md#where-history-lives). | Only when the deployment allows Portal Chat. |
 | **Theme** | Selects **System**, **Light**, or **Dark**. The three buttons show a screen, a sun, and a moon. | Always. |
 | Your alias | Shows the account that is signed in. | After the portal reads your account. |
 | **Sign out** | Signs you out of the portal. | Always. |
@@ -39,13 +39,13 @@ Agent row shows these items:
 - The Agent type: **Hermes**, **OpenClaw**, or **Custom**.
 - The phase, for example **Ready** or **Provisioning**. For the
   phases, refer to
-  [Wait until the Agent is ready](../../getting-started/first-instance/#wait-until-the-agent-is-ready).
+  [Wait until the Agent is ready](../getting-started/first-instance.md#wait-until-the-agent-is-ready).
 - A governance status, if the platform holds the Agent. Refer to
-  [Troubleshoot your Agent](../troubleshooting/#the-agent-does-not-become-ready).
+  [Troubleshoot your Agent](troubleshooting.md#the-agent-does-not-become-ready).
 
 To create an Agent, select **New Agent**. To open an Agent, select its row.
 
-**My Agents** does not list [CetiAdmin](../../operations/cetiadmin/), the
+**My Agents** does not list [CetiAdmin](../operations/cetiadmin.md), the
 operations Agent of the platform. Its owner opens it under
 **Admin → CetiAdmin**.
 
@@ -57,7 +57,7 @@ When you open an Agent, a sidebar shows on the left side of the page.
 | --- | --- |
 | **All Agents** | Opens **My Agents** again. |
 | **Overview** | The details and the controls of the Agent. Refer to [Overview tab](#overview-tab). |
-| **Chat** | The Portal Chat page. It shows only for a Custom Agent that serves the Chat API, and only when the deployment allows Portal Chat. Refer to [Chat with a Custom Agent](../custom-chat/). |
+| **Chat** | The Portal Chat page. It shows only for a Custom Agent that serves the Chat API, and only when the deployment allows Portal Chat. Refer to [Chat with a Custom Agent](custom-chat.md). |
 | **Agent UI** | The browser interface of the Agent: the Hermes Webapp or the OpenClaw Control UI. For a Custom Agent with a Web UI, this entry is **Web UI**. |
 | **Terminal** | A `zsh` shell in the container of the Agent. In a Hermes or OpenClaw Agent, the shell runs as the Linux user `vibe`, and the home directory is `/home/vibe`. The files in the home directory are kept when the Agent restarts. |
 | **Desktop** | A remote desktop with Google Chrome. The browser tools of Hermes and OpenClaw use this Chrome, so you can see what the Agent does in the browser. |
@@ -83,21 +83,21 @@ The **Overview** tab of an Agent shows these items, from top to bottom:
   next step.
 - The lifecycle buttons: **Upgrade to Latest**, **Edit Agent**,
   **Restart Agent**, **Suspend Agent** or **Resume Agent**, and
-  **Delete Agent**. Refer to [Manage your Agent](../lifecycle/).
+  **Delete Agent**. Refer to [Manage your Agent](lifecycle.md).
 - **Models**: the models that the Agent can use, the default model, the
   request limits of the Agent Policy, and the GitHub Copilot sign-in. Refer to
-  [Choose a model](../models/#select-and-switch-models). This section does not
+  [Choose a model](models.md#select-and-switch-models). This section does not
   show while the Agent is suspended.
 - **Usage**: the budget and the spend of the Agent in the current month. If
   the AI Gateway refuses the key of the Agent, this section shows the reason.
   With the usage report, it also shows the last 30 days, by model and by day.
-  Refer to [Read the spend](../../operations/budgets/#read-the-spend). This
+  Refer to [Read the spend](../operations/budgets.md#read-the-spend). This
   section also shows while the Agent is suspended.
 - **Team skills**: the skills that your Team selected for the Agent. Refer to
-  [Use skills](../skills/#team-skills).
+  [Use skills](skills.md#team-skills).
 - **Identities**: the accounts and the Azure identity that the Agent uses for
   external services. Refer to
-  [Agent Connections and Identity](../agent-identity/).
+  [Agent Connections and Identity](agent-identity.md).
 
 A column beside these items shows the facts of the Agent. In a narrow window,
 the column shows below the lifecycle buttons.
@@ -123,10 +123,10 @@ The **Status** tab shows the progress and the health of the Agent.
   ready, and the number of restarts.
 - **Agent chart unavailable** shows above **Conditions** when the platform
   cannot download the chart of the Agent. Refer to
-  [The Agent chart is unavailable](../troubleshooting/#the-agent-chart-is-unavailable).
+  [The Agent chart is unavailable](troubleshooting.md#the-agent-chart-is-unavailable).
 
 Use the **Status** tab when the Agent does not become **Ready**. Refer to
-[Troubleshoot your Agent](../troubleshooting/).
+[Troubleshoot your Agent](troubleshooting.md).
 
 ## Usage page
 
@@ -147,12 +147,12 @@ deleted Agents. It shows only when the Portal reads the usage report.
   **May be incomplete**.
 
 Portal administrators see the usage of the cluster in **Admin → Usage**. Refer
-to [Read the spend](../../operations/budgets/#read-the-spend).
+to [Read the spend](../operations/budgets.md#read-the-spend).
 
-Sources: [header]({{< repo "app/cetirun-portal/web/src/components/Header.tsx" >}}),
-[Agent list]({{< repo "app/cetirun-portal/web/src/pages/InstanceListPage.tsx" >}}),
-[Agent page]({{< repo "app/cetirun-portal/web/src/pages/WorkspacePage.tsx" >}}),
-[Overview tab]({{< repo "app/cetirun-portal/web/src/components/OverviewSection.tsx" >}}),
-[Usage section]({{< repo "app/cetirun-portal/web/src/components/UsageBlock.tsx" >}}),
-[Status tab]({{< repo "app/cetirun-portal/web/src/components/StatusTab.tsx" >}}),
-and [Usage page]({{< repo "app/cetirun-portal/web/src/components/UsageReport.tsx" >}}).
+Sources: [header](/app/cetirun-portal/web/src/components/Header.tsx),
+[Agent list](/app/cetirun-portal/web/src/pages/InstanceListPage.tsx),
+[Agent page](/app/cetirun-portal/web/src/pages/WorkspacePage.tsx),
+[Overview tab](/app/cetirun-portal/web/src/components/OverviewSection.tsx),
+[Usage section](/app/cetirun-portal/web/src/components/UsageBlock.tsx),
+[Status tab](/app/cetirun-portal/web/src/components/StatusTab.tsx),
+and [Usage page](/app/cetirun-portal/web/src/components/UsageReport.tsx).

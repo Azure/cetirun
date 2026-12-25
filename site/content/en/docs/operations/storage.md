@@ -17,17 +17,17 @@ Kubernetes selects the cluster's default class instead. That class can have a
 different name. The namespace is `cetirun-<metadata.name>`, which is not always
 the owner's alias.
 
-Sources: [controller values]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}}),
-[agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}), and
-[StatefulSet storage]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}).
+Sources: [controller values](/app/cetirun-operator/internal/controller/helpers.go),
+[agent chart values](/app/cetirun-chart/values.yaml), and
+[StatefulSet storage](/app/cetirun-chart/templates/statefulset.yaml).
 
 With `skills.shared: true`, a standard Agent mounts a separate static volume read-only.
 The defaults are `azureblob-nfs-premium`, `ReadWriteMany`, and `100Gi`.
 `Team.spec.skillStorage` enables this mount and overrides the container in [`sharedSkills`](#shared-skills-storage-for-make-deploy).
 
-Sandbox Agents that support Team skills get them from the [Skill Marketplace or a platform catalog](../skill-marketplace/#skill-sources-of-an-agent).
+Sandbox Agents that support Team skills get them from the [Skill Marketplace or a platform catalog](skill-marketplace.md#skill-sources-of-an-agent).
 They do not mount the container in `Team.spec.skillStorage`.
-Flex pools use `skillsStorage: false`. Their Agents use [NFS for HOME](../aks-flex/#configure-home-on-nfs) and have no Team skills.
+Flex pools use `skillsStorage: false`. Their Agents use [NFS for HOME](aks-flex.md#5-configure-home-on-nfs) and have no Team skills.
 
 ## Home provisioning
 
@@ -114,7 +114,7 @@ StorageClasses from a list rather than typing a cluster-specific name. The list
 contains the StorageClasses that `platform.json` approves. This file is in the
 platform source ConfigMap that `sandboxSources.platformConfigMapName` names,
 `sandbox-platform` in the examples. Refer to
-[The platform registration](../policy-teams/#the-platform-registration). The
+[The platform registration](policy-teams.md#the-platform-registration). The
 Portal verifies the referenced ConfigMap and each selected class's UID and
 provisioner before showing it. A configured default is only a form preference;
 it is not an approval.
@@ -131,7 +131,7 @@ and before execution.
 
 ## Provision shared Blob NFS
 
-[infra/storage]({{< repo "infra/storage" "tree" >}}) defines a Premium BlockBlobStorage
+[infra/storage](/infra/storage/) defines a Premium BlockBlobStorage
 account and a private container (default `aks-skills`). Its top-level Bicep
 accepts `location`, `storageAccountName`, `containerName`, `tags`,
 `allowedSubnetIds`, `privateEndpointSubnetId`, `privateDnsZoneId`, and
@@ -237,7 +237,7 @@ the `Deployment Summary` that the storage helper prints:
 
 ## NFS security properties
 
-The [storage module]({{< repo "infra/storage/modules/storage-account.bicep" >}})
+The [storage module](/infra/storage/modules/storage-account.bicep)
 sets hierarchical namespace and NFS v3 when it creates the account. It disables
 HTTPS-only enforcement for NFS traffic and does not allow anonymous blob access.
 It uses `networkAcls.defaultAction: Deny` with explicitly allowed subnets.
@@ -273,7 +273,7 @@ A Custom Agent instead receives one read-only view at `$HOME/.agents`. Runtime
 init combines the skills of the shared claim with the Memory skill in
 `$HOME/.agents/skills`, and it rebuilds the view for each new Pod. A
 non-default `skills.mountPath` adds an alias of that view. Refer to
-[Skill sources of an Agent](../skill-marketplace/#skill-sources-of-an-agent).
+[Skill sources of an Agent](skill-marketplace.md#skill-sources-of-an-agent).
 
 ### Publish shared material
 
@@ -300,7 +300,7 @@ must refer to a staging Secret that already exists in
 storage fields do not select the protocol or Secret. Use reviewed Helm values
 for those settings.
 
-The [static PV template]({{< repo "app/cetirun-chart/templates/shared-skills-pv.yaml" >}})
+The [static PV template](/app/cetirun-chart/templates/shared-skills-pv.yaml)
 creates a PV/PVC pair for each release, not a cross-namespace PVC. Each pair can
 refer to the same container. The runtime mounts it read-only. Protocol, Secret
 reference, and mount options are install-time settings for this chart. They are
@@ -308,7 +308,7 @@ not a live protocol-switch workflow. Before you retire storage that already
 exists, plan replacement PV/PVC resources or a replacement instance.
 
 Shared mounts and npm-installed skills are separate paths. The
-[skill installer]({{< repo "app/cetirun-chart/configs/init-skills.sh" >}})
+[skill installer](/app/cetirun-chart/configs/init-skills.sh)
 writes npm skills into `/home/vibe/.cetirun/skills/npm` and prunes entries that
 are no longer requested. When any requested install fails, the installer fails
 initialization.
@@ -328,9 +328,9 @@ reclaim policy or protect a PVC from namespace deletion. The AKS `default`
 StorageClass usually uses a `Delete` reclaim policy. As a result, the deletion
 of a HOME PVC can also delete its Azure Disk. Before you delete an Agent,
 examine the actual PV policy and arrange a backup, as
-[Make and restore backups](../backup-restore/) shows.
+[Make and restore backups](backup-restore.md) shows.
 
-The [Agent deletion handler]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}})
+The [Agent deletion handler](/app/cetirun-operator/internal/controller/agent_controller.go)
 uninstalls Helm and deletes the entire instance namespace, which includes the
 PVCs. The PV and its data then follow the actual reclaim policy and CSI
 behavior. Suspension keeps the home of an operator-managed Agent: while the
@@ -347,7 +347,7 @@ file listings out of public diagnostics. Test restore procedures. Neither pod
 persistence nor a `Retain` policy is a substitute for backup.
 
 When immutable fields differ, the agent chart's
-[pre-upgrade/pre-rollback hook]({{< repo "app/cetirun-chart/templates/pre-upgrade-hook.yaml" >}})
+[pre-upgrade/pre-rollback hook](/app/cetirun-chart/templates/pre-upgrade-hook.yaml)
 can orphan-delete and recreate a StatefulSet that keeps its name. A changed
 selector, for example after a change of `nameOverride`, stops the upgrade
 instead: a StatefulSet with another selector cannot take over the running Pod.
@@ -397,4 +397,4 @@ exists. After a successful chart update, you must examine the mounted storage
 class, size, and contents.
 
 Before you delete an Agent or its namespace, read
-[Delete only with a recovery plan](../agent-lifecycle/#delete-only-with-a-recovery-plan).
+[Delete only with a recovery plan](agent-lifecycle.md#delete-only-with-a-recovery-plan).

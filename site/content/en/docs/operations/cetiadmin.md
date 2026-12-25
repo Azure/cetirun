@@ -13,11 +13,11 @@ The operator chart and `make deploy` enable CetiAdmin by default
 (`cetiadmin.enabled: true`). An installation stops with an error until you
 supply the inputs of CetiAdmin or disable it.
 
-A [standard Agent](../../concepts/glossary/#standard-agent) is an Agent that
+A [standard Agent](../concepts/glossary.md#standard-agent) is an Agent that
 does not select a policy-bound Team or a Sandbox. A
-[Sandbox Agent](../../concepts/glossary/#sandbox-agent) runs in a Sandbox of
+[Sandbox Agent](../concepts/glossary.md#sandbox-agent) runs in a Sandbox of
 its policy-bound Team. Refer to
-[Policy-bound Teams](../policy-teams/).
+[Policy-bound Teams](policy-teams.md).
 
 > **Warning:** CetiAdmin can read the Secrets of every standard Agent and run
 > commands in its Pods. Its owner can tell CetiAdmin to use this access. Before
@@ -39,7 +39,7 @@ its policy-bound Team. Refer to
   Webapp address directly, the Webapp asks for a username and a password. Use
   the username `cetirun` and the **Hermes API / Webapp Key** from the
   **Overview**. Refer to
-  [Open a Hermes Agent](../../getting-started/first-instance/#open-a-hermes-agent).
+  [Open a Hermes Agent](../getting-started/first-instance.md#open-a-hermes-agent).
 - Other Portal administrators see the status, the conditions, the
   configuration, and the usage of CetiAdmin on the same page. Only the owner
   can open CetiAdmin, and restart, suspend, or resume it.
@@ -109,10 +109,10 @@ request, but no output of earlier commands.
 - `cetiadmin.model.initialMonthlyBudgetUSD` is the monthly budget of the AI
   Gateway key of CetiAdmin when the operator creates the key. A platform
   administrator can change it later in the AI Gateway console; refer to
-  [Budgets](../budgets/). When the key reaches its budget, each model request
+  [Budgets](budgets.md). When the key reaches its budget, each model request
   of CetiAdmin fails, also the requests of the monitor. The Portal shows the
   spend and the budget of the key, and **Budget reached**; refer to
-  [Read the spend](../budgets/#read-the-spend).
+  [Read the spend](budgets.md#read-the-spend).
 
 ### Runs without a change
 
@@ -224,17 +224,17 @@ standard Agent, for example its sessions and its private memory. The data that
 CetiAdmin reads can go into its model context. The AI Gateway sends this
 context to the model provider. By default, the AI Gateway also keeps the request
 in its spend logs. Refer to
-[Data collection](../../security/#data-collection).
+[Data collection](../security/_index.md#data-collection).
 
-Sources: [permissions]({{< repo "app/cetirun-operator/internal/cetiadmin/permissions.go" >}}),
-[operator values]({{< repo "app/cetirun-operator/chart/values.yaml" >}}), and
-the [cetiadmin skill]({{< repo "app/cetirun-operator/internal/cetiadmin/assets/skills/cetiadmin/SKILL.md" >}}).
+Sources: [permissions](/app/cetirun-operator/internal/cetiadmin/permissions.go),
+[operator values](/app/cetirun-operator/chart/values.yaml), and
+the [cetiadmin skill](/app/cetirun-operator/internal/cetiadmin/assets/skills/cetiadmin/SKILL.md).
 
 ### Exec exception
 
 The agent chart of each Agent renders a policy that denies `kubectl exec`
 in the Agent namespace. Refer to
-[Kubernetes exec restriction](../../security/#kubernetes-exec-restriction). The
+[Kubernetes exec restriction](../security/_index.md#kubernetes-exec-restriction). The
 chart template has no fixed exception. When CetiAdmin is enabled, the operator
 adds a match condition at runtime to the policy of each standard Agent. This
 condition exempts the CetiAdmin ServiceAccount. The operator removes the
@@ -274,7 +274,7 @@ With `make deploy`, configure CetiAdmin under
 CetiAdmin is enabled, its owner and its initial monthly budget are necessary.
 `make deploy` reads the Kubernetes API audience and addresses from the cluster,
 unless you set them.
-[CetiAdmin values](../../reference/helm/#cetiadmin-values) gives the format and
+[CetiAdmin values](../reference/helm.md#cetiadmin-values) gives the format and
 the default of each value. `make deploy` also examines these rules:
 
 - `owner.alias` is equal to `ownerAlias`.
@@ -283,16 +283,16 @@ the default of each value. `make deploy` also examines these rules:
 
 For a complete example, the monitor, Slack delivery, and the migration from an
 older administration Agent, refer to
-[Configure CetiAdmin]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+[Configure CetiAdmin](/app/cetirun-platform/README.md#configure-cetiadmin).
 
 If you install the operator chart without `make deploy`, an enabled CetiAdmin
 also needs the admission server, even when `sandboxAdmission.enabled` is
-`false`. [CetiAdmin values](../../reference/helm/#cetiadmin-values) lists the
+`false`. [CetiAdmin values](../reference/helm.md#cetiadmin-values) lists the
 inputs of the admission server. Every CA certificate in
 `sandboxAdmission.caBundle` must be within its validity period and include
 `basicConstraints CA:TRUE` and `keyUsage` with `keyCertSign`, or the
 post-install and post-upgrade CetiAdmin check hook (`cetirun-cetiadmin-check`)
-fails. Refer to [The admission certificate](../policy-teams/#the-admission-certificate).
+fails. Refer to [The admission certificate](policy-teams.md#the-admission-certificate).
 
 Owner access also needs Portal ID-token verification. For separate chart
 installations, configure the Portal's `agentIdentity.tenantId` and
@@ -347,7 +347,7 @@ server. If a later check cannot run, or the Pod restarts, the refusal stays
 until a review accepts the token. The check of a Helm installation or upgrade
 then waits for CetiAdmin, and names the refusal if it times out. The
 configuration steps of a chart installation are in the
-[platform configuration example]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+[platform configuration example](/app/cetirun-platform/README.md#configure-cetiadmin).
 
 ## Disable CetiAdmin
 
@@ -378,7 +378,7 @@ For an installation that has CetiAdmin, do these steps:
    The plan shows `"enabled": false` in its `cetiadmin` section.
 3. Run the deployment as an admission administrator. While the installation
    has CetiAdmin, only admission administrators can change its configuration, as
-   [Before you upgrade](../upgrade/#before-you-upgrade) describes.
+   [Before you upgrade](upgrade.md#before-you-upgrade) describes.
    **Connected, mutating:**
 
    ```bash
@@ -392,7 +392,7 @@ After shutdown is confirmed, the Agent and installation controllers stop
 periodic retries. Relevant resource changes can still trigger a check, and
 Helm's check and stop hooks still verify safe shutdown during upgrades and
 removal. Before you remove the operator, disable CetiAdmin. Refer to
-[Disable CetiAdmin before removing the Operator]({{< repo "app/cetirun-platform/README.md" >}}#disable-cetiadmin-before-removing-the-operator).
+[Disable CetiAdmin before removing the Operator](/app/cetirun-platform/README.md#disable-cetiadmin-before-removing-the-operator).
 
 To install the operator chart directly without CetiAdmin, set
 `cetiadmin.enabled: false`.

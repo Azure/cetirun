@@ -92,6 +92,38 @@ class RepositoryDocsTests(unittest.TestCase):
         )
         self.assertEqual(check_site.check_repository_links(self.root), [])
 
+    def test_site_sources_resolve_against_files_and_repository_root(self):
+        self.write(
+            "site/content/en/docs/guides/start.md",
+            "[Setup](setup.md?view=full#install)\n"
+            "[Overview](../overview/_index.md)\n"
+            "[Source directory](/app/)\n[Source\nfile](/app/README.md#usage)\n"
+            "Example: `[Page](example.md)`\n",
+        )
+        self.write("site/content/en/docs/guides/setup.md", "## Install\n")
+        self.write("site/content/en/docs/overview/_index.md", "## Overview\n")
+        self.write("app/README.md", "## Usage\n")
+        self.assertEqual(check_site.check_repository_links(self.root), [])
+
+    def test_rendered_routes_and_missing_source_fragments_fail(self):
+        page = "site/content/en/docs/guides/start.md"
+        self.write(
+            page,
+            "[Setup](../setup/)\n[Guides](../guides/)\n"
+            "[File](/app/README.md#missing)\n[Directory](/app)\n",
+        )
+        self.write("site/content/en/docs/guides/setup.md", "## Install\n")
+        self.write("app/README.md", "## Usage\n")
+        self.assertCountEqual(
+            check_site.check_repository_links(self.root),
+            [
+                f"{page}: missing repository target: ../setup/",
+                f"{page}: link to the Markdown source file: ../guides/",
+                f"{page}: missing repository fragment: /app/README.md#missing",
+                f"{page}: only directory links need a trailing slash: /app",
+            ],
+        )
+
     def test_fenced_examples_are_not_links_or_anchors(self):
         self.write(
             "README.md",
@@ -129,7 +161,7 @@ class RepositoryDocsTests(unittest.TestCase):
         )
 
     def test_hugo_heading_attributes(self):
-        anchors = check_site.markdown_anchors(
+        text = (
             "## Restart your Agent {#restart-while-retaining-home}\n"
             "## Restart your Agent\n"
             "## Intro {#example .wide}\n"
@@ -144,7 +176,7 @@ class RepositoryDocsTests(unittest.TestCase):
             "## #Upper}\n"
         )
         self.assertEqual(
-            anchors,
+            set(check_site.markdown_headings(text.splitlines())),
             {
                 "restart-while-retaining-home",
                 "restart-your-agent",
@@ -160,12 +192,17 @@ class RepositoryDocsTests(unittest.TestCase):
                 "upper",
             },
         )
+
+    def test_hugo_heading_id_is_not_a_github_anchor(self):
         self.write("README.md", "[Restart](guide.md#restart-while-retaining-home)\n")
         self.write(
             "guide.md",
             "# Guide\n\n## Restart your Agent {#restart-while-retaining-home}\n",
         )
-        self.assertEqual(check_site.check_repository_links(self.root), [])
+        self.assertIn(
+            "README.md: missing repository fragment: guide.md#restart-while-retaining-home",
+            check_site.check_repository_links(self.root),
+        )
 
     def test_heading_attributes_take_linear_time(self):
         for attributes in ("{{#" + "---=!#" * 20000, "{{-=" + "!-=" * 40000):

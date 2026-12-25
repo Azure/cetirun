@@ -6,8 +6,8 @@ no_list: true
 ---
 
 Install and operate CetiRun in your organization's infrastructure.
-Start with the [Operations overview](../operations/), or select a task:
+Start with the [Operations overview](../operations/_index.md), or select a task:
 
-- [Install CetiRun](../getting-started/platform/)
-- [Configuration and skills](../concepts/configuration/)
-- [Troubleshooting](../operations/troubleshooting/)
+- [Install CetiRun](../getting-started/platform.md)
+- [Configuration and skills](../concepts/configuration.md)
+- [Troubleshooting](../operations/troubleshooting.md)

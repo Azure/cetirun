@@ -4,7 +4,7 @@ description: "Operate the shared ingress gateway, OAuth2 Proxy, ownership checks
 weight: 30
 ---
 
-The [infra/istio chart]({{< repo "infra/istio" "tree" >}}) is installed one time
+The [infra/istio chart](/infra/istio/) is installed one time
 for each deployment. It supplies OAuth2 Proxy, an Istio Gateway and
 VirtualService, AuthorizationPolicy, redirect and ownership filters, security
 headers, and mesh-wide egress resources.
@@ -22,7 +22,7 @@ headers, and mesh-wide egress resources.
 ## Prepare identity, DNS, and TLS
 
 1. Enable AKS managed Istio and its external ingress gateway. The
-   [cluster template](../infrastructure/) enables both.
+   [cluster template](infrastructure.md) enables both.
 2. Register a single-tenant Entra **Web** application for Portal sign-in, with
    the OAuth2 callback `https://<domain>/oauth2/callback` (for example,
    `https://example.com/oauth2/callback`). OAuth2 Proxy authenticates as this
@@ -43,7 +43,7 @@ headers, and mesh-wide egress resources.
 5. Configure the apex to refer to the ingress address. Add wildcard DNS only
    for subdomain services that you configure. The Portal, Agent UI, and
    OAuth routes use the apex. For one exact hostname, use
-   [Public DNS and TLS](../public-ingress/) and configure `publicTLS` to
+   [Public DNS and TLS](public-ingress.md) and configure `publicTLS` to
    prepare Azure Public IP DNS or verify a user-managed record during
    deployment.
 6. Supply a certificate that covers the actual names. These names include the
@@ -51,13 +51,13 @@ headers, and mesh-wide egress resources.
    renew the certificate of the external ingress gateway with HTTP-01.
    Existing certificate workflows remain supported.
 
-The [OAuth2 Proxy deployment]({{< repo "infra/istio/templates/ingress/oauth2-proxy-deployment.yaml" >}})
+The [OAuth2 Proxy deployment](/infra/istio/templates/ingress/oauth2-proxy-deployment.yaml)
 sets the apex callback. Its
-[VirtualService]({{< repo "infra/istio/templates/ingress/oauth2-proxy-virtualservice.yaml" >}})
+[VirtualService](/infra/istio/templates/ingress/oauth2-proxy-virtualservice.yaml)
 routes apex `/oauth2` requests. An `oauth2.<domain>` exemption in the values
 does **not** create a callback route that works on that host.
 
-The [portal's Sign out action]({{< repo "app/cetirun-portal/web/src/components/Header.tsx" >}})
+The [portal's Sign out action](/app/cetirun-portal/web/src/components/Header.tsx)
 uses the apex `/oauth2/sign_out` route. It returns the user to the page from
 which they signed out.
 
@@ -66,9 +66,9 @@ PEM files, decode PFX content, read a PFX file, or download a certificate from
 Key Vault, in that order. The helper parses PFX content with an empty password.
 The helper has no input for a PFX password. You are responsible for the
 issuance and the renewal of the certificate. Refer to
-[Certificates and credentials](../certificates/).
+[Certificates and credentials](certificates.md).
 
-The [`Gateway` template]({{< repo "infra/istio/templates/ingress/gateway.yaml" >}})
+The [`Gateway` template](/infra/istio/templates/ingress/gateway.yaml)
 always declares HTTPS on port 443 with `credentialName: cetirun-tls`. By
 default, `tls.enabled` is false. This value prevents the creation of the TLS
 Secret. It does **not** prevent HTTPS. Supply `cetirun-tls` in the ingress
@@ -89,7 +89,7 @@ the variables of earlier ones.
 The `az ad` commands and the `az rest` requests to Microsoft Graph use the
 tenant of the active subscription of the Azure CLI. Before you run them, make
 sure that this tenant is the deployment tenant. Refer to
-[Prepare Agent connections](../agent-identity/#1-prepare-access-and-record-the-coordinates).
+[Prepare Agent connections](agent-identity.md#1-prepare-access-and-record-the-coordinates).
 
 ```bash
 SUBSCRIPTION_ID=your-subscription-id
@@ -223,7 +223,7 @@ namespace, `aks-istio-ingress` by default. The Secret has the keys `tls.crt`
 and `tls.key`.
 
 For a single exact public hostname on AKS managed Istio, prefer
-[Public DNS and TLS](../public-ingress/). Set `publicTLS.enabled: true` in the
+[Public DNS and TLS](public-ingress.md). Set `publicTLS.enabled: true` in the
 normal environment file. The platform deployment creates a separate port-80
 Gateway API listener for cert-manager HTTP-01 while this chart keeps the
 port-443 Gateway. It sets this chart's `tls.enabled: false` and platform
@@ -265,12 +265,12 @@ certificate.
 
 ## Deploy helper inputs
 
-[Install CetiRun](../../getting-started/platform/) with `make deploy` is the
+[Install CetiRun](../getting-started/platform.md) with `make deploy` is the
 supported installation path. Use the helper only for development, or for an
 installation without `make deploy`. Do not use it on a cluster that
 `make deploy` manages.
 
-To run [infra/istio/deploy.sh]({{< repo "infra/istio/deploy.sh" >}}), you must
+To run [infra/istio/deploy.sh](/infra/istio/deploy.sh), you must
 have Bash, Helm, kubectl, jq, OpenSSL, Python 3, and the pinned PyYAML
 dependency. Before deployment, install the Python dependency:
 
@@ -579,7 +579,7 @@ Only installations without a token verifier retain alias-based administration
 and alias/email ownership for unbound Agents. In that mode, providers must keep
 local parts unique and non-user-editable, and guest accounts must stay out of
 the allowed groups. Generic OIDC does not enable Entra token verification.
-For custom issuers, see [cloud and OIDC parameters]({{< repo "infra/istio/README.md" >}}#cloud-and-oidc-parameters).
+For custom issuers, see [cloud and OIDC parameters](/infra/istio/README.md#cloud-and-oidc-parameters).
 
 When the Portal ID token includes Entra's optional `login_hint` claim, the
 Portal passes that opaque value to the separate Agent authorization client.
@@ -596,7 +596,7 @@ Blueprint and the OIDC scopes `openid`, `profile`, and `offline_access`. Entra's
 uses. `openid` alone does not guarantee that claim. Do not replace the
 object-ID check with a username or email fallback. For the consent to these
 scopes, refer to
-[Prepare Microsoft Entra Agent Identity](../entra-agent-identity/#add-microsoft-delegated-access-when-needed).
+[Prepare Microsoft Entra Agent Identity](entra-agent-identity.md#add-microsoft-delegated-access-when-needed).
 
 For authenticated Portal routes, OAuth2 Proxy returns its validated ID token in
 the internal `Authorization` header. The ingress gateway filter first removes
@@ -678,9 +678,9 @@ explicitly disable both mTLS ownership settings and leave Portal Agent Identity
 and Agent Tools disabled. The Portal verifier uses the public-cloud
 Entra issuer; enabling this setting does not add support for another issuer.
 
-Sources: [ownership filter]({{< repo "infra/istio/templates/ingress/envoy-filter-alias.yaml" >}}),
-[portal peer authentication]({{< repo "app/cetirun-portal/chart/templates/peer-authentication.yaml" >}}),
-and [portal NetworkPolicy]({{< repo "app/cetirun-portal/chart/templates/network-policy-internal-auth.yaml" >}}).
+Sources: [ownership filter](/infra/istio/templates/ingress/envoy-filter-alias.yaml),
+[portal peer authentication](/app/cetirun-portal/chart/templates/peer-authentication.yaml),
+and [portal NetworkPolicy](/app/cetirun-portal/chart/templates/network-policy-internal-auth.yaml).
 The operator owns per-instance VirtualServices, not this shared chart.
 
 Portal `admins.objectIDs` and `admins.groupIDs` enable administrative APIs in
@@ -732,8 +732,8 @@ Use `PORTAL_AUTH_SERVICE` for a custom service name or
 Set `PORTAL_AUTH_SERVER_IDENTITY` to the exact SPIFFE identity of the Portal
 service account in that namespace. The ownership endpoint uses port 8081. The umbrella
 does not reconfigure the independent Istio release. Refer to the
-[deployment helper]({{< repo "infra/istio/deploy.sh" >}}) and
-[platform installation](../../getting-started/platform/#platform-chart).
+[deployment helper](/infra/istio/deploy.sh) and
+[platform installation](../getting-started/platform.md#7-run-the-plan-and-the-deployment).
 
 ## Exemptions
 
@@ -749,7 +749,7 @@ host `<prefix>.<domain>`. Add a prefix only for a shared service that does its
 own authorization. Review if they are necessary. These values do not install
 an LLM gateway or supply model request authorization.
 
-The [authorization policy]({{< repo "infra/istio/templates/ingress/authorization-policy.yaml" >}})
+The [authorization policy](/infra/istio/templates/ingress/authorization-policy.yaml)
 also exempts apex `/oauth2/*`, `/healthz`, and `/readyz`. The static
 portal-path exclusions of the ownership filter are separate from OAuth
 exemptions. If the filter skips an ownership call, this alone does not skip
@@ -789,7 +789,7 @@ template, this does not prove that the filter is gone. If you uninstall the
 release, this also does not prove that the filter is gone.
 
 After you upgrade, run the explicit
-[cleanup helper]({{< repo "scripts/cetirun-istio-cleanup.py" >}}) with your
+[cleanup helper](/scripts/cetirun-istio-cleanup.py) with your
 approved target coordinates. Its default action is read-only:
 
 ```bash
@@ -838,4 +838,4 @@ blacklist, the explicit cleanup above is necessary. Make an explicit plan for
 the resources that are left and for the effect on shared access. Do not remove a
 shared provider without a review.
 
-To remove the whole installation, follow [Uninstall CetiRun](../uninstall/).
+To remove the whole installation, follow [Uninstall CetiRun](uninstall.md).

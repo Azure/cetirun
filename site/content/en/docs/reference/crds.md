@@ -41,7 +41,7 @@ This page uses these terms:
   Sandbox Agent that started under the earlier version-1 native execution
   profile. Such an Agent keeps that profile and its limits.
 
-The [Glossary](../../concepts/glossary/) defines these terms and the other
+The [Glossary](../concepts/glossary.md) defines these terms and the other
 terms of CetiRun.
 
 ## Existing installations
@@ -89,9 +89,9 @@ spec:
 ```
 
 For a Sandbox Agent with a Team and a Sandbox, see
-[Create your first Agent](../../getting-started/first-instance/). For the
+[Create your first Agent](../getting-started/first-instance.md). For the
 `spec.agent` fields and the Custom image contract, see
-[Agent Harness](../agent-harness/).
+[Agent Harness](agent-harness.md).
 
 ### Agent spec
 
@@ -100,15 +100,15 @@ For a Sandbox Agent with a Team and a Sandbox, see
 | Field | Type | Default | Validation | Description |
 | --- | --- | --- | --- | --- |
 | `spec` | object |  | Rule: gatewayTokenSecretRef is required for built-in agents and forbidden for custom agents. Rule: restartRequestID cannot be removed once set. Rule: a suspended Agent cannot request a new restart. Rule: a migration request ID cannot select a different destination. Rule: a Helm maintenance request requires suspension. Rule: clearing Helm maintenance must retain suspension; resume is a separate update. | Rules that apply to the whole spec. The API server checks them on each create and update. |
-| `agent` | object |  | Required. Rule: custom agents require image. Rule: agent type is immutable. Rule: agent username is immutable. Rule: a pinned image cannot be removed. Rule: webUI is supported only for custom agents. Rule: webUI requires port. | Necessary Harness configuration. See [Agent Harness](../agent-harness/#configuration). |
+| `agent` | object |  | Required. Rule: custom agents require image. Rule: agent type is immutable. Rule: agent username is immutable. Rule: a pinned image cannot be removed. Rule: webUI is supported only for custom agents. Rule: webUI requires port. | Necessary Harness configuration. See [Agent Harness](agent-harness.md#configuration). |
 | `agent.image` | string |  | 1 to 2048 characters. | Necessary for Custom. Use the exact `<repository>@sha256:<digest>` reference from the Operator's `customRuntime.approvedImages`; a tag reference is never approved. After it is set, it cannot be cleared. Built-in defaults are pinned from the selected chart |
 | `agent.port` | integer |  | Range 1 to 65535. | HTTP port. Necessary for a Custom Web UI, and optional in other cases. For Custom, an omitted port means that the Agent is headless. |
 | `agent.registrySecretRef` | reference (name) |  | `name`: Required. Pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. 1 to 253 characters. | Optional reference to a Portal-managed source Secret. The reference has no namespace, key, or inline credentials. |
 | `agent.type` | string | `"hermes"` | One of `openclaw`, `hermes`, `custom`. | The Harness type. It cannot be changed. |
 | `agent.username` | string | `"vibe"` | Pattern `^[a-z_][a-z0-9_-]{0,31}$`. 1 to 32 characters. Rule: agent username must not be root. | Non-root image username, with HOME at `/home/<username>`. It cannot be changed. Hermes and OpenClaw need `vibe`. |
-| `agent.webUI` | boolean | `false` |  | For Custom only. When `true`, `agent.port` serves a Web UI instead of the Chat API. See [Custom Web UI](../agent-harness/#custom-web-ui). |
+| `agent.webUI` | boolean | `false` |  | For Custom only. When `true`, `agent.port` serves a Web UI instead of the Chat API. See [Custom Web UI](agent-harness.md#custom-web-ui). |
 | `agentIdentity` | object |  |  | Entra Agent Identity request of the Agent. |
-| `agentIdentity.enabled` | boolean |  |  | Requests a dedicated Microsoft Entra Agent Identity for the Agent. The Portal sets it. See [Entra Agent Identity](../../operations/entra-agent-identity/). |
+| `agentIdentity.enabled` | boolean |  |  | Requests a dedicated Microsoft Entra Agent Identity for the Agent. The Portal sets it. See [Entra Agent Identity](../operations/entra-agent-identity.md). |
 | `gatewayTokenSecretRef` | string |  | 1 to 253 characters. | Necessary for Hermes and OpenClaw, and not allowed for Custom. The name of the native authentication Secret in the Agent namespace `cetirun-<name>`. If the Secret does not exist, the operator creates it. If it exists, the operator adds the keys that are missing. It is not a model or registry credential. |
 | `helm` | object |  |  | Helm settings of the Agent. |
 | `helm.maintenance` | object |  | Rule: a Helm maintenance request ID cannot change its expected revision. | Administrator request for a Helm handoff of a suspended Agent. The controller and admission verify the handoff before a native Helm write. |
@@ -178,7 +178,7 @@ Private images use `agent.registrySecretRef.name` to refer to a Portal-managed
 source Secret. For image pulls, the operator copies the Secret to the runtime
 namespace. It first validates the Agent UID ownership, the registry host, and
 the workload permissions of the Secret. The Agent spec never stores
-credentials. See [Private registries](../agent-harness/#private-registries).
+credentials. See [Private registries](agent-harness.md#private-registries).
 
 ### Helm-value admission
 
@@ -350,7 +350,7 @@ does not use can be absent or `False`.
 | `PolicyApplied` | Every enforcement revision that the Agent Policy needs matches the evidence of its component. `EnforcementPending` means that the Sandbox, AI Gateway, or credential enforcement is not complete. |
 | `SandboxReady` | The Sandbox workload of a Sandbox Agent is ready, and its Kubernetes configuration matches. It does not supply physical failover fencing. `SandboxHeld` means that the common executor holds the workload. If `PolicyResolved` is `False`, the message of `SandboxReady` and `Ready` ends with the `PolicyResolved` message. For other reasons, such as `PolicyConflict` or `UnsupportedControl`, the message can end with a fixed explanation from the operator code. This explanation contains no values from the Agent Policy or the registration. |
 | `AIGatewayReady` | The AI Gateway virtual key of the Agent is ready. `NoModelEntitlement` means that the effective policy grants no model source. |
-| `AIGatewayBudgetAvailable` | The budget of the AI Gateway key of the Agent has room in the current period. `False` with `BudgetExceeded` means that the spend reached the budget: the AI Gateway refuses each model request of the Agent until the budget resets. The key is not blocked, so `Ready` and `AIGatewayReady` do not change. `NoBudget` means that the key has no budget. `Unknown` names another reason why the AI Gateway refuses the key, for example `KeyRecordLost` or `KeyBlocked`; then the budget does not decide the model access of the Agent. Refer to [When the budget runs out](../../operations/budgets/#when-the-budget-runs-out). |
+| `AIGatewayBudgetAvailable` | The budget of the AI Gateway key of the Agent has room in the current period. `False` with `BudgetExceeded` means that the spend reached the budget: the AI Gateway refuses each model request of the Agent until the budget resets. The key is not blocked, so `Ready` and `AIGatewayReady` do not change. `NoBudget` means that the key has no budget. `Unknown` names another reason why the AI Gateway refuses the key, for example `KeyRecordLost` or `KeyBlocked`; then the budget does not decide the model access of the Agent. Refer to [When the budget runs out](../operations/budgets.md#when-the-budget-runs-out). |
 | `AgentIdentityReady` | The Entra Agent Identity of the Agent is ready. |
 | `HelmDeployed` | The Helm release of the Agent is applied. |
 | `IngressReady` | The routes of the Agent are configured. `IngressDisabled` means that the Agent has no route. A suspension removes the routes. |
@@ -408,7 +408,7 @@ spec:
 | `memberContext` | object |  |  | Team context that the runtime puts into the instructions of each Agent. |
 | `memberContext.description` | []string |  | At most 20 items. | Context lines. |
 | `memberContext.role` | string |  |  | Role of the Team members, for example `Engineer`. |
-| `modelRouters` | []object |  | At most 10 items. Unique by `name`. | Smart-routing models of the Team, by `name`. See [Smart routing](../../guides/teams/#smart-routing). |
+| `modelRouters` | []object |  | At most 10 items. Unique by `name`. | Smart-routing models of the Team, by `name`. See [Smart routing](../guides/teams.md#smart-routing). |
 | `modelRouters[].classifier` | object | `{"type": "heuristic"}` | Rule: classifier.model is required for the llm and jev classifiers and not allowed for the heuristic classifier. | How the router selects the complexity tier of each request. |
 | `modelRouters[].classifier.model` | string |  | Pattern `^[^\s]+$`. 1 to 256 characters. | Shared model that classifies requests. It is not a router of the AI Gateway. It is a chat model for `llm`, and a decision model (`model_info.mode: evaluation`) for `jev`. Necessary for `llm` and `jev`, and not allowed for `heuristic`. |
 | `modelRouters[].classifier.type` | string | `"heuristic"` | One of `heuristic`, `llm`, `jev`. | `heuristic` scores each request without a model call. `llm` and `jev` ask a shared model. The license-limited classifier types of LiteLLM are not accepted. |
@@ -426,7 +426,7 @@ spec:
 | `skillStorage.storageAccount` | string |  | Required. | A Blob account that exists. |
 | `skillStorage.storageClassName` | string |  |  | Optional override. The chart default is `azureblob-nfs-premium`. |
 | `skillStorage.storageSize` | string |  |  | Optional shared PVC request. The chart default is `100Gi`. |
-| `skills` | []string |  | At most 100 items. Unique items. Each item: Pattern `^(npm:)?(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.+-]+)?$`. | Default skills of the Team. With the Skill Marketplace, each entry without the `npm:` prefix is the name of a marketplace skill. See [Skill Marketplace](../../operations/skill-marketplace/). |
+| `skills` | []string |  | At most 100 items. Unique items. Each item: Pattern `^(npm:)?(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.+-]+)?$`. | Default skills of the Team. With the Skill Marketplace, each entry without the `npm:` prefix is the name of a marketplace skill. See [Skill Marketplace](../operations/skill-marketplace.md). |
 
 <!-- /generated: team-spec -->
 
@@ -452,7 +452,7 @@ policy-bound Team when its Agent Policy and Sandbox references form a valid
 configuration.
 
 Hermes refreshes `TEAM.md` at each initialization. OpenClaw keeps the `USER.md`
-of an initialized workspace. See [Configure a Team](../../guides/teams/).
+of an initialized workspace. See [Configure a Team](../guides/teams.md).
 
 Skill entries in `skills` and `skillOverrides` follow this schema pattern:
 
@@ -464,7 +464,7 @@ The `npm:` prefix selects the npm installer. Without the Skill Marketplace,
 the operator passes the other identifiers only to the reserved `skills.clawHub`
 list, and it does not install them. Shared storage uses chart-level protocol
 and mount options. These options are not fields of `skillStorage`. See
-[Configuration and skills](../../concepts/configuration/).
+[Configuration and skills](../concepts/configuration.md).
 
 When the operator's `skillMarketplace.enabled` is on, every entry without the
 `npm:` prefix is the name of a Skill Marketplace skill. Such a name has
@@ -483,7 +483,7 @@ characters. These rules apply:
 - A change of the selection of the Team restarts the running Sandbox Agents of
   the Team one time, as each Team change does.
 
-See [Skill Marketplace](../../operations/skill-marketplace/).
+See [Skill Marketplace](../operations/skill-marketplace.md).
 
 ### Team status
 
@@ -650,7 +650,7 @@ Such a Sandbox does not become ready, and its `Ready` condition reports
 A `container` Sandbox uses the same Agent Policy, AI Gateway, Cilium, and
 retained HOME lifecycle as Kata. It has per-container resource limits and no
 implicit VM overhead. It supports the same separately approved
-[managed ingress mTLS](../../guides/agent-ingress-mtls/) as Kata. A capability
+[managed ingress mTLS](../guides/agent-ingress-mtls.md) as Kata. A capability
 flag alone does not authorize the endpoint.
 
 Observed-SNI blocking and Kubernetes grants need the same explicit common-adapter
@@ -758,7 +758,7 @@ spec:
 | `network.blockedPorts[].protocol` | string | `"TCP"` | One of `TCP`, `UDP`, `SCTP`. | Protocol of the port. |
 | `network.ingress` | object | `{}` | Rule: disabled ingress cannot require mTLS. | Ingress controls of the Agents. |
 | `network.ingress.mode` | string | `"authenticated"` | One of `authenticated`, `disabled`. | `authenticated` publishes the routes of the Agent through platform authentication. `disabled` allows no ingress to the Agent. |
-| `network.ingress.requireMTLS` | boolean | `false` |  | Requires managed ingress mTLS. It needs an [administrator-registered managed endpoint](../../guides/agent-ingress-mtls/). |
+| `network.ingress.requireMTLS` | boolean | `false` |  | Requires managed ingress mTLS. It needs an [administrator-registered managed endpoint](../guides/agent-ingress-mtls.md). |
 | `sandboxSelection` | object | `{}` |  | Sandbox selection rules of the Teams of the policy. |
 | `sandboxSelection.allowMultiple` | boolean | `false` |  | Lets a Team of the policy allow more than one Sandbox. |
 | `security` | object | `{}` |  | Security controls of the Agent containers. |
@@ -844,7 +844,7 @@ Suspension, grant removal, and deletion revoke these bindings. The operator does
 or delete shared ClusterRoles. Without `kubernetesAccess`, an Agent gets no
 Kubernetes API token or permissions. Kubernetes access does not enable Entra ID,
 the Broker, or Connections. See the
-[administrator setup]({{< repo "examples/native-sandbox/README.md" >}}#kubernetes-api-access).
+[administrator setup](/examples/native-sandbox/README.md#kubernetes-api-access).
 
 With the explicit platform registration and approvals, new common-executor Kata
 lifetimes support internal CIDR grants, approved Kubernetes access, and SCTP
@@ -852,14 +852,14 @@ port rules. SCTP internal grants are limited to direct endpoints. Registered
 Service and Kubernetes API destinations are excluded. Retained version-1 native
 single-start lifetimes reject internal grants, Kubernetes access, Entra
 projection, and SCTP requests. See the
-[native SCTP boundary]({{< repo "examples/native-sandbox/README.md" >}}#governed-sctp-egress).
+[native SCTP boundary](/examples/native-sandbox/README.md#governed-sctp-egress).
 An accepted API value does not qualify the actual network path.
 
 Observed-SNI filtering with `blockedFQDNs` needs separately registered,
 controlled Envoy and trusted capture-init images. It is not full hostname
 enforcement: after the explicit inspection window of one second, the connection
 continues without inspection. Ingress mTLS needs the separate
-[administrator-registered managed endpoint](../../guides/agent-ingress-mtls/).
+[administrator-registered managed endpoint](../guides/agent-ingress-mtls.md).
 
 For the aggregate `PolicyApplied`, Broker-backed Agent Identity needs current
 credential-policy readback, and common-executor workloads also need the
@@ -883,7 +883,7 @@ AI Gateway applies the reset, so it can occur up to about ten minutes late.
 When the spend of a key reaches its budget, the AI Gateway refuses the requests
 of the key with HTTP 402 until the reset. The requests to the Agent's GitHub
 Copilot models count against the same budget. See
-[When the budget runs out](../../guides/models/#when-the-budget-runs-out).
+[When the budget runs out](../guides/models.md#when-the-budget-runs-out).
 
 ### AgentPolicy rate limits
 
@@ -994,7 +994,7 @@ replicas. Execution stays held until the Operator's
 `sandboxSources.nativeExecution` is enabled and its prerequisites pass. This
 setting is off by default. Approved Custom images that call models through the
 AI Gateway use the same common executor, and the
-[Custom image and interface contract](../agent-harness/#policy-governed-custom-execution)
+[Custom image and interface contract](agent-harness.md#custom-sandbox-agents)
 applies to them. If an approval is absent or a combination is not supported,
 the Agent stays held. Custom Agents without a Sandbox keep their runtime
 provider path.
@@ -1041,9 +1041,9 @@ Admission requires a suspended Agent only for a change of
 workload stops in a controlled way.
 
 See the
-[reauthorization protocol]({{< repo "app/cetirun-operator/README.md" >}}#direct-kubernetes-writer-assignments-and-explicit-reauthorization).
+[reauthorization protocol](/app/cetirun-operator/README.md#direct-kubernetes-writer-assignments-and-explicit-reauthorization).
 For the procedure, read
-[Move an Agent to another Team](../../operations/policy-teams/#move-an-agent-to-another-team).
+[Move an Agent to another Team](../operations/policy-teams.md#move-an-agent-to-another-team).
 
 A policy-bound resource that exists enters a controlled hold for cleanup. A
 change or removal of its references does not return it to legacy execution. A
@@ -1080,17 +1080,17 @@ edit of its execution settings.
 
 The Portal writes Teams, Sandboxes, Agent Policies, and Agents through these
 same resources. For its administration pages and HTTP endpoints, see
-[Portal API](../portal-api/).
+[Portal API](portal-api.md).
 
 ## Schema and implementation
 
 API validation uses these schemas:
 
-- [Agent CRD]({{< repo "app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_agents.yaml" >}})
-- [Team CRD]({{< repo "app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_teams.yaml" >}})
-- [Sandbox CRD]({{< repo "app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_sandboxes.yaml" >}})
-- [AgentPolicy CRD]({{< repo "app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_agentpolicies.yaml" >}})
-- [Go API types]({{< repo "app/cetirun-operator/api/v1alpha1" "tree" >}})
-- [Reconciler and status writes]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}})
-- [Helm value and route builder]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}})
-- [Portal name validation]({{< repo "app/cetirun-portal/internal/handler/instance.go" >}})
+- [Agent CRD](/app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_agents.yaml)
+- [Team CRD](/app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_teams.yaml)
+- [Sandbox CRD](/app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_sandboxes.yaml)
+- [AgentPolicy CRD](/app/cetirun-operator/config/crd/bases/cetirun.microsoft.com_agentpolicies.yaml)
+- [Go API types](/app/cetirun-operator/api/v1alpha1/)
+- [Reconciler and status writes](/app/cetirun-operator/internal/controller/agent_controller.go)
+- [Helm value and route builder](/app/cetirun-operator/internal/controller/helpers.go)
+- [Portal name validation](/app/cetirun-portal/internal/handler/instance.go)

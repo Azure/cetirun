@@ -33,7 +33,7 @@ Treat this collection as a preview.
 The metrics ports of the Operator, the admission server, and the AI Gateway use
 plain HTTP without authentication. Allow only your metrics scrapers to connect
 to these ports, for example with a NetworkPolicy. The
-[Operator README]({{< repo "app/cetirun-operator/README.md" >}}#sandbox-reported-status-metrics)
+[Operator README](/app/cetirun-operator/README.md#sandbox-reported-status-metrics)
 describes the labels and the values of the Sandbox metrics.
 
 ## What the chart runs
@@ -143,7 +143,7 @@ When its value `content.enabled` is `true`, the AI Gateway writes the prompt and
 the response of each call to a separate database, by default `CetiRunContent`.
 It uses its own identity, and ADX-Mon has no access to this database. With
 `make deploy`, the `content` block of `observability` sets it. Refer to
-[Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer).
+[Content in Azure Data Explorer](/app/cetirun-ai-gateway/chart/README.md#content-in-azure-data-explorer).
 
 The routes of the chart select a Pod by its labels and namespace. The routes of
 Agent Pods come first, so an Agent's output does not reach the platform tables.
@@ -458,7 +458,7 @@ The cluster template creates these functions:
 | `CetiRunAgents` | `AgentLogsWithOwner()` | Agent output with the Agent, owner and Team that had the namespace at the time |
 | `CetiRunAgents` | `SandboxEgressRefusals()` | One connection that the egress proxy of a Sandbox Agent refused for a blocked host name, with the Agent, owner and Team at the time, the name and the destination address |
 | `CetiRunMetrics` | `CollectionHealth(window)` | One check of the collection per cluster, with `Status` `OK`, `Warning` or `Failed` |
-| `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](../infrastructure/#kubernetes-audit-events) of the cluster template |
+| `CetiRunAudit` | `AuditEvents()` | One audit event of the AKS API server: user, source address, verb, object, and answer. Only with the [audit events](infrastructure.md#kubernetes-audit-events) of the cluster template |
 
 The template also creates the tables that these functions read, so that the
 functions work before the first rows arrive. For example, the spend of each
@@ -491,7 +491,7 @@ alias. To count each Agent or user once, group by `AgentUid` or `UserId`.
 `CopilotRoute` separates the calls that the owner's GitHub Copilot
 subscription paid for. Their `Spend` is the list price that the AI Gateway
 charges to the budget. Refer to
-[What the budget counts](../budgets/#what-the-budget-counts). For example, the
+[What the budget counts](budgets.md#what-the-budget-counts). For example, the
 spend of the shared models for each user by month:
 
 ```kusto
@@ -501,7 +501,7 @@ GatewayDailyUsageV2
 ```
 
 Earlier cluster templates created the view `GatewayDailyUsage`, without these
-columns. Refer to [Azure Data Explorer](../infrastructure/#azure-data-explorer).
+columns. Refer to [Azure Data Explorer](infrastructure.md#azure-data-explorer).
 
 A time without rows of `GatewayRequests()` can be a time without calls. It can
 also be a time whose request lines did not reach the database, for example
@@ -616,7 +616,7 @@ rows must have `Status` set to `OK` and `Value` between 0 and 300 seconds.
 
 The Portal writes Agents, Teams, Agent Policies, Sandboxes, and Secrets with
 its own service account. So the
-[audit events](../infrastructure/#kubernetes-audit-events) of the AKS API
+[audit events](infrastructure.md#kubernetes-audit-events) of the AKS API
 server name the Portal, not the user. For each change made through the Portal,
 the Portal writes an audit line that names the user. `PortalChanges()` reads
 these lines and keeps each line once. For example, who changed Agent Policies
@@ -639,7 +639,7 @@ change, whose writes took effect.
 A refused change has the outcome `rejected` and its `ErrorCode`. A request that
 only confirmed the same change of another administrator has the outcome
 `observed`. For the actions and the outcomes, refer to
-[Audit lines](../../reference/portal-api/#audit-lines).
+[Audit lines](../reference/portal-api.md#audit-lines).
 
 ## Dashboard
 
@@ -772,7 +772,7 @@ project `Summary`, `Description`, and `CorrelationId`. The alerter puts
 columns as custom fields.
 
 The directory
-[`app/cetirun-operator/observability`]({{< repo "app/cetirun-operator/observability/README.md" >}})
+[`app/cetirun-operator/observability`](/app/cetirun-operator/observability/README.md)
 has example Prometheus rules for the Sandbox status metrics of the Operator,
 with `promtool` tests. Adapt the rules as their README shows, then load them
 into your own Prometheus that scrapes the Operator. The rules alert when a
@@ -786,7 +786,7 @@ Also watch these signals of the platform:
 - The `Ready` and `IngressReady` conditions of the Agents.
 - The errors and the spend of the AI Gateway.
 - The expiry of the certificates. Refer to
-  [Certificates and credentials](../certificates/).
+  [Certificates and credentials](certificates.md).
 - The use of the HOME volumes and of the AI Gateway database.
 - The use of the node file systems.
 - The node counts of the node pools, compared with their maximum counts.
@@ -794,7 +794,7 @@ Also watch these signals of the platform:
 ## Prerequisites
 
 - A Kusto cluster. By default, the
-  [cluster template](../infrastructure/#azure-data-explorer) creates one, with
+  [cluster template](infrastructure.md#azure-data-explorer) creates one, with
   the three databases, their query functions, and the ingestor's managed
   identity.
 - A user-assigned managed identity for the ingestor, with a federated
@@ -1023,7 +1023,7 @@ With the role, the Portal reads the usage from the daily usage view
 `GatewayDailyUsageV2`, and the coverage from `GatewayCoverageGaps()`. Each user
 sees the usage of the user's Agents, and Portal administrators see the usage of
 the cluster. Refer to
-[AI Gateway usage](../../reference/portal-api/#ai-gateway-usage).
+[AI Gateway usage](../reference/portal-api.md#ai-gateway-usage).
 
 To use the Portal chart without `make deploy`, set `usage.enabled`,
 `usage.clusterName`, `usage.adx.endpoint`, `usage.adx.database`, and
@@ -1143,7 +1143,7 @@ CollectionHealth() | where Check == "Platform and Gateway logs arrive"
 
 CetiRun does not use Container Insights or Azure Monitor managed Prometheus.
 The cluster template turns both off, also on a cluster that an earlier
-template created with them. [Infrastructure](../infrastructure/#identity-images-and-collection)
+template created with them. [Infrastructure](infrastructure.md#identity-images-and-collection)
 lists the workspaces and data collection rules of an earlier template, which a
 deployment does not delete. It also shows how to upgrade a platform whose
 installed release still holds the AI Gateway's PodMonitor of managed

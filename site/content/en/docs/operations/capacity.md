@@ -81,10 +81,10 @@ az vm list-usage --subscription "<subscription-id>" \
 
 Examine the total regional vCPUs and the vCPUs of the Dsv6 family. For a
 smaller cluster, set lower minimum counts or smaller VM sizes in the parameter
-file. Refer to [Infrastructure](../infrastructure/#cluster-parameter-file).
+file. Refer to [Infrastructure](infrastructure.md#cluster-parameter-file).
 Also reserve quota for surge nodes during upgrades, beyond the steady-state
 pool maxima. The template sets `maxSurge: '33%'` on every pool; refer to the
-[small test environment example](../infrastructure/#small-test-environment)
+[small test environment example](infrastructure.md#small-test-environment)
 for the calculation.
 
 ## Platform workloads
@@ -106,30 +106,30 @@ for the calculation.
 | Telemetry program and kube-state-metrics of the ADX-Mon collection | 1 each | 0.01 CPU, 64 MiB |
 
 The README of the AI Gateway chart gives measured values and a starting size.
-Refer to [Resources]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#resources).
+Refer to [Resources](/app/cetirun-ai-gateway/chart/README.md#resources).
 
 ## Defaults that drive cost
 
 | Item | Default | Where to change it |
 | --- | --- | --- |
 | AKS pricing tier | `Premium` | `skuTier` in the cluster parameter file |
-| Node pools | 20 nodes and 352 vCPUs at the minimum counts | VM sizes and counts in the cluster parameter file. Refer to [Infrastructure](../infrastructure/) |
+| Node pools | 20 nodes and 352 vCPUs at the minimum counts | VM sizes and counts in the cluster parameter file. Refer to [Infrastructure](infrastructure.md) |
 | Node OS disks | 128 GB for each node | The OS disk parameters of the cluster template |
 | HOME disks | 100 GiB for each Agent | For new OpenClaw and Hermes Agents, `persistence.size` in `platform.values.cetirun-operator.cetirun.helmValues`. For Custom Agents, `platform.values.cetirun-operator.customRuntime.storageSize` |
 | AI Gateway database | 100 GiB | `postgresql.bundled.persistence.size`. You cannot change it after the first run |
-| Azure Data Explorer | A new Kusto cluster of the `Dev(No SLA)_Standard_E2a_v4` SKU (`adxMode: create`). It keeps the logs for 90 days, the metrics for 30 days, and the Agent logs for 14 days | The `adx` parameters. Refer to [Azure Data Explorer](../infrastructure/#azure-data-explorer) |
+| Azure Data Explorer | A new Kusto cluster of the `Dev(No SLA)_Standard_E2a_v4` SKU (`adxMode: create`). It keeps the logs for 90 days, the metrics for 30 days, and the Agent logs for 14 days | The `adx` parameters. Refer to [Azure Data Explorer](infrastructure.md#azure-data-explorer) |
 | Agents of each user | 1 | `platform.values.cetirun-portal.features.maxInstancesPerUser` |
 | Monthly model budget of each new Agent key | 10000 USD | `platform.values.cetirun-operator.aiGateway.defaultBudget`. Agent Policies set their own budgets |
 
 Model use is a large variable cost. The Operator sets the default budget when
 it creates the key of an Agent. A later change of the default does not change
 the keys that exist. Refer to
-[Choose a model](../../guides/models/) and
-[Policy-bound Teams](../policy-teams/).
+[Choose a model](../guides/models.md) and
+[Policy-bound Teams](policy-teams.md).
 
 ## A small test cluster
 
 For a test cluster, start from the example parameter file in
-[Cluster parameter file](../infrastructure/#cluster-parameter-file). Its
+[Cluster parameter file](infrastructure.md#cluster-parameter-file). Its
 `agent` nodes have 8 vCPUs, so with the default Agent requests each node holds
 one Agent.

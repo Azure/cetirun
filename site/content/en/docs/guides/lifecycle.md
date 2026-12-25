@@ -17,7 +17,7 @@ these actions:
 | **Delete Agent** | Removes the Agent and its data. You cannot undo this action. |
 
 For the data that each action keeps or removes, refer to
-[Protect your data](../data/#what-each-action-keeps).
+[Protect your data](data.md#what-each-action-keeps).
 
 ## Edit your Agent
 
@@ -40,7 +40,7 @@ display name. The restart stops the active sessions. During the restart,
 **Agent UI** is unavailable for a short time.
 
 To change the default model, use the **Models** section on the **Overview**
-tab. Refer to [Choose a model](../models/#select-and-switch-models).
+tab. Refer to [Choose a model](models.md#select-and-switch-models).
 
 ## Restart while retaining HOME
 
@@ -54,7 +54,7 @@ the skills of your Team changed after the Agent started.
 The page shows "Restart requested; waiting for the replacement Pod to become
 ready." until the new Agent process is ready. The restart keeps the files in
 your home directory (HOME), and it stops the active sessions. For the other
-data, refer to [What each action keeps](../data/#what-each-action-keeps).
+data, refer to [What each action keeps](data.md#what-each-action-keeps).
 
 **Restart Agent** is available only when the Agent is **Ready** and no other
 restart waits. It is not available while the Agent is suspended.
@@ -112,7 +112,7 @@ kept. The platform updates only the configuration files that it manages.
 > **Warning:** Deletion removes the home directory, the memory, and the Agent
 > Identity of the Agent. You cannot undo the deletion. Before you delete the
 > Agent, copy the files that you need. Refer to
-> [Keep a copy of your files](../data/#keep-a-copy-of-your-files).
+> [Keep a copy of your files](data.md#keep-a-copy-of-your-files).
 
 1. Select **Delete Agent**.
 2. In the **Delete Agent** dialog, select **Delete**.
@@ -120,7 +120,7 @@ kept. The platform updates only the configuration files that it manages.
 The portal returns to **My Agents**. The Agent shows **Deleting** until the
 platform removes it. While the Agent shows **Deleting**, its name is still in
 use, and it still counts toward your
-[limit of Agents](../troubleshooting/#default-limits). After the deletion is
+[limit of Agents](troubleshooting.md#default-limits). After the deletion is
 complete, you can create a new Agent with the same name. The new Agent does not
 get the data, the memory, or the Agent Identity of the deleted Agent.
 
@@ -130,8 +130,8 @@ Some lifecycle tasks need permission to change Agent resources in the cluster.
 Examples are a pinned chart version and a move to another Kubernetes node that
 keeps the home directory. You cannot do these tasks in the portal. If you need
 one of them, ask your platform administrator. For the procedures, platform
-administrators refer to [Administer Agents](../../operations/agent-lifecycle/).
+administrators refer to [Administer Agents](../operations/agent-lifecycle.md).
 
-Sources: [Agent overview]({{< repo "app/cetirun-portal/web/src/components/OverviewSection.tsx" >}}),
-[restart control]({{< repo "app/cetirun-portal/web/src/components/RestartAgentButton.tsx" >}}),
-and [suspension control]({{< repo "app/cetirun-portal/web/src/components/SuspendAgentButton.tsx" >}}).
+Sources: [Agent overview](/app/cetirun-portal/web/src/components/OverviewSection.tsx),
+[restart control](/app/cetirun-portal/web/src/components/RestartAgentButton.tsx),
+and [suspension control](/app/cetirun-portal/web/src/components/SuspendAgentButton.tsx).

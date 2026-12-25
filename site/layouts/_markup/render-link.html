@@ -1,0 +1,22 @@
+<!--
+Copyright (c) Microsoft Corporation.
+Licensed under the MIT License.
+-->
+{{- $href := .Destination -}}
+{{- $u := urls.Parse $href -}}
+{{- if and $u.Path (not $u.IsAbs) (not $u.Host) -}}
+  {{- if strings.HasPrefix $u.Path "/" -}}
+    {{- $kind := cond (strings.HasSuffix $u.Path "/") "tree" "blob" -}}
+    {{- $path := strings.TrimSuffix "/" $u.EscapedPath -}}
+    {{- $href = printf "%s/%s/%s%s" site.Params.github_repo $kind site.Params.github_branch $path -}}
+  {{- else -}}
+    {{- with .PageInner.GetPage $u.Path -}}
+      {{- $href = .RelPermalink -}}
+    {{- else -}}
+      {{- errorf "%s: cannot resolve documentation link %q" .PageInner.File.Path $u.Path -}}
+    {{- end -}}
+  {{- end -}}
+  {{- with $u.RawQuery }}{{ $href = printf "%s?%s" $href . }}{{ end -}}
+  {{- with $u.EscapedFragment }}{{ $href = printf "%s#%s" $href . }}{{ end -}}
+{{- end -}}
+<a href="{{ $href }}"{{ with .Title }} title="{{ . }}"{{ end }}>{{ .Text }}</a>{{- /**/ -}}

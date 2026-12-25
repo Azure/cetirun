@@ -10,7 +10,7 @@ weight: 51
 | Restore service | [Diagnose connection and storage failures](#diagnose-connection-and-storage-failures) |
 | Check a new or changed pool | [Check the pool](#check-the-pool) and [Run the full check](#run-the-full-check) |
 | Plan maintenance | [Upgrade AKS and the network](#upgrade-aks-and-the-network) or [Upgrade the platform registration](#upgrade-the-platform-registration) |
-| Create a cluster | [Flex node installation on AKS](../aks-flex/) and [Installation settings](#installation-settings) |
+| Create a cluster | [Flex node installation on AKS](aks-flex.md) and [Installation settings](#installation-settings) |
 
 ## Check the cluster
 
@@ -48,7 +48,7 @@ For example, `192.0.2.128/25` reserves `192.0.2.129` for the host.
 Cilium 1.20.5 with Kubernetes IPAM includes this address in its [allocation range](https://github.com/cilium/cilium/blob/v1.20.5/pkg/ipam/service/ipallocator/allocator.go).
 Installing Unbounded-Net first does not reserve it in Cilium. A Pod that gets the same address can fail its probes.
 
-The `reserve-unbounded-address` init container in the [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) prevents this.
+The `reserve-unbounded-address` init container in the [Cilium settings](/examples/native-sandbox/aks-flex/cilium-values.yaml) prevents this.
 It waits for the address on `unbounded0` and makes it the address of the Cilium router interface. Cilium does not assign its own address to a Pod.
 If your cluster does not have this init container, [reserve the addresses](#reserve-host-addresses-on-a-running-cluster).
 
@@ -96,7 +96,7 @@ When Cilium changes its router address on a node, requests between this node and
 This occurs once per node. Later Cilium restarts keep the address.
 
 1. Schedule a maintenance window. Verify that `unbounded-net-node` is ready on each node.
-2. Add `extraInitContainers` from the [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) to `$WORK/cilium-values.yaml`.
+2. Add `extraInitContainers` from the [Cilium settings](/examples/native-sandbox/aks-flex/cilium-values.yaml) to `$WORK/cilium-values.yaml`.
    Use the image of the `cilium-agent` container.
 3. Apply the file with the installed chart version. Cilium restarts on each node. Agents keep running.
 
@@ -147,7 +147,7 @@ While a Pod has the address, Cilium keeps its previous router address on that no
 ## Monitor the sites
 
 Check `CetiRunLogs.Platform` for Unbounded-Net, Cilium and CSI logs.
-To [count Agents by Sandbox type and pool](../observability/#attribution), run the `SandboxInventoryHistory()` example in `CetiRunLogs`.
+To [count Agents by Sandbox type and pool](observability.md#attribution), run the `SandboxInventoryHistory()` example in `CetiRunLogs`.
 Run this query in `CetiRunMetrics` with your cluster name.
 
 ```kusto
@@ -165,7 +165,7 @@ ADX-Mon uses `https://$(HOSTIP):10250` because Flex host names can fail to resol
 
 A `healthy` result from `flex-cilium.py status` covers only the infrastructure checks that ran.
 Check `wireguardAndMTU.unreachableHealthEndpoints` to see whether the report includes endpoint observations.
-Verify [Agent requests](../aks-flex/#check-the-first-agent) separately.
+Verify [Agent requests](aks-flex.md#8-check-the-first-agent) separately.
 
 In the query above, `Host` identifies the reporting node. `CiliumUnreachableNodes` counts unreachable hosts.
 `CiliumUnreachableHealthEndpoints` counts unreachable Cilium health endpoints on the Pod network.
@@ -191,11 +191,11 @@ Use requests from the affected workload during the same period to determine whet
 ### Check NFS space before restarts
 
 NFS reports free space for the **whole export**. Do not add values across claims.
-Before a [platform upgrade](../upgrade/#upgrade-the-platform), check [NFS capacity and throughput](../aks-flex/#configure-home-on-nfs) for simultaneous restarts.
+Before a [platform upgrade](upgrade.md#upgrade-the-platform), check [NFS capacity and throughput](aks-flex.md#5-configure-home-on-nfs) for simultaneous restarts.
 
 During a platform upgrade, Agents keep their pinned chart and OpenClaw image.
 With an image of CetiRun 0.2.4 or earlier, the gateway writes about 4 GB of plugin captures to HOME on every start.
-[Upgrade the charts](../upgrade/#upgrade-the-agents) of these Agents to get an image without the ACPX plugin. Then the captures contain only the small CetiRun plugins for session logs and Memory, and the plugins that the Agent owner installs.
+[Upgrade the charts](upgrade.md#upgrade-the-agents) of these Agents to get an image without the ACPX plugin. Then the captures contain only the small CetiRun plugins for session logs and Memory, and the plugins that the Agent owner installs.
 
 After a restart, HOME can contain two copies of the captures for about an hour. Each further restart in this time adds a copy.
 `supervisord` sends `SIGKILL` if the gateway still runs 10 seconds after `SIGTERM`.
@@ -208,10 +208,10 @@ The gateway still writes its captures on every start.
 
 ### Enable alerts
 
-1. Configure the receiver and identity under [Alerts](../observability/#alerts).
+1. Configure the receiver and identity under [Alerts](observability.md#alerts).
    With `adxAlerter = true`, use `adxAlerterClientId` for `observability.alerter.clientId`.
 2. Verify `Viewer` on both databases. Deploy the updated environment.
-3. Set `metadata.namespace`, `targetCluster`, `gatewayNodePrefix` and `spec.destination` in the [alert rule]({{< repo "examples/native-sandbox/aks-flex/observability-alert-rule.yaml" >}}).
+3. Set `metadata.namespace`, `targetCluster`, `gatewayNodePrefix` and `spec.destination` in the [alert rule](/examples/native-sandbox/aks-flex/observability-alert-rule.yaml).
 4. Wait for the evaluator before you apply the rule.
 
 ```bash
@@ -233,7 +233,7 @@ Confirm actual membership in `GatewayPool.status`.
 | Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
 | Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
 | Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
-| HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. Check [disk capacity and concurrent starts](../aks-flex/#configure-home-on-nfs). |
+| HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. Check [disk capacity and concurrent starts](aks-flex.md#5-configure-home-on-nfs). |
 | A HOME PV stays `Released` after PVC deletion | [Verify NFS HOME reclamation](#verify-nfs-home-reclamation). |
 | Missing metrics | Check TCP 9090 to the ingestor. Check TCP 10250 to the local kubelet at `status.hostIP` for `/metrics`, `/metrics/cadvisor` and `/metrics/resource`. |
 | The Portal rejects a Team with `invalid_team_binding` | If any allowed Sandbox shows **No Team skills**, clear `spec.skills` and remove `spec.skillStorage` from the Team. For Team skills, use a separate Team with only compatible Sandboxes, such as AKS Kata Sandboxes. |
@@ -246,7 +246,7 @@ Confirm actual membership in `GatewayPool.status`.
 removes its contents. With a `sync` export, cross-site round trips can make a HOME with many files
 much slower to reclaim than a small test volume.
 
-1. Check the PV's `spec.persistentVolumeReclaimPolicy` for `Delete` and the [StorageClass]({{< repo "examples/native-sandbox/aks-flex/nfs-storageclasses.yaml" >}}) for `onDelete: "delete"`.
+1. Check the PV's `spec.persistentVolumeReclaimPolicy` for `Delete` and the [StorageClass](/examples/native-sandbox/aks-flex/nfs-storageclasses.yaml) for `onDelete: "delete"`.
    The v4.11.0 driver omits `delete` from the volume handle, so verify that each NFS controller's `--default-ondelete-policy` resolves to `delete`.
 2. Identify the export and subdirectory from `spec.csi.volumeHandle`. Check that PV's events and the controller logs for `DeleteVolume` retries or errors.
 3. Verify that the PV is gone and the NFS server removed the directory without archiving it.
@@ -269,8 +269,8 @@ az deployment group create "${rg[@]}" -n restore-flex-adx \
 ```
 
 Use the returned URI and `INGESTOR_ID` in step 6. The failed parent deployment has no usable outputs.
-If the helper stopped before it connected, [connect to the cluster](../infrastructure/#connect-to-the-cluster).
-Check the [Container Insights settings](../infrastructure/#helper-side-effects) in `kube-system`.
+If the helper stopped before it connected, [connect to the cluster](infrastructure.md#connect-to-the-cluster).
+Check the [Container Insights settings](infrastructure.md#helper-side-effects) in `kube-system`.
 When AKS reports `Succeeded`, resume at `kubelogin convert-kubeconfig` in step 2. Skip the failed deployment's output query.
 
 ### Restore a missing taint
@@ -312,7 +312,7 @@ Check DNS and a Service connection from that worker.
 ### Run the full check
 
 Use an isolated test environment. The test creates temporary workloads, claims and policies.
-Check a ready [Copilot proxy](../ai-gateway/#github-copilot-proxies) on AKS and ADX-Mon collectors on Flex.
+Check a ready [Copilot proxy](ai-gateway.md#github-copilot-proxies) on AKS and ADX-Mon collectors on Flex.
 Without a proxy, the placement test reports `not-run`.
 
 Record actual observations in both files. In `testedTarget` include `clusterUID`, `runtimeClassName` and `runtimeClassUID`.
@@ -365,15 +365,15 @@ The local draft keeps `registration.Available: false` and `platform.adapter.qual
 ## Upgrade the platform registration
 
 > **Warning:** An invalid registration can stop Sandbox Agents.
-> Save the active ConfigMap and [make backups](../backup-restore/) first.
+> Save the active ConfigMap and [make backups](backup-restore.md) first.
 
-1. Keep `platform.json` v1 and the existing Sandboxes during [the platform upgrade](../upgrade/).
+1. Keep `platform.json` v1 and the existing Sandboxes during [the platform upgrade](upgrade.md).
 2. Wait for all Operator, admission and Portal replicas to accept v2.
 3. Test the existing Teams and Agents with v1.
 4. Preserve `registrations`, `platforms`, `runtimeClasses` and `storageClasses` when you add `pools` to v2.
 5. Check live UIDs and update changed revisions. With configuration coordination, suspend affected Agents first.
-6. Update the [platform ConfigMap](../policy-teams/#the-platform-registration) before you use `Sandbox.spec.pool`.
-7. Check existing Agents and [test the new Team](../aks-flex/#check-the-first-agent).
+6. Update the [platform ConfigMap](policy-teams.md#the-platform-registration) before you use `Sandbox.spec.pool`.
+7. Check existing Agents and [test the new Team](aks-flex.md#8-check-the-first-agent).
 
 For an older v2 file, check Team bindings before you remove `allowedTeams`.
 Remove it before installing readers that reject unknown fields.
@@ -384,7 +384,7 @@ A Helm rollback leaves the registration in place.
 
 ### Register the features
 
-Use the subscription and region from the [installation](../aks-flex/).
+Use the subscription and region from the [installation](aks-flex.md).
 Check `AKSFlexNodePreview`, `PutMachinePreview` and `ManagedGatewayAPIPreview`.
 For each missing feature, set `FEATURE` to its name. Only the registration commands change the subscription.
 
@@ -398,7 +398,7 @@ After all three show `Registered`, run `az provider register --subscription "$AZ
 ### Network paths
 
 Allow return traffic on each path. Restrict each rule to the listed peers.
-The [network requirements]({{< repo "examples/native-sandbox/aks-flex/README.md" >}})
+The [network requirements](/examples/native-sandbox/aks-flex/README.md)
 give the full port list.
 
 | Path | Protocol and ports |
@@ -421,7 +421,7 @@ give the full port list.
 4. Peer both pools over WireGuard. Keep `healthCheckSettings.enabled: true` on both pools and their peering.
 5. Put the NFS server `/32` in both `GatewayPool.spec.routedCidrs` on `flex-gw-site-a` and `Site.spec.localCidrs` on `flex-site-a`.
 6. In `$WORK/cilium-values.yaml`, set `ipv4NativeRoutingCIDR` to the entire Pod range.
-   Use these [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) for a path MTU of 1500.
+   Use these [Cilium settings](/examples/native-sandbox/aks-flex/cilium-values.yaml) for a path MTU of 1500.
 
 Keep `ipam.mode: kubernetes` and `routingMode: native`.
 Set `enableIPv4Masquerade`, `kubeProxyReplacement`, `socketLB.enabled` and `encryption.enabled` to `false`.
@@ -473,12 +473,12 @@ Use `subDir: "${pv.metadata.name}"` and `nfsvers=4.1,hard,timeo=600,retrans=2`.
 Test volume creation and deletion through each standby member. Replies can take a different path.
 In v4.11.0, `DeleteVolume` does not inherit the `StorageClass` mount options used by `CreateVolume`.
 `flex-cilium.py` rejects unverified overrides for the deletion mount.
-The [routing notes]({{< repo "examples/native-sandbox/aks-flex/README.md" >}}#customer-prerequisites-and-firewall-matrix)
+The [routing notes](/examples/native-sandbox/aks-flex/README.md#customer-prerequisites-and-firewall-matrix)
 link to `Azure/unbounded#1308`.
 
 ### Collect the measurements
 
-Use the [measurement examples]({{< repo "scripts/tests/test_flex_cilium.py" >}})
+Use the [measurement examples](/scripts/tests/test_flex_cilium.py)
 for the JSON structure. Replace the synthetic records with observations
 from your site. Save them as `$WORK/measurements.json`.
 

@@ -14,6 +14,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from functools import cache
 from html.parser import HTMLParser
 from itertools import accumulate
 from pathlib import Path
@@ -359,7 +360,7 @@ FRONTMATTER = re.compile(r"---\n(.*?)\n---\n", re.DOTALL)
 HEADING = re.compile(r"#{1,6}\s+(.+?)\s*#*\s*$")
 # One Hugo heading attribute, such as #custom-id, .class, or key=value.
 HEADING_ATTRIBUTE = re.compile(r"[#.][\w-]+|[\w-]+=[^\s}]+")
-MARKDOWN_LINK = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)")
+MARKDOWN_LINK = re.compile(r"(?<!!)\[([^\]\n]*(?:\n[^\]\n]*)?)\]\(([^)\n]+)\)")
 
 
 def frontmatter_lines(text: str) -> dict[str, tuple[int, str]]:
@@ -425,20 +426,21 @@ def split_attributes(line: str) -> tuple[str, str]:
     return body[:start].rstrip(), anchor
 
 
-def heading_lines(prose: list[str]) -> list[tuple[int, str, str]]:
-    """Return the line, the text, and the custom anchor or "" of each heading."""
+def heading_lines(prose: list[str]) -> list[tuple[int, str]]:
+    """Return the line and raw text of each heading."""
     return [
-        (number, *split_attributes(match[1]))
+        (number, match[1])
         for number, line in enumerate(prose, 1)
         if (match := HEADING.match(line))
     ]
 
 
-def markdown_headings(prose: list[str]) -> dict[str, str]:
-    """Map each heading anchor to its text, with the suffixes that Hugo adds."""
+def markdown_headings(prose: list[str], *, github: bool = False) -> dict[str, str]:
+    """GitHub includes Hugo heading attributes in the visible heading text."""
     headings: dict[str, str] = {}
     seen: Counter[str] = Counter()
-    for _, text, anchor in heading_lines(prose):
+    for _, raw in heading_lines(prose):
+        text, anchor = (raw, "") if github else split_attributes(raw)
         if anchor:
             seen[anchor] += 1
         else:
@@ -452,7 +454,7 @@ def markdown_headings(prose: list[str]) -> dict[str, str]:
 def markdown_anchors(text: str) -> set[str]:
     prose = prose_lines(text)
     anchors = set(re.findall(r'<a\s+(?:id|name)=["\']([^"\']+)', "\n".join(prose)))
-    return anchors | set(markdown_headings(prose))
+    return anchors | set(markdown_headings(prose, github=True))
 
 
 def check_doc_inventory(site: Path) -> list[str]:
@@ -472,13 +474,22 @@ def check_doc_inventory(site: Path) -> list[str]:
     return errors
 
 
-def check_repository_links(repo: Path) -> list[str]:
-    """Check Markdown entry points as repository paths, not rendered URLs."""
+def check_repository_links(repo: Path, policy_root: Path | None = None) -> list[str]:
+    """Resolve source links as GitHub does, including paths from the repo root."""
     repo = repo.resolve()
+    content = repo / "site/content/en/docs"
     sources = set(repo.glob("*.md")) | set((repo / "docs").rglob("*.md"))
+    sources.update(content.rglob("*.md"))
+    sources.update(repo.glob("app/*/README.md"))
+    sources.update(repo.glob("examples/*/README.md"))
     sources.update(
         repo / name for name in (*POINTERS, "app/README.md", "site/README.md")
     )
+
+    @cache
+    def anchors(path: Path) -> set[str]:
+        return markdown_anchors(path.read_text(encoding="utf-8"))
+
     errors = []
     for source in sorted(sources):
         if not source.is_file():
@@ -487,27 +498,41 @@ def check_repository_links(repo: Path) -> list[str]:
         if not source.resolve().is_relative_to(repo):
             errors.append(f"{relative}: source link checker will not follow a symlink")
             continue
+        site_page = source.is_relative_to(content)
         prose = markdown_prose(source.read_text(encoding="utf-8"))
-        for match in MARKDOWN_LINK.finditer(prose):
+        for match in MARKDOWN_LINK.finditer(CODE_SPAN.sub("CODE", prose)):
             target = match[2].split(maxsplit=1)[0].strip("<>")
             parsed = urlsplit(target)
             if parsed.scheme or parsed.netloc:
                 continue
-            destination = (
-                (source.parent / unquote(parsed.path)).resolve()
-                if parsed.path
-                else source
-            )
-            if not destination.is_relative_to(repo):
+            path = unquote(parsed.path)
+            rooted = path.startswith("/")
+            base = repo if rooted else source.parent
+            destination = (base / path.lstrip("/")).resolve() if path else source
+            boundary = repo
+            if (
+                rooted and policy_root and path[1:] in POLICY_FILES
+                and not destination.exists()
+            ):
+                boundary = policy_root.resolve()
+                destination = (boundary / path[1:]).resolve()
+            if not destination.is_relative_to(boundary):
                 errors.append(f"{relative}: repository link escapes checkout: {target}")
             elif not destination.exists():
                 errors.append(f"{relative}: missing repository target: {target}")
+            elif site_page and path and not rooted and (
+                not path.endswith(".md") or not destination.is_relative_to(content)
+            ):
+                errors.append(f"{relative}: link to the Markdown source file: {target}")
+            elif site_page and rooted and destination.is_dir() != path.endswith("/"):
+                errors.append(
+                    f"{relative}: only directory links need a trailing slash: {target}"
+                )
             elif (
                 parsed.fragment
                 and destination.is_file()
                 and destination.suffix == ".md"
-                and unquote(parsed.fragment)
-                not in markdown_anchors(destination.read_text(encoding="utf-8"))
+                and unquote(parsed.fragment) not in anchors(destination)
             ):
                 errors.append(f"{relative}: missing repository fragment: {target}")
     return errors
@@ -672,7 +697,7 @@ STYLE_RULES = (
         r"|workers?)\s+(?:(?:also|only|then|first|still|again|does\s+not"
         r"|do\s+not|cannot)\s+)?examines?\b",
     ),
-    StyleRule("repo-url", "error", "use the repo shortcode for repository paths"),
+    StyleRule("repo-url", "error", "link to a path from the repository root"),
     StyleRule("heading-case", "pending", "use sentence case"),
     StyleRule(
         "description",
@@ -930,7 +955,9 @@ def heading_findings(
     fields: dict[str, tuple[int, str]], prose: list[str]
 ) -> list[StyleFinding]:
     headings = [fields[key] for key in ("title", "linkTitle") if key in fields]
-    headings += [(number, text) for number, text, _ in heading_lines(prose)]
+    headings += [
+        (number, split_attributes(text)[0]) for number, text in heading_lines(prose)
+    ]
     return [
         found("heading-case", number, f"{heading} ({', '.join(words)})")
         for number, heading in headings
@@ -1048,15 +1075,21 @@ def naming_links(prose: list[str]) -> Iterator[tuple[int, str, str]]:
                 yield number, match[1], match[2].split(maxsplit=1)[0].strip("<>")
 
 
-def link_title_findings(pages: dict[str, Page]) -> list[tuple[str, StyleFinding]]:
+def link_title_findings(
+    pages: dict[str, Page], paths: dict[str, Path]
+) -> list[tuple[str, StyleFinding]]:
     """Compare the text of a link that names its target with the target title."""
+    by_path = {path.resolve(): pages[route] for route, path in paths.items()}
     findings = []
     for route, page in pages.items():
         for number, label, target in naming_links(page.prose):
-            if target.startswith("{{"):
+            parts = urlsplit(target)
+            if parts.scheme or parts.netloc or parts.path.startswith("/"):
                 continue
-            parts = urlsplit(urljoin(route + "/", target))
-            destination = None if parts.scheme else pages.get(parts.path.rstrip("/"))
+            destination = page
+            if parts.path:
+                path = paths[route].parent / unquote(parts.path)
+                destination = by_path.get(path.resolve())
             if not destination:
                 continue
             names = {link_name(destination.field(k)) for k in ("title", "linkTitle")}
@@ -1112,7 +1145,7 @@ def cross_page_style_findings(site: Path) -> dict[str, list[StyleFinding]]:
     findings: dict[str, list[StyleFinding]] = {}
     for route, finding in [
         *duplicate_title_findings(pages),
-        *link_title_findings(pages),
+        *link_title_findings(pages, paths),
     ]:
         findings.setdefault(paths[route].relative_to(site).as_posix(), []).append(
             finding
@@ -1293,19 +1326,6 @@ def check_content(site: Path, policy_root: Path | None = None) -> list[str]:
             f"{path.relative_to(site)}: {error}"
             for error in check_editorial_style(text, metadata)
         )
-        for target in re.findall(r'{{<\s*repo\s+"([^"]+)"(?:\s+"tree")?\s*>}}', text):
-            resolved = (repo / target).resolve()
-            if target in POLICY_FILES and not resolved.exists() and policy_root:
-                resolved = (policy_root / target).resolve()
-                if (
-                    resolved.is_relative_to(policy_root.resolve())
-                    and resolved.is_file()
-                ):
-                    continue
-            if not resolved.is_relative_to(repo.resolve()) or not resolved.exists():
-                errors.append(
-                    f"{path.relative_to(site)}: missing repository source {target}"
-                )
         if re.search(r"\bTODO\b|(?:Azure|feiskyer)/[^/\s]+/issues/\d+", text):
             errors.append(
                 f"{path.relative_to(site)}: stale TODO or cross-repository issue"
@@ -1350,7 +1370,7 @@ def check_content(site: Path, policy_root: Path | None = None) -> list[str]:
         if finding.rule.level == "error"
     )
     errors.extend(check_doc_inventory(site))
-    errors.extend(check_repository_links(repo))
+    errors.extend(check_repository_links(repo, policy_root))
     errors.extend(check_repository_contracts(repo))
     errors.extend(check_navigation_config(site))
     errors.extend(check_roadmap_scope(site))
