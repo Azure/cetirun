@@ -87,6 +87,23 @@ stderr_logfile_maxbytes=0
 
 EOF
 
+if [ -f /etc/cetirun/model-config-sync.py ]; then
+  cat >> /tmp/supervisord.conf << 'SYNC_EOF'
+
+[program:model-config-sync]
+command=%(ENV_HERMES_PYTHON)s /etc/cetirun/model-config-sync.py --agent-type hermes --source /etc/cetirun/hermes-config.yaml --target "%(ENV_HERMES_HOME)s/config.yaml"
+priority=45
+autorestart=true
+stopasgroup=true
+killasgroup=true
+environment=HERMES_HOME="%(ENV_HERMES_HOME)s"
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+SYNC_EOF
+fi
+
 if [ "${TTYD_ENABLED}" = "true" ]; then
   if ! echo "${TTYD_PORT}" | grep -qE '^[0-9]+$' || [ "${TTYD_PORT}" -lt 1024 ] || [ "${TTYD_PORT}" -gt 65535 ]; then
     echo "ERROR: TTYD_PORT must be a number between 1024 and 65535, got '${TTYD_PORT}'" >&2

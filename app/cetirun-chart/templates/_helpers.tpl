@@ -748,3 +748,49 @@ Dispatcher: secret data
 {{- define "cetirun.agent.secretData" -}}
 {{- include (printf "cetirun.agent.%s.secretData" (include "cetirun.agent.type" .)) . -}}
 {{- end }}
+
+{{/*
+Checksum of the Agent ConfigMap with live-reloaded AI Gateway model catalog and
+default-model fields normalized out, so GitHub Copilot sign-in, shared-model
+catalog updates, and default-model switches update the mounted ConfigMap in
+place without rolling the Agent Pod. All startup, auth, plugin, skill, MCP,
+endpoint, and user-supplied configuration fields remain in the checksum.
+*/}}
+{{- define "cetirun.platform.configChecksum" -}}
+{{- $cm := include (print .Template.BasePath "/configmap.yaml") . | fromYaml -}}
+{{- $data := deepCopy ($cm.data | default dict) -}}
+{{- if hasKey $data "openclaw.json" -}}
+  {{- $oc := get $data "openclaw.json" | fromJson -}}
+  {{- $defaults := dig "agents" "defaults" (dict) $oc -}}
+  {{- if kindIs "map" $defaults -}}
+    {{- range $field := list "model" "models" "modelPolicy" "utilityModel" -}}
+      {{- $_ := unset $defaults $field -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $cetirunProvider := dig "models" "providers" "cetirun" (dict) $oc -}}
+  {{- if kindIs "map" $cetirunProvider -}}
+    {{- $_ := unset $cetirunProvider "models" -}}
+  {{- end -}}
+  {{- $_ := set $data "openclaw.json" ($oc | toJson) -}}
+{{- end -}}
+{{- if hasKey $data "hermes-config.yaml" -}}
+  {{- $hc := get $data "hermes-config.yaml" | fromYaml -}}
+  {{- $modelCfg := index $hc "model" -}}
+  {{- if kindIs "map" $modelCfg -}}
+    {{- $_ := unset $modelCfg "default" -}}
+  {{- end -}}
+  {{- $gwProvider := dig "providers" "cetirun-gateway" (dict) $hc -}}
+  {{- if kindIs "map" $gwProvider -}}
+    {{- $_ := unset $gwProvider "default_model" -}}
+    {{- $_ := unset $gwProvider "models" -}}
+  {{- end -}}
+  {{- $_ := unset $hc "model_overrides" -}}
+  {{- $userOverrides := dig "config" "model_overrides" nil (.Values.hermes | default dict) -}}
+  {{- if ne $userOverrides nil -}}
+    {{- $_ := set $hc "model_overrides" $userOverrides -}}
+  {{- end -}}
+  {{- $_ := set $data "hermes-config.yaml" ($hc | toJson) -}}
+{{- end -}}
+{{- $_ := set $cm "data" $data -}}
+{{- $cm | toJson | sha256sum -}}
+{{- end }}

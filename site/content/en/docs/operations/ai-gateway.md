@@ -279,10 +279,11 @@ the affected Agents:
   setting
 
 The affected Agents are the standard Agents that use shared models, and the
-Sandbox Agents whose Agent Policy allows the model. This update restarts these
-Agents. The operator also registers their Copilot models again under the names
-that now apply. When an Agent restarts, it shows as provisioning for a short
-time. Its UI is not available until it is ready again.
+Sandbox Agents whose Agent Policy allows the model. OpenClaw and Hermes pick up
+the updated model list without a restart. A Custom Agent restarts when its
+model limits change. The operator also registers their Copilot models again
+under the names that now apply. When an Agent restarts, it shows as
+provisioning for a short time. Its UI is not available until it is ready again.
 
 > **Warning:** Before you remove a shared model, remove its name from
 > `modelAccess.sharedModels.allowed` in each Agent Policy. If an Agent Policy
