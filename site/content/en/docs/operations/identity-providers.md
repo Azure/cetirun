@@ -5,11 +5,11 @@ weight: 35
 ---
 
 Use this page to prepare the external providers that owner-scoped Agent
-connections use. Follow [Prepare Agent connections](../agent-identity/)
+connections use. Follow [Prepare Agent connections](agent-identity.md)
 through its encryption and namespace preparation. Then use this page at the
 provider registration step, before you deploy the Agent Identity Broker. For
 Entra applications and Azure or Microsoft delegated identities,
-use [Prepare Microsoft Entra Agent Identity](../entra-agent-identity/).
+use [Prepare Microsoft Entra Agent Identity](entra-agent-identity.md).
 
 The provider clients below are for Agent connections. They are separate from
 the Portal login application and its `https://portal.example.com/oauth2/callback`
@@ -34,7 +34,7 @@ installation is the platform-wide maximum. Then every Agent binding selects
 repositories and the allowed permission level. GitHub actions run as the App
 bot.
 
-Follow the complete [shared GitHub App registration guide](../../guides/github-app/#register-the-platform-app)
+Follow the complete [shared GitHub App registration guide](../guides/github-app.md#register-the-platform-app)
 to register the App, create its client secret and RSA key, install it, and
 configure `providers.github.app`. That guide is the source for the necessary
 callback and setup URLs, App permissions, key rotation, and the platform trust

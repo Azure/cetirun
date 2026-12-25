@@ -2,6 +2,8 @@
 title: "Prepare Agent connections"
 description: "Prepare the encryption key, certificates, provider registrations, and platform values that Agent connections use."
 weight: 25
+legacyAnchors:
+  enable-agent-connections-for-sandbox-agents: enable-connections-for-sandbox-agents
 ---
 
 Agent connections let an Agent call Azure, GitHub, Gmail, and Google Calendar
@@ -16,15 +18,15 @@ connections:
   each request to the provider with a credential from the Broker.
 
 This guide is for platform administrators. After installation, users follow
-[Agent Connections and Identity](../../guides/agent-identity/). For the
+[Agent Connections and Identity](../guides/agent-identity.md). For the
 cluster, ingress, runtime, storage, images, and model prerequisites, start
-with [Install CetiRun](../../getting-started/platform/). The cluster Bicep and
+with [Install CetiRun](../getting-started/platform.md). The cluster Bicep and
 the platform chart do not create the external identities, provider
 registrations, encryption key, or certificates that this guide describes.
 
 ## What `make deploy` requires
 
-[`make deploy`](../../getting-started/platform/#platform-chart) installs the
+[`make deploy`](../getting-started/platform.md#7-run-the-plan-and-the-deployment) installs the
 Broker with Microsoft delegated access through the Entra Auth SDK. It also
 enables the Agent Identity lifecycle of the Operator. If the environment file
 disables one of these features, `make deploy` stops. As a result, the Entra
@@ -36,15 +38,15 @@ connections stay optional.
 | Environment file field | Value | Where to get it |
 | --- | --- | --- |
 | `identity.tenantId` | Entra tenant ID | Your tenant |
-| `identity.portalClientId` | Client ID of the Portal login application | [Istio authentication](../istio/#register-the-portal-login-application) |
+| `identity.portalClientId` | Client ID of the Portal login application | [Istio authentication](istio.md#register-the-portal-login-application) |
 | `identity.encryptionClientId` | Client ID of the Broker encryption identity | [Step 2](#2-create-the-encryption-foundation) |
 | `identity.keyVaultKeyUrl` | Key Vault key URL | [Step 2](#2-create-the-encryption-foundation) |
-| `identity.blueprintClientId` | Client ID of the Agent Identity Blueprint | [Prepare Microsoft Entra Agent Identity](../entra-agent-identity/#create-and-govern-the-blueprint) |
-| `identity.authorizationClientId` | Client ID of the Authorization application | [Prepare Microsoft Entra Agent Identity](../entra-agent-identity/#add-microsoft-delegated-access-when-needed) |
-| `platform.values.cetirun-operator.azure.clientId` | Client ID for the Operator ServiceAccount | [Prepare Microsoft Entra Agent Identity](../entra-agent-identity/#federate-the-aks-workloads-to-the-blueprint) |
+| `identity.blueprintClientId` | Client ID of the Agent Identity Blueprint | [Prepare Microsoft Entra Agent Identity](entra-agent-identity.md#create-and-govern-the-blueprint) |
+| `identity.authorizationClientId` | Client ID of the Authorization application | [Prepare Microsoft Entra Agent Identity](entra-agent-identity.md#add-microsoft-delegated-access-when-needed) |
+| `platform.values.cetirun-operator.azure.clientId` | Client ID for the Operator ServiceAccount | [Prepare Microsoft Entra Agent Identity](entra-agent-identity.md#federate-the-aks-workloads-to-the-blueprint) |
 
 For the Entra resources behind these IDs, refer to
-[Prepare Microsoft Entra Agent Identity](../entra-agent-identity/#entra-resources-that-make-deploy-requires).
+[Prepare Microsoft Entra Agent Identity](entra-agent-identity.md#entra-resources-that-make-deploy-requires).
 
 `make deploy` does not call Azure or Microsoft Graph. It does not find a wrong
 ID, a missing federated credential, a missing consent or role assignment, or a
@@ -84,11 +86,11 @@ These terms have one meaning on this page:
 
 | Capability | Preparation beyond the common foundation |
 | --- | --- |
-| GitHub, selected repositories | [Shared GitHub App registration](../../guides/github-app/#register-the-platform-app), user authorization and installation |
-| GitHub, personal account | [GitHub OAuth App](../identity-providers/#github-personal-oauth) |
-| Gmail and Google Calendar | [Google Web OAuth client](../identity-providers/#google-personal-oauth) |
-| Azure, independent Agent | [Entra Blueprint and lifecycle setup](../entra-agent-identity/), then Azure RBAC for each Agent principal |
-| Azure or Microsoft Graph, personal account | Entra lifecycle plus [delegated authorization setup](../entra-agent-identity/), consent and downstream permissions |
+| GitHub, selected repositories | [Shared GitHub App registration](../guides/github-app.md#register-the-platform-app), user authorization and installation |
+| GitHub, personal account | [GitHub OAuth App](identity-providers.md#github-personal-oauth) |
+| Gmail and Google Calendar | [Google Web OAuth client](identity-providers.md#google-personal-oauth) |
+| Azure, independent Agent | [Entra Blueprint and lifecycle setup](entra-agent-identity.md), then Azure RBAC for each Agent principal |
+| Azure or Microsoft Graph, personal account | Entra lifecycle plus [delegated authorization setup](entra-agent-identity.md), consent and downstream permissions |
 
 The baseline below enables GitHub/Google connections and explicitly disables
 both Broker Entra modes. Add the Entra overlays only after you complete their
@@ -151,20 +153,20 @@ Before you enable the Portal feature, complete these prerequisites:
 - AKS OIDC issuer and Workload Identity webhook. Keep the exact issuer URL,
   with its trailing slash. Refer to [AKS Workload Identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-deploy-cluster).
 - Managed Istio, namespace injection, DNS, an HTTPS Portal that works, and the
-  [Portal login app and group admission](../istio/#prepare-identity-dns-and-tls).
+  [Portal login app and group admission](istio.md#prepare-identity-dns-and-tls).
   OAuth2 Proxy must forward its verified ID token to the Portal. The Portal
   examines the token signature, tenant, audience and immutable owner identity.
   Email headers alone are not sufficient.
 - A supported Hermes or OpenClaw workload and an operational platform, or a
-  Custom Sandbox Agent image that implements the [Custom client contract]({{< repo "app/cetirun-connections-mcp/README.md" >}}#governed-custom-workloads).
+  Custom Sandbox Agent image that implements the [Custom client contract](/app/cetirun-connections-mcp/README.md#governed-custom-workloads).
   For Custom, `custom` must also be in each agent type allowlist below. The
   native common-executor configuration is also necessary for Custom. A change
   to a type list alone grants nothing. For Sandbox Agents, also do
-  [Enable Agent connections for Sandbox Agents](#enable-connections-for-sandbox-agents).
+  [Enable Agent connections for Sandbox Agents](#enable-agent-connections-for-sandbox-agents).
 - Network access from the Broker to Kubernetes, Entra sign-in, its Key Vault,
   and configured providers. Network access from MCP to Kubernetes, the Broker
   and the fixed provider API origins. DNS, mesh control-plane access and image
-  pulls must also work. Examine [Istio egress](../istio/#egress-and-logging)
+  pulls must also work. Examine [Istio egress](istio.md#egress-and-logging)
   and the Broker/MCP NetworkPolicies. A ServiceEntry alone does not grant
   network access.
 
@@ -446,9 +448,9 @@ Agent namespace.
 
 ## 4. Register the selected providers
 
-Complete [Register GitHub and Google providers](../identity-providers/) for GitHub App, GitHub
+Complete [Register GitHub and Google providers](identity-providers.md) for GitHub App, GitHub
 OAuth and Google. For Azure/Microsoft access, also complete
-[Prepare Microsoft Entra Agent Identity](../entra-agent-identity/). Store provider Secrets
+[Prepare Microsoft Entra Agent Identity](entra-agent-identity.md). Store provider Secrets
 in `cetirun-credentials`. Keep only their names in Helm values.
 
 There are different browser return paths:
@@ -613,7 +615,7 @@ values, with your pinned images. Do not create a second platform release. Do
 not rely on `--reuse-values` to infer absent trust settings.
 
 Direct Helm does not configure the shared Istio external authorization
-provider. First, complete the [Istio installation](../istio/#direct-helm-installation).
+provider. First, complete the [Istio installation](istio.md#direct-helm-installation).
 For this layout, point its Portal ownership target at `cetirun-system`.
 
 ## 7. Verify the environment
@@ -652,21 +654,21 @@ Live authorization is necessary for these checks. They are not part of
 offline development tests. Local revocation does not recall provider requests
 that were already sent, or tokens that were issued previously.
 
-## Enable Agent connections for Sandbox Agents {#enable-connections-for-sandbox-agents}
+## Enable Agent connections for Sandbox Agents
 
 The Agents of a policy-bound Team run in a Sandbox. The operator gives such an
 Agent its Connections configuration only after the steps below. The agent type
 of the Agent must also be in the agent type allowlists of the operator, the
 Broker, and the Portal. A Sandbox Agent with a
-[single-start lifetime](../../concepts/glossary/#single-start-lifetime) does
+[single-start lifetime](../concepts/glossary.md#single-start-lifetime) does
 not get this configuration. Without this configuration, the Agent cannot use
 Connections. The Portal can still show **Identities** for the Agent.
 
 Do these steps after you
-[enable Sandbox execution](../policy-teams/#enable-sandbox-execution), and
+[enable Sandbox execution](policy-teams.md#enable-sandbox-execution), and
 before you create Sandbox Agents. A later change to the platform registration
 can affect the Sandbox Agents that exist. Refer to the operator README's
-[coordinated configuration updates]({{< repo "app/cetirun-operator/README.md" >}}#coordinated-configuration-updates).
+[coordinated configuration updates](/app/cetirun-operator/README.md#coordinated-configuration-updates).
 
 1. Add these values to the `platform.values` of the environment file. Keep the
    values that are already there:
@@ -708,12 +710,12 @@ can affect the Sandbox Agents that exist. Refer to the operator README's
    ```
 
 5. Update the `sandbox-platform` ConfigMap with the changed `platform.json`.
-   Refer to [The platform registration](../policy-teams/#the-platform-registration).
+   Refer to [The platform registration](policy-teams.md#the-platform-registration).
 
 To verify, create a Sandbox Agent of a supported agent type. In **Identities**,
 add an identity. Then examine `connections_status` in the Agent. For the
 complete contract, refer to the Connections MCP README's
-[governed native workloads]({{< repo "app/cetirun-connections-mcp/README.md" >}}#governed-native-workloads).
+[governed native workloads](/app/cetirun-connections-mcp/README.md#governed-native-workloads).
 
 ## Troubleshooting
 
@@ -726,9 +728,9 @@ complete contract, refer to the Connections MCP README's
 | MCP cannot reach Broker | HTTPS service port 443, DNS server SAN, CA direction, client `clientAuth` and exact SPIFFE URI, Broker `toolService` identity |
 | MCP rejects an Agent | Audience alignment, live Pod/ServiceAccount/Agent binding, supported agent type and current Agent state. Do not use a manually copied token as a substitute |
 | Agent has no MCP connection | Operator URL/CA source, agent type allowlists, workload configuration and Agent namespace Broker permissions |
-| Sandbox Agent has no Connections | `connectionsMCP.nativeEnabled`, the MCP `nativeSandbox` values, the MCP peer in `topology.peers`, and `sandboxAdmission.podsEnabled`. Refer to [Enable Agent connections for Sandbox Agents](#enable-connections-for-sandbox-agents) |
+| Sandbox Agent has no Connections | `connectionsMCP.nativeEnabled`, the MCP `nativeSandbox` values, the MCP peer in `topology.peers`, and `sandboxAdmission.podsEnabled`. Refer to [Enable Agent connections for Sandbox Agents](#enable-agent-connections-for-sandbox-agents) |
 | Agent Identity is `Ready`, but a Sandbox Agent cannot use it | The `CredentialPolicyReady` condition of the Agent. `PolicyApplied` alone does not prove this access: the operator must also read back the current credential policy from the Broker, for the owner and the identity. For Sandbox Agents, the Broker also verifies the current Pod and the protected Sandbox sources |
-| Entra identity or delegated exchange fails | Follow [Troubleshoot Agent Identity](../entra-agent-identity/#troubleshoot-agent-identity). Key Vault encryption authority does not grant Blueprint lifecycle authority |
+| Entra identity or delegated exchange fails | Follow [Troubleshoot Agent Identity](entra-agent-identity.md#troubleshoot-agent-identity). Key Vault encryption authority does not grant Blueprint lifecycle authority |
 | Provider returns 401/403 | Current installation, owner/Admin authority, scopes, consent, resource RBAC, organization policy and token expiry |
 
 Use correlation IDs and sanitized status/errors. Do not collect Secret bodies,
@@ -807,8 +809,8 @@ use a list of all Agents instead:
 Local tests use synthetic providers. Each deployment must still qualify its
 identity, OAuth configuration, and native runtime on its own cluster. For the
 component settings, refer to the
-[Broker README]({{< repo "app/cetirun-agent-broker/README.md" >}}) and the
-[Connections MCP README]({{< repo "app/cetirun-connections-mcp/README.md" >}}).
+[Broker README](/app/cetirun-agent-broker/README.md) and the
+[Connections MCP README](/app/cetirun-connections-mcp/README.md).
 
 ## Rotation, shutdown and recovery
 
@@ -816,7 +818,7 @@ component settings, refer to the
   Broker to reload environment variables. The GitHub App signing key is
   file-backed. Allow time for the Secret projection delay. Before you revoke
   the old key, make sure that the replacement works. Refer to the
-  [provider guide](../identity-providers/).
+  [provider guide](identity-providers.md).
 - Mount TLS Secrets as whole volumes. The Broker and the MCP then reload
   them, as [Broker and MCP operation](#broker-and-mcp-operation) describes.
 - Make a backup of encrypted records together with a recovery plan for their
@@ -826,7 +828,7 @@ component settings, refer to the
   also does not prevent the use of credentials by an administrator who has
   decryption authority.
 - To retire Entra, follow
-  [Verify, operate, and remove](../entra-agent-identity/#verify-operate-and-remove).
+  [Verify, operate, and remove](entra-agent-identity.md#verify-operate-and-remove).
   Until the cleanup is complete, also keep the Operator's Broker
   namespace/ServiceAccount settings.
 - Remove Agent grants before you remove unused Connections. When applicable,
@@ -841,7 +843,7 @@ To replace a CA, do these steps in this order:
 2. Propagate the combined MCP CA bundle to existing Agent workloads before
    replacing the server leaf. Updating the source Secret alone does not
    enqueue every Agent. Follow
-   [Propagate a new MCP CA to existing Agents](../certificates/#propagate-a-new-mcp-ca-to-existing-agents).
+   [Propagate a new MCP CA to existing Agents](certificates.md#propagate-a-new-mcp-ca-to-existing-agents).
 3. Rotate the leaf certificates and verify that new connections work.
 4. Remove the old CA and repeat the client trust propagation and verification.
 
@@ -906,8 +908,8 @@ If a whole-cluster or namespace restore includes those records, use this order:
    separately, because this reset does not recall previously sent provider
    requests or issued tokens.
 
-Configuration sources: [Broker values]({{< repo "app/cetirun-agent-broker/chart/values.yaml" >}}),
-[MCP values]({{< repo "app/cetirun-connections-mcp/chart/values.yaml" >}}),
-[Operator values]({{< repo "app/cetirun-operator/chart/values.yaml" >}}),
-[Portal values]({{< repo "app/cetirun-portal/chart/values.yaml" >}}),
-and [platform values]({{< repo "app/cetirun-platform/values.yaml" >}}).
+Configuration sources: [Broker values](/app/cetirun-agent-broker/chart/values.yaml),
+[MCP values](/app/cetirun-connections-mcp/chart/values.yaml),
+[Operator values](/app/cetirun-operator/chart/values.yaml),
+[Portal values](/app/cetirun-portal/chart/values.yaml),
+and [platform values](/app/cetirun-platform/values.yaml).

@@ -39,7 +39,7 @@ send it to your platform administrator.
 ## The Agent does not become ready
 
 First, read the phase. For the meaning of each phase, refer to
-[Wait until the Agent is ready](../../getting-started/first-instance/#wait-until-the-agent-is-ready).
+[Wait until the Agent is ready](../getting-started/first-instance.md#wait-until-the-agent-is-ready).
 
 If the platform holds the Agent, a message box shows above the tabs. The list
 in **My Agents** shows the same status under the Agent. The message box gives
@@ -109,7 +109,7 @@ an incompatible image or a policy denial.
 | Automatic Hermes sign-in rejects the key or times out. | Wait for the Agent to be **Ready**, refresh its page, and select **Agent UI** again. If the error stays, send the error text to your platform administrator. |
 | The Hermes Webapp rejects the username or the password. | Enter the username `cetirun`, not `vibe`. For the password, copy **Hermes API / Webapp Key (user: cetirun)** from the **Overview** tab. |
 | The OpenClaw Control UI asks for the gateway token. | Copy **Gateway Token** from the **Overview** tab. If you changed the token in **Edit Agent**, use the new token. |
-| The OpenClaw Control UI asks to pair the browser again. | Each new browser, and each browser with cleared site data, must be paired. Approve the request in **Terminal**. Refer to [Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent). |
+| The OpenClaw Control UI asks to pair the browser again. | Each new browser, and each browser with cleared site data, must be paired. Approve the request in **Terminal**. Refer to [Open an OpenClaw Agent](../getting-started/first-instance.md#open-an-openclaw-agent). |
 
 ## A model is missing
 
@@ -118,7 +118,7 @@ missing. The section does not show while the Agent is suspended.
 
 | What you see | What to do |
 | --- | --- |
-| "Sign in to GitHub Copilot to add your Copilot models." | Sign in to GitHub Copilot. Refer to [Sign in to GitHub Copilot](../../getting-started/first-instance/#sign-in-to-github-copilot). |
+| "Sign in to GitHub Copilot to add your Copilot models." | Sign in to GitHub Copilot. Refer to [Sign in to GitHub Copilot](../getting-started/first-instance.md#sign-in-to-github-copilot). |
 | "No shared models are available yet." | Ask your platform administrator to share a model. |
 | "The agent's AI Gateway key is not ready (...). The operator retries automatically." | Wait. If the message stays, send the reason in the parentheses to your platform administrator. |
 | "Not offered because the Gateway has no price for them: ..." | The platform cannot limit the cost of these Copilot models, so it does not offer them. Ask your platform administrator. |
@@ -149,9 +149,9 @@ The **Usage** section on the **Overview** tab shows **Budget reached** and the
 spend against the budget, up to about ten minutes late. Ask your platform
 administrator to raise the budget, or wait until it resets on the first day of
 the month (UTC). For the details, refer to
-[When the budget runs out](../models/#when-the-budget-runs-out). To change a
+[When the budget runs out](models.md#when-the-budget-runs-out). To change a
 budget, platform administrators refer to
-[Budgets and spend](../../operations/budgets/).
+[Budgets and spend](../operations/budgets.md).
 
 **Usage** also shows other causes for which the AI Gateway refuses the calls:
 
@@ -163,7 +163,7 @@ budget, platform administrators refer to
   Agent. A budget reset does not restore it.
 
 In these cases, ask your administrator. Refer to
-[Spend and budget](../models/#spend-and-budget).
+[Spend and budget](models.md#spend-and-budget).
 
 If the Agent Policy of your Team sets request limits, the **Models** section
 shows them. A request over a limit fails with HTTP 429. The Agent can send the
@@ -175,14 +175,14 @@ request again later.
 | --- | --- |
 | The Agent page has no **Identities** section. | Your deployment does not allow connected services. Ask your platform administrator. |
 | "Allow popups for this Portal to sign in." | Allow pop-up windows for the portal in your browser. Then try again. |
-| The Agent asks you to connect an account. | On the **Overview** tab, select **Identities** → **Add identity**. Refer to [Agent Connections and Identity](../agent-identity/). |
+| The Agent asks you to connect an account. | On the **Overview** tab, select **Identities** → **Add identity**. Refer to [Agent Connections and Identity](agent-identity.md). |
 | The connection shows **Sign-in required**. | Select **Sign in again**. |
 
 ## Default limits
 
 These limits are the defaults of the platform charts. Your deployment can use
 other values. Platform administrators find the settings in
-[Helm configuration](../../reference/helm/).
+[Helm configuration](../reference/helm.md).
 
 | Limit | Default | Where you see it |
 | --- | --- | --- |
@@ -193,9 +193,9 @@ other values. Platform administrators find the settings in
 | Monthly model budget | 10,000 US dollars for each Agent. An Agent of a policy-bound Team uses the budget of its Agent Policy. | The **Usage** section shows the budget and the spend. Refer to [The Agent reports a billing or credits error](#the-agent-reports-a-billing-or-credits-error). |
 | Model request limits | The Agent Policy of your Team sets them. | The **Models** section shows them. |
 | Network access | Private network addresses and the cloud metadata service are blocked. | The Agent cannot connect to internal services. |
-| Duration of a Hermes tool | 420 seconds for one foreground tool | Hermes stops a tool that runs longer. For longer tools, refer to [Bounded long-running tools]({{< repo "app/cetirun-chart/agents/hermes/README.md" >}}#bounded-long-running-tools). |
+| Duration of a Hermes tool | 420 seconds for one foreground tool | Hermes stops a tool that runs longer. For longer tools, refer to [Bounded long-running tools](/app/cetirun-chart/agents/hermes/README.md#bounded-long-running-tools). |
 | Size of a connected-service request | 256 KiB for a request and for a response | The Agent tells you that the request failed. |
-| Portal Chat | Refer to [Limits and failures](../custom-chat/#limits-and-failures). | The Chat page tells you. |
+| Portal Chat | Refer to [Limits and failures](custom-chat.md#limits-and-failures). | The Chat page tells you. |
 
 ## Ask your administrator for help
 
@@ -209,9 +209,9 @@ Send these items to your administrator:
 
 Do not send keys, tokens, passwords, or the text of private conversations.
 
-Sources: [governance status]({{< repo "app/cetirun-portal/web/src/components/GovernanceNotice.tsx" >}}),
-[model section]({{< repo "app/cetirun-portal/web/src/components/AIGatewayBlock.tsx" >}}),
-[creation form]({{< repo "app/cetirun-portal/web/src/components/CreateForm.tsx" >}}),
-[chart warning]({{< repo "app/cetirun-portal/web/src/components/ChartUnavailableNotice.tsx" >}}),
-[sign-in error page]({{< repo "infra/istio/files/oauth2-error.html" >}}),
-and [agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}).
+Sources: [governance status](/app/cetirun-portal/web/src/components/GovernanceNotice.tsx),
+[model section](/app/cetirun-portal/web/src/components/AIGatewayBlock.tsx),
+[creation form](/app/cetirun-portal/web/src/components/CreateForm.tsx),
+[chart warning](/app/cetirun-portal/web/src/components/ChartUnavailableNotice.tsx),
+[sign-in error page](/infra/istio/files/oauth2-error.html),
+and [agent chart values](/app/cetirun-chart/values.yaml).

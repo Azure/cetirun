@@ -53,7 +53,7 @@ per-Agent overrides of them:
   and names that are not protected, for example not `PATH`, `HOME`, or names
   with the prefix `CETIRUN_`
 
-[Helm values of Sandbox Agents](../../operations/policy-teams/#helm-values-of-sandbox-agents)
+[Helm values of Sandbox Agents](../operations/policy-teams.md#helm-values-of-sandbox-agents)
 shows how this order applies to the Agents of a policy-bound Team.
 
 ### Rules for all Agents
@@ -66,7 +66,7 @@ credential changes can roll the workload.
 
 Select the agent type with `spec.agent.type`. The default is Hermes. Helm
 values cannot select a different type. For the other fields and the supported
-settings, refer to [Agent Harness](../../reference/agent-harness/).
+settings, refer to [Agent Harness](../reference/agent-harness.md).
 
 Agent image and primary-port overrides belong in `spec.agent`, not
 `spec.helm.values`. The operator also refuses overrides of the values that it
@@ -82,16 +82,16 @@ The CRD declares each top-level `spec.helm.values` entry as an
 object. Use map-shaped overrides such as `secrets`, `persistence`, or `skills`.
 API admission rejects top-level scalars and arrays from a standalone values
 file, but the controller can merge them internally. Refer to the
-[CRD reference](../../reference/crds/).
+[CRD reference](../reference/crds.md).
 
 `spec.model` selects an allowed AI Gateway model. Refer to
-[Choose a model](../../guides/models/). The operator selects the default
+[Choose a model](../guides/models.md). The operator selects the default
 model of an Agent in this order:
 
 1. `spec.model`, or the Team router that `spec.model` names.
 2. The operator value `aiGateway.defaultModel`.
 3. The first model that the Agent can use, in the order that
-   [Model access](../../operations/models/#default-model) describes.
+   [Model access](../operations/models.md#default-model) describes.
 
 The operator value `cetirun.defaultModel` does not decide the default model,
 because the AI Gateway projection replaces `secrets.model`.
@@ -116,7 +116,7 @@ credentials.
 
 A Team has no members. CetiRun does not check who selects a Team, and a Team
 does not give access to the Agents of other users. For the bindings, read
-[Configure a team](../../guides/teams/) and the [Glossary](../glossary/).
+[Configure a team](../guides/teams.md) and the [Glossary](glossary.md).
 
 ## Runtime files and updates
 
@@ -154,9 +154,9 @@ A team update can roll member pods, but it does not overwrite an OpenClaw
 `USER.md` that already exists. To make sure that the agent received a context
 change, examine the runtime file.
 
-Sources: [common initialization]({{< repo "app/cetirun-chart/configs/init-home-common.sh" >}}),
-[OpenClaw initializer]({{< repo "app/cetirun-chart/agents/openclaw/bootstrap/init-home.sh" >}})
-and [Hermes initializer]({{< repo "app/cetirun-chart/agents/hermes/bootstrap/hermes-init-home.sh" >}}).
+Sources: [common initialization](/app/cetirun-chart/configs/init-home-common.sh),
+[OpenClaw initializer](/app/cetirun-chart/agents/openclaw/bootstrap/init-home.sh)
+and [Hermes initializer](/app/cetirun-chart/agents/hermes/bootstrap/hermes-init-home.sh).
 
 ## Skills
 
@@ -174,9 +174,9 @@ an Agent reads each kind of skill and when a change reaches the Agent.
 
 The configuration of each agent type decides how the agent finds these
 directories and which one wins. Refer to
-[Memory initialization](../../reference/agent-harness/#common-initialization-and-discovery).
+[Memory initialization](../reference/agent-harness.md#common-initialization-and-discovery).
 For the source of the Team skills of each kind of Agent, read
-[Skill sources of an Agent](../../operations/skill-marketplace/#skill-sources-of-an-agent).
+[Skill sources of an Agent](../operations/skill-marketplace.md#skill-sources-of-an-agent).
 
 If the Skill Marketplace is off and a policy-bound Team names skills, the
 Sandbox Agents of the Team do not start. Enable the Skill Marketplace, or
@@ -189,7 +189,7 @@ Team list is limited to 100 entries, and each override list to 20 entries.
 Other identifiers populate `skills.clawHub`, but these entries are not
 installed.
 
-When the [Skill Marketplace](../../operations/skill-marketplace/) is enabled,
+When the [Skill Marketplace](../operations/skill-marketplace.md) is enabled,
 each identifier without the `npm:` prefix is the name of a marketplace skill.
 The operator does not add these names to `skills.clawHub`. An Agent cannot
 add or remove them with its override lists. The operator refuses such an
@@ -204,7 +204,7 @@ read-only at `$HOME/.aks/skills`, and a Custom Agent in
 
 Only standard Agents install npm packages. A Sandbox Agent with an `npm:`
 entry does not start, as the
-[Skill Marketplace limits](../../operations/skill-marketplace/#limits)
+[Skill Marketplace limits](../operations/skill-marketplace.md#limits)
 describe.
 
 Npm packages are installed under `/home/vibe/.cetirun/skills/npm/`. The
@@ -234,12 +234,12 @@ For shared storage, `skills.protocol`, `skills.secretName`, and
 `skills.mountOptions` become static PV settings. A Helm upgrade cannot change
 them in place. Before you retire the original storage, provision the replacement
 storage and make sure that it works. Refer to
-[storage operations](../../operations/storage/).
+[storage operations](../operations/storage.md).
 
-Source: [Helm value builder]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}})
-and [chart values]({{< repo "app/cetirun-chart/values.yaml" >}}).
-Installation details: [npm initializer]({{< repo "app/cetirun-chart/configs/init-skills.sh" >}}),
-[OpenClaw templates]({{< repo "app/cetirun-chart/templates/agents/openclaw/_runtime.tpl" >}}),
-[Hermes templates]({{< repo "app/cetirun-chart/templates/agents/hermes/_runtime.tpl" >}}),
-[shared PV]({{< repo "app/cetirun-chart/templates/shared-skills-pv.yaml" >}}),
-and [Skill Marketplace claims]({{< repo "app/cetirun-operator/internal/skillmarketplace/claims.go" >}}).
+Source: [Helm value builder](/app/cetirun-operator/internal/controller/helpers.go)
+and [chart values](/app/cetirun-chart/values.yaml).
+Installation details: [npm initializer](/app/cetirun-chart/configs/init-skills.sh),
+[OpenClaw templates](/app/cetirun-chart/templates/agents/openclaw/_runtime.tpl),
+[Hermes templates](/app/cetirun-chart/templates/agents/hermes/_runtime.tpl),
+[shared PV](/app/cetirun-chart/templates/shared-skills-pv.yaml),
+and [Skill Marketplace claims](/app/cetirun-operator/internal/skillmarketplace/claims.go).

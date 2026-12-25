@@ -41,7 +41,7 @@ interruption. A model response that reaches its output-token limit keeps
 `finish_reason: length`. It is not a successfully completed answer.
 
 For the platform rules beyond this example, see the
-[Custom Agent contract](../../site/content/en/docs/reference/agent-harness.md#custom-runtime).
+[Custom Agent contract](../../site/content/en/docs/reference/agent-harness.md#custom-agents).
 
 ## Code map
 

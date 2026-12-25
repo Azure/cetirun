@@ -8,9 +8,9 @@ This page is for platform administrators. It covers failures of `make deploy`,
 of the platform components, and of the Agents that the Operator reconciles.
 For other problems, use these pages:
 
-- [Troubleshoot your Agent](../../guides/troubleshooting/) for the problems
+- [Troubleshoot your Agent](../guides/troubleshooting.md) for the problems
   that an Agent owner can solve in the Portal
-- [Troubleshoot model requests](../ai-gateway/#troubleshoot-model-requests)
+- [Troubleshoot model requests](ai-gateway.md#troubleshoot-model-requests)
   for failed model calls through the AI Gateway
 
 The checks on this page connect to Kubernetes, but they do not change it,
@@ -43,7 +43,7 @@ stages do not write to the cluster.
 | Input validation | `... is required and must be a nonempty string`, `... conflicts with the complete deployment inputs`, `Invalid YAML at line 12, column 3; input contents withheld` | Correct the environment file. Run `make deploy-plan` until it passes |
 | Offline render | `helm template ... failed with exit 1; <template>: <message>` | The chart refused a value. The message names the template and the reason |
 | Preflight | `The selected context does not match target.cluster and target.server`, `Release cetirun-platform has an unfinished operation` | Find the message in [Preflight messages](#preflight-messages) |
-| Public DNS and TLS, only with `publicTLS` | Messages about DNS, cert-manager, or the staging and production certificates | This stage writes the DNS label, cert-manager, and a certificate-only platform revision. Then the preflight runs again. Refer to [Public DNS and TLS](../public-ingress/#deploy-and-verify) |
+| Public DNS and TLS, only with `publicTLS` | Messages about DNS, cert-manager, or the staging and production certificates | This stage writes the DNS label, cert-manager, and a certificate-only platform revision. Then the preflight runs again. Refer to [Public DNS and TLS](public-ingress.md#deploy-and-verify) |
 | Releases | `helm upgrade cetirun-platform --namespace cetirun-system --timeout 660s failed with exit 1` | Examine the release, as [Release and workload failures](#release-and-workload-failures) shows |
 | Workload readiness | `kubectl rollout status ... failed with exit 1`, `cetirun-portal is missing the required Istio sidecar` | Examine the Pods of the workload |
 | Final admission check | `kubectl create --dry-run=server failed with exit 1` | The admission server refused a server-side dry run of a Team. Refer to [Platform components](#platform-components) |
@@ -55,21 +55,21 @@ stages do not write to the cluster.
 
 | Message | Cause | Check |
 | --- | --- | --- |
-| `The selected context does not match target.cluster and target.server` | The kubeconfig context selects another cluster | `kubectl config view --minify`. Refer to [Connect to the cluster](../infrastructure/#connect-to-the-cluster) |
+| `The selected context does not match target.cluster and target.server` | The kubeconfig context selects another cluster | `kubectl config view --minify`. Refer to [Connect to the cluster](infrastructure.md#connect-to-the-cluster) |
 | `target.clusterUID does not match this cluster's kube-system UID` | The context selects another cluster, or the cluster was created again | `kubectl get namespace kube-system -o jsonpath='{.metadata.uid}'` |
 | `kubectl 1.35 is outside the supported one-minor skew of Kubernetes 1.37; ...` | The kubectl client is more than one minor version from the cluster | `kubectl version` |
 | `Managed Istio prerequisite is missing: ...` | Managed Istio is not enabled, or its CRDs are missing | `kubectl get crd gateways.networking.istio.io` |
-| `The configured istio.ingressDeployment ... does not exist` | A name in the `istio` section has a wrong revision | [Write the environment file](../../getting-started/platform/#6-write-the-environment-file) |
+| `The configured istio.ingressDeployment ... does not exist` | A name in the `istio` section has a wrong revision | [Write the environment file](../getting-started/platform.md#6-write-the-environment-file) |
 | `Release <release> has an unfinished operation` | A Helm operation stopped before it finished, or another writer uses the release now | [An unfinished release operation](#an-unfinished-release-operation) |
 | `Refusing to adopt <kind> <namespace>/<name> from another owner` | Another Helm release or a manual command created the object | Read the `meta.helm.sh/release-name` annotation of the object |
 | `Required Secret reference is missing: <namespace>/<name>` or `Required Secret key is missing: <namespace>/<name>:<key>` | A Secret or a key that the environment file names does not exist | `kubectl get secret <name> -n <namespace>`. Do not print the values |
-| `StorageClass ... does not match platform.json pin ...` | The UID or provisioner differs from the approved value | Compare the live class with [the platform registration](../policy-teams/#the-platform-registration). Verify the storage before you approve a replacement. |
+| `StorageClass ... does not match platform.json pin ...` | The UID or provisioner differs from the approved value | Compare the live class with [the platform registration](policy-teams.md#the-platform-registration). Verify the storage before you approve a replacement. |
 | `Required CSIDriver is not registered: ...` | A class or a static volume needs a missing driver | Check `kubectl get csidriver`. Static volumes for shared skills and the Skill Marketplace need `blob.csi.azure.com` regardless of the class provisioner. |
-| `Required NFS CSI controller ... is not Ready` or `Required NFS CSI node ... has no Ready replicas` | The controller Deployment or node DaemonSet has no ready replica or is terminating | Check `kubectl -n kube-system get deployment/csi-nfs-controller daemonset/csi-nfs-node`. Then [check the named pool](../portal-administration/#check-a-named-pool). |
-| `Retained Secret <namespace>/<name> is missing; refusing regeneration` or `Retained PostgreSQL data has no password Secret; refusing to generate a replacement` | A Secret that a release generated was deleted. For the second message, the database volume of the AI Gateway still exists | Restore the Secret. Refer to [Make and restore backups](../backup-restore/) |
-| `openssl verify failed with exit ...`, `openssl x509 failed with exit 1`, `The ingress certificate does not cover the configured domain`, or `The ingress certificate is not yet valid` | A certificate check failed. `openssl verify` covers the admission, MCP, and Agent Identity Broker certificates, and its message does not name the certificate. The other messages are about `cetirun-tls` | Examine each certificate, as [Certificates and credentials](../certificates/) shows |
+| `Required NFS CSI controller ... is not Ready` or `Required NFS CSI node ... has no Ready replicas` | The controller Deployment or node DaemonSet has no ready replica or is terminating | Check `kubectl -n kube-system get deployment/csi-nfs-controller daemonset/csi-nfs-node`. Then [check the named pool](portal-administration.md#check-a-named-pool). |
+| `Retained Secret <namespace>/<name> is missing; refusing regeneration` or `Retained PostgreSQL data has no password Secret; refusing to generate a replacement` | A Secret that a release generated was deleted. For the second message, the database volume of the AI Gateway still exists | Restore the Secret. Refer to [Make and restore backups](backup-restore.md) |
+| `openssl verify failed with exit ...`, `openssl x509 failed with exit 1`, `The ingress certificate does not cover the configured domain`, or `The ingress certificate is not yet valid` | A certificate check failed. `openssl verify` covers the admission, MCP, and Agent Identity Broker certificates, and its message does not name the certificate. The other messages are about `cetirun-tls` | Examine each certificate, as [Certificates and credentials](certificates.md) shows |
 | `docker buildx imagetools inspect <image> failed with exit 1` or `helm show chart oci://<registry>/helm/<chart> --version <version> failed with exit 1` | The image or the chart is not in the registry, or the workstation cannot read the registry | Run the same command |
-| A message that starts with `Preserve existing` | The environment file tries to change a protected setting of the installation | Refer to [Settings that make deploy keeps](../upgrade/#settings-that-make-deploy-keeps) |
+| A message that starts with `Preserve existing` | The environment file tries to change a protected setting of the installation | Refer to [Settings that make deploy keeps](upgrade.md#settings-that-make-deploy-keeps) |
 
 ### An unfinished release operation
 
@@ -86,7 +86,7 @@ stopped during the operation.
 
 3. Decide on the recovery with the owner of the environment. A recovery writes
    to the cluster, for example a rollback to the last `deployed` revision.
-   Refer to [Upgrade CetiRun](../upgrade/#return-to-an-earlier-version) for the data that a
+   Refer to [Upgrade CetiRun](upgrade.md#return-to-an-earlier-version) for the data that a
    rollback does not restore.
 
 Do not delete the Helm release Secrets to force a new run.
@@ -140,7 +140,7 @@ az aks nodepool list --subscription "$AZURE_SUBSCRIPTION_ID" \
   --output table
 ```
 
-The [cluster template](../infrastructure/) explicitly disables LocalDNS on
+The [cluster template](infrastructure.md) explicitly disables LocalDNS on
 every pool. Inspect new or separately created pools as well. If a running
 environment needs this setting changed, plan a controlled pool update:
 changing LocalDNS can reimage nodes. Record workload and PVC state first,
@@ -154,10 +154,10 @@ the existing network isolation instead of adding a broad DNS exception.
 | The Portal cannot create or change Agents, Teams, Sandboxes, or Agent Policies. The error contains `failed calling webhook` | The Sandbox admission webhooks use `failurePolicy: Fail`. When the admission server is not available, the API server refuses these writes | `kubectl get validatingwebhookconfiguration cetirun-sandbox-admission` and `kubectl get deployment cetirun-sandbox-admission -n cetirun-system` |
 | No user can sign in | OAuth2 Proxy runs only on the `system` node pool, and its Pods are not ready | `kubectl get pods -n cetirun-istio -o wide` and `kubectl get nodes -l agentpool=system` |
 | New Agents get no status | The Operator is not ready | `kubectl get deployment cetirun-operator -n cetirun-system` |
-| Agents do not get models | The AI Gateway or its database is not ready | `kubectl get deployment cetirun-ai-gateway -n cetirun-system` and `kubectl get statefulset cetirun-ai-gateway-postgresql -n cetirun-system`. Refer to [AI Gateway](../ai-gateway/) |
-| Agent connections fail | The Broker or Connections MCP is not ready | `kubectl get pods -n <broker namespace>` and `kubectl get deployment cetirun-connections-mcp -n cetirun-system`. Refer to [Prepare Agent connections](../agent-identity/#troubleshooting) |
-| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) fails with `has no keyUsage keyCertSign` | A CA certificate in `sandboxAdmission.caBundle` lacks `keyUsage` `keyCertSign` | Re-issue the admission CA with `keyUsage=critical,keyCertSign,cRLSign` using the same key so the server certificate stays valid. Refer to [The admission certificate](../policy-teams/#the-admission-certificate) |
-| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) times out with `waiting for the CetiAdmin Agent` and a token refusal | `cetiadmin.kubernetes.apiAudience` does not match an audience that the Kubernetes API server accepts (common on direct Helm installs on OIDC-enabled AKS clusters) | `kubectl get agent cetiadmin -o jsonpath='{.status.conditions}'` and `kubectl get --raw /.well-known/openid-configuration`. Refer to [Configure CetiAdmin](../cetiadmin/#configure-cetiadmin) |
+| Agents do not get models | The AI Gateway or its database is not ready | `kubectl get deployment cetirun-ai-gateway -n cetirun-system` and `kubectl get statefulset cetirun-ai-gateway-postgresql -n cetirun-system`. Refer to [AI Gateway](ai-gateway.md) |
+| Agent connections fail | The Broker or Connections MCP is not ready | `kubectl get pods -n <broker namespace>` and `kubectl get deployment cetirun-connections-mcp -n cetirun-system`. Refer to [Prepare Agent connections](agent-identity.md#troubleshooting) |
+| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) fails with `has no keyUsage keyCertSign` | A CA certificate in `sandboxAdmission.caBundle` lacks `keyUsage` `keyCertSign` | Re-issue the admission CA with `keyUsage=critical,keyCertSign,cRLSign` using the same key so the server certificate stays valid. Refer to [The admission certificate](policy-teams.md#the-admission-certificate) |
+| The CetiAdmin Helm hook (`job/cetirun-cetiadmin-check`) times out with `waiting for the CetiAdmin Agent` and a token refusal | `cetiadmin.kubernetes.apiAudience` does not match an audience that the Kubernetes API server accepts (common on direct Helm installs on OIDC-enabled AKS clusters) | `kubectl get agent cetiadmin -o jsonpath='{.status.conditions}'` and `kubectl get --raw /.well-known/openid-configuration`. Refer to [Configure CetiAdmin](cetiadmin.md#configure-cetiadmin) |
 
 Read the logs of a platform component privately. The logs of the Portal and of
 OAuth2 Proxy can contain user identities.
@@ -167,7 +167,7 @@ OAuth2 Proxy can contain user identities.
 An internal certificate can pass ordinary `openssl verify` and still fail a
 native client's strict X.509 validation. `Missing Authority Key Identifier`
 or a strict preflight failure can indicate a missing leaf AKI or CA SKI.
-The [certificate issuance example](../agent-identity/#3-prepare-namespaces-and-tls)
+The [certificate issuance example](agent-identity.md#3-prepare-namespaces-and-tls)
 includes these extensions.
 
 Verify the chain with `openssl verify -x509_strict`, the intended server or
@@ -175,7 +175,7 @@ client purpose, and the configured hostname or client URI. Inspect public
 certificate metadata rather than printing private keys. An error such as
 `UNABLE_TO_VERIFY_LEAF_SIGNATURE` can also mean the calling container has no
 configured CA trust; it does not identify a missing extension by itself.
-Follow the [certificate rotation procedure](../certificates/) to repair trust
+Follow the [certificate rotation procedure](certificates.md) to repair trust
 and issuance without disabling certificate validation.
 
 ### Native MCP warnings during startup
@@ -214,8 +214,8 @@ are both `cetirun-alice-example`. You cannot use one of these API
 names in place of another. Use the status and the actual resource lists, not
 guesses.
 
-Sources: [name and routing helpers]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}})
-and [reconciler]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}}).
+Sources: [name and routing helpers](/app/cetirun-operator/internal/controller/helpers.go)
+and [reconciler](/app/cetirun-operator/internal/controller/agent_controller.go).
 
 ### Read governance status in the Portal
 
@@ -230,7 +230,7 @@ Agent can remain `Pending` while the Portal shows **Blocked by policy** with
 | Blocked by policy | Review the Agent configuration against the Team's Agent Policy. Read the reported reason. |
 | Identity owner binding required | Ask an administrator to verify the trusted owner binding for Agent Identity. |
 | Binding or identity approval required | Ask an administrator to verify the Team binding and the Agent's identity or role approvals. |
-| Identity not ready | Read the reported reason. Then follow [Troubleshoot Agent Identity](../entra-agent-identity/#troubleshoot-agent-identity). |
+| Identity not ready | Read the reported reason. Then follow [Troubleshoot Agent Identity](entra-agent-identity.md#troubleshoot-agent-identity). |
 | Platform support required | Verify platform support for the requested Sandbox controls. |
 | Governance dependency unavailable | Examine the required Agent Policy, Sandbox, and platform dependencies. |
 | Waiting for governance | Wait for the Operator to verify prerequisites. If the condition persists, examine the detailed conditions. |
@@ -257,12 +257,12 @@ reported observation; it does not approve a grant or verify live enforcement.
 | --- | --- |
 | No status or repeated reconciliation errors | Operator rollout, logs, CRD version, and RBAC |
 | `HelmDeployed` is false | OCI chart and version, operator registry credentials, values validation, admission or RBAC failures, and upgrade hooks |
-| `sandbox_not_ready` for a Team on Flex | [Check the named pool](../portal-administration/#check-a-named-pool) and the current Sandbox condition. |
+| `sandbox_not_ready` for a Team on Flex | [Check the named pool](portal-administration.md#check-a-named-pool) and the current Sandbox condition. |
 | PVC pending or mount failure | Check the StorageClass, CSI driver, subnet rules and mount events. For NFS, check the controller and worker routes to the export. |
 | Pod cannot be scheduled | RuntimeClass existence and scheduling, node taints, and total resource requests and capacity |
 | Image pull failure | Actual image reference or digest, node registry permissions, and the namespace-local pull Secret |
 | Secret key does not exist, or container configuration error | Gateway Secret key names, agent type, and controller enrichment. Do not print the values. |
-| Pod stays in `Init`, and the `istio-validation` init container fails | The managed Istio traffic redirection of the cluster is not `InitContainers`. Refer to [Cluster requirements](../../getting-started/platform/#cluster-requirements) |
+| Pod stays in `Init`, and the `istio-validation` init container fails | The managed Istio traffic redirection of the cluster is not `InitContainers`. Refer to [Cluster requirements](../getting-started/platform.md#cluster-requirements) |
 | Init container fails | `init-home-data` permissions and mounts, OpenClaw `doctor`, or npm `init-skills` registry and package access |
 | OpenClaw starts slowly on NFS | Check init container times separately from gateway startup. The startup probe starts after initialization. Check disk latency, throughput and free space on the export. |
 | `HomeSeedStateUnknown` or `HomeSeedImageUnconfirmed` | The HOME and initialization records that exist, and the source image of the interrupted copy. Do not clear the PVC or delete records to retry. |
@@ -270,8 +270,8 @@ reported observation; it does not approve a grant or verify live enforcement.
 | `PodReady` is false | StatefulSet rollout generation, ready and updated replicas, probes, and desktop dependencies |
 | `IngressReady` is false | Instance VirtualService and the shared ingress gateway |
 | Login loop or 403 | OAuth callback and TLS, groups, sidecar injection, and ownership |
-| Portal returns HTTP 403 `invalid_identity` | The user name. The part before `@` must give a valid alias. The Portal does not replace characters. Refer to [User names](../../getting-started/platform/#user-names) |
-| Agent opens but model fails | AI Gateway conditions, Portal sign-in, selected model entitlement, DNS, and egress. Readiness does not test inference. Refer to [Troubleshoot model requests](../ai-gateway/#troubleshoot-model-requests). |
+| Portal returns HTTP 403 `invalid_identity` | The user name. The part before `@` must give a valid alias. The Portal does not replace characters. Refer to [User names](../getting-started/platform.md#user-names) |
+| Agent opens but model fails | AI Gateway conditions, Portal sign-in, selected model entitlement, DNS, and egress. Readiness does not test inference. Refer to [Troubleshoot model requests](ai-gateway.md#troubleshoot-model-requests). |
 
 The controller can mark the Agent `Ready` even when the
 VirtualService reconciliation failed. Read `IngressReady`. Then do a separate
@@ -335,7 +335,7 @@ that omits that policy for older clusters. Do not change the cluster access
 policy only to make a render install.
 
 For the metrics and the optional alerts about the reported Sandbox status,
-refer to [Monitoring and logs](../observability/).
+refer to [Monitoring and logs](observability.md).
 
 ## Routing
 
@@ -375,10 +375,10 @@ NetworkPolicy from the ingress gateway to the Portal.
 With `make deploy`, the ownership call to port 8081 uses mesh mTLS. In this
 case, also examine the `portalAuth.mtls.serverIdentity` value of the Istio
 release. A standalone Portal chart can keep port 8081 without mTLS. Refer to
-[Authentication and ownership](../istio/#authentication-and-ownership). The
+[Authentication and ownership](istio.md#authentication-and-ownership). The
 alias of a Portal administrator is not an exception to the ownership check of
 an Agent. For the separate authentication and ownership exemptions, refer to
-[Istio operations](../istio/).
+[Istio operations](istio.md).
 
 ## Agent services
 
@@ -402,8 +402,8 @@ startup and liveness probes request `/health` on the API port. Its readiness
 probe also checks the Webapp status and the built Webapp assets. Examine the actual StatefulSet,
 because overrides and the way that sidecars handle probes can affect the
 effective pod configuration.
-Sources: [OpenClaw probes]({{< repo "app/cetirun-chart/templates/agents/openclaw/_runtime.tpl" >}})
-and [Hermes probes]({{< repo "app/cetirun-chart/templates/agents/hermes/_runtime.tpl" >}}).
+Sources: [OpenClaw probes](/app/cetirun-chart/templates/agents/openclaw/_runtime.tpl)
+and [Hermes probes](/app/cetirun-chart/templates/agents/hermes/_runtime.tpl).
 
 Examine only the logs of the container that fails, and examine them privately.
 `logger` prints the conversations of the Agent, not diagnostic messages. The
@@ -419,7 +419,7 @@ timeout that the terminal tool requests. A larger tool request alone cannot
 make an eight-minute foreground command fit in that default deadline. Use a
 deliberately bounded per-command override, or the native timeout configuration
 that already exists. The
-[Hermes long-task guidance]({{< repo "app/cetirun-chart/agents/hermes/README.md" >}})
+[Hermes long-task guidance](/app/cetirun-chart/agents/hermes/README.md)
 describes both. Keep the normal approval controls and a finite overall run
 budget. An output file that is written later, a detached child, or a
 successful CLI exit does not alone show a successful foreground-tool result.
@@ -429,7 +429,7 @@ successful CLI exit does not alone show a successful foreground-tool result.
 A restart, a Helm upgrade or rollback, a suspension, or a deletion changes the
 running environment. Authorization is necessary for each of these changes.
 None of them belongs in the read-only checks above. For deliberate changes, use
-[Administer Agents](../agent-lifecycle/).
+[Administer Agents](agent-lifecycle.md).
 
 If immutable fields are different, the agent chart pre-upgrade/pre-rollback hook
 can recreate a StatefulSet. The hook does not migrate PVC data. Deletion of the
@@ -439,8 +439,8 @@ reconciliation.
 
 ## External integrations
 
-- [Copilot catalog](../../guides/models/#when-discovery-fails)
-- [Tailscale](../../guides/tailscale/#if-it-does-not-connect)
+- [Copilot catalog](../guides/models.md#when-discovery-fails)
+- [Tailscale](../guides/tailscale.md#if-it-does-not-connect)
 
 ## Share a useful report
 
@@ -448,4 +448,4 @@ Include the source revision, agent type, chart version, expected behavior,
 redacted condition reasons, and a minimal reproduction. Do not include full
 session logs, credentials, cloud IDs, user prompts, or persistent browser
 state. For suspected vulnerabilities, use the repository’s
-[instructions for security reports]({{< repo "SECURITY.md" >}}).
+[instructions for security reports](/SECURITY.md).

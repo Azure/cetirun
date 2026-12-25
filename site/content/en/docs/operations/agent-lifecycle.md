@@ -7,7 +7,7 @@ weight: 38
 This page is for platform administrators. Its tasks need the Portal
 administrator role, or permission to read and change Agent resources in the
 cluster. Agent owners manage their own Agents in the Portal. For the owner
-tasks, refer to [Manage your Agent](../../guides/lifecycle/).
+tasks, refer to [Manage your Agent](../guides/lifecycle.md).
 
 ## Manage Agents in the Portal
 
@@ -18,7 +18,7 @@ get access, a user must be a member of the configured Portal administrator
 allowlist. Team membership alone does not grant this access.
 
 For this role and the other Admin pages, refer to
-[Portal administration](../portal-administration/).
+[Portal administration](portal-administration.md).
 
 The **Overview** tab shows ownership, configuration, integration states, and
 the desired and observed configuration generations. Its **Usage** section shows
@@ -166,7 +166,7 @@ kubectl get agents.cetirun.microsoft.com alice-example -o jsonpath='{.status.nam
 ```
 
 If `gateway-token` does not exist in `cetirun-alice-example`, the
-[controller]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}})
+[controller](/app/cetirun-operator/internal/controller/agent_controller.go)
 creates it. The Secret contains `OPENCLAW_GATEWAY_TOKEN` and the separate
 `CETIRUN_AUTH_KEY`. Hermes also must have `API_SERVER_KEY` and `hermes.env`,
 and the controller supplies them. Do not put tokens in the CR or print the
@@ -187,7 +187,7 @@ to [Pin and update a chart](#pin-and-update-a-chart).
 `status.accessUrl` is the address of the Agent UI. For the readiness
 conditions, refer to [Inspect an Agent](#inspect-an-agent). To sign in to the
 Agent UI, the owner follows
-[Open your Agent](../../getting-started/first-instance/#open-your-agent).
+[Open your Agent](../getting-started/first-instance.md#open-your-agent).
 
 ## Inspect an Agent
 
@@ -213,7 +213,7 @@ separately.
 
 Each agent type has its own startup, liveness, and readiness probes. For the
 probe paths and ports, refer to
-[Agent services](../troubleshooting/#agent-services). These are pod probes.
+[Agent services](troubleshooting.md#agent-services). These are pod probes.
 They do not examine Entra login, model entitlement, or tailnet reachability.
 
 ### Separate provisioning from model readiness
@@ -525,7 +525,7 @@ Do not clear recorded destination fields, edit checkpoints, force-delete Pods,
 strip finalizers, or force-detach storage to make progress. Unknown source
 state and incompatible or replaced Nodes stay blocked. Kubernetes and CSI
 acknowledgements are not physical fencing or unavailable-node recovery.
-See the [operator contract]({{< repo "app/cetirun-operator/README.md" >}}#planned-healthy-source-migration-separate-opt-in).
+See the [operator contract](/app/cetirun-operator/README.md#planned-healthy-source-migration-separate-opt-in).
 
 ## Pin and update a chart
 
@@ -543,7 +543,7 @@ The lookup reads Deployment `cetirun-operator` in `cetirun-system` and the
 `--chart-version` argument of its `manager` container. For an installation
 with a different name or namespace, a reviewed workflow is necessary. If you
 change only the Helm release namespace, this lookup does not become portable.
-See the [portal Kubernetes client]({{< repo "app/cetirun-portal/internal/kube/client.go" >}}).
+See the [portal Kubernetes client](/app/cetirun-portal/internal/kube/client.go).
 
 For an OpenClaw or Hermes Helm release that exists, the operator compares the
 Agent's image with the deployed chart's default and resolved image. If both
@@ -597,7 +597,7 @@ initializer does not delete the files in `~/.acpx`.
 The new chart ignores `openclaw.acpx`. Remove this value from
 `cetirun.helmValues` after you upgrade all OpenClaw Agents. To run Claude Code
 or Codex, use the
-[coding agents example]({{< repo "examples/coding-agents/README.md" >}}).
+[coding agents example](/examples/coding-agents/README.md).
 
 ## Update an Agent image
 
@@ -646,7 +646,7 @@ Custom Sandbox Agent instead must have a current common-executor registration
 and an AI Gateway-qualified image approval.
 Chat/headless Agents have no public Agent UI URL. A declared Web UI uses its
 authenticated route. See
-[Agent Harness](../../reference/agent-harness/#custom-runtime) for the
+[Agent Harness](../reference/agent-harness.md#custom-agents) for the
 implementation boundary and offline qualification tests.
 
 ## Delete only with a recovery plan
@@ -727,6 +727,6 @@ If a precondition fails, inspect the new state; do not strip preconditions,
 labels, ownership references, maintenance markers, or finalizers. A missing or
 conflicting ownership record needs a separately reviewed recovery procedure.
 
-Sources: [Agent controller]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}}),
-[value builder]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}}),
-and [chart validation]({{< repo "app/cetirun-chart/templates/_helpers.tpl" >}}).
+Sources: [Agent controller](/app/cetirun-operator/internal/controller/agent_controller.go),
+[value builder](/app/cetirun-operator/internal/controller/helpers.go),
+and [chart validation](/app/cetirun-chart/templates/_helpers.tpl).

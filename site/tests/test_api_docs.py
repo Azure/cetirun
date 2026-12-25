@@ -130,7 +130,7 @@ class ApiDocumentationTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertIn(f"| `{field}` |", text)
         self.assertIn(
-            "[Agent Harness](agent-harness/)",
+            "[Agent Harness](agent-harness.md)",
             (SITE / "content/en/docs/reference/_index.md").read_text(),
         )
         pointer = (REPO / "docs/agent-harness-contract.md").read_text()

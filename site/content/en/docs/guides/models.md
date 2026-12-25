@@ -10,8 +10,8 @@ models of your own GitHub Copilot subscription. The platform does not configure
 model provider keys of your own for the Agent.
 
 Platform administrators configure the AI Gateway and decide which models each
-Agent can use. Refer to [AI Gateway](../../operations/ai-gateway/) and
-[Model access](../../operations/models/).
+Agent can use. Refer to [AI Gateway](../operations/ai-gateway.md) and
+[Model access](../operations/models.md).
 
 ## Select and switch models
 
@@ -28,7 +28,7 @@ New conversations start with the default model.
 - **Use GitHub Copilot models.** Sign in to GitHub Copilot in the **Models**
   section. Your Copilot models show in the list after the platform prepares
   them. Refer to
-  [Sign in to GitHub Copilot](../../getting-started/first-instance/#sign-in-to-github-copilot).
+  [Sign in to GitHub Copilot](../getting-started/first-instance.md#sign-in-to-github-copilot).
 - **Select a model for a Custom Agent.** Select the model in Chat, or in the
   configuration of the image. The portal does not set a default model for a
   Custom Agent.
@@ -72,7 +72,7 @@ When a Team is selected, its Agent Policy further restricts the model sources.
 
 To add Copilot models, sign in to GitHub Copilot in the **Models** section of
 the Agent. Refer to
-[Sign in to GitHub Copilot](../../getting-started/first-instance/#sign-in-to-github-copilot).
+[Sign in to GitHub Copilot](../getting-started/first-instance.md#sign-in-to-github-copilot).
 The portal stores the token for the Agent's proxy and records the account's
 chat models.
 
@@ -107,11 +107,11 @@ through their own configuration or Chat UI.
 
 A change to the shared models can restart an Agent, or stop it until a
 platform administrator corrects the change. Refer to
-[When model changes reach Agents](../../operations/ai-gateway/#when-model-changes-reach-agents).
+[When model changes reach Agents](../operations/ai-gateway.md#when-model-changes-reach-agents).
 When an Agent restarts, it shows as provisioning for a short time. Its UI
 is unavailable until it is ready again.
 
-Source: [portal sign-in]({{< repo "app/cetirun-portal/internal/handler/copilot_login.go" >}}).
+Source: [portal sign-in](/app/cetirun-portal/internal/handler/copilot_login.go).
 
 ### Images
 
@@ -130,7 +130,7 @@ OpenClaw offers its reasoning levels for the models that reason. It sends the
 level that the owner selects as the reasoning effort of each request. The
 default level is `medium`. The operator reads from the AI Gateway which models
 reason. For the rules, platform administrators refer to
-[Reasoning](../../operations/ai-gateway/#reasoning).
+[Reasoning](../operations/ai-gateway.md#reasoning).
 
 Many models take only some levels. Where the operator knows the levels of a
 model, OpenClaw offers only those:
@@ -235,14 +235,14 @@ the budget of its key. For a Sandbox Agent, a Portal administrator raises the
 budget of the Agent Policy, which restarts its running Agents one time. As an
 alternative, an admission administrator suspends the Agent and sets its
 `modelAccess.monthlyBudgetUSD`, up to the maximum of the Agent Policy. Refer to
-[AgentPolicy model access](../../reference/crds/#agentpolicy-model-access).
+[AgentPolicy model access](../reference/crds.md#agentpolicy-model-access).
 For budgets and spend, platform administrators refer to
-[Budgets and spend](../../operations/budgets/).
+[Budgets and spend](../operations/budgets.md).
 
 ### Smart-routing models
 
 A Team can also define its own smart-routing models in the Portal. See
-[Configure a team](../teams/#smart-routing). An Agent that can use one of
+[Configure a team](teams.md#smart-routing). An Agent that can use one of
 these models lists it under its name, such as `auto-team`. The create form
 offers the names that the Team's Agent Policy allows as the default model, with
 `(smart routing)` after each name.
@@ -288,4 +288,4 @@ Examine the Agent's AI Gateway conditions and the Agent Policy of the selected
 Team, if any. If authentication expired, complete Portal sign-in again.
 After a temporary AI Gateway failure, retry. Do not print or paste token files
 to diagnose these errors. For the messages and their causes, platform
-administrators refer to [Troubleshoot model requests](../../operations/ai-gateway/#troubleshoot-model-requests).
+administrators refer to [Troubleshoot model requests](../operations/ai-gateway.md#troubleshoot-model-requests).

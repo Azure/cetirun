@@ -6,7 +6,7 @@ weight: 20
 
 The AI Gateway is the model endpoint of every Agent. It is based on LiteLLM.
 Each Agent sends its model requests to the AI Gateway with its own
-[virtual key](../../concepts/glossary/#virtual-key).
+[virtual key](../concepts/glossary.md#virtual-key).
 The AI Gateway sends each request to a provider deployment, or to the GitHub
 Copilot proxy of that Agent. It also counts the spend of each key against the
 budget of the key.
@@ -19,13 +19,13 @@ credentials to Agents.
 
 This page is for platform administrators. Related pages:
 
-- [Model access](../models/) tells which models each Agent gets, and which
+- [Model access](models.md) tells which models each Agent gets, and which
   default model it uses.
-- [Budgets and spend](../budgets/) tells how budgets and request limits apply,
+- [Budgets and spend](budgets.md) tells how budgets and request limits apply,
   and how to read the spend.
-- [Smart routing](../smart-routing/) configures routers.
+- [Smart routing](smart-routing.md) configures routers.
 - The AI Gateway chart
-  [README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}) is the
+  [README](/app/cetirun-ai-gateway/chart/README.md) is the
   complete reference of the chart.
 
 ## How a request goes through the AI Gateway
@@ -98,7 +98,7 @@ environment file:
 
 | `modelRouting.mode` | Models that `make deploy` requires or refuses |
 | --- | --- |
-| `auto` (the default) | Requires the router `auto` with a `jev` classifier, `deployment_name: decision-1`, and all four tiers. Also requires the decision model `decision-1`. Other routers are allowed. Refer to [Smart routing](../smart-routing/#1-offer-the-tier-models). |
+| `auto` (the default) | Requires the router `auto` with a `jev` classifier, `deployment_name: decision-1`, and all four tiers. Also requires the decision model `decision-1`. Other routers are allowed. Refer to [Smart routing](smart-routing.md#1-offer-the-tier-models). |
 | `direct` | Requires at least one model. Refuses `auto`, `decision-1`, entries whose `litellm_params.model` starts with `auto_router/`, and entries with a `model_info.mode` other than `chat`, `completion`, or `responses`. An enabled CetiAdmin must name one of the models as `model.default`. |
 
 In `direct` mode, the AI Gateway has no router and no decision model. Team
@@ -165,11 +165,11 @@ A price in `litellm_params` works for ordinary models, for routers, for a model
 that is free on purpose (price `0`), and for `cost-based-routing`. A price in
 `model_info` works only as a positive price of an ordinary model. Refer to the
 chart README's
-[Pricing a deployment]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#pricing-a-deployment).
+[Pricing a deployment](/app/cetirun-ai-gateway/chart/README.md#pricing-a-deployment).
 
 After you add a model, examine the prices that LiteLLM uses, for example the
 cached-input price. Refer to the chart README's
-[Check what LiteLLM actually holds]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#check-what-litellm-actually-holds).
+[Check what LiteLLM actually holds](/app/cetirun-ai-gateway/chart/README.md#check-what-litellm-actually-holds).
 
 ### Images
 
@@ -181,7 +181,7 @@ A model accepts images only when every deployment of its name accepts them.
 When the Copilot route of an Agent has the same name, that route must also
 accept them. A router accepts images only when every model that it sends
 requests to accepts them. Refer to the chart README's
-[Images]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#images).
+[Images](/app/cetirun-ai-gateway/chart/README.md#images).
 
 The configuration of an Agent lists the models that accept images
 (`aiGateway.visionModels` of the agent chart). An agent chart without this
@@ -218,13 +218,13 @@ deployment that serves the Messages API itself gets the request with its
 sampling parameters. On a native Responses WebSocket, the AI Gateway judges
 each turn, with the defaults that LiteLLM adds from the deployment. For the
 rules, refer to the chart README's
-[The guard callback]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-guard-callback).
+[The guard callback](/app/cetirun-ai-gateway/chart/README.md#the-guard-callback).
 
 A model that reasons under a name that is not in the LiteLLM price table needs
 one more setting. Set `model_info.base_model` on an `azure/` deployment, or
 `model_info.supports_reasoning: true` on an `openai/` deployment. Refer to the
 chart README's
-[Reasoning models]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#reasoning-models).
+[Reasoning models](/app/cetirun-ai-gateway/chart/README.md#reasoning-models).
 
 As with images, a model reasons only when every deployment of its name reasons.
 When the Copilot route of an Agent has the same name, that route must also
@@ -251,7 +251,7 @@ levels of the model. It also does this when `drop_params` is set. Where it does
 not know the levels, it removes only a level that LiteLLM refuses for the
 model. This also applies to Hermes and to the tiers of a router.
 For the rules, refer to the chart README's
-[Reasoning effort levels]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#reasoning-effort-levels).
+[Reasoning effort levels](/app/cetirun-ai-gateway/chart/README.md#reasoning-effort-levels).
 
 The configuration of an Agent lists the models that reason
 (`aiGateway.reasoningModels` of the agent chart) and their levels
@@ -321,7 +321,7 @@ models, and the Portal does not create an Agent while no shared model is
 offered.
 
 A Copilot route can use the name of a shared model, as
-[Names of GitHub Copilot models](../models/#names-of-github-copilot-models)
+[Names of GitHub Copilot models](models.md#names-of-github-copilot-models)
 shows. Then the AI Gateway spreads the requests for that name over the shared
 deployments and the Copilot route.
 
@@ -362,7 +362,7 @@ The operator owns the virtual key of each Agent. The value of the key is in
 the Secret `ai-gateway-virtual-key` of the Agent. A replacement key resets the
 spend and unblocks a blocked key. The replacement key also gets its budget
 again from the source in
-[Where the budget of an Agent comes from](../budgets/#where-the-budget-of-an-agent-comes-from).
+[Where the budget of an Agent comes from](budgets.md#where-the-budget-of-an-agent-comes-from).
 For these reasons, the operator does not replace a key that still exists in
 the AI Gateway.
 
@@ -444,7 +444,7 @@ The AI Gateway uses four credentials:
 `make deploy` requires existing Secrets for the provider keys, the master key,
 the salt key, the console password, and the Valkey password. It refuses
 credentials in the environment file. Create these Secrets before the first
-run, as [Install CetiRun](../../getting-started/platform/) shows. The examples
+run, as [Install CetiRun](../getting-started/platform.md) shows. The examples
 on this page use the names of that page, for example
 `cetirun-ai-gateway-auth`.
 
@@ -475,9 +475,9 @@ kubectl rollout status deployment/cetirun-ai-gateway -n cetirun-system
 Keep the old provider key valid until the rollout is complete. For the Valkey
 password, the database password, and the recovery of a lost salt key, refer to
 the chart README's
-[Credentials]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#credentials)
+[Credentials](/app/cetirun-ai-gateway/chart/README.md#credentials)
 and
-[Upgrade contract]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#upgrade-contract).
+[Upgrade contract](/app/cetirun-ai-gateway/chart/README.md#upgrade-contract).
 
 ### Open the console
 
@@ -495,10 +495,10 @@ example `cetirun-ai-gateway-auth`.
 > the whole settings block to its database. After that, the database value
 > wins over the chart for every key in that block. There is no warning. To
 > return the block to chart control, refer to the chart README's
-> [Editing settings in the console]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#editing-settings-in-the-console-takes-them-out-of-chart-control).
+> [Editing settings in the console](/app/cetirun-ai-gateway/chart/README.md#editing-settings-in-the-console-takes-them-out-of-chart-control).
 
 Do not change the keys and teams of Agents in the console. The operator owns
-them. Refer to [Budgets and spend](../budgets/) for the budget settings that
+them. Refer to [Budgets and spend](budgets.md) for the budget settings that
 you can change.
 
 ## Logs and metrics
@@ -519,7 +519,7 @@ The AI Gateway keeps these records of model calls:
 | Content records | An Azure Data Explorer database, only with `content.enabled`. The console reads the content of a call from there | The prompt and the response of each call. Notes replace inline images and files, and encrypted reasoning |
 | Metrics | LiteLLM's Prometheus metrics on a port of each AI Gateway Pod | Spend, requests, tokens, and the remaining budget of each key |
 
-`make deploy` installs the [ADX-Mon collection](../observability/), which keeps
+`make deploy` installs the [ADX-Mon collection](observability.md), which keeps
 the request log outside the AI Gateway, in Azure Data Explorer. The spend log
 keeps each row for seven days by default (`spendLogs.retention`).
 
@@ -531,7 +531,7 @@ With `content.enabled`, the spend log keeps no prompts or responses. The
 content database keeps them instead. With `make deploy`, the `content` block of
 `observability` in the environment file sets it. Give access to the database
 only to the users who must read them. Refer to the chart README's
-[Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer).
+[Content in Azure Data Explorer](/app/cetirun-ai-gateway/chart/README.md#content-in-azure-data-explorer).
 
 The platform chart enables the metrics, and the ADX-Mon collection scrapes them
 from each AI Gateway Pod. The metrics port has no authentication. Each workload
@@ -541,8 +541,8 @@ with a NetworkPolicy. The egress of an Agent reaches only the Service port of
 the AI Gateway.
 
 For the metric names and query examples, refer to the chart README's
-[Request log and metrics]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#request-log-and-metrics).
-For the spend of each Agent, refer to [Budgets and spend](../budgets/#read-the-spend).
+[Request log and metrics](/app/cetirun-ai-gateway/chart/README.md#request-log-and-metrics).
+For the spend of each Agent, refer to [Budgets and spend](budgets.md#read-the-spend).
 
 ## Upgrades and rollbacks
 
@@ -557,7 +557,7 @@ schema older.
 > **Warning:** Do not run the SQL commands that an earlier AI Gateway version logs
 > after a rollback. They delete the columns that the newer version added, and
 > the data in these columns. A later upgrade then fails. Refer to the
-> [rollback section]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#rolling-back)
+> [rollback section](/app/cetirun-ai-gateway/chart/README.md#rolling-back)
 > of the chart README.
 
 After an upgrade from a version that named Copilot models `copilot/<model>`,
@@ -567,7 +567,7 @@ new model list. A client outside the Agent that still requests
 `copilot/<model>` gets a refusal. The client must use the new name.
 
 For availability during rollouts and database outages, refer to the chart
-README's [Availability]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#availability).
+README's [Availability](/app/cetirun-ai-gateway/chart/README.md#availability).
 
 ## Troubleshoot model requests
 
@@ -581,7 +581,7 @@ To find a recent failed call in the request log, search the AI Gateway log for
 the key alias of the Agent, `cetirun-<agent>-<agent UID>`. For older calls,
 filter `GatewayRequests()` with `Agent == "<agent>"` and `Status == "failure"`.
 Refer to the chart README's
-[Request log and metrics]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#request-log-and-metrics).
+[Request log and metrics](/app/cetirun-ai-gateway/chart/README.md#request-log-and-metrics).
 
 ```bash
 kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
@@ -591,16 +591,16 @@ kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
 
 | Symptom or message | Cause | Action |
 | --- | --- | --- |
-| HTTP 402, `CetiRun AI Gateway: this Agent has spent ...`. Hermes shows the message and says to add credits. OpenClaw says that the Agent is out of budget on the AI Gateway | The key, or its AI Gateway team, spent its budget | Raise the budget, or wait for the reset. Refer to [Budgets and spend](../budgets/) |
-| HTTP 429 with a `retry-after` header | A request limit of the Agent Policy | Wait, or raise the limit in the Agent Policy. Refer to [Request limits](../budgets/#request-limits) |
+| HTTP 402, `CetiRun AI Gateway: this Agent has spent ...`. Hermes shows the message and says to add credits. OpenClaw says that the Agent is out of budget on the AI Gateway | The key, or its AI Gateway team, spent its budget | Raise the budget, or wait for the reset. Refer to [Budgets and spend](budgets.md) |
+| HTTP 429 with a `retry-after` header | A request limit of the Agent Policy | Wait, or raise the limit in the Agent Policy. Refer to [Request limits](budgets.md#request-limits) |
 | HTTP 429, `No deployments available` | No deployment of the model is available to the key. For example, all deployments are in cooldown after errors, or only Copilot routes serve the name and the key cannot use them | Examine the provider errors in the request log. Wait for the cooldown to end |
-| HTTP 403, `This key may not use the model <name>.` | A router sent the request to a tier model that the key cannot use, or the key asked for a decision model | Allow the tier model in the Agent Policy of the Agent. Refer to [Smart routing](../smart-routing/) |
+| HTTP 403, `This key may not use the model <name>.` | A router sent the request to a tier model that the key cannot use, or the key asked for a decision model | Allow the tier model in the Agent Policy of the Agent. Refer to [Smart routing](smart-routing.md) |
 | HTTP 400, `The model <name> is a decision model` | A request asked a decision model for a conversation | Use a chat model. Decision models only classify requests for routers |
 | HTTP 502, `CetiRun AI Gateway: the provider of the model <name> refused the credentials of the AI Gateway` | The provider refused the key or the identity that the AI Gateway uses for the model, for example after key authentication was disabled on the provider resource. The key of the Agent is not the cause. The Agent stops the turn: OpenClaw shows that the provider refused the credentials of the AI Gateway, and Hermes shows its own error with this message in the details. The AI Gateway's log has the provider's message | Fix the provider credentials of the model. The AI Gateway reads its provider Secrets when it starts, so restart it after you change them |
 | HTTP 502, `CetiRun AI Gateway: the GitHub Copilot route of the model <name> refused its credentials` | The Agent's GitHub Copilot route refused the request, for example because the GitHub sign-in of the owner is no longer valid. The Agent stops the turn: OpenClaw shows that the owner can sign in to GitHub Copilot again, and Hermes shows its own error with this message in the details | The owner signs in to GitHub Copilot again on the Agent page in the Portal. If the error stays, examine the Copilot proxy of the Agent |
 | The AI Gateway refuses a model and says to declare pricing | The model has no price, and `blockUnpricedModels` is on | Set a price. Refer to [Set the price of a model](#set-the-price-of-a-model) |
 | The create form says `The AI Gateway has not published its models yet` | The operator has not published the model catalog | Wait a minute. If the message stays, examine the operator log and the AI Gateway rollout |
-| The Agent page lists a GitHub Copilot model as not offered | The AI Gateway has no price for the model, or a shared model with the same name is another model | Refer to [Model access](../models/#names-of-github-copilot-models) |
+| The Agent page lists a GitHub Copilot model as not offered | The AI Gateway has no price for the model, or a shared model with the same name is another model | Refer to [Model access](models.md#names-of-github-copilot-models) |
 | A router shows `the router is not registered in the AI Gateway yet` | The operator has not registered the Team router | Wait about two minutes. Then examine `status.modelRouters` of the Team |
 | Copilot phase `SignInRequired`, or Copilot reason `SignInIncomplete` | The owner has not completed the GitHub Copilot sign-in | The owner signs in again on the Agent page |
 | Copilot reason `ProxyStarting` | The Copilot proxy is starting or has lost readiness; registered routes and credentials are retained | Check the proxy Deployment and Pod events. Restore a missing Deployment from the Agent's current Helm release. Signing in again does not repair the workload |
@@ -608,15 +608,15 @@ kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
 | Copilot reason `NotAllowedRouteRemovalFailed` or `PolicyCheckUnavailable` | The operator cannot remove a Copilot route that the Agent Policy no longer allows, or it cannot read the models or prices of the AI Gateway | Shared models continue to work. The operator tries again about every 15 seconds. Examine the AI Gateway |
 | `AIGatewayReady` is `False` with the reason `KeySecretLost` | The Secret of the key is lost | Refer to [Virtual keys](#virtual-keys) |
 | `AIGatewayReady` is `False` with the reason `KeyRecordLost` | The AI Gateway no longer has the record for a key that the Agent recorded | Refer to [Recover a missing key record](#recover-a-missing-key-record) |
-| `AIGatewayBudgetAvailable` is `False` with the reason `BudgetExceeded`, and the Portal shows **Budget reached** next to the phase | The key spent its budget for the current period. The Agent can stay `Ready` | Raise the budget, or wait for the reset. Refer to [When the budget runs out](../budgets/#when-the-budget-runs-out) |
-| `AIGatewayModelsLimited` event | The Agent can use more models than its configuration can list | Refer to [Model access](../models/#limits) |
-| The models that you added in the console disappeared after a restart | The salt key changed | Restore the salt key. Refer to the chart README's [Upgrade contract]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#upgrade-contract) |
+| `AIGatewayBudgetAvailable` is `False` with the reason `BudgetExceeded`, and the Portal shows **Budget reached** next to the phase | The key spent its budget for the current period. The Agent can stay `Ready` | Raise the budget, or wait for the reset. Refer to [When the budget runs out](budgets.md#when-the-budget-runs-out) |
+| `AIGatewayModelsLimited` event | The Agent can use more models than its configuration can list | Refer to [Model access](models.md#limits) |
+| The models that you added in the console disappeared after a restart | The salt key changed | Restore the salt key. Refer to the chart README's [Upgrade contract](/app/cetirun-ai-gateway/chart/README.md#upgrade-contract) |
 
 Do not print or paste key values or token files to diagnose these errors.
 
-Sources: [operator reconcile]({{< repo "app/cetirun-operator/internal/controller/ai_gateway.go" >}}),
-[Copilot model names]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_copilot_merge.go" >}}),
-[shared-model catalog]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_catalog.go" >}}),
-[AI Gateway guard]({{< repo "app/cetirun-ai-gateway/cetirun_ai_gateway/guard.py" >}}),
-[Copilot proxy template]({{< repo "app/cetirun-chart/templates/copilot-proxy.yaml" >}}),
-and the [deployment helper]({{< repo "scripts/cetirun_platform_deploy.py" >}}).
+Sources: [operator reconcile](/app/cetirun-operator/internal/controller/ai_gateway.go),
+[Copilot model names](/app/cetirun-operator/internal/controller/ai_gateway_copilot_merge.go),
+[shared-model catalog](/app/cetirun-operator/internal/controller/ai_gateway_catalog.go),
+[AI Gateway guard](/app/cetirun-ai-gateway/cetirun_ai_gateway/guard.py),
+[Copilot proxy template](/app/cetirun-chart/templates/copilot-proxy.yaml),
+and the [deployment helper](/scripts/cetirun_platform_deploy.py).

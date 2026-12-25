@@ -162,7 +162,7 @@ maintains.
 
 The platform creates the namespace, the HOME PVC, and the Virtual Key of each
 Agent. Do not create them in advance. For the Custom image contract, refer to
-[Custom Agent](../../site/content/en/docs/reference/agent-harness.md#custom-runtime).
+[Custom Agent](../../site/content/en/docs/reference/agent-harness.md#custom-agents).
 
 ## Use the Agents
 

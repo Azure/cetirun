@@ -4,8 +4,8 @@ description: "Set the monthly AI Gateway budgets and request limits of Agents, a
 weight: 22
 ---
 
-Each Agent has its own [virtual key](../../concepts/glossary/#virtual-key) in
-the [AI Gateway](../ai-gateway/). The key has a monthly budget in US dollars.
+Each Agent has its own [virtual key](../concepts/glossary.md#virtual-key) in
+the [AI Gateway](ai-gateway.md). The key has a monthly budget in US dollars.
 There is no token allowance. The AI Gateway counts the spend of every model
 call against the key, and it refuses calls when the spend reaches the budget.
 This page is for platform administrators.
@@ -15,7 +15,7 @@ This page is for platform administrators.
 | Agent | Budget of the key | Who can change it |
 | --- | --- | --- |
 | A standard Agent: an Agent without a Team, or with a Team without an Agent Policy | The operator's `aiGateway.defaultBudget` when the key is created. The default is `10000` USD. The key has no request limits | A platform administrator, in the AI Gateway console. The operator keeps the change |
-| The [CetiAdmin](../cetiadmin/) Agent | `cetiadmin.model.initialMonthlyBudgetUSD` when the key is created. `make deploy` requires this value. `aiGateway.defaultBudget` does not apply | A platform administrator, in the AI Gateway console. The operator keeps the change |
+| The [CetiAdmin](cetiadmin.md) Agent | `cetiadmin.model.initialMonthlyBudgetUSD` when the key is created. `make deploy` requires this value. `aiGateway.defaultBudget` does not apply | A platform administrator, in the AI Gateway console. The operator keeps the change |
 | An Agent of a policy-bound Team | `modelAccess.gatewayBudget.defaultMonthlyUSD` of the Agent Policy, or the `spec.modelAccess.monthlyBudgetUSD` of the Agent, up to `maxMonthlyUSD` of the Agent Policy | A Portal administrator, in the Agent Policy. An admission administrator, with `kubectl`. The operator sets the key budget again after a change in the console |
 
 `aiGateway.defaultBudget` applies only when the operator creates a key. A
@@ -34,7 +34,7 @@ refused for up to ten minutes after the reset time.
 ## What the budget counts
 
 - **Shared models.** Each call is charged at the price of the model. Refer to
-  [Set the price of a model](../ai-gateway/#set-the-price-of-a-model).
+  [Set the price of a model](ai-gateway.md#set-the-price-of-a-model).
 - **GitHub Copilot models.** Each call is charged at the list price of the
   model, from the same budget. This applies also when the subscription of the
   owner pays for the call.
@@ -42,7 +42,7 @@ refused for up to ten minutes after the reset time.
   goes to. The calls of an `llm` or `jev` classifier are also charged. The own
   price of a router in the AI Gateway only passes the check for unpriced models.
 - **Internal tasks.** The internal tasks of OpenClaw count like other calls.
-  Refer to [How Agents receive their models](../models/#how-agents-receive-their-models).
+  Refer to [How Agents receive their models](models.md#how-agents-receive-their-models).
 
 ## When the budget runs out
 
@@ -97,12 +97,12 @@ To restore an Agent before the reset, do one of these steps:
   the maximum of the Agent Policy.
   Only an admission administrator can make this change, and only while the
   Agent is suspended. Refer to
-  [AgentPolicy model access](../../reference/crds/#agentpolicy-model-access).
+  [AgentPolicy model access](../reference/crds.md#agentpolicy-model-access).
 
 To select another HTTP status for an exhausted budget, set
 `budgetExceededStatusCode` of the AI Gateway chart. The chart accepts `402`, `422`,
 and `429`. Refer to the chart README's
-[When a budget runs out]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#when-a-budget-runs-out)
+[When a budget runs out](/app/cetirun-ai-gateway/chart/README.md#when-a-budget-runs-out)
 for the behavior of the Agents with each status.
 
 ## Team totals
@@ -135,7 +135,7 @@ The operator applies a change of only the limits to the keys that exist. It
 does not stop or restart running Agents. A request over a limit gets HTTP 429
 with a `retry-after` header. A TPM limit counts the tokens of finished
 requests. Refer to
-[AgentPolicy rate limits](../../reference/crds/#agentpolicy-rate-limits).
+[AgentPolicy rate limits](../reference/crds.md#agentpolicy-rate-limits).
 
 A per-model limit applies to the model name that the AI Gateway counts:
 
@@ -161,7 +161,7 @@ the operator blocks a key, until the AI Gateway confirms the block, the Portal
 shows **Block pending**. When the AI Gateway lost the record of the key, the
 Portal shows **Key recovery required** with the last spend that the operator
 read. Refer to
-[Recover a missing key record](../ai-gateway/#recover-a-missing-key-record).
+[Recover a missing key record](ai-gateway.md#recover-a-missing-key-record).
 The Portal does not calculate a remaining amount, and it does not show the
 budget of an AI Gateway team. **Budget reached** also appears next to the phase
 of the Agent, because the phase does not change when the budget runs out.
@@ -187,18 +187,18 @@ spend of the budget. For example, the reset of a budget can come up to ten
 minutes after the month starts, and the collection can miss request lines.
 The Portal shows which days the collection did not cover. To configure the usage
 report, refer to
-[The Portal's usage identity](../observability/#the-portals-usage-identity).
+[The Portal's usage identity](observability.md#the-portals-usage-identity).
 For the numbers, refer to
-[AI Gateway usage](../../reference/portal-api/#ai-gateway-usage).
+[AI Gateway usage](../reference/portal-api.md#ai-gateway-usage).
 
 The AI Gateway console shows the spend and the budget of each key, user, and
 team. Refer to
-[Open the console](../ai-gateway/#open-the-console). The key alias of an Agent
+[Open the console](ai-gateway.md#open-the-console). The key alias of an Agent
 is `cetirun-<agent>-<agent UID>`. The request log and the metrics of the
 AI Gateway also record the spend. Refer to
-[Logs and metrics](../ai-gateway/#logs-and-metrics).
+[Logs and metrics](ai-gateway.md#logs-and-metrics).
 
-With the [ADX-Mon collection](../observability/), the function
+With the [ADX-Mon collection](observability.md), the function
 `GatewayRequests()` of the logs database gives one row for each call. For
 example, this query shows the calls and the spend of each Agent, owner, Team,
 and model since midnight UTC:
@@ -218,12 +218,12 @@ of each key. Counters such as `litellm_spend_metric_total` restart from zero
 when an AI Gateway Pod restarts. Use the metrics for trends and alerts. For
 exact spend, use the request log or the daily totals of the AI Gateway. Refer
 to the chart README's
-[Request log and metrics]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#request-log-and-metrics).
+[Request log and metrics](/app/cetirun-ai-gateway/chart/README.md#request-log-and-metrics).
 
 The budget totals of the keys do not depend on the retention of the spend log.
 
-Sources: [key budgets and teams]({{< repo "app/cetirun-operator/internal/controller/ai_gateway.go" >}}),
-[AI Gateway client]({{< repo "app/cetirun-operator/internal/aigateway/client.go" >}}),
-[operator values]({{< repo "app/cetirun-operator/chart/values.yaml" >}}),
-[AI Gateway values]({{< repo "app/cetirun-ai-gateway/chart/values.yaml" >}}),
-and [log query functions]({{< repo "infra/cluster/modules/adx/cetirun-logs.kql" >}}).
+Sources: [key budgets and teams](/app/cetirun-operator/internal/controller/ai_gateway.go),
+[AI Gateway client](/app/cetirun-operator/internal/aigateway/client.go),
+[operator values](/app/cetirun-operator/chart/values.yaml),
+[AI Gateway values](/app/cetirun-ai-gateway/chart/values.yaml),
+and [log query functions](/infra/cluster/modules/adx/cetirun-logs.kql).

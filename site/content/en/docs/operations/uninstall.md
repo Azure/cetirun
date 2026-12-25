@@ -9,7 +9,7 @@ page. The Operator must run while you delete the Agents in step 3.
 
 > **Warning:** These steps delete the Agents, their HOME volumes, and the
 > platform. Before you start, make a backup of the data that you keep, as
-> [Make and restore backups](../backup-restore/) shows. Get authorization for the
+> [Make and restore backups](backup-restore.md) shows. Get authorization for the
 > target environment, and review each command before you run it.
 
 ## 1. Stop new use
@@ -26,7 +26,7 @@ in `sandboxAdmission.adminUsers`, or a member of a group in `adminGroups`. Only
 admission administrators can change the CetiAdmin configuration. The Operator
 revokes the access of CetiAdmin and stops its Agent. The stopped Agent and its
 HOME stay. Refer to
-[Disable CetiAdmin](../cetiadmin/#disable-cetiadmin).
+[Disable CetiAdmin](cetiadmin.md#disable-cetiadmin).
 
 ## 3. Delete the Agents
 
@@ -71,7 +71,7 @@ helm uninstall cetirun-istio -n cetirun-istio
 
 If you used `publicTLS` with `certManager.mode: install`, the cert-manager
 release stays. Uninstall it only if no other workload uses it. Refer to
-[Existing certificates and retirement](../public-ingress/#existing-certificates-and-retirement).
+[Existing certificates and retirement](public-ingress.md#existing-certificates-and-retirement).
 
 ## 5. Remove the mesh provider
 
@@ -130,7 +130,7 @@ sure that nothing else uses them:
 - The Entra applications: the Portal sign-in application, the Agent Identity
   Blueprint, and the Authorization application. Also their federated
   credentials and the provider registrations. Refer to
-  [Verify, operate, and remove](../entra-agent-identity/#verify-operate-and-remove).
+  [Verify, operate, and remove](entra-agent-identity.md#verify-operate-and-remove).
 - The encryption identity and the Key Vault key. Remove them only after you
   remove the encrypted records and the backups that need them.
 - The DNS records, or the DNS label of the ingress Public IP.

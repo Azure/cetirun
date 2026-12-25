@@ -1,0 +1,10 @@
+<!--
+Copyright (c) Microsoft Corporation.
+Licensed under the MIT License.
+-->
+{{- printf "<h%d id=\"%s\">" .Level (htmlEscape .Anchor) | safeHTML -}}
+{{- with .Page.Params.legacyAnchors -}}
+  {{- with index . $.Anchor }}<span id="{{ . }}"></span>{{ end -}}
+{{- end -}}
+{{- .Text -}}
+{{- printf "</h%d>" .Level | safeHTML }}

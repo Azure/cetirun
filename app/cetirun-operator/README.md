@@ -1521,7 +1521,7 @@ contract: one Agent Policy, allowed Sandboxes, and a creation default. Partial
 configuration is not a legacy fallback. Sandbox Agents
 must explicitly request model sources. They must have an allowed Sandbox and
 current authorization. Custom must have the common executor and an explicitly
-AI Gateway-qualified image. See the [Custom contract](../../site/content/en/docs/reference/agent-harness.md#policy-governed-custom-execution).
+AI Gateway-qualified image. See the [Custom contract](../../site/content/en/docs/reference/agent-harness.md#custom-sandbox-agents).
 
 Portal creation accepts legacy Teams without a default Sandbox. If the AI
 Gateway is disabled, it also accepts no Team, as before. If the AI Gateway is

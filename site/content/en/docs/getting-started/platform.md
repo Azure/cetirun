@@ -2,6 +2,9 @@
 title: "Install CetiRun"
 description: "Prepare AKS, identity, networking, and storage, and then install the CetiRun platform with make deploy."
 weight: 30
+legacyAnchors:
+  4-select-the-release-artifacts: publish-the-images-and-charts
+  7-run-the-plan-and-the-deployment: platform-chart
 ---
 
 `make deploy` installs CetiRun on an AKS cluster that you prepare. It installs
@@ -24,14 +27,14 @@ for development and standalone use. Refer to
 > target subscription, Kubernetes context, costs, and access policies. The
 > scripts create or update cloud and cluster resources.
 
-The [installation checklist](../../operations/install-checklist/) shows all
+The [installation checklist](../operations/install-checklist.md) shows all
 steps on one page, with the result of each step and how to verify it. To
 validate the charts locally without a deployment of resources, follow
-[Run local checks](../local-checks/).
+[Run local checks](local-checks.md).
 
 To run only the AI Gateway for agents that you operate yourself, install its
 chart on its own instead. The
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#install)
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#install)
 tells you how to publish its image and chart and how to install it. It also
 covers smart routing of models and the first call from a client.
 
@@ -58,7 +61,7 @@ it does not find newer releases or track `latest`.
 ### Cluster requirements
 
 The table applies to the default AKS installation with Kata. For AKS Flex
-nodes, start with [Flex node installation on AKS](../../operations/aks-flex/)
+nodes, start with [Flex node installation on AKS](../operations/aks-flex.md)
 before you create the cluster. It uses a different network and HOME storage.
 
 | Requirement | Why it matters |
@@ -68,14 +71,14 @@ before you create the cluster. It uses a different network and HOME storage.
 | Managed Istio traffic redirection set to `InitContainers` | Agents run in Kata VM-isolated Pods. With CNI chaining, the `istio-validation` init container of these Pods fails, and the Agent does not start |
 | OIDC issuer and Workload Identity | Federated identity for OAuth2 Proxy and Agent Identity |
 | Azure Disk CSI and the `default` StorageClass | Default persistent HOME volumes |
-| Blob CSI, a Blob NFS StorageClass such as `azureblob-nfs-premium`, and a Blob NFS storage account and container | Shared skills volumes. They are optional. Without them, leave out the `sharedSkills` block of the environment file. Refer to [Shared skills storage for `make deploy`](../../operations/storage/#shared-skills-storage-for-make-deploy) |
+| Blob CSI, a Blob NFS StorageClass such as `azureblob-nfs-premium`, and a Blob NFS storage account and container | Shared skills volumes. They are optional. Without them, leave out the `sharedSkills` block of the environment file. Refer to [Shared skills storage for `make deploy`](../operations/storage.md#shared-skills-storage-for-make-deploy) |
 | A compatible `kata-vm-isolation` RuntimeClass | The Agent chart sets `runtimeClassName: kata-vm-isolation`. Keep this value unless you qualified another isolated runtime |
-| Kata node pools and Azure CNI powered by Cilium | Agents of Teams created in the portal run in a Sandbox. Refer to [Policy-bound Teams](../../operations/policy-teams/) |
+| Kata node pools and Azure CNI powered by Cilium | Agents of Teams created in the portal run in a Sandbox. Refer to [Policy-bound Teams](../operations/policy-teams.md) |
 | Enforced Kubernetes NetworkPolicy and necessary admission APIs | Runtime isolation rules and the default exec-denial policy |
 | Accessible images and versioned OCI agent chart | Operator fetches the agent chart, and then nodes pull images |
 | Entra ID app, allowed groups, federated credential | Portal sign-in and group-based sign-in access |
 | User names that give a valid Portal alias | The Portal refuses other users. Refer to [User names](#user-names) |
-| Apex DNS and a TLS certificate that matches it. Wildcard names if you use them | Portal, Agent routes, and apex `/oauth2/callback`. Optional `publicTLS` in [Public DNS and TLS](../../operations/public-ingress/) can prepare one exact hostname during `make deploy` |
+| Apex DNS and a TLS certificate that matches it. Wildcard names if you use them | Portal, Agent routes, and apex `/oauth2/callback`. Optional `publicTLS` in [Public DNS and TLS](../operations/public-ingress.md) can prepare one exact hostname during `make deploy` |
 
 Each Agent release creates a `ValidatingAdmissionPolicy` that denies
 `kubectl exec`. As a result, the
@@ -94,7 +97,7 @@ The first list must contain `validatingadmissionpolicies` and
 `authorizationpolicies` and `peerauthentications`. A successful render does not
 show that a Kubernetes distribution is supported.
 
-The [cluster template]({{< repo "infra/cluster/modules/aks-cluster.bicep" >}})
+The [cluster template](/infra/cluster/modules/aks-cluster.bicep)
 sets the managed Istio traffic redirection to `InitContainers`. If you use a
 cluster that the template did not create, read the setting with the API
 version of the template:
@@ -110,9 +113,9 @@ az resource show --resource-group example-rg --name example-cluster \
 If the output is not `InitContainers`, set this property of the cluster before
 you install CetiRun.
 
-Sources: [agent chart values]({{< repo "app/cetirun-chart/values.yaml" >}}),
-[exec policy]({{< repo "app/cetirun-chart/templates/deny-exec-policy.yaml" >}}),
-and [operator RBAC]({{< repo "app/cetirun-operator/chart/templates/clusterrole.yaml" >}}).
+Sources: [agent chart values](/app/cetirun-chart/values.yaml),
+[exec policy](/app/cetirun-chart/templates/deny-exec-policy.yaml),
+and [operator RBAC](/app/cetirun-operator/chart/templates/clusterrole.yaml).
 The chart does not create the RuntimeClass, CSI driver, or Istio control plane.
 
 ### User names
@@ -144,7 +147,7 @@ default.
 | Python with PyYAML | Python 3.9 or later. CI tests `make deploy` with the Python and PyYAML of the `ubuntu-latest` runner image | `make deploy` and the helpers |
 | Helm | Helm 3. CI tests use Helm 3.22.0 | Renders and installs the charts |
 | kubectl | No more than one minor version from the cluster | `make deploy` stops if the versions are farther apart |
-| kubelogin | A version that `az aks install-cli` installs | Entra sign-in for kubectl. Refer to [Connect to the cluster](../../operations/infrastructure/#connect-to-the-cluster) |
+| kubelogin | A version that `az aks install-cli` installs | Entra sign-in for kubectl. Refer to [Connect to the cluster](../operations/infrastructure.md#connect-to-the-cluster) |
 | OpenSSL | The examples of the identity pages use OpenSSL 3 | Certificate checks before `make deploy` writes |
 | Docker with Buildx | A version that supports `docker buildx imagetools inspect` | `make deploy` reads the image manifests. `make publish` builds the images |
 | Azure CLI with Bicep | CI tests use Bicep 0.47.16 | The cluster and storage helpers, and Azure DNS for `publicTLS` |
@@ -169,17 +172,17 @@ different permissions.
 | --- | --- | --- |
 | Cluster helper | Register the `ManagedGatewayAPIPreview` feature and the `Microsoft.ContainerService` and `Microsoft.Kusto` resource providers. Create resource groups | Subscription |
 | Cluster helper | Deploy AKS and the Azure Data Explorer resources of the ADX-Mon collection, for example as Contributor | Cluster resource group, and `adxResourceGroupName` if it names another resource group |
-| Cluster helper | Write to `kube-system`, for example with **Azure Kubernetes Service RBAC Cluster Admin**. Assign this role before the helper runs | Cluster resource group, because the cluster does not exist yet. Refer to [Helper side effects](../../operations/infrastructure/#helper-side-effects) |
+| Cluster helper | Write to `kube-system`, for example with **Azure Kubernetes Service RBAC Cluster Admin**. Assign this role before the helper runs | Cluster resource group, because the cluster does not exist yet. Refer to [Helper side effects](../operations/infrastructure.md#helper-side-effects) |
 | Storage helper | Update the service endpoints of the node subnet. Deploy the storage account | The node subnet, and the storage resource group |
 | kubectl, Helm, and `make deploy` | Create cluster-scoped objects, namespaces, and Secrets, for example with **Azure Kubernetes Service RBAC Cluster Admin** | Cluster |
-| Registry | Pull access; public MCR needs no credentials. Push access only when publishing | The selected registry. Refer to [Registry access](../../operations/artifacts/#registry-access) |
-| Portal sign-in | Register an application, assign groups, add a federated credential, and grant admin consent, for example as Cloud Application Administrator | Entra tenant. Refer to [Istio authentication](../../operations/istio/#prepare-identity-dns-and-tls) |
-| Agent Identity | Create the Blueprint, the Authorization application, and their federated credentials | Entra tenant. Refer to [Prepare Microsoft Entra Agent Identity](../../operations/entra-agent-identity/) |
-| Encryption key | Create the Key Vault key and assign its roles | Key Vault. Refer to [Prepare Agent connections](../../operations/agent-identity/) |
+| Registry | Pull access; public MCR needs no credentials. Push access only when publishing | The selected registry. Refer to [Registry access](../operations/artifacts.md#registry-access) |
+| Portal sign-in | Register an application, assign groups, add a federated credential, and grant admin consent, for example as Cloud Application Administrator | Entra tenant. Refer to [Istio authentication](../operations/istio.md#prepare-identity-dns-and-tls) |
+| Agent Identity | Create the Blueprint, the Authorization application, and their federated credentials | Entra tenant. Refer to [Prepare Microsoft Entra Agent Identity](../operations/entra-agent-identity.md) |
+| Encryption key | Create the Key Vault key and assign its roles | Key Vault. Refer to [Prepare Agent connections](../operations/agent-identity.md) |
 
 The default node pools need 352 vCPUs of the Dsv6 family at their minimum
 counts. Before you deploy, compare this with the vCPU quota of the region, as
-[Check the vCPU quota](../../operations/capacity/#check-the-vcpu-quota) shows.
+[Check the vCPU quota](../operations/capacity.md#check-the-vcpu-quota) shows.
 
 ### Environments and namespaces
 
@@ -197,7 +200,7 @@ the Portal does not show the access links of Custom Agents.
 
 ## 1. Prepare the cluster
 
-[Infrastructure](../../operations/infrastructure/) covers the
+[Infrastructure](../operations/infrastructure.md) covers the
 Bicep inputs and helper side effects. The cluster and storage helpers expect
 `.bicepparam` files that you write. The repository does not include these
 files. Set `PARAM_FILE` explicitly to your reviewed file.
@@ -223,12 +226,12 @@ reads the AI Gateway usage: its output `adxPortalUsageClientId` gives the
 optional `observability.portal` block. Use `adxPortalUsage` only while the logs
 database holds the data of this CetiRun cluster alone. Refer to the
 prerequisites in
-[Monitoring and logs](../../operations/observability/#prerequisites).
+[Monitoring and logs](../operations/observability.md#prerequisites).
 
 ## 2. Configure authentication and storage
 
-Follow [Istio authentication](../../operations/istio/) and
-[persistent storage](../../operations/storage/). On the Istio page, do only
+Follow [Istio authentication](../operations/istio.md) and
+[persistent storage](../operations/storage.md). On the Istio page, do only
 the identity, DNS, and certificate steps. `make deploy` installs and upgrades
 the CetiRun Istio release. Do not also run `infra/istio/deploy.sh` or a direct
 Helm installation of the Istio chart on the same cluster.
@@ -263,7 +266,7 @@ Before the first deployment, also review these settings:
 - **Shared skills:** Shared skills storage is optional, and it is separate
   from Agent HOME PVCs. To use it, provision it before the first run, and set
   the `sharedSkills` fields, as
-  [Shared skills storage for `make deploy`](../../operations/storage/#shared-skills-storage-for-make-deploy)
+  [Shared skills storage for `make deploy`](../operations/storage.md#shared-skills-storage-for-make-deploy)
   shows.
 - **Internal network exceptions:** `networkPolicy.allowedInternalCIDRs` is
   empty by default. Add an entry only for an internal destination that you
@@ -273,19 +276,19 @@ Before the first deployment, also review these settings:
   you change `blockedCIDRs`.
 - **npm registry:** runtime npm skills install from the public npm registry.
   To use your approved registry, refer to
-  [Shared skills mounts](../../operations/storage/#shared-skills-mounts).
+  [Shared skills mounts](../operations/storage.md#shared-skills-mounts).
 - **Outbound traffic:** Istio ServiceEntries are not an outbound allowlist. To
   restrict outbound traffic, configure the network controls of an Agent Policy.
 - **Old installations:** if an installation used the old shared blacklist,
   follow the
-  [retired-filter cleanup procedure](../../operations/istio/#retired-shared-blacklist)
+  [retired-filter cleanup procedure](../operations/istio.md#retired-shared-blacklist)
   when you upgrade it.
 
 ## 3. Prepare Agent Identity and admission
 
 `make deploy` installs the platform with Agent connections and Agent Identity.
 Before you run it, complete the steps of
-[Prepare Agent connections](../../operations/agent-identity/).
+[Prepare Agent connections](../operations/agent-identity.md).
 It covers the separate Broker, Key Vault, MCP certificates and trust, provider
 registrations, and Entra lifecycle configuration. `make deploy` does not
 provision these external resources.
@@ -296,7 +299,7 @@ disables one of these features, the run stops. As a result, the Entra parts of
 that setup are not optional with `make deploy`. These parts are the Agent
 Identity Blueprint, the Authorization application, the encryption identity, and
 the Key Vault key. GitHub and Google connections stay optional. Refer to
-[What `make deploy` requires](../../operations/agent-identity/#what-make-deploy-requires).
+[What `make deploy` requires](../operations/agent-identity.md#what-make-deploy-requires).
 
 Also prepare these items:
 
@@ -304,14 +307,14 @@ Also prepare these items:
   client ID of the Agent Identity Blueprint, unless another operator
   integration must use a different identity. `make deploy` stops if the value is
   empty. Refer to
-  [Federate the AKS workloads to the Blueprint](../../operations/entra-agent-identity/#federate-the-aks-workloads-to-the-blueprint).
+  [Federate the AKS workloads to the Blueprint](../operations/entra-agent-identity.md#federate-the-aks-workloads-to-the-blueprint).
 - The Sandbox admission certificate. Refer to
-  [the admission certificate](../../operations/policy-teams/#the-admission-certificate).
+  [the admission certificate](../operations/policy-teams.md#the-admission-certificate).
 
 `make deploy` reads the Secrets in the cluster before it writes. It does not
 examine the Entra applications or the Key Vault key.
 
-## 4. Select the release artifacts {#publish-the-images-and-charts}
+## 4. Select the release artifacts
 
 In the environment file (step 6), set `release` to match the selected tag.
 For `v0.2.4`:
@@ -325,10 +328,10 @@ release:
 
 Replace `gitSHA` with the full commit ID from the selected tag's clone. For
 another release, also set `version` from its tag. Check
-[MCR access](../../operations/artifacts/#use-official-mcr-artifacts) and set the
-[approved Custom image digests](../../operations/artifacts/#use-the-artifacts-with-make-deploy).
+[MCR access](../operations/artifacts.md#use-official-mcr-artifacts) and set the
+[approved Custom image digests](../operations/artifacts.md#use-the-artifacts-with-make-deploy).
 For a custom build or private registry, follow the optional
-[publication procedure](../../operations/artifacts/#publish-the-images-and-charts).
+[publication procedure](../operations/artifacts.md#publish-the-images-and-charts).
 
 ## 5. Create the AI Gateway Secrets
 
@@ -340,7 +343,7 @@ namespace, `cetirun-system`.
 
 The commands use the current context of your kubeconfig. First make sure that
 `kubectl config current-context` shows the value of `target.context`. Refer to
-[Connect to the cluster](../../operations/infrastructure/#connect-to-the-cluster).
+[Connect to the cluster](../operations/infrastructure.md#connect-to-the-cluster).
 
 Do not type a provider key on a command line, because the shell history keeps
 the command. Write the keys in an environment file outside the repository, with
@@ -374,9 +377,9 @@ generate.
 
 Do not change the salt key later. If it changes, the models that were added in
 the AI Gateway console disappear. Keep a copy of this Secret in protected
-storage. Refer to [Make and restore backups](../../operations/backup-restore/) and
+storage. Refer to [Make and restore backups](../operations/backup-restore.md) and
 to the AI Gateway chart's
-[Credentials]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#credentials).
+[Credentials](/app/cetirun-ai-gateway/chart/README.md#credentials).
 
 Each `api_key: os.environ/<NAME>` in the models reads the key `<NAME>` of the
 provider-key Secret. The example environment file uses `AZURE_OPENAI_KEY` for
@@ -411,7 +414,7 @@ With the default `modelRouting.mode: auto`, `make deploy` requires the
 deployment does not work, `auto` sends each request to its default model. Each
 request to `auto` can cause a classifier call of up to 32,768 tokens. Size the
 capacity of the deployment for this traffic. Refer to
-[Choose a classifier](../../operations/smart-routing/#choose-a-classifier).
+[Choose a classifier](../operations/smart-routing.md#choose-a-classifier).
 
 To deploy before classifier quota is available, set `modelRouting.mode: direct`
 in the environment file. In this mode, `make deploy` refuses `auto`,
@@ -428,15 +431,15 @@ not work in this mode.
 ## 6. Write the environment file
 
 Write the environment file outside the repository. Start from the
-[synthetic example]({{< repo "app/cetirun-platform/ci/deployment-example.yaml" >}}),
+[synthetic example](/app/cetirun-platform/ci/deployment-example.yaml),
 and replace every value in it. The example uses the Secret names of this page
 and of the pages that the steps above link to. If you use other names, change
 them in the file. The
-[platform chart README]({{< repo "app/cetirun-platform/README.md" >}}#deploy-the-platform)
+[platform chart README](/app/cetirun-platform/README.md#deploy-the-platform)
 describes each input of the environment file.
 
 The example's registry, version, Git SHA, and digests are test data. Replace
-them as [step 4](#publish-the-images-and-charts) shows; keeping them overrides
+them as [step 4](#4-select-the-release-artifacts) shows; keeping them overrides
 the defaults.
 
 Put the Helm values of each release under its `values` field, for
@@ -489,17 +492,17 @@ these inputs before the first run:
   CetiAdmin, use `platform.values.cetirun-portal.admins.objectIDs` for users or
   `platform.values.cetirun-portal.admins.groupIDs` for groups in the configured
   tenant. Admin groups are independent of login access groups and require
-  [verified group claims](../../operations/portal-administration/#portal-administrators).
+  [verified group claims](../operations/portal-administration.md#portal-administrators).
   Portal administrators create Teams, Agent Policies, and Sandboxes; aliases
   alone never grant this access.
 - `identityRealm` names the authentication realm of Portal Chat history, for
   example `entra:<tenant-id>`. Keep it stable. A new value selects a different
   history partition in each browser, and users do not see their earlier
-  history. Refer to [Enable Portal Chat](../../operations/portal-chat/).
+  history. Refer to [Enable Portal Chat](../operations/portal-chat.md).
 - `istio.values.allowedGroups` lists the object IDs of the Entra groups that
   can sign in, separated by commas. These are the groups that you assign to
   the Portal sign-in application. Refer to
-  [Istio authentication](../../operations/istio/#prepare-identity-dns-and-tls).
+  [Istio authentication](../operations/istio.md#prepare-identity-dns-and-tls).
 - `platform.values.cetirun-operator.sandboxAdmission` names the admission
   certificate. It also names the admission administrators who can write
   policy-bound configuration with `kubectl`. A later run cannot change these
@@ -507,14 +510,14 @@ these inputs before the first run:
   Use an Entra group in `adminGroups`, so that a change of staff needs only a
   change of group membership. To read the names and groups that Kubernetes
   receives, use `kubectl auth whoami`. Refer to
-  [the admission certificate](../../operations/policy-teams/#the-admission-certificate).
+  [the admission certificate](../operations/policy-teams.md#the-admission-certificate).
 - `platform.values.cetirun-operator.cetiadmin` configures CetiAdmin, the Hermes
   operations Agent that the operator deploys and that `make deploy` enables by
   default. CetiAdmin can read the Secrets of each standard Agent and run
   commands in its Pods. Set its owner, its initial monthly budget, and its
   access to the Kubernetes API, or set `enabled: false`. Its `owner.alias` must
   be the same as `ownerAlias`. The default model of CetiAdmin is `auto`. Before
-  you set these values, read [CetiAdmin](../../operations/cetiadmin/).
+  you set these values, read [CetiAdmin](../operations/cetiadmin.md).
 - `cetiadmin.kubernetes.apiAudience` is the token audience that CetiAdmin uses
   for the Kubernetes API. The API server must accept it, and it must be
   different from the Connections MCP audience. When the environment file does
@@ -554,39 +557,39 @@ these inputs before the first run:
 - `platform.values.cetirun-operator.aiGateway.defaultBudget` sets the initial
   monthly AI Gateway budget of each standard Agent, 10000 USD by default. No
   Agent Policy limits these Agents. Refer to
-  [Policy-bound Teams](../../operations/policy-teams/).
+  [Policy-bound Teams](../operations/policy-teams.md).
 - `platform.values.cetirun-ai-gateway.models` holds the shared models. It must
   contain callable models. The default `modelRouting.mode: auto` also requires
   the smart-routing model `auto`, which uses the decision model
   `decision-1` as its classifier. The `base_model` of `decision-1` must be
   `azure_ai/Microsoft-Decision-1`. Refer to
-  [Smart routing](../../operations/smart-routing/).
+  [Smart routing](../operations/smart-routing.md).
 - `platform.values.cetirun-ai-gateway.postgresql.bundled.persistence` sets the
   StorageClass and the size of the AI Gateway's database. A later run cannot
   change them. `make deploy` always installs the AI Gateway with its bundled
   PostgreSQL and Valkey. It refuses `bundled.enabled: false` for either of
   them. For managed databases, install the platform chart directly. Refer to
   the AI Gateway chart's
-  [Bundled or your own]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#bundled-or-your-own).
+  [Bundled or your own](/app/cetirun-ai-gateway/chart/README.md#bundled-or-your-own).
 - `platform.values.cetirun-ai-gateway.resources` reserves CPU and memory for
   each AI Gateway Pod. The chart reserves none. Set it, and the resources of
   the bundled PostgreSQL and Valkey, before you serve users. Refer to the
-  AI Gateway chart's [Resources]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#resources).
+  AI Gateway chart's [Resources](/app/cetirun-ai-gateway/chart/README.md#resources).
 - LiteLLM's spend log in the AI Gateway's database keeps the prompt and the
   response of each call. By default, it keeps them for seven days. To keep
   only the metadata of each call, set
   `platform.values.cetirun-ai-gateway.spendLogs.storePrompts: false`. Refer to
-  [the platform values](../../reference/helm/#platform-chart). To keep them in
+  [the platform values](../reference/helm.md#platform-chart). To keep them in
   Azure Data Explorer instead of the spend log, set
   `platform.values.cetirun-ai-gateway.content`, as
-  [Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer)
+  [Content in Azure Data Explorer](/app/cetirun-ai-gateway/chart/README.md#content-in-azure-data-explorer)
   shows.
 - `platform.values.cetirun-portal.features.maxInstancesPerUser` limits the
   Agents of each user. The default is `1`, and `0` removes the limit. The
   limit also applies to Portal administrators. CetiAdmin does not count
   toward the limit of its owner.
 
-## 7. Run the plan and the deployment {#platform-chart}
+## 7. Run the plan and the deployment
 
 `make deploy` runs `scripts/cetirun-platform-deploy.sh` with one environment
 file. Run the offline plan first. Then run the deployment:
@@ -620,7 +623,7 @@ These problems occur only when a component uses the resource.
 If a step fails, `make deploy` stops. The message names the command of that
 step, but it does not show the output of the tool, because that output can
 contain rendered Secrets. Refer to
-[When make deploy fails](../../operations/troubleshooting/#when-make-deploy-fails).
+[When make deploy fails](../operations/troubleshooting.md#when-make-deploy-fails).
 
 `make deploy` does not install managed Istio, external credentials, Agents, or
 Agent data that is kept. When `publicTLS` is enabled, it can install the
@@ -637,14 +640,14 @@ that `make deploy` renders. If they are not equal, the run stops. A release that
 `infra/istio/deploy.sh` installs is not equal, even with
 `PORTAL_AUTH_NAMESPACE=cetirun-system`, because the helper does not enable
 Portal mTLS. Refer to
-[portal ownership endpoint](../../operations/istio/#portal-ownership-endpoint).
+[portal ownership endpoint](../operations/istio.md#portal-ownership-endpoint).
 
 When upgrading from a chart without the OAuth2 Proxy PodDisruptionBudget,
 upgrade the external release first, or set
 `istio.values.oauth2Proxy.podDisruptionBudget.enabled: false` in the environment
 file. Otherwise the missing budget stops preflight before any write. Keep the
 configured replica count consistent with the external release. Refer to
-[authentication availability](../../operations/istio/#authentication-availability-during-node-maintenance)
+[authentication availability](../operations/istio.md#authentication-availability-during-node-maintenance)
 for the budget, placement, and upgrade constraints.
 
 ## 8. Verify the deployment
@@ -656,7 +659,7 @@ make deploy-verify DEPLOY_CONFIG=/absolute/path/environment.yaml
 ```
 
 It examines the public endpoint without writing resources. Refer to
-[Public DNS and TLS](../../operations/public-ingress/#deploy-and-verify). For a
+[Public DNS and TLS](../operations/public-ingress.md#deploy-and-verify). For a
 certificate that you supply, there is no similar command.
 
 `make deploy` already waited for every workload of the three releases. Make
@@ -719,7 +722,7 @@ them.
 | Connect a provider account, if you registered a provider | The connection shows in the Portal |
 
 Examine pod sidecar injection as well as namespace labels. Review the
-[same-origin sign-out checks](../../operations/istio/#prepare-identity-dns-and-tls).
+[same-origin sign-out checks](../operations/istio.md#prepare-identity-dns-and-tls).
 Test both successful and denied requests.
 
 Before you enable Tailscale, shared storage, and cloud log collection for
@@ -732,7 +735,7 @@ users, test them separately.
 2. Make sure that the user names in the allowed groups give valid aliases, as
    [User names](#user-names) describes.
 3. Then give users the portal address and the
-   [first-instance guide](../first-instance/).
+   [first-instance guide](first-instance.md).
 4. Tell users the number of Agents that each user can create.
 5. Tell users the Agent types that they can create. `make deploy` allows
    Hermes, OpenClaw, and Custom Agents.
@@ -741,13 +744,13 @@ A Team is optional for a new agent. An agent without a Team can use every
 shared conversational model, including `auto` when automatic routing is
 configured. No Agent Policy applies to it, and every signed-in user can select
 any Team. For the models that each Agent gets, refer to
-[Model access](../../operations/models/).
+[Model access](../operations/models.md).
 
 A Portal administrator creates Teams in the Portal's administration pages, with an
 Agent Policy and a Sandbox. The Agents of such a Team run in its Sandbox, after
-you configure [Policy-bound Teams](../../operations/policy-teams/). A Team can
+you configure [Policy-bound Teams](../operations/policy-teams.md). A Team can
 also give its Agents its own smart-routing models. To configure them, continue with
-[Smart routing](../../operations/smart-routing/).
+[Smart routing](../operations/smart-routing.md).
 
 ## Change the deployment
 
@@ -756,10 +759,10 @@ not change the admission administrators, and it does not remove the Sandbox
 settings that are in effect. If the file tries to do this, the run stops. A
 run that changes the CetiAdmin configuration, for example an upgrade, needs
 the identity of an admission administrator. Refer to
-[Before you upgrade](../../operations/upgrade/#before-you-upgrade).
+[Before you upgrade](../operations/upgrade.md#before-you-upgrade).
 Sandbox execution stays disabled until you enable it, as
-[Policy-bound Teams](../../operations/policy-teams/) shows. The
-[Skill Marketplace](../../operations/skill-marketplace/) is optional. A later
+[Policy-bound Teams](../operations/policy-teams.md) shows. The
+[Skill Marketplace](../operations/skill-marketplace.md) is optional. A later
 `make deploy` run enables it, together with Sandbox execution or after it.
 
 A change to the models replaces the AI Gateway Pods. When a shared model is
@@ -767,10 +770,10 @@ added or removed, or when its limits change, the Agents that can use that model
 restart one time. Before you remove a shared model, remove its name from each
 Agent Policy that allows it. Otherwise, the operator stops the Agents of that
 Agent Policy. Refer to
-[When model changes reach Agents](../../operations/ai-gateway/#when-model-changes-reach-agents).
+[When model changes reach Agents](../operations/ai-gateway.md#when-model-changes-reach-agents).
 
 To upgrade CetiRun to a new version, follow
-[Upgrade CetiRun](../../operations/upgrade/).
+[Upgrade CetiRun](../operations/upgrade.md).
 
 ### Upgrading runtime registry configuration
 
@@ -790,7 +793,7 @@ or arrange a maintenance window. After you upgrade the Operator, Portal, and
 CRDs, upgrade the pinned agent chart of each affected Agent. Use a version
 that advertises managed-registry support. Then configure the per-Agent
 credentials through the
-[Registry API](../../reference/agent-harness/#installation-and-api). Agent
+[Registry API](../reference/agent-harness.md#installation-and-api). Agent
 credentials that already exist can also be replaced through Portal. A raw pull
 Secret is not automatically adopted or copied into the managed source
 namespace.
@@ -826,7 +829,7 @@ environment file, then defaults (MCR and the version in
 
 Use the same values for the plan and the deployment. `make deploy-plan` is
 offline; check `release` and `releaseOrigins` in its output. Refer to the
-[platform chart README]({{< repo "app/cetirun-platform/README.md" >}}#override-release-coordinates-for-a-test-build).
+[platform chart README](/app/cetirun-platform/README.md#override-release-coordinates-for-a-test-build).
 
 ## Values that make deploy sets
 
@@ -921,8 +924,8 @@ The component charts are for development and standalone installations. Do not
 install them over the resources of a `make deploy` installation, because the
 platform chart does not adopt resources that standalone Helm releases own. To
 install the platform chart directly with Helm, refer to
-[Use the component chart directly]({{< repo "app/cetirun-platform/README.md" >}}#use-the-component-chart-directly)
-and to the [platform values](../../reference/helm/#platform-chart).
+[Use the component chart directly](/app/cetirun-platform/README.md#use-the-component-chart-directly)
+and to the [platform values](../reference/helm.md#platform-chart).
 
 ### Independent component charts
 
@@ -943,12 +946,12 @@ This render runs without cluster or registry access. The operator chart
 enables CetiAdmin by default. An enabled CetiAdmin needs owner, budget,
 Kubernetes API, and admission inputs, so this render disables it. During
 installation, examine artifact availability and rollout status. For the agent
-chart, refer to [Offline rendering](../../reference/helm/#offline-rendering).
+chart, refer to [Offline rendering](../reference/helm.md#offline-rendering).
 
 The operator helper sets no CetiAdmin values, so the example below disables
 CetiAdmin with `HELM_SET_ARGS`. To install CetiAdmin, use a direct Helm
 installation with a reviewed values file instead. Supply the inputs that
-[CetiAdmin](../../operations/cetiadmin/#configure-cetiadmin) lists.
+[CetiAdmin](../operations/cetiadmin.md#configure-cetiadmin) lists.
 
 After you complete the prerequisites, run the deployment scripts from the
 repository root. Before you run these commands, replace all example values:
@@ -975,7 +978,7 @@ Use verified image digests through `IMAGE_DIGEST`. `CHART_VERSION` selects the c
 `CETIRUN_CHART_VERSION` selects the agent chart. `IMAGE_TAG`/`IMAGE_DIGEST`
 pin only the component that you install, not the runtime images.
 
-The [operator helper]({{< repo "app/cetirun-operator/deploy/deploy.sh" >}})
+The [operator helper](/app/cetirun-operator/deploy/deploy.sh)
 examines the StorageClass and the shared Istio `Gateway` before it installs the
 operator.
 The operator chart bundles all four CRDs as ordinary templates.
@@ -986,9 +989,9 @@ The default compatible admission mode tolerates newer CR fields. It does not
 disable the validation or authorization that already exists. No external CRD
 apply script is necessary for compatible schema changes. Before you upgrade an
 installation that already exists, review
-[API compatibility](../../reference/crds/#existing-installations).
+[API compatibility](../reference/crds.md#existing-installations).
 
-The [portal helper]({{< repo "app/cetirun-portal/deploy/deploy.sh" >}})
+The [portal helper](/app/cetirun-portal/deploy/deploy.sh)
 expects that the operator/CRDs are prepared separately. It also labels its
 namespace for Istio injection. Set `ISTIO_REV` to the actual installed revision
 instead of its built-in `asm-1-27`. Supply `ISTIO_HOST`, `ENTRA_TENANT_ID`, and
@@ -1003,7 +1006,7 @@ operator or portal rollout.
 the installation offline. Images and the operator-managed agent chart must
 still be available.
 
-Review [chart configuration](../../reference/helm/) for image pins, OCI pull
+Review [chart configuration](../reference/helm.md) for image pins, OCI pull
 credentials, deployment-wide Helm values, default model, admin object IDs, and
 portal features. Before you serve users, configure these explicitly. The
 operator helper supports simple extra `HELM_SET_ARGS`, but the portal helper
@@ -1020,7 +1023,7 @@ consumer is reconfigured automatically.
 In particular, the operator helper's `NAMESPACE` does not override the chart's
 `namespace` value. A non-default installation must set both consistently. The
 Portal's
-[Upgrade action](../../operations/agent-lifecycle/#pin-and-update-a-chart)
+[Upgrade action](../operations/agent-lifecycle.md#pin-and-update-a-chart)
 also finds the fixed `cetirun-system/cetirun-operator` Deployment. A change to
 those Helm settings does not reconfigure this lookup.
 

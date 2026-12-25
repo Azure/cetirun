@@ -9,15 +9,15 @@ weight: 10
 
 The site pins its tools and dependencies in these files:
 
-- Hugo extended: `HUGO_VERSION` in [`site/Makefile`]({{< repo "site/Makefile" >}})
-- Docsy: [`site/go.mod`]({{< repo "site/go.mod" >}})
+- Hugo extended: `HUGO_VERSION` in [`site/Makefile`](/site/Makefile)
+- Docsy: [`site/go.mod`](/site/go.mod)
 - Bootstrap, Font Awesome, jQuery, and Lunr:
-  [`site/package.json`]({{< repo "site/package.json" >}}) and its lock file
+  [`site/package.json`](/site/package.json) and its lock file
 
 Use these tools:
 
 - Go 1.27.5 to install the pinned Hugo binary. This version matches the
-  repository's [`.go-version`]({{< repo ".go-version" >}}).
+  repository's [`.go-version`](/.go-version).
 - A C/C++ compiler for the extended Hugo build
 - Node.js 24 with npm
 - Python 3.11 or later
@@ -63,7 +63,7 @@ gate and does not replace it with its default `direct` mode.
 builds the site and then validates these items:
 
 - Internal URLs and fragments
-- Repository Markdown entry points and heading anchors
+- File paths and heading anchors in the Markdown pages and repository entry points
 - Navigation
 - The `docs/` inventory
 - Search index coverage
@@ -88,12 +88,26 @@ location, set `HUGO_CACHEDIR`. `.bin`, `node_modules`, `public`, and
 Add Markdown under `site/content/en/docs` with a title, a description, and a
 numeric weight. The `weight` orders the child pages on a section landing page.
 It does not set the sidebar order. Use a section `_index.md` to give a reader
-an entry point. Keep relative links valid from the rendered URL, with its
-trailing slash.
+an entry point. Keep descriptions specific enough to work in navigation and
+search.
 
-Use the `repo` shortcode for links to source paths. The validator makes sure
-that the target exists in the checkout. Keep descriptions specific enough to
-work in navigation and search.
+Link to other pages by their relative Markdown file paths. Hugo converts
+these paths to page URLs when it builds the site. For repository files and
+directories, start the path with `/`. End directory paths with `/` so that
+Hugo links to the directory on GitHub.
+
+| Target | Path from this file |
+| --- | --- |
+| Another page | `development.md` |
+| A section landing page | `../overview/_index.md` |
+| A heading on another page | `../concepts/glossary.md#other-names` |
+| A file from the repository root | `/site/Makefile` |
+| A directory from the repository root | `/examples/` |
+
+Use the anchor that GitHub generates from the heading. A custom Hugo ID
+becomes part of the heading text on GitHub. To keep an old website link
+after a heading change, map the new anchor to the old ID in the
+`legacyAnchors` field of the page front matter.
 
 When you add or move a file under `docs/`, update the checker's `POINTERS` map
 or `DOC_ASSETS` classification. When you replace a document with a pointer,
@@ -155,7 +169,7 @@ Also follow these project rules:
 - Write titles, headings, and navigation labels in sentence case. Capitalize
   only the first word, the first word after a colon, and proper names, for
   example "Choose a model" or "Models through the AI Gateway". The
-  [Glossary](../../concepts/glossary/) lists the product names.
+  [Glossary](../concepts/glossary.md) lists the product names.
 - Describe what the product does. Do not narrate development work or compare
   the product with an unfinished design.
 - Start with the reader's task or the component's purpose. Avoid introductions
@@ -201,14 +215,14 @@ python3 site/scripts/check_site.py --style-report
 
 The last line of the report names the pending rules that have no findings.
 Change the level of these rules to `error` in `STYLE_RULES` of
-[`check_site.py`]({{< repo "site/scripts/check_site.py" >}}). The rules ignore
+[`check_site.py`](/site/scripts/check_site.py). The rules ignore
 code, link targets, and bold UI labels. The `heading-case` rule keeps the
 capital letters of the names in `PROPER_NAMES`. When you add a product name to
 the glossary, also add it to this list. The rule also compares each navigation
 group in `site/data/navigation.toml` with the title of its page.
 
 The `glossary-name` rule fails on the names that the
-[Glossary](../../concepts/glossary/#other-names) replaces, for example
+[Glossary](../concepts/glossary.md#other-names) replaces, for example
 "runtime chart" or "the Gateway". To mention such a name on purpose, put it in
 quotation marks.
 
@@ -219,7 +233,7 @@ local validation finds subpath mistakes. The repository provides pull-request
 validation and local preview only. It does not publish the site. There is no
 Pages deployment workflow, deployment permission, or enabled publication step.
 
-The [`CetiRun docs checks` workflow]({{< repo ".github/workflows/cetirun-docs-validation.yml" >}})
+The [`CetiRun docs checks` workflow](/.github/workflows/cetirun-docs-validation.yml)
 uses the repository Go version and the dependency locks of the site. Keep it
 read-only, with `contents: read` permissions. Its `paths` filter lists the
 changes that start it. The filter does not include `examples/`, `AGENTS.md`, or
@@ -243,16 +257,16 @@ gray, and near black, and the dark theme uses the inverse. A link has the
 color of the text and an underline. The site has no accent color. The colors
 of the logo show only in the logo. Amber shows only a warning.
 
-The [project styles]({{< repo "site/assets/scss/_styles_project.scss" >}}) set
+The [project styles](/site/assets/scss/_styles_project.scss) set
 the colors of the light theme and the dark theme as `--cr-*` properties. The
 site check measures the contrast of the text, link, button, warning, and code
 colors. It also makes sure that the Bootstrap colors in the
-[project variables]({{< repo "site/assets/scss/_variables_project.scss" >}})
+[project variables](/site/assets/scss/_variables_project.scss)
 are the same. When you change a color, change it in the two themes.
 
-The [architecture drawing]({{< repo "site/layouts/_partials/architecture.html" >}})
+The [architecture drawing](/site/layouts/_partials/architecture.html)
 of the home page shows the main components of the
-[Architecture](../../concepts/architecture/) page, from the Portal to
+[Architecture](../concepts/architecture.md) page, from the Portal to
 Kubernetes. It uses the neutral colors of the theme. When the components
 change, change the drawing. Keep space around each label, because the width of
 the text changes with the fonts of the operating system.
@@ -260,15 +274,15 @@ the text changes with the fonts of the operating system.
 The text uses the fonts of the operating system. The only font that the site
 loads is the Font Awesome icon font, which Docsy uses.
 
-The [page head]({{< repo "site/layouts/_partials/head.html" >}}) includes the
-[theme script]({{< repo "site/assets/js/theme.js" >}}). The script reads the
+The [page head](/site/layouts/_partials/head.html) includes the
+[theme script](/site/assets/js/theme.js). The script reads the
 `td-color-theme` value from the browser `localStorage` and applies the theme
 that the reader selected. It stores the value when the reader selects
 **System**, **Light**, or **Dark** in the top bar.
 
 Keep upstream license notices with dependencies. For dependency license
 locations and the content map, refer to
-[the site source guide]({{< repo "site/README.md" >}}). These statements are
+[the site source guide](/site/README.md). These statements are
 about the documentation site, not about telemetry in the CetiRun runtime or how
 the runtime handles data. They also do not cover the request logs of a hosting
 provider or the external sites that links open. Review the hosting behavior

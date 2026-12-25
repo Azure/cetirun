@@ -118,7 +118,7 @@ operator.
    ```
 
    Then replace the ConfigMap, as
-   [The platform registration](../../operations/policy-teams/#the-platform-registration)
+   [The platform registration](../operations/policy-teams.md#the-platform-registration)
    shows.
 2. Select an Agent Policy for the mTLS Agents, and set `requireMTLS` on it:
 
@@ -456,7 +456,7 @@ authorization. Istio 1.30 examines if the Portal ServiceAccount has the
 namespace-wide `list` permission on Secrets. Permission to `get` one Secret is
 not sufficient. Give that permission explicitly, in a Portal credential
 namespace that is correctly isolated. The CetiRun chart does not grant it.
-The [standalone Portal profile]({{< repo "examples/native-sandbox/README.md" >}}#isolated-portal-chat-mtls)
+The [standalone Portal profile](/examples/native-sandbox/README.md#isolated-portal-chat-mtls)
 provides namespace-local SDS RBAC and the matching Portal values.
 
 A DestinationRule for each Agent in the Portal namespace selects the Portal
@@ -496,7 +496,7 @@ together:
    Secret, so a rotation always gives a new UID.
 3. In one edit of the platform registration, update the pins of the Secrets
    and of the `Gateway` resource. Then replace the ConfigMap one time, as
-   [The platform registration](../../operations/policy-teams/#the-platform-registration)
+   [The platform registration](../operations/policy-teams.md#the-platform-registration)
    shows.
 4. Resume the Agents. For each Agent, examine the replacement Pod, its
    readiness, its route, and the actual TLS handshake. Then treat access as
@@ -594,4 +594,4 @@ the exact target versions:
 Do not treat synthetic controller observations as evidence of the data plane
 or of physical fencing. For the test coverage and the apply protocol, refer to
 the operator README's
-[Managed ingress mTLS internals]({{< repo "app/cetirun-operator/README.md" >}}#managed-ingress-mtls-internals).
+[Managed ingress mTLS internals](/app/cetirun-operator/README.md#managed-ingress-mtls-internals).

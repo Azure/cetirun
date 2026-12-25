@@ -13,7 +13,7 @@ observability.
 
 The tables in this page give the effect of the important values and the rules
 that connect them. For every value of the agent, platform, operator, and Portal
-charts and its default, see [Chart values](../chart-values/). The defaults come
+charts and its default, see [Chart values](chart-values.md). The defaults come
 from the `values.yaml` file of each chart. `values.schema.json` only validates
 the values. The `default` notes in a schema are not used, and some of them are
 different from `values.yaml`. A chart render does not prove that the images,
@@ -24,12 +24,12 @@ some values to fixed values, for example the Sandbox admission, Agent Identity,
 Connections, Custom Agent, Memory, and Portal Chat settings. If the
 environment file sets a different value, `make deploy` stops with an error. For
 the values that `make deploy` sets, see
-[Values that make deploy sets](../../getting-started/platform/#values-that-make-deploy-sets).
+[Values that make deploy sets](../getting-started/platform.md#values-that-make-deploy-sets).
 
 For the Connections MCP, Broker, and Istio charts, see the
-[Connections MCP chart]({{< repo "app/cetirun-connections-mcp/chart/values.yaml" >}}),
-the [Agent Identity Broker README]({{< repo "app/cetirun-agent-broker/README.md" >}}),
-and [Istio operations](../../operations/istio/).
+[Connections MCP chart](/app/cetirun-connections-mcp/chart/values.yaml),
+the [Agent Identity Broker README](/app/cetirun-agent-broker/README.md),
+and [Istio operations](../operations/istio.md).
 
 ## Offline rendering
 
@@ -62,14 +62,14 @@ A local render does not pull images, query Secrets that already exist, run init
 containers or hooks, or examine cluster APIs. The `version` and `appVersion`
 metadata of a chart are not evidence of published artifacts. The connected admission and registry checks
 and the Helm installation that mutates the cluster are separate steps. Refer to
-[Deployment commands](../../getting-started/platform/#deployment-commands).
+[Deployment commands](../getting-started/platform.md#deployment-commands).
 
 ## Agent chart
 
-Source: [app/cetirun-chart/values.yaml]({{< repo "app/cetirun-chart/values.yaml" >}}).
+Source: [app/cetirun-chart/values.yaml](/app/cetirun-chart/values.yaml).
 The tables that follow cover the main configuration areas. For all values and
-their defaults, see [Agent chart values](../chart-values/#agent-chart).
-[values.schema.json]({{< repo "app/cetirun-chart/values.schema.json" >}})
+their defaults, see [Agent chart values](chart-values.md#agent-chart).
+[values.schema.json](/app/cetirun-chart/values.schema.json)
 validates the values.
 
 ### Runtime and images
@@ -108,13 +108,13 @@ repository defaults are not a public release guarantee.
 
 Standalone Agent releases only refer to `imagePullSecrets`. The chart does not
 create or copy these Secrets. Operator-managed Agents use
-[Portal-managed registry credentials](../agent-harness/#private-registries)
+[Portal-managed registry credentials](agent-harness.md#private-registries)
 instead.
 
 Raw `imagePullSecrets` in deployment or per-Agent Helm overrides are rejected.
 Even empty lists are rejected. These values are not appended to the managed
 pull binding. Before you upgrade an installation that used this override, read
-the [registry upgrade steps](../../getting-started/platform/#upgrading-runtime-registry-configuration).
+the [registry upgrade steps](../getting-started/platform.md#upgrading-runtime-registry-configuration).
 The Operator's `acrDockerSecret` is for OCI chart pulls. It is not a pull Secret
 for runtime images.
 
@@ -158,8 +158,8 @@ Agents sign in to model sources through the Portal and the AI Gateway. Hermes
 exposes its native Webapp on `9120`. The operator routes Agent UI requests
 to the Webapp; native API paths use the configured API port, which defaults to
 8642. These ports are defined in
-[agent helpers]({{< repo "app/cetirun-chart/templates/agents/hermes/_runtime.tpl" >}})
-and [controller routing]({{< repo "app/cetirun-operator/internal/controller/helpers.go" >}}).
+[agent helpers](/app/cetirun-chart/templates/agents/hermes/_runtime.tpl)
+and [controller routing](/app/cetirun-operator/internal/controller/helpers.go).
 
 For operator-managed Agents, use `spec.agent.port`. The operator applies the
 resolved primary port to the runtime and to its primary Istio routes.
@@ -225,7 +225,7 @@ Web UI, or an Agent Policy with `blockedFQDNs`.
 
 The HPA defaults list `maxReplicas: 3`, but if you enable autoscaling with that
 value, the render fails. In the
-[validation helpers]({{< repo "app/cetirun-chart/templates/_helpers.tpl" >}}),
+[validation helpers](/app/cetirun-chart/templates/_helpers.tpl),
 **both** `minReplicas` and `maxReplicas` must be `1`. The schema rejects
 `replicaCount` above `1`. These fields do not give horizontal agent scaling.
 Examine the desktop, logger, injected proxy, and init-container resources in
@@ -247,7 +247,7 @@ addition to the main agent. The default agent request alone is 4 CPU and 8 GiB.
 The operator and Custom Agents use the same HOME defaults:
 `default`, `ReadWriteOnce`, and `100Gi`. An empty `persistence.storageClass`
 selects the default class of the cluster, not the class with the name
-`default`. For shared skills and recovery, see [storage](../../operations/storage/).
+`default`. For shared skills and recovery, see [storage](../operations/storage.md).
 Custom uses its approved HOME claim template, not `persistence.*` overrides.
 For Custom, the operator ignores a deployment-wide `persistence` setting in
 `CETIRUN_HELM_VALUES`, which configures built-in agents, and rejects
@@ -277,7 +277,7 @@ Use approved secret delivery. Do not put real keys in CLI flags. For its
 Agents, the operator creates the Secret that `gatewayTokenSecretRef` names. If
 the Secret exists, the operator adds the keys that are missing.
 
-`existingSecret` skips [chart-managed Secret creation]({{< repo "app/cetirun-chart/templates/secret.yaml" >}}).
+`existingSecret` skips [chart-managed Secret creation](/app/cetirun-chart/templates/secret.yaml).
 `secrets.apiKey` must be empty: configure provider credentials in the AI
 Gateway. OpenClaw must have
 `OPENCLAW_GATEWAY_TOKEN` and `CETIRUN_AUTH_KEY`. Hermes must have
@@ -301,7 +301,7 @@ application level.
 
 Chart-generated auth keys use a live Secret lookup, so that an upgrade can
 reuse them. An offline render cannot keep the live keys. Do not use an offline
-render to rotate them. [Model selection](../../guides/models/) explains AI
+render to rotate them. [Model selection](../guides/models.md) explains AI
 Gateway model selection. Configure upstream providers and credentials in the AI
 Gateway.
 
@@ -375,7 +375,7 @@ In that case, or if an older record lacks this information, also set
 `openclaw.git.azureDevOps.enabled` is also `true` by default. At
 initialization, it installs a Git credential helper that gets Azure DevOps
 tokens through `az account get-access-token`. Refer to
-[Skills](../../concepts/configuration/#skills).
+[Skills](../concepts/configuration.md#skills).
 
 `hermes.config`, `hermes.env`, and `hermes.gateway` configure Hermes. Model and
 provider values are rendered into the native format of the selected agent.
@@ -404,9 +404,9 @@ liveness probes run a lightweight check of `/health` on the API port. The
 Hermes readiness probe also checks the Webapp state, the password provider,
 and the prebuilt assets. These probes do not examine model entitlement or
 complete a browser login.
-Sources: [OpenClaw helpers]({{< repo "app/cetirun-chart/templates/agents/openclaw/_runtime.tpl" >}}),
-[Hermes helpers]({{< repo "app/cetirun-chart/templates/agents/hermes/_runtime.tpl" >}}), and
-[StatefulSet]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}).
+Sources: [OpenClaw helpers](/app/cetirun-chart/templates/agents/openclaw/_runtime.tpl),
+[Hermes helpers](/app/cetirun-chart/templates/agents/hermes/_runtime.tpl), and
+[StatefulSet](/app/cetirun-chart/templates/statefulset.yaml).
 
 ### Network, logging, and extensions
 
@@ -464,42 +464,42 @@ upgrade with `--reuse-values` keeps the network defaults of its older chart.
 `execRestriction` renders `admissionregistration.k8s.io/v1` policy and binding
 resources. It does not examine the availability of the cluster API.
 
-The [policy template]({{< repo "app/cetirun-chart/templates/deny-exec-policy.yaml" >}})
+The [policy template](/app/cetirun-chart/templates/deny-exec-policy.yaml)
 has no fixed service-account exception. When CetiAdmin is enabled, the operator
 adds an exception for the CetiAdmin service account at runtime, as
-[CetiAdmin](../../operations/cetiadmin/#exec-exception) describes. The policy
+[CetiAdmin](../operations/cetiadmin.md#exec-exception) describes. The policy
 covers only `pods/exec`. Before installation, examine the access that
 platform administrators need. Do not disable the exec restriction as a
 troubleshooting shortcut.
 
-The [session logger]({{< repo "app/cetirun-chart/configs/session-logger.mjs" >}})
+The [session logger](/app/cetirun-chart/configs/session-logger.mjs)
 copies the records of the runtime's session log plugin to stdout. These are
 the user input, assistant output, tool calls, and tool results of the Agent's
 sessions. The plugin masks the secrets that the runtime recognizes.
 `logger.enabled` turns both on or off. When it turns them off, the next start
 of the Agent deletes the plugin's files in HOME. For what they collect and where
-the data goes, read [PRIVACY.md]({{< repo "PRIVACY.md" >}}).
+the data goes, read [PRIVACY.md](/PRIVACY.md).
 
 Extension surfaces include `extraEnv`, `extraEnvFrom`, `extraVolumeMounts`,
 `extraVolumes`, `initContainers`, `sidecars`, `podAnnotations`, and security
 contexts. Changes can expand privileges and data access. Before you use them,
-see [security](../../security/).
+see [security](../security/_index.md).
 
 The main container of a built-in Agent defaults to
 `readOnlyRootFilesystem: false` and `allowPrivilegeEscalation: true`. Do not
 describe all containers as read-only or privilege-escalation-disabled. Custom
 Agents use other security settings. See the
-[Custom image contract](../agent-harness/#custom-image-contract).
+[Custom image contract](agent-harness.md#custom-image-contract).
 
 ## Platform chart
 
-Source: [platform values]({{< repo "app/cetirun-platform/values.yaml" >}}).
+Source: [platform values](/app/cetirun-platform/values.yaml).
 The umbrella chart packages the operator, the Portal, the AI Gateway,
 Connections MCP, and observability. Their values are below `cetirun-operator`,
 `cetirun-portal`, `cetirun-ai-gateway`, `cetirun-connections-mcp`, and
 `cetirun-observability`. The operator runs the optional Skill Marketplace.
 Agent chart values are below `cetirun-operator.cetirun.helmValues`. For all
-values of the chart, see [Platform chart values](../chart-values/#platform-chart).
+values of the chart, see [Platform chart values](chart-values.md#platform-chart).
 
 | Value | Purpose / default |
 | --- | --- |
@@ -507,8 +507,8 @@ values of the chart, see [Platform chart values](../chart-values/#platform-chart
 | `global.registry`, `global.version` | Empty. The chart passes them to all CetiRun subcharts. A registry replaces the registry of their images and charts. A version replaces their image and chart versions. |
 | `global.registryCredentialNamespace` | `cetirun-registry-credentials`. The namespace of the registry source Secrets for the Portal and the operator. It must be different from the namespace of the Broker. |
 | `global.memoryContext.image` | Empty. An optional full Memory Context image for all Agents whose charts support Memory. Empty follows the registry and the version. |
-| `global.portalChat.enabled`, `global.portalChat.identityRealm` | `false`, empty. Enables Portal Chat for Custom Agents and its private runtime caller. `make deploy` sets `enabled: true`. See [Custom Chat](../../guides/custom-chat/). |
-| `publicTLS.enabled` | `false`. Prepares public HTTP-01 certificates on the managed Istio ingress listener. cert-manager is a separate installation. See [Public ingress](../../operations/public-ingress/). |
+| `global.portalChat.enabled`, `global.portalChat.identityRealm` | `false`, empty. Enables Portal Chat for Custom Agents and its private runtime caller. `make deploy` sets `enabled: true`. See [Custom Chat](../guides/custom-chat.md). |
+| `publicTLS.enabled` | `false`. Prepares public HTTP-01 certificates on the managed Istio ingress listener. cert-manager is a separate installation. See [Public ingress](../operations/public-ingress.md). |
 | `cetirun-connections-mcp.enabled` | `false`. `make deploy` sets `true`. Installs Connections MCP. The subchart has its own necessary values below `cetirun-connections-mcp`, for example its TLS Secret names, its Istio settings, and an HTTPS `broker.baseURL`. The platform chart also needs `cetirun-operator.connectionsMCP.url` and `cetirun-portal.features.agentToolsEnabled: true`. |
 | `cetirun-agent-broker.enabled` | `false`. The platform chart does not include the Broker. If you set `true`, the render fails. Install the Broker as a separate release in its own credential namespace. |
 | `cetirun-observability.enabled` | `false`. Installs the ADX-Mon collection. `make deploy` sets `true` and needs the `observability` block of the environment file. See [Observability chart](#observability-chart). |
@@ -519,26 +519,26 @@ values of the chart, see [Platform chart values](../chart-values/#platform-chart
 | `cetirun-portal.aiGateway.catalogNamespace` | `cetirun-system`. It must equal `cetirun-operator.namespace`, where the operator publishes the shared models. `make deploy` sets both from `platform.namespace`. A standalone portal keeps its own value. |
 | `cetirun-ai-gateway.enabled` | `true`. Disable it only when an AI Gateway is installed separately in the operator namespace. `make deploy` refuses `false`. |
 | `cetirun-ai-gateway.operatorIntegration` | `true`. It is necessary while the AI Gateway is installed. It reserves `copilot/` model names. Team routers use this name form for GitHub Copilot models. It also validates router fallback targets against the caller's key. Also set it on an AI Gateway that is installed separately for CetiRun. |
-| `cetirun-ai-gateway.tpmReservation` | `false`. Tokens-per-minute limits, for example an Agent Policy's `rateLimits.tpm`, count the tokens of finished requests. `true` first reserves the input of each request plus its maximum output. Under a small limit, this refuses long OpenClaw conversations. See [AgentPolicy rate limits](../crds/#agentpolicy-rate-limits). |
+| `cetirun-ai-gateway.tpmReservation` | `false`. Tokens-per-minute limits, for example an Agent Policy's `rateLimits.tpm`, count the tokens of finished requests. `true` first reserves the input of each request plus its maximum output. Under a small limit, this refuses long OpenClaw conversations. See [AgentPolicy rate limits](crds.md#agentpolicy-rate-limits). |
 | `cetirun-ai-gateway.models` | `[]`. Shared models for OpenClaw and Hermes Agents. While the AI Gateway blocks unpriced models, each model has a price. The chart gives each model a deployment ID and an access group derived from its name. Standard Agents are offered all of them. Sandbox Agents are offered the models that their Agent Policy grants. If you edit the settings of a model, it keeps its access group. An empty list is valid for a direct install of the chart. In that case, OpenClaw and Hermes Agents use their owners' GitHub Copilot. With the default `modelRouting.mode: auto`, `make deploy` requires the models `auto` and `decision-1`. With `modelRouting.mode: direct`, it refuses these two entries, every other `auto_router/` entry, and models that are not conversation models. |
-| `cetirun-ai-gateway.priceTable` | `remote`. When an AI Gateway Pod starts, LiteLLM downloads the current price table from GitHub. It uses the copy in the image as a fallback. `bundled` uses only the copy in the image. This is for a cluster without internet access, or for prices pinned to the image. New models and price changes then arrive only with a new image. While the AI Gateway blocks unpriced models, these limits apply. A shared model that is not in that copy must have a declared price. A GitHub Copilot model that is newer than the image is not offered. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#known-gaps). |
+| `cetirun-ai-gateway.priceTable` | `remote`. When an AI Gateway Pod starts, LiteLLM downloads the current price table from GitHub. It uses the copy in the image as a fallback. `bundled` uses only the copy in the image. This is for a cluster without internet access, or for prices pinned to the image. New models and price changes then arrive only with a new image. While the AI Gateway blocks unpriced models, these limits apply. A shared model that is not in that copy must have a declared price. A GitHub Copilot model that is newer than the image is not offered. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#known-gaps). |
 | `cetirun-ai-gateway.requestLog.enabled` | `true`. One JSON line for each model call on the AI Gateway's stdout, for the cluster's log collection. The line has the caller, model, tokens, spend, and time data. It carries no request or response content. |
-| `cetirun-ai-gateway.spendLogs.enabled`, `cetirun-ai-gateway.spendLogs.storePrompts`, `cetirun-ai-gateway.spendLogs.retention` | `true`, `true`, and `7d`. LiteLLM writes a row for each call to `LiteLLM_SpendLogs`. With `storePrompts`, the row also holds the prompt and the response of the call. Set `storePrompts: false` to keep only the metadata of the call. The request log pages of the LiteLLM console read this table. Every hour, each AI Gateway Pod deletes rows older than the retention, together with the stored health check results. The first time is an hour after the pod starts. Spend, budgets, and daily usage totals are kept longer than the retention. It is disabled only together with the request log. With `cetirun-ai-gateway.content.enabled`, the AI Gateway keeps prompts and responses in Azure Data Explorer instead, and `storePrompts` has no effect. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#litellms-spend-log). |
+| `cetirun-ai-gateway.spendLogs.enabled`, `cetirun-ai-gateway.spendLogs.storePrompts`, `cetirun-ai-gateway.spendLogs.retention` | `true`, `true`, and `7d`. LiteLLM writes a row for each call to `LiteLLM_SpendLogs`. With `storePrompts`, the row also holds the prompt and the response of the call. Set `storePrompts: false` to keep only the metadata of the call. The request log pages of the LiteLLM console read this table. Every hour, each AI Gateway Pod deletes rows older than the retention, together with the stored health check results. The first time is an hour after the pod starts. Spend, budgets, and daily usage totals are kept longer than the retention. It is disabled only together with the request log. With `cetirun-ai-gateway.content.enabled`, the AI Gateway keeps prompts and responses in Azure Data Explorer instead, and `storePrompts` has no effect. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#litellms-spend-log). |
 | `cetirun-ai-gateway.metrics.enabled` | `true` in the platform. The AI Gateway chart defaults to `false`. It serves LiteLLM's Prometheus metrics on port 9090 of each AI Gateway Pod, without authentication. If the AI Gateway itself listens on 9090, it uses port 9091. The pods carry the annotations with which the ADX-Mon collection scrapes that port. |
-| `cetirun-ai-gateway.router.routingStrategy` | `simple-shuffle`. This sets how one deployment of a model is selected. You can also use `least-busy`, `latency-based-routing`, `usage-based-routing-v2`, or `cost-based-routing`. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#choosing-a-deployment). |
-| `cetirun-ai-gateway.router.failover`, `cetirun-ai-gateway.router.continuationAffinity` | `true`. If several deployments are behind one model name, a request that failed on one is sent one more time to another. This is not a retry, and it works with `simple-shuffle` only. In that case, a Responses API continuation goes to the deployment that stored the earlier response. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#routing). |
-| `cetirun-ai-gateway.router.encryptedContentAffinity`, `cetirun-ai-gateway.router.deploymentAffinity` | `true`. It keeps each Responses API conversation on the deployment that encrypted its reasoning. It also keeps each key on the deployment that served it last. This is for the provider's prompt cache. When that deployment fails, the conversation's requests fail with it. This continues until the deployment is in cooldown or the health checks mark it unhealthy. The conversation moves only at that time, without its encrypted reasoning. Keep health checks enabled. A cooldown lasts five seconds. Deployment affinity is off for models with deployments that set `order`. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#encrypted-reasoning-stays-with-its-resource). |
+| `cetirun-ai-gateway.router.routingStrategy` | `simple-shuffle`. This sets how one deployment of a model is selected. You can also use `least-busy`, `latency-based-routing`, `usage-based-routing-v2`, or `cost-based-routing`. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#choosing-a-deployment). |
+| `cetirun-ai-gateway.router.failover`, `cetirun-ai-gateway.router.continuationAffinity` | `true`. If several deployments are behind one model name, a request that failed on one is sent one more time to another. This is not a retry, and it works with `simple-shuffle` only. In that case, a Responses API continuation goes to the deployment that stored the earlier response. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#routing). |
+| `cetirun-ai-gateway.router.encryptedContentAffinity`, `cetirun-ai-gateway.router.deploymentAffinity` | `true`. It keeps each Responses API conversation on the deployment that encrypted its reasoning. It also keeps each key on the deployment that served it last. This is for the provider's prompt cache. When that deployment fails, the conversation's requests fail with it. This continues until the deployment is in cooldown or the health checks mark it unhealthy. The conversation moves only at that time, without its encrypted reasoning. Keep health checks enabled. A cooldown lasts five seconds. Deployment affinity is off for models with deployments that set `order`. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#encrypted-reasoning-stays-with-its-resource). |
 | `cetirun-ai-gateway.router.healthChecks.enabled`, `cetirun-ai-gateway.router.healthChecks.intervalSeconds`, `cetirun-ai-gateway.router.healthChecks.concurrency` | `true`, `300`, and `8`. It probes every deployment, at most eight at a time, and routes only to the deployments that answered. With Redis, one replica probes for all. Each Agent's GitHub Copilot routes are probed only with `cetirun-operator.aiGateway.copilotProxy.healthChecks.enabled`. |
-| `cetirun-ai-gateway.budgetExceededStatusCode` | `402`. The status of a request that is refused because a key or team budget is exhausted. With this status, OpenClaw and Hermes stop and report exhausted credits. `422` makes them report a malformed request. `429` makes them report a rate limit that they retry. See the [AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#when-a-budget-runs-out). |
+| `cetirun-ai-gateway.budgetExceededStatusCode` | `402`. The status of a request that is refused because a key or team budget is exhausted. With this status, OpenClaw and Hermes stop and report exhausted credits. `422` makes them report a malformed request. `429` makes them report a rate limit that they retry. See the [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#when-a-budget-runs-out). |
 | `cetirun-ai-gateway.podDisruptionBudget.enabled` | `true`. With more than one AI Gateway replica, a PodDisruptionBudget with `maxUnavailable: 1`, so that a node drain evicts one replica at a time. |
 | `cetirun-ai-gateway.router.fallbacks`, `cetirun-ai-gateway.router.contextWindowFallbacks` | `[]`. The models to try when a model fails, or when a request is too long for it. Each target is validated against the Agent's key. |
 | `cetirun-operator.aiGateway.enabled`, `cetirun-portal.features.aiGatewayEnabled` | `true`. Necessary. The chart refuses to install if either value is off. |
-| `cetirun-operator.aiGateway.copilotProxy.healthChecks.enabled` | `false`. The AI Gateway's health checks skip each Agent's GitHub Copilot routes, because every probe is a real call on the owner's Copilot allowance. `true` probes them like the other deployments, without retries. Then, a route that shares a model's name with shared deployments leaves rotation at the next probe when its proxy cannot be reached. A change registers each Agent's routes again within about ten minutes, without a restart of the Agents. See [Choose a model](../../guides/models/#models-through-the-ai-gateway). |
+| `cetirun-operator.aiGateway.copilotProxy.healthChecks.enabled` | `false`. The AI Gateway's health checks skip each Agent's GitHub Copilot routes, because every probe is a real call on the owner's Copilot allowance. `true` probes them like the other deployments, without retries. Then, a route that shares a model's name with shared deployments leaves rotation at the next probe when its proxy cannot be reached. A change registers each Agent's routes again within about ten minutes, without a restart of the Agents. See [Choose a model](../guides/models.md#models-through-the-ai-gateway). |
 | `cetirun-operator.domainSuffix`, `cetirun-portal.istio.host` | The deployment domain for enabled components. You must set it. |
 | `cetirun-operator.istioGateway`, `cetirun-portal.istio.gateway` | The Istio `Gateway` resource that matches, in `namespace/name` form |
 | `cetirun-operator.cetirun.helmValues.networkPolicy.istioIngressNamespace` | The namespace that contains the ingress gateway workload that is allowed to reach Agents |
 | `cetirun-portal.istio.gatewayNamespace`, `cetirun-portal.istio.gatewayServiceAccount` | The identity of the ingress gateway workload that the access controls of the Portal use |
-| `cetirun-operator.sandboxAdmission.portalServiceAccount` | `cetirun-portal` in the platform. The operator chart defaults to empty. When Sandbox admission is enabled, this value adds the Portal's service account in the release namespace to the admission administrators. The Portal must have this access to write to Sandbox Agents. Keep it equal to `cetirun-portal.serviceAccount.name`. If the Portal is disabled, clear it. See the [platform chart README]({{< repo "app/cetirun-platform/README.md" >}}). |
+| `cetirun-operator.sandboxAdmission.portalServiceAccount` | `cetirun-portal` in the platform. The operator chart defaults to empty. When Sandbox admission is enabled, this value adds the Portal's service account in the release namespace to the admission administrators. The Portal must have this access to write to Sandbox Agents. Keep it equal to `cetirun-portal.serviceAccount.name`. If the Portal is disabled, clear it. See the [platform chart README](/app/cetirun-platform/README.md). |
 | `cetirun-operator.skillMarketplace.enabled`, `cetirun-portal.skillMarketplace.enabled` | `false`. Enable both for the optional [Skill Marketplace](#skill-marketplace-values). The chart refuses one without the other while the bundled Operator and Portal are installed, and a Portal `skillMarketplace.catalogNamespace` other than `cetirun-operator.namespace`. `make deploy` sets these values from the `skillMarketplace` block of its environment file. |
 
 The chart does not own managed Istio, the independent CetiRun Istio release,
@@ -546,22 +546,22 @@ certificates, credentials, agent instances, or agent data that is kept. If you
 set `istio.enabled`, this does not prove that those prerequisites run. Before
 it writes, `make deploy` does connected checks. It also creates and labels the
 namespaces, and it installs the CetiRun Istio and Broker releases with the
-platform. See [Install CetiRun](../../getting-started/platform/#platform-chart).
+platform. See [Install CetiRun](../getting-started/platform.md#7-run-the-plan-and-the-deployment).
 
 For direct Helm use, build the locked local dependencies. Also label the target
 namespace for the installed Istio revision separately. Configure the ownership
 endpoint of the independent Istio chart for the actual namespace of the portal.
 Do not install the umbrella chart over resources that standalone releases own.
 See the platform chart README's
-[Use the component chart directly]({{< repo "app/cetirun-platform/README.md" >}}#use-the-component-chart-directly).
+[Use the component chart directly](/app/cetirun-platform/README.md#use-the-component-chart-directly).
 
 ## AI Gateway chart
 
-Source: [AI Gateway values]({{< repo "app/cetirun-ai-gateway/chart/values.yaml" >}}).
+Source: [AI Gateway values](/app/cetirun-ai-gateway/chart/values.yaml).
 You can install the AI Gateway chart without the rest of CetiRun. The platform
 chart installs it with the `cetirun-ai-gateway` values of
 [Platform chart](#platform-chart). The
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}})
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md)
 describes each value and the measurements behind its default. These values
 are important when you install the chart alone:
 
@@ -579,9 +579,9 @@ are important when you install the chart alone:
 | `postgresql.bundled.persistence.size`, `postgresql.bundled.persistence.storageClass` | `100Gi`, empty for the default class of the cluster. Both are fixed at the installation. |
 | `redis.bundled.enabled`, `redis.host`, `redis.passwordSecret.existingSecret` | `true`, empty, empty. To use your own Redis or Valkey, set `false` and a host. The connection does not use TLS. `make deploy` refuses `false`. |
 | `service.type`, `service.port` | `ClusterIP`, `4000`. The chart creates no Ingress. |
-| `resources`, `postgresql.bundled.resources`, `redis.bundled.resources` | `{}`. Nothing is reserved. See [Resources]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#resources). |
+| `resources`, `postgresql.bundled.resources`, `redis.bundled.resources` | `{}`. Nothing is reserved. See [Resources](/app/cetirun-ai-gateway/chart/README.md#resources). |
 | `metrics.enabled`, `metrics.podMonitor.enabled` | `false`, `false`. The platform chart sets `metrics.enabled` to `true`. `podMonitor.enabled` adds a PodMonitor of the Prometheus Operator (`monitoring.coreos.com/v1`) when the cluster serves its API. |
-| `content.enabled`, `content.clusterName`, `content.clientId`, `content.adx.endpoint`, `content.adx.database` | `false`, empty, empty, empty, `CetiRunContent`. With `content.enabled`, the AI Gateway writes the prompt and the response of each call to an Azure Data Explorer database of its own, with a workload identity. The spend log then stores no prompts, and `spendLogs.storePrompts` has no effect. `make deploy` does not set these values. See [Content in Azure Data Explorer]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#content-in-azure-data-explorer). |
+| `content.enabled`, `content.clusterName`, `content.clientId`, `content.adx.endpoint`, `content.adx.database` | `false`, empty, empty, empty, `CetiRunContent`. With `content.enabled`, the AI Gateway writes the prompt and the response of each call to an Azure Data Explorer database of its own, with a workload identity. The spend log then stores no prompts, and `spendLogs.storePrompts` has no effect. `make deploy` does not set these values. See [Content in Azure Data Explorer](/app/cetirun-ai-gateway/chart/README.md#content-in-azure-data-explorer). |
 
 The other values, for example `priceTable`, `spendLogs`, `router`, and
 `budgetExceededStatusCode`, have the defaults that the `cetirun-ai-gateway`
@@ -589,9 +589,9 @@ rows of [Platform chart](#platform-chart) give.
 
 ## Operator chart
 
-Source: [operator values]({{< repo "app/cetirun-operator/chart/values.yaml" >}}).
+Source: [operator values](/app/cetirun-operator/chart/values.yaml).
 For all values and their defaults, see
-[Operator chart values](../chart-values/#operator-chart).
+[Operator chart values](chart-values.md#operator-chart).
 
 | Value | Purpose / default |
 | --- | --- |
@@ -612,7 +612,7 @@ For all values and their defaults, see
 | `aiGateway.enabled` | `true`. Every Agent takes its models from the platform AI Gateway. If you disable it, Agent execution is held. There is no direct-provider fallback. |
 | `aiGateway.url` | Empty: the AI Gateway `cetirun-ai-gateway` in the operator namespace. Otherwise, `http://<service>.<namespace>.svc.cluster.local:<port>`. |
 | `aiGateway.masterKeySecret.name`, `aiGateway.masterKeySecret.key` | `cetirun-ai-gateway-auth`, `master-key`. The Secret in the operator namespace that holds the master key of the AI Gateway. |
-| `aiGateway.defaultModel` | Empty. The preferred default model of Agents that name none. If it is not available, an Agent uses a shared model, then a GitHub Copilot model, and a router of the AI Gateway only when nothing else is available. Refer to [Default model](../../operations/models/#default-model). |
+| `aiGateway.defaultModel` | Empty. The preferred default model of Agents that name none. If it is not available, an Agent uses a shared model, then a GitHub Copilot model, and a router of the AI Gateway only when nothing else is available. Refer to [Default model](../operations/models.md#default-model). |
 | `aiGateway.copilotProxy.enabled` | `true`. A GitHub Copilot proxy for each Agent whose owner keeps GitHub Copilot on. If you disable it, OpenClaw Agents use only shared models. |
 | `aiGateway.copilotProxy.healthChecks.enabled` | `false`. See the `cetirun-operator.aiGateway.copilotProxy.healthChecks.enabled` row of [Platform chart](#platform-chart). |
 | `customRuntime.enabled` | `true`, and `make deploy` also sets `true`. The provider of Custom Agents. It runs no Custom image until a platform administrator approves the image in `approvedImages`. To disable Custom Agents in the operator, set `false`. |
@@ -620,11 +620,11 @@ For all values and their defaults, see
 | `customRuntime.imageUsers` | `{}`. The numeric UID and GID of each approved image that uses observed-SNI capture (`blockedFQDNs`). Each key must be in `approvedImages`. UID 1337 is reserved for the proxy. |
 | `customRuntime.storageClass`, `customRuntime.storageSize`, `customRuntime.accessMode`, `customRuntime.fsGroup` | `default`, `100Gi`, `ReadWriteOnce`, `1024`. The HOME claim template and the volume group of Custom Agents without a Sandbox. |
 | `customRuntime.context` | The read-only context files of Custom Agents. It must contain `AGENTS.md` and `skills/cetirun-memory/SKILL.md`. The JSON form of the whole `customRuntime` value, these files included, must be at most 64 KiB. |
-| `memoryContext.enabled`, `memoryContext.image` | `true`, empty. `make deploy` sets `enabled: true`, and it sets the platform value `global.memoryContext.image` to the Memory image of the release. See [Private Memory Context](../agent-harness/#private-memory-context). |
+| `memoryContext.enabled`, `memoryContext.image` | `true`, empty. `make deploy` sets `enabled: true`, and it sets the platform value `global.memoryContext.image` to the Memory image of the release. See [Private Memory Context](agent-harness.md#private-memory-context). |
 | `sandboxAdmission.teamAssignments` | `[]`. Trusted assignments of Kubernetes users or groups to Teams for Agents that a user writes directly. Conflicting memberships are rejected. Portal roles or Team names from the caller are not proof. |
 | `sandboxAdmission.timeoutSeconds` | `10`. The timeout of each webhook call, from 1 to 30 when `enforce` is `true`. |
 | `azure.clientId` | Empty. The Workload Identity client ID in the annotation of the operator ServiceAccount. If it is empty and Agent Identity is enabled, the annotation uses `agentIdentity.blueprintClientId`. The Agent Identity lifecycle authenticates as the Blueprint in both cases. `make deploy` stops if it is empty. With `make deploy`, use the Blueprint client ID, unless another operator integration must use a different identity. |
-| `sandboxAdmission.enabled`, `sandboxAdmission.podsEnabled` | `false`. They run the Sandbox admission webhook for configuration and Agent writes, and for Sandbox Pods. Kubernetes 1.37 or later, `tlsSecretName`, and an admission administrator are necessary. `make deploy` sets `enabled`. See [Policy-bound Teams](../../operations/policy-teams/) |
+| `sandboxAdmission.enabled`, `sandboxAdmission.podsEnabled` | `false`. They run the Sandbox admission webhook for configuration and Agent writes, and for Sandbox Pods. Kubernetes 1.37 or later, `tlsSecretName`, and an admission administrator are necessary. `make deploy` sets `enabled`. See [Policy-bound Teams](../operations/policy-teams.md) |
 | `sandboxAdmission.tlsSecretName` | Empty. A `kubernetes.io/tls` Secret that already exists, for `cetirun-sandbox-admission.<namespace>.svc`. The chart issues no certificate. |
 | `sandboxAdmission.chartPullSecretName` | Empty. Optional chart-read-only registry Secret for checking explicit image changes to native Sandbox Hermes or OpenClaw Agents. |
 | `sandboxAdmission.enforce`, `sandboxAdmission.caBundle` | `false` and empty. They make the refusals of the webhook binding, with the base64 PEM bundle of the CA that issued its certificate. `make deploy` sets `enforce`, and `caBundle` is necessary for its first run. On a new installation, it starts the admission server without enforcement first. For a direct Helm install, do not enable enforcement on the first install. Enable it after the webhook answers. |
@@ -633,11 +633,11 @@ For all values and their defaults, see
 | `sandboxSources.nativeExecution` | `false`. It selects the common OpenClaw/Hermes reconciliation for new lifetimes, with owned bootstrap, enforced admission, and the AI Gateway. |
 | `sandboxSources.plannedMigration` | `false`. It allows new moves from a healthy source that a platform administrator requests, with one CSI/RWOP HOME. It must have `nativeExecution` and upgraded CRD/Operator/admission/Portal readers. When it is disabled, the current checkpoints and cleanup permissions stay. |
 | `sandboxSources.bootstrapOwnedPrerequisites` | `false`. It also bootstraps the owned namespace, operator access, HOME, and native authentication, for new namespaces only. Explicit Agent chart/image/port pins are necessary. |
-| `sandboxSources.platformConfigMapName` | Empty. A ConfigMap that already exists in the operator namespace and contains a versioned `platform.json`. Configuration admission and the controller share it. Refer to [The platform registration](../../operations/policy-teams/#the-platform-registration). |
+| `sandboxSources.platformConfigMapName` | Empty. A ConfigMap that already exists in the operator namespace and contains a versioned `platform.json`. Configuration admission and the controller share it. Refer to [The platform registration](../operations/policy-teams.md#the-platform-registration). |
 | `sandboxSources.homeClaimName`, `sandboxSources.skillsClaimName` | `home`, `skills`. Claims that already exist stay read-only. Bootstrap can create an owned HOME only in new namespaces. Published skills stay external. |
 | `sandboxSources.skillsCatalogConfigMapName` | Empty. It opts in to a separate operator-owned `skills.json` catalog. This catalog binds exact Team identities to Blob NFS content that is already published. Owned bootstrap is necessary. |
 | `sandboxSources.helpers` | `doctor`, `logger`, `desktop` default to `false`. The helper selection for legacy held preparation. It does not enable reconciled (`v2`) helpers. |
-| `skillMarketplace.enabled` | `false`. It uses the [Skill Marketplace](../../operations/skill-marketplace/) for the Team skills of Sandbox Agents, through `CETIRUN_SKILL_MARKETPLACE`. Every skill entry without the `npm:` prefix then names a marketplace skill. The operator does not pass these entries to `skills.clawHub`, and it refuses an Agent whose `skillOverrides` add or remove one. The operator creates the skills claim of each common-executor Agent of a policy-bound Team. Until the claim exists, the Agent waits (`SkillsMaterializationPending`); this is not a configuration error. The value needs `sandboxSources.enabled`, `sandboxSources.nativeExecution`, `sandboxSources.skillsClaimName`, and an empty `sandboxSources.skillsCatalogConfigMapName`. The chart refuses other settings. A release that `--reuse-values` upgrades from a chart without this value keeps it off. The other values are in [Skill Marketplace values](#skill-marketplace-values). |
+| `skillMarketplace.enabled` | `false`. It uses the [Skill Marketplace](../operations/skill-marketplace.md) for the Team skills of Sandbox Agents, through `CETIRUN_SKILL_MARKETPLACE`. Every skill entry without the `npm:` prefix then names a marketplace skill. The operator does not pass these entries to `skills.clawHub`, and it refuses an Agent whose `skillOverrides` add or remove one. The operator creates the skills claim of each common-executor Agent of a policy-bound Team. Until the claim exists, the Agent waits (`SkillsMaterializationPending`); this is not a configuration error. The value needs `sandboxSources.enabled`, `sandboxSources.nativeExecution`, `sandboxSources.skillsClaimName`, and an empty `sandboxSources.skillsCatalogConfigMapName`. The chart refuses other settings. A release that `--reuse-values` upgrades from a chart without this value keeps it off. The other values are in [Skill Marketplace values](#skill-marketplace-values). |
 
 Reconciled (`v2`) native lifetimes use the helper settings of the agent
 chart, not `sandboxSources.helpers`. The chart sets both
@@ -651,7 +651,7 @@ every init container and Agent sidecar. This includes doctor and the credential
 retirement steps.
 
 The Portal's new-Sandbox form and the
-[native example]({{< repo "examples/native-sandbox/README.md" >}}#helper-memory)
+[native example](/examples/native-sandbox/README.md#helper-memory)
 recommend a `2Gi` helper memory limit. A `512Mi` limit can cause an OOMKill of
 the OpenClaw initialization. This value is an initial recommendation, not an
 enforced minimum. Sandboxes that already exist keep their stored resource
@@ -690,7 +690,7 @@ The persisted mode and ownership still control the lifetimes that already
 exist. Configuration changes do not migrate namespace or HOME state.
 Mixed-version rollouts and pre-upgrade bootstrap-only recovery are not
 promised.
-See [common Sandbox reconciliation]({{< repo "app/cetirun-operator/README.md" >}}#common-sandbox-reconciliation-explicit-opt-in).
+See [common Sandbox reconciliation](/app/cetirun-operator/README.md#common-sandbox-reconciliation-explicit-opt-in).
 
 By default, sources are read-only, and they do not create capability
 registrations. With `bootstrapOwnedPrerequisites: true`, the operator creates
@@ -715,7 +715,7 @@ changes the publication that backs the skills.
 Bindings use `Retain` and exact UID/resourceVersion cleanup. External
 claims and older bootstrap receipts that already exist stay in their current
 mode. See the
-[catalog and recovery contract]({{< repo "app/cetirun-operator/README.md" >}}#published-blob-nfs-skills-catalog-separate-opt-in).
+[catalog and recovery contract](/app/cetirun-operator/README.md#published-blob-nfs-skills-catalog-separate-opt-in).
 
 These sources use authoritative Kubernetes reads to examine explicit platform
 declarations and the ownership of resources that already exist. Each
@@ -739,15 +739,15 @@ With `sandboxSources.enabled: true` alone, the operator prepares held Sandbox
 workloads at zero replicas and does not run them. The held preparation path has
 no qualified writer-exclusion adapter. To run Sandbox Agents, also set
 `nativeExecution: true` and `bootstrapOwnedPrerequisites: true`. See
-[Enable Sandbox execution](../../operations/policy-teams/#enable-sandbox-execution).
+[Enable Sandbox execution](../operations/policy-teams.md#enable-sandbox-execution).
 An empty Pod list or a PVC access mode is not fencing evidence. Before you
 enable sources, see the
-[source and lifecycle contract]({{< repo "app/cetirun-operator/README.md" >}}#kubernetes-backed-sources-opt-in).
+[source and lifecycle contract](/app/cetirun-operator/README.md#kubernetes-backed-sources-opt-in).
 
 The pull access of the Node kubelet and the operator’s credentials to pull OCI
 charts are different paths. If one path works, this does not prove that the
 other path works. The
-[operator Deployment]({{< repo "app/cetirun-operator/chart/templates/deployment.yaml" >}})
+[operator Deployment](/app/cetirun-operator/chart/templates/deployment.yaml)
 mounts `acrDockerSecret` for the Helm registry client. It does not use
 `imagePullSecrets`. As a result, that value alone cannot fix an operator image
 pull failure. Use a separately configured, authorized image-pull path, and
@@ -836,7 +836,7 @@ command's explicit `--action recover-update` with the same original files and
 authority pin. It uses a conditional status update to exclude delayed writes
 before releasing the reservation. This requires update permission on the source's
 `/status` subresource; it never replays the desired configuration update.
-See the [coordinated configuration recovery instructions]({{< repo "app/cetirun-operator/README.md" >}}#coordinated-configuration-updates).
+See the [coordinated configuration recovery instructions](/app/cetirun-operator/README.md#coordinated-configuration-updates).
 
 Admission only reads state, including for dry runs. If the authority is absent, corrupt, or
 replaced, it blocks matched updates.
@@ -886,7 +886,7 @@ Keep the execution hold until all participants and the independently qualified
 runtime provider are integrated.
 
 The Portal's
-[Upgrade action](../../operations/agent-lifecycle/#pin-and-update-a-chart)
+[Upgrade action](../operations/agent-lifecycle.md#pin-and-update-a-chart)
 still reads `cetirun-system/cetirun-operator`. If you use a non-default
 operator namespace, also examine that dependency.
 
@@ -908,7 +908,7 @@ do not enable governed execution.
 settings and the `spec.helm.values` of an Agent can override it. Lists are
 replaced, not appended. The operator rejects platform-reserved inputs, for
 example `imagePullSecrets`, at both levels. See
-[Helm-value admission](../crds/#helm-value-admission). The `spec.model` of an
+[Helm-value admission](crds.md#helm-value-admission). The `spec.model` of an
 Agent has priority over the default model of the deployment.
 
 Each Agent's `spec.helm.version` is pinned during the first reconciliation.
@@ -917,7 +917,7 @@ upgrade the Agents that already exist.
 
 ### CetiAdmin values
 
-`cetiadmin` configures [CetiAdmin](../../operations/cetiadmin/), the Hermes
+`cetiadmin` configures [CetiAdmin](../operations/cetiadmin.md), the Hermes
 operations Agent that the operator installs. The platform chart and
 `make deploy` use the same values under `cetirun-operator.cetiadmin`.
 
@@ -930,8 +930,8 @@ operations Agent that the operator installs. The platform chart and
 | `cetiadmin.kubernetes.apiServer`, `cetiadmin.kubernetes.caConfigMapName` | `https://kubernetes.default.svc` and `kube-root-ca.crt` |
 | `cetiadmin.kubernetes.apiAudience`, `cetiadmin.kubernetes.apiEgressCIDRs` | Empty and `[]`. Both are necessary when CetiAdmin is enabled: a token audience that the API server accepts and that is different from the Connections MCP audience, and the endpoint addresses of the API server as `/32` or `/128` CIDRs. When the environment file leaves them out, `make deploy` reads them from the cluster and verifies the audience. For direct chart installations, inspect the published `issuer` with `kubectl get --raw /.well-known/openid-configuration` (for example the AKS OIDC issuer URL on OIDC-enabled clusters). It reads the addresses only when `cetiadmin.kubernetes.apiServer` is the in-cluster Service. |
 | `cetiadmin.platformReadNamespaces` | `[]`. Other namespaces for read-only diagnostics. When the environment file leaves it out, `make deploy` sets the platform namespace, the Istio namespaces, and `kube-system`. CetiAdmin always reads its own namespace. |
-| `cetiadmin.monitor.enabled`, `cetiadmin.monitor.schedule` | `true` and `every 6h`. Scheduled health checks. `monitor.deliver` is `local` or `slack`. A complete run reads about one million input tokens; a run whose change check finds no change ends after it; see [Model use and budget](../../operations/cetiadmin/#model-use-and-budget). |
-| `cetiadmin.monitor.model` | Empty. The model of the scheduled health checks. When it is empty, they run on `cetiadmin.model.default`, or on a model that the owner chose for the job in CetiAdmin. Agent charts 0.2.2 and earlier do not accept it, so leave it empty when `cetiadmin.runtime.version` selects one. See [Model use and budget](../../operations/cetiadmin/#model-use-and-budget). |
+| `cetiadmin.monitor.enabled`, `cetiadmin.monitor.schedule` | `true` and `every 6h`. Scheduled health checks. `monitor.deliver` is `local` or `slack`. A complete run reads about one million input tokens; a run whose change check finds no change ends after it; see [Model use and budget](../operations/cetiadmin.md#model-use-and-budget). |
+| `cetiadmin.monitor.model` | Empty. The model of the scheduled health checks. When it is empty, they run on `cetiadmin.model.default`, or on a model that the owner chose for the job in CetiAdmin. Agent charts 0.2.2 and earlier do not accept it, so leave it empty when `cetiadmin.runtime.version` selects one. See [Model use and budget](../operations/cetiadmin.md#model-use-and-budget). |
 | `cetiadmin.runtime.version`, `cetiadmin.runtime.image`, `cetiadmin.runtime.port` | Empty. CetiAdmin then uses the agent chart and the Hermes profile of the same release. |
 | `cetiadmin.sharedSkills.enabled`, `cetiadmin.azureWorkloadIdentity.enabled` | `false` |
 | `cetiadmin.hookTimeoutSeconds` | `600`. The wait budget of the CetiAdmin hooks. Helm's own `--timeout` must also allow this duration. |
@@ -942,19 +942,19 @@ items are available:
 
 - Kubernetes 1.37 or later
 - `sandboxAdmission.tlsSecretName`
-- `sandboxAdmission.caBundle` (each CA certificate must carry `basicConstraints CA:TRUE` and `keyUsage` with `keyCertSign` for `cetirun-cetiadmin-check`; see [The admission certificate](../../operations/policy-teams/#the-admission-certificate))
+- `sandboxAdmission.caBundle` (each CA certificate must carry `basicConstraints CA:TRUE` and `keyUsage` with `keyCertSign` for `cetirun-cetiadmin-check`; see [The admission certificate](../operations/policy-teams.md#the-admission-certificate))
 - At least one entry in `sandboxAdmission.adminUsers` or
   `sandboxAdmission.adminGroups`
 - `domainSuffix` and `aiGateway.enabled: true`
 
 For a complete example, refer to
-[Configure CetiAdmin]({{< repo "app/cetirun-platform/README.md" >}}#configure-cetiadmin).
+[Configure CetiAdmin](/app/cetirun-platform/README.md#configure-cetiadmin).
 
 ## Portal chart
 
-Source: [portal values]({{< repo "app/cetirun-portal/chart/values.yaml" >}}).
+Source: [portal values](/app/cetirun-portal/chart/values.yaml).
 For all values and their defaults, see
-[Portal chart values](../chart-values/#portal-chart).
+[Portal chart values](chart-values.md#portal-chart).
 
 | Value | Purpose / default |
 | --- | --- |
@@ -964,7 +964,7 @@ For all values and their defaults, see
 | `istio.gatewayNamespace`, `istio.gatewayServiceAccount` | `aks-istio-ingress`, `aks-istio-ingressgateway-external`. The access controls use them. |
 | `istio.sidecarInjection` | `true`. Injection must be enabled on the namespace. |
 | `admins.objectIDs` | Administrator object IDs in `agentIdentity.tenantId`. Used when the Portal verifies Entra tokens. The Portal reads the list when it starts, so a Helm upgrade that changes it restarts the Portal Pods. |
-| `admins.groupIDs` | `[]`. Entra group object IDs in `agentIdentity.tenantId`. A matching group in a verified token grants Portal administration independently of login access groups. The Portal reads this list at startup; membership changes require a fresh token, not a Portal rollout. See [Portal administrators](../../operations/portal-administration/#portal-administrators). |
+| `admins.groupIDs` | `[]`. Entra group object IDs in `agentIdentity.tenantId`. A matching group in a verified token grants Portal administration independently of login access groups. The Portal reads this list at startup; membership changes require a fresh token, not a Portal rollout. See [Portal administrators](../operations/portal-administration.md#portal-administrators). |
 | `admins.aliases` | Legacy aliases, used only without a token verifier. Ignored in verified deployments. |
 | `features.tailscaleEnabled` | `false` |
 | `features.maxInstancesPerUser` | `1`. `0` means unlimited. |
@@ -975,9 +975,9 @@ For all values and their defaults, see
 | `features.agentIdentityEnabled`, `features.agentToolsEnabled` | `false`. `make deploy` sets both to `true`. Agent Identity and Agent Tools in the Portal. Each needs `agentIdentity.tenantId`, `agentIdentity.portalClientId`, and `istio.host`. Agent Tools also needs `agentTools.brokerURL`. |
 | `features.aiGatewayEnabled` | `true`. The platform chart refuses to install with `false`. |
 | `sandboxRuntimeDefaultsFromController` | `false`. Allow absent profiles only after the Operator's common Sandbox executor is enabled. |
-| `skillMarketplace.enabled`, `skillMarketplace.catalogNamespace` | `false`, `cetirun-system`. When enabled, Team skills come from the Skill Marketplace catalog in the operator namespace. Team saves examine new skills against the catalog, Agent Policy saves keep the skills that a Team still selects, and the Agent page shows the Team's skills. It also adds the **Skills** administration page and `get` access to the `cetirun-skill-marketplace` ConfigMap. Keep it equal to the operator's `skillMarketplace.enabled`. See [Skill Marketplace administration](../portal-api/#skill-marketplace-administration). |
+| `skillMarketplace.enabled`, `skillMarketplace.catalogNamespace` | `false`, `cetirun-system`. When enabled, Team skills come from the Skill Marketplace catalog in the operator namespace. Team saves examine new skills against the catalog, Agent Policy saves keep the skills that a Team still selects, and the Agent page shows the Team's skills. It also adds the **Skills** administration page and `get` access to the `cetirun-skill-marketplace` ConfigMap. Keep it equal to the operator's `skillMarketplace.enabled`. See [Skill Marketplace administration](portal-api.md#skill-marketplace-administration). |
 | `noticeBanner` | `""` (no banner). Set it to show a deployment notice. |
-| `usage.enabled`, `usage.clusterName`, `usage.adx.endpoint`, `usage.adx.database`, `usage.adx.clientId` | `false`, empty, empty, `CetiRunLogs`, empty. With `usage.enabled`, the Portal reads the AI Gateway usage of this cluster from the logs database in Azure Data Explorer. It reads with the managed identity `usage.adx.clientId`, which the chart names on its ServiceAccount for workload identity. The identity needs the `Viewer` role on a logs database that holds the rows of this cluster alone. `make deploy` sets these values from the `observability.portal` block. See [The Portal's usage identity](../../operations/observability/#the-portals-usage-identity). |
+| `usage.enabled`, `usage.clusterName`, `usage.adx.endpoint`, `usage.adx.database`, `usage.adx.clientId` | `false`, empty, empty, `CetiRunLogs`, empty. With `usage.enabled`, the Portal reads the AI Gateway usage of this cluster from the logs database in Azure Data Explorer. It reads with the managed identity `usage.adx.clientId`, which the chart names on its ServiceAccount for workload identity. The identity needs the `Viewer` role on a logs database that holds the rows of this cluster alone. `make deploy` sets these values from the `observability.portal` block. See [The Portal's usage identity](../operations/observability.md#the-portals-usage-identity). |
 | `image`, `imagePullSecrets` | Portal image pin and pull access |
 
 The backend enforces `features.allowedAgentTypes`, the Tailscale feature flag,
@@ -990,7 +990,7 @@ Image approval is deployment-wide: a built-in image override must match its
 agent type profile, and a Custom image must be in the Operator's
 `customRuntime.approvedImages`. There is no per-user or per-Team image
 allowlist. For the request contract and configuration, see
-[Portal self-service](../agent-harness/#portal-self-service). Operator runtime
+[Portal self-service](agent-harness.md#portal-self-service). Operator runtime
 qualifications and Sandbox admission stay separate checks.
 
 Enable `sandboxRuntimeDefaultsFromController` only when the Operator uses
@@ -1015,16 +1015,16 @@ shared Istio chart's `portalAuth.clusterHost`. `admins.objectIDs` and
 every Agent. By default, `noticeBanner` is empty. When a notice is necessary,
 set it to deployment text that you reviewed.
 
-For shared authentication settings, use [Istio operations](../../operations/istio/).
+For shared authentication settings, use [Istio operations](../operations/istio.md).
 
 ## Skill Marketplace values
 
-Source: [operator values]({{< repo "app/cetirun-operator/chart/values.yaml" >}}).
+Source: [operator values](/app/cetirun-operator/chart/values.yaml).
 The operator chart runs the Skill Marketplace with the values below
 `skillMarketplace`. In the platform chart, they are below
 `cetirun-operator.skillMarketplace`. `make deploy` sets most of them from the
 `skillMarketplace` block of the environment file. For the procedure, see
-[Skill Marketplace](../../operations/skill-marketplace/).
+[Skill Marketplace](../operations/skill-marketplace.md).
 
 | Value | Purpose / default |
 | --- | --- |
@@ -1039,10 +1039,10 @@ The operator chart runs the Skill Marketplace with the values below
 | `repository.allowInsecureHTTP` | `false`. `true` allows an `http://` URL. Use it only for tests in a private network. |
 | `storage.resourceGroup`, `storage.storageAccount`, `storage.containerName` | Necessary. The Blob NFS container of the Team releases. The account name has 3 to 24 lowercase letters and digits. |
 | `storage.storageClassName` | `azureblob-nfs-premium`. The StorageClass of the worker's volume and of the Agents' volumes. |
-| `storage.size` | `100Gi`. The capacity of the worker's own read-write volume and claim. The storage values are part of their names: when you change a storage value, the worker gets a new volume and claim, and Helm removes the earlier ones. The container keeps its data. See [Move to other storage](../../operations/skill-marketplace/#move-to-other-storage). |
+| `storage.size` | `100Gi`. The capacity of the worker's own read-write volume and claim. The storage values are part of their names: when you change a storage value, the worker gets a new volume and claim, and Helm removes the earlier ones. The container keeps its data. See [Move to other storage](../operations/skill-marketplace.md#move-to-other-storage). |
 | `reservedNames` | `cetirun-memory`, `connected-services`. Skill names that CetiRun or its images supply. The worker rejects repository skills with these names. |
 | `teamGCGrace` | `1h`. How long the worker keeps the releases of a Team that left the policy-bound Teams, after it found the Team gone. A restart of the worker starts the time again. |
-| `limits.maxRepositorySize`, `limits.maxRepositoryObjects`, `limits.maxSkillFiles`, `limits.maxSkillSize`, `limits.maxSkillMDSize`, `limits.maxSkillDepth`, `limits.maxDescriptionLength` | `256Mi`, `100000`, `500`, `5Mi`, `256Ki`, `8`, `1024`. The largest repository commit that the worker loads, the most objects in it, and the limits of each skill. The worker refuses a commit over a repository limit before it decodes the commit. Below `repository.path`, the repository limits also bound the paths of the tree as the worker reads it: each path counts, and the paths together count against `maxRepositorySize`. The worker does not publish a skill that exceeds a skill limit. Keep `worker.resources.limits.memory` at least three times `maxRepositorySize` plus 256 MiB. Sizes take a whole number of bytes, optionally with `Ki`, `Mi` or `Gi`; the chart refuses other forms. `maxSkillMDSize` cannot be larger than `maxSkillSize`, or the worker does not start. See [Skill limits](../../operations/skill-marketplace/#skill-limits). |
+| `limits.maxRepositorySize`, `limits.maxRepositoryObjects`, `limits.maxSkillFiles`, `limits.maxSkillSize`, `limits.maxSkillMDSize`, `limits.maxSkillDepth`, `limits.maxDescriptionLength` | `256Mi`, `100000`, `500`, `5Mi`, `256Ki`, `8`, `1024`. The largest repository commit that the worker loads, the most objects in it, and the limits of each skill. The worker refuses a commit over a repository limit before it decodes the commit. Below `repository.path`, the repository limits also bound the paths of the tree as the worker reads it: each path counts, and the paths together count against `maxRepositorySize`. The worker does not publish a skill that exceeds a skill limit. Keep `worker.resources.limits.memory` at least three times `maxRepositorySize` plus 256 MiB. Sizes take a whole number of bytes, optionally with `Ki`, `Mi` or `Gi`; the chart refuses other forms. `maxSkillMDSize` cannot be larger than `maxSkillSize`, or the worker does not start. See [Skill limits](../operations/skill-marketplace.md#skill-limits). |
 | `worker.resources` | Requests: CPU `50m`, memory `128Mi`. Limits: CPU `1`, memory `1Gi`. |
 | `worker.podAnnotations`, `worker.nodeSelector`, `worker.tolerations`, `worker.affinity` | Empty |
 
@@ -1058,12 +1058,12 @@ Agents' claims and volumes. Its ClusterRole already has these permissions.
 
 ## Observability chart
 
-Source: [observability values]({{< repo "app/cetirun-observability/chart/values.yaml" >}}).
+Source: [observability values](/app/cetirun-observability/chart/values.yaml).
 The platform chart installs it with the `cetirun-observability` values, which
 are off by default. `make deploy` turns it on, and sets the first four rows
 from the required `observability` block of the environment file. It sets the
 `alerter` values from the optional `alerter` block of that block. For the
-procedure, see [Monitoring and logs](../../operations/observability/).
+procedure, see [Monitoring and logs](../operations/observability.md).
 
 | Value | Purpose / default |
 | --- | --- |

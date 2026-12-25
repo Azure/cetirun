@@ -12,7 +12,7 @@ each Agent can only narrow it.
 Personal GitHub OAuth connections stay available separately. In the wizard,
 this method is under **Other access methods** → **Personal account**, and you
 cannot limit it to selected repositories. Refer to
-[Authorize personal GitHub access](../agent-identity/#authorize-personal-github-access).
+[Authorize personal GitHub access](agent-identity.md#authorize-personal-github-access).
 
 Before you can use the App, a platform administrator must register it for your
 deployment. If the wizard says "Selected repository access is not configured in
@@ -58,7 +58,7 @@ To change the repositories or the permissions, select **Manage access**. Then
 select **Save access**.
 
 To remove the access of an Agent or a connection, refer to
-[Manage identities and connections](../agent-identity/#manage-identities-and-connections).
+[Manage identities and connections](agent-identity.md#manage-identities-and-connections).
 The removal of a connection does not uninstall the App or change its GitHub
 permissions. To uninstall the App, use the GitHub settings.
 
@@ -102,7 +102,7 @@ repository allowlist does not make it private.
 ## Register the platform App
 
 This section is for platform administrators. Before you register the App,
-follow [Prepare Agent connections](../../operations/agent-identity/) until the
+follow [Prepare Agent connections](../operations/agent-identity.md) until the
 namespace, encryption, and certificate preparation is complete. After you
 register the App with the steps below, return to that guide to finish the
 Broker and platform deployment.

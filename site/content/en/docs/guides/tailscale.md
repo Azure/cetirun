@@ -71,7 +71,7 @@ in the tailnet. Ask your tailnet administrator to revoke it.
 
 | Agent type | Address | Sign-in |
 | --- | --- | --- |
-| OpenClaw | `https://<node-name>.<tailnet>.ts.net/ui/<agent-name>/` | Enter the gateway token. Then pair the browser, as in [Open an OpenClaw Agent](../../getting-started/first-instance/#open-an-openclaw-agent). |
+| OpenClaw | `https://<node-name>.<tailnet>.ts.net/ui/<agent-name>/` | Enter the gateway token. Then pair the browser, as in [Open an OpenClaw Agent](../getting-started/first-instance.md#open-an-openclaw-agent). |
 | Hermes | `https://<node-name>.<tailnet>.ts.net` | This address serves the Hermes API, not the Webapp. Use it with an API client, and authenticate with the **Hermes API / Webapp Key**. |
 
 To use the Hermes Webapp, open it through the portal.
@@ -182,10 +182,10 @@ A render that uses only `existingSecret` does not validate the Tailscale
 enablement. Offline chart tests use a dummy `secrets.tailscaleAuthKey` to test
 the enablement.
 
-Sources: [portal Secret updates]({{< repo "app/cetirun-portal/internal/kube/client.go" >}}),
-[operator reconciliation]({{< repo "app/cetirun-operator/internal/controller/agent_controller.go" >}}),
-[chart enablement]({{< repo "app/cetirun-chart/templates/_helpers.tpl" >}}),
-[StatefulSet]({{< repo "app/cetirun-chart/templates/statefulset.yaml" >}}),
-[OpenClaw startup]({{< repo "app/cetirun-chart/agents/openclaw/bootstrap/entrypoint.sh" >}}),
-[Hermes startup]({{< repo "app/cetirun-chart/agents/hermes/bootstrap/hermes-entrypoint.sh" >}}),
-and [desktop startup]({{< repo "app/cetirun-chart/configs/desktop-entrypoint.sh" >}}).
+Sources: [portal Secret updates](/app/cetirun-portal/internal/kube/client.go),
+[operator reconciliation](/app/cetirun-operator/internal/controller/agent_controller.go),
+[chart enablement](/app/cetirun-chart/templates/_helpers.tpl),
+[StatefulSet](/app/cetirun-chart/templates/statefulset.yaml),
+[OpenClaw startup](/app/cetirun-chart/agents/openclaw/bootstrap/entrypoint.sh),
+[Hermes startup](/app/cetirun-chart/agents/hermes/bootstrap/hermes-entrypoint.sh),
+and [desktop startup](/app/cetirun-chart/configs/desktop-entrypoint.sh).

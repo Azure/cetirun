@@ -52,7 +52,7 @@ You do not need to build or publish anything.
 Prepare an environment file outside the repository. The
 [synthetic example](ci/deployment-example.yaml) shows the platform input shape.
 Replace its test registry, version, Git SHA, and digests as
-[Select the release artifacts](../../site/content/en/docs/getting-started/platform.md#publish-the-images-and-charts)
+[Select the release artifacts](../../site/content/en/docs/getting-started/platform.md#4-select-the-release-artifacts)
 shows.
 The example enables CetiAdmin with a synthetic owner, budget, and API access.
 Replace them as [Configure CetiAdmin](#configure-cetiadmin) describes, or set

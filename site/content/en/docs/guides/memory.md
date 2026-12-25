@@ -150,7 +150,7 @@ entry has no `config` object, add one:
 You can also limit memory by platform, by conversation, and for sub-agents,
 scheduled jobs, and ACP. For all the options and the names that Hermes and
 OpenClaw use, refer to
-[Memory access for OpenClaw and Hermes]({{< repo "app/cetirun-memory-context/OWNER_ACCESS.md" >}}).
+[Memory access for OpenClaw and Hermes](/app/cetirun-memory-context/OWNER_ACCESS.md).
 
 ## See, correct, and delete notes
 
@@ -174,9 +174,9 @@ the CetiRun memory. The `/memory` command of Hermes applies only to these
 files. The Agent does not copy them into the CetiRun memory automatically. To
 add their content, ask the Agent to import them.
 
-For platform administrators, [Agent Harness](../../reference/agent-harness/#private-memory-context)
+For platform administrators, [Agent Harness](../reference/agent-harness.md#private-memory-context)
 describes the memory component.
 
-Sources: [memory skill]({{< repo "app/cetirun-memory-context/assets/skills/cetirun-memory/SKILL.md" >}}),
-[memory access]({{< repo "app/cetirun-memory-context/OWNER_ACCESS.md" >}}),
-and [Hermes configuration writer]({{< repo "app/cetirun-chart/agents/hermes/bootstrap/hermes-apply-config.py" >}}).
+Sources: [memory skill](/app/cetirun-memory-context/assets/skills/cetirun-memory/SKILL.md),
+[memory access](/app/cetirun-memory-context/OWNER_ACCESS.md),
+and [Hermes configuration writer](/app/cetirun-chart/agents/hermes/bootstrap/hermes-apply-config.py).

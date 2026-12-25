@@ -63,16 +63,16 @@ lists on each helper invocation, including subsequent upgrades.
 The Portal ignores `admins.aliases` when token verification is enabled. Empty
 user and group lists grant no admin access. Only installations without a token
 verifier retain legacy alias-based administration; they ignore `admins.groupIDs`.
-For the identity and ownership rules, refer to [Security](../../security/).
+For the identity and ownership rules, refer to [Security](../security/_index.md).
 
 Two other administrator roles are separate:
 
 - **Admission administrators** write policy-bound configuration with
   `kubectl`, and they reauthorize Agents. The Operator values
   `sandboxAdmission.adminUsers` and `sandboxAdmission.adminGroups` name them.
-  Refer to [the admission certificate](../policy-teams/#the-admission-certificate).
+  Refer to [the admission certificate](policy-teams.md#the-admission-certificate).
 - **Platform administrators** sign in to the console of the AI Gateway with its
-  console password. Refer to [Open the console](../ai-gateway/#open-the-console).
+  console password. Refer to [Open the console](ai-gateway.md#open-the-console).
 
 The Portal writes the changes of the Admin pages with its own ServiceAccount.
 The Sandbox admission webhook accepts this ServiceAccount as an admission
@@ -94,20 +94,20 @@ The navigation also shows **Settings**. This entry is not available.
 
 For the tasks that use these pages, refer to:
 
-- [Policy-bound Teams](../policy-teams/#check-the-setup) for the first
+- [Policy-bound Teams](policy-teams.md#check-the-setup) for the first
   Sandbox, Agent Policy, and Team
-- [Configure a team](../../guides/teams/) for the settings of a Team
-- [Smart routing](../smart-routing/) for routers
-- [Skill Marketplace](../skill-marketplace/#select-the-skills-of-a-team) for
+- [Configure a team](../guides/teams.md) for the settings of a Team
+- [Smart routing](smart-routing.md) for routers
+- [Skill Marketplace](skill-marketplace.md#select-the-skills-of-a-team) for
   Team skills
-- [Administer Agents](../agent-lifecycle/#manage-agents-in-the-portal) for the
+- [Administer Agents](agent-lifecycle.md#manage-agents-in-the-portal) for the
   Agents of other users
 
 ## Check a named pool
 
 For AKS Flex, open the Sandbox editor in **Admin** > **Sandboxes**.
 If the Sandbox reports `RuntimeUnavailable`, first check the
-[platform registration](../policy-teams/#the-platform-registration).
+[platform registration](policy-teams.md#the-platform-registration).
 The Portal omits pools with `registration.Available: false` from the choices
 for a new Sandbox. For an existing Sandbox, **Pool** can show **(not registered)**.
 
@@ -127,7 +127,7 @@ is `False` or `Unknown` for the current generation.
 
 For Sandbox readiness, the Operator first verifies all RuntimeClass and
 StorageClass pins in `platform.json`. It then checks the pool with only
-the [HOME class you selected](../storage/#sandbox-home-class-selection).
+the [HOME class you selected](storage.md#sandbox-home-class-selection).
 
 A stale StorageClass UID in pool B can make a Sandbox in pool A report
 `Unknown` (`PrerequisitesUnavailable`) even when pool A looks ready.
@@ -148,7 +148,7 @@ For a pool warning, use the reason in the report:
 
 After you correct the cause, check the Sandbox again. A ready pool does not
 prove that the Agent can mount HOME or that its network policy works.
-Run the [Flex checks]({{< repo "examples/native-sandbox/aks-flex/README.md" >}}) before use.
+Run the [Flex checks](/examples/native-sandbox/aks-flex/README.md) before use.
 
 ## Settings that only kubectl can change
 
@@ -164,7 +164,7 @@ the Portal. When you save other settings, the Portal keeps them:
 To change them, apply the Agent Policy with `kubectl` as an admission
 administrator. The registration of the platform must also support each
 setting. Refer to
-[Agent Policy settings and registration capabilities](../policy-teams/#policy-settings-and-registration-capabilities).
+[Agent Policy settings and registration capabilities](policy-teams.md#agent-policy-settings-and-registration-capabilities).
 
 ## Save changes
 
@@ -182,9 +182,9 @@ When the cluster refuses a change, the editor shows the known field paths and
 the validation reasons. Correct these fields before you save again. For other
 errors, the Portal shows a general message. Examine the Portal logs for
 details. For an HTTP 403 from the Sandbox admission webhook, refer to
-[Team operations rejected by admission](../policy-teams/#team-operations-rejected-by-admission).
+[Team operations rejected by admission](policy-teams.md#team-operations-rejected-by-admission).
 
-Sources: [Admin routes]({{< repo "app/cetirun-portal/web/src/App.tsx" >}}),
-[Admin navigation]({{< repo "app/cetirun-portal/web/src/pages/admin/AdminLayout.tsx" >}}),
-[Agent Policy editor]({{< repo "app/cetirun-portal/web/src/pages/admin/PolicyEditPage.tsx" >}}),
-and [Portal values]({{< repo "app/cetirun-portal/chart/values.yaml" >}}).
+Sources: [Admin routes](/app/cetirun-portal/web/src/App.tsx),
+[Admin navigation](/app/cetirun-portal/web/src/pages/admin/AdminLayout.tsx),
+[Agent Policy editor](/app/cetirun-portal/web/src/pages/admin/PolicyEditPage.tsx),
+and [Portal values](/app/cetirun-portal/chart/values.yaml).

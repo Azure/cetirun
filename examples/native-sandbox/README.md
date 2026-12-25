@@ -88,7 +88,7 @@ role names.
    Sandbox admission is enabled. For a standalone Operator chart, place the
    same `chatAccess` and `sandboxAdmission` mappings at the top level of its
    values instead of under `cetirun-operator`.
-5. Follow the [Custom mTLS binding](../../site/content/en/docs/guides/agent-ingress-mtls.md#custom-agents)
+5. Follow the [Custom mTLS binding](../../site/content/en/docs/guides/agent-ingress-mtls.md#custom-http-and-terminal)
    procedure. Selector-bound ingress peers must use the exact
    `Gateway.spec.selector`; the LoadBalancer Service can have extra selector
    labels and is not a substitute. Each `chatClients` entry must use this

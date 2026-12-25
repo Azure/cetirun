@@ -14,7 +14,7 @@ which agent types, models, skills, and network destinations the Agents can use.
 When each person runs OpenClaw or Hermes on their own computer, each person
 manages one agent and its model keys. CetiRun runs these agents, and your own
 agent images, for many users on one shared AKS cluster. For the terms on this
-page, read the [Glossary](../concepts/glossary/).
+page, read the [Glossary](../concepts/glossary.md).
 
 ## Features
 
@@ -45,7 +45,7 @@ page, read the [Glossary](../concepts/glossary/).
   own Microsoft Entra Agent Identity.
 - **Operations:** `make deploy` installs the platform. Portal administrators
   see all Agents with their status and events.
-  [CetiAdmin](../operations/cetiadmin/), an operations Agent that is on by
+  [CetiAdmin](../operations/cetiadmin.md), an operations Agent that is on by
   default, can read the Secrets of each standard Agent and run commands in its
   Pod.
   The ADX-Mon collection, which `make deploy` installs, sends logs, events,
@@ -53,7 +53,7 @@ page, read the [Glossary](../concepts/glossary/).
 
 The Kubernetes API has the cluster-scoped resources `Agent`, `Team`,
 `Sandbox`, and `AgentPolicy`. For the components and how they work together,
-read [Architecture](../concepts/architecture/).
+read [Architecture](../concepts/architecture.md).
 
 ## Two kinds of Agents
 
@@ -62,13 +62,13 @@ Policy applies only to the Agents of a policy-bound Team, so it does not limit
 all users. A standard Agent gets the deployment defaults and no rate limits. A
 Sandbox Agent starts only when a platform administrator enables Sandbox
 execution, which `make deploy` does not do. For the comparison, read
-[Two kinds of Agents](../concepts/architecture/#two-kinds-of-agents).
+[Two kinds of Agents](../concepts/architecture.md#two-kinds-of-agents).
 
 ## Deployment requirements
 
 Before you install CetiRun with `make deploy`, prepare these items. For the
 complete list, read
-[Prepare the environment](../getting-started/platform/#prepare-the-environment).
+[Prepare the environment](../getting-started/platform.md#prepare-the-environment).
 
 - **AKS cluster:** Kubernetes 1.37 or later, managed Istio with an external
   ingress gateway, Kata node pools, Azure CNI powered by Cilium, and Workload
@@ -99,16 +99,16 @@ complete list, read
 > **Warning:** By default, CetiRun keeps conversation content in the AI Gateway
 > database, in container logs, and in the memory notes of each Agent. CetiRun
 > does not redact these stores. Before you give users access, restrict who can
-> read them. [Data collection](../security/#data-collection) lists the stores.
+> read them. [Data collection](../security/_index.md#data-collection) lists the stores.
 
 Also check how namespaces, network policies, and the RuntimeClass isolate the
 Agents in your deployment. For the controls and their limits, read
-[Security](../security/) and [PRIVACY.md]({{< repo "PRIVACY.md" >}}).
+[Security](../security/_index.md) and [PRIVACY.md](/PRIVACY.md).
 
 ## Next steps
 
-- To evaluate the design, read [Architecture](../concepts/architecture/) and
-  [Security](../security/).
-- To install CetiRun, follow [Install CetiRun](../getting-started/platform/).
+- To evaluate the design, read [Architecture](../concepts/architecture.md) and
+  [Security](../security/_index.md).
+- To install CetiRun, follow [Install CetiRun](../getting-started/platform.md).
 - To use a deployment that already exists,
-  [create your first Agent](../getting-started/first-instance/).
+  [create your first Agent](../getting-started/first-instance.md).

@@ -10,7 +10,7 @@ its inputs and side effects. Not all scripts in this repository implement
 
 ## Make targets
 
-The root [Makefile]({{< repo "Makefile" >}}) is the entry point for checks,
+The root [Makefile](/Makefile) is the entry point for checks,
 releases, and deployments. Run `make help` for the short list.
 
 | Target | Action | Network and side effects |
@@ -39,14 +39,14 @@ releases, and deployments. Run `make help` for the short list.
 
 For the deployment targets, `VERSION` and `REGISTRY` on the `make` command line
 become `--version` and `--registry` of the platform helper.
-[Deployment commands](../../getting-started/platform/#deployment-commands)
+[Deployment commands](../getting-started/platform.md#deployment-commands)
 lists these targets. For the steps of an installation, see
-[Install CetiRun](../../getting-started/platform/).
+[Install CetiRun](../getting-started/platform.md).
 
 ## Validation and license helpers
 
-The root [Makefile]({{< repo "Makefile" >}}) delegates to the offline
-[`scripts/ci/validate.py`]({{< repo "scripts/ci/validate.py" >}}) runner.
+The root [Makefile](/Makefile) delegates to the offline
+[`scripts/ci/validate.py`](/scripts/ci/validate.py) runner.
 For the gate names, use `python3 scripts/ci/validate.py --help`.
 `--root PATH` selects a checkout. `--component operator` or
 `--component portal` applies only to `go-test` and `go-lint`.
@@ -61,8 +61,8 @@ For the gate names, use `python3 scripts/ci/validate.py --help`.
 
 The header checker has explicit generated/upstream exclusions. A successful
 header check does not establish compliance for the redistribution of
-dependencies or containers. See [NOTICE]({{< repo "NOTICE" >}}) and
-[security and data boundaries](../../security/). The CI Python requirements are
+dependencies or containers. See [NOTICE](/NOTICE) and
+[security and data boundaries](../security/_index.md). The CI Python requirements are
 for auth and runtime helper tests. They are not a Hermes runtime lock.
 
 The image helper examines the local image before it downloads the scanner. It
@@ -72,7 +72,7 @@ findings.
 
 `make check` runs the application/infrastructure lint and tests.
 `make docs-check` is separate. For the tool prerequisites and the exact
-boundaries, see [local checks](../../getting-started/local-checks/).
+boundaries, see [local checks](../getting-started/local-checks.md).
 
 ### License headers
 
@@ -93,7 +93,7 @@ Both helpers accept `--root PATH`, `--list-exclusions`, and `--help`.
 They examine tracked files and untracked files that are not ignored, or a
 source export without Git. The adder refuses to replace notices that exist, and
 it does not follow symlinks. Keep the upstream/generated exceptions in
-[the checker]({{< repo "scripts/license_headers.py" >}}).
+[the checker](/scripts/license_headers.py).
 Markdown, YAML, JSON, lockfiles, binary assets, dependencies, build outputs,
 and hidden paths other than `.github/` are outside this mechanical check.
 An exclusion does not waive the license obligations of a file.
@@ -117,9 +117,9 @@ carry approvals across versions automatically. Keep the generated output out of
 Git. These notices do not cover Go dependencies, OS/image packages, artwork, or
 the assets of the documentation site.
 
-See [the development guide]({{< repo "DEVELOPMENT.md" >}}),
-[generator and tests]({{< repo "app/cetirun-portal/web/scripts" "tree" >}}),
-and [supplement guidance]({{< repo "app/cetirun-portal/web/licenses/README.md" >}}).
+See [the development guide](/DEVELOPMENT.md),
+[generator and tests](/app/cetirun-portal/web/scripts/),
+and [supplement guidance](/app/cetirun-portal/web/licenses/README.md).
 
 ## Local chart validation
 
@@ -196,7 +196,7 @@ input to its image builders and validates its syntax before registry preflight.
 ## Release CLI
 
 The release targets of the Makefile run
-[`scripts/cetirun-release.py`]({{< repo "scripts/cetirun-release.py" >}}). Run
+[`scripts/cetirun-release.py`](/scripts/cetirun-release.py). Run
 it directly to inspect or publish one part of the release:
 
 | Command | Action |
@@ -223,11 +223,11 @@ Kubernetes, or change another registry.
 ### Deployment commands
 
 - `infra/cluster/deploy.sh`: cloud provisioning, preview registration, and
-  kubeconfig changes. See [infrastructure](../../operations/infrastructure/).
+  kubeconfig changes. See [infrastructure](../operations/infrastructure.md).
 - `infra/storage/deploy.sh`: subnet endpoint changes and Blob deployment.
-  See [storage](../../operations/storage/).
+  See [storage](../operations/storage.md).
 - `infra/istio/deploy.sh`: identity/TLS, Helm, and shared mesh configuration.
-  See [Istio](../../operations/istio/).
+  See [Istio](../operations/istio.md).
 - `scripts/cetirun-platform-deploy.sh`, which `make deploy` runs: examine the
   target cluster, references, certificates, and published artifacts. Then
   install the CetiRun Istio, Agent Identity Broker, and platform releases, and
@@ -274,11 +274,11 @@ environment file. It never sources the file as shell code.
 | `HELM_DRIVER` | Must be empty or `secret` when `publicTLS` is enabled |
 
 Without `--plan` or `--verify`, the helper changes the cluster. See
-[platform installation](../../getting-started/platform/#platform-chart).
+[platform installation](../getting-started/platform.md#7-run-the-plan-and-the-deployment).
 
 ### Istio cleanup helper
 
-[`scripts/cetirun-istio-cleanup.py`]({{< repo "scripts/cetirun-istio-cleanup.py" >}})
+[`scripts/cetirun-istio-cleanup.py`](/scripts/cetirun-istio-cleanup.py)
 inspects or removes one retired blacklist object that Helm kept after an
 upgrade or an uninstall of the CetiRun Istio release. It needs
 `--kubeconfig`, `--context`, `--cluster-uid`, `--release`,
@@ -288,7 +288,7 @@ upgrade or an uninstall of the CetiRun Istio release. It needs
 
 Without `--after-uninstall`, the helper needs exactly one deployed release.
 After an uninstall, add `--after-uninstall`. The helper then makes sure that
-the release does not exist. See [Istio operations](../../operations/istio/).
+the release does not exist. See [Istio operations](../operations/istio.md).
 
 For the development helper `scripts/cetirun-dev-deploy.sh`, an explicit
 `REGISTRY` and alias argument are necessary. It does not insert a default user
@@ -309,7 +309,7 @@ not run them as a substitute for the local documentation or chart checks.
 `scripts/verify-mcr-image.py --image IMAGE --digest SHA256` examines the public
 MCR digest and AMD64 pull before the release pipeline updates `latest`.
 
-Source: [scripts directory]({{< repo "scripts" "tree" >}}).
+Source: [scripts directory](/scripts/).
 
 ## Live probes
 
@@ -318,7 +318,7 @@ authorized to examine.
 
 ### Application E2E lifecycle
 
-To run [`scripts/e2e-test.sh`]({{< repo "scripts/e2e-test.sh" >}}), you must
+To run [`scripts/e2e-test.sh`](/scripts/e2e-test.sh), you must
 set `E2E_KUBECONFIG`, `E2E_CONTEXT`, and the `E2E_CLUSTER_UID` that you get
 independently. The script confirms the explicit cluster. It creates a new test
 Agent, and it does not adopt or delete leftovers. It pins the UID of that Agent
@@ -329,7 +329,7 @@ Cleanup observes controller finalization. It fails if it cannot confirm the
 ownership, the deletion outcome, or the absence. It never force-deletes a
 namespace or strips finalizers.
 
-See [inputs, timeouts, retention, and offline regression checks]({{< repo "scripts/README.md" >}}#explicit-target-application-e2e-lifecycle).
+See [inputs, timeouts, retention, and offline regression checks](/scripts/README.md#explicit-target-application-e2e-lifecycle).
 These run-lifecycle checks do not establish governed execution, runtime
 fencing, or model/tool acceptance. The live E2E workflow stays disabled. It
 must not be enabled as part of routine local validation.
@@ -346,12 +346,12 @@ owner access or of a model/tool task that runs. The POSIX helper supervises a
 separate worker. On timeout or cancellation, it kills and reaps the worker, even
 when native DNS resolution is stalled. For inputs, deadlines, the supported
 layout, and offline TLS tests, see the
-[native ingress challenge contract]({{< repo "scripts/README.md" >}}#native-ingress-sign-in-challenge).
+[native ingress challenge contract](/scripts/README.md#native-ingress-sign-in-challenge).
 
 ### Sandbox platform probes
 
 For
-[`sandbox-platform-qualify.py`]({{< repo "scripts/sandbox-platform-qualify.py" >}}),
+[`sandbox-platform-qualify.py`](/scripts/sandbox-platform-qualify.py),
 an explicit kubeconfig, context, and expected `kube-system` namespace UID are
 necessary. It never uses the current context implicitly. It never logs
 kubeconfig contents or upstream authentication diagnostics. Keep target
@@ -385,7 +385,7 @@ It does only bounded, named GETs, without discovery, Secret reads, or test
 resources. It reports unverified prerequisites explicitly. Successful scoped
 observations do not lift the stock writer-exclusion hold or qualify execution.
 See the [deployed Sandbox preflight inputs, output contract,
-and limits]({{< repo "scripts/README.md" >}}#read-only-deployed-sandbox-preflight).
+and limits](/scripts/README.md#read-only-deployed-sandbox-preflight).
 Neither read-only mode authorizes a run of the network smoke test below.
 
 On a disposable target that is separately authorized, the `network-smoke` mode
@@ -437,7 +437,7 @@ denial.
 Readiness uses one second for each listener, within the five-second timeout
 that already exists. The protocol flag is not valid for either read-only
 preflight mode. See the
-[protocol-specific probe contract]({{< repo "scripts/README.md" >}}#protocol-specific-network-smoke).
+[protocol-specific probe contract](/scripts/README.md#protocol-specific-network-smoke).
 
 The Cilium policy initially allows port 8081, explicitly denies 8080, and
 leaves 8082 blocked by default. After the overlapping allow policy is created,
@@ -461,7 +461,7 @@ bounds, model access, or failure recovery. It does not create production
 capability registrations or enable execution. These probes are separate from
 offline checks and are not enabled in the live E2E workflow.
 
-The separate [sandbox node guard prototype]({{< repo "app/cetirun-operator/sandbox-node-guard.md" >}})
+The separate [sandbox node guard prototype](/app/cetirun-operator/sandbox-node-guard.md)
 uses the node's local CRI socket for exact-identity inspection or an explicitly
 requested sandbox stop. Access to that socket is host-runtime privilege. This
 is not an Agent tool or a default deployment. Its bounded receipt always

@@ -49,7 +49,7 @@ Gateway API listener, redirect, ACME Issuers, and Certificates.
   public hostname.
 - Pull access to the cert-manager images in `quay.io`. The deployment accepts
   no other registry for them. Refer to
-  [Private registries and restricted networks](../artifacts/#private-registries-and-restricted-networks).
+  [Private registries and restricted networks](artifacts.md#private-registries-and-restricted-networks).
 
 The normal platform requirements remain in effect. In particular, Agent
 Identity, Broker/MCP trust, admission certificates, provider registrations, and
@@ -59,7 +59,7 @@ qualified runtimes are separate prerequisites.
 
 Keep the environment file outside the repository. Add this to the existing
 platform configuration; the synthetic examples are in
-[infra/cert-manager/examples]({{< repo "infra/cert-manager/examples" "tree" >}}).
+[infra/cert-manager/examples](/infra/cert-manager/examples/).
 
 ```yaml
 target:
@@ -116,7 +116,7 @@ helm pull oci://quay.io/jetstack/charts/cert-manager \
 ```
 
 The expected archive and image digests are recorded in
-[`infra/cert-manager/images.lock.json`]({{< repo "infra/cert-manager/images.lock.json" >}}).
+[`infra/cert-manager/images.lock.json`](/infra/cert-manager/images.lock.json).
 
 If the first installation of cert-manager fails, correct the cause. Then run
 `make deploy` again with the same archive and configuration. The deployment

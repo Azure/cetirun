@@ -19,8 +19,8 @@ Broker namespace, the `broker.namespace` of the environment file.
 | Certificate | Source | How to renew | `make deploy` checks |
 | --- | --- | --- | --- |
 | `cetirun-tls` in `aks-istio-ingress`, the certificate of the ingress gateway | You. With `publicTLS`, cert-manager | [Replace the ingress certificate](#replace-the-ingress-certificate). With `publicTLS`, cert-manager renews it | Valid now, and covers `domain` |
-| `cetirun-sandbox-admission-tls` in `cetirun-system`, and `sandboxAdmission.caBundle` | You | Trust the old and the new CA together first, then replace the certificate. Refer to [Availability and bootstrap]({{< repo "app/cetirun-operator/README.md" >}}#availability-and-bootstrap) | The chain against `caBundle`, and the host name of the admission Service |
-| `connections-mcp-tls` and `connections-mcp-ca` in `cetirun-system` | You | [Rotation, shutdown and recovery](../agent-identity/#rotation-shutdown-and-recovery) | The chain against the MCP CA, and the host name of the MCP Service |
+| `cetirun-sandbox-admission-tls` in `cetirun-system`, and `sandboxAdmission.caBundle` | You | Trust the old and the new CA together first, then replace the certificate. Refer to [Availability and bootstrap](/app/cetirun-operator/README.md#availability-and-bootstrap) | The chain against `caBundle`, and the host name of the admission Service |
+| `connections-mcp-tls` and `connections-mcp-ca` in `cetirun-system` | You | [Rotation, shutdown and recovery](agent-identity.md#rotation-shutdown-and-recovery) | The chain against the MCP CA, and the host name of the MCP Service |
 | `broker-tls` in the Broker namespace | You | Same | The chain, and the host name of the Broker Service |
 | `broker-client-tls` in `cetirun-system` | You | Same | The chain, the client purpose, and the URI of the Connections MCP service account |
 | `cetirun-adx-mon-ingestor-tls` in `cetirun-system`, the certificate of the ADX-Mon ingestor | The observability chart. Valid for 3650 days | No action | The Secret must stay |
@@ -35,7 +35,7 @@ server hostname or client purpose and URI. The CA must include a Subject Key
 Identifier (SKI), and leaves must include an Authority Key Identifier (AKI).
 An expired certificate or a chain accepted only by ordinary, non-strict
 verification stops the deployment. Refer to the
-[internal certificate example](../agent-identity/#3-prepare-namespaces-and-tls).
+[internal certificate example](agent-identity.md#3-prepare-namespaces-and-tls).
 
 The error does not name the certificate. This loop prints only the
 public part of each certificate. It shows the subject and the expiry, and it
@@ -74,14 +74,14 @@ With `publicTLS`, do not replace `cetirun-tls`. cert-manager owns it.
 
 ### Propagate a new MCP CA to existing Agents
 
-Follow the [CA replacement sequence](../agent-identity/#rotation-shutdown-and-recovery):
+Follow the [CA replacement sequence](agent-identity.md#rotation-shutdown-and-recovery):
 distribute trust in both CAs before rotating leaves, verify new connections,
 and only then remove the old CA.
 
 The Operator copies `connections-mcp-ca` from its namespace into each
 supported native Agent namespace during reconciliation. Updating the source
 Secret alone does not enqueue every existing Agent. For a current Ready
-Agent, use the normal [retained restart](../agent-lifecycle/#restart-an-agent)
+Agent, use the normal [retained restart](agent-lifecycle.md#restart-an-agent)
 to trigger reconciliation and load the changed trust. Do not patch the Agent's
 StatefulSet or its copied Secret directly. Suspended Agents receive the
 current trust when they resume.
@@ -97,14 +97,14 @@ from cert-manager's renewal of the public ingress certificate.
 
 | Credential | Source | How to renew | `make deploy` checks |
 | --- | --- | --- | --- |
-| AI Gateway master key and console password: `master-key` and `ui-password` in `cetirun-ai-gateway-auth` | You | Change the value, then restart the AI Gateway. Refer to [Changing a credential takes a restart]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#changing-a-credential-takes-a-restart) | The keys exist |
-| AI Gateway salt key: `salt-key` in `cetirun-ai-gateway-auth` | You | Do not change it. Refer to [The salt key must never change]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-salt-key-must-never-change) | The key exists |
+| AI Gateway master key and console password: `master-key` and `ui-password` in `cetirun-ai-gateway-auth` | You | Change the value, then restart the AI Gateway. Refer to [Changing a credential takes a restart](/app/cetirun-ai-gateway/chart/README.md#changing-a-credential-takes-a-restart) | The keys exist |
+| AI Gateway salt key: `salt-key` in `cetirun-ai-gateway-auth` | You | Do not change it. Refer to [The salt key must never change](/app/cetirun-ai-gateway/chart/README.md#the-salt-key-must-never-change) | The key exists |
 | AI Gateway Valkey password: `gateway-valkey-auth` | You | Change it, then restart Valkey and the AI Gateway | The key exists |
-| AI Gateway database password: `cetirun-ai-gateway-postgresql` | The AI Gateway chart | Change the password in the database, update the Secret, and restart the AI Gateway. Refer to [Credentials]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#credentials) | The Secret exists while the database volume exists |
+| AI Gateway database password: `cetirun-ai-gateway-postgresql` | The AI Gateway chart | Change the password in the database, update the Secret, and restart the AI Gateway. Refer to [Credentials](/app/cetirun-ai-gateway/chart/README.md#credentials) | The Secret exists while the database volume exists |
 | Model provider keys: `gateway-provider-keys` | You | Replace the key, then restart the AI Gateway. Keep the old key valid until the restart ends | Each key that a model names |
 | OAuth2 Proxy cookie key: `oauth2-proxy-credentials` in `cetirun-istio` | The Istio chart, at the first installation | `make deploy` has no rotation procedure. A new key signs out all users | The Secret exists on an upgrade |
-| Session store password: `oauth2-proxy-sessions` in `cetirun-istio` | The Istio chart | Replace the Secret, then run `make deploy`. Refer to [OAuth session storage](../istio/#oauth-session-storage) | The Secret exists |
-| Connection-record key: the Key Vault key of `identity.keyVaultKeyUrl` | You | Add a new key version, and keep the old versions enabled. Refer to [Create the encryption foundation](../agent-identity/#2-create-the-encryption-foundation) | Not checked |
+| Session store password: `oauth2-proxy-sessions` in `cetirun-istio` | The Istio chart | Replace the Secret, then run `make deploy`. Refer to [OAuth session storage](istio.md#oauth-session-storage) | The Secret exists |
+| Connection-record key: the Key Vault key of `identity.keyVaultKeyUrl` | You | Add a new key version, and keep the old versions enabled. Refer to [Create the encryption foundation](agent-identity.md#2-create-the-encryption-foundation) | Not checked |
 
 A restart of the AI Gateway replaces its Pods. To restart it, run
 `kubectl rollout restart deployment/cetirun-ai-gateway -n cetirun-system`. This
@@ -114,11 +114,11 @@ command writes to the cluster.
 
 | Credential | Source | How to renew | `make deploy` checks |
 | --- | --- | --- | --- |
-| Operator registry credential: the Secret of `acrDockerSecret`, for example `acr-helm-pull` | You. The ACR token of the example expires after 90 days | Generate a new password and replace the Secret. Refer to [Example: Azure Container Registry](../artifacts/#example-azure-container-registry) | The Secret exists |
-| Native Sandbox admission: `sandboxAdmission.chartPullSecretName` for explicit Hermes or OpenClaw image changes with a private chart | You. Admission does not inherit `acrDockerSecret` | Replace the chart-read-only credential in the operator namespace. Refer to [Example: Azure Container Registry](../artifacts/#example-azure-container-registry) | The named Secret exists. The check does not test registry access |
-| GitHub App: the Secret of the App in the Broker namespace, for example `github-app` | You | [Register the platform App](../../guides/github-app/#register-the-platform-app) | The `client-secret` key |
-| GitHub OAuth and Google OAuth clients: their Secrets in the Broker namespace, for example `github-oauth` and `google-oauth` | You | Replace the Secret, then restart the Broker. Refer to [Rotation, refresh, and removal](../identity-providers/#rotation-refresh-and-removal) | The client ID and the client secret |
-| Skill Marketplace repository: the Secret of `skillMarketplace.repository.existingSecret` in `cetirun-system`, for example `skills-repository` | You | Replace the Secret. The worker reads it again at each check. Refer to [The repository and its credentials](../skill-marketplace/#the-repository-and-its-credentials) | The keys of the selected `auth` |
+| Operator registry credential: the Secret of `acrDockerSecret`, for example `acr-helm-pull` | You. The ACR token of the example expires after 90 days | Generate a new password and replace the Secret. Refer to [Example: Azure Container Registry](artifacts.md#example-azure-container-registry) | The Secret exists |
+| Native Sandbox admission: `sandboxAdmission.chartPullSecretName` for explicit Hermes or OpenClaw image changes with a private chart | You. Admission does not inherit `acrDockerSecret` | Replace the chart-read-only credential in the operator namespace. Refer to [Example: Azure Container Registry](artifacts.md#example-azure-container-registry) | The named Secret exists. The check does not test registry access |
+| GitHub App: the Secret of the App in the Broker namespace, for example `github-app` | You | [Register the platform App](../guides/github-app.md#register-the-platform-app) | The `client-secret` key |
+| GitHub OAuth and Google OAuth clients: their Secrets in the Broker namespace, for example `github-oauth` and `google-oauth` | You | Replace the Secret, then restart the Broker. Refer to [Rotation, refresh, and removal](identity-providers.md#rotation-refresh-and-removal) | The client ID and the client secret |
+| Skill Marketplace repository: the Secret of `skillMarketplace.repository.existingSecret` in `cetirun-system`, for example `skills-repository` | You | Replace the Secret. The worker reads it again at each check. Refer to [The repository and its credentials](skill-marketplace.md#the-repository-and-its-credentials) | The keys of the selected `auth` |
 | CetiAdmin Slack tokens: the Secret of `monitor.slackSecretName` | You | Replace the Secret | The key names |
 | `publicTLS` ACME accounts and certificates in `aks-istio-ingress` | cert-manager | cert-manager renews them. `make deploy-verify` examines the renewal | `make deploy` waits until both certificates are ready |
 

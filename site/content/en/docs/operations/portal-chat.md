@@ -6,7 +6,7 @@ weight: 39
 
 Portal Chat lets the owner of a Custom Agent chat with it in the Portal when
 the Agent has no Web UI. This page is for platform administrators. For
-the user tasks, refer to [Chat with a Custom Agent](../../guides/custom-chat/).
+the user tasks, refer to [Chat with a Custom Agent](../guides/custom-chat.md).
 
 Portal Chat is available for Custom Agents that set `spec.agent.port` and leave
 `spec.agent.webUI` false. The Portal authenticates each request and validates
@@ -136,7 +136,7 @@ already saved.
 
 ## Qualification
 
-For the image HTTP contract, see [Agent Harness](../../reference/agent-harness/#chat).
+For the image HTTP contract, see [Agent Harness](../reference/agent-harness.md#chat).
 Browser, authentication, network and real-model qualification are separate
 checks. A rendered chart or a passed synthetic conversation test does not
 establish production readiness.

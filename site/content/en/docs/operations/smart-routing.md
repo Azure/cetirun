@@ -14,9 +14,9 @@ same conversation, it gets a strong model for hard turns.
 The steps on this page start with the models of the AI Gateway and end with a
 request that you examine. They are for a Portal administrator, on an
 installation that `make deploy` made, as in
-[Install CetiRun](../../getting-started/platform/). Steps 2 and 3 are for a
+[Install CetiRun](../getting-started/platform.md). Steps 2 and 3 are for a
 Team with an Agent Policy. For these steps, the installation must run
-[policy-bound Teams](../policy-teams/).
+[policy-bound Teams](policy-teams.md).
 
 A router is defined in one of two places:
 
@@ -31,16 +31,16 @@ A router is defined in one of two places:
 environment file. The default mode, `auto`, requires the router `auto` of
 step 1. `direct` mode refuses every AI Gateway router and the decision model.
 Then Team routers can use only the `heuristic` and `llm` classifiers. Refer to
-[Configure the shared models](../ai-gateway/#configure-the-shared-models).
+[Configure the shared models](ai-gateway.md#configure-the-shared-models).
 
 ## 1. Offer the tier models
 
 Each tier names a shared model. A shared model is a model in the AI Gateway's
 `models`, with a price. Order the tiers by price. At the top, put the model
 that you use without a router. The
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#smart-routing)
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#smart-routing)
 contains measured costs. For the other fields of a model, refer to
-[Configure the shared models](../ai-gateway/#configure-the-shared-models).
+[Configure the shared models](ai-gateway.md#configure-the-shared-models).
 
 In the environment file of `make deploy`, the models go under
 `platform.values.cetirun-ai-gateway.models`. This example has three tier
@@ -115,14 +115,14 @@ entries `decision-1` and `auto` have this form. `decision-1` uses LiteLLM's
 model. Without the `azure_ai/` prefix, LiteLLM finds no price for
 Microsoft-Decision-1, the operator does not offer the classifier, and `auto`
 does not work. The
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#pricing-a-deployment)
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#pricing-a-deployment)
 shows how to set a price yourself.
 
 Each `api_key: os.environ/<NAME>` reads the key `<NAME>` of the provider-key
 Secret. Add each key to the Secret before the run. Then run `make deploy`, as
-in [Install CetiRun](../../getting-started/platform/#platform-chart). A change
+in [Install CetiRun](../getting-started/platform.md#7-run-the-plan-and-the-deployment). A change
 to the models replaces the AI Gateway Pods. For Sandbox Agents, refer to
-[Protect the selected peers](../policy-teams/#peer-labels).
+[Protect the selected peers](policy-teams.md#protect-the-selected-peers).
 
 ## 2. Allow the routers in an Agent Policy
 
@@ -130,7 +130,7 @@ to the models replaces the AI Gateway Pods. For Sandbox Agents, refer to
 > already has Agents, create the router first, as step 3 shows. Then add
 > `auto-team` to the Agent Policy. Until the router exists, the operator cannot
 > resolve the name, and it stops the Agents of that Agent Policy. Refer to
-> [When model changes reach Agents](../ai-gateway/#when-model-changes-reach-agents).
+> [When model changes reach Agents](ai-gateway.md#when-model-changes-reach-agents).
 
 In the Portal, select **Admin → Agent policies → New policy**. Under
 **Allowed harnesses**, enable **OpenClaw** and **Hermes**. Under
@@ -142,7 +142,7 @@ of a Team only after the Team uses the Agent Policy. For this reason, you add
 the Team router `auto-team` in step 3.
 
 An Agent gets a router only when its Agent Policy allows the router and the
-models that [Routers](../models/#routers) lists. It is not necessary to list a
+models that [Routers](models.md#routers) lists. It is not necessary to list a
 classifier model, such as `decision-1`.
 Select **Set monthly Gateway budget**. An Agent Policy that allows models must
 have this budget. Each request is charged at the price of the model that it went
@@ -237,7 +237,7 @@ configuration of the Agent changes. Router status updates do not interrupt
 Sandbox bootstrap. A change to the shared context of the Team restarts its
 running Sandbox Agents one time. For the Agent Policy changes that restart
 Agents, refer to
-[What changes for Agents](../policy-teams/#what-changes-for-agents).
+[What changes for Agents](policy-teams.md#what-changes-for-agents).
 
 Owners can make a router the default model in the **Models** section of the
 Agent's page. This restarts the Agent.
@@ -254,13 +254,13 @@ model, unless the router sets its own limits in `model_info`. With these
 limits, a request fits every tier.
 
 The Agent sends images to a router only when every model that the router sends
-requests to accepts images. Refer to [Images](../ai-gateway/#images).
+requests to accepts images. Refer to [Images](ai-gateway.md#images).
 
 In the same way, OpenClaw offers reasoning levels for a router only when every
 model that the router sends requests to reasons. For an AI Gateway router, it
 offers only the levels that all of these models take. The AI Gateway sends
 each tier a level that the tier takes, where it knows the levels of the tier.
-Refer to [Reasoning](../ai-gateway/#reasoning).
+Refer to [Reasoning](ai-gateway.md#reasoning).
 For a Team's router, the Team's `status.modelRouters[].nonReasoningModels`
 lists the tier models that do not reason. The Team page in the Portal shows
 them with the router.
@@ -292,11 +292,11 @@ kubectl logs -n cetirun-system -c gateway --since=15m --tail=-1 \
 
 The AI Gateway chart README has queries of the ADX-Mon collection for these
 lines in
-[Measuring the routers]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#measuring-the-routers).
+[Measuring the routers](/app/cetirun-ai-gateway/chart/README.md#measuring-the-routers).
 The queries show the share of each tier, its spend, and its latency. A client
 that calls the AI Gateway with its own key also gets the tier in response
 headers. See
-[Calling the AI Gateway]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#calling-the-ai-gateway).
+[Calling the AI Gateway](/app/cetirun-ai-gateway/chart/README.md#calling-the-ai-gateway).
 
 ### When a tier fails
 
@@ -360,19 +360,19 @@ during this period also go to the default model. `routing_cause` shows
 An AI Gateway router can set `classifier_llm_config.timeout_ms` and
 `classifier_fallback` to use different values. A router with its own
 `tier_definitions` uses its `fallback_tier`. These settings are described in
-[Choosing a classifier]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#choosing-a-classifier).
+[Choosing a classifier](/app/cetirun-ai-gateway/chart/README.md#choosing-a-classifier).
 
 A `jev` classifier sends the Agent's whole system prompt and its latest
 messages to the decision model. Microsoft-Decision-1 takes at most 32,768
 tokens. The AI Gateway shortens a longer classifier request so that it fits. If
 the newest user message fits, the AI Gateway keeps it whole. Refer to
-[Configure a team](../../guides/teams/#smart-routing).
+[Configure a team](../guides/teams.md#smart-routing).
 
 ## Routers in the AI Gateway
 
 A router can also be an entry in the AI Gateway's `models`, next to the tier
 models, as `auto` in step 1. For the Agents that get such a router, refer to
-[Routers](../models/#routers). Changes apply only after a `make deploy` run.
+[Routers](models.md#routers). Changes apply only after a `make deploy` run.
 The limits that each Agent gets are in [step 4](#4-create-an-agent-on-a-router).
 
 Microsoft-Decision-1 is deployed in an Azure AI Foundry resource, not in an
@@ -384,11 +384,11 @@ that ask it for a conversation.
 Without a LiteLLM license, LiteLLM limits some classifier features to one
 router per AI Gateway, for example a classifier prompt of the router's own.
 Only AI Gateway routers can use these features. The
-[AI Gateway chart README]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#choosing-a-classifier)
+[AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#choosing-a-classifier)
 describes the settings of the classifiers.
 
-Sources: [Team model routers]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_routers.go" >}}),
-[AI Gateway routers]({{< repo "app/cetirun-operator/internal/controller/ai_gateway_shared_routers.go" >}}),
-[AI Gateway request log]({{< repo "app/cetirun-ai-gateway/cetirun_ai_gateway/request_log.py" >}}),
-[deployment helper]({{< repo "scripts/cetirun_platform_deploy.py" >}}),
-and [Configure a team](../../guides/teams/#smart-routing).
+Sources: [Team model routers](/app/cetirun-operator/internal/controller/ai_gateway_routers.go),
+[AI Gateway routers](/app/cetirun-operator/internal/controller/ai_gateway_shared_routers.go),
+[AI Gateway request log](/app/cetirun-ai-gateway/cetirun_ai_gateway/request_log.py),
+[deployment helper](/scripts/cetirun_platform_deploy.py),
+and [Configure a team](../guides/teams.md#smart-routing).

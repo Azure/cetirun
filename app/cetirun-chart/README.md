@@ -124,7 +124,7 @@ Changes to pull references use the sealed desired manifest of the common
 executor. After the manifest is sealed, the legacy deferred-rollout flag must
 not change those values. For registration, artifact pins, and unsupported
 combinations, see the
-[Custom Sandbox Agent contract](../../site/content/en/docs/reference/agent-harness.md#policy-governed-custom-execution).
+[Custom Sandbox Agent contract](../../site/content/en/docs/reference/agent-harness.md#custom-sandbox-agents).
 
 The protected inventory includes:
 

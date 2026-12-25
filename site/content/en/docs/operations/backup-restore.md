@@ -11,7 +11,7 @@ users. A persistent volume or a `Retain` setting is not a backup.
 
 > **Warning:** The deletion of an Agent usually also deletes its HOME disk.
 > Without a backup, the files of the Agent are lost. Refer to
-> [Retention is not deletion protection](../storage/#retention-is-not-deletion-protection).
+> [Retention is not deletion protection](storage.md#retention-is-not-deletion-protection).
 
 ## What to protect
 
@@ -23,7 +23,7 @@ users. A persistent volume or a `Retain` setting is not a backup.
 | Database password | `cetirun-ai-gateway-postgresql` in `cetirun-system`. The chart generates it | `make deploy` refuses to continue while the database volume exists without this Secret |
 | OAuth2 Proxy cookie key | `oauth2-proxy-credentials` in `cetirun-istio`. The chart generates it | The upgrade of the Istio release fails until you restore the Secret |
 | Password of the OAuth2 Proxy session store | `oauth2-proxy-sessions` in `cetirun-istio`. The chart generates it | `make deploy` refuses to continue while the session store or its PVC exists without this Secret |
-| Certificates, keys, and other Secrets that you supply | The Secrets that [Certificates and credentials](../certificates/) lists with the source "You" | `make deploy` stops in its checks, and the components that use them fail |
+| Certificates, keys, and other Secrets that you supply | The Secrets that [Certificates and credentials](certificates.md) lists with the source "You" | `make deploy` stops in its checks, and the components that use them fail |
 | Key Vault key of the connection records | `identity.keyVaultKeyUrl` | The Agent Identity Broker cannot decrypt the connection records |
 | Shared skills and the Skill Marketplace | Their Blob NFS containers | The Agents do not get the skills. Keep the source of the material, for example the Git repository of the Skill Marketplace |
 | Environment file | Outside the repository | You must write the inputs of `make deploy` again |
@@ -34,7 +34,7 @@ these sessions makes users sign in again.
 
 Do not include the connection records of the Broker in a routine restore.
 Owners connect their accounts again after a restore. Refer to
-[Restore with fresh owner authorization](../agent-identity/#restore-with-fresh-owner-authorization).
+[Restore with fresh owner authorization](agent-identity.md#restore-with-fresh-owner-authorization).
 
 ## Make a backup of Agent HOME
 
@@ -63,7 +63,7 @@ PVC of a Sandbox Agent has no labels. Its name is `home`, the default of
 CetiRun has no procedure to restore a snapshot into an existing Agent. A
 restore into an Agent needs a separately reviewed procedure. Before you delete
 an Agent, make a backup of its HOME, and read
-[Delete only with a recovery plan](../agent-lifecycle/#delete-only-with-a-recovery-plan).
+[Delete only with a recovery plan](agent-lifecycle.md#delete-only-with-a-recovery-plan).
 
 ## Make a backup of the AI Gateway database
 
@@ -86,7 +86,7 @@ Protect the dump as you protect credentials.
 
 Also keep a copy of the Secrets of the AI Gateway with the dump, because the
 salt key must stay the same for the database. Refer to
-[The salt key must never change]({{< repo "app/cetirun-ai-gateway/chart/README.md" >}}#the-salt-key-must-never-change).
+[The salt key must never change](/app/cetirun-ai-gateway/chart/README.md#the-salt-key-must-never-change).
 
 CetiRun has no tested restore procedure for this database. Test the restore of
 a dump in a separate environment before you need it.
@@ -129,7 +129,7 @@ the namespaces yet. First create the namespace of the Secret with
 4. Make sure that the Key Vault key versions that encrypted the records stay
    enabled.
 5. Before users connect their accounts again, follow
-   [Restore with fresh owner authorization](../agent-identity/#restore-with-fresh-owner-authorization).
+   [Restore with fresh owner authorization](agent-identity.md#restore-with-fresh-owner-authorization).
 6. Verify the installation, as
-   [Verify the deployment](../../getting-started/platform/#8-verify-the-deployment)
+   [Verify the deployment](../getting-started/platform.md#8-verify-the-deployment)
    shows.
