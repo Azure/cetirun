@@ -93,11 +93,32 @@ are combined with inherited `CETIRUN_MEMORY_NO_MEMORY=true` and
 - Each CLI's independent automatic Memory feature is disabled so it cannot bypass
   the platform setting.
 
-This integration does not enable Connections MCP. Terminal sessions use the
-environment present at launch. A native CLI's `/memory` command is not a platform
-control: change the environment settings above and restart `coding-tui` to apply
-new platform restrictions. Disabling capture does not delete native CLI session
-history.
+Terminal sessions use the environment present at launch. A native CLI's
+`/memory` command is not a platform control. Change the environment settings
+above and restart `coding-tui` to apply new platform restrictions. Disabling
+capture does not delete native CLI session history.
+
+### Governed Connections
+
+The Codex runtime registers `cetirun-connections` when the platform supplies
+the Connections URL, workload proof file and CA file. Incomplete configuration
+fails explicitly. Codex requires the configured MCP server to become ready.
+The bridge reads the rotating proof and CA for each request. It verifies TLS
+and does not retry failed requests. An uncertain operation requires a
+provider-state check before another attempt.
+The bridge handles Codex cancellation notifications locally so subsequent
+calls still work. It does not abort or replay a request already sent.
+
+The bridge allows metadata tools and GitHub REST GET requests only. It rejects
+other provider requests and writes before contacting Connections MCP. Codex
+pre-approves only these bridge tools; it does not change the default approval
+mode for other tools. The Broker still enforces the Agent binding and repository
+permissions.
+
+The platform must enable Custom Connections for a supported Sandbox and provide
+an explicit Agent binding. Refer to the
+[Custom workload contract](../../../app/cetirun-connections-mcp/README.md#governed-custom-workloads).
+The Copilot and Claude runtimes do not use this bridge.
 
 ## HTTP and completion contract
 
@@ -168,6 +189,8 @@ make build
 ```
 
 `make test check` runs the adapter tests and validates Python, TOML and JSON files.
+The local Connections TLS test requires OpenSSL; it is skipped if OpenSSL is
+unavailable.
 `make build` builds all three local images. Building may require network access to
 fetch the pinned base image and official runtime artifacts.
 
@@ -248,12 +271,13 @@ and Unicode forwarding, successful JSON and SSE completion, and failure without
 
 ### What the tests establish
 
-The adapter suite contains 28 tests covering subprocess stdin, file creation,
-streaming, authorization, failure, cancellation, preservation of existing
-configuration, Memory restrictions, Unicode SSE chunking, transport failures,
-request limits, full history and separate HTTP/TUI deadlines. The native protocol
-matrix covers three CLIs in two Memory modes. The Copilot completion probe adds
-four real-CLI HTTP tests.
+The adapter suite covers subprocess stdin, file creation, streaming,
+authorization, failure, cancellation, preservation of existing configuration,
+Memory restrictions, Unicode SSE chunking, transport failures, request limits,
+full history and separate HTTP/TUI deadlines. The Connections bridge tests cover
+tool filtering, read-only enforcement, rotating proof and CA files, TLS, and
+Codex configuration. The native protocol matrix covers three CLIs in two Memory
+modes. The Copilot completion probe adds four real-CLI HTTP tests.
 
 These are offline contract checks, not provider inference tests or full
 qualification of the adapter and its deployment environment.

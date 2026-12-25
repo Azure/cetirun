@@ -20,7 +20,7 @@ ARG CODING_RUNTIME
 USER root
 WORKDIR /opt/cetirun-coding
 COPY --from=runtime-install /out/ /usr/local/bin/
-COPY --chmod=0644 native.py server.py index.html ./
+COPY --chmod=0644 native.py connections.py server.py index.html ./
 COPY profiles/ ./profiles/
 RUN chmod -R a+rX /opt/cetirun-coding \
     && printf '#!/bin/sh\nexec python3 /opt/cetirun-coding/server.py tui "$@"\n' > /usr/local/bin/coding-tui \
