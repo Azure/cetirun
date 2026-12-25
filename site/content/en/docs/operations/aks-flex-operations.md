@@ -48,6 +48,10 @@ For example, `192.0.2.128/25` reserves `192.0.2.129` for the host.
 Cilium 1.20.5 with Kubernetes IPAM includes this address in its [allocation range](https://github.com/cilium/cilium/blob/v1.20.5/pkg/ipam/service/ipallocator/allocator.go).
 Installing Unbounded-Net first does not reserve it in Cilium. A Pod that gets the same address can fail its probes.
 
+The `reserve-unbounded-address` init container in the [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) prevents this.
+It waits for the address on `unbounded0` and makes it the address of the Cilium router interface. Cilium does not assign its own address to a Pod.
+If your cluster does not have this init container, [reserve the addresses](#reserve-host-addresses-on-a-running-cluster).
+
 1. List each node's Pod range with `kubectl get nodes -o custom-columns='NODE:.metadata.name,PODS:.spec.podCIDR'`.
    On each host, verify the first usable address as a `/32` with `ip -4 addr show dev unbounded0`.
    Do this before installing Cilium on a new cluster.
@@ -60,20 +64,85 @@ Installing Unbounded-Net first does not reserve it in Cilium. A Pod that gets th
 
    Record `nodeDotOneReservedHost: true` only if both checks pass and the exact local `/32` has `identity=1` (`reserved:host`).
    Repeat both checks even if a replacement reuses a node name.
-3. Check all Pod addresses against the reserved addresses. Include unready Pods and system workloads.
+3. Compare the Cilium router address with the first usable address of each Pod range. They must be the same.
+
+   ```bash
+   kubectl get ciliumnodes -o custom-columns='NODE:.metadata.name,PODS:.spec.ipam.podCIDRs[*],ROUTER:.spec.addresses[?(@.type=="CiliumInternalIP")].ip'
+   ```
+
+4. Check all Pod addresses against the reserved addresses. Include unready Pods and system workloads.
    Exclude Pods with `hostNetwork: true` and Pods in the `Succeeded` or `Failed` phase.
 
    ```bash
    kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,HOST:.spec.hostNetwork,PHASE:.status.phase,IP:.status.podIP,IPS:.status.podIPs[*].ip'
    ```
 
-`probe-environment` and `status` need permission to list Pods across all namespaces.
-They compare `status.podIP` and `status.podIPs` with the reserved addresses independently of the host measurements.
-For `pod-ip-conflicts-with-reserved-host`, look in `details.conflicts` for the node, namespace, Pod, IP and reserving node.
-The live `verify-governance` preflight also checks for address conflicts before it creates probe resources.
+`probe-environment` and `status` do steps 3 and 4 independently of the host measurements.
+They need permission to list `ciliumnodes.cilium.io` and the Pods across all namespaces.
+The live `verify-governance` preflight does the same checks before it creates probe resources.
 
-If any check fails or evidence is missing, stop the rollout and consult the network administrator.
-Keep disruption budgets in place. Repeat the checks after the administrator resolves the conflict.
+| Reason | Meaning |
+| --- | --- |
+| `pod-ip-conflicts-with-reserved-host` | A Pod has a reserved address. `details.conflicts` shows the node, namespace, Pod, IP and reserving node. |
+| `host-address-not-reserved-by-cilium` | Cilium can assign the address to a Pod. `details.unreserved` shows the node, the address and the router address. If the init container is installed, restart the Cilium Pod on that node. |
+| `incomplete-pod-address-inventory` | `details.missingNodes` shows the nodes without a Pod range, router address or Pod data. |
+
+If any check fails or evidence is missing, stop the rollout. Keep disruption budgets in place.
+[Reserve the addresses](#reserve-host-addresses-on-a-running-cluster) and repeat the checks.
+
+### Reserve host addresses on a running cluster
+
+When Cilium changes its router address on a node, requests between this node and other nodes can fail for several seconds.
+This occurs once per node. Later Cilium restarts keep the address.
+
+1. Schedule a maintenance window. Verify that `unbounded-net-node` is ready on each node.
+2. Add `extraInitContainers` from the [Cilium settings]({{< repo "examples/native-sandbox/aks-flex/cilium-values.yaml" >}}) to `$WORK/cilium-values.yaml`.
+   Use the image of the `cilium-agent` container.
+3. Apply the file with the installed chart version. Cilium restarts on each node. Agents keep running.
+
+   ```bash
+   helm upgrade cilium cilium --repo https://helm.cilium.io/ -n kube-system \
+     --version 1.20.5 -f "$WORK/cilium-values.yaml" --wait --timeout 10m
+   ```
+
+4. [Check reserved host addresses](#check-reserved-host-addresses). For each conflict, [replace the Pod](#replace-a-pod-that-has-a-reserved-host-address).
+5. Repeat the checks on all nodes.
+
+### Replace a Pod that has a reserved host address
+
+While a Pod has the address, Cilium keeps its previous router address on that node.
+
+1. Repeat the check before each attempt, because the address can move to a different Pod.
+   Set `NODE`, `NAMESPACE` and `POD` from `details.conflicts`, and find the owner of the Pod.
+   Before the first attempt, also record if the node is already cordoned, for example by a drain.
+
+   ```bash
+   kubectl -n "$NAMESPACE" get pod "$POD" -o custom-columns='POD:.metadata.name,IP:.status.podIP,OWNER:.metadata.ownerReferences[*].kind,NAME:.metadata.ownerReferences[*].name'
+   kubectl get node "$NODE" -o custom-columns='NODE:.metadata.name,CORDONED:.spec.unschedulable'
+   ```
+
+   If `OWNER` is `<none>`, no controller replaces the Pod. In this case, or if you are not sure that the workload can lose the Pod, stop.
+   Plan the recovery with the workload owner.
+2. Cordon the node and evict the Pod. Do not use `kubectl delete pod`, because it ignores disruption budgets.
+
+   ```bash
+   kubectl cordon "$NODE"
+   kubectl create --raw "/api/v1/namespaces/$NAMESPACE/pods/$POD/eviction" -f - <<EOF
+   {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "$POD", "namespace": "$NAMESPACE"}}
+   EOF
+   ```
+
+   If the API server refuses the eviction, stop and plan the recovery with the workload owner. Do not change the disruption budget.
+3. Check the Pod addresses until no Pod on the node has the reserved address. If a different Pod has it, go back to step 1.
+4. Set `CILIUM_POD` to the Cilium Pod on the node and restart it.
+
+   ```bash
+   kubectl -n kube-system delete pod "$CILIUM_POD"
+   kubectl -n kube-system rollout status ds/cilium --timeout=5m
+   ```
+
+5. Check the host identity, the router address and the Pod addresses of the node again.
+   If they pass and the node was not cordoned before the first attempt, run `kubectl uncordon "$NODE"`. Otherwise, keep the node cordoned.
 
 ## Monitor the sites
 
@@ -158,6 +227,7 @@ Confirm actual membership in `GatewayPool.status`.
 | Symptom | Check first |
 | --- | --- |
 | `cilium-operator` stays `Pending` | Check the [bootstrap tolerations](#network-settings). |
+| A Cilium Pod waits in `reserve-unbounded-address` | `unbounded0` has no address on that node. Check its `unbounded-net-node` Pod. |
 | An Unbounded-Net replica stays `Pending` | Keep two untainted, trusted AKS nodes outside `extgw1`. |
 | Pod probes fail or a node drain stalls | [Check reserved host addresses](#check-reserved-host-addresses) on the old and new nodes, including the system pool. |
 | Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
@@ -284,6 +354,7 @@ The local draft keeps `registration.Available: false` and `platform.adapter.qual
 1. Keep automatic upgrades disabled. Schedule a maintenance window.
 2. Verify `bootstrap-artifacts-k8s-v<patch>.tar.gz` in the installed [Unbounded release](https://github.com/Azure/unbounded/releases).
 3. If missing, first install a release that supports both patches with its matching `kubectl-unbounded`.
+   Check its effect on the [Cilium settings](#network-settings).
 4. Recheck WireGuard, `node.manageSameSitePodRoutes: true` and [reserved host addresses](#check-reserved-host-addresses) on existing nodes.
 5. Upgrade AKS manually. Update each pool and host with the matching bootstrap artifacts.
    Check each new node as it joins, including temporary nodes in the system pool.
@@ -356,6 +427,11 @@ Keep `ipam.mode: kubernetes` and `routingMode: native`.
 Set `enableIPv4Masquerade`, `kubeProxyReplacement`, `socketLB.enabled` and `encryption.enabled` to `false`.
 Use `devices: ["eth+", "en+", "bond+"]` to keep Cilium off tunnel interfaces.
 Set `MTU: 1420` or subtract 80 bytes from a smaller path MTU.
+
+Keep `extraInitContainers` to [reserve the host address](#check-reserved-host-addresses) on each node.
+If you change the Cilium version, set its image to the new `cilium-agent` image and repeat the check.
+Before you upgrade Unbounded-Net, check that the new release still assigns an address to `unbounded0`.
+If it does not, remove `extraInitContainers` first. Otherwise, Cilium cannot start.
 
 Retain `operator.tolerations` for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` with `effect: NoSchedule`.
 Keep `node.cilium.io/agent-not-ready` so `cilium-operator` can start before the CNI.

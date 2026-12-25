@@ -12,6 +12,48 @@ ipam:
   # Consumes per-node PodCIDRs assigned by Unbounded-Net Sites.
   mode: kubernetes
 
+# Unbounded-Net puts the first usable address of each node's PodCIDR on unbounded0. Cilium's
+# Kubernetes IPAM does not exclude it, and a Pod that gets the same address cannot be reached.
+# Before the agent starts, wait for that address and record it as Cilium's own router address,
+# which Cilium reserves before it allocates any other address.
+# node_config.h is internal to Cilium, which plans to stop reading it in 1.22. After a Cilium
+# version change, confirm that scripts/flex-cilium.py status does not report
+# host-address-not-reserved-by-cilium.
+# Remove this before you install an Unbounded-Net release that leaves unbounded0 without an
+# address (Azure/unbounded#1146). Cilium would wait here and not start.
+extraInitContainers:
+  - name: reserve-unbounded-address
+    # Keep this the same as the agent image.
+    image: quay.io/cilium/cilium:v1.20.5@sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -ec
+      - |
+        state=/var/run/cilium/state/globals
+        until address=$(ip -4 -o addr show dev unbounded0 scope global | awk '{ print $4; exit }') && [ -n "$address" ]; do
+          echo "Waiting for Unbounded-Net to assign an address to unbounded0"
+          sleep 2
+        done
+        echo "Reserving ${address%/*} for unbounded0"
+        mkdir -p "$state"
+        echo "${address%/*}" | {
+          IFS=. read -r a b c d
+          # Cilium expects 16 bytes, so write the IPv4-mapped IPv6 address.
+          printf '/*\n cilium.v4.internal.raw 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xff, 0xff, 0x%x, 0x%x, 0x%x, 0x%x\n */\n' "$a" "$b" "$c" "$d"
+        } > "$state/node_config.h"
+    terminationMessagePolicy: FallbackToLogsOnError
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+      seLinuxOptions:
+        level: s0
+        type: spc_t
+    volumeMounts:
+      - name: cilium-run
+        mountPath: /var/run/cilium
+
 # Single-layer encapsulation: Unbounded-Net owns both intra-site and cross-site
 # WireGuard tunnels (node.manageSameSitePodRoutes: true + Site.spec.tunnelProtocol: WireGuard);
 # Cilium provides Pod veth/IPAM and CiliumNetworkPolicy without VXLAN double-encapsulation.
