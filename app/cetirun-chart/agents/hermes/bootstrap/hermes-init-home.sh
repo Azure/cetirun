@@ -50,8 +50,7 @@ agent_prepare_home() {
       return 1
     }
   fi
-  marker=$(home_path "$LEGACY_HOME_MARKER")
-  if [ ! -f "$marker" ]; then
+  if ! home_exists "$LEGACY_HOME_MARKER"; then
     soul=$(home_path .hermes/SOUL.md)
     if [ ! -e "$soul" ] && [ -f "$CETIRUN_CONFIG_DIR/hermes-soul.md" ]; then
       home_atomic_copy "$CETIRUN_CONFIG_DIR/hermes-soul.md" .hermes/SOUL.md

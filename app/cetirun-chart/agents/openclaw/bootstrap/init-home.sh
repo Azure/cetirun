@@ -46,7 +46,7 @@ agent_prepare_home() {
   native_marker=$(home_path "$LEGACY_HOME_MARKER")
   user_file=$(home_path .openclaw/workspace/USER.md)
   # Resume first native initialization even when HOME has already been copied.
-  if [ -f "$CETIRUN_CONFIG_DIR/user-md" ] && [ ! -f "$native_marker" ]; then
+  if [ -f "$CETIRUN_CONFIG_DIR/user-md" ] && ! home_exists "$LEGACY_HOME_MARKER"; then
     if [ ! -e "$user_file" ] ||
       { [ -f "$SOURCE_HOME/.openclaw/workspace/USER.md" ] &&
         cmp -s "$user_file" "$SOURCE_HOME/.openclaw/workspace/USER.md"; }; then
@@ -210,7 +210,7 @@ agent_apply_config() (
   done
   jq -e 'type == "object"' "$source" >/dev/null 2>&1 ||
     { init_error "OpenClawConfigInvalid"; exit 1; }
-  if [ -e "$dest" ]; then
+  if home_exists .openclaw/openclaw.json; then
     [ -f "$dest" ] && jq -e 'type == "object"' "$dest" >/dev/null 2>&1 ||
       { init_error "OpenClawConfigInvalid: preserving existing configuration"; exit 1; }
   fi
@@ -237,7 +237,8 @@ agent_apply_config() (
   # off. OpenClaw uses ACPX if the backend is empty, and ignores case and spaces.
   # Settings with an unexpected form stay.
   home=$dest
-  if [ "$acpx_state" = missing ] && [ -f "$dest" ] && no_own_acpx "$dest" && no_own_acpx "$source"; then
+  if [ "$acpx_state" = missing ] && home_exists .openclaw/openclaw.json &&
+    no_own_acpx "$dest" && no_own_acpx "$source"; then
     home=$temp.home
     (umask 077 && jq '
       . as $config | try (
@@ -296,7 +297,7 @@ agent_apply_config() (
       elif (.gateway.auth.mode // "") == "trusted-proxy" then .gateway |= del(.auth)
       else . end
     '
-  if [ -f "$dest" ]; then
+  if home_exists .openclaw/openclaw.json; then
     jq -s --argjson native_gateway "$native_gateway" "$filter" "$home" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   else
