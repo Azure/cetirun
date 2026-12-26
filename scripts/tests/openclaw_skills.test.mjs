@@ -358,7 +358,7 @@ if (process.argv[2] === "--scenario") {
     // Apply the image's pinned compatibility changes to a disposable copy,
     // preserving the separately installed package and its dependencies.
     await copyPackage(source, host);
-    for (const name of ["apply-workload-mcp.mjs", "apply-gateway-budget.mjs", "apply-skill-paths.mjs", "apply-skill-activation.mjs"]) {
+    for (const name of ["apply-workload-mcp.mjs", "apply-gateway-budget.mjs", "apply-skill-paths.mjs", "apply-skill-activation.mjs", "apply-plugin-switches.mjs"]) {
       await execute(process.execPath, [path.join(repository, "app/cetirun-chart/agents/openclaw/compat", name), host]);
     }
     const activationInstaller = path.join(repository, "app/cetirun-chart/agents/openclaw/compat/apply-skill-activation.mjs");
