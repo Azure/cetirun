@@ -48,6 +48,28 @@ function* resolveOutboundChannelPluginSteps(params) {
 \t});
 }
 """,
+    "SELECTION": """\
+async function resolveMessageChannelSelection(params) {
+\tconst normalized = normalizeMessageChannel(params.channel);
+\tif (normalized) {
+\t\tconst availableExplicit = resolveAvailableChannel({
+\t\t\tvalue: params.channel
+\t\t});
+\t\tif (!availableExplicit) {
+\t\t\tconst fallback = resolveAvailableChannel({
+\t\t\t\tvalue: params.fallbackChannel
+\t\t\t});
+\t\t\tif (fallback) return { channel: fallback.channel };
+\t\t\tthrow new Error(`Channel is unavailable: ${normalized}`);
+\t\t}
+\t\treturn { channel: availableExplicit.channel };
+\t}
+\tconst fallback = resolveAvailableChannel({
+\t\tvalue: params.fallbackChannel
+\t});
+\treturn { channel: fallback.channel };
+}
+""",
 }
 
 
@@ -56,11 +78,11 @@ class OpenClawPluginSwitchesPatchTests(unittest.TestCase):
     def node(self, expression):
         """Return the value of a JavaScript expression, or the message of its error."""
         code = (f"import * as installer from {json.dumps(INSTALLER.as_uri())};\n"
-                "const { SEARCH, CHANNELS } = installer;\n"
+                "const { SEARCH, CHANNELS, SELECTION } = installer;\n"
                 f"const sources = {json.dumps(SOURCES)};\n"
                 "const patched = (name) => installer.patch(sources[name], installer[name]);\n"
-                "const outcome = (run) => { try { return run() ?? null; } catch (error) { return error.message; } };\n"
-                f"console.log(JSON.stringify(outcome(() => {expression})));\n")
+                "const outcome = async (run) => { try { return (await run()) ?? null; } catch (error) { return error.message; } };\n"
+                f"console.log(JSON.stringify(await outcome(() => {expression})));\n")
         result = subprocess.run(["node", "--input-type=module", "-e", code],
                                 capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -95,10 +117,27 @@ class OpenClawPluginSwitchesPatchTests(unittest.TestCase):
                 self.assertEqual(self.node(f"installer.channelSource(sources.CHANNELS, {arguments})"), published)
                 self.assertEqual(self.node(f"installer.channelSource(patched('CHANNELS'), {arguments})"), patched)
 
+    def test_a_message_for_a_channel_that_is_not_available_does_not_go_to_the_current_conversation(self):
+        # The current conversation is in Telegram.
+        for channel, available, published, patched in (
+            ("discord", ["telegram"], "telegram", "Channel is unavailable: discord"),
+            ("feishu", ["telegram"], "telegram", "Channel is unavailable: feishu"),
+            ("slack", ["telegram"], "telegram", "Channel is unavailable: slack"),
+            ("feishu", ["feishu", "telegram"], "feishu", "feishu"),
+            # A message without a channel, and a channel that the image does not add.
+            (None, ["telegram"], "telegram", "telegram"),
+            ("other", ["telegram"], "telegram", "telegram"),
+        ):
+            with self.subTest(channel=channel, available=available):
+                arguments = f"{json.dumps(channel)}, {json.dumps(available)}"
+                self.assertEqual(self.node(f"installer.selectedChannel(sources.SELECTION, {arguments})"), published)
+                self.assertEqual(self.node(f"installer.selectedChannel(patched('SELECTION'), {arguments})"), patched)
+
     def test_the_installer_checks_its_own_changes(self):
         for name, error in (
             ("SEARCH", 'OpenClaw enables brave,duckduckgo,perplexity for {"enabled":false}'),
             ("CHANNELS", "OpenClaw finds the channel discord here: package"),
+            ("SELECTION", "OpenClaw selects telegram for a message to discord"),
         ):
             with self.subTest(change=name):
                 self.assertIsNone(self.node(f"installer.verify(patched('{name}'), {name})"))
@@ -122,7 +161,7 @@ class OpenClawPluginSwitchesPatchTests(unittest.TestCase):
         plugins = json.loads(dockerfile.split("plugins='", 1)[1].split("'", 1)[0])
         installer = INSTALLER.read_text(encoding="utf-8")
         self.assertEqual(sorted(plugins), ["brave", "discord", "feishu", "perplexity", "slack"])
-        for change in ('["brave", "perplexity"].includes', '["discord", "feishu", "slack"].includes'):
+        for change in ('["brave", "perplexity"].includes', """CHANNEL_PLUGINS = '["discord", "feishu", "slack"]'"""):
             self.assertIn(change, installer)
 
     def test_the_image_patches_openclaw_after_its_last_package_install(self):
