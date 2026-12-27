@@ -210,6 +210,51 @@ def test_corrupt_config_is_preserved_and_not_logged(agent):
     assert "[agent-init] complete" not in result.stderr
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="requires a non-root test process")
+def test_short_error_in_home_does_not_repeat_the_first_initialization(agent):
+    assert run(agent).returncode == 0
+    directory = native_marker(agent).parent
+    user_file = directory / ("workspace/USER.md" if agent["kind"] == "openclaw" else "SOUL.md")
+    user_file.write_text("user edits")
+    # HOME is not readable when the initializer looks for its marker, but
+    # readable again before it writes a file.
+    stubs = [
+        fail_command(agent, "mkdir", 2, "*/.local/bin", f'chmod 000 "{directory}"'),
+        fail_command(agent, "mktemp", 1, "*", f'chmod 700 "{directory}"'),
+    ]
+    stopped = run(agent)
+    for stub in stubs:
+        stub.unlink()
+    directory.chmod(0o700)
+    assert user_file.read_text() == "user edits"
+    assert "HomeNotReadable" in stopped.stderr
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert user_file.read_text() == "user edits"
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_keeps_its_configuration_after_a_short_error_in_home(agent):
+    assert run(agent).returncode == 0
+    config = agent["config_file"]
+    config.write_text(json.dumps({**read_config(agent), "user_preference": "preserved"}))
+    # A link to itself gives an error, but not the one of a missing file. The
+    # configuration is readable again before the initializer replaces it.
+    readable = config.with_name("readable")
+    stubs = [
+        fail_command(agent, "jq", 3, agent["config"] / "openclaw.json",
+                     f'mv "{config}" "{readable}"; ln -s "{config.name}" "{config}"'),
+        fail_command(agent, "python3", 2, "*/openclaw-plugins.py", f'rm "{config}"; mv "{readable}" "{config}"'),
+    ]
+    assert run(agent).returncode != 0
+    for stub in stubs:
+        stub.unlink()
+    readable.replace(config)
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert read_config(agent)["user_preference"] == "preserved"
+
+
 @pytest.mark.parametrize("existing_home", [False, True])
 def test_retired_teams_configuration_does_not_survive_initialization(agent, existing_home):
     if existing_home:
@@ -2100,6 +2145,19 @@ def test_hermes_yaml_round_trip_preserves_owner_values(helper):
     actual = yaml.safe_load(rewritten)
     assert actual == owner
     assert list(actual) == list(owner)
+
+
+@pytest.mark.parametrize("read", ["read_yaml", "read_env"])
+def test_hermes_does_not_take_an_unreadable_file_for_a_missing_one(tmp_path, read):
+    spec = importlib.util.spec_from_file_location("hermes_apply", CHART / "agents/hermes/bootstrap/hermes-apply-config.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert getattr(module, read)(tmp_path / "missing") == {}
+    # A link to itself gives an error, but not the one of a missing file.
+    unreadable = tmp_path / "unreadable"
+    unreadable.symlink_to(unreadable.name)
+    with pytest.raises((OSError, RuntimeError)):
+        getattr(module, read)(unreadable)
 
 
 def test_hermes_atomic_replace_failure(tmp_path, monkeypatch):

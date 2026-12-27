@@ -51,6 +51,19 @@ home_ensure_dir() (
   mkdir -p "$dest"
 )
 
+# Succeed if HOME has the file $1. `[ -e ]` is also false after an I/O error, and
+# the caller would then replace the file of the owner. `find` fails after an
+# error, and this stops the start.
+home_exists() {
+  home_entry=$(home_path "$1") || exit 1
+  [ ! -e "$home_entry" ] || return 0
+  home_entry=$(find "${home_entry%/*}" -maxdepth 1 -name "${home_entry##*/}") || {
+    init_error "HomeNotReadable: $1"
+    exit 1
+  }
+  [ -n "$home_entry" ]
+}
+
 home_atomic_copy() (
   set -e
   source=$1

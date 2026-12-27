@@ -140,10 +140,10 @@ survive. This merge does not make every file continuously synchronized:
 | Hermes `.hermes/memories/TEAM.md` | Synchronized from rendered team context at every initialization. Removed when the context is empty |
 
 JSON/YAML and environment-file updates validate inputs before they replace
-files. Malformed files that already exist are kept, and initialization fails.
-They are not replaced with empty defaults. Replacement is atomic for each file,
-not a transaction across all files. A failed native initialization resumes and
-does not copy HOME again.
+files. Malformed or unreadable files that already exist are kept, and
+initialization fails. They are not replaced with empty defaults. Replacement is
+atomic for each file, not a transaction across all files. A failed native
+initialization resumes and does not copy HOME again.
 
 OpenClaw doctor is still an optional init container after native preparation.
 Configured npm skill installation follows it. Hermes continues directly from

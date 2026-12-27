@@ -80,9 +80,13 @@ HERMES_ROOT_KANBAN_BOARDS_DIR = Path("kanban/boards")
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    # Path.exists() is also false after an I/O error, and then the file of the
+    # owner would be replaced. Only a missing file has no settings.
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    value = yaml.safe_load(text)
     if not isinstance(value, dict):
         raise ValueError("configuration must be an object")
     return value
@@ -90,9 +94,11 @@ def read_yaml(path: Path) -> dict[str, Any]:
 
 def read_env(path: Path) -> dict[str, str]:
     values = {}
-    if not path.exists():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return values
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
