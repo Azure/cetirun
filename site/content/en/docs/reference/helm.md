@@ -335,9 +335,11 @@ the browser permission that doctor adds unless you disable or deny the browser p
 
 With `secrets.existingSecret`, select `brave` or `perplexity` in
 `openclaw.config.tools.web.search.provider`. Without a selection, OpenClaw
-uses the search key that it finds in the Secret. If the Secret has both keys,
+uses Brave if the Secret has `BRAVE_API_KEY`, or Perplexity if it has
+`PERPLEXITY_API_KEY` or `OPENROUTER_API_KEY`. If the Secret has keys for both,
 it uses Brave. To disable a provider, set `enabled: false` in
-`plugins.entries.<provider>` under `openclaw.config`.
+`plugins.entries.<provider>` under `openclaw.config`. While
+`plugins.enabled` is `false`, OpenClaw uses neither of them.
 
 The initializer also recognizes a configured search key in
 `plugins.entries.<provider>.config.webSearch` or a channel in `channels`

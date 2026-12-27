@@ -252,6 +252,13 @@ OpenClaw package, and the plugin gets a link to each of them. They cannot be
 below `dist`, because OpenClaw loads each `.js` file there as an ES module.
 The build stops if OpenClaw cannot load one of the plugins.
 
+For the plugins of its own package, OpenClaw ignores some settings of the owner:
+web search providers stay on with `plugins.enabled: false`, and the `message`
+tool can use a disabled channel.
+`agents/openclaw/compat/apply-plugin-switches.mjs` makes these settings apply to
+the plugins that the image adds. A message for a disabled channel fails. It does
+not go to the current conversation instead.
+
 `~/.openclaw/npm` and `~/.openclaw/extensions` in HOME contain only the plugins
 that the owner installs. They are used instead of a plugin of the image that has
 the same ID. In a HOME from an earlier image, the init container removes the
