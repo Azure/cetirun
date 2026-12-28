@@ -95,6 +95,13 @@ If any check fails or evidence is missing, stop the rollout. Keep disruption bud
 When Cilium changes its router address on a node, requests between this node and other nodes can fail for several seconds.
 This occurs once per node. Later Cilium restarts keep the address.
 
+Open connections that use the previous address as their source do not recover. The client must connect again:
+
+- Connections from the host to a Pod on the same node stop responding.
+- Connections through a NodePort or load balancer with `externalTrafficPolicy: Cluster` are reset if the Pod is on the node that receives them.
+
+A call from the API server to a webhook can also fail.
+
 1. Schedule a maintenance window. Verify that `unbounded-net-node` is ready on each node.
 2. Add `extraInitContainers` from the [Cilium settings](/examples/native-sandbox/aks-flex/cilium-values.yaml) to `$WORK/cilium-values.yaml`.
    Use the image of the `cilium-agent` container.
