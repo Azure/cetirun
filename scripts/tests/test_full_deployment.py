@@ -496,6 +496,54 @@ class DeploymentInputTests(DeploymentFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "providerCredentials.existingSecret"):
             self.configure(config)
 
+    def test_keyless_azure_routes_reject_ambient_keys_before_writes(self):
+        for index, provider, variable in ((0, "azure_ai", "AZURE_AI_API_KEY"),
+                                          (2, "azure_ai", "AZURE_AI_API_KEY"),
+                                          (0, "azure", "AZURE_API_KEY"), (0, "azure", "AZURE_OPENAI_API_KEY")):
+            for explicit_reference in (False, True):
+                with self.subTest(index=index, provider=provider, variable=variable, explicit_reference=explicit_reference):
+                    config = copy.deepcopy(self.config)
+                    gateway = self._enable_provider_identity(config)
+                    gateway["providerCredentials"]["existingSecret"] = "gateway-provider-keys"
+                    params = gateway["models"][index]["litellm_params"]
+                    params["model"] = f"{provider}/keyless-deployment"
+                    params.pop("api_key")
+                    if explicit_reference:
+                        gateway["models"][1]["litellm_params"]["api_key"] = f"os.environ/{variable}"
+                    deployment = self.deployment(config, name=f"{index}-{variable}-{explicit_reference}")
+                    # envFrom imports keys even when no configured route references them.
+                    deployment.keys[("cetirun-system", "gateway-provider-keys")].add(variable)
+                    with self.assertRaisesRegex(ValueError, f"Keyless Azure.*{variable}"):
+                        deployment.execute()
+                    self.assertFalse(deployment.writes)
+
+    def test_keyless_classifier_allows_explicit_keys_with_distinct_variable_names(self):
+        config = copy.deepcopy(self.config)
+        gateway = self._enable_provider_identity(config)
+        gateway["providerCredentials"]["existingSecret"] = "gateway-provider-keys"
+        gateway["models"][0]["litellm_params"].update(model="azure/keyed-deployment", api_key="os.environ/CHAT_RESOURCE_KEY")
+        gateway["models"][1]["litellm_params"].update(model="azure_ai/keyed-deployment", api_key="os.environ/OTHER_RESOURCE_KEY")
+        gateway["models"][2]["litellm_params"].pop("api_key")
+        deployment = self.deployment(config)
+        deployment.preflight()
+        rendered = next(doc for doc in deployment.documents["platform"]
+                        if doc["kind"] == "ConfigMap" and "config.yaml" in doc.get("data", {}))
+        models = yaml.safe_load(rendered["data"]["config.yaml"])["model_list"]
+        self.assertEqual(models[0]["litellm_params"]["api_key"], "os.environ/CHAT_RESOURCE_KEY")
+        self.assertEqual(models[1]["litellm_params"]["api_key"], "os.environ/OTHER_RESOURCE_KEY")
+        self.assertNotIn("api_key", models[2]["litellm_params"])
+
+    def test_explicit_key_routes_keep_default_azure_variable_names(self):
+        config = copy.deepcopy(self.config)
+        gateway = self._enable_provider_identity(config)
+        gateway["providerCredentials"]["existingSecret"] = "gateway-provider-keys"
+        for model, provider, variable in zip(gateway["models"], ("azure", "azure", "azure_ai"),
+                                            ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AI_API_KEY")):
+            model["litellm_params"].update(model=f"{provider}/{model['model_name']}", api_key=f"os.environ/{variable}")
+        deployment = self.deployment(config)
+        deployment.preflight()
+        self.assertFalse(deployment.writes)
+
     def test_decision_1_1_requires_explicit_pricing_and_token_limit(self):
         config = copy.deepcopy(self.config)
         decision = config["platform"]["values"]["cetirun-ai-gateway"]["models"][2]
@@ -526,6 +574,32 @@ class DeploymentInputTests(DeploymentFixture, unittest.TestCase):
         router["jev_classifier_config"].pop("deployment_name")
         with self.assertRaisesRegex(ValueError, "decision-1 deployment"):
             self.configure(config)
+
+    def test_repeated_decision_backends_are_validated_independently(self):
+        config = copy.deepcopy(self.config)
+        models = config["platform"]["values"]["cetirun-ai-gateway"]["models"]
+        decision = models[2]
+        decision["model_info"].update(base_model="azure_ai/Microsoft-Decision-1.1", max_input_tokens=32768)
+        decision["litellm_params"].update(input_cost_per_token=0, output_cost_per_token=0.02)
+        replica = copy.deepcopy(decision)
+        replica["litellm_params"]["model"] = "azure_ai/decision-replica"
+        models.insert(3, replica)
+        _, values = self.configure(config)
+        self.assertEqual(values["platform"]["cetirun-ai-gateway"]["models"][2:4], models[2:4])
+
+        for index in (2, 3):
+            for section, key in (("litellm_params", "input_cost_per_token"),
+                                 ("litellm_params", "output_cost_per_token"),
+                                 ("model_info", "max_input_tokens"),
+                                 ("model_info", "base_model"), ("model_info", "mode"),
+                                 ("litellm_params", "model"), ("litellm_params", "api_base"),
+                                 ("litellm_params", "api_key")):
+                with self.subTest(index=index, missing=f"{section}.{key}"):
+                    candidate = copy.deepcopy(config)
+                    candidate["platform"]["values"]["cetirun-ai-gateway"]["models"][index][section].pop(key)
+                    with patch.object(DEPLOY.subprocess, "run", side_effect=AssertionError("Tool before validation")):
+                        with self.assertRaises(ValueError):
+                            self.configure(candidate)
 
     def test_portal_admins_use_owner_object_id_not_alias(self):
         config = yaml.safe_load(FIXTURE.read_text())

@@ -42,7 +42,19 @@ and enables LiteLLM Azure AD token refresh. Omit `api_key` for the supported
 Azure provider models. A provider credential Secret is unnecessary when no
 configured model uses API keys; Gateway master, salt, console and database
 credentials are still required. Mixed configurations can retain an existing
-provider Secret for models that use keys.
+provider Secret for models that use keys. The deployment preflight rejects
+`AZURE_AI_API_KEY` in that Secret when any `azure_ai/` route omits its key, and
+rejects `AZURE_API_KEY` or `AZURE_OPENAI_API_KEY` when any `azure/` route omits
+its key. LiteLLM can otherwise inherit those variables for a different resource.
+Use distinct names such as `CHAT_RESOURCE_KEY` and set the keyed route's
+`api_key: os.environ/CHAT_RESOURCE_KEY`. All-keyed configurations can keep the
+default variable names. Offline deployment plans cannot check existing Secret
+keys; this check runs against the selected cluster before deployment writes.
+
+Changing the provider client ID or the ServiceAccount's
+`azure.workload.identity/tenant-id` annotation rolls the AI Gateway Pods so the
+Workload Identity webhook injects the new values. Removing the tenant annotation
+also rolls the Pods to restore the webhook's default tenant.
 
 When ADX content logging also uses Workload Identity, both configurations must
 name the same managed identity because the Pod has one ServiceAccount. The

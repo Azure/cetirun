@@ -1550,32 +1550,33 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
         auto = models.get("auto", {}).get("litellm_params", {})
         router = auto.get("complexity_router_config", {})
         decision_name = router.get("jev_classifier_config", {}).get("deployment_name")
-        decision = models.get(decision_name, {})
         if (auto.get("model") != "auto_router/complexity_router" or router.get("classifier_type") != "jev"
                 or decision_name != "decision-1" or decision_name not in models):
             raise ValueError("models must configure auto with the existing jev classifier and logical decision-1 deployment")
-        decision_model = decision.get("litellm_params", {}).get("model", "")
-        if (not isinstance(decision_model, str) or not decision_model.startswith(("azure_ai/", "openai/"))
-                or decision.get("model_info", {}).get("base_model") not in ("azure_ai/Microsoft-Decision-1", "azure_ai/Microsoft-Decision-1.1")
-                or decision.get("model_info", {}).get("mode") != "evaluation"):
-            raise ValueError("the classifier needs an explicit azure_ai/<deployment> or openai/<proxy-model>, a supported Microsoft-Decision base_model and evaluation mode. "
-                             "LiteLLM prices the model only by that name, and the Operator does not offer an unpriced classifier to auto")
-        decision_params = decision["litellm_params"]
-        if decision["model_info"]["base_model"] == "azure_ai/Microsoft-Decision-1.1":
-            limit = decision["model_info"].get("max_input_tokens")
-            if type(limit) is not int or limit <= 0:
-                raise ValueError("Microsoft-Decision-1.1 requires a positive integer model_info.max_input_tokens")
-            for key in ("input_cost_per_token", "output_cost_per_token"):
-                value = decision_params.get(key)
-                if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
-                    raise ValueError(f"Microsoft-Decision-1.1 requires a finite nonnegative litellm_params.{key}")
-        if not decision_model.split("/", 1)[1].strip("/ \t\r\n") or any(c.isspace() for c in decision_model):
-            raise ValueError("decision-1 requires a real deployment or proxy model name")
-        required(decision_params, "api_base")
-        if not (provider_identity.get("enabled") and decision_model.startswith("azure_ai/")):
-            required(decision_params, "api_key")
-        if "api_version" in decision_params:
-            required(decision_params, "api_version")
+        # LiteLLM load-balances every backing deployment with this logical name.
+        for decision in (entry for entry in ai["models"] if entry.get("model_name") == decision_name):
+            decision_model = decision.get("litellm_params", {}).get("model", "")
+            if (not isinstance(decision_model, str) or not decision_model.startswith(("azure_ai/", "openai/"))
+                    or decision.get("model_info", {}).get("base_model") not in ("azure_ai/Microsoft-Decision-1", "azure_ai/Microsoft-Decision-1.1")
+                    or decision.get("model_info", {}).get("mode") != "evaluation"):
+                raise ValueError("the classifier needs an explicit azure_ai/<deployment> or openai/<proxy-model>, a supported Microsoft-Decision base_model and evaluation mode. "
+                                 "LiteLLM prices the model only by that name, and the Operator does not offer an unpriced classifier to auto")
+            decision_params = decision["litellm_params"]
+            if decision["model_info"]["base_model"] == "azure_ai/Microsoft-Decision-1.1":
+                limit = decision["model_info"].get("max_input_tokens")
+                if type(limit) is not int or limit <= 0:
+                    raise ValueError("Microsoft-Decision-1.1 requires a positive integer model_info.max_input_tokens")
+                for key in ("input_cost_per_token", "output_cost_per_token"):
+                    value = decision_params.get(key)
+                    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+                        raise ValueError(f"Microsoft-Decision-1.1 requires a finite nonnegative litellm_params.{key}")
+            if not decision_model.split("/", 1)[1].strip("/ \t\r\n") or any(c.isspace() for c in decision_model):
+                raise ValueError("decision-1 requires a real deployment or proxy model name")
+            required(decision_params, "api_base")
+            if not (provider_identity.get("enabled") and decision_model.startswith("azure_ai/")):
+                required(decision_params, "api_key")
+            if "api_version" in decision_params:
+                required(decision_params, "api_version")
         if set(router.get("tiers", {})) != {"SIMPLE", "MEDIUM", "COMPLEX", "REASONING"}:
             raise ValueError("auto requires explicit SIMPLE, MEDIUM, COMPLEX and REASONING tiers")
     for entry in ai["models"]:
@@ -2799,6 +2800,35 @@ class Deployment:
         if provider_identity:
             self.check_provider_identity_binding(current, gateway_doc, namespace)
 
+    def check_provider_identity_credentials(self):
+        """Reject ambient API keys that override a keyless Azure route's identity."""
+        gateway = self.values["platform"]["cetirun-ai-gateway"]
+        if not gateway.get("enabled", True) or not gateway.get("providerIdentity", {}).get("enabled"):
+            return
+        secret = gateway["providerCredentials"].get("existingSecret")
+        if not secret:
+            return
+        ambient_keys = set()
+        for model in gateway["models"]:
+            params = model.get("litellm_params", {})
+            if params.get("api_key"):
+                continue
+            provider = str(params.get("model", "")).partition("/")[0]
+            if provider == "azure_ai":
+                ambient_keys.add("AZURE_AI_API_KEY")
+            elif provider == "azure":
+                ambient_keys.update(("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"))
+        if not ambient_keys:
+            return
+        namespace = self.config["platform"]["namespace"]
+        # envFrom imports every key, including ones no route explicitly uses.
+        # Request only key names from kubectl; never log credential values.
+        conflicts = ambient_keys & self.secret_keys(namespace, secret)
+        if conflicts:
+            raise ValueError("Keyless Azure routes using providerIdentity conflict with provider Secret keys: "
+                             + ", ".join(sorted(conflicts))
+                             + "; rename these keys and use explicit os.environ references for keyed routes")
+
     def check_provider_identity_binding(self, current, rendered, namespace):
         def service_account(deployment):
             template = deployment.get("spec", {}).get("template", {})
@@ -3323,6 +3353,7 @@ class Deployment:
                 raise ValueError("The admission coordination ConfigMap UID does not match the configured authority")
             if kind == "Secret" and key and key not in self.secret_keys(namespace, name):
                 raise ValueError(f"Required Secret key is missing: {namespace}/{name}:{key}")
+        self.check_provider_identity_credentials()
         self.check_storage_classes()
         self.check_istio_redirection()
         if not c.get("_internalOnly"):

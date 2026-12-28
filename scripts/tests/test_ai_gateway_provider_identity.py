@@ -63,6 +63,27 @@ class ProviderIdentityChartTests(unittest.TestCase):
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("must match content.clientId", conflict.stderr)
 
+    def test_tenant_override_changes_and_removal_roll_identity_pods(self):
+        def pod_template(tenant=None, extra_annotation=False):
+            values = ["providerIdentity.enabled=true",
+                      "providerIdentity.clientId=11111111-1111-1111-1111-111111111111"]
+            if tenant is not None:
+                values.append(f"serviceAccount.annotations.azure\\.workload\\.identity/tenant-id={tenant}")
+            if extra_annotation:
+                values.append("serviceAccount.annotations.example\\.com/note=unchanged-identity")
+            result = self.render(*values)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(doc for doc in yaml.safe_load_all(result.stdout) if doc and doc["kind"] == "Deployment")
+            return deployment["spec"]["template"]
+
+        default = pod_template()
+        first = pod_template("22222222-2222-2222-2222-222222222222")
+        corrected = pod_template("33333333-3333-3333-3333-333333333333")
+        self.assertNotEqual(first, corrected)
+        self.assertNotEqual(corrected, default)
+        self.assertNotEqual(first, default)
+        self.assertEqual(first, pod_template("22222222-2222-2222-2222-222222222222", extra_annotation=True))
+
     def test_identity_options_are_strict_and_same_content_identity_is_allowed(self):
         self.assertEqual(self.render("providerIdentity.enabled=false").returncode, 0)
         for value in ("0", "''"):
