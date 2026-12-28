@@ -881,6 +881,58 @@ class FullDeploymentTests(DeploymentFixture, unittest.TestCase):
             deployment.execute()
         self.assertEqual(deployment.writes, [])
 
+    def test_internal_only_requires_ready_storage_and_registered_csi_driver(self):
+        deployment = self.deployment(internal_only=True)
+        storage = deployment.live[("storageclass", "", "example-home")]
+        storage["metadata"]["deletionTimestamp"] = "2026-12-28T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "Required StorageClass is terminating: example-home"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
+
+        storage["metadata"].pop("deletionTimestamp")
+        deployment.live.pop(("csidriver", "", "disk.csi.azure.com"))
+        with self.assertRaisesRegex(ValueError, "Required CSIDriver is not registered: disk.csi.azure.com"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
+
+    def test_internal_only_requires_verified_istio_init_container_redirection(self):
+        deployment = self.deployment(internal_only=True)
+        deployment.sidecar_injector["data"]["values"] = json.dumps({"pilot": {"cni": {"enabled": True}}})
+        with self.assertRaisesRegex(ValueError, "proxyRedirectionMechanism: InitContainers"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
+
+        deployment.sidecar_injector = None
+        with self.assertRaisesRegex(ValueError, "sidecar injector ConfigMap .* is missing"):
+            deployment.execute()
+        self.assertEqual(deployment.writes, [])
+
+    def test_internal_only_provider_identity_without_preview_or_shared_skills(self):
+        config = copy.deepcopy(self.config)
+        config.pop("sharedSkills")
+        config["identity"]["agentIdentityEnabled"] = False
+        for field in ("blueprintClientId", "authorizationClientId"):
+            config["identity"].pop(field)
+        config["modelRouting"] = {"mode": "direct"}
+        gateway = config["platform"]["values"]["cetirun-ai-gateway"]
+        client_id = "99999999-9999-9999-9999-999999999999"
+        gateway["providerIdentity"] = {"enabled": True, "clientId": client_id}
+        gateway["providerCredentials"].pop("existingSecret")
+        gateway["models"] = gateway["models"][:2]
+        for model in gateway["models"]:
+            model["litellm_params"]["model"] = "azure_ai/" + model["model_name"]
+            model["litellm_params"].pop("api_key")
+        deployment = self.deployment(config, internal_only=True)
+        deployment.preflight()
+        self.assertEqual(deployment.writes, [])
+        operator = deployment.values["platform"]["cetirun-operator"]
+        self.assertEqual(operator["cetirun"]["helmValues"]["skills"], {"shared": False})
+        self.assertFalse(operator["agentIdentity"]["enabled"])
+        account = next(doc for doc in deployment.documents["platform"]
+                       if doc["kind"] == "ServiceAccount" and doc["metadata"]["name"] == "cetirun-ai-gateway")
+        self.assertEqual(account["metadata"]["annotations"]["azure.workload.identity/client-id"], client_id)
+        self.assertNotIn(("StorageClass", "", "example-skills", ""), deployment.references())
+
     def test_external_istio_missing_objects_fail_before_writes(self):
         for kind in ("AuthorizationPolicy", "Gateway", "EnvoyFilter", "VirtualService", "Deployment", "Service", "ServiceAccount"):
             with self.subTest(kind=kind):

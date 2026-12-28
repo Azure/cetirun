@@ -44,7 +44,7 @@ class KeyVaultTlsChartTests(unittest.TestCase):
         self.assertEqual(by_kind["ServiceAccount"]["metadata"]["namespace"], "aks-istio-ingress")
         self.assertEqual(by_kind["PodDisruptionBudget"]["spec"]["minAvailable"], 1)
         self.assertNotIn("Secret", by_kind)
-        self.assertIn("sha256:1f9457e9e325de0301c85d0c18765777820e06290c03849545868b4d22781496", result.stdout)
+        self.assertIn("sha256:7828fff0fb6a59e15e38d78c19e04befb22a68fad79155e5e98cbac55c9c9581", result.stdout)
 
     def test_invalid_identity_is_rejected(self):
         for name in ("ProdVault", "x", "ab", "1vault", "a--b", "a" * 25):

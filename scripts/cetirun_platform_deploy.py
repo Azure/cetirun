@@ -1283,7 +1283,7 @@ def configuration(path, *, domain=None, registry=None, version=None, coordinate_
     config = copy.deepcopy(path) if isinstance(path, dict) else yaml_file(path)
     if type(internal_only) is not bool:
         raise ValueError("internal_only must be a boolean")
-    if internal_only and config.get("publicTLS", {}).get("enabled", False):
+    if internal_only and mapping(config.get("publicTLS", {}), "publicTLS").get("enabled", False):
         raise ValueError("--internal-only cannot be combined with publicTLS.enabled=true")
     config["_internalOnly"] = internal_only
     chart_roots = chart_roots or {}

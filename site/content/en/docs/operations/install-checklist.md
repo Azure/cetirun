@@ -86,10 +86,12 @@ python3 scripts/cetirun_platform_deploy.py \
 
 This mode is only for a new internal stage. It skips the CetiRun Istio/OAuth2
 release and the public `cetirun-tls` reference, but still requires managed Istio
-CRDs, revision-labelled application namespaces, Broker/MCP/admission TLS and
-CA material, admission enforcement, storage, identity, ADX, model, and
-artifact checks. It refuses existing Istio Gateway resources, non-ClusterIP
-Services, external IPs, NodePorts, and rendered Gateway resources. The rendered
+CRDs and verified InitContainers redirection, revision-labelled application
+namespaces, Broker/MCP/admission TLS and CA material, admission enforcement,
+StorageClasses and their registered CSI drivers, identity, ADX, model, and
+artifact checks. The shared Skills volume remains optional. It refuses existing
+Istio Gateway resources, non-ClusterIP Services, external IPs, NodePorts, and
+rendered Gateway resources. The rendered
 Portal VirtualServices have no entry point until the public Gateway is installed.
 Do not use this mode to downgrade an already public installation.
 

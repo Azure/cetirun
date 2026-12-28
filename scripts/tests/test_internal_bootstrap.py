@@ -31,6 +31,13 @@ class InternalBootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             DEPLOY.configuration({"publicTLS": {"enabled": True}}, internal_only=True)
 
+    def test_malformed_public_tls_is_rejected_in_both_deployment_modes(self):
+        for internal_only in (False, True):
+            for value in (None, [], "bad", 1):
+                with self.subTest(internal_only=internal_only, value=value):
+                    with self.assertRaisesRegex(ValueError, "publicTLS must be a mapping"):
+                        DEPLOY.configuration({"publicTLS": value}, internal_only=internal_only)
+
     def test_internal_only_rejects_existing_gateway(self):
         config, values = DEPLOY.configuration(FIXTURE, internal_only=True)
         deployment = DEPLOY.Deployment(config, values, ROOT / "scripts/tests")

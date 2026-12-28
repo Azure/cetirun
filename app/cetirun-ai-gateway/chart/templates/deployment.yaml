@@ -43,7 +43,8 @@ spec:
         sandbox.cetirun.microsoft.com/peer: ai-gateway
         {{- if or (dig "enabled" false (.Values.content | default dict)) (dig "enabled" false (.Values.providerIdentity | default dict)) }}
         {{- /* The workload identity webhook gives the Pod a token for the
-        identity named on its ServiceAccount, which writes the content database. */}}
+        identity named on its ServiceAccount, which calls Azure model providers
+        or writes the content database. */}}
         azure.workload.identity/use: "true"
         {{- end }}
     spec:
