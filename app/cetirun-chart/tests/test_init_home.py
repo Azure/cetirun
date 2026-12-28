@@ -2305,6 +2305,9 @@ def test_openclaw_agents_keep_only_models_that_the_gateway_offers(agent, roster,
         "fallback-removed": ({"primary": "cetirun/model-b", "fallbacks": ["cetirun/model-old", "model-a"]},
                              {"primary": "cetirun/model-b", "fallbacks": ["model-a"]}),
         "all-removed": ({"primary": "cetirun/model-old", "fallbacks": ["model-old"]}, None),
+        # An empty list disables the fallbacks.
+        "no-fallbacks": ({"primary": "cetirun/model-b", "fallbacks": []}, {"primary": "cetirun/model-b", "fallbacks": []}),
+        "only-no-fallbacks": ({"primary": "cetirun/model-old", "fallbacks": []}, {"fallbacks": []}),
         "default": (None, None),
     }
 
@@ -2318,7 +2321,7 @@ def test_openclaw_agents_keep_only_models_that_the_gateway_offers(agent, roster,
     saved = read_config(agent)
     saved["agents"][roster] = agents(0)
     saved["agents"]["defaults"] |= {
-        "subagents": {"maxConcurrent": 4, "model": "cetirun/model-old"},
+        "subagents": {"maxConcurrent": 4, "model": {"primary": "cetirun/model-old", "fallbacks": []}},
         "compaction": {"timeoutSeconds": 900, "model": "cetirun/model-old"},
     }
     agent["config_file"].write_text(json.dumps(saved))
@@ -2327,8 +2330,91 @@ def test_openclaw_agents_keep_only_models_that_the_gateway_offers(agent, roster,
         assert result.returncode == 0, result.stderr
         config = read_config(agent)["agents"]
         assert config[roster] == agents(1)
-        assert config["defaults"]["subagents"] == {"maxConcurrent": 4}
+        assert config["defaults"]["subagents"] == {"maxConcurrent": 4, "model": {"fallbacks": []}}
         assert config["defaults"]["compaction"] == {"timeoutSeconds": 900}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+def test_openclaw_model_names_have_the_same_meaning_as_in_openclaw(agent):
+    saved_openclaw_config(agent, GATEWAY_PROVIDER)
+    source_file = agent["config"] / "openclaw.json"
+    source = json.loads(source_file.read_text())
+    source["agents"]["defaults"]["models"] |= {"cetirun/vendor/model-c": {}, "cetirun/vendor/model-d": {}}
+    source_file.write_text(json.dumps(source))
+    # The models of each agent. The Gateway does not offer model-old. An earlier
+    # chart had the provider openai.
+    models = {
+        "cetirun/model-b": {"alias": "Fast"},
+        "cetirun/model-old": {"alias": "model-a"},
+        "openai/model-b": {},
+        "openai/model-old": {"alias": "vendor/model-d"},
+    }
+    # A name, and if it stays as the model of the agent itself and in the other
+    # settings. OpenClaw 2026.9.6 was used to find the model for each name.
+    names = {
+        "fast": (True, True),
+        "cetirun/FAST": (True, True),
+        "model-a": (False, False),  # the alias of model-old
+        "cetirun/model-a": (True, False),
+        "model-b": (False, True),  # openai/model-b for the agent itself
+        "cetirun/model-b": (True, True),
+        "CetiRun/model-b": (True, True),
+        "vendor/model-c": (False, False),  # the provider vendor
+        "cetirun/vendor/model-c": (True, True),
+        "cetirun/vendor/model-d": (True, True),  # not the alias, which has another provider
+    }
+
+    def selection(name, primary=True, fallback=True):
+        return ({"primary": name} if primary else {}) | {"fallbacks": [name] * fallback + ["cetirun/vendor/model-c"]}
+
+    saved = read_config(agent)
+    saved["agents"]["entries"] = {
+        name: {"models": models, "model": selection(name), "subagents": {"model": selection(name)}} for name in names}
+    agent["config_file"].write_text(json.dumps(saved))
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        assert read_config(agent)["agents"]["entries"] == {
+            name: {"models": models, "model": selection(name, own, other), "subagents": {"model": selection(name, other, other)}}
+            for name, (own, other) in names.items()}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize(("target", "shared", "own", "expected"), [
+    # All agents that use the shared model can use it.
+    ("cetirun/model-a", "fast", None, ("fast", None, None)),
+    # Only the first agent can use the alias. It gets a copy, and the second
+    # agent uses its default model.
+    ("cetirun/model-old", "fast", None, (None, {"primary": "fast"}, None)),
+    ("cetirun/model-old", {"primary": "cetirun/model-a", "fallbacks": ["fast"]}, None,
+     (None, {"primary": "cetirun/model-a", "fallbacks": ["fast"]}, {"primary": "cetirun/model-a"})),
+    ("cetirun/model-old", {"primary": "fast", "fallbacks": ["cetirun/model-a"]}, {"fallbacks": []},
+     (None, {"primary": "fast", "fallbacks": []}, {"fallbacks": ["cetirun/model-a"]})),
+])
+def test_openclaw_shared_sub_agent_model_with_a_different_alias_for_each_agent(agent, target, shared, own, expected):
+    saved_openclaw_config(agent, GATEWAY_PROVIDER)
+
+    def agents(shared, first, second):
+        def subagents(model):
+            return {"maxConcurrent": 2} | ({} if model is None else {"model": model})
+        return {
+            "defaults": subagents(shared),
+            "first": {"models": {"cetirun/model-b": {"alias": "fast"}}, "subagents": subagents(first)},
+            "second": {"models": {target: {"alias": "fast"}}, "subagents": subagents(second)},
+            # This agent has no alias, but it does not use the shared model.
+            "third": {"subagents": subagents("cetirun/model-b")},
+        }
+
+    entries = agents(shared, own, None)
+    saved = read_config(agent)
+    saved["agents"]["defaults"]["subagents"] = entries.pop("defaults")
+    saved["agents"]["entries"] = entries
+    agent["config_file"].write_text(json.dumps(saved))
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        config = read_config(agent)["agents"]
+        assert {"defaults": config["defaults"]["subagents"], **config["entries"]} == agents(*expected)
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
