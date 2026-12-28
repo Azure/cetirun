@@ -2286,6 +2286,52 @@ def test_native_openclaw_replaces_saved_model_and_gateway_overrides(agent):
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize(("roster", "native"), [("entries", False), ("entries", True), ("list", False)])
+def test_openclaw_agents_keep_only_models_that_the_gateway_offers(agent, roster, native):
+    if native:
+        native_openclaw_source(agent)
+    else:
+        saved_openclaw_config(agent, GATEWAY_PROVIDER)
+    # The model that the owner selected for an agent and for its sub-agents, and
+    # what stays of it. The Gateway offers model-a and model-b.
+    selections = {
+        "offered": ("cetirun/model-b", "cetirun/model-b"),
+        "offered-short": ("model-b", "model-b"),
+        "removed": ("cetirun/model-old", None),
+        "removed-short": ("model-old", None),
+        "other-provider": ("anthropic/model-b", None),
+        "first-removed": ({"primary": "cetirun/model-old", "fallbacks": ["cetirun/model-b"]},
+                          {"fallbacks": ["cetirun/model-b"]}),
+        "fallback-removed": ({"primary": "cetirun/model-b", "fallbacks": ["cetirun/model-old", "model-a"]},
+                             {"primary": "cetirun/model-b", "fallbacks": ["model-a"]}),
+        "all-removed": ({"primary": "cetirun/model-old", "fallbacks": ["model-old"]}, None),
+        "default": (None, None),
+    }
+
+    def agents(index):
+        entries = {}
+        for name, models in selections.items():
+            model = {} if models[index] is None else {"model": models[index]}
+            entries[name] = {"name": f"Agent {name}", **model, "subagents": {"maxConcurrent": 2, **model}}
+        return entries if roster == "entries" else [{"id": name, **entry} for name, entry in entries.items()]
+
+    saved = read_config(agent)
+    saved["agents"][roster] = agents(0)
+    saved["agents"]["defaults"] |= {
+        "subagents": {"maxConcurrent": 4, "model": "cetirun/model-old"},
+        "compaction": {"timeoutSeconds": 900, "model": "cetirun/model-old"},
+    }
+    agent["config_file"].write_text(json.dumps(saved))
+    for _ in range(2):
+        result = run(agent)
+        assert result.returncode == 0, result.stderr
+        config = read_config(agent)["agents"]
+        assert config[roster] == agents(1)
+        assert config["defaults"]["subagents"] == {"maxConcurrent": 4}
+        assert config["defaults"]["compaction"] == {"timeoutSeconds": 900}
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
 def test_native_openclaw_requires_a_gateway_binding(agent):
     agent["env"]["CETIRUN_NATIVE_SANDBOX"] = "true"
     agent["env"].pop("CETIRUN_AI_GATEWAY")

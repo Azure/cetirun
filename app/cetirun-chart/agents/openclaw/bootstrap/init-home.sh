@@ -251,6 +251,9 @@ agent_apply_config() (
     ' "$dest" > "$home" 2>/dev/null) ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
+  # The owner can select a model for one agent in OpenClaw, for sub-agents and
+  # for compaction. It stays only while the Gateway offers it. With a model that
+  # is not offered, each request fails, because OpenClaw has no fallback there.
   filter='
     . as $inputs
     | .[-1] as $source
@@ -288,9 +291,16 @@ agent_apply_config() (
     | if $native_gateway then
         .agents |= del(.list)
         | .gateway = ($source.gateway // {})
-      elif (.agents.list | type) == "array" then
-        .agents.list |= map(del(.model))
       else . end
+    | def offered: . as $model
+        | any($source.agents.defaults.models // {} | keys[] | ., ltrimstr("cetirun/"); . == $model);
+      (.agents | (.defaults | .subagents, .compaction), (.list[]?, .entries[]? | ., .subagents?)
+        | objects | .model) |= (
+        if type == "object" then
+          .primary |= select(offered)
+          | (.fallbacks | arrays) |= (map(select(offered)) | select(. != []))
+          | select(. != {})
+        else select(offered) end)
     | if ($source.gateway.auth.mode // "") == "trusted-proxy" then
         .gateway.auth = $source.gateway.auth
         | del(.gateway.remote.token)

@@ -218,7 +218,9 @@ AI Gateway configuration at each start:
   an Agent is its default model. These calls count against the key like other
   calls.
 - A model that the AI Gateway no longer serves disappears from the configuration
-  of the Agent.
+  of the Agent. This includes a model that the owner selected in OpenClaw for
+  one agent, for sub-agents or for compaction. The agent then uses the default
+  model. Sub-agents and compaction use the model of the conversation.
 
 Earlier agent charts wrote the AI Gateway provider of OpenClaw as `openai`. At
 each start, OpenClaw renames the models under `openai` that it counts as
