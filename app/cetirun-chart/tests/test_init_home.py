@@ -56,7 +56,8 @@ def make_agent(kind, tmp_path):
         }))
         (config / "user-md").write_text("Example User")
         script = CHART / "agents/openclaw/bootstrap/init-home.sh"
-        shutil.copy(script.with_name("openclaw-plugins.py"), config)
+        for helper in ("openclaw-models.py", "openclaw-plugins.py"):
+            shutil.copy(script.with_name(helper), config)
         config_file = target / ".openclaw/openclaw.json"
     else:
         (config / "hermes-config.yaml").write_text(yaml.safe_dump(GATEWAY_CONFIG))
@@ -2339,70 +2340,92 @@ def test_openclaw_model_names_have_the_same_meaning_as_in_openclaw(agent):
     saved_openclaw_config(agent, GATEWAY_PROVIDER)
     source_file = agent["config"] / "openclaw.json"
     source = json.loads(source_file.read_text())
-    source["agents"]["defaults"]["models"] |= {"cetirun/vendor/model-c": {}, "cetirun/vendor/model-d": {}}
+    source["agents"]["defaults"]["models"]["cetirun/vendor/model-c"] = {}
     source_file.write_text(json.dumps(source))
-    # The models of each agent. The Gateway does not offer model-old. An earlier
-    # chart had the provider openai.
-    models = {
-        "cetirun/model-b": {"alias": "Fast"},
-        "cetirun/model-old": {"alias": "model-a"},
-        "openai/model-b": {},
-        "openai/model-old": {"alias": "vendor/model-d"},
-    }
-    # A name, and if it stays as the model of the agent itself and in the other
-    # settings. OpenClaw 2026.9.6 was used to find the model for each name.
-    names = {
-        "fast": (True, True),
-        "cetirun/FAST": (True, True),
-        "model-a": (False, False),  # the alias of model-old
-        "cetirun/model-a": (True, False),
-        "model-b": (False, True),  # openai/model-b for the agent itself
-        "cetirun/model-b": (True, True),
-        "CetiRun/model-b": (True, True),
-        "vendor/model-c": (False, False),  # the provider vendor
-        "cetirun/vendor/model-c": (True, True),
-        "cetirun/vendor/model-d": (True, True),  # not the alias, which has another provider
-    }
+    agent["config_file"].with_name("models.json5").write_text(
+        "// OpenClaw accepts JSON5 here.\n"
+        "{ $include: './more.json5', 'cetirun\\/model-b': { alias: \"included\", params: { temperature: .5 } }, }\n")
+    agent["config_file"].with_name("more.json5").write_text(json.dumps({
+        "cetirun/model-a": {"alias": "more"}, "cetirun/model-b": {"alias": "replaced"}, "cetirun/model-old": {"alias": "old"}}))
+    included = {"$include": "/home/vibe/.openclaw/models.json5"}
+    fast = {"cetirun/model-b": {"alias": "Fast"}}
+    # The models of an agent, a name, and if the name stays for the agent itself
+    # and in the other settings. The Gateway does not offer model-old.
+    # scripts/tests/openclaw_models.test.mjs compares more names with OpenClaw.
+    cases = [
+        (fast, "fast", True, True),
+        (fast, "cetirun/FAST", True, True),
+        ({"cetirun/model-old": {"alias": "model-a"}}, "model-a", False, False),
+        ({"cetirun/model-old": {"alias": "model-a"}}, "cetirun/model-a", True, False),
+        ({"cetirun/model-b": {"alias": "cetirun/model-old"}}, "cetirun/model-old", False, True),
+        # The model of the agent itself has another default provider for a key.
+        ({"model-b": {"alias": "fast"}}, "fast", False, True),
+        ({"model-b": {}}, "model-b", True, True),
+        ({"openai/model-b": {}}, "model-b", False, True),
+        ({}, "CetiRun/model-b", True, True),
+        ({}, "cetirun/model-b@profile", True, True),
+        ({}, "vendor/model-c", False, False),
+        ({}, "cetirun/vendor/model-c", True, True),
+        ({"$include": ["./models.json5"], "cetirun/model-old": {"alias": "other"}}, "included", True, True),
+        (included, "more", True, True),
+        (included, "replaced", False, False),
+        (included, "old", False, False),
+    ]
 
     def selection(name, primary=True, fallback=True):
         return ({"primary": name} if primary else {}) | {"fallbacks": [name] * fallback + ["cetirun/vendor/model-c"]}
 
     saved = read_config(agent)
     saved["agents"]["entries"] = {
-        name: {"models": models, "model": selection(name), "subagents": {"model": selection(name)}} for name in names}
+        f"agent-{index}": {"models": models, "model": selection(name), "subagents": {"model": selection(name)}}
+        for index, (models, name, _, _) in enumerate(cases)}
     agent["config_file"].write_text(json.dumps(saved))
     for _ in range(2):
         result = run(agent)
         assert result.returncode == 0, result.stderr
         assert read_config(agent)["agents"]["entries"] == {
-            name: {"models": models, "model": selection(name, own, other), "subagents": {"model": selection(name, other, other)}}
-            for name, (own, other) in names.items()}
+            f"agent-{index}": {"models": models, "model": selection(name, own, other),
+                               "subagents": {"model": selection(name, other, other)}}
+            for index, (models, name, own, other) in enumerate(cases)}
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
-@pytest.mark.parametrize(("target", "shared", "own", "expected"), [
+@pytest.mark.parametrize(("second", "shared", "own", "expected"), [
     # All agents that use the shared model can use it.
-    ("cetirun/model-a", "fast", None, ("fast", None, None)),
-    # Only the first agent can use the alias. It gets a copy, and the second
-    # agent uses its default model.
-    ("cetirun/model-old", "fast", None, (None, {"primary": "fast"}, None)),
-    ("cetirun/model-old", {"primary": "cetirun/model-a", "fallbacks": ["fast"]}, None,
-     (None, {"primary": "cetirun/model-a", "fallbacks": ["fast"]}, {"primary": "cetirun/model-a"})),
-    ("cetirun/model-old", {"primary": "fast", "fallbacks": ["cetirun/model-a"]}, {"fallbacks": []},
-     (None, {"primary": "fast", "fallbacks": []}, {"fallbacks": ["cetirun/model-a"]})),
+    ({"cetirun/model-a": {"alias": "fast"}}, "fast", None, ("fast", None, None)),
+    # Only the first agent can use the shared primary. It also keeps its fallbacks.
+    ({}, "fast", None, (None, {"primary": "fast"}, None)),
+    ({}, {"primary": "fast", "fallbacks": ["cetirun/model-a"]}, None,
+     ({"fallbacks": ["cetirun/model-a"]}, {"primary": "fast", "fallbacks": ["cetirun/model-a"]}, None)),
+    ({}, {"primary": "fast", "fallbacks": []}, None,
+     ({"fallbacks": []}, {"primary": "fast", "fallbacks": []}, None)),
+    ({}, {"primary": "fast", "fallbacks": ["cetirun/model-a"]}, {"fallbacks": []},
+     ({"fallbacks": ["cetirun/model-a"]}, {"primary": "fast", "fallbacks": []}, None)),
+    # Only the first agent can use a shared fallback. The primary stays shared.
+    ({"cetirun/model-old": {"alias": "fast"}}, {"primary": "cetirun/model-b", "fallbacks": ["fast"]}, None,
+     ({"primary": "cetirun/model-b"}, {"fallbacks": ["fast"]}, None)),
+    ({}, {"primary": "cetirun/model-b", "fallbacks": ["fast", "cetirun/model-a"]}, None,
+     ({"primary": "cetirun/model-b", "fallbacks": ["cetirun/model-a"]}, {"fallbacks": ["fast", "cetirun/model-a"]}, None)),
+    # The second agent cannot use a fallback that a new agent can use.
+    ({"cetirun/model-old": {"alias": "model-b"}}, {"primary": "cetirun/model-a", "fallbacks": ["model-b"]}, None,
+     ({"primary": "cetirun/model-a", "fallbacks": ["model-b"]}, None, {"fallbacks": []})),
+    # The first agent does not use the shared fallbacks.
+    ({}, {"primary": "cetirun/model-b", "fallbacks": ["fast"]}, {"fallbacks": []},
+     ({"primary": "cetirun/model-b"}, {"fallbacks": []}, None)),
 ])
-def test_openclaw_shared_sub_agent_model_with_a_different_alias_for_each_agent(agent, target, shared, own, expected):
+def test_openclaw_shared_sub_agent_model_with_a_different_alias_for_each_agent(agent, second, shared, own, expected):
     saved_openclaw_config(agent, GATEWAY_PROVIDER)
 
-    def agents(shared, first, second):
+    def agents(shared, *own):
         def subagents(model):
             return {"maxConcurrent": 2} | ({} if model is None else {"model": model})
         return {
             "defaults": subagents(shared),
-            "first": {"models": {"cetirun/model-b": {"alias": "fast"}}, "subagents": subagents(first)},
-            "second": {"models": {target: {"alias": "fast"}}, "subagents": subagents(second)},
-            # This agent has no alias, but it does not use the shared model.
-            "third": {"subagents": subagents("cetirun/model-b")},
+            "first": {"models": {"cetirun/model-b": {"alias": "fast"}}, "subagents": subagents(own[0])},
+            "second": {"models": second, "subagents": subagents(own[1])},
+            # This agent has another model for each shared name, but it uses none of them.
+            "third": {"models": {"cetirun/model-old": {"alias": "model-b"}, "openai/model-old": {"alias": "fast"}},
+                      "subagents": subagents("cetirun/model-a")},
         }
 
     entries = agents(shared, own, None)
@@ -2415,6 +2438,72 @@ def test_openclaw_shared_sub_agent_model_with_a_different_alias_for_each_agent(a
         assert result.returncode == 0, result.stderr
         config = read_config(agent)["agents"]
         assert {"defaults": config["defaults"]["subagents"], **config["entries"]} == agents(*expected)
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize(("shared", "expected"), [
+    ("cetirun/model-b", "cetirun/model-b"),
+    ({"primary": "cetirun/model-b", "fallbacks": ["fast", "model-a"]}, {"primary": "cetirun/model-b", "fallbacks": ["model-a"]}),
+    ("fast", None),
+])
+def test_openclaw_shared_sub_agent_model_that_no_agent_uses_is_for_new_agents(agent, shared, expected):
+    saved_openclaw_config(agent, GATEWAY_PROVIDER)
+    saved = read_config(agent)
+    saved["agents"]["defaults"]["subagents"] = {"model": shared}
+    saved["agents"]["entries"] = {"main": {
+        "models": {"cetirun/model-old": {"alias": "model-b"}, "cetirun/model-a": {"alias": "fast"}},
+        "subagents": {"model": "cetirun/model-a"},
+    }}
+    agent["config_file"].write_text(json.dumps(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    config = read_config(agent)["agents"]
+    assert config["defaults"]["subagents"].get("model") == expected
+    assert config["entries"] == saved["agents"]["entries"]
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize(("level", "roster", "compaction"), [("agents", "entries", "fast"), ("root", "list", "model-a")])
+def test_openclaw_models_with_agents_in_an_included_file(agent, level, roster, compaction):
+    saved_openclaw_config(agent, GATEWAY_PROVIDER)
+
+    def agents(defaults, name, settings):
+        return {"defaults": defaults, roster: {name: settings} if roster == "entries" else [{"id": name, **settings}]}
+
+    content = agents(
+        {"models": {"cetirun/model-b": {"alias": "fast"}, "cetirun/model-old": {"alias": "model-a"}}},
+        "helper", {"models": {"cetirun/model-a": {"alias": "own"}}, "model": "cetirun/model-old"})
+    if level == "root":
+        content = {"agents": content}
+    included = agent["config_file"].with_name("included.json5")
+    included.write_text(json.dumps(content))
+    # "own" is an alias only for the helper. The settings of the helper are not in
+    # openclaw.json, so it cannot get a copy, and the shared model stays.
+    defaults = {"compaction": {"model": compaction}, "subagents": {"model": "own"}}
+    saved = read_config(agent)
+    saved["agents"] = agents(defaults, "main", {"model": {"primary": "cetirun/fast", "fallbacks": ["own"]}})
+    (saved["agents"] if level == "agents" else saved)["$include"] = "./included.json5"
+    agent["config_file"].write_text(json.dumps(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    config = read_config(agent)["agents"]
+    assert {name: config["defaults"][name] for name in defaults} == defaults
+    assert config[roster] == agents({}, "main", {"model": {"primary": "cetirun/fast"}})[roster]
+    assert json.loads(included.read_text()) == content
+
+
+@pytest.mark.parametrize("agent", ["openclaw"], indirect=True)
+@pytest.mark.parametrize("path", ["./missing.json5", "./fifo.json5", "/etc/example.json5"])
+def test_openclaw_models_stay_if_an_included_file_is_not_readable(agent, path):
+    saved_openclaw_config(agent, GATEWAY_PROVIDER)
+    os.mkfifo(agent["config_file"].with_name("fifo.json5"))
+    saved = read_config(agent)
+    saved["agents"]["entries"] = {"main": {"models": {"$include": path}, "model": "fast"}}
+    agent["config_file"].write_text(json.dumps(saved))
+    result = run(agent)
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: OpenClaw model settings are not checked" in result.stderr
+    assert read_config(agent)["agents"]["entries"] == saved["agents"]["entries"]
 
 
 @pytest.mark.parametrize("agent", ["openclaw"], indirect=True)

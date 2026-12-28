@@ -251,16 +251,6 @@ agent_apply_config() (
     ' "$dest" > "$home" 2>/dev/null) ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
-  # The owner can select a model for one agent in OpenClaw, for sub-agents and
-  # for compaction. It stays only while the Gateway offers it. With a model that
-  # is not offered, each request fails, because OpenClaw has no fallback there.
-  # The filter reads a name in the same order as OpenClaw: an alias in the models
-  # of the agent, then provider/model, then the ID of a model. For the model of
-  # the agent itself ($own), the full name of an offered model comes before an
-  # alias, and the models of the agent can give an ID to another provider.
-  # An empty list of fallbacks stays, because it disables the fallbacks. Agents
-  # without a model for sub-agents share one. If not all of them can use all its
-  # names, because their aliases differ, each agent gets a copy of what it can use.
   filter='
     . as $inputs
     | .[-1] as $source
@@ -299,42 +289,6 @@ agent_apply_config() (
         .agents |= del(.list)
         | .gateway = ($source.gateway // {})
       else . end
-    | ($source.agents.defaults.models // {}) as $offered
-    | def name: strings | gsub("^\\s+|\\s+$"; "") | select(. != "") | sub("^cetirun/"; "cetirun/"; "i");
-      def offered($models; $own): name as $name
-        | [$models | objects | to_entries[] | {key: (.key | name), value}] as $entries
-        | first(
-            ($name | select($own and in($offered))),
-            ($entries | reverse[] | .key as $key
-              | select(.value | objects | .alias | name | ., ($key | sub("/.*"; "/")) + .
-                  | ascii_downcase == ($name | ascii_downcase)) | $key),
-            ($name | select(contains("/"))),
-            ($entries[].key | select($own and sub("^[^/]*/"; "") == $name and (startswith("cetirun/") | not))),
-            "cetirun/" + $name)
-        | in($offered);
-      def keep($models; $own):
-        if type == "object" then
-          .primary |= select(offered($models; $own))
-          | (.fallbacks | arrays | select(. != [])) |= (map(select(offered($models; false))) | select(. != []))
-          | select(. != {})
-        else select(offered($models; $own)) end;
-      def object: if type == "string" then {primary: .} else . // {} end;
-      def agents: .agents | .list[]?, .entries[]? | objects;
-      def inheriting: agents | select(.subagents | objects, nulls | .model | object | .primary == null);
-      (.agents.defaults.compaction | objects | .model) |= keep(null; false)
-      | agents |= (.models as $models
-          | .model |= keep($models; true)
-          | (.subagents | objects | .model) |= keep($models; false))
-      | [.agents.defaults.subagents | objects | .model][0] as $shared
-      | def inherited: .models as $models | [$shared | keep($models; false)];
-        if [inheriting | inherited] | unique | length < 2 then
-          (first(inheriting, agents, {}) | inherited) as $model
-          | (.agents.defaults.subagents | objects | .model) |= $model[]
-        else
-          inheriting |= (((inherited[0] | object) + (.subagents.model | object)) as $model
-            | if $model == {} then . else .subagents.model = $model end)
-          | del(.agents.defaults.subagents.model)
-        end
     | if ($source.gateway.auth.mode // "") == "trusted-proxy" then
         .gateway.auth = $source.gateway.auth
         | del(.gateway.remote.token)
@@ -348,6 +302,8 @@ agent_apply_config() (
     jq -s --argjson native_gateway "$native_gateway" "$filter" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
+  python3 -I "$CETIRUN_CONFIG_DIR/openclaw-models.py" "$source" "$temp" "$TARGET_HOME" "$RUNTIME_HOME" 2>/dev/null ||
+    printf '[agent-init] WARNING: OpenClaw model settings are not checked\n' >&2
   record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" "$home" 2>/dev/null) ||
     { init_error "OpenClawPluginApplyFailed: preserving existing configuration"; exit 1; }
   if [ -n "$record" ]; then home_write_marker .openclaw/.cetirun-plugins.pending "$record"; fi
