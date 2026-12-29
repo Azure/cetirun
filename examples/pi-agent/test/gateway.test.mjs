@@ -8,6 +8,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { createPiRuntime } from "../pi-runtime.mjs";
 import { gatewayConfiguration, gatewayModelLimits, gatewayCompletionRequest } from "../gateway-runtime.mjs";
 import { createServers } from "../server.mjs";
@@ -83,7 +84,8 @@ test("the locked SDK reproduces the fixed-window clamp boundary", () => {
   // A synthetic mechanism reproducer, not attribution of the historical
   // live request: provider prompt_tokens are not this SDK's estimate.
   for (const [estimate, cap] of [[26624, 2048], [28670, 2], [28671, 1]]) {
-    const context = { messages: [{ role: "user", content: "x".repeat(estimate * 4), timestamp: 0 }] };
+    const context = { messages: [{ role: "user", content: "x".repeat(Math.floor(estimate * 3.5)), timestamp: 0 }] };
+    assert.equal(estimateContextTokens(context).tokens, estimate);
     assert.equal(clampMaxTokensToContext({ contextWindow: 32768 }, context, 2048), cap);
   }
 });

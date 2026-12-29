@@ -1,8 +1,9 @@
 # CetiRun Pi Agent
 
-Run [Pi](https://github.com/earendil-works/pi/tree/v0.87.1/packages/coding-agent)
+Run [Pi](https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent)
 in CetiRun, with its native terminal UI and an OpenAI-compatible HTTP adapter.
-The example pins `@earendil-works/pi-coding-agent` to **0.87.1**. It uses Pi's
+The example pins `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`
+to **1.12.0**. It uses Pi's
 real tools. When Portal Chat is enabled, the example works with it. The example
 does not include a Web UI. The demo image and package are named
 `cetirun-pi-agent`.
