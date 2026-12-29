@@ -331,6 +331,13 @@ az aks machine list "${rg[@]}" --cluster-name "$AKS" --nodepool-name flexgw \
 
 Correct one gateway at a time. Match `MACHINE` to the Node `FLEX_GATEWAY` in the list.
 Stop if the names do not match the recorded pair. Keep the gateway label in place.
+Before the first attempt, record the Node UID and if the Node is already cordoned, for example by a drain.
+
+```bash
+kubectl get node "$FLEX_GATEWAY" -o custom-columns='UID:.metadata.uid,CORDONED:.spec.unschedulable'
+```
+
+Then cordon the Node and correct its Machine:
 
 ```bash
 kubectl cordon "$FLEX_GATEWAY"
@@ -357,7 +364,9 @@ kubectl get gatewaypools -o wide
 kubectl get node "$FLEX_GATEWAY" -o jsonpath='{.spec.taints}'
 ```
 
-After you confirm the taint, membership and workload placement, run `kubectl uncordon "$FLEX_GATEWAY"`.
+After you confirm the taint, membership and workload placement, compare the Node with your record.
+Run `kubectl uncordon "$FLEX_GATEWAY"` only if the UID is the same, the Node was not cordoned before the first attempt and no other maintenance has started since.
+Otherwise, leave the cordon as it is.
 During the installation, resume with the worker label. Do not label the same gateway again.
 
 ## Check the pool
@@ -446,11 +455,12 @@ The Flex agent removes the old worker file system, including any remaining local
 
 1. Set `POOL` to the FlexNodes pool and `K8S_VERSION` to the supported target patch of the upgraded control plane.
    Match the Azure `MACHINE` and Kubernetes `NODE` to the enrollment record. Record the current Node UID.
+   Before the first attempt, stop if the Node is already cordoned, for example by a drain. The new Node does not keep the cordon.
 
    ```bash
    az aks machine list "${rg[@]}" --cluster-name "$AKS" --nodepool-name "$POOL" \
      --query '[].{Machine:name,Node:properties.kubernetes.nodeName,Taints:properties.kubernetes.nodeTaints}'
-   kubectl get node "$NODE" -o custom-columns='UID:.metadata.uid,TAINTS:.spec.taints'
+   kubectl get node "$NODE" -o custom-columns='UID:.metadata.uid,CORDONED:.spec.unschedulable,TAINTS:.spec.taints'
    ```
 
 2. **Gateways only:** [correct the taint](#restore-a-missing-taint) on the pool, Machine and Node first.
