@@ -190,7 +190,7 @@ them, run `python3 -B scripts/ci/validate.py --help`. `version-check`,
 | `make portal-test` | `npm test` in `app/cetirun-portal/web` |
 | `make portal-lint` | The TypeScript project check (`tsc -b`) in `app/cetirun-portal/web` |
 | `make memory-native-test` | `node --test app/cetirun-memory-context/tests/native.test.mjs`. It builds the Memory helper offline with Go. |
-| `make openclaw-skills-test` | Skill prompt patch checks and native OpenClaw file/shell tools against a scripted loopback model. Native cases require a separately installed pinned host; otherwise they report skips. |
+| `make openclaw-skills-test` | Skill prompt patch checks and native OpenClaw file/shell tools against a scripted loopback model. Also compares how the OpenClaw initializer and OpenClaw find the model of a name. Native cases require a separately installed pinned host; otherwise they report skips. |
 | `make chart-check` | `helm lint --strict` and `helm template` for every chart in `CHARTS` of the validation runner, with synthetic values. Then the render regression scripts of the charts. Needs PyYAML. |
 | `make bicep-check` | `bicep build --no-restore` for every Bicep file |
 | `make shell-check` | `bash -n` and `shellcheck --severity=error` for every shell script |

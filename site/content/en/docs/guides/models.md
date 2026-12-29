@@ -37,6 +37,13 @@ If you change the default model in the Hermes Webapp or the Hermes CLI, the
 platform resets it at the next start. To keep another default model, use
 **Default model** in the portal.
 
+The **Agents** page of the OpenClaw Control UI has a model for each agent in
+OpenClaw. Your selection stays while the platform offers the model. If the model
+is not in the list when the Agent starts, the platform removes the selection, and
+that agent uses the default model. For example, this occurs with a GitHub Copilot
+model when you resume a suspended Agent. Sign in to GitHub Copilot, and then
+select the model again.
+
 ## Models through the AI Gateway
 
 The platform AI Gateway is part of every platform installation. OpenClaw,

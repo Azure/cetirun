@@ -288,8 +288,6 @@ agent_apply_config() (
     | if $native_gateway then
         .agents |= del(.list)
         | .gateway = ($source.gateway // {})
-      elif (.agents.list | type) == "array" then
-        .agents.list |= map(del(.model))
       else . end
     | if ($source.gateway.auth.mode // "") == "trusted-proxy" then
         .gateway.auth = $source.gateway.auth
@@ -304,6 +302,8 @@ agent_apply_config() (
     jq -s --argjson native_gateway "$native_gateway" "$filter" "$source" > "$temp" 2>/dev/null ||
       { init_error "OpenClawConfigApplyFailed"; exit 1; }
   fi
+  python3 -I "$CETIRUN_CONFIG_DIR/openclaw-models.py" "$source" "$temp" "$TARGET_HOME" "$RUNTIME_HOME" 2>/dev/null ||
+    printf '[agent-init] WARNING: OpenClaw model settings are not checked\n' >&2
   record=$(python3 -I "$CETIRUN_CONFIG_DIR/openclaw-plugins.py" "$source" "$dest" "$temp" "$state" "$pending" "$home" 2>/dev/null) ||
     { init_error "OpenClawPluginApplyFailed: preserving existing configuration"; exit 1; }
   if [ -n "$record" ]; then home_write_marker .openclaw/.cetirun-plugins.pending "$record"; fi
